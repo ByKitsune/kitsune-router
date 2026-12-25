@@ -1,9 +1,7 @@
 import crypto from "crypto";
-import open from "open";
 import { IFLOW_CONFIG } from "../constants/oauth.js";
 import { getServerCredentials } from "../config/index.js";
-import { startLocalServer, waitForCallbackParams } from "../utils/server.js";
-import { spinner as createSpinner } from "../utils/ui.js";
+import { spinner as createSpinner, browserLogin, loginFailure } from "../utils/ui.js";
 
 /**
  * iFlow OAuth Service
@@ -131,47 +129,12 @@ export class IFlowService {
     try {
       spinner.text = "Starting local server...";
 
-      // Start local server for callback
-      let callbackParams = null;
-      const { port, close } = await startLocalServer((params) => {
-        callbackParams = params;
-      });
-
-      const redirectUri = `http://localhost:${port}/callback`;
-      spinner.succeed(`Local server started on port ${port}`);
-
-      // Generate state
       const state = crypto.randomBytes(32).toString("base64url");
-
-      // Build authorization URL
-      const authUrl = this.buildAuthUrl(redirectUri, state);
-
-      console.log("\nOpening browser for iFlow authentication...");
-      console.log(`If browser doesn't open, visit:\n${authUrl}\n`);
-
-      // Open browser
-      await open(authUrl);
-
-      // Wait for callback
-      spinner.start("Waiting for iFlow authorization...");
-      try {
-        await waitForCallbackParams(() => callbackParams);
-      } finally {
-        close();
-      }
-
-      if (callbackParams.error) {
-        throw new Error(callbackParams.error_description || callbackParams.error);
-      }
-
-      if (!callbackParams.code) {
-        throw new Error("No authorization code received");
-      }
-
+      const { code, redirectUri } = await browserLogin(spinner, {
+        provider: "iflow", state, buildAuthUrl: uri => this.buildAuthUrl(uri, state),
+      });
       spinner.start("Exchanging code for tokens...");
-
-      // Exchange code for tokens
-      const tokens = await this.exchangeCode(callbackParams.code, redirectUri);
+      const tokens = await this.exchangeCode(code, redirectUri);
 
       spinner.text = "Fetching user info...";
 
@@ -186,8 +149,7 @@ export class IFlowService {
       spinner.succeed(`iFlow connected successfully! (${userInfo.email || userInfo.phone})`);
       return true;
     } catch (error) {
-      spinner.fail(`Failed: ${error.message}`);
-      throw error;
+      throw loginFailure(spinner, error);
     }
   }
 }

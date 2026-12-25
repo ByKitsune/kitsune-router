@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const io = vi.hoisted(() => ({ upstream: vi.fn(), node: vi.fn(), public: vi.fn(), local: vi.fn(), isLocal: vi.fn() }));
 vi.mock("@/models", () => ({ getProviderNodeById: io.node }));
 vi.mock("@/lib/network/connectionProxy", () => ({ resolveConnectionProxyConfig: async () => ({ strictProxy: true }) }));
-vi.mock("open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: io.upstream }));
+vi.mock("open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: io.upstream, getEnvProxyUrl: () => null }));
 vi.mock("@/dashboardGuard", () => ({ isLocalRequest: io.isLocal }));
 vi.mock("@/shared/utils/ssrfGuard.js", async importOriginal => ({
   ...await importOriginal(), fetchPublic: io.public, fetchTrustedLocal: io.local,
@@ -50,15 +50,19 @@ describe("Command Code validation has its own identity, not the browser's", () =
     expect(request.headers.get("authorization")).toBe(`Bearer ${apiKey}`);
   });
 
-  it.each([base, other, `${base}/near`])("checks the actual saved and unsaved Messages destinations at %s", async baseUrl => {
+  it.each([base, other, `${base}/near`])("restricts generated sessions to actual Messages requests at %s", async baseUrl => {
     const provider = "anthropic-compatible-fixture";
     io.node.mockResolvedValue({ baseUrl, defaultModel: "fixture-model" });
     const result = await validateKey(probe({ provider }));
     expect(await result.json()).toMatchObject({ valid: true });
-    const saved = await testApiKeyConnection({ provider, apiKey, defaultModel: "fixture-model", providerSpecificData: { baseUrl } }, { strictProxy: true });
+    io.public.mockResolvedValueOnce(Response.json({ data: [{ id: "fixture-model" }] }));
+    const saved = await testApiKeyConnection({ provider, apiKey, defaultModel: "fixture-model", providerSpecificData: { baseUrl } });
     expect(saved.valid).toBe(true);
-    expect(io.upstream).toHaveBeenCalledTimes(2);
-    const ids = [];
+    expect(io.upstream).toHaveBeenCalledOnce();
+    const [catalogUrl, catalog] = io.public.mock.calls[0];
+    expect(catalogUrl).toBe(`${baseUrl}/models`);
+    expect(catalog.method).toBe("GET");
+    expect(new Headers(catalog.headers).has(session)).toBe(false);
     for (const [url, init, policy] of io.upstream.mock.calls) {
       const request = new Request(url, init);
       expect(request.redirect).toBe("error");
@@ -69,26 +73,26 @@ describe("Command Code validation has its own identity, not the browser's", () =
       if (baseUrl === base) {
         expect(url).toBe(`${base}/messages`);
         expect(request.headers.get(session)).toMatch(uuid);
-        ids.push(request.headers.get(session));
       } else expect(request.headers.has(session)).toBe(false);
     }
-    if (baseUrl === base) expect(ids[0]).not.toBe(ids[1]);
   });
 
   it.each([
     ["openai-compatible", false, base], ["anthropic-compatible", true, base],
     ["openai-compatible", true, other], ["anthropic-compatible", false, other],
-  ])("keeps %s node validation (local=%s) scoped to the exact chat fallback at %s", async (type, local, baseUrl) => {
+  ])("keeps %s node validation (local=%s) scoped to the exact inference route at %s", async (type, local, baseUrl) => {
     io.isLocal.mockReturnValue(local);
     const guarded = local ? io.local : io.public;
-    guarded.mockResolvedValueOnce(new Response(null, { status: 404 })).mockResolvedValueOnce(Response.json({}));
+    const anthropic = type === "anthropic-compatible";
+    const reply = anthropic ? { content: [{ type: "text", text: "ok" }] } : { choices: [{ message: { content: "ok" } }] };
+    guarded.mockResolvedValueOnce(new Response(null, { status: 404 })).mockResolvedValueOnce(Response.json(reply));
     const response = await validateNode(probe({ type, baseUrl, modelId: "fixture-model" }));
-    expect(await response.json()).toMatchObject({ valid: true, method: "chat" });
+    expect(await response.json()).toMatchObject({ valid: true, method: anthropic ? "messages" : "chat" });
     const [[modelsUrl, catalog], [url, init, policy]] = guarded.mock.calls;
     expect(modelsUrl).toBe(`${baseUrl}/models`);
     expect(new Headers(catalog.headers).has(session)).toBe(false);
     const request = new Request(url, init);
-    expect(request.url).toBe(`${baseUrl}/chat/completions`);
+    expect(request.url).toBe(`${baseUrl}/${anthropic ? "messages" : "chat/completions"}`);
     expect(request.headers.get("authorization")).toBe(`Bearer ${apiKey}`);
     if (baseUrl === base) {
       expect(request.headers.get(session)).toMatch(uuid);

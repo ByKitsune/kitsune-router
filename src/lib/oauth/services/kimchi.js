@@ -36,21 +36,13 @@ export function getResolvedSession(state) {
 export class KimchiService {
   async startLogin() {
     const state = generateState();
-    let resolveResult;
-    const result = new Promise((resolve) => { resolveResult = resolve; });
-
-    const { port, close } = await startLocalServer((params) => {
-      this._handleCallback(params, state)
-        .then(resolveResult)
-        .catch((err) => resolveResult({ error: err.message }));
+    const path = KIMCHI_CONFIG.callbackPath || "/callback";
+    const { port, close, result: receipt } = await startLocalServer({
+      provider: "kimchi", state, path, timeout: KIMCHI_CONFIG.callbackTimeoutMs,
     });
-
-    const timeout = setTimeout(() => {
-      resolveResult({ error: "Browser login timed out — please try again" });
-      close();
-    }, KIMCHI_CONFIG.callbackTimeoutMs);
-
-    sessions.set(state, { result, close, timeout, done: false, resolved: null });
+    const result = receipt.then(params => this._handleCallback(params, state))
+      .catch(() => ({ error: "Kimchi browser sign-in failed. Please try again." }));
+    sessions.set(state, { result, close, done: false, resolved: null });
 
     // Stash the resolved value so pollToken() can retrieve the real token,
     // close the loopback server, and reap the session after a TTL so the
@@ -60,12 +52,10 @@ export class KimchiService {
       if (!s) return;
       s.done = true;
       s.resolved = r;
-      clearTimeout(s.timeout);
-      try { s.close(); } catch { /* already closed */ }
       setTimeout(() => sessions.delete(state), SESSION_TTL_MS).unref?.();
     });
 
-    const callbackUrl = `http://127.0.0.1:${port}${KIMCHI_CONFIG.callbackPath}`;
+    const callbackUrl = `http://127.0.0.1:${port}${path}`;
     const authUrl = buildKimchiAuthUrl(callbackUrl, state);
     return { authUrl, port, state, result, close };
   }

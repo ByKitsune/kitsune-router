@@ -3,9 +3,15 @@ import { requiresOfficialAgent } from "open-sse/services/antigravityAccess.js";
 import * as log from "../utils/logger.js";
 import { getProviderConnectionById, updateProviderConnection } from "../../lib/localDb.js";
 import { resolveConnectionProxyConfig } from "../../lib/network/connectionProxy.js";
-import { createRefreshOperation, getAcquiredRefreshResult, waitForRefresh } from "open-sse/services/tokenRefresh/dedup.js";
+import { createRefreshOperation, getRefreshProxyKey, waitForRefresh } from "open-sse/services/tokenRefresh/dedup.js";
+import { permitsRefresh, refreshedExpiry, refreshPolicy, validToken } from "open-sse/services/tokenRefresh/grant.js";
+import { hasAccountProxyPolicy } from "open-sse/utils/accountTransport.js";
+import { safeRefreshErrorType } from "open-sse/utils/oauthDiagnostics.js";
+import { isShuttingDown, registerShutdownHook } from "../../lib/shutdownLifecycle.js";
 import { savedClaudeAccessRestriction } from "open-sse/services/claudeAccountPolicy.js";
 import { claudeAccessError, recordClaudeAccessFailure } from "./claudeConnectionState.js";
+import { providerAccessDetails, refreshAccessDecision } from "open-sse/services/providerAccess.js";
+import { recordProviderAccessFailure } from "./providerAccessState.js";
 import {
   getProjectIdForConnection,
   invalidateProjectId,
@@ -28,7 +34,8 @@ import {
 } from "open-sse/services/tokenRefresh.js";
 import {
   parseTimeMs,
-  mergeRefreshedCredentials,
+  getCredentialExpiryMs,
+  getCredentialLastRefreshMs,
   refreshProviderCredentials as _refreshProviderCredentials,
   shouldRefreshCredentials as _shouldRefreshCredentials,
 } from "open-sse/services/oauthCredentialManager.js";
@@ -39,7 +46,11 @@ export const TOKEN_EXPIRY_BUFFER_MS = BUFFER_MS;
 
 async function refreshProxyOptions(providerSpecificData, proxyOptions, signal) {
   signal?.throwIfAborted();
-  const resolved = proxyOptions ?? await resolveConnectionProxyConfig(providerSpecificData || {});
+  if (proxyOptions != null) return proxyOptions;
+  if (!providerSpecificData?.proxyPoolId && (providerSpecificData?.connectionProxyPoolId || providerSpecificData?.vercelRelayUrl)) {
+    return refreshPolicy({ providerSpecificData });
+  }
+  const resolved = await resolveConnectionProxyConfig(providerSpecificData || {});
   signal?.throwIfAborted();
   return resolved;
 }
@@ -85,8 +96,10 @@ export const getAllAccessTokens = async (userInfo, signal = null) => {
   signal?.throwIfAborted();
   const results = {};
   for (const connection of userInfo.connections || []) {
-    if (!connection.isActive || !connection.provider) continue;
+    if (!connection.isActive || !connection.provider || connection.providerAccessFailure
+        || connection.testStatus === "restricted" || connection.testStatus === "needs_reauth") continue;
     const token = await getAccessToken(connection.provider, connection, null, signal);
+    signal?.throwIfAborted();
     if (token) results[connection.provider] = token;
   }
   return results;
@@ -112,19 +125,32 @@ export function releaseConnection(connectionId) {
 
 // ─── Internal helpers ─────────────────────────────────────────────────────────
 
-/**
- * Compute an ISO expiry timestamp from a relative expiresIn (seconds).
- * @param {number} expiresIn
- * @returns {string}
- */
-function toExpiresAt(expiresIn) {
-  return new Date(Date.now() + expiresIn * 1000).toISOString();
+function staleCredentials() {
+  return Object.assign(new Error("Selected credentials changed; select the account again"), { code: "STALE_CONNECTION_WRITE" });
 }
 
-function normalizeExpiresAt(expiresAt) {
-  const ms = parseTimeMs(expiresAt);
-  if (ms === null) return null;
-  return new Date(ms).toISOString();
+// Resolution projects pool URLs and managed relay credentials onto a request.
+// These fields belong to operator configuration, not a provider's token patch.
+const ROUTING_FIELDS = ["proxyPoolId", "connectionProxyPoolId", "connectionProxyEnabled", "connectionProxyUrl",
+  "connectionNoProxy", "strictProxy", "vercelRelayUrl"];
+const BINDING_FIELDS = ["workspaceId", "chatgptAccountId", "accountId", "authMethod", "clientId", "clientSecret",
+  "tokenEndpoint", "region"];
+
+// A successful conditional write does not authorize a different registration
+// that happens to appear before the following read (even with identical tokens).
+async function committedFence(connectionId, expected, changes) {
+  const latest = await getProviderConnectionById(connectionId);
+  const prior = expected.connection;
+  if (!latest || latest._writeFence?.importRevision !== expected.importRevision
+    || latest.credentialEpoch !== prior.credentialEpoch || latest.provider !== prior.provider
+    || latest.isActive !== prior.isActive || latest.testStatus === "needs_reauth" || latest.testStatus === "restricted"
+    || latest.accessToken !== (changes.accessToken ?? prior.accessToken)
+    || latest.refreshToken !== (changes.refreshToken ?? prior.refreshToken)
+    || latest.idToken !== (changes.idToken ?? prior.idToken)
+    || (changes.copilotToken && latest.providerSpecificData?.copilotToken !== changes.copilotToken)) {
+    throw staleCredentials();
+  }
+  return latest._writeFence;
 }
 
 /**
@@ -158,7 +184,7 @@ function _refreshProjectId(provider, connectionId, accessToken, proxyOptions = n
       updateProviderCredentials(connectionId, { projectId }, { expected }).catch((err) => {
         log.debug("TOKEN_REFRESH", "Failed to persist refreshed projectId", {
           connectionId,
-          error: err?.message ?? err,
+          error: safeRefreshErrorType(err),
         });
       });
     })
@@ -166,7 +192,7 @@ function _refreshProjectId(provider, connectionId, accessToken, proxyOptions = n
       if (signal?.aborted) return;
       log.debug("TOKEN_REFRESH", "Failed to fetch projectId after token refresh", {
         connectionId,
-        error: err?.message ?? err,
+        error: safeRefreshErrorType(err),
       });
     });
 }
@@ -185,33 +211,34 @@ export async function updateProviderCredentials(connectionId, newCredentials, { 
   try {
     const updates = {};
 
-    if (newCredentials.accessToken)         updates.accessToken  = newCredentials.accessToken;
-    if (newCredentials.refreshToken)        updates.refreshToken = newCredentials.refreshToken;
-    if (newCredentials.idToken)             updates.idToken = newCredentials.idToken;
-    if (newCredentials.lastRefreshAt)       updates.lastRefreshAt = newCredentials.lastRefreshAt;
-    if (newCredentials.expiresAt)           updates.expiresAt = newCredentials.expiresAt;
-    if (newCredentials.expiresIn) {
-      updates.expiresAt = toExpiresAt(newCredentials.expiresIn);
-      updates.expiresIn = newCredentials.expiresIn;
-    } else if (newCredentials.expiresAt) {
-      const expiresAt = normalizeExpiresAt(newCredentials.expiresAt);
-      if (expiresAt) {
-        updates.expiresAt = expiresAt;
-        const expiresMs = parseTimeMs(expiresAt);
-        if (expiresMs) updates.expiresIn = Math.max(1, Math.floor((expiresMs - Date.now()) / 1000));
+    if (newCredentials.accessToken != null && !validToken(newCredentials.accessToken)) return false;
+    if (newCredentials.refreshToken != null && !validToken(newCredentials.refreshToken)) return false;
+    if (newCredentials.accessToken) updates.accessToken = newCredentials.accessToken;
+    if (newCredentials.refreshToken) updates.refreshToken = newCredentials.refreshToken;
+    if (validToken(newCredentials.idToken)) updates.idToken = newCredentials.idToken;
+    const issued = parseTimeMs(newCredentials.lastRefreshAt);
+    if (issued !== null || updates.accessToken) updates.lastRefreshAt = new Date(issued ?? Date.now()).toISOString();
+    if (updates.accessToken || newCredentials.expiresIn != null || newCredentials.expiresAt != null) {
+      const expiry = refreshedExpiry(newCredentials);
+      if (updates.accessToken || expiry.expiresAt) Object.assign(updates, expiry);
+      if (updates.accessToken && (!expected || expected.connection.tokenExpiresAt != null)) updates.tokenExpiresAt = null;
+    }
+    const existing = expected ? expected.connection.providerSpecificData : newCredentials.existingProviderSpecificData;
+    if (newCredentials.providerSpecificData) {
+      updates.providerSpecificData = { ...existing, ...newCredentials.providerSpecificData };
+      if (expected) {
+        for (const key of ROUTING_FIELDS) {
+          if (existing && Object.hasOwn(existing, key)) updates.providerSpecificData[key] = existing[key];
+          else delete updates.providerSpecificData[key];
+        }
       }
     }
-    if (newCredentials.providerSpecificData) {
-      updates.providerSpecificData = {
-        ...(newCredentials.existingProviderSpecificData || {}),
-        ...newCredentials.providerSpecificData,
-      };
-    }
     if (newCredentials.copilotToken || newCredentials.copilotTokenExpiresAt) {
+      const expiry = parseTimeMs(newCredentials.copilotTokenExpiresAt);
       updates.providerSpecificData = {
-        ...(updates.providerSpecificData || newCredentials.existingProviderSpecificData || {}),
+        ...(updates.providerSpecificData || existing),
         ...(newCredentials.copilotToken ? { copilotToken: newCredentials.copilotToken } : {}),
-        ...(newCredentials.copilotTokenExpiresAt ? { copilotTokenExpiresAt: newCredentials.copilotTokenExpiresAt } : {}),
+        copilotTokenExpiresAt: expiry === null ? null : expiry / 1000,
       };
     }
     if (newCredentials.projectId)            updates.projectId = newCredentials.projectId;
@@ -225,7 +252,7 @@ export async function updateProviderCredentials(connectionId, newCredentials, { 
   } catch (error) {
     log.error("TOKEN_REFRESH", "Error updating credentials in localDb", {
       connectionId,
-      error: error.message,
+      error: safeRefreshErrorType(error),
     });
     return false;
   }
@@ -233,7 +260,14 @@ export async function updateProviderCredentials(connectionId, newCredentials, { 
 
 // ─── Local-specific: proactive token refresh ─────────────────────────────────
 
-const proactiveRefreshTails = new Map();
+// Next can load this service in multiple route bundles. The queue and the
+// shutdown barrier must observe every writer using this process's SQLite DB.
+const proactiveRefreshTails = globalThis[Symbol.for("kitsunerouter.proactiveRefreshTails")] ??= new Map();
+if (process.env.KITSUNE_ROUTER_MANAGED_SHUTDOWN === "1") {
+  registerShutdownHook("oauth-credential-commits", 25, async () => {
+    await Promise.all(Array.from(proactiveRefreshTails.values(), operation => operation.barrier));
+  });
+}
 
 /**
  * Check whether the provider token (and, for GitHub, the Copilot token) is
@@ -241,8 +275,10 @@ const proactiveRefreshTails = new Map();
  *
  * @param {string} provider
  * @param {object} credentials
- * @param {{ force?: boolean, proxyOptions?: object, signal?: AbortSignal }} [options]  force=true skips the on-request lead check
- *   (used by background scheduler which applies a larger lead). Request path omits this.
+ * @param {{ force?: boolean, proxyOptions?: object, signal?: AbortSignal, backgroundLeadMs?: number, importRevision?: string, refreshProject?: boolean }} [options]
+ *   Explicit force and scheduled due checks are distinct. Scheduled jobs must
+ *   still be due after waiting for earlier rotations to commit. Google probes
+ *   that own project verification disable the separate post-grant lookup.
  * @returns {Promise<object>} updated credentials object
  */
 export async function checkAndRefreshToken(provider, credentials, options = {}) {
@@ -256,9 +292,12 @@ export async function checkAndRefreshToken(provider, credentials, options = {}) 
     creds.connectionId = creds.id;
   }
 
+  if (isShuttingDown()) throw staleCredentials();
   if (!creds.connectionId) {
     return waitForRefresh(createRefreshOperation(signal => checkAndRefreshTokenInternal(provider, creds, { ...options, signal, projectSignal: options.signal })), options.signal);
   }
+
+  const registration = credentials._healthWriteFence ?? credentials._writeFence;
 
   const connectionId = creds.connectionId;
   const previous = proactiveRefreshTails.get(connectionId);
@@ -275,8 +314,9 @@ export async function checkAndRefreshToken(provider, credentials, options = {}) 
       await previous.barrier;
     }
     signal.throwIfAborted();
-    return checkAndRefreshTokenInternal(provider, creds, { ...options, signal, projectSignal: options.signal });
-  });
+    if (options.backgroundLeadMs && isShuttingDown()) return creds;
+    return checkAndRefreshTokenInternal(provider, creds, { ...options, registration, signal, projectSignal: options.signal });
+  }, { retainGrant: true });
   if (previous) {
     // Subscribe synchronously, before this queued caller can cancel its parent.
     predecessor = waitForRefresh(previous, operation.controller.signal);
@@ -302,32 +342,48 @@ async function checkAndRefreshTokenInternal(provider, creds, options) {
   signal?.throwIfAborted();
 
   let credentialFence;
-  // Adopt newer persisted token state even when the refresh token did not rotate.
+  let latest;
+  // A queued job belongs to the selected registration, not just its opaque ID.
   if (creds.connectionId) {
-    const latest = await getProviderConnectionById(creds.connectionId);
-    if (!latest) throw Object.assign(new Error("Selected connection no longer exists"), { code: "STALE_CONNECTION_WRITE" });
-    credentialFence = latest._writeFence;
+    latest = await getProviderConnectionById(creds.connectionId);
     signal?.throwIfAborted();
+    if (!latest) throw staleCredentials();
+    credentialFence = latest._writeFence;
     const restriction = savedClaudeAccessRestriction(latest);
     if (restriction) throw claudeAccessError(restriction);
-    if (credentialFence && latest.provider !== provider) {
-      throw Object.assign(new Error("Selected credentials changed before refresh started; select the account again"), { code: "STALE_CONNECTION_WRITE" });
+    const blocked = providerAccessDetails(latest.providerAccessFailure, provider);
+    if (blocked) throw Object.assign(new Error(blocked.message), blocked);
+    const original = options.registration?.connection ?? creds._connection ?? creds;
+    const revision = options.registration?.importRevision ?? options.importRevision;
+    if (latest.isActive === false || latest.testStatus === "restricted" || latest.testStatus === "needs_reauth"
+      || (latest.provider && latest.provider !== provider)
+      || (original.authType && latest.authType && original.authType !== latest.authType)
+      || (credentialFence && (original.credentialEpoch !== latest.credentialEpoch
+        || (revision != null && revision !== credentialFence.importRevision)
+        || original.apiKey !== latest.apiKey
+        || BINDING_FIELDS.some(field => original.providerSpecificData?.[field] !== latest.providerSpecificData?.[field])))) {
+      throw staleCredentials();
     }
-    const latestRefreshMs = Date.parse(latest?.lastRefreshAt || "");
-    const credsRefreshMs = Date.parse(creds.lastRefreshAt || "");
-    const dbIsNewer = Number.isFinite(latestRefreshMs)
-      && (!Number.isFinite(credsRefreshMs) || latestRefreshMs > credsRefreshMs);
-    if (credentialFence && latest.refreshToken && creds.refreshToken && latest.refreshToken !== creds.refreshToken && !dbIsNewer) {
-      throw Object.assign(new Error("Selected credentials were replaced before refresh started; select the account again"), { code: "STALE_CONNECTION_WRITE" });
+    if (options.backgroundLeadMs && (original.refreshToken !== latest.refreshToken || original.accessToken !== latest.accessToken
+      || !_shouldRefreshCredentials(provider, latest, Date.now(), options.backgroundLeadMs))) return creds;
+    const latestRefreshMs = getCredentialLastRefreshMs(latest);
+    const credsRefreshMs = getCredentialLastRefreshMs(creds);
+    const dbIsNewer = latestRefreshMs !== null && (credsRefreshMs === null || latestRefreshMs > credsRefreshMs);
+    // An actual SQLite snapshot is authoritative within its registration.
+    // Concurrent exchanges can have equal millisecond stamps; legacy rows can
+    // also lack a stamp entirely. Never reuse the prior proof or its expiry.
+    if (credentialFence && revision == null && latest.refreshToken !== creds.refreshToken && !dbIsNewer) {
+      throw staleCredentials();
     }
-    if (dbIsNewer) {
-      creds = {
-        ...creds,
-        refreshToken: latest.refreshToken || creds.refreshToken,
-        accessToken: latest.accessToken || creds.accessToken,
-        expiresAt: latest.expiresAt || latest.tokenExpiresAt || creds.expiresAt,
-        lastRefreshAt: latest.lastRefreshAt || creds.lastRefreshAt,
-      };
+    if (credentialFence || dbIsNewer) {
+      creds.refreshToken = latest.refreshToken;
+      creds.accessToken = latest.accessToken;
+      creds.idToken = latest.idToken;
+      creds.expiresAt = latest.expiresAt ?? latest.tokenExpiresAt;
+      creds.expiresIn = latest.expiresIn;
+      creds.lastRefreshAt = latest.lastRefreshAt ?? latest.lastRefresh ?? latest.providerSpecificData?.lastRefreshAt;
+      if (creds.tokenExpiresAt != null || latest.tokenExpiresAt != null) creds.tokenExpiresAt = latest.tokenExpiresAt;
+      if (credentialFence) creds.projectId = latest.projectId;
     }
 
     // Copilot service-token freshness is independent of the GitHub OAuth grant.
@@ -349,13 +405,22 @@ async function checkAndRefreshTokenInternal(provider, creds, options) {
     }
   }
 
-  const proxyOptions = await refreshProxyOptions(creds.providerSpecificData, options.proxyOptions, signal);
-
-  const force = options?.force === true;
+  const renew = permitsRefresh(creds) && validToken(creds.refreshToken)
+    && (options.force === true || !!options.backgroundLeadMs || _shouldRefreshCredentials(provider, creds));
+  let proxyOptions;
+  if (renew || provider === "github") {
+    proxyOptions = await refreshProxyOptions(creds.providerSpecificData, options.proxyOptions, signal);
+    if (credentialFence) {
+      const current = await refreshProxyOptions(latest.providerSpecificData, null, signal);
+      if ((options.registration || hasAccountProxyPolicy(current)) && getRefreshProxyKey(current) !== getRefreshProxyKey(proxyOptions)) {
+        throw staleCredentials();
+      }
+    }
+  }
 
   // ── 1. Regular access-token expiry ────────────────────────────────────────
-  if (force || _shouldRefreshCredentials(provider, creds)) {
-    const expiresAt = parseTimeMs(creds.expiresAt);
+  if (renew) {
+    const expiresAt = getCredentialExpiryMs(creds);
     const remaining = expiresAt ? expiresAt - Date.now() : null;
     const refreshLead = _getRefreshLeadMs(provider);
 
@@ -363,24 +428,20 @@ async function checkAndRefreshTokenInternal(provider, creds, options) {
       provider,
       expiresIn: remaining === null ? null : Math.round(remaining / 1000),
       refreshLeadMs: refreshLead,
-      lastRefreshAt: creds.lastRefreshAt || null,
+      lastRefreshAt: getCredentialLastRefreshMs(creds),
     });
 
-    let newCreds;
-    try {
-      newCreds = await _refreshProviderCredentials(provider, creds, log, proxyOptions, signal);
-    } catch (error) {
-      if (provider !== "kiro" || !signal?.aborted) throw error;
-      // Kiro can acquire a rotating grant before optional profile discovery.
-      // Finish committing any such result; never initiate another refresh after
-      // cancellation, and retain the existing per-connection commit barrier.
-      const acquired = await getAcquiredRefreshResult("kiro", creds.refreshToken, proxyOptions);
-      if (!acquired) throw error;
-      newCreds = mergeRefreshedCredentials(provider, creds, acquired);
-    }
+    const newCreds = await _refreshProviderCredentials(provider, creds, log, proxyOptions, signal);
     if (provider === "claude" && newCreds?.claudeAccessFailure) {
-      await recordClaudeAccessFailure(creds.connectionId, newCreds.claudeAccessFailure, credentialFence);
+      signal?.throwIfAborted();
+      await recordClaudeAccessFailure(creds.connectionId, newCreds.claudeAccessFailure, credentialFence && { ...credentialFence, signal });
       throw claudeAccessError(newCreds.claudeAccessFailure);
+    }
+    const denied = refreshAccessDecision(provider, newCreds);
+    if (denied) {
+      signal?.throwIfAborted();
+      await recordProviderAccessFailure(creds.connectionId, denied.providerAccessFailure, credentialFence && { ...credentialFence, signal });
+      throw Object.assign(new Error(denied.message), denied);
     }
     if (newCreds?.accessToken || newCreds?.apiKey || newCreds?.copilotToken) {
       const mergedCreds = {
@@ -391,28 +452,19 @@ async function checkAndRefreshTokenInternal(provider, creds, options) {
       // Keep following proactive callers behind this credential commit.
       const committed = await updateProviderCredentials(creds.connectionId, mergedCreds, { expected: credentialFence });
       if (!committed && credentialFence) throw Object.assign(new Error("Credential refresh could not commit to the selected account"), { code: "STALE_CONNECTION_WRITE" });
-      if (credentialFence) {
-        const latest = await getProviderConnectionById(creds.connectionId);
-        if (!latest || (newCreds.accessToken && latest.accessToken !== newCreds.accessToken)
-          || (newCreds.refreshToken && latest.refreshToken !== newCreds.refreshToken)) {
-          throw Object.assign(new Error("Credentials changed immediately after refresh commit"), { code: "STALE_CONNECTION_WRITE" });
-        }
-        credentialFence = latest._writeFence;
-      }
+      if (credentialFence) credentialFence = await committedFence(creds.connectionId, credentialFence, newCreds);
 
       creds = {
         ...creds,
         ...newCreds,
-        expiresAt: newCreds.expiresIn
-          ? toExpiresAt(newCreds.expiresIn)
-          : normalizeExpiresAt(newCreds.expiresAt) || newCreds.expiresAt || creds.expiresAt,
         providerSpecificData: newCreds.providerSpecificData
           ? { ...creds.providerSpecificData, ...newCreds.providerSpecificData }
           : creds.providerSpecificData,
       };
 
-      // Non-blocking: refresh projectId with the new access token
-      if (!signal?.aborted) _refreshProjectId(provider, creds.connectionId, creds.accessToken, proxyOptions, options.projectSignal || signal, credentialFence);
+      if (options.refreshProject !== false && !signal?.aborted) {
+        _refreshProjectId(provider, creds.connectionId, creds.accessToken, proxyOptions, options.projectSignal || signal, credentialFence);
+      }
     }
   }
   signal?.throwIfAborted();
@@ -421,9 +473,7 @@ async function checkAndRefreshTokenInternal(provider, creds, options) {
   if (provider === "github") {
     const copilotToken = creds.providerSpecificData?.copilotToken;
     if (copilotToken) creds.copilotToken = copilotToken;
-    const copilotExpiresAt = creds.providerSpecificData?.copilotTokenExpiresAt
-      ? creds.providerSpecificData.copilotTokenExpiresAt * 1000
-      : 0;
+    const copilotExpiresAt = parseTimeMs(creds.providerSpecificData?.copilotTokenExpiresAt) ?? 0;
     const now              = Date.now();
     const remaining        = copilotExpiresAt - now;
 
@@ -442,17 +492,13 @@ async function checkAndRefreshTokenInternal(provider, creds, options) {
         };
 
         const committed = await updateProviderCredentials(creds.connectionId, {
-          providerSpecificData: updatedSpecific,
+          existingProviderSpecificData: creds.providerSpecificData,
+          copilotToken: copilotTokenResult.token,
+          copilotTokenExpiresAt: copilotTokenResult.expiresAt,
         }, { expected: credentialFence });
         if (!committed && credentialFence) throw Object.assign(new Error("Copilot refresh could not commit to the selected account"), { code: "STALE_CONNECTION_WRITE" });
 
-        if (credentialFence) {
-          const latest = await getProviderConnectionById(creds.connectionId);
-          if (!latest || latest.providerSpecificData?.copilotToken !== copilotTokenResult.token) {
-            throw Object.assign(new Error("Copilot credentials changed immediately after refresh commit"), { code: "STALE_CONNECTION_WRITE" });
-          }
-          credentialFence = latest._writeFence;
-        }
+        if (credentialFence) credentialFence = await committedFence(creds.connectionId, credentialFence, { copilotToken: copilotTokenResult.token });
         creds.providerSpecificData = updatedSpecific;
         creds.copilotToken = copilotTokenResult.token;
       }

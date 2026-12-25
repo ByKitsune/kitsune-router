@@ -10,9 +10,11 @@ import crypto from "crypto";
 import http2 from "http2";
 import { PROVIDER_OAUTH } from "../providers/index.js";
 import { buildCursorHeaders } from "../utils/cursorChecksum.js";
-import { decodeMessage } from "../utils/cursorProtobuf.js";
-import { proxyAwareFetch } from "../utils/proxyFetch.js";
-import { getRefreshProxyKey } from "./tokenRefresh/dedup.js";
+import { cursorProtocolError, cursorString, decodeMessage } from "../utils/cursorProtobuf.js";
+import { getEnvProxyUrl, proxyAwareFetch } from "../utils/proxyFetch.js";
+import { getAccountRoutingPolicy, hasAccountProxyPolicy } from "../utils/accountTransport.js";
+import { readMediaBody } from "../utils/mediaBody.js";
+import { createRefreshOperation, getRefreshProxyKey, waitForRefresh } from "./tokenRefresh/dedup.js";
 import {
   MODEL_CATALOG_CACHE_TTL_MS,
   MODEL_CATALOG_MAX_BYTES,
@@ -32,6 +34,7 @@ const RESPONSE_MODELS_FIELD = 1;
 
 /** @type {Map<string, { expiresAt: number, value: string, bytes: number }>} */
 const catalogCache = new Map();
+const inFlight = new Map();
 let cacheBytes = 0;
 let cacheGeneration = 0;
 let importedGeneration = getDbImportGeneration();
@@ -71,12 +74,6 @@ function remember(key, result) {
   }
 }
 
-function firstString(fields, fieldNumber) {
-  const value = fields.get(fieldNumber)?.[0]?.value;
-  if (!value || typeof value === "number") return "";
-  return Buffer.from(value).toString("utf8");
-}
-
 /**
  * Decode Cursor's `agent.v1.GetUsableModelsResponse` protobuf payload.
  * The response contains repeated `agent.v1.ModelDetails` messages in field 1.
@@ -87,18 +84,16 @@ export function parseCursorUsableModels(payload) {
   const models = [];
 
   for (const entry of response.get(RESPONSE_MODELS_FIELD) || []) {
-    if (!entry?.value || typeof entry.value === "number") continue;
+    if (entry.wireType !== 2) throw cursorProtocolError("invalid model entry");
     const detail = decodeMessage(entry.value);
-    const id = firstString(detail, MODEL_ID_FIELD).trim();
+    const id = cursorString(detail, MODEL_ID_FIELD).trim();
     if (!id || seen.has(id)) continue;
     seen.add(id);
 
-    const name = (
-      firstString(detail, DISPLAY_NAME_FIELD)
-      || firstString(detail, DISPLAY_NAME_SHORT_FIELD)
-      || firstString(detail, DISPLAY_MODEL_ID_FIELD)
-      || id
-    ).trim();
+    const name = cursorString(detail, DISPLAY_NAME_FIELD).trim()
+      || cursorString(detail, DISPLAY_NAME_SHORT_FIELD).trim()
+      || cursorString(detail, DISPLAY_MODEL_ID_FIELD).trim()
+      || id;
     models.push({ id, name });
   }
 
@@ -146,7 +141,11 @@ function http2PostProto(url, headers, body, signal) {
         ":scheme": "https",
         ...headers,
       });
-      req.on("response", (hdrs) => { responseHeaders = hdrs; });
+      req.on("response", (hdrs) => {
+        responseHeaders = hdrs;
+        const status = Number(hdrs[":status"]);
+        if (status !== 200) finish(resolve, { status });
+      });
       req.on("data", (chunk) => {
         if (settled) return;
         bytes += chunk.byteLength;
@@ -155,7 +154,7 @@ function http2PostProto(url, headers, body, signal) {
       });
       req.on("end", () => {
         if (settled) return;
-        const body = Buffer.concat(chunks);
+        const body = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, bytes);
         finish(resolve, { status: Number(responseHeaders[":status"] || 0), body }, true);
       });
       req.on("error", onError);
@@ -168,31 +167,6 @@ function http2PostProto(url, headers, body, signal) {
       onError(error);
     }
   });
-}
-
-async function readProtoBody(response, signal) {
-  if (!response.body) throw new Error("Missing Cursor catalog response body");
-  const reader = response.body.getReader();
-  const chunks = [];
-  let bytes = 0;
-  const onAbort = () => { void reader.cancel(signal.reason).catch(() => {}); };
-  signal.addEventListener("abort", onAbort, { once: true });
-  try {
-    signal.throwIfAborted();
-    for (;;) {
-      const { done, value } = await reader.read();
-      signal.throwIfAborted();
-      if (done) break;
-      bytes += value.byteLength;
-      if (bytes > MODEL_CATALOG_MAX_BYTES) throw new Error("Cursor catalog exceeds size limit");
-      chunks.push(Buffer.from(value));
-    }
-    return Buffer.concat(chunks);
-  } finally {
-    signal.removeEventListener("abort", onAbort);
-    void reader.cancel().catch(() => {});
-    reader.releaseLock();
-  }
 }
 
 async function waitForResponse(pending, signal) {
@@ -229,9 +203,7 @@ async function fetchCursorCatalog(credentials, signal, proxyOptions, url) {
   // Preserve Cursor's native HTTP/2 path only when no account proxy is configured.
   // A configured proxy/relay must carry this credentialed unary RPC too.
   let response;
-  const poolId = proxyOptions?.proxyPoolId ?? proxyOptions?.connectionProxyPoolId;
-  if (proxyOptions?.strictProxy || proxyOptions?.enabled || proxyOptions?.connectionProxyEnabled
-    || proxyOptions?.vercelRelayUrl || poolId && poolId !== "__none__") {
+  if (hasAccountProxyPolicy(proxyOptions)) {
     const res = await waitForResponse(proxyAwareFetch(url, {
       method: "POST",
       redirect: "error",
@@ -245,7 +217,8 @@ async function fetchCursorCatalog(credentials, signal, proxyOptions, url) {
       error.status = res.status;
       throw error;
     }
-    response = { status: res.status, body: await readProtoBody(res, signal) };
+    const body = await readMediaBody(res, { signal, maxBytes: MODEL_CATALOG_MAX_BYTES, timeoutMs: FETCH_TIMEOUT_MS });
+    response = { status: res.status, body };
   } else {
     response = await http2PostProto(url, headers, new Uint8Array(), signal);
   }
@@ -255,7 +228,7 @@ async function fetchCursorCatalog(credentials, signal, proxyOptions, url) {
     throw error;
   }
 
-  return parseCursorUsableModels(new Uint8Array(response.body));
+  return parseCursorUsableModels(response.body);
 }
 
 /**
@@ -275,7 +248,14 @@ export async function resolveCursorModels(credentials, options = {}) {
     importedGeneration = imported;
     clearCursorModelCache();
   }
-  const proxyOptions = options.proxyOptions || null;
+  const url = getCursorModelsUrl();
+  if (!url) return null;
+  const policy = () => getAccountRoutingPolicy(credentials, options.proxyOptions);
+  const proxyOptions = policy();
+  // Match the dashboard probe: raw h2 cannot carry an environment proxy.
+  // Check before reading the cache as well as before credentialed dispatch.
+  const blocked = () => !hasAccountProxyPolicy(proxyOptions) && !!getEnvProxyUrl(url)?.trim();
+  if (blocked()) return null;
   const key = cacheKey(credentials, proxyOptions);
   const now = Date.now();
   for (const [entryKey, entry] of catalogCache) {
@@ -291,39 +271,52 @@ export async function resolveCursorModels(credentials, options = {}) {
   }
 
   const epoch = cacheGeneration;
-  const selected = {
-    accessToken: credentials.accessToken,
-    providerSpecificData: {
-      machineId: credentials.providerSpecificData.machineId,
-      ghostMode: credentials.providerSpecificData.ghostMode,
-    },
-  };
-  const selectedProxy = proxyOptions ? { ...proxyOptions } : null;
-  const url = getCursorModelsUrl();
   const unchanged = () => epoch === cacheGeneration && imported === getDbImportGeneration()
-    && key === cacheKey(credentials, options.proxyOptions || null);
-  const controller = new AbortController();
-  const signal = callerSignal ? AbortSignal.any([callerSignal, controller.signal]) : controller.signal;
-  const deadline = setTimeout(() => controller.abort(new Error("Cursor GetUsableModels timed out")), FETCH_TIMEOUT_MS);
-  try {
-    const models = await Promise.resolve().then(() => {
-      signal.throwIfAborted();
+    && !blocked() && key === cacheKey(credentials, policy());
+  let operation = inFlight.get(key);
+  if (!operation || operation.controller.signal.aborted) {
+    if (inFlight.size >= MODEL_CATALOG_MAX_CACHE_ENTRIES && !operation) return null;
+    const selected = {
+      accessToken: credentials.accessToken,
+      providerSpecificData: {
+        machineId: credentials.providerSpecificData.machineId,
+        ghostMode: credentials.providerSpecificData.ghostMode,
+      },
+    };
+    operation = createRefreshOperation(async signal => {
       if (!unchanged()) return null;
-      return fetchCursorCatalog(selected, signal, selectedProxy, url);
+      const deadline = setTimeout(() => operation.controller.abort(new Error("Cursor GetUsableModels timed out")), FETCH_TIMEOUT_MS);
+      try {
+        const models = await fetchCursorCatalog(selected, signal, proxyOptions, url);
+        signal.throwIfAborted();
+        return models?.length ? { models } : null;
+      } finally {
+        clearTimeout(deadline);
+      }
     });
-    signal.throwIfAborted();
-    if (!unchanged()) return null;
-    if (!models?.length) return null;
-    const result = { models };
-    remember(key, result);
-    return structuredClone(result);
+    inFlight.set(key, operation);
+    const release = () => {
+      if (inFlight.get(key) === operation) inFlight.delete(key);
+    };
+    operation.promise.then(release, release);
+  } else {
+    operation.shared = true;
+  }
+  try {
+    const result = await waitForRefresh(operation, callerSignal);
+    callerSignal?.throwIfAborted();
+    if (!result || !unchanged()) return null;
+    if (!operation.published) {
+      remember(key, result);
+      operation.published = true;
+    }
+    return operation.shared ? structuredClone(result) : result;
   } catch (error) {
     if (callerSignal?.aborted) throw callerSignal.reason;
-    if (error?.message?.includes("strictProxy=true")) throw error;
-    options.log?.warn?.("CURSOR_MODELS", `Live model fetch failed: ${error?.message || error}`);
+    if (error?.message?.includes("strictProxy=true")) throw new Error("[ProxyFetch] Catalog transport failed (strictProxy=true)");
+    const status = Number.isInteger(error?.status) ? ` (HTTP ${error.status})` : "";
+    options.log?.warn?.("CURSOR_MODELS", `Live model fetch failed${status}`);
     return null;
-  } finally {
-    clearTimeout(deadline);
   }
 }
 
@@ -331,4 +324,6 @@ export function clearCursorModelCache() {
   catalogCache.clear();
   cacheBytes = 0;
   cacheGeneration++;
+  for (const operation of inFlight.values()) operation.controller.abort();
+  inFlight.clear();
 }

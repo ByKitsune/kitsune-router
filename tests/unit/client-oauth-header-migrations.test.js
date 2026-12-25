@@ -3,7 +3,8 @@ import { platform, arch } from "node:os";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 
-vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: vi.fn() }));
+vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: vi.fn(), getEnvProxyUrl: () => null }));
+vi.mock("@/shared/utils/ssrfGuard.js", () => ({ fetchPublic: (...args) => fetch(...args) }));
 vi.mock("@/lib/localDb", () => ({ getProviderConnectionById: vi.fn(), updateProviderConnection: vi.fn() }));
 vi.mock("@/lib/network/connectionProxy", () => ({ resolveConnectionProxyConfig: vi.fn(async () => ({})) }));
 vi.mock("@/lib/network/proxyTest", () => ({ testProxyUrl: vi.fn() }));
@@ -132,6 +133,7 @@ describe("Gemini OAuth Code Assist headers", () => {
   });
 
   it("uses the same auth fingerprint in the real dashboard connection probe", async () => {
+    fetch.mockResolvedValueOnce(json({ cloudaicompanionProject: "fixture-project", currentTier: { id: "fixture-tier" } }));
     getProviderConnectionById.mockResolvedValue({ id: "fixture-gemini", provider: "gemini-cli", accessToken: "fixture-google", expiresAt: "2099-01-01T00:00:00Z" });
     expect(await testSingleConnection("fixture-gemini")).toMatchObject({ valid: true });
     expect(lastHeaders(fetch).get("user-agent")).toBe(authUserAgent);

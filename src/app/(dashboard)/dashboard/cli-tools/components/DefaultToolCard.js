@@ -1,6 +1,7 @@
 "use client";
 
 import { renderCliGuideTemplate } from "@/shared/constants/cliTools.js";
+import { isLiteralKey } from "@/lib/cliTools/keySyntax.js";
 import { normalizeV1BaseUrl } from "open-sse/utils/providerNodeUrl.js";
 import { useState } from "react";
 import { Card, ModelSelectModal } from "@/shared/components";
@@ -9,36 +10,28 @@ import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
 import Image from "next/image";
 import ApiKeySelect from "./ApiKeySelect";
 
+const URL_SLOT = "{{baseUrl}}";
+
 export default function DefaultToolCard({ toolId, tool, isExpanded, onToggle, baseUrl, apiKeys, activeProviders = [], cloudEnabled = false, tunnelEnabled = false }) {
-  const [copiedField, setCopiedField] = useState(null);
+  const [copyFailed, setCopyFailed] = useState(false);
   const [showModelModal, setShowModelModal] = useState(false);
   const [modelValue, setModelValue] = useState("");
   
-  // Initialize state directly with computed value - no need for useEffect
-  const [selectedApiKey, setSelectedApiKey] = useState(() => 
-    apiKeys?.length > 0 ? apiKeys[0].key : ""
-  );
-
-  const replaceVars = (text) => {
-    const keyToUse = (selectedApiKey && selectedApiKey.trim()) 
-      ? selectedApiKey 
-      : (!cloudEnabled ? "sk_kitsunerouter" : "your-api-key");
-    
-    const values = {
-      baseUrl: normalizeV1BaseUrl(baseUrl || "http://localhost:20128") || "",
-      apiKey: keyToUse,
-      model: modelValue || "provider/model-id",
-    };
-    const yamlScalars = tool.codeBlock?.language === "yaml" && text === tool.codeBlock.code;
-    return renderCliGuideTemplate(text, values, yamlScalars);
-  };
-
-  const { copy: copyToClipboard } = useCopyToClipboard();
+  const [selectedApiKey, setSelectedApiKey] = useState("");
+  const endpoint = normalizeV1BaseUrl(baseUrl);
+  const { copy, copied: copiedField } = useCopyToClipboard();
+  const validKey = isLiteralKey(selectedApiKey);
+  const code = tool.codeBlock?.code;
+  const containsKey = code?.includes("{{apiKey}}");
+  const ready = (!containsKey || validKey) && (!code?.includes("{{model}}") || !!modelValue.trim())
+    && (!code?.includes("{{baseUrl}}") || !!endpoint);
+  const renderExample = (includeSecret = false) => renderCliGuideTemplate(code, {
+    baseUrl: endpoint || "", apiKey: includeSecret ? selectedApiKey : "<API_KEY_FROM_DASHBOARD>",
+    model: modelValue || "provider/model-id",
+  }, tool.codeBlock.language);
 
   const handleCopy = async (text, field) => {
-    await copyToClipboard(replaceVars(text), `toolcard-${field}`);
-    setCopiedField(field);
-    setTimeout(() => setCopiedField(null), 2000);
+    setCopyFailed(!await copy(text, field));
   };
 
   const handleSelectModel = (model) => {
@@ -49,7 +42,10 @@ export default function DefaultToolCard({ toolId, tool, isExpanded, onToggle, ba
 
   const renderApiKeySelector = () => (
     <div className="mt-2 flex flex-col sm:flex-row sm:items-center gap-2">
-      <ApiKeySelect value={selectedApiKey} onChange={setSelectedApiKey} apiKeys={apiKeys} cloudEnabled={cloudEnabled} className="flex-1" />
+      <ApiKeySelect value={selectedApiKey} onChange={setSelectedApiKey} apiKeys={apiKeys} autoSelectFirst={false} className="flex-1" />
+      <button type="button" disabled={!validKey} className="text-xs text-primary disabled:opacity-50" onClick={() => handleCopy(selectedApiKey, "key")}>
+        {copiedField === "key" ? "Copied!" : "Copy API key"}
+      </button>
     </div>
   );
 
@@ -60,6 +56,7 @@ export default function DefaultToolCard({ toolId, tool, isExpanded, onToggle, ba
           type="text"
           value={modelValue}
           onChange={(e) => setModelValue(e.target.value)}
+          aria-label="Model ID"
           placeholder="provider/model-id"
           className="w-full sm:w-auto flex-1 px-3 py-2 bg-bg-secondary rounded-lg text-sm border border-border focus:outline-none focus:ring-1 focus:ring-primary/50"
         />
@@ -77,6 +74,7 @@ export default function DefaultToolCard({ toolId, tool, isExpanded, onToggle, ba
         {modelValue && (
           <>
             <button
+              aria-label="Copy model ID"
               onClick={() => handleCopy(modelValue, "model")}
               className="shrink-0 px-3 py-2 bg-bg-secondary hover:bg-bg-tertiary rounded-lg border border-border transition-colors"
             >
@@ -149,6 +147,10 @@ export default function DefaultToolCard({ toolId, tool, isExpanded, onToggle, ba
     return (
       <div className="flex flex-col gap-4">
         {renderNotes()}
+        {copyFailed && <p role="alert">Could not copy to the clipboard.</p>}
+        {!endpoint && tool.guideSteps.some(item => item.value === URL_SLOT || item.type === "apiKeySelector") && (
+          <p role="alert">Check the gateway URL before configuring this client.</p>
+        )}
         {canShowGuide() && tool.guideSteps.map((item) => (
           <div key={item.step} className="flex items-start gap-4">
             <div 
@@ -165,11 +167,13 @@ export default function DefaultToolCard({ toolId, tool, isExpanded, onToggle, ba
               {item.value && (
                 <div className="mt-2 flex flex-col sm:flex-row sm:items-center gap-2">
                   <code className="w-full sm:w-auto flex-1 px-3 py-2 bg-bg-secondary rounded-lg text-sm font-mono border border-border truncate">
-                    {replaceVars(item.value)}
+                    {item.value === URL_SLOT ? endpoint : item.value}
                   </code>
                   {item.copyable && (
                     <button
-                      onClick={() => handleCopy(item.value, `${item.step}-${item.title}`)}
+                      disabled={item.value === URL_SLOT && !endpoint}
+                      aria-label={item.title}
+                      onClick={() => handleCopy(item.value === URL_SLOT ? endpoint : item.value, `${item.step}-${item.title}`)}
                       className="shrink-0 px-3 py-2 bg-bg-secondary hover:bg-bg-tertiary rounded-lg border border-border transition-colors"
                     >
                       <span className="material-symbols-outlined text-lg">
@@ -188,17 +192,18 @@ export default function DefaultToolCard({ toolId, tool, isExpanded, onToggle, ba
             <div className="flex items-center justify-between mb-2">
               <span className="text-xs text-text-muted uppercase tracking-wide">{tool.codeBlock.language}</span>
               <button
-                onClick={() => handleCopy(tool.codeBlock.code, "codeblock")}
-                className="flex items-center gap-1 px-2 py-1 text-xs bg-bg-secondary hover:bg-bg-tertiary rounded border border-border transition-colors"
+                disabled={!ready}
+                onClick={() => handleCopy(renderExample(true), "codeblock")}
+                className="flex items-center gap-1 px-2 py-1 text-xs bg-bg-secondary hover:bg-bg-tertiary rounded border border-border transition-colors disabled:opacity-50"
               >
                 <span className="material-symbols-outlined text-sm">
                   {copiedField === "codeblock" ? "check" : "content_copy"}
                 </span>
-                {copiedField === "codeblock" ? "Copied!" : "Copy"}
+                {copiedField === "codeblock" ? "Copied!" : containsKey ? "Copy with API key" : "Copy"}
               </button>
             </div>
             <pre className="p-4 bg-bg-secondary rounded-lg border border-border overflow-x-auto">
-              <code className="text-sm font-mono whitespace-pre">{replaceVars(tool.codeBlock.code)}</code>
+              <code className="text-sm font-mono whitespace-pre">{renderExample()}</code>
             </pre>
           </div>
         )}

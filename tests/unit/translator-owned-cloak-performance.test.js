@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import { FORMATS } from "../../open-sse/translator/formats.js";
 import { translateRequest, translateResponse, initState } from "../../open-sse/translator/index.js";
 import { getThinkingContext, setThinkingContext } from "../../open-sse/translator/concerns/thinking.js";
-import { CLAUDE_TOOL_SUFFIX } from "../../open-sse/config/appConstants.js";
 import { MAX_TOOL_NAME_LENGTH } from "../../open-sse/utils/toolCompressor.js";
 
 const model = "claude-sonnet-4-6";
@@ -53,14 +52,14 @@ const translate = (body, ownership = "borrowed", connectionId = "cloak-copy-fixt
   null, [], connectionId, null, null, { ownership },
 );
 
-describe("OAuth tool aliasing preserves the private request ownership boundary", () => {
+describe("OAuth tool translation preserves the private request ownership boundary", () => {
   it("isolates borrowed schemas, tool inputs, result media, metadata, Symbols and Maps from later hooks", () => {
     const body = freeze(history());
     const before = JSON.stringify(body);
     const output = translate(body);
     expect(signedThinking(output)).toEqual(signedThinking(body));
     expect(blocks(output).find(block => block.type === "redacted_thinking").data).toBe("opaque-original-redaction/+=");
-    expect(output._toolNameMap.get(`lookup${CLAUDE_TOOL_SUFFIX}`)).toBe("lookup");
+    expect([...output._toolNameMap]).toEqual([["previous_alias", "previous_original"]]);
 
     output.tools[0].input_schema.properties.query.type = "boolean";
     toolUse(output).input.query = "hook";
@@ -85,7 +84,7 @@ describe("OAuth tool aliasing preserves the private request ownership boundary",
     expect(next._toolNameMap.get("previous_alias")).toBe("previous_original");
   });
 
-  it("does not recopy already private nested payloads when aliasing an owned native request", () => {
+  it("does not recopy already private nested payloads when preparing an owned native request", () => {
     const body = history();
     const schema = body.tools[0].input_schema;
     const input = toolUse(body).input;
@@ -104,7 +103,7 @@ describe("OAuth tool aliasing preserves the private request ownership boundary",
     expect(output.opaque).toBe(opaque);
     expect(output[provenance]).toBe(symbolPayload);
     expect(signedThinking(output).signature).toBe(signature);
-    expect(toolUse(output).name).toBe(`lookup${CLAUDE_TOOL_SUFFIX}`);
+    expect(toolUse(output).name).toBe("lookup");
     expect(output.tool_choice.name).toBe(toolUse(output).name);
   });
 
@@ -121,18 +120,18 @@ describe("OAuth tool aliasing preserves the private request ownership boundary",
       Promise.resolve().then(() => translate(body, "borrowed", connectionId))));
     expect(JSON.stringify(first)).toBe(JSON.stringify(second));
     expect(first._toolNameMap).not.toBe(second._toolNameMap);
-    first._toolNameMap.set(toolUse(first).name, "other-tool");
+    first._toolNameMap.set("previous_alias", "other-tool");
     first.tools[0].input_schema.properties.query.type = "number";
     toolResult(first).content[1].source.data = "other-account-image";
     first[provenance].tags.push("account-one");
-    expect(second._toolNameMap.get(toolUse(second).name)).toBe("lookup");
+    expect(second._toolNameMap.get("previous_alias")).toBe("previous_original");
     expect(second.tools[0].input_schema.properties.query.type).toBe("string");
     expect(toolResult(second).content[1].source.data).toBe(image);
     expect(second[provenance].tags).toEqual(["private"]);
     expect(signedThinking(second).signature).toBe(signature);
   });
 
-  it("retains private generated-budget provenance and original opaque signed blocks through aliasing", () => {
+  it("retains private generated-budget provenance and original opaque signed blocks through translation", () => {
     const body = history();
     body.model = "claude-haiku-4-5";
     body.thinking = { type: "enabled", budget_tokens: 8192 };
@@ -147,7 +146,7 @@ describe("OAuth tool aliasing preserves the private request ownership boundary",
     expect(JSON.stringify(output)).not.toContain("providerDefault");
   });
 
-  it("composes long-name compression and OAuth aliases without losing signed history or response names", () => {
+  it("compresses long names on OAuth without losing signed history or response names", () => {
     const originalName = `lookup_${"record_".repeat(16)}`;
     const body = freeze(history(originalName));
     const before = JSON.stringify(body);

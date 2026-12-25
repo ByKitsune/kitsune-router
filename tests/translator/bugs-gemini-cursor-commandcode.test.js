@@ -1,5 +1,5 @@
 // OpenAI → Gemini / Cursor / CommandCode request translation.
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect } from "vitest";
 import "./registerAll.js";
 import { translateRequest } from "../../open-sse/translator/index.js";
 import { FORMATS } from "../../open-sse/translator/formats.js";
@@ -71,37 +71,17 @@ describe("OpenAI → Gemini", () => {
 
 
 describe("OpenAI → CommandCode", () => {
-  // FIXED (partly, by design): safeParseJson still falls back to {} on malformed
-  // JSON — that part is deliberate, because throwing would fail the whole request
-  // and partial JSON is routine from weaker models. What changed is that the loss
-  // is no longer SILENT: it is logged. The translator deliberately does not
-  // fabricate parameters the model never produced, so this asserts the honest
-  // contract (fail-open, call preserved, args empty) rather than inventing data.
-  it("keeps a malformed tool call rather than dropping it, without fabricating arguments", () => {
-    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
-    try {
-      const out = O2CC({
-        messages: [
-          { role: "user", content: "go" },
-          { role: "assistant", content: "", tool_calls: [
-            { id: "c1", type: "function", function: { name: "f", arguments: "{bad" } },
-          ] },
-          { role: "tool", tool_call_id: "c1", content: "r" },
-        ],
-      });
-      const asst = out.params.messages.find((m) => m.role === "assistant");
-      const call = asst.content.find((b) => b.type === "tool-call");
-      // The call survives (a dropped call would desynchronise the tool pairing).
-      expect(call, "tool call must not be dropped").toBeTruthy();
-      expect(call.toolName).toBe("f");
-      // Arguments are empty rather than invented.
-      expect(call.input).toEqual({});
-      expect(warning.mock.calls).toEqual([["[commandcode] discarding malformed tool arguments (len=4)"]]);
-    } finally {
-      warning.mockRestore();
-    }
+  it("rejects a malformed tool call instead of substituting an empty argument object", () => {
+    expect(() => O2CC({
+      messages: [
+        { role: "user", content: "go" },
+        { role: "assistant", content: "", tool_calls: [
+          { id: "c1", type: "function", function: { name: "f", arguments: "{bad" } },
+        ] },
+        { role: "tool", tool_call_id: "c1", content: "r" },
+      ],
+    })).toThrow(expect.objectContaining({ code: "unsupported_parameter", param: "messages" }));
   });
-
 
   // FIXED: data-URI images are forwarded as Anthropic-style base64 blocks.
   it("preserves inline image content as a base64 image block", () => {
@@ -146,14 +126,11 @@ describe("OpenAI → CommandCode", () => {
     });
   });
 
-  // Unfetchable/opaque image URLs still degrade to a placeholder rather than
-  // producing an invalid block.
-  it("falls back to a placeholder for non-fetchable image URLs", () => {
-    const out = O2CC({
+  it("refuses non-fetchable images rather than replacing them with prose", () => {
+    expect(() => O2CC({
       messages: [{ role: "user", content: [
         { type: "image_url", image_url: { url: "ftp://example.com/a.png" } },
       ] }],
-    });
-    expect(out.params.messages[0].content).toContainEqual({ type: "text", text: "[image omitted]" });
+    })).toThrow(expect.objectContaining({ code: "unsupported_parameter" }));
   });
 });

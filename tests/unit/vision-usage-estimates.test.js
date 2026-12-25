@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { estimateUsage } from "../../open-sse/utils/usageTracking.js";
+import { estimateInputTokens, estimateUsage } from "../../open-sse/utils/usageTracking.js";
 
 const text = "x".repeat(4096);
 const tiny = "iVBORw0KGgoAAAANSUhEUg==";
@@ -7,6 +7,8 @@ const large = tiny + "QUJD".repeat(16384);
 const image = (data) => ({ type: "image_url", image_url: { url: `data:image/png;base64,${data}` } });
 const cases = [
   ["Chat image URL", data => ({ messages: [{ role: "user", content: [{ type: "text", text }, image(data)] }] })],
+  ["Responses inline audio URL", data => ({ input: [{ role: "user", content: [{ type: "input_text", text }, { type: "input_audio", audio_url: `data:audio/wav;base64,${data}` }] }] })],
+  ["Chat inline video URL", data => ({ messages: [{ role: "user", content: [{ type: "text", text }, { type: "video_url", video_url: `data:video/mp4;base64,${data}` }] }] })],
   ["Claude image tool result", data => ({ messages: [
     { role: "assistant", content: [{ type: "tool_use", id: "capture", name: "capture", input: {} }] },
     { role: "user", content: [{ type: "tool_result", tool_use_id: "capture", content: [{ type: "text", text }, { type: "image", source: { type: "base64", media_type: "image/png", data } }] }] },
@@ -41,6 +43,23 @@ describe("binary media is not prompt text in fallback usage", () => {
     expect(usage.completion_tokens).toBe(2);
     expect(usage.total_tokens).toBe(usage.prompt_tokens + 2);
     expect(JSON.stringify(body)).toBe(original);
+  });
+
+  it("keeps text and tool structural counts including escapes, omitted fields, sparse arrays and Unicode", () => {
+    const words = "A\nB\r\\\t\f\b\0\u001f\"界\u{10437}\ud800x\udfff";
+    const body = {
+      input: [{ role: "user", content: words.repeat(3000) }, { type: "function_call", arguments: JSON.stringify({ key: words }) }],
+      metadata: { [words]: [undefined, NaN, null, 0, -0, 1e-10, true, false, ...Array(3)], field: undefined },
+    };
+    expect(estimateInputTokens(body)).toBe(Math.ceil(JSON.stringify(body).length / 4));
+  });
+
+  it("does not charge shared literal examples twice when only one occurrence is a real attachment", () => {
+    const part = image(large);
+    const request = { tools: [{ examples: [part] }], messages: [{ role: "user", content: [part] }] };
+    const projected = { ...request, messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "" } }] }] };
+    expect(estimateInputTokens(request)).toBe(Math.ceil(JSON.stringify(projected).length / 4));
+    expect(part.image_url.url).toContain(large);
   });
 
   it("still estimates literal base64 prose as text rather than interpreting it as an attachment", () => {

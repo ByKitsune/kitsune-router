@@ -1,10 +1,9 @@
-import open from "open";
 import { OAuthService } from "./oauth.js";
 import { CODEX_CONFIG } from "../constants/oauth.js";
 import { getServerCredentials } from "../config/index.js";
-import { startLocalServer, waitForCallbackParams } from "../utils/server.js";
+import codex from "../providers/codex.js";
 import { generatePKCE } from "../utils/pkce.js";
-import { spinner as createSpinner } from "../utils/ui.js";
+import { spinner as createSpinner, browserLogin, loginFailure } from "../utils/ui.js";
 
 /**
  * Codex (OpenAI) OAuth Service
@@ -76,48 +75,13 @@ export class CodexService extends OAuthService {
     try {
       spinner.text = "Starting local server...";
 
-      // Start local server for callback (use fixed port 1455 like real Codex CLI)
-      const fixedPort = CODEX_CONFIG.fixedPort;
-      let callbackParams = null;
-      const { port, close } = await startLocalServer((params) => {
-        callbackParams = params;
-      }, fixedPort);
-
-      const redirectUri = `http://localhost:${port}/auth/callback`;
-      spinner.succeed(`Local server started on port ${port}`);
-
-      // Generate PKCE
       const { codeVerifier, codeChallenge, state } = generatePKCE();
-
-      // Build authorization URL
-      const authUrl = this.buildCodexAuthUrl(redirectUri, state, codeChallenge);
-
-      console.log("\nOpening browser for OpenAI authentication...");
-      console.log(`If browser doesn't open, visit:\n${authUrl}\n`);
-
-      // Open browser
-      await open(authUrl);
-
-      // Wait for callback
-      spinner.start("Waiting for OpenAI authorization...");
-      try {
-        await waitForCallbackParams(() => callbackParams);
-      } finally {
-        close();
-      }
-
-      if (callbackParams.error) {
-        throw new Error(callbackParams.error_description || callbackParams.error);
-      }
-
-      if (!callbackParams.code) {
-        throw new Error("No authorization code received");
-      }
-
+      const { code, redirectUri } = await browserLogin(spinner, {
+        provider: "codex", state, fixedPort: CODEX_CONFIG.fixedPort, path: CODEX_CONFIG.callbackPath,
+        buildAuthUrl: uri => this.buildCodexAuthUrl(uri, state, codeChallenge),
+      });
       spinner.start("Exchanging code for tokens...");
-
-      // Exchange code for tokens (Codex uses form-urlencoded)
-      const tokens = await this.exchangeCode(callbackParams.code, redirectUri, codeVerifier, "application/x-www-form-urlencoded");
+      const tokens = await codex.exchangeToken(this.config, code, redirectUri, codeVerifier);
 
       spinner.text = "Saving tokens to server...";
 
@@ -127,8 +91,7 @@ export class CodexService extends OAuthService {
       spinner.succeed("Codex connected successfully!");
       return true;
     } catch (error) {
-      spinner.fail(`Failed: ${error.message}`);
-      throw error;
+      throw loginFailure(spinner, error);
     }
   }
 }

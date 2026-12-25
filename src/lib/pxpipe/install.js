@@ -1,126 +1,163 @@
-import fs from "fs";
-import path from "path";
-import { spawn, execSync } from "child_process";
-import { DATA_DIR } from "@/lib/dataDir.mjs";
+import { spawn } from "node:child_process";
+import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { publicFailure, pxpipeError } from "./errors.js";
+import { PXPIPE_DIR, appendLog, checkDirectory, checkRoot, readMetadata, regularFile, scanLog } from "./storage.js";
 
-export const PXPIPE_DIR = path.join(DATA_DIR, "pxpipe");
-export const PXPIPE_PACKAGE = "pxpipe-proxy";
-const PXPIPE_VERSION = "0.18.4";
-const INSTALL_LOG = path.join(PXPIPE_DIR, "install.log");
+const PACKAGE = "pxpipe-proxy";
+const VERSION = "0.18.4";
+const ACTIVE = path.join(PXPIPE_DIR, "active.json");
+const RELEASE = /^release-[A-Za-z0-9]{6}$/;
 const INSTALL_TIMEOUT_MS = 5 * 60 * 1000;
+const LOG_BYTES = 64 * 1024;
+const STARTING = `Installing ${PACKAGE}@${VERSION} with Bun`;
+const READY = `Activated ${PACKAGE}@${VERSION}`;
 
-const IS_WIN = process.platform === "win32";
-const NPM_CMD = IS_WIN ? "npm.cmd" : "npm";
-
-// Same PATH extension trick as headroom/detect.js: packaged/launchd environments
-// often miss the Node bin dirs.
-const EXTRA_BINS = IS_WIN
-  ? [`${process.env.ProgramFiles || ""}\\nodejs`, `${process.env.APPDATA || ""}\\npm`]
-  : ["/usr/local/bin", "/opt/homebrew/bin", `${process.env.HOME || ""}/.local/bin`, "/usr/bin", "/bin"];
-const EXTENDED_PATH = [...EXTRA_BINS, process.env.PATH || ""].filter(Boolean).join(path.delimiter);
-
-let installInFlight = null;
-
-function ensureDir() {
-  if (!fs.existsSync(PXPIPE_DIR)) fs.mkdirSync(PXPIPE_DIR, { recursive: true });
-}
-
-export function packageRoot() {
-  return path.join(PXPIPE_DIR, "node_modules", PXPIPE_PACKAGE);
-}
-
-export function libraryEntry() {
-  return path.join(packageRoot(), "dist", "core", "library.js");
-}
-
-export function findNpm() {
+async function activeRelease(repair = false) {
   try {
-    const out = execSync(`${IS_WIN ? "where" : "which"} npm`, {
-      stdio: ["ignore", "pipe", "ignore"],
-      windowsHide: true,
-      env: { ...process.env, PATH: EXTENDED_PATH },
-    }).toString().trim();
-    return out ? out.split(/\r?\n/)[0].trim() : null;
-  } catch {
+    const { directory, previous } = await readMetadata(ACTIVE, 512);
+    if (typeof directory !== "string" || !RELEASE.test(directory)) throw pxpipeError("INVALID_PACKAGE");
+    return { directory, previous: typeof previous === "string" && RELEASE.test(previous) ? previous : null };
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    if (!repair) throw error;
+    // A corrupt regular marker is repairable. Never replace a link or device.
+    await regularFile(ACTIVE);
     return null;
   }
 }
 
-// { installed, version, path } — installed means the library entry exists on disk.
-export function getInstallInfo() {
-  try {
-    const pkgJson = path.join(packageRoot(), "package.json");
-    if (!fs.existsSync(pkgJson) || !fs.existsSync(libraryEntry())) {
-      return { installed: false, version: null, path: null };
+async function inspectLibrary(directory) {
+  let parent = PXPIPE_DIR;
+  const parts = ["node_modules", PACKAGE, "dist", "core"];
+  if (directory) parts.unshift(directory);
+  for (const part of parts) {
+    parent = path.join(parent, part);
+    await checkDirectory(parent);
+    if (part === PACKAGE) {
+      const pkg = await readMetadata(path.join(parent, "package.json"), 64 * 1024);
+      if (pkg.name !== PACKAGE || pkg.version !== VERSION) throw pxpipeError("INVALID_PACKAGE");
     }
-    const pkg = JSON.parse(fs.readFileSync(pkgJson, "utf8"));
-    return { installed: true, version: pkg.version || null, path: packageRoot() };
-  } catch {
-    return { installed: false, version: null, path: null };
   }
+  const entry = path.join(parent, "library.js");
+  const info = await regularFile(entry);
+  if (!info.size) throw pxpipeError("INVALID_PACKAGE");
+  const key = [directory, info.dev, info.ino, info.size, info.mtimeMs, info.ctimeMs].join(":");
+  return { installed: true, version: VERSION, entry, key };
 }
 
-export function isInstalling() {
-  return installInFlight !== null;
-}
-
-// Install (or repair by reinstalling) pxpipe-proxy into DATA_DIR/pxpipe.
-// Serialized: concurrent calls await the same run.
-export function installPxpipe() {
-  if (installInFlight) return installInFlight;
-  installInFlight = runInstall().finally(() => { installInFlight = null; });
-  return installInFlight;
-}
-
-async function runInstall() {
-  const npm = findNpm();
-  if (!npm) {
-    const err = new Error("npm not found on PATH — Node.js/npm is required to install PXPIPE");
-    err.code = "NPM_NOT_FOUND";
-    throw err;
-  }
-
-  ensureDir();
-  const pkgJson = path.join(PXPIPE_DIR, "package.json");
-  if (!fs.existsSync(pkgJson)) {
-    fs.writeFileSync(pkgJson, JSON.stringify({ name: "kitsune-router-pxpipe-host", private: true }, null, 2));
-  }
-
-  const outFd = fs.openSync(INSTALL_LOG, "a");
-  const packageSpec = `${PXPIPE_PACKAGE}@${PXPIPE_VERSION}`;
-  fs.writeSync(outFd, `\n[${new Date().toISOString()}] npm install ${packageSpec}\n`);
-
-  await new Promise((resolve, reject) => {
-    const child = spawn(npm, ["install", packageSpec, "--save-exact", "--ignore-scripts", "--no-audit", "--no-fund", "--omit=dev"], {
-      cwd: PXPIPE_DIR,
-      stdio: ["ignore", outFd, outFd],
-      windowsHide: true,
-      env: { ...process.env, PATH: EXTENDED_PATH },
-    });
-    const timer = setTimeout(() => {
-      child.kill("SIGKILL");
-      reject(new Error("npm install timed out after 5 minutes — see install.log"));
-    }, INSTALL_TIMEOUT_MS);
-    child.once("error", (e) => { clearTimeout(timer); reject(e); });
-    child.once("exit", (code) => {
-      clearTimeout(timer);
-      if (code === 0) resolve();
-      else reject(new Error(`npm install exited with code ${code} — see install.log`));
-    });
-  }).finally(() => fs.closeSync(outFd));
-
-  const info = getInstallInfo();
-  if (!info.installed) throw new Error("install finished but package is missing — see install.log");
-  if (info.version !== PXPIPE_VERSION) throw new Error(`PXPIPE install did not produce version ${PXPIPE_VERSION} — see install.log`);
-  return info;
-}
-
-export function getInstallLogTail(maxLines = 200) {
+export async function getInstallInfo() {
   try {
-    if (!fs.existsSync(INSTALL_LOG)) return "";
-    const lines = fs.readFileSync(INSTALL_LOG, "utf8").split(/\r?\n/).filter(Boolean);
-    return lines.slice(-maxLines).join("\n");
+    await checkRoot();
+    const active = await activeRelease();
+    // Before managed releases, npm installed directly into pxpipe/node_modules.
+    return await inspectLibrary(active?.directory);
   } catch {
-    return "";
+    return { installed: false, version: null };
+  }
+}
+
+function installLog(message) {
+  return appendLog("install.log", `[${new Date().toISOString()}] ${message}\n`, LOG_BYTES);
+}
+
+export async function getInstallLogTail() {
+  const lines = [];
+  await scanLog("install.log", LOG_BYTES, line => {
+    // Legacy installers wrote raw subprocess output. Retain only our own
+    // timestamped fixed messages, never arbitrary fragments of an old log.
+    const match = /^\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z\] (.+)$/.exec(line);
+    if (!match) return;
+    const message = match[1];
+    if (message === STARTING || message === READY) lines.push(line);
+    else if (message.startsWith("Failed: ")) {
+      const code = message.slice(8);
+      const failure = publicFailure({ code });
+      if (code === failure.code) lines.push(`${line.slice(0, 27)}${failure.error}`);
+    }
+  });
+  return lines.slice(-200).join("\n");
+}
+
+function runBun(cwd, home, signal) {
+  if (!process.versions.bun || !path.isAbsolute(process.execPath)) throw pxpipeError("SPAWN_FAILED");
+  const env = { HOME: home, USERPROFILE: home, TMPDIR: home, TMP: home, TEMP: home, BUN_INSTALL_CACHE_DIR: path.join(home, "cache") };
+  if (process.platform === "win32") env.SystemRoot = process.env.SystemRoot;
+  return new Promise((resolve, reject) => {
+    let child;
+    try {
+      // A fresh project and home exclude old lockfiles, workspaces, user
+      // registry credentials and preload hooks. Never run a shell or PATH shim.
+      child = spawn(process.execPath, ["--no-env-file", "install", "--production", "--ignore-scripts",
+        "--linker=hoisted", "--backend=copyfile", "--registry=https://registry.npmjs.org"], {
+        cwd, env, stdio: "ignore", windowsHide: true, shell: false,
+      });
+    } catch {
+      reject(pxpipeError("SPAWN_FAILED"));
+      return;
+    }
+    let settled = false;
+    const done = error => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal.removeEventListener("abort", stop);
+      if (error) reject(pxpipeError(error));
+      else resolve();
+    };
+    const terminate = code => {
+      // Cancellation owns the outcome even if kill races error/exit or the
+      // child cannot be signalled. This stage can never become active.
+      done(code);
+      try { child.kill("SIGKILL"); } catch { /* already reported as failed */ }
+    };
+    const stop = () => terminate("CHANGED");
+    const timer = setTimeout(() => terminate("INSTALL_TIMEOUT"), INSTALL_TIMEOUT_MS);
+    signal.addEventListener("abort", stop, { once: true });
+    child.once("error", () => done("SPAWN_FAILED"));
+    child.once("exit", (code, killedBy) => done(killedBy ? "INSTALL_SIGNAL" : code === 0 ? null : "INSTALL_FAILED"));
+  });
+}
+
+// Never modify a live dependency tree. Each verified release gets its own
+// import path (including transitive modules); a single rename publishes it.
+export async function installPxpipe(signal, verify) {
+  let stage;
+  try {
+    await installLog(STARTING);
+    const current = await activeRelease(true);
+    stage = await mkdtemp(path.join(PXPIPE_DIR, "release-"));
+    const directory = path.basename(stage);
+    const home = path.join(stage, ".home");
+    await mkdir(home, { mode: 0o700 });
+    const manifest = { name: "kitsune-router-pxpipe-host", private: true, dependencies: { [PACKAGE]: VERSION } };
+    await writeFile(path.join(stage, "package.json"), JSON.stringify(manifest), { flag: "wx", mode: 0o600 });
+    signal.throwIfAborted();
+    await runBun(stage, home, signal);
+    await rm(home, { recursive: true, force: true });
+    signal.throwIfAborted();
+    const info = await inspectLibrary(directory).catch(() => { throw pxpipeError("INVALID_PACKAGE"); });
+    const checked = await verify(info);
+    await checkRoot();
+    if ((await inspectLibrary(directory)).key !== info.key || (await activeRelease(true))?.directory !== current?.directory) {
+      throw pxpipeError("CHANGED");
+    }
+    const marker = path.join(stage, "active.json");
+    await writeFile(marker, JSON.stringify({ directory, previous: current?.directory }), { flag: "wx", mode: 0o600 });
+    signal.throwIfAborted();
+    await rename(marker, ACTIVE);
+    stage = null;
+    await installLog(READY).catch(() => {});
+    // Keep the previous release for consumers finishing an in-flight request.
+    if (current?.previous && current.previous !== current.directory && current.previous !== directory) {
+      await rm(path.join(PXPIPE_DIR, current.previous), { recursive: true, force: true }).catch(() => {});
+    }
+    return checked;
+  } catch (error) {
+    if (stage) await rm(stage, { recursive: true, force: true }).catch(() => {});
+    const { code } = publicFailure(error);
+    const failure = code === "UNAVAILABLE" ? "STORAGE_FAILED" : code;
+    await installLog(`Failed: ${failure}`).catch(() => {});
+    throw pxpipeError(failure);
   }
 }

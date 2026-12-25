@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import http from "node:http";
 
+vi.mock("@/dashboardGuard", () => ({ hasValidCliToken: async () => true }));
 vi.mock("@/lib/localDb", () => ({ getApiKeys: async () => [{ key: "synthetic-key", isActive: true }] }));
 vi.mock("@/shared/utils/machineId", () => ({ getConsistentMachineId: async () => "synthetic-cli-token" }));
 import { POST } from "../../src/app/api/models/test/route.js";

@@ -40,7 +40,7 @@ vi.mock("../../open-sse/utils/requestLogger.js", () => ({ createRequestLogger: a
   logClientRawRequest: vi.fn(), logRawRequest: vi.fn(), logTargetRequest: vi.fn(),
   logProviderResponse: vi.fn(), logConvertedResponse: vi.fn(), logError: vi.fn(),
 }) }));
-vi.mock("../../open-sse/services/projectId.js", () => ({ getProjectIdForConnection: io.project, verifyGoogleAccess: io.project, blockGoogleAccess: vi.fn() }));
+vi.mock("../../open-sse/services/projectId.js", () => ({ getProjectIdForConnection: io.project, verifyGoogleAccess: io.project, blockGoogleAccess: vi.fn(), clearGoogleModelBackoff: vi.fn() }));
 vi.mock("@/sse/services/tokenRefresh.js", () => ({ checkAndRefreshToken: io.proactive, updateProviderCredentials: io.persist }));
 vi.mock("../../open-sse/executors/index.js", async () => {
   const { BaseExecutor } = await import("../../open-sse/executors/base.js");
@@ -302,10 +302,14 @@ describe("public Chat routing failures are terminal across executor/account/comb
     expect(io.project.mock.calls[0][0].proxyOptions).toBe(selected);
     expect(io.calls).toEqual([]); expect(wire).toEqual([]);
   });
-  it.each([401, 429, 503])("honors HTTP %i no-retry through refresh, account and combo routing", async status => {
+  it.each([
+    [401, "false"], [429, "false"], [503, "false"], [503, "TRUE, FaLSe"],
+    [401, null, { retryable: false }], [503, null, { error: { retryable: false } }],
+    [503, null, { response: { error: { should_retry: false } } }],
+  ])("honors HTTP %i no-retry through refresh, account and combo routing (%s %j)", async (status, hint, flags) => {
     respond = (_req, res) => {
-      res.writeHead(status, { "Content-Type": "application/json", "x-should-retry": "false" });
-      res.end(JSON.stringify({ error: { message: "Request was refused" } }));
+      res.writeHead(status, { "Content-Type": "application/json", ...(hint && { "x-should-retry": hint }) });
+      res.end(JSON.stringify({ message: "Request was refused", ...flags }));
     };
     const response = await chatRoute(request());
     expect(response.status).toBe(status);
@@ -363,6 +367,8 @@ describe("public Chat routing failures are terminal across executor/account/comb
       expect(response.headers.get("x-kitsune-router-attempts")).toBe("3");
       expect(response.headers.get("x-kitsune-router-provider")).toBe("openai");
       expect(response.headers.get("x-kitsune-router-model")).toBe("gpt-4.1");
+      expect(Number(response.headers.get("x-kitsune-router-context-window"))).toBeGreaterThan(0);
+      expect(response.headers.get("access-control-expose-headers")).toContain("x-kitsune-router-context-window");
       expect(response.headers.get("x-request-id")).toBeTruthy();
       expect(wire).toHaveLength(3);
     } finally { gate.resolve(); }
@@ -416,8 +422,9 @@ describe("Chat refresh cleanup and diagnostics", () => {
     respond = (_request, res) => { res.writeHead(403); res.end(responseBody); };
     const result = await handleChatCore(coreOptions({ credentials, log: { errorLine } }));
     expect(result.status).toBe(403);
-    expect(io.refresh).toHaveBeenCalledOnce();
-    expect(wire).toHaveLength(2);
+    expect(io.refresh).toHaveBeenCalledTimes(managed ? 0 : 1);
+    expect(wire).toHaveLength(managed ? 1 : 2);
+    if (managed) expect(result.response.headers.get("x-should-retry")).toBe("false");
     expect(errorLine).toHaveBeenCalledOnce();
     const logged = errorLine.mock.calls[0][2];
     expect(logged.includes("no local rejection marker")).toBe(needsHint);

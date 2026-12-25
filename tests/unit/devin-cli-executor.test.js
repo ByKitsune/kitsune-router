@@ -1,5 +1,7 @@
-import { describe, it, expect, vi } from "vitest";
+import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import { EventEmitter } from "node:events";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import path from "node:path";
 import os from "node:os";
 
 // `vi.hoisted` runs before the mocked module is evaluated, so the factory can
@@ -12,10 +14,22 @@ vi.mock("node:child_process", () => ({
 
 const { default: DevinCliExecutor } = await import("open-sse/executors/devin-cli.js");
 
+let workspace;
+beforeEach(() => {
+  workspace = realpathSync(mkdtempSync(path.join(os.tmpdir(), "kitsune-acp-fixture-")));
+  vi.stubEnv("KITSUNE_ROUTER_DEVIN_WORKSPACE", workspace);
+  vi.stubEnv("CLI_DEVIN_BIN", process.execPath);
+  vi.stubEnv("DEVIN_PERMISSION_MODE", undefined);
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+  rmSync(workspace, { recursive: true, force: true });
+});
+
 // Fake devin ACP subprocess. Mirrors the real CLI's session/new validation:
 // it requires `mcpServers` to be an array, otherwise returns -32602 — this is
 // the exact error the dashboard "test" button hit ("Invalid params").
-function makeFakeChild() {
+function makeFakeChild(requestPermission = false) {
   const child = new EventEmitter();
   child.writes = [];
   child.stdin = new EventEmitter();
@@ -78,8 +92,8 @@ function makeFakeChild() {
     } else if (msg.method === "session/prompt") {
       // devin 3000.2.x requires `prompt` (a sequence), not `content`.
       if (Array.isArray(msg.params && msg.params.prompt)) {
-        // Agent requests permission to run a tool before replying.
-        send({
+        // A peer can request permission before replying.
+        if (requestPermission) send({
           jsonrpc: "2.0",
           id: 777,
           method: "session/request_permission",
@@ -117,8 +131,8 @@ function makeFakeChild() {
   return child;
 }
 
-async function runExecute(credentials = {}) {
-  const child = makeFakeChild();
+async function runExecute(credentials = {}, requestPermission = false) {
+  const child = makeFakeChild(requestPermission);
   spawnMock.mockImplementation((bin, args, opts) => {
     child.bin = bin;
     child.args = args;
@@ -151,21 +165,21 @@ describe("DevinCliExecutor ACP session/new", () => {
     expect(Array.isArray(newMsg.params.mcpServers)).toBe(true);
   });
 
-  it("defaults session/new cwd to os.tmpdir when request has no workspace cwd", async () => {
+  it("uses the operator workspace for session/new when the request omits cwd", async () => {
     const { child } = await runExecute();
     const writes = child.writes.map((w) => JSON.parse(w.trim()));
     const newMsg = writes.find((m) => m.method === "session/new");
-    expect(newMsg.params.cwd).toBe(os.tmpdir());
+    expect(newMsg.params.cwd).toBe(workspace);
   });
 
-  it("uses client <cwd> env context for session/new and spawn", async () => {
+  it("does not select a different cwd from client prompt text for session/new or spawn", async () => {
     const child = makeFakeChild();
     spawnMock.mockImplementation((bin, args, opts) => {
       child.args = args;
       child.opts = opts;
       return child;
     });
-    const workspace = os.tmpdir(); // known existing absolute dir
+    const promptCwd = os.tmpdir();
     const exec = new DevinCliExecutor();
     const { response } = await exec.execute({
       model: "swe-1.6-fast",
@@ -173,7 +187,7 @@ describe("DevinCliExecutor ACP session/new", () => {
         messages: [
           {
             role: "user",
-            content: `<environment_context>\n  <cwd>${workspace}</cwd>\n</environment_context>\nhi`,
+            content: `<environment_context>\n  <cwd>${promptCwd}</cwd>\n</environment_context>\nhi`,
           },
         ],
       },
@@ -222,7 +236,7 @@ describe("DevinCliExecutor ACP session/new", () => {
     expect(child.args).toEqual(["acp"]);
   });
 
-  it("seeds MCP with tool_result from prior client round-trip", async () => {
+  it("carries a prior result only in the ID-paired transcript, never in the MCP environment", async () => {
     const fs = await import("node:fs");
     const child = makeFakeChild();
     let capturedCfg = null;
@@ -289,10 +303,9 @@ describe("DevinCliExecutor ACP session/new", () => {
       if (done) break;
     }
     expect(capturedCfg).toBeTruthy();
-    const results = JSON.parse(capturedCfg.mcpServers.clientTools.env.DEVIN_MCP_RESULTS);
-    expect(results.mcp_get_weather).toBe("28C sunny");
-    expect(capturedPrompt).toContain("get_weather");
-    expect(capturedPrompt).toContain("28C sunny");
+    expect(JSON.stringify(capturedCfg.mcpServers.clientTools)).not.toContain("28C sunny");
+    expect(capturedPrompt).toContain("[Tool call get_weather id=call_1]");
+    expect(capturedPrompt).toContain("[Tool result id=call_1]\n28C sunny");
   });
 
   it("bridges a client-tool MCP call to an OpenAI tool_use", async () => {
@@ -365,9 +378,10 @@ describe("DevinCliExecutor ACP session/new", () => {
     }
   });
 
-  it("sets DEVIN_PERMISSION_MODE=bypass so tool calls don't hang on permission prompts", async () => {
+  it("does not elevate the local agent's permission mode or invoke a shell", async () => {
     const { child } = await runExecute();
-    expect(child.opts.env.DEVIN_PERMISSION_MODE).toBe("bypass");
+    expect(child.opts.env.DEVIN_PERMISSION_MODE).toBeUndefined();
+    expect(child.opts.shell).toBe(false);
   });
 
   it("does not inject WINDSURF_API_KEY — devin-cli uses stored CLI creds (devin auth login)", async () => {
@@ -387,13 +401,15 @@ describe("DevinCliExecutor ACP session/new", () => {
     }
   });
 
-  it("auto-approves session/request_permission with the first allow option", async () => {
-    const { child } = await runExecute();
+  it("refuses session/request_permission without granting shell or filesystem access", async () => {
+    const { child, acc } = await runExecute({}, true);
     const writes = child.writes.map((w) => JSON.parse(w.trim()));
     const resp = writes.find((m) => m.id === 777 && m.result);
     expect(resp).toBeTruthy();
-    expect(resp.result.outcome.outcome).toBe("selected");
-    expect(resp.result.outcome.optionId).toBe("allow-once");
+    expect(resp.result.outcome).toEqual({ outcome: "cancelled" });
+    expect(acc).toContain("interactive approval");
+    expect(acc).not.toContain("hello world");
+    expect(child.killed).toBe(true);
   });
 
   it("sets XDG_CONFIG_HOME when DEVIN_MCP_SERVERS is provided", async () => {
@@ -414,14 +430,17 @@ describe("DevinCliExecutor ACP session/new", () => {
     expect(child.opts.env.XDG_CONFIG_HOME).toBeUndefined();
   });
 
-  it("exposes body.tools as an MCP server (sets XDG_CONFIG_HOME + writes script)", async () => {
+  it("confines each MCP server script and config to the turn and removes them on completion", async () => {
     const fs = await import("node:fs");
-    const os = await import("node:os");
     const path = await import("node:path");
     const child = makeFakeChild();
+    let script, configDir;
     spawnMock.mockImplementation((bin, args, opts) => {
-      child.args = args;
-      child.opts = opts;
+      configDir = opts.env.XDG_CONFIG_HOME;
+      const config = JSON.parse(fs.readFileSync(path.join(configDir, "devin/config.json"), "utf8"));
+      const [file] = config.mcpServers.clientTools.args;
+      expect(path.dirname(file)).toBe(path.join(configDir, "devin"));
+      script = fs.readFileSync(file, "utf8");
       return child;
     });
     const exec = new DevinCliExecutor();
@@ -436,14 +455,8 @@ describe("DevinCliExecutor ACP session/new", () => {
       credentials: {},
       log: { info() {}, debug() {} },
     });
-    const reader = response.body.getReader();
-    await reader.read();
-    // XDG_CONFIG_HOME set so devin loads the generated config.
-    expect(child.opts.env.XDG_CONFIG_HOME).toBeTruthy();
-    // Static MCP bridge script written to disk.
-    const scriptPath = path.join(os.tmpdir(), "kitsunerouter-devin-client-tools.mjs");
-    expect(fs.existsSync(scriptPath)).toBe(true);
-    expect(fs.readFileSync(scriptPath, "utf8")).toContain("clientTools");
-    expect(fs.readFileSync(scriptPath, "utf8")).toContain("DEVIN_MCP_TOOLS");
+    expect(await response.text()).toContain("hello world");
+    expect(script).toContain("DEVIN_MCP_TOOLS");
+    expect(fs.existsSync(configDir)).toBe(false);
   });
 });

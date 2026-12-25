@@ -100,7 +100,8 @@ describe("Firecrawl v2 native scrape contract", () => {
   it("does not return empty success for the API's success:false envelope", async () => {
     pinnedFetch.mockResolvedValueOnce(Response.json({ success: false, error: "Synthetic scrape failed", data: { markdown: "discarded partial content" } }));
     const result = await invoke();
-    expect(result).toMatchObject({ success: false, status: 502, error: "Synthetic scrape failed" });
+    expect(result).toMatchObject({ success: false, status: 502, localFailure: true, errorScope: "request" });
+    expect(result.error).not.toContain("Synthetic scrape failed");
     expect(result.data).toBeUndefined();
     expect(pinnedFetch).toHaveBeenCalledOnce();
   });

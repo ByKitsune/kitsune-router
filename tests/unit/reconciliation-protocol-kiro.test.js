@@ -73,7 +73,7 @@ describe("Kiro public image codec", () => {
     if (failure === "non-image body") network.image.mockImplementation(async () => new Response("not an image"));
     const result = await dispatch({ messages: [{ role: "user", content: [image()] }] });
     expect(result.response.status).toBe(400);
-    expect((await result.response.json()).error).toMatchObject({ code: "unsupported_parameter", param: "messages.0.content.0.image_url" });
+    expect((await result.response.json()).error).toMatchObject({ code: "image_prefetch_failed", param: "messages.0.content.0.image_url" });
     expect(network.inference).not.toHaveBeenCalled();
   });
 

@@ -13,13 +13,19 @@ const babel = require("next/dist/compiled/babel/core");
 const prefix = "../../src/app/(dashboard)/dashboard/cli-tools/components/";
 const codexConfig = require("../../src/app/(dashboard)/dashboard/cli-tools/components/codexConfig.js");
 
-function fixture(relative) {
+function compile(relative) {
   const filename = fileURLToPath(new URL(relative, import.meta.url));
   const code = babel.transformSync(readFileSync(filename, "utf8"), {
     filename, babelrc: false, configFile: false,
     presets: [[require("next/dist/compiled/babel/preset-react"), { runtime: "automatic" }]],
     plugins: [require("next/dist/compiled/babel/plugin-transform-modules-commonjs")],
   }).code;
+  return new vm.Script(code, { filename });
+}
+
+const localSettingsHook = compile(prefix + "useLocalClientSettings.js");
+
+function fixture(relative) {
   const state = [];
   let cursor = 0;
   let dirty = false;
@@ -50,18 +56,25 @@ function fixture(relative) {
       if (id === "next/image") return { __esModule: true, default: "Image" };
       if (id === "./codexConfig") return codexConfig;
       if (id === "@/shared/utils/codewhaleConfig.js") return { buildCodewhaleProfile };
+
+      if (id === "@/lib/cliTools/keySyntax.js") return require("../../src/lib/cliTools/keySyntax.js");
       if (id === "open-sse/config/googleOAuth.js") return require("../../open-sse/config/googleOAuth.js");
       if (id === "open-sse/utils/providerNodeUrl.js") return require("../../open-sse/utils/providerNodeUrl.js");
       if (["./BaseUrlSelect", "./ApiKeySelect"].includes(id)) return { __esModule: true, default: id.slice(2) };
       if (id === "./cliEndpointMatch") return { matchKnownEndpoint: () => null };
       if (id === "./cliEndpointPresets") return { rememberEndpoint() {} };
+      if (id === "./useLocalClientSettings.js") {
+        const hookModule = { exports: {} };
+        localSettingsHook.runInNewContext({ ...sandbox, module: hookModule, exports: hookModule.exports });
+        return hookModule.exports;
+      }
       if (id === "open-sse/utils/modelMarkers.js") return { stripModelContextMarker: (value) => ({ model: value.replace(/\[1m\]/g, "") }) };
       if (id === "@/shared/hooks/useCopyToClipboard") return { useCopyToClipboard: () => ({ copied: false, copy() {} }) };
       if (id === "prop-types") return require(id);
       throw new Error(`Unexpected fixture import ${id}`);
     },
   };
-  vm.runInNewContext(code, sandbox, { filename });
+  compile(relative).runInNewContext(sandbox);
   const component = fixtureModule.exports.default;
   return {
     render(props) {

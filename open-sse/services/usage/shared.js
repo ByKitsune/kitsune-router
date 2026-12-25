@@ -13,7 +13,7 @@ export const U = (id) => PROVIDERS[id]?.usage || {};
 
 // A complete JSON prefix is not evidence of quota if the transfer was partial.
 // Fetch returns decoded bytes, so only compare lengths for identity encoding.
-export async function readQuotaJson(response, signal, maxBytes) {
+export async function readQuotaJson(response, signal, maxBytes, { allowArray = false } = {}) {
   if (response.status === 206 || response.headers.has("content-range")) {
     discardAccountResponse(response);
     throw new Error("Partial quota response");
@@ -22,17 +22,18 @@ export async function readQuotaJson(response, signal, maxBytes) {
   signal.throwIfAborted();
   const encoding = response.headers.get("content-encoding");
   const length = response.headers.get("content-length");
-  if ((!encoding || encoding.toLowerCase() === "identity") && length !== null && Number(length) !== bytes.length) {
+  if ((!encoding || encoding.toLowerCase() === "identity") && length !== null
+    && (!/^\d+$/.test(length) || Number(length) !== bytes.length)) {
     throw new Error("Incomplete quota response");
   }
   const data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-  if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Invalid quota response");
+  if (!data || typeof data !== "object" || (!allowArray && Array.isArray(data))) throw new Error("Invalid quota response");
   return data;
 }
 
-// Only the Claude OAuth probe inspects structured denials, under its smaller
-// diagnostic limit. Never expose a rejected response as a successful counter.
-export async function fetchQuotaJson(url, { headers, signal, authErrorMaxBytes }, proxyOptions) {
+// Claude and Codex inspect structured denials under a smaller diagnostic
+// limit. Never expose a rejected response as a successful counter.
+export async function fetchQuotaJson(url, { headers, signal, authErrorMaxBytes, includeRetryAfter }, proxyOptions) {
   signal.throwIfAborted();
   let response;
   try {
@@ -44,6 +45,7 @@ export async function fetchQuotaJson(url, { headers, signal, authErrorMaxBytes }
       }
       discardAccountResponse(response);
       signal.throwIfAborted();
+      if (status === 429 && includeRetryAfter) return { status, retryAfter: response.headers.get("retry-after") };
       return { status };
     }
     return { status, data: await readQuotaJson(response, signal, UPSTREAM_QUOTA_MAX_RESPONSE_BYTES) };
@@ -95,14 +97,6 @@ export function toFiniteNumber(value, fallback = 0) {
     if (Number.isFinite(parsed)) return parsed;
   }
   return fallback;
-}
-
-export function normalizeCloudCodeProjectId(project) {
-  if (typeof project === "string") return project.trim() || null;
-  if (project && typeof project === "object" && typeof project.id === "string") {
-    return project.id.trim() || null;
-  }
-  return null;
 }
 
 export async function fetchWithTimeout(url, opts, ms = 10000, proxyOptions = null) {

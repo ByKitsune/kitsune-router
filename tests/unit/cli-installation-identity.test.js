@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
+import { readFileSync } from "node:fs";
+import vm from "node:vm";
 import { mkdtemp, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -36,6 +38,35 @@ function startPeer() {
   });
   return { ready, closed, begin: () => child.send("begin") };
 }
+
+it("queries Windows REG directly without a console and preserves the historical machine hash and persisted ID", () => {
+  const commands = [];
+  const fixture = { exports: {} };
+  vm.runInNewContext(readFileSync(helper, "utf8"), {
+    module: fixture,
+    process: { platform: "win32", arch: "x64", env: { SystemRoot: "C:\\Fixture Windows" } },
+    require(name) {
+      if (name === "node:child_process") return {
+        execFileSync(exe, args, options) {
+          commands.push({ exe, args, options });
+          return "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Cryptography\r\n    MachineGuid    REG_SZ    TEST-ABCD-1234\r\n";
+        },
+      };
+      if (["node:crypto", "node:path", "node:fs"].includes(name)) return require(name);
+      throw new Error("No OS machine identity access in this test");
+    },
+  });
+  const expected = createHash("sha256").update("test-abcd-1234").digest("hex");
+  expect(fixture.exports.createInstallationIdentity(directory).getRawMachineId()).toBe(expected);
+  expect(fixture.exports.createInstallationIdentity(directory).getRawMachineId()).toBe(expected);
+  expect(commands).toHaveLength(1);
+  expect(commands[0]).toMatchObject({
+    exe: "C:\\Fixture Windows\\System32\\REG.exe",
+    args: ["QUERY", "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid"],
+    options: { windowsHide: true, stdio: ["ignore", "pipe", "ignore"] },
+  });
+  expect(commands[0].options.shell).toBeUndefined();
+});
 
 it("publishes one machine identity and CLI token across simultaneous fresh processes", async () => {
   const peers = Array.from({ length: 6 }, startPeer);

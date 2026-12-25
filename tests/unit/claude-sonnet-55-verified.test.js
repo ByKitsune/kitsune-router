@@ -46,7 +46,7 @@ describe("Sonnet 5.5 request restrictions", () => {
     const request = nativeBody({
       thinking: { type: "disabled" },
       output_config: { effort, format: { type: "json_schema", schema: { type: "object" } } },
-      tool_choice: { type: "tool", name: "run", disable_parallel_tool_use: true },
+      tool_choice: { type: "auto", disable_parallel_tool_use: true },
     });
     const original = structuredClone(request);
     const out = translateRequest(FORMATS.CLAUDE, FORMATS.CLAUDE, model, { ...request }, true, null, "claude");
@@ -56,7 +56,7 @@ describe("Sonnet 5.5 request restrictions", () => {
     expect(request).toEqual(original);
   });
 
-  it.each(["required", { type: "function", function: { name: "run" } }])("normalizes OpenAI off intent and forced choice %j", (toolChoice) => {
+  it.each(["required", { type: "function", function: { name: "run" } }])("refuses forced choice %j without weakening it to auto", (toolChoice) => {
     const request = {
       model,
       reasoning_effort: "none",
@@ -65,16 +65,18 @@ describe("Sonnet 5.5 request restrictions", () => {
       messages: [{ role: "user", content: "Use the run tool." }],
     };
     const original = structuredClone(request);
-    const out = translateRequest(FORMATS.OPENAI, FORMATS.CLAUDE, model, { ...request }, true, null, "claude");
+    expect(() => translateRequest(FORMATS.OPENAI, FORMATS.CLAUDE, model, request, true, null, "claude"))
+      .toThrow(expect.objectContaining({ code: "unsupported_parameter", param: "tool_choice" }));
+    expect(request).toEqual(original);
+    const out = translateRequest(FORMATS.OPENAI, FORMATS.CLAUDE, model, { ...request, tool_choice: "auto" }, true, null, "claude");
     expect(out.thinking).toEqual({ type: "between_tools" });
     expect(out.tool_choice).toEqual({ type: "auto" });
-    expect(request).toEqual(original);
   });
 
   it.each(["disabled", "between_tools"])("applies the same guards on native passthrough type %s", (type) => {
     const request = nativeBody({
       thinking: { type }, output_config: { effort: "max" },
-      tool_choice: { type: "any", disable_parallel_tool_use: false },
+      tool_choice: { type: "auto", disable_parallel_tool_use: false },
     });
     const original = structuredClone(request);
     const out = normalizeClaudePassthrough({ ...request }, model);
@@ -85,7 +87,13 @@ describe("Sonnet 5.5 request restrictions", () => {
   });
 
   it.each(["claude-sonnet-5-5", "claude-sonnet-5.5", "anthropic/claude-sonnet-5-5-thinking", "claude-sonnet-5-5-20260930"])("guards final provider off bodies for %s", (id) => {
-    const out = prepareClaudeRequest(nativeBody({ model: id, thinking: { type: "disabled" }, output_config: { effort: "max" }, tool_choice: { type: "any" } }), "claude");
+    for (const tool_choice of [{ type: "any" }, { type: "tool", name: "run" }]) {
+      for (const convert of [body => normalizeClaudePassthrough(body, id), body => prepareClaudeRequest(body, "claude")]) {
+        expect(() => convert(nativeBody({ model: id, tool_choice })))
+          .toThrow(expect.objectContaining({ code: "unsupported_parameter", param: "tool_choice" }));
+      }
+    }
+    const out = prepareClaudeRequest(nativeBody({ model: id, thinking: { type: "disabled" }, output_config: { effort: "max" }, tool_choice: { type: "auto" } }), "claude");
     expect(out.thinking).toEqual({ type: "between_tools" });
     expect(out.output_config.effort).toBe("high");
     expect(out.tool_choice).toEqual({ type: "auto" });

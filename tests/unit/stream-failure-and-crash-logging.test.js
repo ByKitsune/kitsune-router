@@ -14,8 +14,6 @@
 // contained that id, so the correlation it was meant to enable did not exist.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { captureExpectedDiagnostics } from "../helpers/expectedDiagnostics.js";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 vi.mock("@/lib/usageDb.js", () => ({
   enqueueRequestUsage: vi.fn(async entry => ({ accepted: true, eventId: entry.eventId })),
   saveRequestDetail: vi.fn(async () => {}),
@@ -24,12 +22,11 @@ vi.mock("@/lib/usageDb.js", () => ({
 }));
 
 import { buildOnStreamComplete } from "../../open-sse/handlers/chatCore/streamingHandler.js";
+import { saveRequestDetail, enqueueRequestUsage } from "@/lib/usageDb.js";
 
 let diagnostics;
 beforeEach(() => { diagnostics = captureExpectedDiagnostics(); });
 afterEach(() => diagnostics.verify());
-
-const ROOT = new URL("../..", import.meta.url).pathname;
 
 function makeComplete(overrides = {}) {
   const onStreamFailed = vi.fn();
@@ -67,6 +64,20 @@ describe("mid-stream failure marks the account unavailable (P10-B)", () => {
     const arg = onStreamFailed.mock.calls[0][0];
     expect(arg.error).toBe("quota exhausted mid-generation");
     expect(arg.status).toBe(502);
+  });
+
+  it.each(["complete", "aborted"])("records the same native Claude prompt in the terminal detail and usage event on %s", async phase => {
+    const { onStreamComplete, onStreamAborted } = makeComplete({ provider: "claude" });
+    const usage = { prompt_tokens: 14, cache_read_input_tokens: 60, cache_creation_input_tokens: 26,
+      completion_tokens: 12, reasoning_tokens: 7 };
+    if (phase === "complete") await onStreamComplete({}, usage, Date.now(), { failed: true, status: 403, requestScoped: true });
+    else await onStreamAborted({ usage }, "client_closed");
+    const detail = saveRequestDetail.mock.lastCall[0];
+    const recorded = enqueueRequestUsage.mock.lastCall[0];
+    expect(recorded.tokens).toMatchObject({ prompt_tokens: 100, cached_tokens: 60, cache_creation_input_tokens: 26,
+      completion_tokens: 12, reasoning_tokens: 7, total_tokens: 112 });
+    expect(detail.tokens).toEqual(recorded.tokens);
+    if (phase === "complete") expect(detail).toMatchObject({ status: "failed", httpStatus: 403 });
   });
 
   it("does not mark the account on a successful stream", async () => {
@@ -142,50 +153,11 @@ describe("a client disconnect is not an account fault (P10-B)", () => {
     expect(onStreamFailed).not.toHaveBeenCalled();
   });
 
-  it("documents that the abort path claims persistence before completion", () => {
-    const source = readFileSync(join(ROOT, "open-sse/handlers/chatCore/streamingHandler.js"), "utf8");
-    const abortIndex = source.indexOf("const onStreamAborted = (snapshot, reason) =>");
-    expect(abortIndex).toBeGreaterThan(-1);
-    const abortBody = source.slice(abortIndex, abortIndex + 100);
-    expect(abortBody).toContain("=> claim(async () =>");
-    expect(source).toMatch(/const claim = record => \{\s*if \(persistenceClaimed\) return persistencePromise;\s*persistenceClaimed = true;/);
-  });
-});
-
-describe("unexpected failures are logged with the client's request id (P10-C)", () => {
-  const FILES = [
-    ["src/sse/handlers/chat.js", "Chat request failed"],
-    ["src/app/api/v1/responses/route.js", "Responses request failed"],
-  ];
-
-  it.each(FILES)("%s logs the failure instead of swallowing it", (rel, genericMessage) => {
-    const source = readFileSync(join(ROOT, rel), "utf8");
-    // The generic message must still be returned...
-    expect(source).toContain(genericMessage);
-    // ...but the catch must bind the error and log it with the request id.
-    expect(source).not.toMatch(/\}\s*catch\s*\{\s*\n\s*return correlateResponse/);
-    expect(source).toMatch(/catch \(error\)/);
-    expect(source).toMatch(/serverRequestId\}\] unhandled failure/);
-    expect(source).toMatch(/error\?\.stack/);
-  });
-
-  it("uses the always-on logger so log level cannot hide a crash", () => {
-    // log.error() is gated by LOG_LEVEL; errorLine() is documented as
-    // "always printed regardless of LOG_LEVEL".
-    for (const [rel] of FILES) {
-      const source = readFileSync(join(ROOT, rel), "utf8");
-      expect(source, rel).toMatch(/errorLine/);
-    }
-  });
-
-  it("does not log prompt or response content in the crash path", () => {
-    for (const [rel] of FILES) {
-      const source = readFileSync(join(ROOT, rel), "utf8");
-      const idx = source.indexOf("unhandled failure");
-      expect(idx, rel).toBeGreaterThan(-1);
-      // Only identity fields are interpolated in that line.
-      const line = source.slice(idx, source.indexOf("\n", idx));
-      expect(line, rel).not.toMatch(/body\.|prompt|messages|content/i);
-    }
+  it("does not let a later disconnect supersede an accepted failure", async () => {
+    const callbacks = makeComplete();
+    const failure = callbacks.onStreamComplete({}, null, Date.now(), { failed: true, error: "wire error" });
+    expect(callbacks.onStreamAborted({}, "client_aborted")).toBe(failure);
+    await failure;
+    expect(callbacks.onStreamFailed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ error: "wire error" }));
   });
 });

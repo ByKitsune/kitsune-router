@@ -1,7 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
-const { executeMock } = vi.hoisted(() => ({
-  executeMock: vi.fn(),
+const { executeMock, proxy } = vi.hoisted(() => ({
+  executeMock: vi.fn(), proxy: vi.fn(),
+}));
+
+vi.mock("@/shared/utils/ssrfGuard.js", async importOriginal => ({
+  ...await importOriginal(), fetchTrustedLocal: proxy, fetchPublic: proxy,
 }));
 
 vi.mock("../../open-sse/executors/index.js", () => ({
@@ -39,7 +43,7 @@ const { handleChatCore } = await import("../../open-sse/handlers/chatCore.js");
 describe("handleChatCore Headroom diagnostics", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    global.fetch = vi.fn(async (url) => {
+    proxy.mockImplementation(async (url) => {
       if (String(url).includes("/v1/compress")) {
         throw Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:8787"), { code: "ECONNREFUSED" });
       }
@@ -80,8 +84,9 @@ describe("handleChatCore Headroom diagnostics", () => {
       log,
       connectionId: "test-conn",
       headroomEnabled: true,
+      headroomTrustedLocal: true,
       headroomUrl: "http://localhost:8787",
-      headroomCompressUserMessages: false,
+      headroomCompressUserMessages: true,
       rtkEnabled: false,
       cavemanEnabled: false,
       ponytailEnabled: false,
@@ -128,7 +133,7 @@ describe("handleChatCore Headroom diagnostics", () => {
   it("scrubs credentials and query strings from Headroom fetch errors", async () => {
     const log = { debug: vi.fn(), info: vi.fn(), warn: vi.fn() };
 
-    global.fetch = vi.fn(async () => {
+    proxy.mockImplementation(async () => {
       throw new Error("failed to fetch https://user:secret@example.com:8787/proxy/v1/compress?token=abc123");
     });
 
@@ -139,8 +144,9 @@ describe("handleChatCore Headroom diagnostics", () => {
       log,
       connectionId: "test-conn",
       headroomEnabled: true,
-      headroomUrl: "https://user:secret@example.com:8787/proxy?token=abc123",
-      headroomCompressUserMessages: false,
+      headroomTrustedLocal: true,
+      headroomUrl: "https://example.com:8787/proxy?token=abc123",
+      headroomCompressUserMessages: true,
       rtkEnabled: false,
       cavemanEnabled: false,
       ponytailEnabled: false,
@@ -152,7 +158,7 @@ describe("handleChatCore Headroom diagnostics", () => {
     });
 
     const logs = JSON.stringify(log.warn.mock.calls);
-    expect(logs).toContain("https://example.com:8787/proxy/v1/compress");
+    expect(logs).toContain("https://example.com:8787/v1/compress");
     expect(logs).not.toContain("user");
     expect(logs).not.toContain("secret");
     expect(logs).not.toContain("abc123");
@@ -168,8 +174,9 @@ describe("handleChatCore Headroom diagnostics", () => {
       log,
       connectionId: "test-conn",
       headroomEnabled: true,
-      headroomUrl: "https://user:secret@example.com:8787/proxy?token=abc123",
-      headroomCompressUserMessages: false,
+      headroomTrustedLocal: true,
+      headroomUrl: "https://example.com:8787/proxy?token=abc123",
+      headroomCompressUserMessages: true,
       rtkEnabled: false,
       cavemanEnabled: false,
       ponytailEnabled: false,
@@ -181,11 +188,11 @@ describe("handleChatCore Headroom diagnostics", () => {
     });
 
     const logs = JSON.stringify(log.warn.mock.calls);
-    expect(global.fetch).toHaveBeenCalledWith(
-      "https://user:secret@example.com:8787/proxy/v1/compress?token=abc123",
-      expect.any(Object)
+    expect(proxy).toHaveBeenCalledWith(
+      "https://example.com:8787/proxy/v1/compress?token=abc123",
+      expect.any(Object), { maxRedirects: 0 }
     );
-    expect(logs).toContain("https://example.com:8787/proxy/v1/compress");
+    expect(logs).toContain("https://example.com:8787/v1/compress");
     expect(logs).not.toContain("user");
     expect(logs).not.toContain("secret");
     expect(logs).not.toContain("abc123");
@@ -196,7 +203,7 @@ describe("handleChatCore Headroom diagnostics", () => {
     const original = "very large context that should be replaced";
     const compressed = "compressed context";
 
-    global.fetch = vi.fn(async (url) => {
+    proxy.mockImplementation(async (url) => {
       if (String(url).includes("/v1/compress")) {
         return new Response(JSON.stringify({
           messages: [{ role: "user", content: compressed }],
@@ -215,8 +222,9 @@ describe("handleChatCore Headroom diagnostics", () => {
       log,
       connectionId: "test-conn",
       headroomEnabled: true,
+      headroomTrustedLocal: true,
       headroomUrl: "http://localhost:8787",
-      headroomCompressUserMessages: false,
+      headroomCompressUserMessages: true,
       rtkEnabled: false,
       cavemanEnabled: false,
       ponytailEnabled: false,
@@ -247,7 +255,7 @@ describe("handleChatCore Headroom diagnostics", () => {
     const original = "x".repeat(1000);
     const nearlySame = "x".repeat(990);
 
-    global.fetch = vi.fn(async (url) => {
+    proxy.mockImplementation(async (url) => {
       if (String(url).includes("/v1/compress")) {
         return new Response(JSON.stringify({
           messages: [{ role: "user", content: nearlySame }],
@@ -266,8 +274,9 @@ describe("handleChatCore Headroom diagnostics", () => {
       log,
       connectionId: "test-conn",
       headroomEnabled: true,
+      headroomTrustedLocal: true,
       headroomUrl: "http://localhost:8787",
-      headroomCompressUserMessages: false,
+      headroomCompressUserMessages: true,
       rtkEnabled: false,
       cavemanEnabled: false,
       ponytailEnabled: false,
@@ -284,12 +293,77 @@ describe("handleChatCore Headroom diagnostics", () => {
     );
   });
 
+  it("passes a compressed native Responses tool result to Codex without modifying borrowed history", async () => {
+    const original = "long diagnostics ".repeat(100);
+    const input = [
+      { type: "message", role: "user", content: [{ type: "input_text", text: "inspect this" }] },
+      { type: "reasoning", id: "rs_prior", encrypted_content: "opaque", summary: [] },
+      { type: "function_call", call_id: "call_read", name: "read", arguments: "{}" },
+      { type: "function_call_output", call_id: "call_read", output: original },
+    ];
+    const body = { model: "gpt-5.4", stream: false, input, instructions: "operator instruction" };
+    const before = structuredClone(body);
+    proxy.mockImplementation(async (_url, init) => {
+      const { messages } = JSON.parse(init.body);
+      return Response.json({ messages: messages.map(message => message.role === "tool"
+        ? { ...message, content: "compact diagnostics" } : message), tokens_saved: 80 });
+    });
+    await handleChatCore({
+      body, sourceFormatOverride: "openai-responses",
+      modelInfo: { provider: "codex", model: body.model },
+      credentials: { accessToken: "synthetic", providerSpecificData: {} },
+      log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn() },
+      headroomEnabled: true, headroomTrustedLocal: true, headroomUrl: "http://127.0.0.1:8787",
+      clientRawRequest: { endpoint: "/v1/responses", body, headers: {} },
+    });
+    expect(body).toEqual(before);
+    expect(proxy).toHaveBeenCalledOnce();
+    expect(JSON.stringify(proxy.mock.calls)).not.toContain("opaque");
+    const sent = executeMock.mock.calls[0][0].body;
+    expect(sent.input).toContainEqual(expect.objectContaining({
+      type: "function_call_output", call_id: "call_read", output: "compact diagnostics",
+    }));
+    expect(sent.input).toContainEqual(expect.objectContaining({ type: "reasoning", encrypted_content: "opaque", summary: [] }));
+    expect(JSON.stringify(sent)).not.toContain(original);
+  });
+
+  it("delivers compressed CommandCode tool text through the native params envelope", async () => {
+    const original = "long trace ".repeat(100);
+    const body = { model: "test-model", stream: false, messages: [
+      { role: "user", content: "inspect this" },
+      { role: "assistant", content: null, tool_calls: [{ type: "function", id: "call_read", function: { name: "read", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "call_read", content: original },
+    ] };
+    proxy.mockImplementation(async (_url, init) => {
+      const { messages } = JSON.parse(init.body);
+      return Response.json({ messages: messages.map(message => message.role === "tool"
+        ? { ...message, content: "compact trace" } : message), tokens_saved: 90 });
+    });
+    await handleChatCore({
+      body, sourceFormatOverride: "openai", modelInfo: { provider: "commandcode", model: body.model },
+      credentials: { apiKey: "synthetic", providerSpecificData: {} },
+      log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn() },
+      headroomEnabled: true, headroomTrustedLocal: true, headroomUrl: "http://127.0.0.1:8787",
+      clientRawRequest: { endpoint: "/v1/chat/completions", body, headers: {} },
+    });
+    expect(proxy).toHaveBeenCalledOnce();
+    const sent = executeMock.mock.calls[0][0].body;
+    expect(sent.params.messages).toContainEqual(expect.objectContaining({
+      role: "tool", content: [expect.objectContaining({
+        type: "tool-result", toolCallId: "call_read", output: { type: "text", value: "compact trace" },
+      })],
+    }));
+    expect(JSON.stringify(sent)).not.toContain(original);
+    expect(body.messages[2].content).toBe(original);
+  });
+
   it("bypasses token savers when requested by the client", async () => {
     const log = { debug: vi.fn(), info: vi.fn(), warn: vi.fn() };
     const pxpipeTransform = vi.fn();
+    const onPxpipeEvent = vi.fn();
     const messages = [{ role: "user", content: "Write polished prose." }];
 
-    global.fetch = vi.fn(async (url) => {
+    proxy.mockImplementation(async (url) => {
       throw new Error(`unexpected fetch: ${url}`);
     });
 
@@ -300,6 +374,7 @@ describe("handleChatCore Headroom diagnostics", () => {
       log,
       connectionId: "test-conn",
       headroomEnabled: true,
+      headroomTrustedLocal: true,
       headroomUrl: "http://localhost:8787",
       headroomCompressUserMessages: true,
       rtkEnabled: true,
@@ -309,6 +384,7 @@ describe("handleChatCore Headroom diagnostics", () => {
       ponytailLevel: "full",
       pxpipeEnabled: true,
       pxpipeTransform,
+      onPxpipeEvent,
       clientRawRequest: {
         endpoint: "/v1/chat/completions",
         body: {},
@@ -319,8 +395,9 @@ describe("handleChatCore Headroom diagnostics", () => {
       },
     });
 
-    expect(global.fetch).not.toHaveBeenCalled();
+    expect(proxy).not.toHaveBeenCalled();
     expect(pxpipeTransform).not.toHaveBeenCalled();
+    expect(onPxpipeEvent).not.toHaveBeenCalled();
     expect(executeMock).toHaveBeenCalledWith(expect.objectContaining({
       body: expect.objectContaining({
         messages: [{ role: "user", content: "Write polished prose." }],

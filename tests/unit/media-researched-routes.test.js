@@ -155,7 +155,7 @@ describe("researched media: TTS IDs, known-model parsing and voice tables", () =
     const [url, init] = fetch.mock.calls[0];
     expect(url).toBe("https://api.elevenlabs.io/v1/text-to-speech/fixture-voice");
     expect(init.headers["xi-api-key"]).toBe("offline-fixture");
-    expect(JSON.parse(init.body)).toEqual({ text: "sample", model_id: model, voice_settings: { stability: 0.5, similarity_boost: 0.75 } });
+    expect(JSON.parse(init.body)).toEqual({ text: "sample", model_id: model });
     expect(result).toEqual({ base64: binary.toString("base64"), format: "mp3" });
   });
   it.each(["inworld-tts-2", "inworld-tts-2-flash"])("Inworld %s recognizes bare models instead of treating them as voices", async model => {

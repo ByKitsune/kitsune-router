@@ -1,7 +1,6 @@
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
-const { execFileSync } = require("child_process");
 const crypto = require("crypto");
 
 const APP_NAME = "kitsune-router";
@@ -212,7 +211,7 @@ function enableAutoStart(cliPath) {
   const platform = process.platform;
 
   if (!["darwin", "win32", "linux"].includes(platform)) return false;
-  if (platform === "linux" && !process.env.DISPLAY) return false;
+  if (platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) return false;
 
   try {
     if (platform === "darwin") return enableMacOS(cliPath);
@@ -224,144 +223,36 @@ function enableAutoStart(cliPath) {
   return false;
 }
 
-/**
- * Disable auto startup
- * @returns {boolean} success
- */
+// Auto-start is a next-login preference, not a request to launch another
+// gateway now. In particular, loading or unloading a launchd agent here can
+// replace the running gateway or terminate this very tray.
 function disableAutoStart() {
-  const platform = process.platform;
   try {
-    if (platform === "darwin") return disableMacOS();
-    if (platform === "win32") return disableWindows();
-    if (platform === "linux") return disableLinux();
-  } catch (err) {}
-  return false;
+    const directory = startupDirectory(process.platform, os.homedir(), process.env);
+    if (!directory) return false;
+    const file = path.join(directory, startupName(process.platform));
+    if (regularFile(file)) fs.unlinkSync(file);
+    return true;
+  } catch { return false; }
 }
 
-/**
- * Check if autostart is enabled.
- *
- * On macOS, both the plist file and the launchd registration must be present —
- * otherwise the tray menu would lie about the state (showing "✓ Enabled" even
- * when launchd has the agent in a failed state or hasn't loaded it).
- */
 function isAutoStartEnabled() {
-  const platform = process.platform;
-
   try {
-    if (platform === "darwin") {
-      const plistPath = path.join(os.homedir(), "Library", "LaunchAgents", `${APP_LABEL}.plist`);
-      if (!fs.existsSync(plistPath)) return false;
-      try {
-        execFileSync("launchctl", ["list", APP_LABEL], {
-          stdio: ["ignore", "ignore", "ignore"],
-          timeout: 3000
-        });
-        return true;
-      } catch (e) {
-        return false;
-      }
-    } else if (platform === "win32") {
-      const directory = startupDirectory(platform, os.homedir(), process.env);
-      return directory ? regularFile(path.join(directory, startupName(platform))) : false;
-    } else if (platform === "linux") {
-      const directory = startupDirectory(platform, os.homedir(), process.env);
-      return regularFile(path.join(directory, startupName(platform)));
-    }
-  } catch (e) {}
-  return false;
-}
-
-// ============ macOS ============
-
-/**
- * Returns true when the current Node process IS the running instance that
- * launchd is managing under our agent label.
- *
- * `launchctl unload <plist>` (and `load`) for an Aqua user-domain agent sends
- * SIGTERM to the running process. When the running kitsune-router cli.js was itself
- * spawned by the autostart launchd agent (i.e. user enabled autostart at
- * some point, then rebooted, then clicked the tray icon's "Disable
- * Auto-start" menu item), an unload would kill the very process executing
- * the click handler — and the tray icon would disappear instead of the menu
- * label flipping back to "Enable Auto-start". This helper lets the enable
- * and disable paths sidestep that by skipping launchctl when we'd otherwise
- * be killing ourselves.
- */
-function isAgentSelfMacOS() {
-  try {
-    const output = execFileSync("launchctl", ["list", APP_LABEL], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-      timeout: 3000
-    });
-    const match = output.match(/"PID"\s*=\s*(\d+)/);
-    return !!(match && parseInt(match[1], 10) === process.pid);
-  } catch (e) {
-    return false;
-  }
+    const directory = startupDirectory(process.platform, os.homedir(), process.env);
+    return !!directory && regularFile(path.join(directory, startupName(process.platform)));
+  } catch { return false; }
 }
 
 function enableMacOS(cliPath) {
-  const launchAgentsDir = path.join(os.homedir(), "Library", "LaunchAgents");
-  const plistPath = path.join(launchAgentsDir, `${APP_LABEL}.plist`);
-
-  if (!fs.existsSync(launchAgentsDir)) {
-    fs.mkdirSync(launchAgentsDir, { recursive: true });
-  }
-
+  const directory = startupDirectory("darwin", os.homedir(), process.env);
+  const plistPath = path.join(directory, startupName("darwin"));
   const routerScript = getCliJsPath(cliPath);
-  // Don't write a broken plist that references a non-existent script.
   if (!routerScript) return false;
-
-  if (fs.existsSync(plistPath)) regularFile(plistPath);
+  fs.mkdirSync(directory, { recursive: true });
+  regularFile(plistPath);
   atomicWrite(plistPath, startupContent("darwin", routerScript));
-
-  // If we're the running agent already, launchctl unload/load would send
-  // ourselves SIGTERM. Skip it — the plist file is updated on disk and
-  // launchd will pick it up at next login. isAutoStartEnabled() will still
-  // return true because launchctl already has the agent loaded.
-  if (isAgentSelfMacOS()) {
-    return true;
-  }
-
-  // Register with launchd in the current session. Without this, the agent
-  // only takes effect on the next user login and the user has no signal that
-  // anything actually happened. `unload` first defends against re-enable
-  // replacing an existing plist.
-  try {
-    execFileSync("launchctl", ["unload", plistPath], { stdio: "ignore" });
-  } catch (e) {}
-  try {
-    execFileSync("launchctl", ["load", "-w", plistPath], { stdio: "ignore" });
-  } catch (e) {
-    // Even if load fails, the plist is on disk and will be picked up at next
-    // login; report success based on the file write.
-  }
   return true;
 }
-
-function disableMacOS() {
-  const plistPath = path.join(os.homedir(), "Library", "LaunchAgents", `${APP_LABEL}.plist`);
-
-  // Don't kill ourselves: when the current process is the running agent,
-  // `launchctl unload` would send SIGTERM and the user clicking
-  // "Disable Auto-start" from the tray menu would lose their tray icon
-  // instead of just flipping the menu label. Skip the unload — removing the
-  // plist file is enough to prevent the agent from starting on next login.
-  if (!isAgentSelfMacOS()) {
-    try {
-      execFileSync("launchctl", ["unload", plistPath], { stdio: "ignore" });
-    } catch (e) {}
-  }
-
-  if (fs.existsSync(plistPath)) {
-    fs.unlinkSync(plistPath);
-  }
-  return true;
-}
-
-// ============ Windows ============
 
 function enableWindows(cliPath) {
   const startupDir = startupDirectory("win32", os.homedir(), process.env);
@@ -378,18 +269,6 @@ function enableWindows(cliPath) {
   return true;
 }
 
-function disableWindows() {
-  const directory = startupDirectory("win32", os.homedir(), process.env);
-  if (!directory) return false;
-  const vbsPath = path.join(directory, startupName("win32"));
-  if (fs.existsSync(vbsPath)) {
-    fs.unlinkSync(vbsPath);
-  }
-  return true;
-}
-
-// ============ Linux ============
-
 function enableLinux(cliPath) {
   const autostartDir = startupDirectory("linux", os.homedir(), process.env);
   const desktopPath = path.join(autostartDir, `${APP_NAME}.desktop`);
@@ -404,14 +283,6 @@ function enableLinux(cliPath) {
 
   if (fs.existsSync(desktopPath)) regularFile(desktopPath);
   atomicWrite(desktopPath, startupContent("linux", routerScript));
-  return true;
-}
-
-function disableLinux() {
-  const desktopPath = path.join(startupDirectory("linux", os.homedir(), process.env), `${APP_NAME}.desktop`);
-  if (fs.existsSync(desktopPath)) {
-    fs.unlinkSync(desktopPath);
-  }
   return true;
 }
 

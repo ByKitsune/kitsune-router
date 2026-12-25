@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { VIDEO_MAX_RESPONSE_BYTES } from "open-sse/config/runtimeConfig.js";
-import { MAX_UPSTREAM_ERROR_BYTES } from "open-sse/utils/error.js";
+import { MAX_UPSTREAM_ACCOUNTING_BYTES } from "open-sse/utils/error.js";
 import { createServer } from "node:http";
 
 const fixture = vi.hoisted(() => ({
@@ -115,7 +115,7 @@ describe("bounded complete video metadata", () => {
   it("caps rejected diagnostics while retaining the original error status", async () => {
     const cancel = vi.fn();
     const stream = new ReadableStream({
-      start(controller) { controller.enqueue(encoder.encode("quota " + "x".repeat(MAX_UPSTREAM_ERROR_BYTES * 2))); }, cancel,
+      start(controller) { controller.enqueue(encoder.encode("quota " + "x".repeat(MAX_UPSTREAM_ACCOUNTING_BYTES))); }, cancel,
     }, { highWaterMark: 0 });
     global.fetch.mockResolvedValueOnce(new Response(stream, { status: 429 }));
     const result = await invokeCore();
@@ -248,7 +248,7 @@ describe.each(["create", "poll"])("video %s account health", operation => {
     expect((await invoke(new AbortController().signal)).status).toBe(502);
     expect(global.fetch).toHaveBeenCalledTimes(1);
     expect(fixture.getProviderCredentials).toHaveBeenCalledTimes(1);
-    expect(fixture.markAccountUnavailable).toHaveBeenCalledTimes(1);
+    expect(fixture.markAccountUnavailable).not.toHaveBeenCalled();
     expect(fixture.clearAccountError).not.toHaveBeenCalled();
   });
 });

@@ -1,43 +1,33 @@
 import { NextResponse } from "next/server";
 import { getCustomModels, addCustomModel, deleteCustomModel } from "@/models";
 import { CAPACITY_META } from "@/shared/constants/models";
+import { importCustomModels } from "@/lib/db/repos/aliasRepo.js";
+import { isAnthropicCompatibleProvider, isOpenAICompatibleProvider } from "@/shared/constants/providers.js";
+import { declaredModelCaps, MODEL_IMPORT_BATCH, MODEL_LIMIT_FIELDS, providerModelKinds, validModelKeyPart } from "@/shared/utils/providerCustomModels.js";
 import { invalidateDeclaredModelCaps } from "open-sse/providers/declaredCaps.js";
 
 export const dynamic = "force-dynamic";
 
-// Capability booleans and token limits have distinct types. Preserve explicit
-// input ceilings separately from total context; never derive one from the other.
-function sanitizeCaps(caps, metadata) {
-  const source = caps && typeof caps === "object" ? caps : {};
-  const clean = {};
-  for (const key of Object.keys(CAPACITY_META)) {
-    if (typeof source[key] === "boolean") clean[key] = source[key];
-  }
-  // Listing-only visibility is not a capability boolean: preserve an
-  // explicit opt-in so the row can hide from /v1/models while routable.
-  if (source.unlisted === true) clean.unlisted = true;
-  const limitNames = {
-    contextWindow: ["context_length", "context_window", "contextLength"],
-    maxInput: ["max_input_tokens", "maxInputTokens"],
-    maxOutput: ["max_completion_tokens", "max_output_tokens", "maxOutputTokens"],
-  };
-  for (const [key, aliases] of Object.entries(limitNames)) {
-    let value = source[key] ?? metadata[key];
-    if (value == null) {
-      for (const alias of aliases) {
-        if (metadata[alias] != null) { value = metadata[alias]; break; }
-      }
-    }
-    if (Number.isSafeInteger(value) && value > 0) clean[key] = value;
-  }
-  return Object.keys(clean).length ? clean : null;
+const RESETTABLE = [...Object.keys(CAPACITY_META), ...MODEL_LIMIT_FIELDS.map(field => field.key), "unlisted"];
+const invalid = () => NextResponse.json({ error: "Invalid custom model declaration" }, { status: 400 });
+const conflict = () => NextResponse.json({ error: "Provider configuration changed. Reload before saving." }, { status: 409 });
+
+function modelFields(metadata) {
+  const { id, name, caps } = metadata;
+  const type = metadata.kind || metadata.type || "llm";
+  if (metadata.kind && metadata.type && metadata.kind !== metadata.type && metadata.type !== "model") return null;
+  if (!validModelKeyPart(id) || !validModelKeyPart(type) || (name != null && typeof name !== "string")) return null;
+  const clean = declaredModelCaps(metadata);
+  if (caps?.unlisted === true) clean.unlisted = true;
+  return { id, type, name: name || id, ...(Object.keys(clean).length ? { caps: clean } : {}) };
 }
 
 // GET /api/models/custom - List all custom models
 export async function GET() {
   try {
-    const models = await getCustomModels();
-    return NextResponse.json({ models });
+    const snapshot = {};
+    const models = await getCustomModels(snapshot);
+    return NextResponse.json({ models, ...snapshot });
   } catch (error) {
     console.log("Error fetching custom models:", error);
     return NextResponse.json({ error: "Failed to fetch custom models" }, { status: 500 });
@@ -47,17 +37,38 @@ export async function GET() {
 // POST /api/models/custom - Add custom model
 export async function POST(request) {
   try {
-    const metadata = await request.json();
-    const { providerAlias, id, type, name, caps } = metadata;
-    if (!providerAlias || !id) {
-      return NextResponse.json({ error: "providerAlias and id required" }, { status: 400 });
+    const metadata = await request.json().catch(() => null);
+    if (!validModelKeyPart(metadata?.providerAlias)) return invalid();
+    const { providerAlias, importRevision, connectionId, caps } = metadata;
+    if (importRevision !== undefined && typeof importRevision !== "string") return invalid();
+    if (Object.hasOwn(metadata, "models")) {
+      if (!(isOpenAICompatibleProvider(providerAlias) || isAnthropicCompatibleProvider(providerAlias))
+        || !validModelKeyPart(connectionId) || !importRevision || !Array.isArray(metadata.models)
+        || !metadata.models.length || metadata.models.length > MODEL_IMPORT_BATCH) return invalid();
+      const kinds = providerModelKinds(providerAlias);
+      const models = [];
+      for (const entry of metadata.models) {
+        const row = entry && modelFields(entry);
+        if (!row || !kinds.includes(row.type)) return invalid();
+        models.push(row);
+      }
+      if (request.signal?.aborted) return new Response(null, { status: 499 });
+      const added = await importCustomModels({ providerAlias, connectionId, models, importRevision });
+      if (added === null) return conflict();
+      if (added) invalidateDeclaredModelCaps();
+      return NextResponse.json({ success: true, added });
     }
-    const cleanCaps = sanitizeCaps(caps, metadata);
-    const added = await addCustomModel({ providerAlias, id, type: type || "llm", name, ...(cleanCaps ? { caps: cleanCaps } : {}) });
+    const row = modelFields(metadata);
+    if (!row) return invalid();
+    // Omitted keys preserve the prior declaration. Clearing a field in the
+    // editor is an explicit reset, not a request to re-save a catalog estimate.
+    const resetCaps = RESETTABLE.filter(key => caps?.[key] === null || (key === "unlisted" && caps?.[key] === false));
+    if (request.signal?.aborted) return new Response(null, { status: 499 });
+    const added = await addCustomModel({ ...row, name: metadata.name, providerAlias, importRevision, resetCaps });
+    if (added === null) return conflict();
     invalidateDeclaredModelCaps();
     return NextResponse.json({ success: true, added });
-  } catch (error) {
-    console.log("Error adding custom model:", error);
+  } catch {
     return NextResponse.json({ error: "Failed to add custom model" }, { status: 500 });
   }
 }
@@ -69,10 +80,10 @@ export async function DELETE(request) {
     const providerAlias = searchParams.get("providerAlias");
     const id = searchParams.get("id");
     const type = searchParams.get("type") || "llm";
-    if (!providerAlias || !id) {
-      return NextResponse.json({ error: "providerAlias and id required" }, { status: 400 });
-    }
-    await deleteCustomModel({ providerAlias, id, type });
+    if (![providerAlias, id, type].every(validModelKeyPart)) return invalid();
+    const importRevision = searchParams.get("importRevision") ?? undefined;
+    const deleted = await deleteCustomModel({ providerAlias, id, type, importRevision });
+    if (deleted === null) return conflict();
     invalidateDeclaredModelCaps();
     return NextResponse.json({ success: true });
   } catch (error) {

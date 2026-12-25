@@ -1,220 +1,132 @@
 import { NextResponse } from "next/server";
-import { assertPublicUrl, assertNotCloudMetadata, fetchPublic, fetchTrustedLocal } from "@/shared/utils/ssrfGuard.js";
-import { readJsonResponse } from "@/shared/utils/readJsonResponse.js";
-import { isLocalRequest } from "@/dashboardGuard";
+import { ANTHROPIC_API_VERSION } from "open-sse/providers/shared.js";
+import { requiresMaxCompletionTokens } from "open-sse/translator/formats/maxTokens.js";
 import { normalizeProviderNodeBaseUrl, PROVIDER_NODE_URL_ERROR } from "open-sse/utils/providerNodeUrl.js";
 import { applyCommandCodeProviderSession } from "open-sse/shared/commandCodeHeaders.js";
+import { discardProbe, readProbeJson } from "@/lib/network/probeResponse.js";
+import { catalogRows, fetchProbe, httpFailure, probeFailure, readMetadata } from "../../providers/[id]/test/probeTransport.js";
+import { nodeEndpoint, readNodeBody } from "../nodeInput.js";
 
 const TIMEOUT_MS = 10000;
-const MAX_EMBEDDING_RESPONSE_BYTES = 1024 * 1024;
+const MAX_INFERENCE_BYTES = 1024 * 1024;
+const NO_CATALOG = new Set([404, 405, 501]);
+const FIELDS = new Set(["baseUrl", "apiKey", "type", "apiType", "modelId"]);
+const NETWORK_ERRORS = new Map([
+  ["ECONNREFUSED", "Connection refused. Check the provider host and port."],
+  ["ENOTFOUND", "DNS lookup failed. Check the provider hostname."],
+  ["CERT_HAS_EXPIRED", "The provider's TLS certificate has expired."],
+  ["ERR_TLS_CERT_ALTNAME_INVALID", "The TLS certificate does not match the provider hostname."],
+  ["UNABLE_TO_VERIFY_LEAF_SIGNATURE", "The provider's TLS certificate could not be verified."],
+  ["SELF_SIGNED_CERT_IN_CHAIN", "The provider's TLS certificate could not be verified."],
+  ["ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION", "The provider rejected the TLS protocol version. Check the HTTPS endpoint."],
+  ["ERR_SSL_WRONG_VERSION_NUMBER", "TLS negotiation failed. Check the provider URL scheme and port."],
+]);
 
-// Parse error details for user-friendly messages
-const getErrorMessage = (error) => {
-  if (error.cause?.code === "ECONNREFUSED") return "Connection refused - provider node offline or unreachable";
-  if (error.cause?.code === "ENOTFOUND") return "DNS lookup failed - invalid domain or network issue";
-  if (error.cause?.code === "ETIMEDOUT") return "Connection timeout - provider node too slow";
-  if (error.message.includes("timeout")) return "Request timeout (>10s) - provider node not responding";
-  if (error.cause?.code === "CERT_HAS_EXPIRED") return "SSL certificate expired";
-  if (error.cause?.code === "UNABLE_TO_VERIFY_LEAF_SIGNATURE") return "SSL certificate verification failed";
-  if (error.cause?.code) return `Network error: ${error.cause.code}`;
-  return "Network connection failed - check URL and network connectivity";
-};
+function invalid(error) {
+  return NextResponse.json({ valid: false, error }, { status: 400 });
+}
 
-// Get status-specific error message for /models endpoint
-const getModelsErrorMessage = (status) => {
-  if (status === 401 || status === 403) return "API key unauthorized";
-  if (status === 404) return "/models endpoint not found - try chat validation with model ID";
-  if (status >= 500) return "Server error - try again later";
-  return `Unexpected response (${status})`;
-};
+function rejected(response, method) {
+  discardProbe(response);
+  const { error, inconclusive } = httpFailure(response.status);
+  const message = method === "models" && NO_CATALOG.has(response.status)
+    ? "No model catalog available. Enter a model ID to check the inference endpoint." : error;
+  return NextResponse.json({ valid: false, error: message, inconclusive, method });
+}
 
-// Get status-specific error message for /chat/completions endpoint
-const getChatErrorMessage = (status) => {
-  if (status === 401 || status === 403) return "API key unauthorized";
-  if (status === 400) return "Invalid model or bad request";
-  if (status === 404) return "Chat endpoint not found";
-  if (status >= 500) return "Server error - try again later";
-  return `Chat request failed (${status})`;
-};
+function inferencePayload(method, model) {
+  if (method === "embeddings") return { model, input: "ping" };
+  if (method === "responses") return { model, input: "ping", max_output_tokens: 16 };
+  // Some compatible servers reject a one-token limit before checking the
+  // credential. Only an explicit probe model can reach this small budget.
+  const cap = method === "chat" && requiresMaxCompletionTokens(model) ? "max_completion_tokens" : "max_tokens";
+  return { model, messages: [{ role: "user", content: "ping" }], [cap]: 10 };
+}
 
-// POST /api/provider-nodes/validate - Validate API key against base URL
-export async function POST(request) {
-  let timer;
-  try {
-    const body = await request.json();
-    const { baseUrl: rawBaseUrl, apiKey, type, modelId } = body;
-
-    if (typeof rawBaseUrl !== "string" || !rawBaseUrl || typeof apiKey !== "string" || !apiKey) {
-      return NextResponse.json({ error: "Base URL and API key required" }, { status: 400 });
-    }
-
-    const suffix = type === "anthropic-compatible" ? "/messages" : type === "custom-embedding" ? "/embeddings" : "";
-    const baseUrl = normalizeProviderNodeBaseUrl(rawBaseUrl, suffix);
-    if (!baseUrl) {
-      return NextResponse.json({ error: PROVIDER_NODE_URL_ERROR }, { status: 400 });
-    }
-
-    // SSRF guard: remote callers are restricted to public URLs.
-    // Local callers can target loopback (e.g. self-hosted nodes on localhost),
-    // but MUST NEVER target cloud metadata (169.254.169.254) or link-local addresses.
-    const local = isLocalRequest(request);
-    if (!local) {
-      try {
-        assertPublicUrl(baseUrl);
-      } catch {
-        return NextResponse.json({ error: "URL not allowed" }, { status: 400 });
+function inferenceResult(method, data) {
+  if (data && !data.error && data.success !== false && data.status !== "failed"
+    && !(Number(data.code) >= 400 || Number(data.status) >= 400)) {
+    if (method === "embeddings") {
+      const vector = data?.data?.[0]?.embedding;
+      if (Array.isArray(vector) && vector.length && vector.every(Number.isFinite)) {
+        return { valid: true, method, dimensions: vector.length };
       }
     } else {
-      try {
-        assertNotCloudMetadata(baseUrl);
-      } catch {
-        return NextResponse.json({ error: "URL not allowed: metadata access is forbidden" }, { status: 400 });
+      const output = method === "responses" ? data.output : method === "messages" ? data.content : data.choices;
+      if (Array.isArray(output) && (method !== "chat" || (output[0]?.message && typeof output[0].message === "object"))) {
+        return { valid: true, method };
       }
     }
+  }
+  return { valid: false, method, inconclusive: true, error: "Invalid provider inference response." };
+}
 
-    const controller = new AbortController();
-    timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
-    const signal = AbortSignal.any([request.signal, controller.signal]);
-    const fetchNode = (url, init) => {
-      const session = init.method === "POST" && applyCommandCodeProviderSession(init.headers, url);
-      // The identity belongs only to this exact route, even on same-origin redirects.
-      return (local ? fetchTrustedLocal : fetchPublic)(url, { ...init, signal }, session ? { maxRedirects: 0 } : undefined);
-    };
-
-    // Custom Embedding Validation - test POST /embeddings directly
-    if (type === "custom-embedding") {
-      if (!modelId?.trim()) {
-        return NextResponse.json({ valid: false, error: "Model ID required for embedding validation" });
+// Drafts have no account transport. Use the saved-probe custom-target policy:
+// pinned DNS, private addresses only for trusted local peers, no redirects or
+// unpinned proxy fallback. A single deadline covers both requests and bodies.
+export async function POST(request) {
+  const { body, error } = await readNodeBody(request);
+  if (request.signal.aborted) return new Response(null, { status: 499 });
+  if (error) return invalid(error);
+  if (Object.keys(body).some(key => !FIELDS.has(key))) return invalid("Unsupported validation field");
+  const { type = "openai-compatible", apiType = type === "openai-compatible" ? "chat" : undefined, apiKey, modelId } = body;
+  const endpoint = nodeEndpoint(type, apiType);
+  if (!endpoint) return invalid("Invalid provider node type or API type");
+  const baseUrl = normalizeProviderNodeBaseUrl(body.baseUrl, endpoint);
+  if (!baseUrl) return invalid(PROVIDER_NODE_URL_ERROR);
+  if (typeof apiKey !== "string" || !apiKey || apiKey !== apiKey.trim() || /[^\x20-\x7e]/.test(apiKey)) {
+    return invalid("A valid API key is required");
+  }
+  if (modelId !== undefined && (typeof modelId !== "string" || !modelId.trim() || /\p{Cc}/u.test(modelId))) {
+    return invalid("Invalid model ID");
+  }
+  const embedding = type === "custom-embedding";
+  if (embedding && !modelId) return invalid("Model ID required for embedding validation");
+  const anthropic = type === "anthropic-compatible";
+  const headers = { Authorization: `Bearer ${apiKey}`, Accept: "application/json" };
+  if (anthropic) {
+    headers["x-api-key"] = apiKey;
+    headers["anthropic-version"] = ANTHROPIC_API_VERSION;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  const signal = AbortSignal.any([request.signal, controller.signal]);
+  const context = { request, signal };
+  try {
+    if (!embedding) {
+      const response = await fetchProbe(`${baseUrl}/models`, { headers }, context, true);
+      if (response.status === 200) {
+        const data = await readMetadata(response, signal, true);
+        return NextResponse.json(catalogRows(data) ? { valid: true }
+          : { valid: false, inconclusive: true, error: "Invalid provider catalog response." });
       }
-      const embedRes = await fetchNode(`${baseUrl}/embeddings`, {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${apiKey}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({ model: modelId.trim(), input: "ping" })
-      });
-      if (embedRes.ok) {
-        const data = await readJsonResponse(embedRes, MAX_EMBEDDING_RESPONSE_BYTES);
-        const dims = Array.isArray(data?.data?.[0]?.embedding) ? data.data[0].embedding.length : null;
-        return NextResponse.json({ valid: true, method: "embeddings", dimensions: dims });
-      }
-      if (embedRes.status === 401 || embedRes.status === 403) {
-        await embedRes.body?.cancel();
-        return NextResponse.json({ valid: false, error: "API key unauthorized" });
-      }
-      await embedRes.body?.cancel();
-      return NextResponse.json({
-        valid: false,
-        error: `Embeddings request failed (${embedRes.status})`,
-        method: "embeddings"
-      });
+      // Never turn an access denial, overload, redirect or transient failure
+      // into a potentially billable generation.
+      if (!modelId || !NO_CATALOG.has(response.status)) return rejected(response, "models");
+      discardProbe(response);
     }
 
-    // Anthropic Compatible Validation
-    if (type === "anthropic-compatible") {
-      const modelsUrl = `${baseUrl}/models`;
-      const res = await fetchNode(modelsUrl, {
-        method: "GET",
-        headers: {
-          "x-api-key": apiKey,
-          "anthropic-version": "2023-06-01",
-          "Authorization": `Bearer ${apiKey}`
-        }
-      });
-
-      await res.body?.cancel();
-      if (res.ok) return NextResponse.json({ valid: true });
-
-      // Auth errors - no point trying chat fallback
-      if (res.status === 401 || res.status === 403) {
-        return NextResponse.json({ valid: false, error: "API key unauthorized" });
-      }
-
-      // Fallback: try chat/completions if modelId provided
-      if (modelId) {
-        const chatRes = await fetchNode(`${baseUrl}/chat/completions`, {
-          method: "POST",
-          headers: {
-            "Authorization": `Bearer ${apiKey}`,
-            "Content-Type": "application/json",
-            "x-api-key": apiKey,
-            "anthropic-version": "2023-06-01"
-          },
-          body: JSON.stringify({
-            model: modelId,
-            messages: [{ role: "user", content: "ping" }],
-            max_tokens: 1
-          })
-        });
-        await chatRes.body?.cancel();
-        if (chatRes.ok) {
-          return NextResponse.json({ valid: true, method: "chat" });
-        }
-        return NextResponse.json({
-          valid: false,
-          error: getChatErrorMessage(chatRes.status),
-          method: "chat"
-        });
-      }
-
-      return NextResponse.json({ valid: false, error: getModelsErrorMessage(res.status) });
-    }
-
-    // OpenAI Compatible Validation (Default)
-    const modelsUrl = `${baseUrl}/models`;
-    const res = await fetchNode(modelsUrl, {
-      headers: { "Authorization": `Bearer ${apiKey}` },
-    });
-
-    await res.body?.cancel();
-    if (res.ok) return NextResponse.json({ valid: true });
-
-    // Auth errors - no point trying chat fallback
-    if (res.status === 401 || res.status === 403) {
-      return NextResponse.json({ valid: false, error: "API key unauthorized" });
-    }
-
-    // Fallback: try chat/completions if modelId provided
-    if (modelId) {
-      const chatRes = await fetchNode(`${baseUrl}/chat/completions`, {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${apiKey}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          model: modelId,
-          messages: [{ role: "user", content: "ping" }],
-          max_tokens: 1
-        })
-      });
-      await chatRes.body?.cancel();
-      if (chatRes.ok) {
-        return NextResponse.json({ valid: true, method: "chat" });
-      }
-      return NextResponse.json({
-        valid: false,
-        error: getChatErrorMessage(chatRes.status),
-        method: "chat"
-      });
-    }
-
-    return NextResponse.json({ valid: false, error: getModelsErrorMessage(res.status) });
+    const method = embedding ? "embeddings" : anthropic ? "messages" : apiType;
+    const url = baseUrl + endpoint;
+    const postHeaders = { ...headers, "Content-Type": "application/json" };
+    applyCommandCodeProviderSession(postHeaders, url);
+    const response = await fetchProbe(url, {
+      method: "POST", headers: postHeaders, body: JSON.stringify(inferencePayload(method, modelId.trim())),
+    }, context, true);
+    if (response.status !== 200) return rejected(response, method);
+    const data = await readProbeJson(response, signal, MAX_INFERENCE_BYTES);
+    return NextResponse.json(inferenceResult(method, data));
   } catch (error) {
-    if (error.message?.startsWith("Blocked URL:")) {
-      return NextResponse.json({ error: "URL not allowed" }, { status: 400 });
+    if (request.signal.aborted) return new Response(null, { status: 499 });
+    const failure = probeFailure(error, signal);
+    const detail = NETWORK_ERRORS.get(error?.cause?.code ?? error?.code);
+    if (detail && failure.statusCode === 502) failure.error = detail;
+    // A completed check with an unreachable destination is a validation
+    // result, not a failure of the dashboard. Keep policy refusals distinct.
+    if (failure.statusCode === 504 || (failure.statusCode === 502 && (detail || error?.cause?.code || error?.message === "fetch failed"))) {
+      return NextResponse.json(failure);
     }
-    const errorMessage = getErrorMessage(error);
-    console.error("Error validating provider node:", {
-      name: error.name,
-      code: error.cause?.code,
-      userMessage: errorMessage
-    });
-    return NextResponse.json({ 
-      valid: false,
-      error: errorMessage 
-    }, { status: 500 });
+    return NextResponse.json(failure, { status: failure.statusCode });
   } finally {
     clearTimeout(timer);
   }

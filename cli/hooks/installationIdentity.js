@@ -1,7 +1,23 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
-const { machineIdSync } = require("node-machine-id");
+
+// Match node-machine-id's Windows normalization and default hash exactly.
+// Running REG.exe directly avoids cmd.exe and a visible console at logon.
+function readSystemMachineId() {
+  if (process.platform !== "win32") return require("node-machine-id").machineIdSync();
+  const { execFileSync } = require("node:child_process");
+  const windows = process.env.SystemRoot || process.env.windir || "C:\\Windows";
+  const system = process.arch === "ia32" && process.env.PROCESSOR_ARCHITEW6432 ? "Sysnative" : "System32";
+  const result = execFileSync(path.win32.join(windows, system, "REG.exe"), [
+    "QUERY", "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid",
+  ], {
+    windowsHide: true, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 3000, maxBuffer: 16384,
+  });
+  const guid = result.match(/^\s*MachineGuid\s+REG_SZ\s+([^\r\n]+)$/im)?.[1].replace(/\s+/g, "").toLowerCase();
+  if (!guid) throw new Error("Windows machine ID unavailable");
+  return crypto.createHash("sha256").update(guid).digest("hex");
+}
 
 const CLI_AUTH_SALT = "zen-cli-auth";
 const MAX_VALUE_BYTES = 4096;
@@ -68,7 +84,7 @@ function resolveIdentity(directory, name, generate) {
   } finally { fs.unlinkSync(temporary); }
 }
 
-function createInstallationIdentity(dataDir, readMachineId = machineIdSync) {
+function createInstallationIdentity(dataDir, readMachineId = readSystemMachineId) {
   let rawId, cliToken;
   function getRawMachineId() {
     return rawId ??= resolveIdentity(dataDir, "machine-id", () => {
@@ -85,4 +101,4 @@ function createInstallationIdentity(dataDir, readMachineId = machineIdSync) {
   return { getRawMachineId, getCliToken };
 }
 
-module.exports = { CLI_AUTH_SALT, createInstallationIdentity };
+module.exports = { CLI_AUTH_SALT, createInstallationIdentity, readSystemMachineId };

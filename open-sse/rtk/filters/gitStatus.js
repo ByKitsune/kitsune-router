@@ -28,9 +28,22 @@ export function gitStatus(input) {
   let modified = 0;
   let untracked = 0;
   let conflicts = 0;
+  let collectingUntracked = false;
 
   for (const raw of lines) {
     if (!raw.trim()) continue;
+
+    if (raw.startsWith("Untracked files:")) { collectingUntracked = true; continue; }
+    if (/^(?:Changes (?:not staged for commit|to be committed):|Unmerged paths:)/.test(raw)) {
+      collectingUntracked = false;
+      continue;
+    }
+    if (/^(?:Your branch |no changes added to commit|nothing to commit, working (?:tree|directory) clean|\s+\(use "git )/.test(raw)) continue;
+    if (collectingUntracked && raw.startsWith("\t")) {
+      untracked++;
+      untrackedFiles.push(raw.slice(1));
+      continue;
+    }
 
     // Long-form branch detection (LLM usually sends this, not porcelain)
     const longBranch = raw.match(/^On branch (\S+)/);
@@ -51,11 +64,12 @@ export function gitStatus(input) {
         continue;
       }
 
+      // Ignored files and merge conflicts carry context the compact status
+      // counters cannot represent faithfully.
+      if (x === "!" || x === "U" || y === "U" || (x === y && (x === "A" || x === "D"))) return input;
       if ("MTADRC".includes(x)) {
         staged++;
         stagedFiles.push(file);
-      } else if (x === "U") {
-        conflicts++;
       }
 
       if ("MTD".includes(y)) {
@@ -76,10 +90,11 @@ export function gitStatus(input) {
       continue;
     }
 
-    // "Untracked files:" section — gather bare paths after this marker
-    // Handled implicitly: plain paths without markers are skipped (safer).
+    // The captured output also contains diagnostics, prose or another command.
+    return input;
   }
 
+  if (collectingUntracked && !staged && !modified && !conflicts) return input;
   let out = "";
   if (branch) out += `* ${branch}\n`;
 

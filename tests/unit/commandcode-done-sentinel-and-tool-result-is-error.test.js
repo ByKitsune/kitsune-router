@@ -137,6 +137,7 @@ describe("openai-to-claude always emits is_error on tool_result (#4463)", () => 
 
   it("preserves is_error: true when the caller flagged the result", () => {
     const out = openaiToClaudeRequest("claude-sonnet-5", body([
+      { role: "assistant", tool_calls: [{ id: "call_2", type: "function", function: { name: "read_file", arguments: "{}" } }] },
       { role: "user", content: [
         { type: "tool_result", tool_use_id: "call_2", content: "boom", is_error: true },
       ] },
@@ -152,6 +153,7 @@ describe("openai-to-claude always emits is_error on tool_result (#4463)", () => 
 
   it("defaults a Claude-shaped tool_result to is_error: false when absent", () => {
     const out = openaiToClaudeRequest("claude-sonnet-5", body([
+      { role: "assistant", tool_calls: [{ id: "call_3", type: "function", function: { name: "read_file", arguments: "{}" } }] },
       { role: "user", content: [
         { type: "tool_result", tool_use_id: "call_3", content: "ok" },
       ] },

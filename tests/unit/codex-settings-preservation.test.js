@@ -83,9 +83,7 @@ Authorization = "Bearer unrelated-key-fixture"
 [mcp_servers.example.env]
 SECRET = "private-mcp-fixture"
 `;
-    const target = path.join(home, "operator.toml");
-    await fs.writeFile(target, existing, { mode: 0o644 });
-    await fs.symlink(target, config);
+    await fs.writeFile(config, existing, { mode: 0o644 });
     const response = await GET();
     expect(response.headers.get("cache-control")).toBe("no-store");
     const body = await response.json();
@@ -102,8 +100,7 @@ SECRET = "private-mcp-fixture"
     expect((await apply("https://gateway.test/different/v1", retain)).status).toBe(409);
     expect(await fs.readFile(config, "utf8")).toBe(existing);
     expect((await apply(undefined, retain)).status).toBe(200);
-    expect((await fs.lstat(config)).isSymbolicLink()).toBe(true);
-    if (process.platform !== "win32") expect((await fs.stat(target)).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") expect((await fs.stat(config)).mode & 0o777).toBe(0o600);
     const updated = parseTOML(await fs.readFile(config, "utf8"));
     expect(updated.model).toBe("my-route");
     expect(updated.model_providers.kitsunerouter.http_headers.Authorization).toBe("Bearer saved-key-fixture");
@@ -112,6 +109,16 @@ SECRET = "private-mcp-fixture"
     expect((await apply(undefined, { apiKey: "replacement-fixture" })).status).toBe(200);
     const replaced = parseTOML(await fs.readFile(config, "utf8"));
     expect(replaced.model_providers.kitsunerouter.http_headers.Authorization).toBe("Bearer replacement-fixture");
+  });
+
+  it("refuses to follow config symlinks for status, apply and reset", async () => {
+    const target = path.join(home, "operator.toml");
+    const existing = 'model = "other"\n';
+    await fs.writeFile(target, existing);
+    await fs.symlink(target, config);
+    for (const action of [GET, apply, DELETE]) expect((await action()).status).toBe(409);
+    expect(await fs.readlink(config)).toBe(target);
+    expect(await fs.readFile(target, "utf8")).toBe(existing);
   });
 
   it("looks up a dashboard key only for a known listener or configured gateway endpoint", async () => {
@@ -125,6 +132,40 @@ SECRET = "private-mcp-fixture"
       expect(parseTOML(await fs.readFile(config, "utf8")).model_providers.kitsunerouter.http_headers.Authorization).toBe("Bearer local-db-fixture");
     }
     expect(db.getApiKeys).toHaveBeenCalledTimes(2);
+  });
+
+  it("repairs stale credentials without erasing same-tenant command options, then removes them on a tenant switch", async () => {
+    await fs.writeFile(config, `model_provider = "kitsunerouter"
+[model_providers.kitsunerouter]
+base_url = "http://localhost:20128/v1"
+request_max_retries = 0
+[model_providers.kitsunerouter.http_headers]
+authorization = "Bearer sk_9router"
+X-Trace = "same-tenant"
+[mcp_servers.editor]
+command = "fixture"
+args = ["--text", "literal # [model_providers.kitsunerouter]"]
+`);
+    expect((await (await GET()).json()).hasSavedCredential).toBe(false);
+    expect((await apply("http://localhost:20128", { apiKey: "" })).status).toBe(200);
+    const result = parseTOML(await fs.readFile(config, "utf8"));
+    expect(result.model_providers.kitsunerouter.http_headers).toEqual({ Authorization: "Bearer local-db-fixture", "X-Trace": "same-tenant" });
+    expect((await apply("https://other.example/team")).status).toBe(200);
+    const moved = parseTOML(await fs.readFile(config, "utf8"));
+    expect(moved.model_providers.kitsunerouter.http_headers).toEqual({ Authorization: "Bearer test-gateway-key" });
+    expect(moved.mcp_servers.editor).toEqual({ command: "fixture", args: ["--text", "literal # [model_providers.kitsunerouter]"] });
+  });
+
+  it("does not overwrite a config externally updated while the key is being selected", async () => {
+    await fs.writeFile(config, 'model = "original"\n');
+    const changed = 'model = "editor"\n';
+    db.getApiKeys.mockImplementationOnce(async () => {
+      await fs.writeFile(config, changed);
+      return [{ isActive: true, key: "fixture-key" }];
+    });
+    expect((await apply("http://localhost:20128", { apiKey: undefined })).status).toBe(409);
+    expect(await fs.readFile(config, "utf8")).toBe(changed);
+    expect(await fs.readdir(home)).toEqual(["config.toml"]);
   });
 
   it("replaces the old gateway's model-only subagent role with the supported scalar", async () => {

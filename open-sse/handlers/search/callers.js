@@ -30,6 +30,7 @@
  */
 
 import { assertPublicUrl } from "../../../src/shared/utils/ssrfGuard.js";
+import { publishedSince } from "./options.js";
 
 // ── Helpers ─────────────────────────────────────────────────────────────
 
@@ -79,25 +80,18 @@ export function resolveBaseUrl(config, params) {
   const configuredOverride = getProviderSetting({ providerSpecificData: params.providerSpecificData }, "baseUrl");
   const configuredBaseUrl = configuredOverride || config.baseUrl;
   const clientOverride = getProviderSetting({ providerOptions: params.providerOptions }, "baseUrl");
-  if (!clientOverride) {
-    if (configuredOverride) assertPublicUrl(configuredOverride);
-    return configuredBaseUrl.replace(/\/+$/, "");
-  }
-
-  let parsed;
-  try {
-    parsed = new URL(clientOverride);
-  } catch {
-    throw new Error("Invalid search base URL");
-  }
+  const override = clientOverride || configuredOverride;
+  if (!override) return config.baseUrl.replace(/\/+$/, "");
+  const parsed = URL.parse(override);
+  if (!parsed) throw new Error("Invalid search base URL");
   assertPublicUrl(parsed);
-  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+  if (parsed.username || parsed.password || /[?#\\\s]/.test(override)) {
     throw new Error("Search base URL cannot contain credentials, a query or a fragment");
   }
   if (params.token && (parsed.protocol !== "https:" || parsed.origin !== URL.parse(configuredBaseUrl)?.origin)) {
     throw new Error("Search base URL with stored credentials must use the configured HTTPS origin");
   }
-  return clientOverride.replace(/\/+$/, "");
+  return parsed.href.replace(/\/+$/, "");
 }
 
 /**
@@ -190,15 +184,26 @@ function buildPerplexityRequest(config, params) {
 
 function buildExaRequest(config, params) {
   const { includes, excludes } = parseDomainFilter(params.domainFilter);
-  const body = {
-    query: params.query,
-    numResults: params.maxResults,
-    type: "auto",
-    text: true,
-    highlights: true,
+  const options = params.providerOptions?.exa;
+  const content = params.contentOptions;
+  const native = options?.contents;
+  const text = content?.full_page ?? native?.text ?? true;
+  const contents = {
+    text: text && content?.max_characters
+      ? { maxCharacters: Math.min(content.max_characters, 1_000_000) } : text,
+    highlights: content?.snippet ?? native?.highlights ?? true,
   };
+  for (const name of ["summary", "extras", "subpages", "subpageTarget", "livecrawlTimeout", "maxAgeHours"]) {
+    if (native?.[name] !== undefined) contents[name] = native[name];
+  }
+  const body = { query: params.query, numResults: params.maxResults, type: options?.type ?? "auto", contents };
+  for (const name of ["category", "userLocation", "moderation", "additionalQueries", "objective", "systemPrompt", "compliance", "startPublishedDate", "endPublishedDate"]) {
+    if (options?.[name] !== undefined) body[name] = options[name];
+  }
   if (includes.length) body.includeDomains = includes;
   if (excludes.length) body.excludeDomains = excludes;
+  if (params.country) body.userLocation = params.country;
+  if (params.timeRange && params.timeRange !== "any") body.startPublishedDate = publishedSince(params.timeRange);
   if (params.searchType === "news") body.category = "news";
   return {
     url: resolveBaseUrl(config, params),
@@ -215,11 +220,22 @@ function buildTavilyRequest(config, params) {
   const body = {
     query: params.query,
     max_results: params.maxResults,
-    topic: params.searchType === "news" ? "news" : "general",
+    topic: params.searchType === "finance" || params.searchType === "news" ? params.searchType : "general",
   };
+  const options = params.providerOptions?.tavily;
+  for (const name of ["search_depth", "chunks_per_source", "include_answer", "include_raw_content",
+    "include_images", "include_image_descriptions", "include_favicon", "include_domains_mode",
+    "language", "filter_by_language", "auto_parameters", "exact_match", "include_usage", "safe_search"]) {
+    if (options?.[name] !== undefined) body[name] = options[name];
+  }
   if (includes.length) body.include_domains = includes;
   if (excludes.length) body.exclude_domains = excludes;
   if (params.country) body.country = params.country;
+  if (params.language) body.language = params.language;
+  if (params.timeRange && params.timeRange !== "any") body.time_range = params.timeRange;
+  const content = params.contentOptions;
+  if (content?.full_page === false) body.include_raw_content = false;
+  else if (content?.full_page || content?.format) body.include_raw_content = content.format ?? "markdown";
   return {
     url: resolveBaseUrl(config, params),
     init: {
@@ -281,15 +297,8 @@ function buildLinkupRequest(config, params) {
   if (includes.length) body.includeDomains = includes;
   if (excludes.length) body.excludeDomains = excludes;
   if (params.timeRange && params.timeRange !== "any") {
-    const today = new Date();
-    const toDate = today.toISOString().slice(0, 10);
-    const from = new Date(today);
-    if (params.timeRange === "day") from.setUTCDate(from.getUTCDate() - 1);
-    if (params.timeRange === "week") from.setUTCDate(from.getUTCDate() - 7);
-    if (params.timeRange === "month") from.setUTCMonth(from.getUTCMonth() - 1);
-    if (params.timeRange === "year") from.setUTCFullYear(from.getUTCFullYear() - 1);
-    body.fromDate = from.toISOString().slice(0, 10);
-    body.toDate = toDate;
+    body.fromDate = publishedSince(params.timeRange).slice(0, 10);
+    body.toDate = new Date().toISOString().slice(0, 10);
   }
 
   return {
@@ -487,7 +496,7 @@ const BUILDERS = {
  * @returns {{url: string, init: RequestInit}}
  */
 export function buildSearchRequest(provider, params) {
-  const builder = BUILDERS[provider.id];
+  const builder = Object.hasOwn(BUILDERS, provider.id) && BUILDERS[provider.id];
   if (builder) return builder(provider, params);
 
   return {

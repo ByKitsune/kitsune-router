@@ -7,7 +7,9 @@
 import { createHash } from "node:crypto";
 import { register } from "../index.js";
 import { FORMATS } from "../formats.js";
-import { convertResponsesApiFormat, normalizeToolParameters } from "../formats/responsesApi.js";
+import { convertResponsesApiFormat, isVisibleResponsePart, normalizeToolParameters, visibleResponseContent } from "../formats/responsesApi.js";
+import { isCodexAudioRoute, isInlineChatWav } from "../concerns/requestMedia.js";
+import { encodeDataUri } from "../concerns/image.js";
 import { ROLE, OPENAI_BLOCK, CLAUDE_BLOCK, RESPONSES_ITEM, RESPONSES_TOOL, TOOL_ERROR_PREFIX } from "../schema/index.js";
 import { normalizeMediaPart, splitToolResultContent } from "../concerns/multimodal.js";
 import { expandToolResultMessages } from "../concerns/toolCall.js";
@@ -23,10 +25,10 @@ function callIdMapper(messages) {
   const reserved = new Set();
   const reserve = id => { if (typeof id === "string" && id.length <= MAX_CALL_ID_LEN) reserved.add(id); };
   for (const message of messages) {
-    for (const call of message.tool_calls || []) reserve(call.id);
+    for (const call of message.tool_calls || []) reserve(call?.id);
     reserve(message.tool_call_id);
     for (const block of Array.isArray(message.content) ? message.content : []) {
-      if (block.type === CLAUDE_BLOCK.TOOL_RESULT) reserve(block.tool_use_id);
+      if (block?.type === CLAUDE_BLOCK.TOOL_RESULT) reserve(block.tool_use_id);
     }
   }
   const aliases = new Map();
@@ -78,7 +80,7 @@ function buildReasoningInputItem(msg) {
     summaryText = msg.reasoning;
   } else if (Array.isArray(msg.reasoning_details)) {
     summaryText = msg.reasoning_details
-      .map((d) => (typeof d?.text === "string" ? d.text : typeof d?.content === "string" ? d.content : ""))
+      .map((d) => !isVisibleResponsePart(d) ? "" : typeof d.text === "string" ? d.text : typeof d.content === "string" ? d.content : "")
       .filter(Boolean)
       .join("\n");
   }
@@ -132,6 +134,7 @@ export function openaiToOpenAIResponsesRequest(model, body, stream, credentials,
 
   for (const msg of expandToolResultMessages(messages)) {
     if (msg.role !== ROLE.TOOL) flushToolMedia();
+    const visible = visibleResponseContent(msg.content);
     if (msg.role === ROLE.SYSTEM || msg.role === ROLE.DEVELOPER) {
       // A leading scalar system prompt can use instructions. Preserve every
       // later/native structured instruction at its original input position.
@@ -141,7 +144,7 @@ export function openaiToOpenAIResponsesRequest(model, body, stream, credentials,
         const role = usePositionedInstructions ? ROLE.DEVELOPER : msg.role;
         result.input.push({ type: RESPONSES_ITEM.MESSAGE, role, content: typeof msg.content === "string"
           ? [{ type: RESPONSES_ITEM.INPUT_TEXT, text: msg.content }]
-          : (msg.content || []).map(part => ({ type: RESPONSES_ITEM.INPUT_TEXT, text: part.text })) });
+          : (visible || []).map(part => ({ type: RESPONSES_ITEM.INPUT_TEXT, text: part.text })) });
       }
       hasSystemMessage = true;
       continue;
@@ -157,14 +160,28 @@ export function openaiToOpenAIResponsesRequest(model, body, stream, credentials,
         if (reasoningItem) result.input.push(reasoningItem);
       }
 
-      const hasInputMedia = Array.isArray(msg.content) && msg.content.some(part => normalizeMediaPart(part));
+      const hasInputMedia = msg.role === ROLE.ASSISTANT && Array.isArray(visible) && visible.some(part => normalizeMediaPart(part));
       const contentType = msg.role === ROLE.USER || hasInputMedia ? RESPONSES_ITEM.INPUT_TEXT : RESPONSES_ITEM.OUTPUT_TEXT;
       const content = typeof msg.content === "string"
         ? [{ type: contentType, text: msg.content }]
-        : Array.isArray(msg.content)
-          ? msg.content.map(c => {
+        : Array.isArray(visible)
+          ? visible.map(c => {
+            if (c.type === OPENAI_BLOCK.INPUT_AUDIO || c.type === OPENAI_BLOCK.AUDIO_URL ||
+                c.type === OPENAI_BLOCK.INPUT_VIDEO || c.type === OPENAI_BLOCK.VIDEO_URL) {
+              if (msg.role === ROLE.USER && isCodexAudioRoute(provider, model) && isInlineChatWav(c)) {
+                return { type: OPENAI_BLOCK.INPUT_AUDIO, audio_url: encodeDataUri("audio/wav", c.input_audio.data) };
+              }
+              // The registry guard reports the original path; direct codec
+              // callers can also enter without the admission pass.
+              throw Object.assign(new Error("No supported mapping for this audio or video part on the selected Responses route."), {
+                code: "unsupported_parameter", param: c.type,
+              });
+            }
             c = normalizeMediaPart(c) || c;
-            if (c.type === OPENAI_BLOCK.TEXT) return { type: contentType, text: c.text };
+            if (typeof c === "string") return { type: contentType, text: c };
+            if (c.type === OPENAI_BLOCK.TEXT || c.type === RESPONSES_ITEM.INPUT_TEXT || c.type === RESPONSES_ITEM.OUTPUT_TEXT) {
+              return { type: contentType, text: c.text };
+            }
             // Convert Chat Completions image_url → Responses API input_image
             // Responses API expects: { type: "input_image", image_url: "<url string>" }
             // Chat Completions sends: { type: "image_url", image_url: { url: "...", detail: "..." } }
@@ -201,6 +218,7 @@ export function openaiToOpenAIResponsesRequest(model, body, stream, credentials,
     // Convert tool calls
     if (msg.role === ROLE.ASSISTANT && msg.tool_calls) {
       for (const tc of msg.tool_calls) {
+        if (!tc) continue;
         if (tc.type === RESPONSES_TOOL.CUSTOM && tc.custom) {
           (customCalls ??= new Set()).add(tc.id);
           result.input.push({
@@ -220,8 +238,9 @@ export function openaiToOpenAIResponsesRequest(model, body, stream, credentials,
 
     // Keep parallel tool answers contiguous; emit their media in a vision turn.
     if (msg.role === ROLE.TOOL) {
-      const { text, media } = splitToolResultContent(msg.content);
-      const output = msg.is_error === true && !text.startsWith(TOOL_ERROR_PREFIX) ? `${TOOL_ERROR_PREFIX}${text}` : text;
+      const { text, media } = splitToolResultContent(visible);
+      const failed = msg.is_error === true || msg.status === "error";
+      const output = failed && !text.startsWith(TOOL_ERROR_PREFIX) ? `${TOOL_ERROR_PREFIX}${text}` : text;
       for (const part of media) {
         if (part.type === OPENAI_BLOCK.IMAGE_URL) {
           pendingToolMedia.push({ type: RESPONSES_ITEM.INPUT_IMAGE, image_url: part.image_url.url, detail: part.image_url.detail || "auto" });
@@ -250,12 +269,14 @@ export function openaiToOpenAIResponsesRequest(model, body, stream, credentials,
         return { ...tool.custom, type: RESPONSES_TOOL.CUSTOM };
       }
       if (tool.type === OPENAI_BLOCK.FUNCTION) {
+        const fn = tool.function ?? tool;
         return {
           type: OPENAI_BLOCK.FUNCTION,
-          name: tool.function.name,
-          description: String(tool.function.description || ""),
-          parameters: normalizeToolParameters(tool.function.parameters),
-          strict: tool.function.strict
+          name: fn.name,
+          description: String(fn.description || ""),
+          parameters: normalizeToolParameters(fn.parameters),
+          // Omission is non-strict on Chat but strict-normalized on Responses.
+          strict: fn.strict ?? false
         };
       }
       return tool;
@@ -278,11 +299,12 @@ export function openaiToOpenAIResponsesRequest(model, body, stream, credentials,
   if (body.service_tier !== undefined) result.service_tier = body.service_tier;
   if (body.prompt_cache_key !== undefined) result.prompt_cache_key = body.prompt_cache_key;
   const modernCache = provider === "openai" && usesOpenAIModernPromptCache(stripThinkingSuffix(model));
-  const existingCacheRoute = isGpt62Model(stripThinkingSuffix(model)) && ["codex", "cx", "opencode-zen"].includes(provider);
-  if (body.prompt_cache_options !== undefined && (modernCache || existingCacheRoute)) {
+  const codex = provider === "codex" || provider === "cx";
+  const zenCache = provider === "opencode-zen" && isGpt62Model(stripThinkingSuffix(model));
+  if (body.prompt_cache_options !== undefined && (modernCache || codex || zenCache)) {
     result.prompt_cache_options = body.prompt_cache_options;
   }
-  if (body.prompt_cache_retention !== undefined && provider === "openai" && !modernCache) {
+  if (body.prompt_cache_retention !== undefined && (codex || (provider === "openai" && !modernCache))) {
     result.prompt_cache_retention = body.prompt_cache_retention;
   }
 

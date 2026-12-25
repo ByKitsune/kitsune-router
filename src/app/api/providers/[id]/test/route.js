@@ -15,20 +15,17 @@ export async function POST(request, { params }) {
   }
   try {
     const { id } = await params;
-    const result = await testSingleConnection(id);
+    const result = await testSingleConnection(id, { request });
+    if (request.signal?.aborted) return new Response(null, { status: 499 });
     if (result.code === "official_agent_required") return officialAgentResponse();
 
     if (result.error === "Connection not found") {
       return NextResponse.json({ error: "Connection not found" }, { status: 404 });
     }
 
-    return NextResponse.json({
-      valid: result.valid,
-      error: result.error,
-      refreshed: result.refreshed || false,
-    });
-  } catch (error) {
-    console.log("Error testing connection:", error);
-    return NextResponse.json({ error: error?.message || "Test failed" }, { status: 500 });
+    return NextResponse.json({ refreshed: false, ...result });
+  } catch {
+    if (request.signal?.aborted) return new Response(null, { status: 499 });
+    return NextResponse.json({ valid: false, error: "Connection test failed" }, { status: 500 });
   }
 }

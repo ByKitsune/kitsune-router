@@ -1,31 +1,18 @@
-import { googleAuthorizationUrl, consumeGoogleSignIn } from "../utils/googlePkce.js";
+import { googleAuthorizationUrl, consumeGoogleSignIn, googleLoginSignal, readGoogleLoginResponse } from "../utils/googlePkce.js";
 import { googleLoadedProject, googleOnboardingTier } from "open-sse/services/googleEligibility.js";
 import { ANTIGRAVITY_CONFIG, getOAuthClientMetadata } from "../constants/oauth.js";
-import { FETCH_CONNECT_TIMEOUT_MS } from "open-sse/config/runtimeConfig.js";
-
-async function readOAuthJson(response, operation) {
-  if (!response.ok) {
-    await response.body?.cancel().catch(() => {});
-    throw new Error(`${operation} failed (HTTP ${response.status})`);
-  }
-  try {
-    return await response.json();
-  } catch (error) {
-    if (error?.name === "AbortError") throw error;
-    throw new Error(`${operation} returned invalid JSON`);
-  }
-}
 
 const antigravity = {
   config: ANTIGRAVITY_CONFIG,
   flowType: "authorization_code_pkce",
   buildAuthUrl: googleAuthorizationUrl,
-  exchangeToken: async (config, code, redirectUri, codeVerifier, state) => {
+  exchangeToken: async (config, code, redirectUri, codeVerifier, state, meta, context) => {
+    const signal = googleLoginSignal(context?.signal);
     consumeGoogleSignIn(config, code, redirectUri, codeVerifier, state);
     const response = await fetch(config.tokenUrl, {
       method: "POST",
       redirect: "error",
-      signal: AbortSignal.timeout(FETCH_CONNECT_TIMEOUT_MS),
+      signal,
       headers: {
         "Content-Type": "application/x-www-form-urlencoded",
         Accept: "application/json",
@@ -40,18 +27,10 @@ const antigravity = {
       }),
     });
 
-    const tokens = await readOAuthJson(response, "Token exchange");
-    const validToken = value => typeof value === "string" && value.length > 0 && !/\s/.test(value);
-    if (!validToken(tokens?.access_token) || (tokens.refresh_token != null && !validToken(tokens.refresh_token))
-        || tokens.error || (tokens.expires_in !== undefined && (!Number.isFinite(tokens.expires_in) || tokens.expires_in <= 0))
-        || (tokens.token_type !== undefined && (typeof tokens.token_type !== "string" || tokens.token_type.toLowerCase() !== "bearer"))) {
-      throw new Error("Token exchange returned an invalid token response");
-    }
-    return tokens;
+    return readGoogleLoginResponse(response, "Token exchange", signal);
   },
-  postExchange: async (tokens) => {
-    const signal = AbortSignal.timeout(FETCH_CONNECT_TIMEOUT_MS);
-    signal.throwIfAborted();
+  postExchange: async (tokens, context) => {
+    const signal = googleLoginSignal(context?.signal);
     const loadHeaders = {
       "Authorization": `Bearer ${tokens.access_token}`,
       "Content-Type": "application/json",
@@ -69,7 +48,7 @@ const antigravity = {
         "x-request-source": "local",
       },
     });
-    const userInfo = await readOAuthJson(userInfoRes, "User information request");
+    const userInfo = await readGoogleLoginResponse(userInfoRes, "User information request", signal);
 
     // Load Code Assist to get project ID and tier
     signal.throwIfAborted();
@@ -80,10 +59,7 @@ const antigravity = {
       headers: loadHeaders,
       body: JSON.stringify({ metadata }),
     });
-    const data = await readOAuthJson(loadRes, "Load Code Assist");
-    if (data === null || typeof data !== "object" || Array.isArray(data) || data.error) {
-      throw new Error("Load Code Assist returned an invalid response");
-    }
+    const data = await readGoogleLoginResponse(loadRes, "Load Code Assist", signal);
     const projectId = googleLoadedProject("antigravity", data);
     if (projectId) return { userInfo, projectId };
 
@@ -101,8 +77,7 @@ const antigravity = {
         headers: loadHeaders,
         body: JSON.stringify({ tierId, metadata }),
       });
-      const result = await readOAuthJson(onboardRes, "Antigravity onboarding");
-      if (result?.error || result?.response?.error) throw new Error("Antigravity onboarding returned an error");
+      const result = await readGoogleLoginResponse(onboardRes, "Antigravity onboarding", signal);
       if (result?.done === true) {
         const completedProjectId = googleLoadedProject("antigravity", result.response);
         if (completedProjectId) return { userInfo, projectId: completedProjectId };

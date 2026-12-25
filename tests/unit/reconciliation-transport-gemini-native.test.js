@@ -58,6 +58,7 @@ vi.mock("@/sse/services/auth.js", () => ({
   markAccountUnavailable: async (...args) => { state.failures.push(args); return { shouldFallback: false }; },
 }));
 vi.mock("@/lib/localDb", () => ({ getSettings: async () => ({}), isApiKeyRequired: () => false }));
+vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledModels: async () => ({}) }));
 vi.mock("open-sse/translator/index.js", () => ({ initTranslators: async () => {} }));
 vi.mock("@/lib/usageDb.js", () => ({ enqueueRequestUsage: async (entry) => { state.usage.push(entry); return state.accept?.(entry); } }));
 
@@ -165,7 +166,8 @@ describe("native Gemini audio transport reconciliation", () => {
     const body = await response.json();
     expect(response.status).toBe(status);
     expect(body.error.message).not.toMatch(/gemini|private@|synthetic-private-token/);
-    expect(body.error.code).toBe(String(status));
+    expect(body.error.code).toBe(status);
+    expect(body.error.request_id).toBe(response.headers.get("x-request-id"));
     expect(body.error.status).toBe(nativeStatus);
     expect(response.headers.get("retry-after")).toMatch(/^6[01]$/);
     expect(state.failures[0][0]).toBe("native-fixture");

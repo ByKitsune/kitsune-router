@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+const embedding = vi.hoisted(() => vi.fn());
+vi.mock("@/sse/handlers/embeddings.js", () => ({ handleEmbeddings: embedding }));
+vi.mock("@/dashboardGuard", () => ({ hasValidCliToken: async () => true }));
+vi.mock("@/lib/db/index.js", () => ({ getDisabledByProvider: async () => [] }));
+
 vi.mock("@/lib/localDb", () => ({
   getProviderConnectionById: async () => ({ provider: "jina-ai" }),
   getApiKeys: async () => [],
@@ -20,14 +25,15 @@ describe("provider model probes", () => {
 
   it("probes Jina models through embeddings and checks that a vector was returned", async () => {
     const paths = [];
-    vi.stubGlobal("fetch", vi.fn(async (url, options) => {
-      paths.push(new URL(url).pathname);
-      const { model, input } = JSON.parse(options.body);
+    embedding.mockImplementation(async (request, options) => {
+      expect(options.requiredConnectionId).toBe("example");
+      paths.push(new URL(request.url).pathname);
+      const { model, input } = await request.json();
       expect(model).toMatch(/^jina-ai\//);
       expect(input).toBeTruthy();
       const data = model.endsWith("-v4") ? [] : [{ embedding: [0.1, 0.2] }];
       return Response.json({ data });
-    }));
+    });
     const response = await POST(new Request("http://localhost/api/providers/example/test-models"), { params: { id: "example" } });
     expect(response.status).toBe(200);
     const { results } = await response.json();
@@ -39,11 +45,10 @@ describe("provider model probes", () => {
 
 it.each([0,1])("retains sibling results after model probe %i times out (#6135)", async failure => {
   let calls = 0;
-  const fetcher = vi.fn(async () => {
+  embedding.mockImplementation(async () => {
     if (calls++ === failure) throw new DOMException("private token", "TimeoutError");
     return Response.json({ data: [{embedding:[0.1]}] });
   });
-  vi.stubGlobal("fetch",fetcher);
   const response = await POST(new Request("http://localhost/api/providers/example/test-models"), {params:{id:"example"}});
   const {results} = await response.json();
   expect(response.status).toBe(200);

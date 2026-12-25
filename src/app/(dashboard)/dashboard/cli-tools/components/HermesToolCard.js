@@ -6,7 +6,8 @@ import Image from "next/image";
 import BaseUrlSelect from "./BaseUrlSelect";
 import { rememberEndpoint } from "./cliEndpointPresets";
 import ApiKeySelect from "./ApiKeySelect";
-import { matchKnownEndpoint } from "./cliEndpointMatch";
+import { normalizeV1BaseUrl } from "open-sse/utils/providerNodeUrl.js";
+import { isHermesKey } from "@/lib/cliTools/keySyntax.js";
 
 const ENDPOINT = "/api/cli-tools/hermes-settings";
 
@@ -30,40 +31,25 @@ export default function HermesToolCard({
   const [applying, setApplying] = useState(false);
   const [restoring, setRestoring] = useState(false);
   const [message, setMessage] = useState(null);
-  const [selectedApiKey, setSelectedApiKey] = useState("");
+  const [keyChoice, setKeyChoice] = useState(null);
   const [selectedModel, setSelectedModel] = useState("");
   const [modalOpen, setModalOpen] = useState(false);
   const [modelAliases, setModelAliases] = useState({});
   const [showManualConfigModal, setShowManualConfigModal] = useState(false);
-  const [customBaseUrl, setCustomBaseUrl] = useState("");
+  const [customBaseUrl, setCustomBaseUrl] = useState(null);
   const hasInitializedModel = useRef(false);
 
   const currentBaseUrl = hermesStatus?.settings?.model?.base_url || "";
 
-  const getConfigStatus = () => {
-    if (!hermesStatus?.installed) return null;
-    const cfg = hermesStatus.settings?.model;
-    if (!cfg?.base_url) return "not_configured";
-    if (matchKnownEndpoint(cfg.base_url, { tunnelPublicUrl, tailscaleUrl })) return "configured";
-    return "other";
-  };
-
-  const configStatus = getConfigStatus();
-
-  const fetchModelAliases = async () => {
-    try {
-      const res = await fetch("/api/models/alias");
-      const data = await res.json();
-      if (res.ok) setModelAliases(data.aliases || {});
-    } catch (error) {
-      console.log("Error fetching model aliases:", error);
-    }
-  };
+  const effectiveBaseUrl = normalizeV1BaseUrl(customBaseUrl ?? (currentBaseUrl || baseUrl));
+  const selectedApiKey = keyChoice?.endpoint === effectiveBaseUrl ? keyChoice.value : "";
+  const configStatus = !hermesStatus?.installed ? null
+    : hermesStatus.hasKitsuneRouter ? "configured" : currentBaseUrl ? "other" : "not_configured";
 
   const checkStatus = async () => {
     setChecking(true);
     try {
-      const res = await fetch(ENDPOINT);
+      const res = await fetch(ENDPOINT, { cache: "no-store" });
       const data = await res.json();
       setHermesStatus(data);
     } catch (error) {
@@ -72,17 +58,6 @@ export default function HermesToolCard({
       setChecking(false);
     }
   };
-
-  useEffect(() => {
-    let cancelled = false;
-    if (apiKeys?.length > 0 && !selectedApiKey) {
-      const nextApiKey = apiKeys[0].key;
-      (async () => {
-        if (!cancelled) setSelectedApiKey(nextApiKey);
-      })();
-    }
-    return () => { cancelled = true; };
-  }, [apiKeys, selectedApiKey]);
 
   useEffect(() => {
     let cancelled = false;
@@ -98,11 +73,11 @@ export default function HermesToolCard({
   useEffect(() => {
     if (!isExpanded) return;
     let cancelled = false;
-    if (!hermesStatus) {
+    if (!hermesStatus || (hermesStatus.installed && !hermesStatus.settings)) {
       (async () => {
         setChecking(true);
         try {
-          const res = await fetch(ENDPOINT);
+          const res = await fetch(ENDPOINT, { cache: "no-store" });
           const data = await res.json();
           if (!cancelled) setHermesStatus(data);
         } catch (error) {
@@ -126,7 +101,7 @@ export default function HermesToolCard({
 
   useEffect(() => {
     let cancelled = false;
-    if (hermesStatus?.installed && !hasInitializedModel.current) {
+    if (hermesStatus?.settings && !hasInitializedModel.current) {
       hasInitializedModel.current = true;
       const cfg = hermesStatus.settings?.model;
       if (cfg?.default) {
@@ -139,43 +114,25 @@ export default function HermesToolCard({
     return () => { cancelled = true; };
   }, [hermesStatus]);
 
-  const normalizeLocalhost = (url) => url.replace("://localhost", "://127.0.0.1");
-
-  const getLocalBaseUrl = () => {
-    if (typeof window !== "undefined") {
-      return normalizeLocalhost(window.location.origin);
-    }
-    return "http://127.0.0.1:20128";
-  };
-
-  const getEffectiveBaseUrl = () => {
-    const url = customBaseUrl || getLocalBaseUrl();
-    return url.endsWith("/v1") ? url : `${url}/v1`;
-  };
-
   const handleApply = async () => {
     setApplying(true);
     setMessage(null);
     try {
-      const keyToUse = selectedApiKey?.trim()
-        || (apiKeys?.length > 0 ? apiKeys[0].key : null)
-        || (!cloudEnabled ? "sk_kitsunerouter" : null);
-
       const res = await fetch(ENDPOINT, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          baseUrl: getEffectiveBaseUrl(),
-          apiKey: keyToUse,
+          baseUrl: effectiveBaseUrl,
+          apiKey: selectedApiKey.trim() || undefined,
           model: selectedModel,
         }),
       });
       const data = await res.json();
       if (res.ok) {
         // Remember the endpoint so it stays selectable next time
-        rememberEndpoint(getEffectiveBaseUrl(), { tunnelPublicUrl, tailscaleUrl });
+        rememberEndpoint(effectiveBaseUrl, { tunnelPublicUrl, tailscaleUrl });
         setMessage({ type: "success", text: "Settings applied successfully!" });
-        checkStatus();
+        await checkStatus();
       } else {
         setMessage({ type: "error", text: data.error || "Failed to apply settings" });
       }
@@ -195,7 +152,8 @@ export default function HermesToolCard({
       if (res.ok) {
         setMessage({ type: "success", text: "Settings reset successfully!" });
         setSelectedModel("");
-        checkStatus();
+        setKeyChoice(null);
+        await checkStatus();
       } else {
         setMessage({ type: "error", text: data.error || "Failed to reset settings" });
       }
@@ -212,16 +170,15 @@ export default function HermesToolCard({
   };
 
   const getManualConfigs = () => {
-    const keyToUse = (selectedApiKey && selectedApiKey.trim())
-      ? selectedApiKey
-      : (!cloudEnabled ? "sk_kitsunerouter" : "<API_KEY_FROM_DASHBOARD>");
-
-    const yamlContent = `model:\n  default: "${selectedModel || "provider/model-id"}"\n  provider: "custom"\n  base_url: "${getEffectiveBaseUrl()}"\n  api_key: \${OPENAI_API_KEY}\n`;
-    const envContent = `OPENAI_API_KEY=${keyToUse}\n`;
-
+    if (!effectiveBaseUrl) return [];
+    const key = selectedApiKey.trim();
+    const yamlContent = `model:\n  default: ${JSON.stringify(selectedModel || "provider/model-id")}\n  provider: "custom"\n  base_url: ${JSON.stringify(effectiveBaseUrl)}\n  api_key: "\${KITSUNE_ROUTER_API_KEY}"\n`;
+    const envContent = isHermesKey(key)
+      ? `KITSUNE_ROUTER_API_KEY=${key}\n`
+      : "# Set KITSUNE_ROUTER_API_KEY to an active key for this gateway.\n";
     return [
-      { filename: "~/.hermes/config.yaml", content: yamlContent },
-      { filename: "~/.hermes/.env", content: envContent },
+      { filename: hermesStatus?.configPath || "~/.hermes/config.yaml", content: yamlContent },
+      { filename: hermesStatus?.envPath || "~/.hermes/.env", content: envContent },
     ];
   };
 
@@ -254,7 +211,14 @@ export default function HermesToolCard({
             </div>
           )}
 
-          {!checking && hermesStatus && !hermesStatus.installed && (
+          {!checking && hermesStatus?.error && (
+            <div role="alert" className="flex items-center justify-between gap-2 text-sm text-red-600">
+              <span>{hermesStatus.error}</span>
+              <Button size="sm" variant="outline" onClick={checkStatus}>Retry</Button>
+            </div>
+          )}
+
+          {!checking && hermesStatus && !hermesStatus.error && !hermesStatus.installed && (
             <div className="flex flex-col gap-4">
               <div className="flex flex-col gap-3 p-4 bg-yellow-500/10 border border-yellow-500/30 rounded-lg">
                 <div className="flex items-start gap-3">
@@ -281,7 +245,7 @@ export default function HermesToolCard({
                   <span className="text-xs font-semibold text-text-main sm:text-right sm:text-sm">Select Endpoint</span>
                   <span className="material-symbols-outlined hidden text-text-muted text-[14px] sm:inline">arrow_forward</span>
                   <BaseUrlSelect
-                    value={customBaseUrl || getEffectiveBaseUrl()}
+                    value={customBaseUrl ?? effectiveBaseUrl ?? ""}
                     onChange={setCustomBaseUrl}
                     requiresExternalUrl={tool.requiresExternalUrl}
                     tunnelEnabled={tunnelEnabled}
@@ -305,7 +269,8 @@ export default function HermesToolCard({
                 <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-[8rem_auto_1fr_auto] sm:items-center sm:gap-2">
                   <span className="text-xs font-semibold text-text-main sm:text-right sm:text-sm">API Key</span>
                   <span className="material-symbols-outlined hidden text-text-muted text-[14px] sm:inline">arrow_forward</span>
-                  <ApiKeySelect value={selectedApiKey} onChange={setSelectedApiKey} apiKeys={apiKeys} cloudEnabled={cloudEnabled} />
+                  <ApiKeySelect key={effectiveBaseUrl} value={selectedApiKey} autoSelectFirst={false}
+                    onChange={value => setKeyChoice({ endpoint: effectiveBaseUrl, value })} apiKeys={apiKeys} cloudEnabled={cloudEnabled} />
                 </div>
 
                 <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-[8rem_auto_1fr_auto] sm:items-center sm:gap-2">
@@ -327,13 +292,13 @@ export default function HermesToolCard({
               )}
 
               <div className="flex flex-col sm:flex-row sm:items-center gap-2">
-                <Button variant="primary" size="sm" onClick={handleApply} disabled={!selectedModel} loading={applying} className="w-full sm:w-auto">
+                <Button variant="primary" size="sm" onClick={handleApply} disabled={!selectedModel.trim() || !effectiveBaseUrl || restoring} loading={applying} className="w-full sm:w-auto">
                   <span className="material-symbols-outlined text-[14px] mr-1">save</span>Apply
                 </Button>
-                <Button variant="outline" size="sm" onClick={handleReset} disabled={!hermesStatus?.hasKitsuneRouter} loading={restoring} className="w-full sm:w-auto">
+                <Button variant="outline" size="sm" onClick={handleReset} disabled={!hermesStatus?.hasKitsuneRouter || applying} loading={restoring} className="w-full sm:w-auto">
                   <span className="material-symbols-outlined text-[14px] mr-1">restore</span>Reset
                 </Button>
-                <Button variant="ghost" size="sm" onClick={() => setShowManualConfigModal(true)} className="w-full sm:w-auto">
+                <Button variant="ghost" size="sm" disabled={!effectiveBaseUrl} onClick={() => setShowManualConfigModal(true)} className="w-full sm:w-auto">
                   <span className="material-symbols-outlined text-[14px] mr-1">content_copy</span>Manual Config
                 </Button>
               </div>
@@ -358,7 +323,7 @@ export default function HermesToolCard({
         isOpen={showManualConfigModal}
         onClose={() => setShowManualConfigModal(false)}
         title="Hermes Agent - Manual Configuration"
-        configs={getManualConfigs()}
+        configs={showManualConfigModal ? getManualConfigs() : []}
       />
     </Card>
   );

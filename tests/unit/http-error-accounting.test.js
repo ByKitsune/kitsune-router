@@ -27,6 +27,88 @@ function executorResponse(body, status = 500) {
 }
 
 describe("bounded private HTTP-error accounting", () => {
+  it.each([
+    ["truncated", "{}", { "content-length": "32" }],
+    ["range", "{}", { "content-range": "bytes 0-1/12" }],
+    ["oversized declaration", "{}", { "content-length": "67108865" }],
+    ["invalid UTF-8", new Uint8Array([123, 34, 0xff, 34, 58, 48, 125]), {}],
+    ["malformed success", '{"private-account-echo":', {}],
+    ["non-envelope", "null", {}],
+  ])("stops on a %s JSON success without attempting another account or retaining raw bytes", async (_name, text, headers) => {
+    const response = new Response(text, { headers: { ...headers, "content-type": "application/json" } });
+    io.execute.mockResolvedValueOnce({ ...executorResponse({}), response });
+    const result = await dispatch();
+    expect(result.response.status).toBe(502);
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    expect(await result.response.text()).not.toContain("private-account-echo");
+    expect(response.body.locked).toBe(false);
+    expect(io.enqueue).not.toHaveBeenCalled();
+  });
+
+  it("cancels a blocked JSON success at the total body deadline without waiting for hostile cleanup", async () => {
+    const { UPSTREAM_JSON_TIMEOUT_MS } = await import("open-sse/config/runtimeConfig.js");
+    vi.useFakeTimers();
+    const cancel = vi.fn(() => new Promise(() => {}));
+    const reading = Promise.withResolvers();
+    const stream = new ReadableStream({ pull() { reading.resolve(); }, cancel }, { highWaterMark: 0 });
+    io.execute.mockResolvedValueOnce({ ...executorResponse({}), response: new Response(stream, { headers: { "content-type": "application/json" } }) });
+    try {
+      const pending = dispatch();
+      await reading.promise;
+      await vi.advanceTimersByTimeAsync(UPSTREAM_JSON_TIMEOUT_MS);
+      const result = await pending;
+      expect(result.status).toBe(504);
+      expect(result.response.headers.get("x-should-retry")).toBe("false");
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(stream.locked).toBe(false);
+      expect(io.enqueue).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(["direct", "native"])("distinguishes %s response-header timeouts from unknown delivery", async origin => {
+    const { UpstreamHeadersTimeout } = await import("open-sse/config/accountTransport.js");
+    const timeout = new UpstreamHeadersTimeout();
+    io.execute.mockRejectedValueOnce(origin === "direct" ? timeout : Object.assign(new TypeError("fetch failed"), {
+      cause: { code: "UND_ERR_HEADERS_TIMEOUT" },
+    }));
+    const result = await dispatch();
+    expect(result.status).toBe(504);
+    expect((await result.response.json()).error).toMatchObject({ code: "upstream_headers_timeout", type: "timeout_error" });
+    io.execute.mockRejectedValueOnce(Object.assign(new Error("private delivery detail"), {
+      code: "UPSTREAM_DELIVERY_UNCONFIRMED", cause: timeout,
+    }));
+    const uncertain = await dispatch();
+    expect(uncertain.response.status).toBe(502);
+    expect(uncertain.response.headers.get("x-should-retry")).toBe("false");
+    expect((await uncertain.response.json()).error.code).toBe("upstream_delivery_unconfirmed");
+    expect(io.enqueue).not.toHaveBeenCalled();
+  });
+
+  it.each(["UPSTREAM_QUEUE_LIMIT", "UPSTREAM_POOL_LIMIT", "UPSTREAM_POOL_CLOSED"])(
+    "does not blame a provider or instruct the router to retry local %s", async code => {
+      io.execute.mockRejectedValueOnce(Object.assign(new TypeError("private-canary"), { cause: { code } }));
+      const result = await dispatch();
+      expect(result.localRoutingFailure).toBe(true);
+      expect(result.response.status).toBe(503);
+      expect(result.response.headers.get("x-should-retry")).toBe("false");
+      const data = await result.response.json();
+      expect(data.error.code).toBe("upstream_capacity_unavailable");
+      expect(JSON.stringify(data)).not.toContain("private-canary");
+      expect(io.enqueue).not.toHaveBeenCalled();
+    },
+  );
+
+  it("rejects failed executor image preparation without echoing a signed URL or recording generation", async () => {
+    io.execute.mockRejectedValueOnce(Object.assign(new Error("private-canary https://private.invalid/image"), { code: "image_prefetch_failed" }));
+    const result = await dispatch();
+    expect(result.status).toBe(400);
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    const payload = await result.response.json();
+    expect(payload.error.code).toBe("image_prefetch_failed");
+    expect(JSON.stringify(payload)).not.toContain("private");
+    expect(io.enqueue).not.toHaveBeenCalled();
+  });
+
   it("keeps the public/parser diagnostic limit at 8KiB while reading a separate bounded accounting body", async () => {
     const privateBody = { error: { message: "private-long-diagnostic".repeat(500), details: { privateData: "hidden" } }, usage: { input_tokens: 3, output_tokens: 5 } };
     const observed = vi.fn(); let diagnosticBytes;
@@ -41,13 +123,29 @@ describe("bounded private HTTP-error accounting", () => {
     expect(response.body.locked).toBe(false);
   });
 
+  it.each([true, false])("requires EOF before trusting an exact-size accounting document (complete=%s)", async complete => {
+    const usage = { input_tokens: 1, output_tokens: 2 };
+    const prefix = JSON.stringify({ error: "denied", usage }).padEnd(MAX_UPSTREAM_ACCOUNTING_BYTES);
+    const observed = vi.fn();
+    const response = new Response(new ReadableStream({ start(controller) {
+      controller.enqueue(Buffer.from(prefix));
+      if (!complete) controller.enqueue(Buffer.from("x"));
+      controller.close();
+    } }), { status: 429 });
+    const result = await parseUpstreamError(response, null, observed);
+    expect(observed).toHaveBeenCalledExactlyOnceWith({ usage, error: {} }, { complete, uncertain: !complete });
+    if (!complete) expect(result.noReplay).toBe(true);
+    expect(response.body.locked).toBe(false);
+  });
+
   it("stops reading after the accounting cap and releases the reader before upstream cancellation settles", async () => {
     let pulls = 0;
     const cancel = vi.fn(() => new Promise(() => {}));
     const stream = new ReadableStream({ pull(controller) { pulls++; controller.enqueue(new Uint8Array(4096).fill(120)); }, cancel }, { highWaterMark: 0 });
     const observed = vi.fn();
     await parseUpstreamError(new Response(stream, { status: 500 }), null, observed);
-    expect(pulls).toBe(MAX_UPSTREAM_ACCOUNTING_BYTES / 4096);
+    // One extra read can distinguish a full final chunk from a prefix.
+    expect(pulls).toBeLessThanOrEqual(MAX_UPSTREAM_ACCOUNTING_BYTES / 4096 + 1);
     expect(observed).toHaveBeenCalledExactlyOnceWith(null, { complete: false, uncertain: true });
     expect(cancel).toHaveBeenCalledOnce(); expect(stream.locked).toBe(false);
   });
@@ -140,6 +238,99 @@ describe("bounded private HTTP-error accounting", () => {
       expect(stream.locked).toBe(false);
       expect(vi.getTimerCount()).toBe(0);
     } finally { vi.useRealTimers(); }
+  });
+
+  it.each([
+    { usage: { total_tokens: 37 } },
+    { response: { usage: { total_tokens: 37 } } },
+    { x_groq: { usage: { total_tokens: 37 }, id: "private-canary" } },
+  ])("does not invent an input/output split or replay a measured total-only failure %#", async evidence => {
+    io.execute.mockResolvedValueOnce(executorResponse({ ...evidence, error: { message: "Unavailable" } }, 503));
+    const result = await dispatch();
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    expect(io.enqueue).toHaveBeenCalledOnce();
+    const { tokens } = io.enqueue.mock.calls[0][0];
+    expect(tokens).toMatchObject({ total_tokens: 37, token_counts_partial: true });
+    expect(tokens).not.toHaveProperty("prompt_tokens");
+    expect(tokens).not.toHaveProperty("completion_tokens");
+    expect(JSON.stringify(tokens)).not.toContain("private-canary");
+  });
+
+  it.each([
+    [{ input_tokens_details: { cache_write_tokens_details: { ttl_30m_tokens: 13 } } }, { cache_write_tokens: 13, cache_write_30m_tokens: 13 }],
+    [{ output_tokens_details: { reasoning_tokens: 21 } }, { reasoning_tokens: 21 }],
+    [{ cache_creation: { ephemeral_1h_input_tokens: 34 } }, { cache_creation_input_tokens: 34, cache_creation_1h_tokens: 34 }],
+  ])("retains a metered subset without fabricating a free split %#", async (usage, expected) => {
+    io.execute.mockResolvedValueOnce(executorResponse({ usage, error: { message: "Unavailable" } }, 503));
+    const result = await dispatch();
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    expect(io.enqueue).toHaveBeenCalledOnce();
+    const { tokens } = io.enqueue.mock.calls[0][0];
+    expect(tokens).toMatchObject({ ...expected, token_counts_partial: true });
+    expect(tokens).not.toHaveProperty("prompt_tokens");
+    expect(tokens).not.toHaveProperty("completion_tokens");
+    expect(tokens).not.toHaveProperty("total_tokens");
+  });
+
+  it.each(["usage", "totalUsage"])('preserves a Command Code failure receipt in error.%s only once', async name => {
+    const native = { inputTokens: 12, outputTokens: 7, totalTokens: 19, inputTokenDetails: { cacheReadTokens: 4 },
+      outputTokenDetails: { reasoningTokens: 3 }, extra: "private-canary" };
+    const observed = vi.fn();
+    const failure = await parseUpstreamError(Response.json({ error: { isRetryable: false, [name]: native } }, { status: 503 }),
+      { provider: "commandcode" }, observed);
+    expect(failure.noReplay).toBe(true);
+    expect(observed).toHaveBeenCalledOnce();
+    const projection = observed.mock.calls[0][0];
+    expect(extractUsageFromResponse(projection)).toMatchObject({ prompt_tokens: 12, completion_tokens: 7,
+      total_tokens: 19, cached_tokens: 4, reasoning_tokens: 3 });
+    expect(JSON.stringify(projection)).not.toContain("private-canary");
+  });
+
+  it("protects typed error accounting, not a request echo or its embedded tool examples", async () => {
+    const usage = { input_tokens: 9, output_tokens: 7, output_tokens_details: { thinking_tokens: 4 } };
+    const observed = vi.fn();
+    await parseUpstreamError(Response.json({ error: { usage, request: { usage: { input_tokens: 999 } } } }, { status: 502 }),
+      { provider: "claude" }, observed);
+    expect(extractUsageFromResponse(observed.mock.calls[0][0])).toMatchObject({ prompt_tokens: 9, completion_tokens: 7,
+      reasoning_tokens: 4, total_tokens: 16 });
+    expect(JSON.stringify(observed.mock.calls)).not.toContain("999");
+  });
+  it("will not replay a nominal success that returned a metered, incomplete batch of choices", async () => {
+    io.execute.mockResolvedValueOnce({ ...executorResponse({ choices: [{ index: 0, message: { role: "assistant", content: "only one choice" } }],
+      usage: { prompt_tokens: 2, completion_tokens: 3, total_tokens: 5 } }, 200), transformedBody: { n: 2 } });
+    const result = await dispatch({ modelInfo: { provider: "openai", model: "gpt-4o" }, sourceFormatOverride: "openai",
+      body: { messages: [{ role: "user", content: "fixture" }], stream: false, n: 2 } });
+    expect(result.response.status).toBe(502);
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    expect(io.enqueue).toHaveBeenCalledOnce();
+    expect(io.enqueue.mock.calls[0][0]).toMatchObject({ status: "error", tokens: { total_tokens: 5 } });
+  });
+  it.each(["abort", "transport", "rejected receipt"])("settles measured native work before a lost handoff (%s)", async mode => {
+    const caller = new AbortController();
+    io.execute.mockImplementationOnce(async ({ onUsageObserved }) => {
+      onUsageObserved({ prompt_tokens: 13, completion_tokens: 2 });
+      onUsageObserved({ prompt_tokens: 13, completion_tokens: 7 });
+      if (mode !== "transport") caller.abort(new Error("client gone"));
+      throw new Error("private preflight details");
+    });
+    if (mode === "rejected receipt") io.enqueue.mockResolvedValueOnce({ accepted: false });
+    const result = await dispatch({ modelInfo: { provider: "trae", model: "fixture" }, clientSignal: caller.signal });
+    expect(result.response.status).toBe(mode === "rejected receipt" ? 503 : mode === "transport" ? 502 : 499);
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    expect(await result.response.text()).not.toContain("private preflight details");
+    expect(io.execute).toHaveBeenCalledOnce();
+    expect(io.enqueue).toHaveBeenCalledOnce();
+    expect(io.enqueue.mock.calls[0][0]).toMatchObject({ status: mode === "transport" ? "error" : "aborted",
+      tokens: { prompt_tokens: 13, completion_tokens: 7, total_tokens: 20 } });
+  });
+
+  it("retains a Groq error trailer without retaining vendor diagnostics", async () => {
+    const trailer = { usage: { prompt_tokens: 17, completion_tokens: 9 }, id: "private-canary" };
+    io.execute.mockResolvedValueOnce(executorResponse({ usage: {}, x_groq: trailer, error: { message: "Overloaded" } }, 503));
+    const result = await dispatch();
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    expect(io.enqueue.mock.calls[0][0]).toMatchObject({ tokens: { prompt_tokens: 17, completion_tokens: 9 } });
+    expect(JSON.stringify(io.enqueue.mock.calls)).not.toContain("private-canary");
   });
 
   it("keeps envelope-level Google usage aliases in the accounting projection", async () => {

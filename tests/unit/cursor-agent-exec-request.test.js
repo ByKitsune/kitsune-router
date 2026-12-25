@@ -72,8 +72,8 @@ describe("CursorExecutor AgentService exec_request handling", () => {
       stream: true,
     });
 
-    expect(written.length).toBe(2); // run frame + request-context reply
     const events = parseSSE(await result.response.text());
+    expect(written.length).toBe(2); // run frame + request-context reply
     const content = events.map((e) => e.choices?.[0]?.delta?.content || "").join("");
     expect(content).toBe("hello");
   });
@@ -92,6 +92,8 @@ describe("CursorExecutor AgentService exec_request handling", () => {
 
     const errorEvent = events.find((e) => e.error);
     expect(errorEvent?.error?.message).toContain("unsupported IDE tool");
+    expect(errorEvent.error).toMatchObject({ code: "unsupported_ide_tool", status: 400 });
+    expect(body.match(/data: \[DONE\]/g)).toHaveLength(1);
     expect(events.some((e) => e.choices?.[0]?.finish_reason === "stop")).toBe(false);
   });
 

@@ -42,8 +42,7 @@ function nativeParameters(body, requestedModel = model) {
 }
 
 describe("selected Antigravity upstream tool-schema fixes", () => {
-  // Adapted from 9Router 8db1f4ae, retaining Kitsune's schema-map and legacy
-  // placeholder behavior rather than applying the upstream recursive walk.
+  // Adapted from 9Router 8db1f4ae, retaining Kitsune's schema-map handling.
   it("enforces Gemini type predicates without corrupting reserved property names", () => {
     const schema = {
       type: "object",
@@ -64,7 +63,7 @@ describe("selected Antigravity upstream tool-schema fixes", () => {
     const expected = {
       type: "object",
       properties: {
-        items: { type: "string" },
+        items: { type: "string", nullable: true },
         properties: {
           type: "object",
           properties: { items: { type: "string" }, required: { type: "boolean" } },
@@ -424,12 +423,10 @@ describe("selected Antigravity upstream tool-schema fixes", () => {
       expect(() => nativeParameters(nativeRequest(schema))).toThrowError(diagnostic);
     });
 
-    it("retains the legacy placeholder approximation when both prefix and tail are empty schemas", () => {
+    it("does not require a fabricated argument for empty tuple elements", () => {
       const schema = { type: "array", [keyword]: [{}, {}], [tailKeyword]: {} };
       const expected = { type: "array", items: {
-        type: "object",
-        properties: { reason: { type: "string", description: "Brief explanation of why you are calling this tool" } },
-        required: ["reason"],
+        type: "object", properties: { reason: { type: "string" } },
       } };
       expect(clean(schema)).toEqual(expected);
       const body = nativeRequest(schema);
@@ -523,7 +520,7 @@ describe("selected Antigravity upstream tool-schema fixes", () => {
         count: { type: "integer", default: "12", minimum: 0, maximum: 40 },
         default: { type: "string", enum: ["12", "other"] },
         parametersJsonSchema: { type: "array", items: { type: "integer", enum: ["12"] } },
-        parameters_json_schema: { type: "integer", enum: [12], minimum: 1, maximum: 10 },
+        parameters_json_schema: { type: "integer", enum: [12, 9], minimum: 1, maximum: 10 },
       },
       required: ["count", "default", "parametersJsonSchema", "parameters_json_schema"],
       examples: [{ items: [1, 2], parameters_json_schema: { default: "12" } }],
@@ -534,7 +531,7 @@ describe("selected Antigravity upstream tool-schema fixes", () => {
         count: { type: "integer", minimum: 0, maximum: 40 },
         default: { type: "string", enum: ["12", "other"] },
         parametersJsonSchema: { type: "array", items: { type: "integer", minimum: 12, maximum: 12 } },
-        parameters_json_schema: { type: "integer", minimum: 1, maximum: 10 },
+        parameters_json_schema: { type: "integer", minimum: 9, maximum: 9 },
       },
       required: ["count", "default", "parametersJsonSchema", "parameters_json_schema"],
     };
@@ -678,14 +675,13 @@ describe("selected Antigravity upstream tool-schema fixes", () => {
     expect(out.properties.zero).toEqual({ type: "integer", minimum: 0, maximum: 0 });
     expect(out.properties.disabled).toEqual({ type: "boolean" });
     expect(out.properties.composed).toEqual({
-      type: "object",
+      type: "object", nullable: true,
       properties: { const: { type: "string" }, items: { type: "array", items: { type: "string", enum: ["keep"] } } },
       required: ["const"],
     });
-    // Preserve existing ref stripping, not a claim that this legacy sanitizer
-    // resolves refs or enforces their constraints. The source must keep them.
+    // The closed Schema wire keeps the referenced choices, not the $defs map.
     expect(out).not.toHaveProperty("$defs");
-    expect(out.properties.reference).toEqual({ type: "string" });
+    expect(out.properties.reference).toEqual({ type: "string", enum: ["choice"] });
     expect(schema).toEqual(original);
     const body = nativeRequest(schema);
     const source = structuredClone(body);
@@ -693,17 +689,17 @@ describe("selected Antigravity upstream tool-schema fixes", () => {
     expect(body).toEqual(source);
   });
 
-  it("retains existing object placeholders for metadata-only and ref-only array items", () => {
-    for (const item of [{}, { title: "Legacy item", default: [] }, { $ref: "#/$defs/Legacy" }]) {
+  it("keeps metadata-only array items optional but refuses missing item definitions", () => {
+    for (const item of [{}, { title: "Legacy item", default: [] }]) {
       const schema = { type: "array", items: { type: "array", items: item } };
       const out = clean(schema);
-      expect(out.items.items).toEqual({
-        type: "object",
-        properties: { reason: { type: "string", description: "Brief explanation of why you are calling this tool" } },
-        required: ["reason"],
-      });
+      expect(out.items.items).toEqual({ type: "object", properties: { reason: { type: "string" } } });
       expect(nativeParameters(nativeRequest(schema))).toEqual(out);
     }
+    const schema = { type: "array", items: { type: "array", items: { $ref: "#/$defs/Legacy" } } };
+    expect(() => nativeParameters(nativeRequest(schema))).toThrow(expect.objectContaining({
+      code: "unsupported_parameter", status: 400, param: "tools",
+    }));
   });
 
   it.each(["gemini-2.5-pro", "claude-sonnet-4-6"])(
@@ -731,7 +727,7 @@ describe("selected Antigravity upstream tool-schema fixes", () => {
       const wire = nativeParameters(translated, requestedModel);
       expect(wire.properties).toEqual({
         enum: { type: "string", enum: ["ready"] },
-        const: { type: "string", enum: ["false"] },
+        const: { type: "boolean" },
         coordinates: { type: "array", items: { type: "number" } },
       });
       expect(source).toEqual(original);
@@ -739,9 +735,14 @@ describe("selected Antigravity upstream tool-schema fixes", () => {
     },
   );
 
-  it.each(["translated Chat", "native passthrough"])("Core returns typed local HTTP 400 for %s tuple rejection", async route => {
+  it.each([
+    ["translated Chat", { pair: { type: "array", items: [{ type: "string" }, { type: "number" }] } }],
+    ["native passthrough", { pair: { type: "array", items: [{ type: "string" }, { type: "number" }] } }],
+    ["translated Chat", { child: { $ref: "#" } }],
+    ["native passthrough", { child: { $ref: "https://example.invalid/untrusted" } }],
+  ])("Core returns scoped HTTP 400 before dispatch for %s schema %j", async (route, properties) => {
     const { handleChatCore } = await import("../../open-sse/handlers/chatCore.js");
-    const schema = { type: "object", properties: { pair: { type: "array", items: [{ type: "string" }, { type: "number" }] } } };
+    const schema = { type: "object", properties };
     const native = route === "native passthrough";
     const body = native ? { ...nativeRequest(schema), userAgent: "antigravity", stream: false } : {
       messages: [{ role: "user", content: "Use the tool." }], stream: false,
@@ -759,9 +760,11 @@ describe("selected Antigravity upstream tool-schema fixes", () => {
     expect(debug.mock.calls.some(([tag]) => tag === "PASSTHROUGH")).toBe(native);
     expect(result.success).toBe(false);
     expect(result.response.status).toBe(400);
-    expect((await result.response.json()).error).toMatchObject({
+    const { error } = await result.response.json();
+    expect(error).toMatchObject({
       type: "invalid_request_error", code: "unsupported_parameter", param: "tools",
     });
+    expect(error.message).not.toContain("example.invalid");
     expect(io.fetch).not.toHaveBeenCalled();
     expect(body).toEqual(original);
   });

@@ -1,12 +1,120 @@
 // Tool call helper functions for translator
 
 import { FORMATS } from "../formats.js";
-import { ROLE, CLAUDE_BLOCK } from "../schema/index.js";
+import { ROLE, CLAUDE_BLOCK, OPENAI_BLOCK, RESPONSES_ITEM } from "../schema/index.js";
 import { splitToolCallId } from "./thoughtSignature.js";
+import { isExplicitToolMediaPart } from "./multimodal.js";
+import { claudeToolOutput } from "./claudeContent.js";
+
+function invalidToolHistory(param, message) {
+  throw Object.assign(new Error(message), { code: "unsupported_parameter", param });
+}
+
+// The Messages bridge needs the original IDs, not the provider's sanitized
+// spellings. Resolve only the current assistant's calls, once each, and emit
+// interleaved follow-ups only after every real result in the batch.
+export function claudeToolBatch() {
+  let pending;
+  let opener;
+  let followups;
+  function finish() {
+    if (pending?.size) {
+      invalidToolHistory(opener, "Supply a result for each tool call before the next assistant turn.");
+    }
+  }
+  return {
+    start(message, param) {
+      finish();
+      opener = param;
+      const ids = getToolCallIds(message);
+      pending = ids.length ? new Set(ids) : null;
+      if (pending && pending.size !== ids.length) {
+        invalidToolHistory(param, "Parallel tool calls must have distinct identifiers.");
+      }
+    },
+    reply(id, param) {
+      if (typeof id !== "string" || !id.trim() || !pending?.delete(id)) {
+        invalidToolHistory(param, "Each tool result must identify an unanswered call from the preceding assistant turn.");
+      }
+      if (!pending.size && followups) {
+        const ready = followups;
+        followups = null;
+        return ready;
+      }
+    },
+    defer(item) {
+      if (!pending?.size) return false;
+      (followups ??= []).push(item);
+      return true;
+    },
+    finish,
+  };
+}
+
+function isResultBlock(part) {
+  return part?.type === CLAUDE_BLOCK.TEXT || part?.type === CLAUDE_BLOCK.TOOL_REFERENCE ||
+    part?.type === CLAUDE_BLOCK.SEARCH_RESULT || part?.type === RESPONSES_ITEM.INPUT_TEXT ||
+    ((part?.type || part?.inlineData || part?.inline_data || part?.fileData || part?.file_data) && isExplicitToolMediaPart(part));
+}
+
+// A JSON value is not a content block merely because it has a `text` field.
+// Inspect only the protocol's content list; never walk arguments or examples.
+function bridgeToolResultContent(content, param) {
+  if (content == null || typeof content === "string") return content ?? "";
+  const parts = Array.isArray(content) ? content : [content];
+  if (!parts.length) return "";
+  let normalized;
+  let hasBlocks = false;
+  let mixed = false;
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (part?.type === CLAUDE_BLOCK.THINKING || part?.type === CLAUDE_BLOCK.REDACTED_THINKING ||
+        part?.type === RESPONSES_ITEM.ENCRYPTED_CONTENT || part?.type === RESPONSES_ITEM.REASONING ||
+        part?.type === RESPONSES_ITEM.REASONING_TEXT) {
+      invalidToolHistory(`${param}.${i}`, "Reasoning blocks cannot be used as tool output.");
+    }
+    if (part?.type === CLAUDE_BLOCK.SEARCH_RESULT &&
+        (typeof part.source !== "string" || !part.source || typeof part.title !== "string" ||
+         !Array.isArray(part.content) || !part.content.length || part.content.some(block =>
+           block?.type !== CLAUDE_BLOCK.TEXT || typeof block.text !== "string" || !block.text) ||
+         (part.citations != null && typeof part.citations.enabled !== "boolean"))) {
+      invalidToolHistory(`${param}.${i}`, "A search result requires a source, title and non-empty text blocks.");
+    }
+    if (!isResultBlock(part)) {
+      mixed = true;
+      continue;
+    }
+    hasBlocks = true;
+    if (part.type === RESPONSES_ITEM.INPUT_TEXT) {
+      normalized ??= parts.slice();
+      normalized[i] = { type: OPENAI_BLOCK.TEXT, text: part.text };
+    }
+  }
+  if (!hasBlocks) return JSON.stringify(content);
+  if (mixed) for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (isResultBlock(part)) continue;
+    normalized ??= parts.slice();
+    normalized[i] = { type: OPENAI_BLOCK.TEXT, text: typeof part === "string" ? part : JSON.stringify(part) };
+  }
+  return normalized ?? parts;
+}
+
+export function bridgeToolResult(block, param) {
+  if (block.status === "running") {
+    invalidToolHistory(`${param}.status`, "This route cannot represent a running Claude tool result. Use native Messages.");
+  }
+  if (block.is_error != null && typeof block.is_error !== "boolean") {
+    invalidToolHistory(`${param}.is_error`, "A tool result's is_error field must be a boolean.");
+  }
+  const path = `${param}.content`;
+  const content = claudeToolOutput(bridgeToolResultContent(block.content, path), path);
+  return { content, is_error: block.is_error === true || block.status === "error" };
+}
 
 // Hybrid Chat clients also send Claude tool_result blocks. Keep their content
 // on tool messages until the destination performs its own media lowering.
-export function* expandToolResultMessages(messages) {
+export function* expandToolResultMessages(messages, preserveErrorStatus = false) {
   for (const msg of messages) {
     if (msg.role !== ROLE.USER || !Array.isArray(msg.content)) {
       yield msg;
@@ -15,9 +123,10 @@ export function* expandToolResultMessages(messages) {
     const content = [];
     let hasResults = false;
     for (const part of msg.content) {
-      if (part.type === CLAUDE_BLOCK.TOOL_RESULT) {
+      if (part?.type === CLAUDE_BLOCK.TOOL_RESULT) {
         hasResults = true;
-        yield { role: ROLE.TOOL, tool_call_id: part.tool_use_id, content: part.content, is_error: part.is_error === true };
+        yield { role: ROLE.TOOL, tool_call_id: part.tool_use_id, content: part.content,
+          is_error: part.is_error === true || (preserveErrorStatus && part.status === "error") };
       } else {
         content.push(part);
       }
@@ -209,14 +318,14 @@ export function getToolCallIds(msg) {
   // OpenAI format: tool_calls array
   if (msg.tool_calls && Array.isArray(msg.tool_calls)) {
     for (const tc of msg.tool_calls) {
-      if (tc.id) ids.push(tc.id);
+      if (tc?.id) ids.push(tc.id);
     }
   }
 
   // Claude format: tool_use blocks in content
   if (Array.isArray(msg.content)) {
     for (const block of msg.content) {
-      if (block.type === "tool_use" && block.id) {
+      if (block?.type === CLAUDE_BLOCK.TOOL_USE && block.id) {
         ids.push(block.id);
       }
     }
@@ -239,7 +348,7 @@ export function hasToolResults(msg, toolCallIds) {
   // Claude format: tool_result blocks in user message content
   if (msg.role === "user" && Array.isArray(msg.content)) {
     for (const block of msg.content) {
-      if (block.type === "tool_result" && toolCallIds.includes(block.tool_use_id)) {
+      if (block?.type === CLAUDE_BLOCK.TOOL_RESULT && toolCallIds.includes(block.tool_use_id)) {
         return true;
       }
     }

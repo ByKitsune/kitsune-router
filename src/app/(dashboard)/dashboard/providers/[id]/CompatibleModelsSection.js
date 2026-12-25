@@ -1,268 +1,158 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import PropTypes from "prop-types";
-import { Button, CapacityBadges } from "@/shared/components";
-import { getProviderCustomModelRows } from "@/shared/utils/providerCustomModels";
-function CompatibleModelRow({ modelId, fullModel, copied, onCopy, onDeleteAlias, onTest, testStatus, isTesting, onEditCaps, caps }) {
-  const borderColor = testStatus === "ok"
-    ? "border-green-500/40"
-    : testStatus === "error"
-    ? "border-red-500/40"
-    : "border-border";
+import { Button, CapacityBadges, Modal } from "@/shared/components";
+import { importCandidates, MODEL_IMPORT_BATCH, MODEL_KIND_LABELS } from "@/shared/utils/providerCustomModels";
 
-  const iconColor = testStatus === "ok"
-    ? "#22c55e"
-    : testStatus === "error"
-    ? "#ef4444"
-    : undefined;
+function ImportPreview({ connectionId, providerId, apiType, existing, importRevision, onRefresh, onClose }) {
+  const [rows, setRows] = useState(null);
+  const [error, setError] = useState("");
+  const [search, setSearch] = useState("");
+  const [price, setPrice] = useState("all");
+  const [selection, setSelection] = useState(() => new Set());
+  const [saving, setSaving] = useState(false);
+  const operation = useRef(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    operation.current = controller;
+    fetch(`/api/providers/${encodeURIComponent(connectionId)}/models`, { cache: "no-store", signal })
+      .then(async response => {
+        if (!response.ok) throw new Error();
+        const data = await response.json();
+        if (!Array.isArray(data.models)) throw new Error();
+        if (!signal.aborted) setRows(data.models);
+      })
+      .catch(() => { if (!signal.aborted) setError("Failed to fetch models, please check the API key"); });
+    return () => controller.abort();
+  }, [connectionId]);
+
+  const candidates = useMemo(() => rows ? importCandidates(rows, existing, providerId, apiType) : [], [rows, existing, providerId, apiType]);
+  const query = search.trim().toLowerCase();
+  const visible = candidates.filter(({ model, price: entryPrice }) => (price === "all" || price === entryPrice)
+    && (!query || model.id.toLowerCase().includes(query) || model.name.toLowerCase().includes(query)));
+  const selected = visible.filter(entry => selection.has(entry.key));
+  const allSelected = selected.length > 0 && selected.length === visible.length;
+  const save = async () => {
+    if (saving || !selected.length) return;
+    const { signal } = operation.current;
+    setSaving(true);
+    setError("");
+    let failure;
+    try {
+      for (let i = 0; i < selected.length; i += MODEL_IMPORT_BATCH) {
+        signal.throwIfAborted();
+        const models = selected.slice(i, i + MODEL_IMPORT_BATCH).map(entry => entry.model);
+        const res = await fetch("/api/models/custom", {
+          method: "POST", headers: { "Content-Type": "application/json" }, signal,
+          body: JSON.stringify({ providerAlias: providerId, connectionId, importRevision, models }),
+        });
+        if (!res.ok) {
+          failure = res.status === 409 ? "Provider configuration changed. Reload before saving." : "Failed to import models";
+          break;
+        }
+      }
+    } catch {
+      failure = "Failed to import models";
+    } finally {
+      // A closed dialog or interrupted batch may already have committed rows.
+      await onRefresh();
+      if (!signal.aborted) {
+        setSaving(false);
+        if (failure) setError(failure);
+        else onClose();
+      }
+    }
+  };
 
   return (
-    <div className={`flex min-w-0 flex-wrap items-start gap-3 rounded-lg border p-3 ${borderColor} hover:bg-bg-alt`}>
-      <span
-        className="material-symbols-outlined text-base text-text-muted"
-        style={iconColor ? { color: iconColor } : undefined}
-      >
-        {testStatus === "ok" ? "check_circle" : testStatus === "error" ? "cancel" : "smart_toy"}
-      </span>
-      <div className="flex-1 min-w-0">
-        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-          <p className="break-all text-sm font-medium">{modelId}</p>
-          <CapacityBadges caps={caps} colorOverride="text-text-muted/70" size={12} />
-        </div>
-        <div className="mt-1 flex min-w-0 flex-wrap items-center gap-1">
-          <code className="max-w-full break-all rounded bg-bg-alt px-1.5 py-0.5 font-mono text-xs leading-5 text-text-muted">{fullModel}</code>
-          <div className="relative group/btn">
-            <button
-              onClick={() => onCopy(fullModel, `model-${modelId}`)}
-              aria-label={`Copy ${fullModel}`} className="flex size-9 items-center justify-center rounded text-text-muted hover:bg-bg-alt hover:text-primary"
-            >
-              <span className="material-symbols-outlined text-sm">
-                {copied === `model-${modelId}` ? "check" : "content_copy"}
-              </span>
-            </button>
-            <span className="pointer-events-none absolute top-5 left-1/2 -translate-x-1/2 text-[10px] text-text-muted whitespace-nowrap opacity-0 group-hover/btn:opacity-100 transition-opacity">
-              {copied === `model-${modelId}` ? "Copied!" : "Copy"}
-            </span>
+    <div className="flex min-w-0 flex-col gap-3">
+      {error && <p role="alert" className="text-sm text-red-500">{error}</p>}
+      {!rows && !error && <p role="status" className="text-sm text-text-muted">Fetching...</p>}
+      {rows && !candidates.length && <p className="text-sm text-text-muted">No new compatible models found.</p>}
+      {candidates.length > 0 && (
+        <>
+          <p className="text-xs leading-5 text-text-muted">Review the provider’s reported capabilities and token limits before importing. Existing models are unchanged.</p>
+          <fieldset disabled={saving} className="flex min-w-0 flex-col gap-2">
+            <div className="flex flex-wrap gap-2">
+              <input type="search" aria-label="Search models..." placeholder="Search models..." value={search}
+                onChange={event => { setSearch(event.target.value); setSelection(new Set()); }}
+                className="min-h-10 min-w-0 flex-1 rounded-lg border border-border bg-surface px-3 py-2 text-sm" />
+              <select aria-label="Price filter" value={price} onChange={event => { setPrice(event.target.value); setSelection(new Set()); }}
+                className="min-h-10 max-w-full rounded-lg border border-border bg-surface px-2 text-sm">
+                <option value="all">All prices</option>
+                <option value="free">Free only</option>
+                <option value="paid">Paid only</option>
+                <option value="unknown">Unknown price</option>
+              </select>
+            </div>
+            <label className="flex min-h-9 items-center gap-2 text-xs font-medium">
+              <input type="checkbox" checked={allSelected} disabled={!visible.length} className="size-4 accent-primary"
+                onChange={() => setSelection(allSelected ? new Set() : new Set(visible.map(entry => entry.key)))} />
+              Select visible models <span className="text-text-muted">({visible.length})</span>
+            </label>
+            <div className="max-h-[38dvh] divide-y divide-border-subtle overflow-y-auto">
+              {!visible.length && <p role="status" className="py-3 text-sm text-text-muted">No models found</p>}
+              {visible.map(({ key, model, price: entryPrice }) => (
+                <label key={key} className="flex min-w-0 cursor-pointer items-center gap-3 py-2">
+                  <input type="checkbox" checked={selection.has(key)} className="size-4 shrink-0 accent-primary" aria-label={model.id}
+                    onChange={() => setSelection(current => {
+                      const next = new Set(current);
+                      if (next.has(key)) next.delete(key); else next.add(key);
+                      return next;
+                    })} />
+                  <span className="min-w-0 flex-1">
+                    <code className="block break-all text-xs">{model.id}</code>
+                    <span className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-text-muted">
+                      <span>{MODEL_KIND_LABELS[model.type]}</span>
+                      <span>{entryPrice === "free" ? "Free" : entryPrice === "paid" ? "Paid" : "Unknown price"}</span>
+                      <CapacityBadges caps={model.caps} size={14} />
+                      {model.caps.contextWindow && <span>Context window: {model.caps.contextWindow}</span>}
+                      {model.caps.maxInput && <span>Max input: {model.caps.maxInput}</span>}
+                      {model.caps.maxOutput && <span>Max output: {model.caps.maxOutput}</span>}
+                    </span>
+                  </span>
+                </label>
+              ))}
+            </div>
+          </fieldset>
+          <div className="flex flex-wrap justify-end gap-2 border-t border-border-subtle pt-3">
+            <Button size="sm" variant="ghost" onClick={onClose}>Cancel</Button>
+            <Button size="sm" icon="download" disabled={!selected.length} loading={saving} onClick={save}>
+              {saving ? "Importing..." : "Import selected"} ({selected.length})
+            </Button>
           </div>
-          {onEditCaps && (
-            <div className="relative group/btn">
-              <button
-                onClick={onEditCaps}
-                className="flex size-9 items-center justify-center rounded text-text-muted transition-colors hover:bg-bg-alt hover:text-primary"
-                title="Configure capabilities"
-              >
-                <span className="material-symbols-outlined text-sm">tune</span>
-              </button>
-              <span className="pointer-events-none absolute top-5 left-1/2 -translate-x-1/2 text-[10px] text-text-muted whitespace-nowrap opacity-0 group-hover/btn:opacity-100 transition-opacity">
-                Capabilities
-              </span>
-            </div>
-          )}
-          {onTest && (
-            <div className="relative group/btn">
-              <button
-                onClick={onTest}
-                aria-label={`Test ${fullModel}`}
-                disabled={isTesting}
-                className="flex size-9 items-center justify-center rounded text-text-muted transition-colors hover:bg-bg-alt hover:text-primary"
-              >
-                <span className="material-symbols-outlined text-sm" style={isTesting ? { animation: "spin 1s linear infinite" } : undefined}>
-                  {isTesting ? "progress_activity" : "science"}
-                </span>
-              </button>
-              <span className="pointer-events-none absolute top-5 left-1/2 -translate-x-1/2 text-[10px] text-text-muted whitespace-nowrap opacity-0 group-hover/btn:opacity-100 transition-opacity">
-                {isTesting ? "Testing..." : "Test"}
-              </span>
-            </div>
-          )}
-        </div>
-      </div>
-      <button
-        onClick={onDeleteAlias}
-        className="flex size-10 shrink-0 items-center justify-center rounded text-red-500 hover:bg-red-500/10"
-        title="Remove model"
-      >
-        <span className="material-symbols-outlined text-sm">delete</span>
-      </button>
+        </>
+      )}
     </div>
   );
 }
 
-export default function CompatibleModelsSection({
-  providerStorageAlias,
-  providerDisplayAlias,
-  modelAliases,
-  customModels,
-  copied,
-  onCopy,
-  onDeleteAlias,
-  onAddCustomModel,
-  onDeleteCustomModel,
-  connections,
-  isAnthropic,
-  onEditCaps,
-}) {
-  const [newModel, setNewModel] = useState("");
-  const [adding, setAdding] = useState(false);
-  const [importing, setImporting] = useState(false);
-  const [testingModelIds, setTestingModelIds] = useState(() => new Set());
-  const [modelTestResults, setModelTestResults] = useState({});
-
-  const handleTestModel = async (modelId) => {
-    if (testingModelIds.has(modelId)) return;
-    setTestingModelIds((prev) => new Set(prev).add(modelId));
-    try {
-      const res = await fetch("/api/models/test", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ model: `${providerStorageAlias}/${modelId}` }),
-      });
-      const data = await res.json();
-      setModelTestResults((prev) => ({ ...prev, [modelId]: data.ok ? "ok" : "error" }));
-    } catch {
-      setModelTestResults((prev) => ({ ...prev, [modelId]: "error" }));
-    } finally {
-      setTestingModelIds((prev) => { const n = new Set(prev); n.delete(modelId); return n; });
-    }
-  };
-
-  const allModels = getProviderCustomModelRows({
-    customModels,
-    modelAliases,
-    providerAlias: providerStorageAlias,
-    type: "llm",
-  });
-
-  const handleAdd = async () => {
-    if (!newModel.trim() || adding) return;
-    const modelId = newModel.trim();
-    if (allModels.some((model) => model.id === modelId)) {
-      alert("Model already exists for this provider.");
-      return;
-    }
-
-    setAdding(true);
-    try {
-      await onAddCustomModel(modelId);
-      setNewModel("");
-    } catch (error) {
-      console.log("Error adding model:", error);
-    } finally {
-      setAdding(false);
-    }
-  };
-
-  const handleImport = async () => {
-    if (importing) return;
-    const activeConnection = connections.find((conn) => conn.isActive !== false);
-    if (!activeConnection) return;
-
-    setImporting(true);
-    try {
-      const res = await fetch(`/api/providers/${activeConnection.id}/models`);
-      const data = await res.json();
-      if (!res.ok) {
-        alert(data.error || "Failed to import models");
-        return;
-      }
-      const models = data.models || [];
-      if (models.length === 0) {
-        alert("No models returned from /models.");
-        return;
-      }
-      let importedCount = 0;
-      for (const model of models) {
-        const modelId = model.id || model.name || model.model;
-        if (!modelId) continue;
-        if (allModels.some((entry) => entry.id === modelId)) continue;
-        await onAddCustomModel(modelId);
-        importedCount += 1;
-      }
-      if (importedCount === 0) {
-        alert("No new models were added.");
-      }
-    } catch (error) {
-      console.log("Error importing models:", error);
-    } finally {
-      setImporting(false);
-    }
-  };
-
-  const canImport = connections.some((conn) => conn.isActive !== false);
-
+export default function CompatibleModelsSection({ connections, providerId, apiType, existing, importRevision, onRefresh }) {
+  const [open, setOpen] = useState(false);
+  const connectionId = connections.find(connection => connection.isActive !== false)?.id;
   return (
-    <div className="flex flex-col gap-4">
-      <p className="text-sm text-text-muted">
-        Add {isAnthropic ? "Anthropic" : "OpenAI"}-compatible models manually or import them from the /models endpoint.
-      </p>
-
-      <div className="flex items-end gap-2 flex-wrap">
-        <div className="min-w-0 w-full flex-1 sm:min-w-[240px]">
-          <label htmlFor="new-compatible-model-input" className="text-xs text-text-muted mb-1 block">Model ID</label>
-          <input
-            id="new-compatible-model-input"
-            type="text"
-            value={newModel}
-            onChange={(e) => setNewModel(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && handleAdd()}
-            placeholder={isAnthropic ? "claude-3-opus-20240229" : "gpt-4o"}
-            className="w-full px-3 py-2 text-sm border border-border rounded-lg bg-background focus:outline-none focus:border-primary"
-          />
-        </div>
-        <Button size="sm" icon="add" onClick={handleAdd} disabled={!newModel.trim() || adding}>
-          {adding ? "Adding..." : "Add"}
-        </Button>
-        <Button size="sm" variant="secondary" icon="download" onClick={handleImport} disabled={!canImport || importing}>
-          {importing ? "Importing..." : "Import from /models"}
-        </Button>
-      </div>
-
-      {!canImport && (
-        <p className="text-xs text-text-muted">
-          Add a connection to enable importing models.
-        </p>
-      )}
-
-      {allModels.length > 0 && (
-        <div className="flex flex-col gap-3">
-          {allModels.map(({ id, alias, source, caps }) => {
-            return (
-              <CompatibleModelRow
-                key={`${source}-${providerStorageAlias}/${id}`}
-                modelId={id}
-                fullModel={`${providerDisplayAlias}/${id}`}
-                copied={copied}
-                onCopy={onCopy}
-                onDeleteAlias={() => source === "custom" ? onDeleteCustomModel(id) : onDeleteAlias(alias)}
-                onTest={connections.length > 0 ? () => handleTestModel(id) : undefined}
-                testStatus={modelTestResults[id]}
-                isTesting={testingModelIds.has(id)}
-                caps={caps}
-                onEditCaps={onEditCaps ? () => onEditCaps(id, caps) : undefined}
-              />
-            );
-          })}
-        </div>
-      )}
-    </div>
+    <>
+      <Button size="sm" variant="secondary" icon="download" disabled={!connectionId || !importRevision}
+        title={!connectionId ? "Add a connection to enable importing models." : undefined} onClick={() => setOpen(true)}>
+        Import from /models
+      </Button>
+      <Modal size="xl" isOpen={open && !!connectionId} title="Import from /models" onClose={() => setOpen(false)}>
+        <ImportPreview key={`${connectionId}:${apiType}:${importRevision}`} connectionId={connectionId}
+          providerId={providerId} apiType={apiType} existing={existing} importRevision={importRevision}
+          onRefresh={onRefresh} onClose={() => setOpen(false)} />
+      </Modal>
+    </>
   );
 }
 
 CompatibleModelsSection.propTypes = {
-  providerStorageAlias: PropTypes.string.isRequired,
-  providerDisplayAlias: PropTypes.string.isRequired,
-  modelAliases: PropTypes.object.isRequired,
-  customModels: PropTypes.arrayOf(PropTypes.object),
-  copied: PropTypes.string,
-  onCopy: PropTypes.func.isRequired,
-  onDeleteAlias: PropTypes.func.isRequired,
-  onAddCustomModel: PropTypes.func.isRequired,
-  onDeleteCustomModel: PropTypes.func.isRequired,
-  connections: PropTypes.arrayOf(PropTypes.shape({
-    id: PropTypes.string,
-    isActive: PropTypes.bool,
-  })).isRequired,
-  isAnthropic: PropTypes.bool,
-  onEditCaps: PropTypes.func,
+  providerId: PropTypes.string.isRequired,
+  connections: PropTypes.array.isRequired,
+  apiType: PropTypes.string,
+  existing: PropTypes.array.isRequired,
+  importRevision: PropTypes.string,
+  onRefresh: PropTypes.func.isRequired,
 };

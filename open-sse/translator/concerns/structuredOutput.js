@@ -1,4 +1,5 @@
 import { CLOUD_CODE_OUTPUT_SCHEMA as policy } from "../schema/structuredOutput.js";
+import { googleSchemaFields, protobufSchemaBound } from "../formats/gemini.js";
 
 const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
 function unsupported(param) {
@@ -19,6 +20,7 @@ function outputSchema(schema, param, native = false) {
   };
   const walk = (node, depth) => {
     if (++nodes > policy.maxNodes || depth > policy.maxDepth || !record(node)) unsupported(param);
+    if (native) node = googleSchemaFields(node, param);
     for (const key of Object.keys(node)) {
       charge(key);
       if (!policy.keys.has(key)) unsupported(param);
@@ -60,13 +62,13 @@ function outputSchema(schema, param, native = false) {
     } else if (out.type === "array") unsupported(param);
     if (node.enum !== undefined) {
       if (out.type !== "string" || !Array.isArray(node.enum) || !node.enum.length ||
-          node.enum.some(value => typeof value !== "string" || !value.length)) unsupported(param);
+          node.enum.some(value => typeof value !== "string" || !value.trim())) unsupported(param);
       out.enum = node.enum.map(value => { charge(value); return value; });
     }
     for (const key of ["minimum", "maximum", "minItems", "maxItems"]) {
       if (node[key] === undefined) continue;
-      const value = node[key];
       const length = key === "minItems" || key === "maxItems";
+      const value = native && length ? protobufSchemaBound(node[key]) : node[key];
       if (!Number.isFinite(value) || (length ? out.type !== "array" || !Number.isSafeInteger(value) || value < 0 : !["number", "integer"].includes(out.type))) unsupported(param);
       charge(value);
       out[key] = value;
@@ -75,6 +77,31 @@ function outputSchema(schema, param, native = false) {
     return out;
   };
   return walk(schema, 0);
+}
+
+// A missing or malformed schema must never silently switch to free-form text.
+// Keep the public JSON Schema intact, including $ref and caller-owned keywords.
+function readOutputFormat(format, param, nested, allowStrict) {
+  if (!record(format)) unsupported(param);
+  if (format.type === "text" || format.type === "json_object") {
+    if (Object.keys(format).some(key => key !== "type")) unsupported(param);
+    return { mime: format.type === "text" ? "text/plain" : "application/json" };
+  }
+  if (format.type !== "json_schema") unsupported(param);
+  const details = nested ? format.json_schema : format;
+  if (!record(details) || !record(details.schema) ||
+      (details.strict !== undefined && typeof details.strict !== "boolean") ||
+      (!allowStrict && details.strict === true) ||
+      (nested && Object.keys(format).some(key => key !== "type" && key !== "json_schema")) ||
+      Object.keys(details).some(key => !(nested ? policy.schemaKeys : policy.formatKeys).has(key)) ||
+      (details.name !== undefined && (typeof details.name !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(details.name))) ||
+      (details.description !== undefined && typeof details.description !== "string")) unsupported(param);
+  return { mime: "application/json", schema: details.schema };
+}
+
+export function geminiOutputConfig(format) {
+  const { mime, schema } = readOutputFormat(format, "response_format", true, true);
+  return { responseMimeType: mime, ...(schema && { responseJsonSchema: schema }) };
 }
 
 // Candidate: upstream PR #4667 at db67d97bcc799adf5cf3e358a0ea96e6d99feb40.
@@ -109,23 +136,7 @@ export function antigravityOutputConfig(body, model) {
   } else {
     const [location, format, nested] = formats[0];
     param = location;
-    if (!record(format)) unsupported(param);
-    if (format.type === "text" || format.type === "json_object") {
-      if (Object.keys(format).some(key => key !== "type")) unsupported(param);
-    }
-    if (format.type === "text") return { responseMimeType: "text/plain" };
-    if (format.type !== "json_object" && format.type !== "json_schema") unsupported(param);
-    mime = "application/json";
-    if (format.type === "json_schema") {
-      const details = nested ? format.json_schema : format;
-      if (!record(details) || (details.strict !== undefined && typeof details.strict !== "boolean") || details.schema == null) unsupported(param);
-      if (details.strict === true) unsupported(param);
-      if ((nested && Object.keys(format).some(key => key !== "type" && key !== "json_schema")) ||
-          Object.keys(details).some(key => !(nested ? policy.schemaKeys : policy.formatKeys).has(key)) ||
-          (details.name !== undefined && (typeof details.name !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(details.name))) ||
-          (details.description !== undefined && typeof details.description !== "string")) unsupported(param);
-      schema = details.schema;
-    }
+    ({ mime, schema } = readOutputFormat(format, param, nested, false));
   }
   if (mime !== "application/json" && mime !== "text/plain") unsupported(param);
   if (mime === "application/json" && !/^gemini(?:-|$)/i.test(model || "")) unsupported(param);

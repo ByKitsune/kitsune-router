@@ -8,8 +8,12 @@ const keepaliveEncoder = new TextEncoder();
 // Pre-encoded ping payloads
 const CLAUDE_PING_BYTES = keepaliveEncoder.encode('event: ping\ndata: {"type":"ping"}\n\n');
 const OPENAI_PING_BYTES = keepaliveEncoder.encode(": ping\n\n");
+// GenerateContent SDKs parse every nonempty block as a payload, comments
+// included. An empty SSE record flushes proxies without entering that parser.
+const GEMINI_PING_BYTES = keepaliveEncoder.encode("\n\n");
 
 function getKeepaliveBytes(sourceFormat) {
+  if (sourceFormat === FORMATS.GEMINI) return GEMINI_PING_BYTES;
   if (sourceFormat === FORMATS.CLAUDE) {
     return CLAUDE_PING_BYTES;
   }
@@ -301,8 +305,6 @@ export function pipeWithDisconnect(
   let resumeDemand;
   let chunkCount = 0;
   let abortMessage = "upstream connection lost";
-  let upstreamCancelled = false;
-  let writerAbort;
   let upstreamEOF = false;
   let removeTerminalListener;
   const clearStall = () => {
@@ -311,15 +313,19 @@ export function pipeWithDisconnect(
   };
   // The single pump can have at most one blocked read.
   const wakeDemand = () => { resumeDemand?.(); resumeDemand = undefined; };
-  const cancelUpstream = reason => {
-    if (upstreamCancelled || upstreamEOF) return;
-    upstreamCancelled = true;
-    void upstream.cancel(reason).catch(() => {});
-  };
   const stop = (reason, terminal = false) => {
+    if (stopped) return;
     stopped = true; clearStall(); wakeDemand();
-    void cancelUpstream(reason);
-    if (!terminal) writerAbort ??= writer.abort(reason).catch(() => {});
+    streamController.signal?.removeEventListener("abort", onSignalAbort);
+    removeTerminalListener?.();
+    // An underlying write, abort or transport cleanup need not acknowledge
+    // cancellation. Release our locks independently; the outer stream still
+    // waits for its own durable accounting decision.
+    if (!upstreamEOF) void upstream.cancel(reason).catch(() => {});
+    if (!terminal) void writer.abort(reason).catch(() => {});
+    else if (!upstreamEOF) void writer.close().catch(() => {});
+    upstream.releaseLock();
+    writer.releaseLock();
   };
   const onSignalAbort = () => {
     const reason = streamController.signal.reason || new Error("aborted");
@@ -372,25 +378,18 @@ export function pipeWithDisconnect(
     } catch (error) {
       if (!stopped) {
         abortMessage = error?.message || "upstream connection lost";
-        writerAbort ??= writer.abort(error).catch(() => {});
+        stop(error);
       }
     } finally {
-      stopped = true; wakeDemand(); clearStall();
-      streamController.signal?.removeEventListener("abort", onSignalAbort);
-      removeTerminalListener?.();
-      cancelUpstream();
-      if (writerAbort) await writerAbort;
-      else if (!upstreamEOF && transformStream.isTerminal?.()) await writer.close().catch(() => {});
-      try { upstream.releaseLock(); } catch {}
-      try { writer.releaseLock(); } catch {}
+      stop(undefined, true);
     }
   };
-  const pumping = pump();
+  void pump();
   return createDisconnectAwareStream({ readable: transformStream.readable,
     dispose: reason => transformStream.dispose?.(reason), isTerminal: () => transformStream.isTerminal?.(),
   }, streamController, message => (transformStream.abortTerminalBytes || onAbortTerminal)?.(message || abortMessage), keepaliveMs, sourceFormat, {
     onDemand(value) { demand = value; if (value) wakeDemand(); armStall(); },
-    async cancel(reason) { stop(reason, transformStream.isTerminal?.()); await pumping; },
+    cancel(reason) { stop(reason, transformStream.isTerminal?.()); },
     onCleanup() { clearStall(); },
   });
 }

@@ -1,5 +1,6 @@
 import { publisherModelKind, publisherRetirementDate } from "open-sse/providers/models/publisherCatalog.js";
 import { isFreeOpenCodeModel, normalizeOpenCodeModel } from "open-sse/config/opencodeCatalog.js";
+import { MODEL_SUGGESTION_FILTERS } from "@/shared/constants/modelSuggestions.js";
 
 const legacyFreeIds = new Set(["big-pickle"]);
 const unavailableFreeIds = new Set(["deepseek-v4-flash-free"]);
@@ -19,7 +20,7 @@ function openCodeFree(models) {
 }
 
 export const FILTERS = {
-  "openrouter-free": (models) =>
+  [MODEL_SUGGESTION_FILTERS.openrouter]: (models) =>
     models
       .filter(
         (m) =>
@@ -31,10 +32,10 @@ export const FILTERS = {
       .map((m) => ({ id: m.id, name: m.name, contextLength: m.context_length }))
       .sort((a, b) => b.contextLength - a.contextLength),
 
-  "opencode-free": openCodeFree,
+  [MODEL_SUGGESTION_FILTERS.opencode]: openCodeFree,
 
   // models.dev returns a large catalog; keep only mimo models
-  "mimo-free": (models) =>
+  [MODEL_SUGGESTION_FILTERS.mimo]: (models) =>
     (Array.isArray(models) ? models : [])
       .filter((m) => m.id?.startsWith("mimo") || m.name?.toLowerCase().includes("mimo"))
       .map((m) => ({ id: m.id, name: m.name || m.id })),

@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
 import os from "node:os";
 import path from "node:path";
 import { normalizeClaudeCodeBaseUrl } from "../../open-sse/utils/providerNodeUrl.js";
+import { parseJSONC } from "confbox";
 
 vi.mock("next/server", () => ({ NextResponse: { json: (body, init) => Response.json(body, init) } }));
 const getApiKeys = vi.hoisted(() => vi.fn());
@@ -40,7 +41,10 @@ describe("Claude Code gateway settings", () => {
     expect(normalizeClaudeCodeBaseUrl(input)).toBe(expected);
     const res = await request({ ANTHROPIC_BASE_URL: input, ANTHROPIC_AUTH_TOKEN: "fixture-explicit" });
     expect(res.status).toBe(200);
-    expect((await read()).env).toEqual({ ANTHROPIC_BASE_URL: expected, ANTHROPIC_AUTH_TOKEN: "fixture-explicit" });
+    expect((await read()).env).toEqual({
+      ANTHROPIC_BASE_URL: expected, ANTHROPIC_AUTH_TOKEN: "fixture-explicit",
+      ...(expected.startsWith("https:") ? { KITSUNE_ROUTER_CLAUDE_ENDPOINT: expected } : {}),
+    });
     expect(getApiKeys).not.toHaveBeenCalled();
     expect((await stat(file)).mode & 0o777).toBe(0o600);
   });
@@ -97,7 +101,8 @@ describe("Claude Code gateway settings", () => {
     expect((await request({ ANTHROPIC_BASE_URL: other, ANTHROPIC_AUTH_TOKEN: "sk_kitsunerouter" })).status).toBe(400);
     expect((await read()).env.ANTHROPIC_BASE_URL).toBe(local);
     expect((await request({ ANTHROPIC_BASE_URL: other, ANTHROPIC_AUTH_TOKEN: "fixture-destination-key" })).status).toBe(200);
-    expect((await read()).env).toEqual({ ANTHROPIC_BASE_URL: other, ANTHROPIC_AUTH_TOKEN: "fixture-destination-key" });
+    expect((await read()).env).toEqual({ ANTHROPIC_BASE_URL: other, ANTHROPIC_AUTH_TOKEN: "fixture-destination-key", KITSUNE_ROUTER_CLAUDE_ENDPOINT: other });
+    expect((await (await GET()).json()).hasKitsuneRouter).toBe(true);
     expect(getApiKeys).not.toHaveBeenCalled();
   });
 
@@ -137,6 +142,55 @@ describe("Claude Code gateway settings", () => {
     expect(await readJson(profileConfig)).toEqual(profileMcp);
     expect(await read()).toEqual(unrelatedSettings);
     expect(await readJson(defaultConfig)).toEqual(unrelatedConfig);
+  });
+
+  it("serializes concurrent model-only changes without altering comments, command literals, custom Exa or unrelated environment entries", async () => {
+    const custom = '{"mcpServers":{"exa":{"command":"operator","args":["--custom"]}}}';
+    const pathToMcp = path.join(home, ".claude.json");
+    await mkdir(path.dirname(file));
+    await writeFile(pathToMcp, custom);
+    await writeFile(file, `{
+      // Keep this command exactly.
+      "hooks": {"end": {"command": "printf 'literal ,} // ,]'",},},
+      "env": {"ANTHROPIC_BASE_URL":"http://localhost:20128", "KEEP":"true",},
+    }`);
+    const updates = await Promise.all([
+      request({ ANTHROPIC_DEFAULT_HAIKU_MODEL: "cc/a" }, { exaMcpEnabled: true }),
+      request({ ANTHROPIC_DEFAULT_OPUS_MODEL: "cc/b" }, { exaMcpEnabled: false }),
+    ]);
+    expect(updates.map(res => res.status)).toEqual([200, 200]);
+    const text = await readFile(file, "utf8");
+    expect(text).toContain("// Keep this command exactly.");
+    expect(parseJSONC(text, { allowTrailingComma: true })).toMatchObject({
+      hooks: { end: { command: "printf 'literal ,} // ,]'" } },
+      env: { ANTHROPIC_DEFAULT_HAIKU_MODEL: "cc/a", ANTHROPIC_DEFAULT_OPUS_MODEL: "cc/b", KEEP: "true" },
+    });
+    expect((await DELETE()).status).toBe(200);
+    expect(parseJSONC(await readFile(file, "utf8"), { allowTrailingComma: true }).env).toEqual({ KEEP: "true" });
+    expect(await readFile(pathToMcp, "utf8")).toBe(custom);
+  });
+
+  it("rejects a malformed MCP document before changing the active profile", async () => {
+    const original = '{"env":{"ANTHROPIC_BASE_URL":"http://localhost:20128"}}';
+    await mkdir(path.dirname(file));
+    await writeFile(file, original);
+    await writeFile(path.join(home, ".claude.json"), '{"mcpServers":{"private":"fixture-secret"');
+    for (const action of [GET, () => request({ ANTHROPIC_DEFAULT_HAIKU_MODEL: "cc/haiku" }, { exaMcpEnabled: true }), DELETE]) {
+      const response = await action();
+      expect(response.status).toBeGreaterThanOrEqual(400);
+      expect(await response.text()).not.toContain("fixture-secret");
+      expect(await readFile(file, "utf8")).toBe(original);
+    }
+  });
+
+  it("leaves unowned settings untouched during a reset and rejects unrelated environment writes", async () => {
+    const original = '{"env":{"ANTHROPIC_BASE_URL":"https://localhost.other.example","ANTHROPIC_AUTH_TOKEN":"fixture-private","KITSUNE_ROUTER_CLAUDE_ENDPOINT":"https://gateway.example"}}';
+    await mkdir(path.dirname(file));
+    await writeFile(file, original);
+    expect((await DELETE()).status).toBe(200);
+    expect((await request({ UNRELATED: "change" })).status).toBe(400);
+    expect((await request({ ANTHROPIC_AUTH_TOKEN: "sk_kitsunerouter" })).status).toBe(400);
+    expect(await readFile(file, "utf8")).toBe(original);
   });
 
   it("does not create an MCP config when applying or resetting with Exa disabled", async () => {

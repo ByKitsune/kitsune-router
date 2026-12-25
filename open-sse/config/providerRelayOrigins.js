@@ -3,6 +3,7 @@ export { isRelayOrigin } from "./relayOrigin.js";
 import REGISTRY from "../providers/registry/index.js";
 import { FAL_MODEL_CATALOG } from "./fal.js";
 import { IMAGE_POLLING_ORIGINS } from "./imagePolling.js";
+import { VERTEX_ORIGINS } from "./vertexConfig.js";
 
 // These are server request destinations. Display/registration links, redirect
 // URIs, OAuth scopes, Referer/Origin headers and pricing docs are descriptive.
@@ -27,6 +28,7 @@ const additionalEndpoints = {
   "fal-ai": [FAL_MODEL_CATALOG, ...IMAGE_POLLING_ORIGINS["fal-ai"]],
   "edge-tts": ["https://www.bing.com", "https://speech.platform.bing.com"],
   "google-tts": ["https://translate.google.com"],
+  vertex: Object.values(VERTEX_ORIGINS),
 };
 
 function endpoints(object, fields) {

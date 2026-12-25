@@ -122,11 +122,15 @@ describe("buildQuery", () => {
     expect(q).toBe("y");
   });
 
-  it("truncates query if JSON exceeds 96000 chars", () => {
-    const big = "x".repeat(100000);
-    const parsed = { systemMsg: big, history: [], currentMsg: "hi" };
-    const q = buildQuery(parsed, null);
-    expect(q.length).toBeLessThanOrEqual(96000);
+  it("rejects an oversized query instead of sending a truncated JSON suffix", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected dispatch"));
+    try {
+      const result = await new PerplexityWebExecutor().execute({ model: "pplx-auto", credentials: {},
+        body: { messages: [{ role: "system", content: "x".repeat(100000) }, { role: "user", content: "hi" }] } });
+      expect(result.response.status).toBe(400);
+      expect(await result.response.json()).toMatchObject({ error: { code: "context_length_exceeded" } });
+      expect(fetch).not.toHaveBeenCalled();
+    } finally { fetch.mockRestore(); }
   });
 });
 
@@ -287,7 +291,7 @@ describe("PerplexityWebExecutor.execute", () => {
     });
     expect(response.status).toBe(401);
     const j = await response.json();
-    expect(j.error.message).toMatch(/auth failed|expired/i);
+    expect(j.error.message).toMatch(/authentication failed/i);
   });
 
   it("surfaces 429 with rate-limit message", async () => {

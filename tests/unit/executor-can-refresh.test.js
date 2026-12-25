@@ -24,10 +24,18 @@ describe("executor canRefreshCredentials", () => {
   });
 
   it("unknown providers on the default executor stay unrefreshable even with a token", () => {
-    // DefaultExecutor.refreshCredentials returns null for providers outside
-    // REFRESH_GRANTS and its bespoke refresher map.
     expect(getExecutor("openai").canRefreshCredentials({ refreshToken: "rt" })).toBe(false);
     expect(getExecutor("some-custom-provider").canRefreshCredentials({ refreshToken: "rt", apiKey: "k" })).toBe(false);
+  });
+
+  it("does not refresh restricted and already revoked accounts even with an old token", () => {
+    for (const provider of ["claude", "kimi", "cline"]) {
+      for (const status of [{ isActive: false }, { testStatus: "restricted" }, { testStatus: "needs_reauth" },
+        { authType: "apikey" }, { providerAccessFailure: "account_suspended" }]) {
+        expect(getExecutor(provider).canRefreshCredentials({ ...status, refreshToken: "fixture" })).toBe(false);
+      }
+    }
+    expect(getExecutor("kilocode").canRefreshCredentials({ refreshToken: "fixture" })).toBe(false);
   });
 
   it("GitHub mints a Copilot token from the access token alone", () => {
@@ -41,9 +49,10 @@ describe("executor canRefreshCredentials", () => {
       type: "service_account",
       client_email: "svc@proj.iam.gserviceaccount.com",
       private_key: "-----BEGIN PRIVATE KEY-----\nx\n-----END PRIVATE KEY-----\n",
-      project_id: "proj",
+      project_id: "fixture-project",
     });
     expect(getExecutor("vertex").canRefreshCredentials({ apiKey: sa })).toBe(true);
+    expect(getExecutor("vertex").canRefreshCredentials({ apiKey: sa.replace("fixture-project", "proj") })).toBe(false);
     expect(getExecutor("vertex").canRefreshCredentials({ apiKey: "plain-key" })).toBe(false);
     expect(getExecutor("vertex").canRefreshCredentials({ refreshToken: "rt" })).toBe(false);
   });

@@ -12,7 +12,7 @@ import { MODEL_DEFAULTS, inferModelKind } from "../providers/models/schema.js";
 import { DEFAULT_CAPABILITIES } from "../providers/capabilities.js";
 import { getDbImportGeneration } from "../../src/lib/db/helpers/importGeneration.js";
 import { proxyAwareFetch } from "../utils/proxyFetch.js";
-import { readModelCatalogResponse } from "../utils/modelCatalog.js";
+import { catalogAllowed, catalogDenial, catalogIdentity, inspectCatalogResponse, readAccountCatalog } from "./catalogAccess.js";
 import { getRefreshProxyKey } from "./tokenRefresh/dedup.js";
 
 const cache = new Map();
@@ -33,10 +33,9 @@ function accountId(credentials) {
   return typeof value === "string" && value ? value : null;
 }
 
-function scopeKey(credentials, proxyOptions) {
+function scopeKey(credentials, proxyOptions, importRevision) {
   return createHash("sha256").update(JSON.stringify([
-    CODEX_MODELS_URL, CODEX_USER_AGENT, credentials?.id || credentials?.connectionId || null,
-    credentials?.accessToken || null, accountId(credentials), getRefreshProxyKey(proxyOptions),
+    CODEX_MODELS_URL, CODEX_USER_AGENT, catalogIdentity(credentials, importRevision), getRefreshProxyKey(proxyOptions),
   ])).digest("hex");
 }
 
@@ -150,30 +149,38 @@ async function waitForOperation(pending, signal, disposeLate = null) {
 /** Read-only account catalog; public callers never rotate credentials. */
 export async function resolveCodexModels(credentials, options = {}) {
   options.signal?.throwIfAborted();
-  if (!credentials?.accessToken) return null;
+  if (!credentials?.accessToken || !catalogAllowed(credentials, "codex")) return null;
   const imported = getDbImportGeneration();
   if (imported !== importedGeneration) {
     importedGeneration = imported;
     clearCodexModelsCache();
   }
   const proxyOptions = options.proxyOptions || null;
-  let expectedScope = scopeKey(credentials, proxyOptions);
+  const epoch = generation;
+  const keyFor = account => scopeKey(account, proxyOptions, options.importRevision);
+  let expectedScope = keyFor(credentials);
   let cacheScope = expectedScope;
+  const unchanged = () => epoch === generation && imported === getDbImportGeneration()
+    && catalogAllowed(credentials, "codex") && expectedScope === keyFor(credentials);
   if (!options.forceRefresh) {
     const cached = cache.get(cacheScope);
-    if (cached?.expiresAt > Date.now()) return JSON.parse(cached.value);
+    if (cached?.expiresAt > Date.now()) {
+      if (options.isCurrent && !await options.isCurrent(options.signal)) return null;
+      options.signal?.throwIfAborted();
+      return unchanged() && cache.get(cacheScope) === cached ? JSON.parse(cached.value) : null;
+    }
     dropCached(cacheScope);
   }
-  const epoch = generation;
   const controller = new AbortController();
   const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
   const deadline = setTimeout(() => controller.abort(new DOMException("Model catalog deadline exceeded", "TimeoutError")), MODEL_CATALOG_TIMEOUT_MS);
   const selectedAccount = accountId(credentials);
-  const selectedBinding = scopeKey({ ...credentials, accessToken: null }, proxyOptions);
+  const binding = account => keyFor({ ...account, accessToken: null, refreshToken: null, idToken: null });
+  const selectedBinding = binding(credentials);
   let token = credentials.accessToken;
-  const unchanged = () => epoch === generation && imported === getDbImportGeneration() && expectedScope === scopeKey(credentials, proxyOptions);
   const cancelBody = response => { void response?.body?.cancel().catch(() => {}); };
-  const request = () => waitForOperation(Promise.resolve().then(() => {
+  const request = () => waitForOperation(Promise.resolve().then(async () => {
+    if (options.isCurrent && !await options.isCurrent(signal)) return null;
     signal.throwIfAborted();
     // Dispatch is queued: an import or caller mutation may have invalidated
     // the selected destination since scope selection. Reject before sending
@@ -191,34 +198,39 @@ export async function resolveCodexModels(credentials, options = {}) {
 
   try {
     let response = await request();
-    signal.throwIfAborted();
+    if (!response) return null;
+    await inspectCatalogResponse("codex", response, signal);
     if ((response.status === 401 || response.status === 403) && typeof options.onUnauthorized === "function") {
-      cancelBody(response);
       // Only an explicit dashboard policy may refresh; a public listing does
       // not consume/rotate a pooled account's refresh proof.
       if (!unchanged()) return null;
-      const refreshed = await waitForOperation(Promise.resolve().then(() => {
+      const refreshed = await waitForOperation(Promise.resolve().then(async () => {
+        if (options.isCurrent && !await options.isCurrent(signal)) return null;
         signal.throwIfAborted();
         if (!unchanged()) throw new Error("Codex catalog scope changed before refresh");
         return options.onUnauthorized(signal);
       }), signal);
       signal.throwIfAborted();
-      if (epoch !== generation || imported !== getDbImportGeneration()
-        || selectedBinding !== scopeKey({ ...credentials, accessToken: null }, proxyOptions)) return null;
-      if (typeof refreshed?.accessToken !== "string" || !refreshed.accessToken) return null;
+      if (epoch !== generation || imported !== getDbImportGeneration() || !catalogAllowed(credentials, "codex")
+        || selectedBinding !== binding(credentials) || !catalogAllowed(refreshed, "codex")) return null;
+      if (typeof refreshed.accessToken !== "string" || !refreshed.accessToken) return null;
+      const next = { ...credentials, ...refreshed };
+      if (selectedBinding !== binding(next) || (token !== credentials.accessToken && credentials.accessToken !== refreshed.accessToken)) return null;
       token = refreshed.accessToken;
-      expectedScope = scopeKey(credentials, proxyOptions);
-      cacheScope = scopeKey({ ...credentials, accessToken: token }, proxyOptions);
+      expectedScope = keyFor(credentials);
+      cacheScope = keyFor(next);
       response = await request();
+      if (!response) return null;
+      await inspectCatalogResponse("codex", response, signal);
     }
     signal.throwIfAborted();
     if (!response.ok) {
-      cancelBody(response);
       const error = new Error(`Codex catalog request failed (${response.status})`);
       error.status = response.status;
       throw error;
     }
-    const models = parseCodexModels(await readModelCatalogResponse(response, signal));
+    const models = parseCodexModels(await readAccountCatalog("codex", response, signal));
+    if (options.isCurrent && !await options.isCurrent(signal)) return null;
     signal.throwIfAborted();
     if (!unchanged()) return null;
     // A complete empty/hidden-only result is authoritative, not a failed fetch
@@ -228,7 +240,10 @@ export async function resolveCodexModels(credentials, options = {}) {
     return result;
   } catch (error) {
     if (options.signal?.aborted) throw options.signal.reason;
-    if (proxyOptions?.strictProxy === true || error?.message?.includes("strictProxy=true")) throw error;
+    if (!unchanged()) return null;
+    const decision = catalogDenial(error);
+    if (decision && !decision.requestScoped) dropCached(cacheScope);
+    if (decision || proxyOptions?.strictProxy === true || error?.message?.includes("strictProxy=true")) throw error;
     return null;
   } finally {
     clearTimeout(deadline);

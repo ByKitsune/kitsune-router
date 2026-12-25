@@ -3,7 +3,9 @@
  */
 
 import { FORMATS } from "../translator/formats.js";
-import { geminiUsageMetadata, getCacheCreationUsage, getOpenAICacheWriteUsage, hasInvalidUsageCounters, preserveMeasuredWrappedGeminiUsage, reportedUsageCost, toOpenAIUsage } from "../translator/concerns/usage.js";
+import { hasMeteredCounts } from "./incurredUsage.js";
+import { ollamaUsage } from "../translator/concerns/ollamaUsage.js";
+import { geminiUsageMetadata, getCacheCreationUsage, getOpenAICacheWriteUsage, hasInvalidUsageCounters, mergeClaudeUsage, mergeGeminiUsageMetadata, reportedUsageCost, toGeminiUsage, toOpenAIUsage } from "../translator/concerns/usage.js";
 import { OPENAI_BLOCK, CLAUDE_BLOCK, RESPONSES_ITEM } from "../translator/schema/index.js";
 
 // Legacy per-chunk usage console line; off by default (superseded by "📊 done")
@@ -45,11 +47,11 @@ export function filterUsageForFormat(usage, targetFormat) {
     [FORMATS.CLAUDE]: [
       'input_tokens', 'output_tokens', 
       'cache_read_input_tokens', 'cache_creation_input_tokens', 'cache_creation',
-      'estimated'
+      'output_tokens_details', 'estimated'
     ],
     [FORMATS.GEMINI]: [
       'promptTokenCount', 'candidatesTokenCount', 'totalTokenCount',
-      'cachedContentTokenCount', 'thoughtsTokenCount',
+      'cachedContentTokenCount', 'thoughtsTokenCount', 'toolUsePromptTokenCount',
       'estimated'
     ],
     [FORMATS.OPENAI_RESPONSES]: [
@@ -70,7 +72,7 @@ export function filterUsageForFormat(usage, targetFormat) {
   let fields = formatFields[targetFormat];
   
   // Use same fields for similar formats
-  if (targetFormat === FORMATS.GEMINI_CLI || targetFormat === FORMATS.ANTIGRAVITY) {
+  if (targetFormat === FORMATS.GEMINI_CLI || targetFormat === FORMATS.ANTIGRAVITY || targetFormat === FORMATS.VERTEX) {
     fields = formatFields[FORMATS.GEMINI];
   } else if (targetFormat === FORMATS.OPENAI_RESPONSE) {
     fields = formatFields[FORMATS.OPENAI_RESPONSES];
@@ -79,6 +81,10 @@ export function filterUsageForFormat(usage, targetFormat) {
   }
 
   const filtered = pickFields(fields);
+  if (targetFormat === FORMATS.CLAUDE && usage.token_counts_partial === true) {
+    filtered.token_counts_partial = true;
+    if (usage.total_tokens !== undefined) filtered.total_tokens = usage.total_tokens;
+  }
   if (hasInvalidUsageCounters(usage)) filtered.usage_invalid = true;
   // Claude's native cache counters are separate from input_tokens. OpenAI
   // clients receive those counters as details, without replacing their own split.
@@ -116,8 +122,14 @@ export function filterUsageForFormat(usage, targetFormat) {
   return filtered;
 }
 
-function preserveOpenAICacheWrites(result, raw) {
-  const writes = getOpenAICacheWriteUsage(raw);
+// A provider may supply only an aggregate (or an input subtotal plus the
+// aggregate). A matching input-only embedding report is still complete.
+function unreportedSplit(prompt, completion, total) {
+  return total !== undefined && (prompt === undefined || (completion === undefined && Number(total) !== Number(prompt)));
+}
+
+function preserveOpenAICacheWrites(result, raw, responses) {
+  const writes = getOpenAICacheWriteUsage(raw, responses);
   if (!writes) return null;
   result.cache_write_tokens = writes.total;
   if (writes.thirtyMinute !== undefined) result.cache_write_30m_tokens = writes.thirtyMinute;
@@ -129,27 +141,32 @@ function preserveOpenAICacheWrites(result, raw) {
 /**
  * Normalize usage object - ensure all values are valid numbers
  */
-export function normalizeUsage(usage) {
+export function normalizeUsage(usage, responses = false) {
   if (!usage || typeof usage !== "object" || Array.isArray(usage)) return null;
 
   const normalized = {};
   const cost = reportedUsageCost(usage);
   if (cost !== undefined) normalized.cost = cost;
   if (usage.estimated === true) normalized.estimated = true;
+  if (usage.token_counts_partial === true) normalized.token_counts_partial = true;
   if (hasInvalidUsageCounters(usage)) normalized.usage_invalid = true;
   const assignNumber = (key, value) => {
     if (value === undefined) return;
     if (value === null) { normalized[key] = null; return; }
-    const numeric = Number(value);
+    const numeric = typeof value === "number" || typeof value === "string" ? Number(value) : NaN;
     normalized[key] = Number.isFinite(numeric) ? numeric : null;
   };
 
-  assignNumber("prompt_tokens", firstDefined(usage.prompt_tokens, usage.input_tokens));
-  assignNumber("completion_tokens", firstDefined(usage.completion_tokens, usage.output_tokens));
-  assignNumber("total_tokens", usage?.total_tokens);
+  assignNumber("prompt_tokens", responses ? firstDefined(usage.input_tokens, usage.prompt_tokens) : firstDefined(usage.prompt_tokens, usage.input_tokens));
+  assignNumber("completion_tokens", responses ? firstDefined(usage.output_tokens, usage.completion_tokens) : firstDefined(usage.completion_tokens, usage.output_tokens));
+  assignNumber("total_tokens", usage.total_tokens);
+  if (normalized.prompt_tokens === undefined) assignNumber("tool_use_prompt_token_count", usage.tool_use_prompt_token_count);
+  if (unreportedSplit(normalized.prompt_tokens, normalized.completion_tokens, normalized.total_tokens)) {
+    normalized.token_counts_partial = true;
+  }
   assignNumber("cache_read_input_tokens", usage?.cache_read_input_tokens);
   assignNumber("cache_creation_input_tokens", usage?.cache_creation_input_tokens);
-  const creation = getCacheCreationUsage(usage);
+  const creation = getCacheCreationUsage(usage, responses);
   if (creation) {
     // Do not promote inclusive Chat details into Claude's exclusive discriminator.
     if (usage.cache_creation !== undefined || usage.cache_creation_input_tokens !== undefined) {
@@ -159,21 +176,24 @@ export function normalizeUsage(usage) {
     assignNumber("cache_creation_1h_tokens", creation.oneHour);
     if (creation.invalid) normalized.usage_invalid = true;
   }
-  assignNumber("cached_tokens", firstDefined(usage.cached_tokens, usage.prompt_tokens_details?.cached_tokens, usage.input_tokens_details?.cached_tokens, usage.prompt_cache_hit_tokens));
-  assignNumber("reasoning_tokens", firstDefined(usage.reasoning_tokens, usage.completion_tokens_details?.reasoning_tokens, usage.output_tokens_details?.reasoning_tokens));
+  const inputDetails = responses ? usage.input_tokens_details : usage.prompt_tokens_details;
+  const outputDetails = responses ? usage.output_tokens_details : usage.completion_tokens_details;
+  const alternativeInput = responses ? usage.prompt_tokens_details : usage.input_tokens_details;
+  const alternativeOutput = responses ? usage.completion_tokens_details : usage.output_tokens_details;
+  assignNumber("cached_tokens", firstDefined(inputDetails?.cached_tokens, alternativeInput?.cached_tokens, usage.prompt_cache_hit_tokens, usage.cached_tokens));
+  assignNumber("reasoning_tokens", firstDefined(usage.output_tokens_details?.thinking_tokens, outputDetails?.reasoning_tokens,
+    alternativeOutput?.reasoning_tokens, usage.reasoning_tokens));
   assignNumber("prompt_cache_hit_tokens", usage?.prompt_cache_hit_tokens);
   assignNumber("prompt_cache_miss_tokens", usage?.prompt_cache_miss_tokens);
-  preserveOpenAICacheWrites(normalized, usage);
+  preserveOpenAICacheWrites(normalized, usage, responses);
 
   // Preserve nested details objects for OpenAI format forwarding
-  if (usage?.prompt_tokens_details && typeof usage.prompt_tokens_details === "object") {
-    normalized.prompt_tokens_details = usage.prompt_tokens_details;
-  } else if (usage?.input_tokens_details && typeof usage.input_tokens_details === "object") {
-    normalized.prompt_tokens_details = usage.input_tokens_details;
-  }
-  if (usage?.completion_tokens_details && typeof usage.completion_tokens_details === "object") {
+  const input = inputDetails ?? alternativeInput;
+  if (input && typeof input === "object" && !Array.isArray(input)) normalized.prompt_tokens_details = input;
+  if (usage.completion_tokens_details && typeof usage.completion_tokens_details === "object" && !Array.isArray(usage.completion_tokens_details)
+      && !responses && usage.output_tokens_details?.thinking_tokens === undefined) {
     normalized.completion_tokens_details = usage.completion_tokens_details;
-  } else if (usage?.output_tokens_details?.reasoning_tokens !== undefined) {
+  } else if (normalized.reasoning_tokens !== undefined) {
     normalized.completion_tokens_details = { reasoning_tokens: normalized.reasoning_tokens };
   }
   if (Object.keys(normalized).length === 0) return null;
@@ -204,7 +224,7 @@ export function canonicalizeUsage(usage) {
   if (cost !== undefined && (usage.token_counts_missing === true ||
     (usage.prompt_tokens === undefined && usage.input_tokens === undefined &&
       usage.completion_tokens === undefined && usage.output_tokens === undefined &&
-      usage.total_tokens === undefined && !hasInvalidUsageCounters(usage)))) {
+      usage.total_tokens === undefined && !hasMeteredCounts(usage) && !usage.token_counts_partial && !hasInvalidUsageCounters(usage)))) {
     // The provider reported an amount but no measured counts for a tariff quote.
     return { cost, token_counts_missing: true };
   }
@@ -213,9 +233,11 @@ export function canonicalizeUsage(usage) {
   const sum = (...values) => values.every(value => value !== null) ? values.reduce((total, value) => total + value, 0) : null;
   const observedPrompt = firstDefined(usage.prompt_tokens, usage.input_tokens);
   const observedCompletion = firstDefined(usage.completion_tokens, usage.output_tokens);
-  const missingPrompt = observedPrompt === undefined && observedCompletion !== undefined;
+  const incomplete = (observedPrompt === undefined && (observedCompletion !== undefined || hasMeteredCounts(usage)))
+    || unreportedSplit(observedPrompt, observedCompletion, usage.total_tokens);
   const completion = num(observedCompletion);
-  const reasoning = num(firstDefined(usage.reasoning_tokens, usage.completion_tokens_details?.reasoning_tokens, usage.output_tokens_details?.reasoning_tokens));
+  const reasoning = num(firstDefined(usage.reasoning_tokens, usage.output_tokens_details?.thinking_tokens,
+    usage.completion_tokens_details?.reasoning_tokens, usage.output_tokens_details?.reasoning_tokens));
   // Fall back to the nested prompt_tokens_details.cache_creation_tokens shape
   // (buildUsage()'s OpenAI-forwarding format) when the top-level field is
   // absent, so callers that pass a buildUsage() object through don't silently
@@ -257,9 +279,17 @@ export function canonicalizeUsage(usage) {
     cached_tokens: cached,
     cache_creation_input_tokens: cacheCreation,
   };
-  if (missingPrompt) {
-    // Keep observed output even when the upstream never reported input.
-    delete result.prompt_tokens;
+  if (incomplete || usage.token_counts_partial === true) {
+    // A measured subtotal is not evidence that a missing component was free.
+    if (observedPrompt === undefined) {
+      delete result.prompt_tokens;
+      if (usage.tool_use_prompt_token_count !== undefined) result.tool_use_prompt_token_count = num(usage.tool_use_prompt_token_count);
+    }
+    if (!creation) delete result.cache_creation_input_tokens;
+    if ((!creation || observedPrompt === undefined) && usage.cached_tokens === undefined && usage.cache_read_input_tokens === undefined
+        && usage.prompt_tokens_details?.cached_tokens === undefined && usage.input_tokens_details?.cached_tokens === undefined
+        && usage.prompt_cache_hit_tokens === undefined) delete result.cached_tokens;
+    if (observedCompletion === undefined) delete result.completion_tokens;
     if (usage.total_tokens === undefined) delete result.total_tokens;
     else result.total_tokens = num(usage.total_tokens);
     result.token_counts_partial = true;
@@ -269,7 +299,7 @@ export function canonicalizeUsage(usage) {
   if (creation?.fiveMinute !== undefined) result.cache_creation_5m_tokens = creation.fiveMinute;
   if (creation?.oneHour !== undefined) result.cache_creation_1h_tokens = creation.oneHour;
   preserveOpenAICacheWrites(result, usage);
-  if (reasoning !== 0) result.reasoning_tokens = reasoning;
+  if (reasoning !== 0 || usage.reasoning_tokens === 0 || usage.output_tokens_details?.thinking_tokens === 0) result.reasoning_tokens = reasoning;
   if (hasInvalidUsageCounters(usage) || creation?.invalid || hasInvalidUsageCounters(result)) result.usage_invalid = true;
   return result;
 }
@@ -298,53 +328,64 @@ export function hasValidUsage(usage) {
   return false;
 }
 
-/**
- * Extract usage from any format (Claude, OpenAI, Gemini, Responses API)
- */
+// Native Messages snapshots carry exclusive input. Folding a cumulative
+// delta before combining it with message_start would double-charge cache.
+const nativeClaudeUsage = new WeakMap();
+function claudeSnapshot(previous, raw) {
+  const before = nativeClaudeUsage.get(previous);
+  const merged = mergeClaudeUsage(before, raw);
+  const normalized = normalizeUsage(merged);
+  if (!normalized) return previous || null;
+  if (previous?.cost !== undefined && normalized.cost === undefined) normalized.cost = previous.cost;
+  nativeClaudeUsage.set(normalized, merged);
+  return normalized;
+}
+
+function observedUsage(raw, responses) {
+  const result = normalizeUsage(raw, responses);
+  if (!result) return null;
+  // Chat and Responses use inclusive prompts even when a compatible host
+  // reports a flat Claude-shaped cache split. Native Messages does not.
+  if ((responses || raw.prompt_tokens !== undefined) && result.cached_tokens === undefined) {
+    if (result.cache_read_input_tokens !== undefined) result.cached_tokens = result.cache_read_input_tokens;
+    else if (result.cache_creation_input_tokens !== undefined && result.prompt_tokens !== undefined) result.cached_tokens = 0;
+  }
+  const { prompt_tokens: input, completion_tokens: output, total_tokens: total } = result;
+  if (input === undefined && output === undefined && total === undefined) {
+    if (hasMeteredCounts(result)) result.token_counts_partial = true;
+  } else if (input === undefined || (output === undefined && total !== input)) {
+    result.token_counts_partial = true;
+  }
+  if (result.cached_tokens !== undefined && !result.prompt_tokens_details) result.prompt_tokens_details = { cached_tokens: result.cached_tokens };
+  return result;
+}
+
+/** Extract usage only from protocol-owned envelopes. */
 export function extractUsage(chunk) {
   if (!chunk || typeof chunk !== "object") return null;
+  if (chunk.type === "message_start" && chunk.message?.usage) return claudeSnapshot(null, chunk.message.usage);
+  if (chunk.type === "message_delta" && chunk.usage) return claudeSnapshot(null, chunk.usage);
 
-  // Claude format (message_start event): carries input_tokens + cache_read +
-  // cache_creation. message_delta later carries only the final output_tokens,
-  // so callers must MERGE (mergeUsage), not overwrite, to keep cache counts.
-  if (chunk.type === "message_start" && chunk.message?.usage && typeof chunk.message.usage === "object") {
-    const u = chunk.message.usage;
-    return normalizeUsage({ ...u, prompt_tokens: u.input_tokens ?? 0, completion_tokens: u.output_tokens ?? 0 });
+  // Use the native dialect's primary counters before legacy aliases, even
+  // when the primary value is zero. An absent output is not a zero output.
+  if (chunk.response?.usage) {
+    const usage = observedUsage(chunk.response.usage, true);
+    if (usage) return usage;
   }
-
-  // Claude format (message_delta event)
-  if (chunk.type === "message_delta" && chunk.usage && typeof chunk.usage === "object") {
-    return normalizeUsage({ ...chunk.usage, prompt_tokens: chunk.usage.input_tokens, completion_tokens: chunk.usage.output_tokens });
-  }
-
-  // Usage belongs to the attempt, including incomplete and failed terminals.
-  if (chunk.response?.usage && typeof chunk.response.usage === "object") {
-    return normalizeUsage(chunk.response.usage);
-  }
-
-  // OpenAI format (also covers DeepSeek which uses prompt_cache_hit_tokens)
-  if (chunk.usage && typeof chunk.usage === "object" && (chunk.usage.prompt_tokens !== undefined || chunk.usage.input_tokens !== undefined ||
-    chunk.usage.completion_tokens !== undefined || chunk.usage.output_tokens !== undefined || chunk.usage.usage_invalid === true)) {
-    const cachedTokens = firstDefined(chunk.usage.cached_tokens, chunk.usage.prompt_tokens_details?.cached_tokens,
-      chunk.usage.input_tokens_details?.cached_tokens, chunk.usage.prompt_cache_hit_tokens);
-    const reasoningTokens = firstDefined(chunk.usage.reasoning_tokens, chunk.usage.completion_tokens_details?.reasoning_tokens,
-      chunk.usage.output_tokens_details?.reasoning_tokens);
-
-    return normalizeUsage({
-      ...chunk.usage,
-      prompt_tokens: firstDefined(chunk.usage.prompt_tokens, chunk.usage.input_tokens),
-      completion_tokens: firstDefined(chunk.usage.completion_tokens, chunk.usage.output_tokens, 0),
-      cached_tokens: cachedTokens,
-      reasoning_tokens: reasoningTokens,
-      prompt_tokens_details: chunk.usage.prompt_tokens_details ?? chunk.usage.input_tokens_details ?? (cachedTokens !== undefined ? { cached_tokens: cachedTokens } : undefined),
-      completion_tokens_details: chunk.usage.completion_tokens_details ?? (reasoningTokens !== undefined ? { reasoning_tokens: reasoningTokens } : undefined),
-      total_tokens: chunk.usage.total_tokens
-    });
+  const raw = chunk.usage ?? chunk.error?.usage ?? chunk.response?.error?.usage;
+  if (raw && (raw.prompt_tokens !== undefined || raw.input_tokens !== undefined || raw.completion_tokens !== undefined
+      || raw.output_tokens !== undefined || raw.total_tokens !== undefined || raw.usage_invalid === true
+      || raw.token_counts_partial === true || hasMeteredCounts(raw))) {
+    return observedUsage(raw, chunk.object === "response");
   }
   // Groq reports stream usage under x_groq.usage on the finish frame, also
   // when the client did not request stream_options.include_usage.
-  if (!chunk.usage && chunk.x_groq?.usage && typeof chunk.x_groq.usage === "object") return extractUsage({ usage: chunk.x_groq.usage });
-  const cost = reportedUsageCost(chunk.usage);
+  const cost = reportedUsageCost(raw);
+  const groq = chunk.x_groq?.usage ?? chunk.response?.x_groq?.usage;
+  if (groq && typeof groq === "object" && !Array.isArray(groq)) {
+    const usage = extractUsage({ usage: groq });
+    if (usage) return cost === undefined ? usage : { ...usage, cost };
+  }
   if (cost !== undefined) return { cost };
 
   // Gemini format (Antigravity)
@@ -356,11 +397,7 @@ export function extractUsage(chunk) {
 
   // Ollama NDJSON format (raw from provider, before translation)
   // Ollama sends: {"model":"...","done":true,"prompt_eval_count":N,"eval_count":M}
-  if (chunk.done === true && typeof chunk.prompt_eval_count === "number") {
-    // Reuse the native converter: it preserves cache-inclusive input and the
-    // invalid-counter marker instead of dropping cache or coercing it to zero.
-    return normalizeUsage(toOpenAIUsage(chunk, "ollama"));
-  }
+  if (chunk.done === true || chunk.error) return normalizeUsage(ollamaUsage(chunk));
 
   return null;
 }
@@ -393,22 +430,49 @@ export function mergeUsage(prev, next) {
   return merged;
 }
 
+// Keep only the native snapshot associated with this live accounting object.
+// Inferred candidates and folded tool input cannot be unambiguously reversed
+// when a later frame supplies the missing counters. Never serialize this state.
+const nativeGeminiUsage = new WeakMap();
+
+function completeUsageReport(raw) {
+  return raw && (raw.prompt_tokens !== undefined || raw.input_tokens !== undefined)
+    && (raw.completion_tokens !== undefined || raw.output_tokens !== undefined);
+}
+
 // Complete upstream snapshots replace earlier estimates and partial counters.
 // Split usage (such as Claude's message_start/message_delta) stays cumulative.
-export function mergeUsageSnapshot(previous, chunk, extracted = extractUsage(chunk)) {
+export function mergeUsageSnapshot(previous, chunk, extracted) {
+  if (chunk?.type === "message_delta" && chunk.usage) return claudeSnapshot(previous, chunk.usage);
+  if (extracted === undefined) extracted = extractUsage(chunk);
   if (!extracted) return previous;
-  const raw = chunk?.response?.usage || chunk?.usage;
+  if (chunk?.type === "message_start" && chunk.message?.usage) return extracted;
   const googleUsage = geminiUsageMetadata(chunk) || geminiUsageMetadata(chunk?.response);
-  const complete = googleUsage ||
-    (raw && (raw.prompt_tokens !== undefined || raw.input_tokens !== undefined) &&
-      (raw.completion_tokens !== undefined || raw.output_tokens !== undefined));
-  if (!complete && !(chunk?.type === "message_delta" && chunk.delta?.stop_reason)) {
-    return mergeUsage(previous, extracted);
+  if (googleUsage && !chunk?.usage && !chunk?.response?.usage && !chunk?.x_groq?.usage) {
+    const before = previous && (nativeGeminiUsage.get(previous) || toGeminiUsage(previous));
+    const merged = mergeGeminiUsageMetadata(before, googleUsage);
+    if (merged === before) return previous;
+    const usage = before ? normalizeUsage(toOpenAIUsage(merged, "gemini")) : extracted;
+    if (usage.cost === undefined && previous?.cost !== undefined) usage.cost = previous.cost;
+    nativeGeminiUsage.set(usage, merged);
+    return usage;
   }
-  const cost = extracted.cost ?? previous?.cost;
-  const usage = googleUsage && chunk?.response ? preserveMeasuredWrappedGeminiUsage(previous, extracted)
-    : complete ? extracted : { ...previous, ...extracted };
-  return cost === undefined || usage.cost === cost ? usage : { ...usage, cost };
+  const complete = completeUsageReport(chunk?.response?.usage) || completeUsageReport(chunk?.usage)
+    || completeUsageReport(chunk?.x_groq?.usage) || completeUsageReport(chunk?.response?.x_groq?.usage);
+  const supersedesEstimate = previous?.estimated === true && extracted.estimated !== true && extracted.token_counts_partial === true;
+  if (complete || supersedesEstimate) {
+    return previous?.cost === undefined || extracted.cost !== undefined ? extracted : { ...extracted, cost: previous.cost };
+  }
+  const merged = mergeUsage(previous, extracted);
+  // Input and output can arrive in different frames, including a final
+  // measured zero. Only clear an inferred partial after both legs arrive.
+  if (merged?.token_counts_partial && merged.prompt_tokens != null && merged.completion_tokens != null &&
+      previous && (previous.prompt_tokens === undefined || previous.completion_tokens === undefined) &&
+      !chunk?.usage?.token_counts_partial && !chunk?.response?.usage?.token_counts_partial &&
+      (merged.total_tokens === undefined || merged.total_tokens === merged.prompt_tokens + merged.completion_tokens)) {
+    delete merged.token_counts_partial;
+  }
+  return merged;
 }
 
 const ENCODED_MEDIA_TYPES = new Set([
@@ -420,66 +484,89 @@ const LITERAL_JSON_FIELDS = new Set([
   "tools", "parameters", "input_schema", "args", "arguments", "json", "response",
   "schema", "responseSchema", "responseJsonSchema",
 ]);
-const PAYLOAD_FIELDS = ["data", "bytes", "url", "file_data", "fileUri", "file_uri", "image_url", "image"];
-const MEDIA_CONTAINERS = [
+const PAYLOAD_FIELDS = new Set([
+  "data", "bytes", "url", "file_data", "fileUri", "file_uri", "image_url", "image", "audio_url", "video_url",
+]);
+const MEDIA_CONTAINERS = new Set([
   "source", "file", "image_url", "audio_url", "video_url", "input_audio", "input_video",
   "inlineData", "inline_data", "fileData", "file_data",
-];
+]);
 
-function withoutEncodedPayload(object) {
-  let result = object;
-  for (const key of PAYLOAD_FIELDS) {
-    if (typeof object[key] !== "string" || object[key].length === 0) continue;
-    if (result === object) result = { ...object };
-    result[key] = "";
+// Match the length of a JSON string, including delimiters, without materializing
+// an escaped copy of long instructions, file text or tool argument strings.
+const JSON_ESCAPE = /["\\\u0000-\u001f\ud800-\udfff]/;
+// Index by the ASCII character, once. Newline-heavy tool logs take this path.
+const escapeExtra = new Uint8Array(128);
+escapeExtra.fill(5, 0, 32);
+for (const code of [8, 9, 10, 12, 13, 34, 92]) escapeExtra[code] = 1;
+function quotedLength(text) {
+  let length = text.length + 2;
+  if (!JSON_ESCAPE.test(text)) return length;
+  let i = 0;
+  // Scan four ASCII codes per bounds check. On the first non-ASCII group,
+  // resume at its beginning so a UTF-16 pair is never split across loops.
+  for (; i + 3 < text.length; i += 4) {
+    const a = text.charCodeAt(i), b = text.charCodeAt(i + 1);
+    const c = text.charCodeAt(i + 2), d = text.charCodeAt(i + 3);
+    if ((a | b | c | d) >= 128) break;
+    length += escapeExtra[a] + escapeExtra[b] + escapeExtra[c] + escapeExtra[d];
   }
-  return result;
+  for (; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 128) length += escapeExtra[code];
+    else if (code >= 0xd800 && code <= 0xdfff) {
+      const next = text.charCodeAt(i + 1);
+      if (code < 0xdc00 && next >= 0xdc00 && next <= 0xdfff) i++;
+      else length += 5; // JSON escapes lone surrogates as six characters.
+    }
+  }
+  return length;
 }
 
-function stringifyTextEstimate(body) {
-  const literal = new WeakSet();
-  return JSON.stringify(body, function (key, value) {
-    if (!value || typeof value !== "object") return value;
-    const toolInput = key === "input" && (this.type === CLAUDE_BLOCK.TOOL_USE ||
-      this.type === CLAUDE_BLOCK.SERVER_TOOL_USE || this.toolUseId !== undefined);
-    if (literal.has(this) || LITERAL_JSON_FIELDS.has(key) || toolInput) {
-      literal.add(value);
-      return value;
+// Count the projected JSON structure directly. Unlike a replacer WeakSet,
+// literal-vs-media scope belongs to the current path, not object identity.
+function projectedLength(value, literal = false, container = false) {
+  if (value === null) return 4;
+  switch (typeof value) {
+    case "string": return quotedLength(value);
+    case "boolean": return value ? 4 : 5;
+    case "number": return Number.isFinite(value) ? String(value).length : 4;
+    case "object": break;
+    case "bigint": throw new TypeError("Invalid JSON counter input");
+    default: return 0;
+  }
+  if (Array.isArray(value)) {
+    let length = 2 + Math.max(0, value.length - 1);
+    for (let i = 0; i < value.length; i++) length += projectedLength(value[i], literal) || 4;
+    return length;
+  }
+  const media = !literal && !(value.type === CLAUDE_BLOCK.DOCUMENT && value.source?.type === "text") &&
+    (ENCODED_MEDIA_TYPES.has(value.type) || value.inlineData || value.inline_data || value.fileData || value.file_data ||
+      (value.format && value.source?.bytes));
+  let length = 2;
+  for (const key in value) {
+    if (!Object.hasOwn(value, key)) continue;
+    const item = value[key];
+    let count;
+    if ((media || container) && typeof item === "string" && PAYLOAD_FIELDS.has(key)) {
+      count = 2; // Empty quoted payload; preserve structural and MIME overhead.
+    } else if (item && typeof item === "object") {
+      const toolInput = key === "input" && (value.type === CLAUDE_BLOCK.TOOL_USE ||
+        value.type === CLAUDE_BLOCK.SERVER_TOOL_USE || value.toolUseId !== undefined);
+      count = projectedLength(item, literal || toolInput || LITERAL_JSON_FIELDS.has(key), media && MEDIA_CONTAINERS.has(key));
+    } else {
+      count = projectedLength(item);
     }
-    if (value.type === CLAUDE_BLOCK.DOCUMENT && value.source?.type === "text") return value;
-    if (!ENCODED_MEDIA_TYPES.has(value.type) && !value.inlineData && !value.inline_data &&
-        !value.fileData && !value.file_data && !(value.format && value.source?.bytes)) return value;
-    let result = withoutEncodedPayload(value);
-    for (const field of MEDIA_CONTAINERS) {
-      const nested = value[field];
-      if (!nested || typeof nested !== "object" || Array.isArray(nested)) continue;
-      const projected = withoutEncodedPayload(nested);
-      if (projected === nested) continue;
-      if (result === value) result = { ...value };
-      result[field] = projected;
-    }
-    return result;
-  });
+    if (count) length += (length > 2 ? 1 : 0) + quotedLength(key) + 1 + count;
+  }
+  return length;
 }
 
-/**
- * Estimate input tokens from request body
- * Encoded media transport bytes are not text tokens; visual/audio costs remain unmeasured.
- */
+/** Estimated text/structure only; visual and audio charges remain unmeasured. */
 export function estimateInputTokens(body) {
   if (!body || typeof body !== "object") return 0;
-
-  try {
-    // Keep the existing text/structure approximation, not base64 file length.
-    const bodyStr = stringifyTextEstimate(body);
-    const totalChars = bodyStr.length;
-
-    // Estimate: ~4 chars per token (rough average across all tokenizers)
-    return Math.ceil(totalChars / 4);
-  } catch (err) {
-    // Fallback if stringify fails
-    return 0;
-  }
+  try { return Math.ceil(projectedLength(body) / 4); }
+  catch { return 0; } // Non-JSON or cyclic values from direct adapter callers.
 }
 
 /**

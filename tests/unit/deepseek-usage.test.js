@@ -129,7 +129,7 @@ describe("getUsageForProvider(deepseek)", () => {
 });
 
 describe("parseQuotaData(deepseek)", () => {
-  it("forwards remainingPercentage for balance rows", () => {
+  it("keeps a balance without interpreting the remaining pot as an original allowance", () => {
     const rows = parseQuotaData("deepseek", {
       plan: "DeepSeek",
       quotas: {
@@ -140,10 +140,8 @@ describe("parseQuotaData(deepseek)", () => {
         },
       },
     });
-    expect(rows[0]).toMatchObject({
-      name: "Balance (USD)",
-      total: 12.5,
-      remainingPercentage: 100,
+    expect(rows[0]).toEqual({
+      name: "Balance (USD)", balance: 12.5, currency: "USD", unit: "USD", isCreditBalance: true,
     });
   });
 });

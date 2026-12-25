@@ -1,474 +1,197 @@
 import { NextResponse } from "next/server";
-import { adminErrorMessage } from "@/shared/utils/adminError.js";
-import {
-  getProvider,
-  generateAuthData,
-  exchangeTokens,
-  requestDeviceCode,
-  pollForToken
-} from "@/lib/oauth/providers";
+import { isLocalRequest } from "@/dashboardGuard";
+import { getProvider, generateAuthData, exchangeTokens, requestDeviceCode, pollForToken } from "@/lib/oauth/providers";
 import { createProviderConnection } from "@/models";
 import {
-  startCodexProxy,
-  stopCodexProxy,
-  registerCodexSession,
-  getCodexSessionStatus,
-  clearCodexSession,
-  startXaiProxy,
-  stopXaiProxy,
-  registerXaiSession,
-  getXaiSessionStatus,
-  clearXaiSession,
-  startTraeProxy,
-  stopTraeProxy,
-  registerTraeSession,
-  getTraeSessionStatus,
-  clearTraeSession,
-  startWindsurfProxy,
-  stopWindsurfProxy,
-  registerWindsurfSession,
-  getWindsurfSessionStatus,
-  clearWindsurfSession,
-  startZedProxy,
-  stopZedProxy,
-  registerZedSession,
-  getZedSessionStatus,
-  clearZedSession,
+  beginOAuthLogin, finishOAuthLogin, cancelOAuthLogin, readOAuthStatus, parseOAuthCallback,
+  validRedirect, saveOAuthCredentials, OAuthInputError, oauthFailure,
 } from "@/lib/oauth/utils/server";
+import { cancelGoogleSignIn } from "@/lib/oauth/utils/googlePkce.js";
 import { detectIdeInstalled } from "@/lib/oauth/utils/ideDetect";
-import { ZED_HOSTED_CONFIG } from "@/lib/oauth/constants/oauth";
+import { decodeJwtPayload, extractCodexAccountInfo } from "@/lib/oauth/providerHelpers.js";
+import { gitlabBaseUrl } from "@/lib/oauth/providers/gitlab.js";
 import { googleOAuthProfile } from "open-sse/config/googleOAuth.js";
+import { readModelCatalogResponse } from "open-sse/utils/modelCatalog.js";
 import { googleOAuthRiskAccepted, officialAgentResponse } from "open-sse/services/antigravityAccess.js";
 
-async function completeXaiManualCode(code, state) {
-  const session = state ? getXaiSessionStatus(state) : null;
-  if (!session) {
-    throw new Error("xAI OAuth session not found; restart the login flow and paste the code again");
-  }
-  if (!code) throw new Error("Missing xAI authorization code");
+const json = (data, status = 200) => NextResponse.json(data, { status, headers: { "Cache-Control": "private, no-store" } });
+const invalid = (error = "Invalid OAuth request") => json({ error }, 400);
+const string = value => typeof value === "string" && value.length > 0 && value.length <= 32768;
+const object = value => !!value && typeof value === "object" && !Array.isArray(value);
+const jwt = value => typeof value === "string" && /^eyJ[\w-]+\.[\w-]+\.[\w-]+$/.test(value);
+const noDeviceChallenge = new Set(["github", "kiro", "kimi", "kimi-coding", "kilocode", "codebuddy-cn", "codebuddy-intl", "qoder", "grok-cli"]);
+const deviceErrors = new Set(["authorization_pending", "slow_down", "access_denied", "expired_token", "invalid_grant", "invalid_client", "invalid_request"]);
 
+function failure(error) {
+  const safe = oauthFailure(error);
+  return json({ error: safe.message, code: safe.code }, safe.status);
+}
+
+function gitlabMeta({ baseUrl, clientId, clientSecret }, local) {
+  if (!string(clientId) || (clientSecret != null && typeof clientSecret !== "string")) throw new OAuthInputError("Invalid GitLab client details");
   try {
-    const tokenData = await exchangeTokens(
-      "xai",
-      code,
-      session.redirectUri,
-      session.codeVerifier,
-      state
-    );
-    const connection = await createProviderConnection({
-      provider: "xai",
-      authType: "oauth",
-      ...tokenData,
-      expiresAt: tokenData.expiresIn
-        ? new Date(Date.now() + tokenData.expiresIn * 1000).toISOString()
-        : null,
-      testStatus: "active",
-    });
-    clearXaiSession(state);
-    stopXaiProxy();
-    return {
-      id: connection.id,
-      provider: connection.provider,
-      email: connection.email,
-      displayName: connection.displayName,
-    };
-  } catch (err) {
-    clearXaiSession(state);
-    stopXaiProxy();
-    throw err;
+    return { baseUrl: gitlabBaseUrl(baseUrl ?? getProvider("gitlab").config.defaultBaseUrl, local), clientId, clientSecret };
+  } catch {
+    throw new OAuthInputError("Invalid GitLab server URL");
   }
 }
 
-/**
- * Dynamic OAuth API Route
- * Handles: authorize, exchange, device-code, poll
- */
-
-// GET /api/oauth/[provider]/authorize - Generate auth URL
-// GET /api/oauth/[provider]/device-code - Request device code (for device_code flow)
 export async function GET(request, { params }) {
   try {
     const { provider: requestedProvider, action } = await params;
     const google = googleOAuthProfile(requestedProvider);
     const provider = google || requestedProvider;
-    if (google && action === "risk-status") {
-      return NextResponse.json({ provider, enabled: googleOAuthRiskAccepted(provider) },
-        { headers: { "Cache-Control": "private, no-store" } });
-    }
+    if (google && action === "risk-status") return json({ provider, enabled: googleOAuthRiskAccepted(provider) });
     if (google && !googleOAuthRiskAccepted(provider)) return officialAgentResponse();
     const { searchParams } = new URL(request.url);
-
+    const seen = new Set();
+    for (const key of searchParams.keys()) {
+      if (seen.has(key) || ["clientSecret", "client_secret", "code", "code_verifier", "codeVerifier", "state", "token", "access_token"].includes(key)) {
+        return invalid("Unexpected or repeated OAuth parameter");
+      }
+      seen.add(key);
+    }
+    request.signal.throwIfAborted();
     if (action === "authorize") {
-      const redirectUri = searchParams.get("redirect_uri") || "http://localhost:8080/callback";
-      // Collect provider-specific meta params (e.g. gitlab passes baseUrl, clientId, clientSecret)
-      const reservedParams = new Set(["redirect_uri"]);
-      const meta = {};
-      searchParams.forEach((value, key) => { if (!reservedParams.has(key)) meta[key] = value; });
-      // Zed: derive native_app_port from the local callback URL so the RSA keypair
-      // is bound to the port the proxy is actually listening on.
-      if (provider === "zed") {
-        try { const p = new URL(redirectUri).port; if (p) meta.nativeAppPort = p; } catch { /* ignore */ }
+      const redirectUri = searchParams.get("redirect_uri") ?? "http://localhost:8080/callback";
+      if (!validRedirect(redirectUri)) return invalid("Invalid callback address");
+      const meta = provider === "gitlab" ? gitlabMeta({ baseUrl: searchParams.get("baseUrl"), clientId: searchParams.get("clientId") }, isLocalRequest(request)) : undefined;
+      if (google) {
+        const data = await generateAuthData(provider, redirectUri);
+        if (request.signal.aborted) cancelGoogleSignIn(getProvider(provider).config, redirectUri, data.codeVerifier, data.state);
+        request.signal.throwIfAborted();
+        return json(data);
       }
-      const authData = await generateAuthData(provider, redirectUri, Object.keys(meta).length ? meta : undefined);
-      return NextResponse.json(authData, { headers: { "Cache-Control": "private, no-store" } });
+      return json(await beginOAuthLogin(provider, redirectUri, meta, request.signal));
     }
-
-    if (action === "start-proxy") {
-      // Trae/Windsurf/Zed use a dynamic-port local callback server (singleton session,
-      // state is registered separately via /register-session after /authorize).
-      if (provider === "trae") {
-        const result = await startTraeProxy();
-        return NextResponse.json(result);
-      }
-      if (provider === "windsurf") {
-        const result = await startWindsurfProxy();
-        return NextResponse.json(result);
-      }
-      if (provider === "zed") {
-        // Prefer ZED_HOSTED_CONFIG.defaultNativeAppPort (58443) so the browser redirect
-        // matches what Zed expects; falls back to a random port if it's busy.
-        const result = await startZedProxy(searchParams.get("native_app_port") || ZED_HOSTED_CONFIG.defaultNativeAppPort);
-        return NextResponse.json(result);
-      }
-      if (!["codex", "xai"].includes(provider)) {
-        return NextResponse.json({ error: "Proxy only supported for codex/xai/trae/windsurf/zed" }, { status: 400 });
-      }
-      const appPort = searchParams.get("app_port");
-      if (!appPort) {
-        return NextResponse.json({ error: "Missing app_port" }, { status: 400 });
-      }
-      const state = searchParams.get("state");
-      const codeVerifier = searchParams.get("code_verifier");
-      const redirectUri = searchParams.get("redirect_uri");
-      const result = provider === "xai"
-        ? await startXaiProxy(Number(appPort))
-        : await startCodexProxy(Number(appPort));
-      let serverSide = false;
-      if (result.success && state && codeVerifier && redirectUri) {
-        serverSide = provider === "xai"
-          ? registerXaiSession({ state, codeVerifier, redirectUri })
-          : registerCodexSession({ state, codeVerifier, redirectUri });
-      }
-      return NextResponse.json({ ...result, serverSide });
-    }
-
-    if (action === "poll-status") {
-      const state = searchParams.get("state");
-      if (!state) {
-        return NextResponse.json({ error: "Missing state" }, { status: 400 });
-      }
-      let session;
-      if (provider === "trae") session = getTraeSessionStatus(state);
-      else if (provider === "windsurf") session = getWindsurfSessionStatus(state);
-      else if (provider === "zed") session = getZedSessionStatus(state);
-      else if (provider === "xai") session = getXaiSessionStatus(state);
-      else if (provider === "codex") session = getCodexSessionStatus(state);
-      else return NextResponse.json({ error: "Poll only supported for codex/xai/trae/windsurf/zed" }, { status: 400 });
-      if (!session) return NextResponse.json({ status: "unknown" });
-      if (session.status === "done" || session.status === "error") {
-        const payload = { ...session };
-        if (provider === "trae") clearTraeSession(state);
-        else if (provider === "windsurf") clearWindsurfSession(state);
-        else if (provider === "zed") clearZedSession(state);
-        else if (provider === "xai") clearXaiSession(state);
-        else clearCodexSession(state);
-        return NextResponse.json(payload);
-      }
-      return NextResponse.json({ status: session.status });
-    }
-
-    if (action === "stop-proxy") {
-      if (provider === "trae") stopTraeProxy();
-      else if (provider === "windsurf") stopWindsurfProxy();
-      else if (provider === "zed") stopZedProxy();
-      else if (provider === "xai") stopXaiProxy();
-      else if (provider === "codex") stopCodexProxy();
-      else return NextResponse.json({ error: "Proxy only supported for codex/xai/trae/windsurf/zed" }, { status: 400 });
-      return NextResponse.json({ success: true });
-    }
-
     if (action === "ide-status") {
-      // Detect whether the IDE is installed locally (used by import-token UX).
-      if (provider !== "trae" && provider !== "windsurf") {
-        return NextResponse.json({ error: "ide-status only supported for trae/windsurf" }, { status: 400 });
-      }
-      const status = await detectIdeInstalled(provider);
-      return NextResponse.json(status);
+      if (provider !== "trae" && provider !== "windsurf") return invalid("This provider has no IDE status");
+      return json(await detectIdeInstalled(provider));
     }
-
     if (action === "device-code") {
-      const providerData = getProvider(provider);
-      if (providerData.flowType !== "device_code") {
-        return NextResponse.json({ error: "Provider does not support device code flow" }, { status: 400 });
-      }
-
+      if (getProvider(provider).flowType !== "device_code") return invalid("Provider does not support device code flow");
       const authData = await generateAuthData(provider, null);
-      const startUrl = searchParams.get("start_url");
-      const region = searchParams.get("region");
-      const authMethod = searchParams.get("auth_method");
-      const deviceOptions = provider === "kiro"
-        ? {
-            ...(startUrl ? { startUrl } : {}),
-            ...(region ? { region } : {}),
-            ...(authMethod ? { authMethod } : {}),
-          }
-        : undefined;
-      
-      // Providers that don't use PKCE for device code (Grok CLI HAR: plain device_code, no challenge)
-      const noPkceDeviceProviders = [
-        "github",
-        "kiro",
-        "kimi",
-        "kimi-coding",
-        "kilocode",
-        "codebuddy-cn",
-        "codebuddy-intl",
-        "qoder",
-        "grok-cli",
-      ];
-      let deviceData;
-      if (noPkceDeviceProviders.includes(provider)) {
-        deviceData = await requestDeviceCode(provider, undefined, deviceOptions);
-      } else {
-        // Qwen and other PKCE providers
-        deviceData = await requestDeviceCode(provider, authData.codeChallenge, deviceOptions);
-      }
-
-      return NextResponse.json({
-        ...deviceData,
-        // Prefer the verifier the provider's requestDeviceCode generated for
-        // itself (qoder rolls its own PKCE pair); fall back to the generic one.
-        codeVerifier: deviceData.codeVerifier || authData.codeVerifier,
-      });
+      const options = provider === "kiro" ? {
+        startUrl: searchParams.get("start_url"), region: searchParams.get("region"), authMethod: searchParams.get("auth_method"),
+      } : undefined;
+      request.signal.throwIfAborted();
+      const data = await requestDeviceCode(provider, noDeviceChallenge.has(provider) ? undefined : authData.codeChallenge, options);
+      if (!string(data?.device_code) || data.error) throw new OAuthInputError("Provider did not return a device code", 502);
+      return json({ ...data, codeVerifier: data.codeVerifier || authData.codeVerifier });
     }
-
-    return NextResponse.json({ error: "Unknown action" }, { status: 400 });
+    return invalid("Unknown OAuth action");
   } catch (error) {
-    console.log("OAuth GET error:", error);
-    return NextResponse.json({ error: adminErrorMessage(error) }, { status: 500 });
+    return failure(error);
   }
 }
 
-// POST /api/oauth/[provider]/exchange - Exchange code for tokens and save
-// POST /api/oauth/[provider]/poll - Poll for token (device_code flow)
+// The only supported direct token imports on this route. They never consume
+// callback fields, and a JWT-shaped code cannot select another provider's path.
+async function importToken(provider, code, signal) {
+  if (!string(code)) return invalid("Invalid token");
+  if (provider === "codex") {
+    if (!jwt(code)) return invalid("Invalid Codex token");
+    const payload = decodeJwtPayload(code);
+    if (!object(payload) || (payload.exp !== undefined && (!Number.isFinite(payload.exp) || payload.exp * 1000 <= Date.now()))) return invalid("Invalid or expired Codex token");
+    const { email, chatgptAccountId, chatgptPlanType } = extractCodexAccountInfo(code);
+    if ([email, chatgptAccountId, chatgptPlanType].some(value => value != null && !string(value))) return invalid("Invalid Codex token metadata");
+    const connection = await createProviderConnection({
+      provider, authType: "access_token", accessToken: code, email: email || null,
+      providerSpecificData: { authMethod: "access_token", chatgptAccountId, chatgptPlanType }, testStatus: "active",
+    });
+    return json({ success: true, connection: { id: connection.id, provider } });
+  }
+  const token = code.trim().replace(provider === "trae" ? /^(?:Cloud-IDE-JWT|Bearer)\s+/i : /^Bearer\s+/i, "");
+  if (!["trae", "windsurf"].includes(provider) || (!jwt(token) && !(provider === "windsurf" && /^sk-ws-[\w.-]+$/.test(token)))) {
+    return invalid("Invalid provider token");
+  }
+  const tokens = await exchangeTokens(provider, token, null, null, null, null, { signal });
+  return json({ success: true, connection: await saveOAuthCredentials(provider, tokens, signal) });
+}
+
+async function googleExchange(provider, body, signal) {
+  const { callbackUrl, codeVerifier, state, redirectUri } = body;
+  if (!validRedirect(redirectUri) || !string(codeVerifier) || !string(state) || (body.code !== undefined && callbackUrl !== undefined)) return invalid();
+  let code = body.code;
+  if (callbackUrl !== undefined || (string(code) && /^(?:https?:\/\/|\?|(?:code|token|state|error)=)/i.test(code))) {
+    try {
+      code = parseOAuthCallback(callbackUrl ?? code, { state, redirectUri, provider });
+    } catch (error) {
+      if (error.code === "access_denied") cancelGoogleSignIn(getProvider(provider).config, redirectUri, codeVerifier, state);
+      throw error;
+    }
+  }
+  if (!string(code) || (code.startsWith("eyJ") && code.includes("."))) return invalid("A Google authorization code is required");
+  const tokens = await exchangeTokens(provider, code, redirectUri, codeVerifier, state, undefined, { signal });
+  return json({ success: true, connection: await saveOAuthCredentials(provider, tokens, signal) });
+}
+
 export async function POST(request, { params }) {
   try {
     const { provider: requestedProvider, action } = await params;
     const google = googleOAuthProfile(requestedProvider);
     const provider = google || requestedProvider;
     if (google && !googleOAuthRiskAccepted(provider)) return officialAgentResponse();
-    let body;
-    try {
-      body = await request.json();
-    } catch {
-      return NextResponse.json({ error: "Invalid or empty request body" }, { status: 400 });
+    // Keep all proofs in the POST body. No query/body precedence or aliases.
+    if (new URL(request.url).search) return invalid("OAuth parameters belong in the request body");
+    const { signal } = request;
+    signal.throwIfAborted();
+    const site = request.headers.get("sec-fetch-site");
+    if (site && site !== "same-origin" && site !== "none") return json({ error: "Cross-origin sign-in request rejected" }, 403);
+    const body = await readModelCatalogResponse(request, signal, { remaining: 128 * 1024 }).catch(() => null);
+    if (!object(body)) return invalid("Invalid or empty request body");
+    signal.throwIfAborted();
+    const { state, code, callbackUrl, codeVerifier, redirectUri } = body;
+    if (body.provider !== undefined || body.redirect_uri !== undefined || body.code_verifier !== undefined ||
+        body.callback_url !== undefined || body.error !== undefined || body.token !== undefined ||
+        body.access_token !== undefined || body.error_description !== undefined) return invalid();
+    if (action === "start-proxy") {
+      // Bind, authorize and register as a single operation. The client never
+      // has to claim an unowned listener or place a verifier in a query.
+      if (Object.keys(body).length) return invalid();
+      return json(await beginOAuthLogin(provider, null, undefined, signal, true));
     }
-
-    if (action === "register-session") {
-      // Register proxy session out of URL query (state) + body (codeVerifier).
-      // Zed's codeVerifier encodes the RSA private key — must stay out of URL/logs.
-      const searchParams = new URL(request.url).searchParams;
-      const state = searchParams.get("state") || body?.state;
-      if (!state) return NextResponse.json({ error: "Missing state" }, { status: 400 });
-      let ok = false;
-      if (provider === "trae") ok = registerTraeSession({ state });
-      else if (provider === "windsurf") ok = registerWindsurfSession({ state });
-      else if (provider === "zed") ok = registerZedSession({ state, codeVerifier: body?.codeVerifier });
-      else return NextResponse.json({ error: "register-session only supported for trae/windsurf/zed" }, { status: 400 });
-      return NextResponse.json({ success: ok });
+    if (action === "poll-status" || action === "stop-proxy") {
+      if (!string(state)) return invalid("Missing login state");
+      if (action === "poll-status") return json(readOAuthStatus(provider, state));
+      const success = google ? cancelGoogleSignIn(getProvider(provider).config, redirectUri, codeVerifier, state) : cancelOAuthLogin(provider, state);
+      return json({ success });
     }
-
-    if (action === "exchange") {
-      const { code, redirectUri, codeVerifier, state, meta } = body;
-
-      // Trae/Windsurf: code is either a raw callback URL or a pasted token.
-      // exchangeTokens() handles both paths; no PKCE, skip codex JWT extraction.
-      if (provider === "trae" || provider === "windsurf") {
-        const token = typeof code === "string" ? code.trim() : "";
-        if (!token) {
-          return NextResponse.json({ error: "Missing token or callback URL" }, { status: 400 });
-        }
-        try {
-          const tokenData = await exchangeTokens(provider, token, null, null, state);
-          const connection = await createProviderConnection({
-            provider,
-            authType: provider === "windsurf" ? "api_key" : "oauth",
-            ...tokenData,
-            expiresAt: tokenData.expiresIn
-              ? new Date(Date.now() + tokenData.expiresIn * 1000).toISOString()
-              : null,
-            testStatus: "active",
-          });
-          return NextResponse.json({
-            success: true,
-            connection: {
-              id: connection.id,
-              provider: connection.provider,
-              email: connection.email,
-              displayName: connection.displayName,
-            }
-          });
-        } catch (err) {
-          return NextResponse.json({ error: err.message }, { status: 500 });
-        }
-      }
-
-      // Google accounts must complete the normal code exchange and project
-      // checks. Never save a pasted token using another client's import path.
-      if (google && (typeof code !== "string" || (code.startsWith("eyJ") && code.includes(".")))) {
-        return NextResponse.json({ error: "A Google authorization code is required" }, { status: 400 });
-      }
-
-      // Detect if "code" is actually a raw JWT access token (starts with eyJ)
-      if (code && code.startsWith("eyJ") && code.includes(".")) {
-        const { extractCodexAccountInfo } = await import("@/lib/oauth/providers");
-        const info = extractCodexAccountInfo(code);
-
-        // Also decode JWT directly for ChatGPT website tokens which use
-        // top-level account_id/plan_type instead of nested openai auth claims
-        let directPayload = {};
-        try {
-          const b64 = code.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
-          const padded = b64 + "=".repeat((4 - b64.length % 4) % 4);
-          directPayload = JSON.parse(Buffer.from(padded, "base64").toString("utf8"));
-        } catch {}
-
-        const accountId = info.chatgptAccountId || directPayload.account_id;
-        const planType = info.chatgptPlanType || directPayload.plan_type;
-        const email = info.email || directPayload.email;
-
-        const providerSpecificData = { authMethod: "access_token" };
-        if (accountId) providerSpecificData.chatgptAccountId = accountId;
-        if (planType) providerSpecificData.chatgptPlanType = planType;
-
-        const connection = await createProviderConnection({
-          provider,
-          authType: "access_token",
-          accessToken: code,
-          email: email || null,
-          providerSpecificData,
-          testStatus: "active",
-        });
-
-        return NextResponse.json({
-          success: true,
-          connection: {
-            id: connection.id,
-            provider: connection.provider,
-            email: connection.email,
-            displayName: connection.displayName,
-          }
-        });
-      }
-
-      // Cline and ClinePass use authorization_code without PKCE. Kimchi returns a browser token.
-      const noPkceExchangeProviders = ["cline", "clinepass", "kimchi"];
-      if (!code || !redirectUri || (!codeVerifier && !noPkceExchangeProviders.includes(provider))) {
-        return NextResponse.json({ error: "Missing required fields" }, { status: 400 });
-      }
-
-      // Exchange code for tokens (meta carries provider-specific params, e.g. gitlab clientId/baseUrl)
-      const tokenData = await exchangeTokens(provider, code, redirectUri, codeVerifier, state, meta);
-
-      // Save to database
-      const connection = await createProviderConnection({
-        provider,
-        authType: "oauth",
-        ...tokenData,
-        expiresAt: tokenData.expiresIn 
-          ? new Date(Date.now() + tokenData.expiresIn * 1000).toISOString() 
-          : null,
-        testStatus: "active",
-      });
-
-      return NextResponse.json({ 
-        success: true, 
-        connection: {
-          id: connection.id,
-          provider: connection.provider,
-          email: connection.email,
-          displayName: connection.displayName,
-        }
-      });
-    }
-
-    if (action === "poll") {
-      const { deviceCode, codeVerifier, extraData } = body;
-
-      if (!deviceCode) {
-        return NextResponse.json({ error: "Missing device code" }, { status: 400 });
-      }
-
-      // Providers that don't use PKCE for device code
-      const noPkceProviders = ["github", "kimi", "kimi-coding", "kilocode", "codebuddy-cn", "codebuddy-intl"];
-      let result;
-      if (noPkceProviders.includes(provider)) {
-        // kimi needs extraData._kimiDeviceId for stable X-Msh-Device-Id (CLIProxyAPI parity)
-        result = await pollForToken(provider, deviceCode, null, extraData);
-      } else if (provider === "kiro") {
-        // Kiro needs extraData (clientId, clientSecret) from device code response
-        result = await pollForToken(provider, deviceCode, null, extraData);
-      } else if (provider === "qoder") {
-        // Qoder needs both the PKCE verifier (codeVerifier) and the machineId
-        // captured at device-code time (extraData._qoderMachineId) so
-        // mapTokens can persist it for COSY signing.
-        if (!codeVerifier) {
-          return NextResponse.json({ error: "Missing code verifier" }, { status: 400 });
-        }
-        result = await pollForToken(provider, deviceCode, codeVerifier, extraData);
-      } else {
-        // Qwen and other PKCE providers
-        if (!codeVerifier) {
-          return NextResponse.json({ error: "Missing code verifier" }, { status: 400 });
-        }
-        result = await pollForToken(provider, deviceCode, codeVerifier);
-      }
-
-      if (result.success) {
-        // Save to database (legacy kimi-coding OAuth → dual-auth kimi)
-        const providerId = provider === "kimi-coding" ? "kimi" : provider;
-        const connection = await createProviderConnection({
-          provider: providerId,
-          authType: "oauth",
-          ...result.tokens,
-          expiresAt: result.tokens.expiresIn 
-            ? new Date(Date.now() + result.tokens.expiresIn * 1000).toISOString() 
-            : null,
-          testStatus: "active",
-        });
-
-        return NextResponse.json({ 
-          success: true, 
-          connection: {
-            id: connection.id,
-            provider: connection.provider,
-          }
-        });
-      }
-
-      // Still pending or error - don't create connection for pending states
-      const isPending = result.pending || result.error === "authorization_pending" || result.error === "slow_down";
-      
-      return NextResponse.json({
-        success: false,
-        error: result.error,
-        errorDescription: result.errorDescription,
-        pending: isPending,
-      });
-    }
-
     if (action === "manual-code") {
-      if (provider !== "xai") {
-        return NextResponse.json({ error: "Manual code only supported for xai" }, { status: 400 });
-      }
-      const { code, state } = body;
-      const connection = await completeXaiManualCode(String(code || "").trim(), String(state || "").trim());
-      return NextResponse.json({ success: true, connection });
+      if (provider !== "xai" || !string(state) || !string(code) || callbackUrl !== undefined) return invalid();
+      const connection = await finishOAuthLogin(provider, body, { signal, manualCode: true });
+      return json({ success: true, connection });
     }
-
-    return NextResponse.json({ error: "Unknown action" }, { status: 400 });
+    if (action === "exchange") {
+      if (google) return await googleExchange(provider, body, signal);
+      if (Object.keys(body).length === 1 && code !== undefined) return await importToken(provider, code, signal);
+      if (!string(state) || !string(codeVerifier) || !validRedirect(redirectUri) ||
+          (code !== undefined && !string(code)) || (callbackUrl !== undefined && !string(callbackUrl))) return invalid();
+      const local = provider === "gitlab" && isLocalRequest(request);
+      if (provider === "gitlab") {
+        if (!object(body.meta)) return invalid();
+        body.meta = gitlabMeta(body.meta, local);
+      } else if (body.meta !== undefined) return invalid();
+      const connection = await finishOAuthLogin(provider, body, { signal, local });
+      return json({ success: true, connection });
+    }
+    if (action === "poll") {
+      const { deviceCode, extraData } = body;
+      if (!string(deviceCode) || (extraData != null && !object(extraData)) || (codeVerifier != null && !string(codeVerifier))) return invalid();
+      if (getProvider(provider).flowType !== "device_code") return invalid();
+      const requiresVerifier = provider === "qoder" || provider === "grok-cli" || !noDeviceChallenge.has(provider);
+      if (requiresVerifier && !codeVerifier) return invalid("Missing code verifier");
+      const result = await pollForToken(provider, deviceCode, requiresVerifier ? codeVerifier : null, extraData, signal);
+      signal.throwIfAborted();
+      if (result.success) {
+        const id = provider === "kimi-coding" ? "kimi" : provider;
+        return json({ success: true, connection: await saveOAuthCredentials(id, result.tokens, signal) });
+      }
+      const error = deviceErrors.has(result.error) ? result.error : "authorization_failed";
+      return json({ success: false, error, pending: error === "authorization_pending" || error === "slow_down" });
+    }
+    return invalid("Unknown OAuth action");
   } catch (error) {
-    console.log("OAuth POST error:", error);
-    return NextResponse.json({ error: adminErrorMessage(error) }, { status: 500 });
+    return failure(error);
   }
 }

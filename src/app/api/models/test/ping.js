@@ -1,5 +1,9 @@
 import { requiresOfficialAgent } from "open-sse/services/antigravityAccess.js";
-import { getApiKeys } from "@/lib/localDb";
+import { getApiKeys, getProviderNodes } from "@/lib/localDb";
+import { discardProbe, probeSignal, readProbeJson, timedOut, waitForProbe } from "@/lib/network/probeResponse.js";
+import { isOpenAICompatibleProvider, isAnthropicCompatibleProvider, isCustomEmbeddingProvider } from "@/shared/constants/providerNodeTypes.js";
+import { providerPrefixError } from "@/shared/utils/providerNodePrefix.js";
+import { DEFAULT_ERROR_MESSAGES, GOOGLE_RPC_HTTP } from "open-sse/config/errorConfig.js";
 import { UPDATER_CONFIG } from "@/shared/constants/config";
 import { getConsistentMachineId } from "@/shared/utils/machineId";
 import { parseModel } from "open-sse/services/model.js";
@@ -55,179 +59,145 @@ function createSilentWavFile() {
   return new Blob([buffer], { type: "audio/wav" });
 }
 
-async function getInternalHeaders() {
-  let apiKey = null;
-  try {
-    const keys = await getApiKeys();
-    apiKey = keys.find((k) => k.isActive !== false)?.key || null;
-  } catch {}
+const MAX_MODEL_REPLY_BYTES = 2 * 1024 * 1024;
+const MAX_IMAGE_REPLY_BYTES = 16 * 1024 * 1024;
+const PROBE_PATHS = {
+  llm: "/api/v1/chat/completions",
+  image: "/api/v1/images/generations",
+  embedding: "/api/v1/embeddings",
+  stt: "/api/v1/audio/transcriptions",
+};
 
-  const headers = { "Content-Type": "application/json" };
-  if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
-  headers["x-kitsune-router-cli-token"] = await getConsistentMachineId(CLI_TOKEN_SALT);
-  return headers;
+// Compatible model buttons can supply the storage ID. Match discovery's public
+// route only when that exact node owns the prefix. Never resolve a collision to
+// a built-in or a sibling, and keep the entire native model namespace intact.
+async function publicModelName(model) {
+  const slash = model.indexOf("/");
+  const id = model.slice(0, slash);
+  if (slash < 1 || !(isOpenAICompatibleProvider(id) || isAnthropicCompatibleProvider(id) || isCustomEmbeddingProvider(id))) return model;
+  const nodes = await getProviderNodes();
+  const prefix = nodes.find(node => node.id === id)?.prefix;
+  if (providerPrefixError(prefix) || prefix !== prefix.trim() ||
+    nodes.some(node => node.id !== id && (node.id === prefix || node.prefix === prefix))) return model;
+  return prefix + model.slice(slash);
+}
+
+async function scopedProbe(request, kind, requiredConnectionId) {
+  const options = { requiredConnectionId };
+  // Use the ordinary inference handlers, including authorization, admission,
+  // quota, usage and accounting. The account pin is never an HTTP header.
+  if (kind === "llm") {
+    const { handleChat } = await import("@/sse/handlers/chat.js");
+    return handleChat(request, null, undefined, options);
+  }
+  if (kind === "image") {
+    const { handleImageGeneration } = await import("@/sse/handlers/imageGeneration.js");
+    return handleImageGeneration(request, options);
+  }
+  if (kind === "embedding") {
+    const { handleEmbeddings } = await import("@/sse/handlers/embeddings.js");
+    return handleEmbeddings(request, options);
+  }
+  const { handleStt } = await import("@/sse/handlers/stt.js");
+  return handleStt(request, options);
+}
+
+function payload(model, kind, controls) {
+  if (kind === "stt") {
+    const form = new FormData();
+    form.append("file", createSilentWavFile(), "test.wav");
+    form.append("model", model);
+    return form;
+  }
+  if (kind === "embedding") return JSON.stringify({ model, input: "test" });
+  if (kind === "image") return JSON.stringify({ model, prompt: "test" });
+  return JSON.stringify({
+    model,
+    ...(Object.hasOwn(controls, "service_tier") ? { service_tier: controls.service_tier } : {}),
+    max_tokens: chatProbeOutputCap(model),
+    stream: false,
+    messages: [{ role: "user", content: "hi" }],
+  });
+}
+
+const text = value => typeof value === "string" && !!value.trim();
+
+function checkReply(body, kind) {
+  if (!body || body.error || body.success === false ||
+    (body.status != null && ![0, "0", 200, "200", "completed"].includes(body.status))) {
+    return { error: "Provider returned an error instead of model output." };
+  }
+  if (kind === "embedding") {
+    const vector = body.data?.[0]?.embedding;
+    return Array.isArray(body.data) && Array.isArray(vector) && vector.length && vector.every(Number.isFinite)
+      ? {} : { error: "Provider returned no embedding data" };
+  }
+  if (kind === "image") {
+    return Array.isArray(body.data) && body.data.some(item => text(item?.b64_json) || text(item?.url))
+      ? {} : { error: "Provider returned no image data for this model" };
+  }
+  if (kind === "stt") return text(body.text) ? {} : { error: "Provider returned no transcription text for this model" };
+  const choice = Array.isArray(body.choices) && body.choices[0];
+  if (!choice) return { error: "Provider returned no completion choices for this model" };
+  const message = choice.message;
+  if (!choice.error && !message?.error && !message?.refusal && !["error", "content_filter"].includes(choice.finish_reason)) {
+    if (text(message?.content) || (Array.isArray(message?.content) &&
+      message.content.some(part => (part?.type === "text" || part?.type === "output_text") && text(part.text)))) return {};
+    if (choice.finish_reason === "length" && [message?.reasoning, message?.reasoning_content,
+      message?.thinking, message?.thinking_content].some(text)) return { note: "reasoning-only response (length-limited)" };
+  }
+  return { error: "Provider returned no completion text for this model" };
 }
 
 export async function pingModelByKind(model, kind, baseUrl = `http://127.0.0.1:${process.env.PORT || UPDATER_CONFIG.appPort}`, controls = {}) {
-  if (requiresOfficialAgent(parseModel(model).provider)) {
-    return { ok: false, latencyMs: 0, error: "Use the official agent.", status: 403, code: "official_agent_required" };
-  }
-  controls.signal?.throwIfAborted();
-  const headers = await getInternalHeaders();
-  const deadline = AbortSignal.timeout(15000);
-  const signal = controls.signal ? AbortSignal.any([controls.signal, deadline]) : deadline;
   const start = Date.now();
-
-  if (kind === "embedding") {
-    const res = await fetch(`${baseUrl}/api/v1/embeddings`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ model, input: "test" }),
-      signal,
-    });
-    const latencyMs = Date.now() - start;
-    const rawText = await res.text().catch(() => "");
-    let parsed = null;
-    try { parsed = rawText ? JSON.parse(rawText) : null; } catch {}
-
-    if (!res.ok) {
-      const detail = parsed?.error?.message || parsed?.error || rawText;
-      return { ok: false, latencyMs, error: `HTTP ${res.status}${detail ? `: ${String(detail).slice(0, 240)}` : ""}`, status: res.status };
+  const signal = probeSignal(controls.signal);
+  const failed = (status, error) => ({ ok: false, latencyMs: Date.now() - start, status, error });
+  try {
+    signal.throwIfAborted();
+    if (requiresOfficialAgent(parseModel(model).provider)) {
+      return { ...failed(403, "Use the official agent."), code: "official_agent_required" };
     }
-    const hasEmbedding = Array.isArray(parsed?.data) && parsed.data.length > 0 && Array.isArray(parsed.data[0]?.embedding);
-    if (!hasEmbedding) {
-      return { ok: false, latencyMs, status: res.status, error: "Provider returned no embedding data" };
+    if (typeof kind !== "string" || !Object.hasOwn(PROBE_PATHS, kind)) return failed(400, "Unsupported model probe type");
+    if (!/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(baseUrl)) return failed(400, "Invalid internal probe endpoint");
+    const { requiredConnectionId } = controls;
+    if (Object.hasOwn(controls, "requiredConnectionId") && !text(requiredConnectionId)) return failed(400, "Invalid probe connection");
+    if (!requiredConnectionId) model = await publicModelName(model);
+    const keys = await getApiKeys();
+    const key = keys.find(row => row.isActive === true && text(row.key))?.key;
+    if (keys.length && !key) return failed(401, "No active gateway API key for this test.");
+    const headers = {};
+    if (kind !== "stt") headers["Content-Type"] = "application/json";
+    if (key) headers.Authorization = `Bearer ${key}`;
+    if (!requiredConnectionId) {
+      const cliToken = await getConsistentMachineId(CLI_TOKEN_SALT);
+      if (!text(cliToken)) return failed(401, "Unable to authenticate the model probe.");
+      headers["x-kitsune-router-cli-token"] = cliToken;
     }
-    return { ok: true, latencyMs, error: null, status: res.status };
-  }
-
-  if (kind === "image") {
-    const res = await fetch(`${baseUrl}/api/v1/images/generations`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ model, prompt: "test" }),
-      signal,
-    });
-    const latencyMs = Date.now() - start;
-    const rawText = await res.text().catch(() => "");
-    let parsed = null;
-    try { parsed = rawText ? JSON.parse(rawText) : null; } catch {}
-
-    if (!res.ok) {
-      const detail = parsed?.error?.message || parsed?.msg || parsed?.message || parsed?.error || rawText;
-      return { ok: false, latencyMs, error: `HTTP ${res.status}${detail ? `: ${String(detail).slice(0, 240)}` : ""}`, status: res.status };
+    signal.throwIfAborted();
+    const url = baseUrl + PROBE_PATHS[kind];
+    const init = { method: "POST", headers, body: payload(model, kind, controls), signal, redirect: "error", cache: "no-store" };
+    const response = await waitForProbe(() => requiredConnectionId
+      ? scopedProbe(new Request(url, init), kind, requiredConnectionId)
+      : fetch(url, init), signal);
+    if (response.redirected || response.status !== 200) {
+      discardProbe(response);
+      const status = response.status >= 400 ? response.status : 502;
+      return failed(status, `HTTP ${status}: ${DEFAULT_ERROR_MESSAGES[status] || "Model probe failed"}`);
     }
-
-    const hasImages = Array.isArray(parsed?.data) && parsed.data.length > 0;
-    if (!hasImages) {
-      return { ok: false, latencyMs, status: res.status, error: "Provider returned no image data for this model" };
+    const body = await readProbeJson(response, signal, kind === "image" ? MAX_IMAGE_REPLY_BYTES : MAX_MODEL_REPLY_BYTES);
+    const { error, note } = checkReply(body, kind);
+    if (error) {
+      const status = GOOGLE_RPC_HTTP.get(body?.error?.status) ?? body?.error?.code ?? body?.status;
+      if (Number.isInteger(status) && status >= 400 && status <= 599) {
+        return failed(status, `HTTP ${status}: ${DEFAULT_ERROR_MESSAGES[status] || "Model probe failed"}`);
+      }
+      return failed(502, error);
     }
-    return { ok: true, latencyMs, error: null, status: res.status };
+    return { ok: true, latencyMs: Date.now() - start, error: null, status: 200, ...(note && { note }) };
+  } catch (error) {
+    if (controls.signal?.aborted) return failed(499, "Model probe cancelled");
+    if (signal.aborted || timedOut(error)) return failed(504, "Model probe timed out");
+    return failed(502, "Model probe failed");
   }
-
-  if (kind === "stt") {
-    const form = new FormData();
-    const sampleAudio = createSilentWavFile();
-    form.append("file", sampleAudio, "test.wav");
-    form.append("model", model);
-
-    const res = await fetch(`${baseUrl}/api/v1/audio/transcriptions`, {
-      method: "POST",
-      headers: Object.fromEntries(Object.entries(headers).filter(([key]) => key.toLowerCase() !== "content-type")),
-      body: form,
-      signal,
-    });
-    const latencyMs = Date.now() - start;
-    const rawText = await res.text().catch(() => "");
-    let parsed = null;
-    try { parsed = rawText ? JSON.parse(rawText) : null; } catch {}
-
-    if (!res.ok) {
-      const detail = parsed?.error?.message || parsed?.msg || parsed?.message || parsed?.error || rawText;
-      return { ok: false, latencyMs, error: `HTTP ${res.status}${detail ? `: ${String(detail).slice(0, 240)}` : ""}`, status: res.status };
-    }
-
-    const text = typeof parsed?.text === "string" ? parsed.text : "";
-    if (!text.trim()) {
-      return { ok: false, latencyMs, status: res.status, error: "Provider returned no transcription text for this model" };
-    }
-    return { ok: true, latencyMs, error: null, status: res.status };
-  }
-
-  const res = await fetch(`${baseUrl}/api/v1/chat/completions`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({
-      model,
-      ...(Object.hasOwn(controls, "service_tier") ? { service_tier: controls.service_tier } : {}),
-      // Keep the usual short probe, except where the native thinking budget
-      // requires a larger shared output allowance. See issue #3010.
-      max_tokens: chatProbeOutputCap(model),
-      stream: false,
-      messages: [{ role: "user", content: "hi" }],
-    }),
-    signal,
-  });
-  const latencyMs = Date.now() - start;
-
-  const rawText = await res.text().catch(() => "");
-  let parsed = null;
-  try { parsed = rawText ? JSON.parse(rawText) : null; } catch {}
-
-  if (!res.ok) {
-    const detail = parsed?.error?.message || parsed?.msg || parsed?.message || parsed?.error || rawText;
-    return { ok: false, latencyMs, error: `HTTP ${res.status}${detail ? `: ${String(detail).slice(0, 240)}` : ""}`, status: res.status };
-  }
-
-  const providerStatus = parsed?.status;
-  const providerMsg = parsed?.msg || parsed?.message;
-  const hasProviderErrorStatus = providerStatus !== undefined
-    && providerStatus !== null
-    && String(providerStatus) !== "200"
-    && String(providerStatus) !== "0";
-  if (hasProviderErrorStatus && providerMsg) {
-    return {
-      ok: false,
-      latencyMs,
-      status: res.status,
-      error: `Provider status ${providerStatus}: ${String(providerMsg).slice(0, 240)}`,
-    };
-  }
-
-  if (parsed?.error) {
-    const providerError = parsed?.error?.message || parsed?.error || "Provider returned an error";
-    return {
-      ok: false,
-      latencyMs,
-      status: res.status,
-      error: String(providerError).slice(0, 240),
-    };
-  }
-
-  const hasChoices = Array.isArray(parsed?.choices) && parsed.choices.length > 0;
-
-  // Soft-pass (issue #3010): a reasoning model may burn its whole budget on
-  // chain-of-thought and return finish_reason:"length" with empty content but
-  // non-empty reasoning/thinking. That's a successful connection, not a failure.
-  const firstChoice = parsed?.choices?.[0] || {};
-  const hasReasoning =
-    firstChoice.message?.reasoning ||
-    firstChoice.message?.reasoning_content ||
-    firstChoice.message?.thinking ||
-    firstChoice.message?.thinking_content;
-  const contentEmpty = !String(firstChoice.message?.content || "").trim();
-  if (hasChoices && firstChoice.finish_reason === "length" && contentEmpty && hasReasoning) {
-    return { ok: true, latencyMs, error: null, status: res.status, note: "reasoning-only response (length-limited)" };
-  }
-
-  if (!hasChoices) {
-    return {
-      ok: false,
-      latencyMs,
-      status: res.status,
-      error: "Provider returned no completion choices for this model",
-    };
-  }
-
-  return { ok: true, latencyMs, error: null, status: res.status };
 }

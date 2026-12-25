@@ -28,7 +28,7 @@ beforeAll(async () => {
     wire.push({ headers: req.headers, body: JSON.parse(Buffer.concat(chunks).toString()) });
     res.statusCode = nextStatus;
     nextStatus = 200;
-    res.end(req.headers["x-relay-path"] === "/alpha/generate" ? '{"type":"finish"}\n' : "{}");
+    res.end(req.headers["x-relay-path"]?.startsWith("/alpha/") ? '{"type":"finish","finishReason":"stop"}\n' : "{}");
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   proxyOptions = { strictProxy: true, vercelRelayUrl: `http://127.0.0.1:${server.address().port}/relay` };
@@ -150,6 +150,7 @@ describe("Command Code Provider API session wire contract", () => {
     const executor = new CommandCodeExecutor();
     executor.config = { ...executor.config, baseUrl: `${origin}/alpha/other` };
     await send(executor, account, { params: { messages: [] } });
+    expect(wire.map(entry => entry.headers["x-relay-path"])).toEqual(["/provider/v1/responses", "/alpha/other"]);
     for (const { headers } of wire) {
       expect(headers[primary]).toBeUndefined();
       expect(headers["x-session-id"]).toBeUndefined();

@@ -113,7 +113,7 @@ exports[`GOLDEN response stream: Gemini → OpenAI > text + thought(no-sig) + fu
                 "arguments": "{"q":"x"}",
                 "name": "search",
               },
-              "id": "search-<TS>-0",
+              "id": "call_<UUID>",
               "index": 0,
               "type": "function",
             },

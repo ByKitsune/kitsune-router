@@ -3,6 +3,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import * as zlib from "node:zlib";
 import { REQUEST_BODY_LIMITS, REQUEST_BODY_STREAM } from "../constants/requestBodyConfig.js";
+import { createUtf8Text } from "../../../open-sse/utils/utf8Text.js";
 
 export class RequestBodyError extends Error {
   constructor(status, message, code, param = "body") {
@@ -124,12 +125,15 @@ function zstdFraming(maxDecodedBytes) {
  * unbounded arrayBuffer()/json(). A single deadline covers reads + decoding;
  * cancellation destroys the native decoder and releases the Fetch reader.
  *
- * Streaming zstd was added in Node 22.15 (the app minimum is 22.19). Feature
- * detection also covers runtimes such as Bun: never mislabel missing support
- * as malformed JSON or fall back to an unbounded synchronous decompressor.
+ * Individual routes may further restrict both wire and expanded bytes. Never
+ * fall back to an unbounded synchronous decoder when zstd is unavailable.
  */
-export async function readRequestJson(request) {
-  const limits = REQUEST_BODY_LIMITS;
+export async function readRequestJson(request, maxBytes) {
+  const limits = maxBytes === undefined ? REQUEST_BODY_LIMITS : {
+    maxWireBytes: Math.min(REQUEST_BODY_LIMITS.maxWireBytes, maxBytes),
+    maxDecodedBytes: Math.min(REQUEST_BODY_LIMITS.maxDecodedBytes, maxBytes),
+    timeoutMs: REQUEST_BODY_LIMITS.timeoutMs,
+  };
   const signal = request?.signal;
   const encoding = (request?.headers?.get?.("content-encoding") || "identity").trim().toLowerCase() || "identity";
   const startedAt = performance.now();
@@ -159,7 +163,8 @@ export async function readRequestJson(request) {
     // Content-Length is an early refusal only; actual streamed bytes remain
     // authoritative, including absent, malformed or dishonest length headers.
     const length = request?.headers?.get?.("content-length");
-    if (length && /^\d+$/.test(length.trim()) && Number(length) > limits.maxWireBytes) throw tooLarge();
+    const declared = length && /^\d+$/.test(length.trim()) ? Number(length) : null;
+    if (declared > limits.maxWireBytes) throw tooLarge();
 
     // In-process synthetic callers sometimes expose only .json(). They have
     // already materialized JSON, never compressed wire bytes. Real Fetch
@@ -193,28 +198,17 @@ export async function readRequestJson(request) {
       controller = new AbortController();
     }
     reader = request.body.getReader();
-    let wireBytes = 0, decodedBytes = 0, policyError, slab, slabUsed = 0;
-    const chunks = [];
+    let wireBytes = 0, policyError;
+    const text = createUtf8Text(REQUEST_BODY_STREAM.decodedChunkBytes, decoder ? null : declared);
     function addDecoded(chunk) {
-      decodedBytes += chunk.byteLength;
-      if (decodedBytes > limits.maxDecodedBytes) {
+      if (text.bytes + chunk.byteLength > limits.maxDecodedBytes) {
         policyError = tooLarge();
         throw policyError;
       }
-      // Coalesce tiny client chunks into fixed slabs, including for identity
-      // bodies. Copy before reading the next chunk so borrowed views are safe.
-      for (let offset = 0; offset < chunk.byteLength;) {
-        checkBudget();
-        if (!slab) {
-          slab = Buffer.allocUnsafe(REQUEST_BODY_STREAM.decodedChunkBytes);
-          slabUsed = 0;
-          chunks.push(slab);
-        }
-        const size = Math.min(slab.byteLength - slabUsed, chunk.byteLength - offset);
-        slab.set(chunk.subarray(offset, offset + size), slabUsed);
-        offset += size;
-        slabUsed += size;
-        if (slabUsed === slab.byteLength) slab = null;
+      try { text.append(chunk); }
+      catch {
+        policyError = invalidJson();
+        throw policyError;
       }
     }
 
@@ -283,8 +277,7 @@ export async function readRequestJson(request) {
     checkBudget();
     let body;
     try {
-      const bytes = chunks.length === 1 ? chunks[0].subarray(0, decodedBytes) : Buffer.concat(chunks, decodedBytes);
-      body = JSON.parse(new TextDecoder().decode(bytes));
+      body = JSON.parse(text.finish());
     } catch {
       throw invalidJson();
     }

@@ -5,7 +5,6 @@
 import { register } from "../index.js";
 import { FORMATS } from "../formats.js";
 import { readOutputTokenCap } from "../formats/maxTokens.js";
-import { v4 as uuidv4 } from "uuid";
 import { applyKiroSessionReplay } from "../../utils/kiroSessionReplay.js";
 import { resolveContinuationId, resolveSessionIdentity } from "../../utils/sessionManager.js";
 import {
@@ -29,12 +28,13 @@ import {
   kiroEmptyUserContent,
 } from "../concerns/kiroConversation.js";
 
-/**
- * Safely parse JSON string, returning fallback on failure.
- */
-function safeJSONParse(str, fallback) {
-  if (typeof str !== "string") return str ?? fallback;
-  try { return JSON.parse(str); } catch { return fallback; }
+function addToolResult(results, images, id, content, error) {
+  const split = splitToolResultContent(content);
+  for (const part of split.media) {
+    const parsed = parseDataUri(part.image_url?.url);
+    if (parsed) images.push({ format: parsed.mimeType.split("/")[1], source: { bytes: parsed.base64 } });
+  }
+  results.push({ toolUseId: id, status: error ? "error" : "success", content: [{ text: split.text }] });
 }
 
 /**
@@ -44,8 +44,7 @@ function safeJSONParse(str, fallback) {
  * Returns { history, currentMessage }.
  */
 function convertMessages(messages, model) {
-  let history = [];
-  let currentMessage = null;
+  const history = [];
 
   let pendingUserContent = [];
   let pendingAssistantContent = [];
@@ -54,13 +53,13 @@ function convertMessages(messages, model) {
   let currentRole = null;
 
   const flushPending = () => {
-    if (currentRole === "user") {
+    if (currentRole === ROLE.USER) {
       const content = pendingUserContent.join("\n\n").trim()
         || kiroEmptyUserContent(pendingToolResults.length > 0);
       const userMsg = {
         userInputMessage: {
-          content: content,
-          modelId: ""
+          content,
+          modelId: model
         }
       };
 
@@ -76,11 +75,10 @@ function convertMessages(messages, model) {
       }
 
       history.push(userMsg);
-      currentMessage = userMsg;
       pendingUserContent = [];
       pendingToolResults = [];
       pendingImages = [];
-    } else if (currentRole === "assistant") {
+    } else if (currentRole === ROLE.ASSISTANT) {
       const content = pendingAssistantContent.join("\n\n").trim() || "...";
       const assistantMsg = {
         assistantResponseMessage: {
@@ -108,7 +106,9 @@ function convertMessages(messages, model) {
     }
     currentRole = role;
 
-    if (role === ROLE.USER) {
+    if (msg.role === ROLE.TOOL) {
+      addToolResult(pendingToolResults, pendingImages, msg.tool_call_id, msg.content, msg.is_error || msg.status === "error");
+    } else if (role === ROLE.USER) {
       // Extract content
       let content = "";
       if (typeof msg.content === "string") {
@@ -116,6 +116,10 @@ function convertMessages(messages, model) {
       } else if (Array.isArray(msg.content)) {
         const textParts = [];
         for (const part of msg.content) {
+          if (part.type === CLAUDE_BLOCK.TOOL_RESULT) {
+            addToolResult(pendingToolResults, pendingImages, part.tool_use_id, part.content, part.is_error || part.status === "error");
+            continue;
+          }
           const c = normalizeMediaPart(part) || part;
           if (c.type === OPENAI_BLOCK.TEXT || c.text) {
             textParts.push(c.text || "");
@@ -137,37 +141,9 @@ function convertMessages(messages, model) {
           }
         }
         content = textParts.join("\n");
-
-        // Check for tool_result blocks
-        const toolResultBlocks = msg.content.filter(c => c.type === CLAUDE_BLOCK.TOOL_RESULT);
-        if (toolResultBlocks.length > 0) {
-          toolResultBlocks.forEach(block => {
-            const { text, media } = splitToolResultContent(block.content);
-            for (const part of media) {
-              const parsed = parseDataUri(part.image_url?.url);
-              if (parsed) {
-                pendingImages.push({ format: parsed.mimeType.split("/")[1], source: { bytes: parsed.base64 } });
-              }
-            }
-
-            pendingToolResults.push({
-              toolUseId: block.tool_use_id,
-              status: block.is_error ? "error" : "success",
-              content: [{ text: text }]
-            });
-          });
-        }
       }
 
-      // Handle tool role (from normalized)
-      if (msg.role === ROLE.TOOL) {
-        const toolContent = typeof msg.content === "string" ? msg.content : content;
-        pendingToolResults.push({
-          toolUseId: msg.tool_call_id,
-          status: msg.is_error || msg.status === "error" ? "error" : "success",
-          content: [{ text: toolContent }]
-        });
-      } else if (content) {
+      if (content) {
         // <instructions> tags: Claude models treat these as authoritative directives.
         pendingUserContent.push(
           wasSystem ? `<instructions>\n${content}\n</instructions>` : content
@@ -203,21 +179,13 @@ function convertMessages(messages, model) {
 
         const lastMsg = history[history.length - 1];
         if (lastMsg?.assistantResponseMessage) {
-          lastMsg.assistantResponseMessage.toolUses = toolUses.map(tc => {
-            if (tc.function) {
-              return {
-                toolUseId: tc.id || uuidv4(),
-                name: tc.function.name,
-                input: safeJSONParse(tc.function.arguments, {})
-              };
-            } else {
-              return {
-                toolUseId: tc.id || uuidv4(),
-                name: tc.name,
-                input: tc.input || {}
-              };
-            }
-          });
+          // Let the canonicalizer validate arguments with their actual result.
+          // Replacing malformed JSON by {} would forge a different invocation.
+          lastMsg.assistantResponseMessage.toolUses = toolUses.map(tc => ({
+            toolUseId: tc.id,
+            name: tc.function?.name ?? tc.name,
+            input: tc.function ? tc.function.arguments : tc.input,
+          }));
         }
 
         currentRole = null;
@@ -230,69 +198,12 @@ function convertMessages(messages, model) {
     flushPending();
   }
 
-  // Pop last userInputMessage as currentMessage (search from end, skip trailing assistant messages)
-  for (let i = history.length - 1; i >= 0; i--) {
-    if (history[i].userInputMessage) {
-      currentMessage = history.splice(i, 1)[0];
-      break;
-    }
-  }
-
-  // Clean up history for Kiro API compatibility
-  history.forEach(item => {
-    if (item.userInputMessage?.userInputMessageContext &&
-        Object.keys(item.userInputMessage.userInputMessageContext).length === 0) {
-      delete item.userInputMessage.userInputMessageContext;
-    }
-    if (item.userInputMessage && !item.userInputMessage.modelId) {
-      item.userInputMessage.modelId = model;
-    }
-  });
-
-  // Merge consecutive user messages (Kiro requires alternating user/assistant)
-  // When merging, also combine userInputMessageContext fields so toolResults
-  // and images from the second message are not silently dropped.
-  const mergedHistory = [];
-  for (let i = 0; i < history.length; i++) {
-    const current = history[i];
-    if (current.userInputMessage &&
-        mergedHistory.length > 0 &&
-        mergedHistory[mergedHistory.length - 1].userInputMessage) {
-      const prev = mergedHistory[mergedHistory.length - 1];
-      prev.userInputMessage.content += "\n\n" + current.userInputMessage.content;
-      // Merge context: combine toolResults, images, etc.
-      const prevCtx = prev.userInputMessage.userInputMessageContext;
-      const curCtx = current.userInputMessage.userInputMessageContext;
-      if (curCtx) {
-        if (!prevCtx) {
-          prev.userInputMessage.userInputMessageContext = curCtx;
-        } else {
-          if (curCtx.toolResults?.length > 0) {
-            prevCtx.toolResults = [...(prevCtx.toolResults || []), ...curCtx.toolResults];
-          }
-          if (curCtx.tools?.length > 0) {
-            prevCtx.tools = [...(prevCtx.tools || []), ...curCtx.tools];
-          }
-        }
-      }
-    } else {
-      mergedHistory.push(current);
-    }
-  }
-
-  // When currentMessage is null (no user messages at all — edge case where
-  // input is only assistant messages), create a minimal currentMessage so
-  // tools and content can be injected.
-  if (!currentMessage) {
-    currentMessage = {
-      userInputMessage: {
-        content: "",
-        modelId: model,
-      }
-    };
-  }
-
-  return { history: mergedHistory, currentMessage };
+  // Never pull a result from beneath a trailing assistant turn: that would
+  // move its reply to a different call, particularly when IDs are reused.
+  const currentMessage = history.at(-1)?.userInputMessage
+    ? history.pop()
+    : { userInputMessage: { content: kiroEmptyUserContent(false), modelId: model } };
+  return { history, currentMessage };
 }
 
 /**
@@ -322,7 +233,7 @@ export function openaiToKiroRequest(model, body, stream, credentials) {
   const { upstream: upstreamModel, agentic } = modelIntent;
   const thinkingBody = applyKiroThinkingOverride(body, modelIntent.thinkingOverride);
   const thinkingBudget = resolveKiroThinkingBudget(thinkingBody, credentials?.rawHeaders, modelIntent.model);
-  const additionalModelRequestFields = buildKiroAdditionalModelRequestFieldsForModel(thinkingBody, upstreamModel);
+  const additionalModelRequestFields = buildKiroAdditionalModelRequestFieldsForModel(thinkingBody, upstreamModel, thinkingBudget);
   const usesNativeGptEffort = usesKiroNativeGptEffort(thinkingBody, upstreamModel);
 
   const { specs: toolSpecs, nameMap } = normalizeKiroToolSpecs(tools);
@@ -375,7 +286,7 @@ export function openaiToKiroRequest(model, body, stream, credentials) {
     ephemeral: sessionIdentity.ephemeral,
   });
   const replay = applyKiroSessionReplay({
-    conversationId,
+    conversationId: sessionIdentity.ephemeral ? null : conversationId,
     connectionId: credentials?.connectionId,
     modelId: upstreamModel,
     systemPrompt,

@@ -1,11 +1,14 @@
 // Native Codex Images requests. Legacy Responses SSE decoding remains accepted.
 import { randomUUID } from "node:crypto";
 import { decodeImageBase64, nowSec, reportedImageUsage } from "./_base.js";
-import { IMAGE_RESPONSE_BODY_TIMEOUT_MS } from "../../config/mediaConfig.js";
+import { IMAGE_RESPONSE_BODY_TIMEOUT_MS, MAX_IMAGE_RESPONSE_BYTES } from "../../config/mediaConfig.js";
+import { imageFailureStatus } from "./lifecycle.js";
+import { sanitizeClientError } from "../../utils/clientErrors.js";
 import { CODEX_USER_AGENT, CODEX_CLI_VERSION } from "../../config/clientVersions.js";
 import { buildCodexImageBody, codexImagesUrl, parseNativeCodexImage } from "./codexNative.js";
 import { createSSEParser, parseSSEEvent, SSE_LIMITS } from "../../utils/sse.js";
 import { parseUpstreamErrorBody } from "../../utils/error.js";
+import { ACCESS_DECISION, classifyProviderAccess } from "../../services/providerAccess.js";
 
 const CODEX_VERSION = CODEX_CLI_VERSION;
 const CODEX_ORIGINATOR = "codex_cli_rs";
@@ -28,6 +31,7 @@ function normalizeResponsesUsage(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.estimated === true) return null;
   const input = raw.input_tokens ?? raw.prompt_tokens;
   const output = raw.output_tokens ?? raw.completion_tokens;
+  if (input === undefined && output === undefined) return reportedImageUsage({ usage: raw });
   if (!Number.isSafeInteger(input) || input < 0 || !Number.isSafeInteger(output) || output < 0 ||
       !Number.isSafeInteger(input + output) || input + output <= 0 ||
       (raw.total_tokens !== undefined && raw.total_tokens !== input + output)) return null;
@@ -40,7 +44,7 @@ function normalizeResponsesUsage(raw) {
   if (reasoning !== undefined) usage.reasoning_tokens = reasoning;
   const canonical = reportedImageUsage({ usage: raw });
   if (!canonical) return null;
-  for (const key of ["cache_write_tokens", "cache_write_30m_tokens", "cache_write_12h_tokens", "actualServiceTier", "service_tier"]) {
+  for (const key of ["cache_write_tokens", "cache_write_30m_tokens", "cache_write_12h_tokens", "actualServiceTier", "cost"]) {
     if (canonical[key] !== undefined) usage[key] = structuredClone(canonical[key]);
   }
   return usage;
@@ -61,7 +65,7 @@ function imageResult({ imageB64, usage }) {
 }
 
 function imageStreamError(response, error) {
-  if (error?.name === "TimeoutError") return error;
+  if (error?.name === "TimeoutError") return Object.assign(new Error("Image provider response timed out"), { name: "TimeoutError", code: "upstream_timeout" });
   if (error instanceof SyntaxError) return new Error("Codex image stream contains invalid event data.");
   const diagnostic = parseUpstreamErrorBody(response, JSON.stringify({ error: {
     message: error?.message || "Stream failed", code: error?.code, type: error?.type,
@@ -70,10 +74,9 @@ function imageStreamError(response, error) {
   return Object.assign(new Error(message), { ...diagnostic, message });
 }
 
-function createImageReader(response, { log, clientSignal, onUsage, onImageStream, streamToClient }) {
-  if (!response.body) throw new Error("Codex did not return a completed image.");
+function createImageReader(response, { log, clientSignal, onUsage, onAccessDenied }) {
+  if (!response.body) throw Object.assign(new Error("Codex did not return a completed image."), { code: "image_not_returned" });
   const reader = response.body.getReader();
-  if (streamToClient) onImageStream?.(reader.closed);
   const parser = createSSEParser();
   let pending = null;
   let eof = false;
@@ -97,15 +100,16 @@ function createImageReader(response, { log, clientSignal, onUsage, onImageStream
     const eventName = event.event || data.type;
     const next = normalizeResponsesUsage(data?.response?.usage ?? data?.usage);
     const tier = data?.response?.service_tier ?? data?.service_tier;
-    if (next && typeof tier === "string" && tier) next.actualServiceTier = tier;
-    if (next && (!usage || next.total_tokens >= usage.total_tokens)) usage = next;
+    if (next && typeof tier === "string" && /^[a-z_0-9-]{1,40}$/i.test(tier)) next.actualServiceTier = tier;
+    if (next && (!usage || !next.token_counts_partial || usage.token_counts_partial)) usage = next;
     const responseState = data?.response?.status;
-    if (["response.failed", "response.incomplete", "error"].includes(eventName) ||
-        ["response.failed", "response.incomplete", "error"].includes(data.type) ||
+    if (["response.failed", "response.incomplete", "response.cancelled", "error"].includes(eventName) ||
+        ["response.failed", "response.incomplete", "response.cancelled", "error"].includes(data.type) ||
         ["failed", "incomplete", "cancelled"].includes(responseState) || data.error || data?.response?.error) {
       failed = true;
       const raw = data?.response?.error || data.error || data?.response?.incomplete_details || data;
-      const diagnostic = parseUpstreamErrorBody(response, JSON.stringify({ error: raw }));
+      const denial = classifyProviderAccess("codex", 200, { type: "error", error: raw });
+      const diagnostic = denial || parseUpstreamErrorBody(response, JSON.stringify({ error: raw }));
       const message = `Codex did not return a completed image.${diagnostic.message ? ` ${diagnostic.message}` : ""}`;
       failure ||= Object.assign(new Error(message), { ...diagnostic, message });
       terminal = true;
@@ -164,9 +168,10 @@ function createImageReader(response, { log, clientSignal, onUsage, onImageStream
     // Keep the durable accounting acknowledgment, without coupling it to a
     // potentially unbounded source-cancellation acknowledgment.
     void Promise.resolve().then(async () => {
+      if (failure?.[ACCESS_DECISION] && status !== "aborted" && !clientSignal?.aborted) await onAccessDenied?.(failure[ACCESS_DECISION]);
       if (usage && onUsage) {
-        const finalStatus = clientSignal?.aborted || status === "aborted" ? "aborted"
-          : failed || !imageB64 ? "error" : status;
+        const finalStatus = clientSignal?.aborted ? imageFailureStatus(clientSignal)
+          : status === "aborted" ? "aborted" : failed || !imageB64 ? "error" : status;
         if (finalStatus === "success") await onUsage(structuredClone(usage));
         else await onUsage(structuredClone(usage), { status: finalStatus });
       }
@@ -209,7 +214,11 @@ function createImageReader(response, { log, clientSignal, onUsage, onImageStream
           const chunk = await reader.read();
           if (closed) return done();
           if (chunk.done) { eof = true; pending = parser.end(); }
-          else { bytesReceived += chunk.value.byteLength; pending = parser.feed(chunk.value); }
+          else {
+            bytesReceived += chunk.value.byteLength;
+            if (bytesReceived > MAX_IMAGE_RESPONSE_BYTES) throw new RangeError("Image provider response exceeds size limit");
+            pending = parser.feed(chunk.value);
+          }
         }
       } catch (error) {
         await finish(clientSignal?.aborted ? "aborted" : "error", error, true);
@@ -239,16 +248,17 @@ function buildSseResponse(providerResponse, options) {
           options.clientSignal?.throwIfAborted();
           controller.enqueue(encoder.encode(`event: done\ndata: ${JSON.stringify(imageResult(chunk))}\n\n`));
         } else {
-          const error = chunk.error || new Error("Codex did not return a completed image.");
-          controller.enqueue(encoder.encode(`event: error\ndata: ${JSON.stringify({ message: error.message, ...(error.code ? { code: error.code } : {}) })}\n\n`));
+          const error = chunk.error || { message: "Image provider did not return a completed image.", code: "image_not_returned" };
+          const { message, code } = sanitizeClientError(error, { status: 502 });
+          controller.enqueue(encoder.encode(`event: error\ndata: ${JSON.stringify({ message, code })}\n\n`));
         }
         controller.close();
       } catch (error) {
         if (cancelled) return;
         if (options.clientSignal?.aborted) controller.error(error);
         else {
-          const diagnostic = imageStreamError(providerResponse, error);
-          controller.enqueue(encoder.encode(`event: error\ndata: ${JSON.stringify({ message: diagnostic.message, ...(diagnostic.code ? { code: diagnostic.code } : {}) })}\n\n`));
+          const { message, code } = sanitizeClientError(imageStreamError(providerResponse, error), { status: 502 });
+          controller.enqueue(encoder.encode(`event: error\ndata: ${JSON.stringify({ message, code })}\n\n`));
           controller.close();
         }
       }
@@ -283,11 +293,11 @@ export default {
   async parseResponse(response, options = {}) {
     if (!response.headers.get("content-type")?.includes("text/event-stream")) return parseNativeCodexImage(response, options);
     if (options.streamToClient) return { sseResponse: buildSseResponse(response, options) };
-    const session = createImageReader(response, options);
+    const session = createImageReader(response, { ...options, onAccessDenied: undefined });
     while (true) {
       const result = await session.next();
       if (!result.done) continue;
-      if (!result.imageB64 || result.failed) throw result.error || new Error("Codex did not return a completed image.");
+      if (!result.imageB64 || result.failed) throw result.error || Object.assign(new Error("Codex did not return a completed image."), { code: "image_not_returned" });
       return imageResult(result);
     }
   },

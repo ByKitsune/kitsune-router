@@ -1,6 +1,7 @@
 // Microsoft Edge / Bing TTS (no auth) — via Bing translator endpoint
-import { Buffer } from "node:buffer";
-import { discardTtsBody, getTtsTransport, readTtsBuffer, readTtsJson, readTtsText, UA } from "./_base.js";
+import { discardTtsBody, getTtsTransport, responseToBase64, readTtsJson, readTtsText, UA } from "./_base.js";
+import { audioRejection } from "../audioTransport.js";
+import { invalidSpeech } from "./parameters.js";
 
 const REFRESH_MS = 5 * 60 * 1000; // token TTL ~1h, refresh early
 const VOICES_TTL = 24 * 60 * 60 * 1000;
@@ -16,7 +17,7 @@ async function getToken(fetch, signal) {
     signal,
     headers: { "User-Agent": UA, "Accept-Language": "vi,en-US;q=0.9,en;q=0.8" },
   });
-  if (!res.ok) throw new Error(`Bing translator fetch failed: ${res.status}`);
+  if (!res.ok) { discardTtsBody(res); throw new Error(`Bing translator fetch failed: ${res.status}`); }
   const rawCookies = res.headers.getSetCookie?.() || [];
   const cookie = rawCookies.map((c) => c.split(";")[0]).join("; ");
   const html = await readTtsText(res, signal);
@@ -30,8 +31,8 @@ async function getToken(fetch, signal) {
 async function ttsRequest(text, voiceId, token, fetch, signal) {
   const parts = voiceId.split("-");
   const xmlLang = parts.slice(0, 2).join("-");
-  const gender = voiceId.toLowerCase().includes("male") ? "Male" : "Female";
-  const ssml = `<speak version='1.0' xml:lang='${xmlLang}'><voice xml:lang='${xmlLang}' xml:gender='${gender}' name='${voiceId}'><prosody rate='0.00%'>${text}</prosody></voice></speak>`;
+  const escaped = text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+  const ssml = `<speak version='1.0' xml:lang='${xmlLang}'><voice xml:lang='${xmlLang}' name='${voiceId}'><prosody rate='0.00%'>${escaped}</prosody></voice></speak>`;
   const body = new URLSearchParams();
   body.append("ssml", ssml);
   body.append("token", token.token);
@@ -60,7 +61,7 @@ export async function fetchEdgeTtsVoices(options = {}) {
     "https://speech.platform.bing.com/consumer/speech/synthesize/readaloud/voices/list?trustedclienttoken=6A5AA1D4EAFF4E9FB37E23D68491D6F4",
     { signal, headers: { "User-Agent": UA } }
   );
-  if (!res.ok) throw new Error(`Edge TTS voices fetch failed: ${res.status}`);
+  if (!res.ok) { discardTtsBody(res); throw new Error(`Edge TTS voices fetch failed: ${res.status}`); }
   const voices = await readTtsJson(res, signal);
   _voicesCache = voices;
   _voicesCacheTime = now;
@@ -69,27 +70,16 @@ export async function fetchEdgeTtsVoices(options = {}) {
 
 export default {
   noAuth: true,
-  async synthesize(text, model, credentials, _responseFormat, options = {}) {
+  async synthesize(text, model, credentials, responseFormat, options = {}) {
     const { fetch, signal } = getTtsTransport(credentials, options);
     const voiceId = model || "vi-VN-HoaiMyNeural";
-    let token = await getToken(fetch, signal);
-    let res = await ttsRequest(text, voiceId, token, fetch, signal);
-
-    // 429/403: invalidate cache and retry once
-    if (res.status === 429 || res.status === 403) {
-      discardTtsBody(res);
-      cache.token = null;
-      cache.tokenTime = 0;
-      token = await getToken(fetch, signal);
-      res = await ttsRequest(text, voiceId, token, fetch, signal);
-    }
-
+    if (!/^[a-z]{2,3}-[a-z0-9-]+$/i.test(voiceId)) return invalidSpeech("Invalid Edge voice ID", "voice");
+    const token = await getToken(fetch, signal);
+    const res = await ttsRequest(text, voiceId, token, fetch, signal);
     if (!res.ok) {
-      const body = await readTtsText(res, signal).catch(() => { signal?.throwIfAborted(); return ""; });
-      throw new Error(`Bing TTS failed: ${res.status}${body ? " - " + body : ""}`);
+      if ((res.status === 401 || res.status === 403) && cache.token === token) cache.token = null;
+      return audioRejection(res, "Edge speech", options);
     }
-    const buf = await readTtsBuffer(res, signal);
-    if (buf.byteLength < 1024) throw new Error("Bing TTS returned empty audio");
-    return { base64: Buffer.from(buf).toString("base64"), format: "mp3" };
+    return responseToBase64(res, "mp3", signal, responseFormat, 1024, options.audio);
   },
 };

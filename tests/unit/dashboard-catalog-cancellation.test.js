@@ -6,7 +6,9 @@ beforeEach(() => { diagnostics = captureExpectedDiagnostics(); });
 afterEach(() => { diagnostics.verify(); });
 
 const io = vi.hoisted(() => ({ connection: null, fetch: vi.fn(), refreshKiro: vi.fn(), persist: vi.fn() }));
-vi.mock("@/models", () => ({ getProviderConnectionById: async () => io.connection }));
+vi.mock("@/models", () => ({ getProviderConnectionById: async () => ({
+  ...io.connection, _writeFence: { connection: io.connection, importRevision: "1" },
+}) }));
 vi.mock("@/dashboardGuard", () => ({ hasValidCliToken: async () => true, isAuthenticated: async () => false }));
 vi.mock("@/lib/network/connectionProxy", () => ({
   resolveConnectionProxyConfig: async () => ({ strictProxy: true, vercelRelayUrl: "https://synthetic-relay.invalid" }),
@@ -103,7 +105,7 @@ describe("dashboard model lookup preserves the real request cancellation boundar
   });
 
   it("does not mutate the selected Kiro connection or retry after cancellation during an existing credential commit", async () => {
-    diagnostics.expectWarn("KIRO_MODELS", "onCredentialsRefreshed failed: synthetic-cancel-during-commit");
+    diagnostics.expectWarn("KIRO_MODELS", "Catalog credential commit failed");
     const connection = select("kiro");
     const controller = new AbortController();
     io.fetch.mockResolvedValueOnce(new Response(null, { status: 401 }));

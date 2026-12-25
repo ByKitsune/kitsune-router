@@ -1,11 +1,8 @@
 import { NextResponse } from "next/server";
 import { getCombos, createCombo, getComboByName } from "@/lib/localDb";
-import { normalizeComboModelIds } from "./modelIds.js";
+import { normalizeComboModelIds, validComboName } from "./modelIds.js";
 
 export const dynamic = "force-dynamic";
-
-// Validate combo name: only a-z, A-Z, 0-9, -, _
-const VALID_NAME_REGEX = /^[a-zA-Z0-9_.\-]+$/;
 
 // GET /api/combos - Get all combos
 export async function GET() {
@@ -21,15 +18,14 @@ export async function GET() {
 // POST /api/combos - Create new combo
 export async function POST(request) {
   try {
-    const body = await request.json();
-    const { name, models, kind } = body;
+    const { name, models, kind } = await request.json().catch(() => null) ?? {};
 
     if (!name) {
       return NextResponse.json({ error: "Name is required" }, { status: 400 });
     }
 
     // Validate name format
-    if (!VALID_NAME_REGEX.test(name)) {
+    if (!validComboName(name)) {
       return NextResponse.json({ error: "Name can only contain letters, numbers, -, _ and ." }, { status: 400 });
     }
 
@@ -49,6 +45,7 @@ export async function POST(request) {
 
     return NextResponse.json(combo, { status: 201 });
   } catch (error) {
+    if (error?.code === "COMBO_SETTINGS_CONFLICT") return NextResponse.json({ error: error.message, code: error.code }, { status: 409 });
     console.log("Error creating combo:", error);
     return NextResponse.json({ error: "Failed to create combo" }, { status: 500 });
   }

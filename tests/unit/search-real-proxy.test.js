@@ -28,7 +28,11 @@ describe("real chat-search transport preserves account policy", () => {
           { thoughtSignature: "offline-signature" },
         ] }, groundingMetadata: {
           groundingChunks: [{ web: { uri: "https://example.com/source", title: "Source" } }],
-          groundingSupports: [{ segment: { text: answer, startIndex: 0, endIndex: answer.length }, groundingChunkIndices: [0] }],
+          groundingSupports: [
+            { segment: { text: "Internal planning. ", partIndex: 0 }, groundingChunkIndices: [0] },
+            { segment: { text: "More internal planning." }, groundingChunkIndices: [0] },
+            { segment: { text: answer, startIndex: 0, endIndex: answer.length }, groundingChunkIndices: [0] },
+          ],
         } }], usageMetadata: { totalTokenCount: 12 },
       };
       res.setHeader("Content-Type", "application/json");
@@ -54,10 +58,11 @@ describe("real chat-search transport preserves account policy", () => {
       }
       expect(result.data.results).toHaveLength(1);
       expect(result.data.results[0].url).toBe("https://example.com/source");
-      expect(result.data.results[0].snippet).toBe(provider === "antigravity" ? answer : "");
+      expect(result.data.results[0].snippet).toBe(answer);
       expect(result.data.usage.llm_tokens).toBe(12);
       expect.soft(result.data.answer.text).toBe(answer);
-      expect.soft(result.data.results[0].content).toBe(provider === "antigravity" ? answer : null);
+      expect.soft(result.data.results[0].content).toBe(answer);
+      expect(JSON.stringify(result.data)).not.toContain("planning");
     } finally {
       server.closeAllConnections();
       await new Promise(resolve => server.close(resolve));

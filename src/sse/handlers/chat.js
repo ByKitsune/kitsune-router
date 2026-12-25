@@ -1,10 +1,12 @@
 import { getAttemptBudget } from "open-sse/services/attemptBudget.js";
+import { excludedTokenSavers } from "@/shared/utils/comboTokenSavers.js";
 import { withAccountLoad } from "../services/accountLoad.js";
 import { requiresOfficialAgent, officialAgentResponse } from "open-sse/services/antigravityAccess.js";
 import "open-sse/index.js";
 
 import {
   getProviderCredentials,
+  revalidateAccountAdmission,
   markAccountUnavailable,
   clearAccountError,
   extractApiKey,
@@ -13,6 +15,8 @@ import {
 import { captureCodexEntitlementContext } from "../services/codexEntitlementScope.js";
 import { handleAntigravityQuotaError, clearAntigravityStrikes } from "../services/antigravityQuota.js";
 import { getSettings, isApiKeyRequired, getProviderConnectionById } from "@/lib/localDb";
+import { recordProviderAccessFailure } from "../services/providerAccessState.js";
+import { ACCESS_DECISION, providerAccessDetails } from "open-sse/services/providerAccess.js";
 import { getDisabledByProvider } from "@/lib/disabledModelsDb";
 import { createDisabledModelMatcher, disabledModelProviderKeys } from "@/shared/utils/disabledModels.js";
 import { getModelInfo, getComboModels, resolveModelCapabilities } from "../services/model.js";
@@ -23,27 +27,30 @@ import { getTransform as getPxpipeTransform } from "@/lib/pxpipe/loader.js";
 import { appendPxpipeEvent } from "@/lib/pxpipe/events.js";
 import { createClaudeAccessError, createErrorResult, errorResponse, modelRetiredResponse, unavailableResponse } from "open-sse/utils/error.js";
 import { recordClaudeAccessFailure } from "../services/claudeConnectionState.js";
-import { OPENCODE_FREE_LIMIT_MESSAGE, OPENCODE_QUOTA_CODES, OPENCODE_QUOTA_PROVIDERS } from "open-sse/config/errorConfig.js";
+import { MIXED_COOLDOWN_MESSAGE, OPENCODE_FREE_LIMIT_MESSAGE, OPENCODE_QUOTA_CODES, OPENCODE_QUOTA_PROVIDERS, UPSTREAM_ACCOUNT_POLICY_DENIED } from "open-sse/config/errorConfig.js";
 import { handleComboChat, handleFusionChat, detectRequiredCapabilities, mediaCompatibleModels } from "open-sse/services/combo.js";
 import { classifyAvailabilityError } from "open-sse/services/accountFallback.js";
 import { augmentModelsWithCapacityAdapter, withCapacityAdapterStripping, getActiveAdapterStrategy, getCapacityAdapterModels } from "open-sse/services/capacityAdapter.js";
 import { handleBypassRequest } from "open-sse/utils/bypassHandler.js";
 import { findClaudeToolAddition, isGoKimiDeferredToolRoute } from "open-sse/translator/index.js";
-import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
+import { HTTP_STATUS, TOKEN_SAVER_HEADER } from "open-sse/config/runtimeConfig.js";
 import { correlateResponse } from "../utils/requestCorrelation.js";
 import { detectFormatByEndpoint, FORMATS } from "open-sse/translator/formats.js";
 import { detectFormat } from "open-sse/services/provider.js";
 import { getModelUpstreamId, getModelType, PROVIDER_ID_TO_ALIAS } from "open-sse/config/providerModels.js";
 import { isModelRetired } from "open-sse/providers/modelLifecycle.js";
+import { isRetiredMiMoChannel } from "open-sse/config/mimoFree.js";
 import { extractThinking, stripThinkingSuffix } from "open-sse/translator/concerns/thinkingUnified.js";
-import { resolveSessionId } from "open-sse/utils/sessionManager.js";
+import { resolveAffinityKey } from "open-sse/utils/sessionManager.js";
 import * as log from "../utils/logger.js";
 import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
 import { getAccountRoutingPolicy, isAccountRoutingFailure } from "open-sse/utils/accountTransport.js";
-import { verifyGoogleAccess, blockGoogleAccess } from "open-sse/services/projectId.js";
+import { verifyGoogleAccess, blockGoogleAccess, clearGoogleModelBackoff } from "open-sse/services/projectId.js";
 import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
-import { redactAccountName } from "@/shared/utils/accountRedaction.js";
-import { publicMessage, redactClientDiagnostic } from "open-sse/utils/clientErrors.js";
+import { redactAccount, redactAccountName } from "@/shared/utils/accountRedaction.js";
+import { publicMessage, publicRequestId, redactClientDiagnostic } from "open-sse/utils/clientErrors.js";
+import { requestLogContext } from "open-sse/utils/requestLogContext.js";
+import { logRequestFailure } from "../utils/requestFailure.js";
 import { consume, rateLimitKey, rateLimitHeaders, rateLimitedResponse } from "@/lib/rateLimit/v1Limiter.js";
 import { getClientIp } from "@/lib/auth/loginLimiter.js";
 import { readRequestJson, RequestBodyError } from "@/shared/utils/requestJson.js";
@@ -53,7 +60,8 @@ import { isShuttingDown } from "@/lib/shutdownLifecycle.js";
 // Routing names are operator data. Never derive them from an upstream response,
 // a request header, an account ID or a credential. Only the selected leaf owns
 // its labels, even when multiple Fusion seats resolve concurrently.
-const ROUTE_HEADERS = ["x-kitsune-router-provider", "x-kitsune-router-model", "x-kitsune-router-combo", "x-kitsune-router-attempts"];
+const CONTEXT_HEADER = "x-kitsune-router-context-window";
+const ROUTE_HEADERS = ["x-kitsune-router-provider", "x-kitsune-router-model", "x-kitsune-router-combo", "x-kitsune-router-attempts", CONTEXT_HEADER];
 
 function addRouteLabels(headers, route) {
   const exposed = [];
@@ -63,6 +71,10 @@ function addRouteLabels(headers, route) {
       || label.includes("//") || redactClientDiagnostic(label) !== label) continue;
     headers.set(ROUTE_HEADERS[index], label);
     exposed.push(ROUTE_HEADERS[index]);
+  }
+  if (Number.isSafeInteger(route.contextWindow) && route.contextWindow > 0) {
+    headers.set(CONTEXT_HEADER, String(route.contextWindow));
+    exposed.push(CONTEXT_HEADER);
   }
   exposed.push(ROUTE_HEADERS[3]);
   headers.append("access-control-expose-headers", exposed.join(", "));
@@ -93,7 +105,19 @@ function withRateLimitHeaders(response, limitInfo, route = null) {
   }
 }
 
+function logGoogleDenial(connectionId, access) {
+  const until = access?.resetsAtMs;
+  const scope = access?.state === "model_backoff" ? "upstream_403"
+    : access?.accountPolicyDenied ? UPSTREAM_ACCOUNT_POLICY_DENIED
+      : access?.httpStatus === 429 ? "rate_limited" : "access_unverified";
+  log.warn("AUTH", `Google dispatch blocked for acc_${redactAccount(connectionId)}`, {
+    reason: scope, status: access?.httpStatus || 503,
+    ...(Number.isFinite(until) && until > Date.now() && until <= 8.64e15 && { until: new Date(until).toISOString() }),
+  });
+}
+
 function isRetiredChatModel(provider, model) {
+  if (isRetiredMiMoChannel(provider)) return true;
   const now = Date.now();
   // Chat can also dispatch registered image generators to GenerateContent.
   if (isModelRetired(provider, model, now, "image")) {
@@ -229,8 +253,13 @@ async function waitForShortcutLookup(lookup, signal) {
  * Format detection and translation handled by translator
  * options are trusted internal route controls, never client query parameters.
  */
-export async function handleChat(request, clientRawRequest = null, serverRequestId = crypto.randomUUID(), options = {}) {
-  const correlationContext = { sourceFormat: null };
+export async function handleChat(request, clientRawRequest = null, serverRequestId, options = {}) {
+  const requestId = publicRequestId(serverRequestId);
+  return requestLogContext.run({ requestId }, handleCorrelatedChat, request, clientRawRequest, requestId, options);
+}
+
+async function handleCorrelatedChat(request, clientRawRequest, serverRequestId, options) {
+  const correlationContext = { sourceFormat: null, attempts: 0, exposeRoutes: process.env.KITSUNE_ROUTER_ROUTE_HEADERS === "1" };
   try {
     try {
       const endpointPath = clientRawRequest?.endpoint || (request?.url ? new URL(request.url).pathname : "");
@@ -239,21 +268,12 @@ export async function handleChat(request, clientRawRequest = null, serverRequest
     const response = await handleChatInternal(request, clientRawRequest, serverRequestId, options, correlationContext);
     // Count all admitted panel calls, including seats started after an early
     // surviving answer. Never count executor-internal transport retries twice.
-    if (correlationContext.attempts && response?.ok) {
+    if (correlationContext.exposeRoutes && correlationContext.attempts && response?.ok) {
       response.headers.set("x-kitsune-router-attempts", String(correlationContext.attempts));
     }
     return correlateResponse(response, serverRequestId, correlationContext.sourceFormat);
   } catch (error) {
-    // Previously a bare `catch {}`: any unexpected exception anywhere in the
-    // chat pipeline (translation, executor, DB, streaming) collapsed into
-    // "Chat request failed" with no stack trace and no trace of the
-    // serverRequestId the client received — so the id was useless for
-    // correlation. errorLine() is always printed regardless of LOG_LEVEL
-    // (an unexpected crash must never be hidden by log configuration).
-    // Identity + stack only; never the prompt or the response body.
-    const detail = `${error?.name || "Error"}: ${error?.message || error}`;
-    if (log.errorLine) log.errorLine("CHAT", "❌", `[${serverRequestId}] unhandled failure: ${detail}`);
-    if (error?.stack) console.error(`[${serverRequestId}] ${error.stack}`);
+    logRequestFailure("CHAT", serverRequestId, error);
     return correlateResponse(errorResponse(HTTP_STATUS.SERVER_ERROR, "Chat request failed"), serverRequestId, correlationContext.sourceFormat);
   }
 }
@@ -348,11 +368,8 @@ async function handleChatInternal(request, clientRawRequest = null, serverReques
   catch { /* a malformed body must not change existing routing/error behavior */ }
   // Keep the decoded source for route-specific validation even if a capacity
   // adapter later compacts or reorders a private per-attempt copy.
-  const requestContext = { settings, sourceFormat, sourceBody: body };
-  if (process.env.KITSUNE_ROUTER_ROUTE_HEADERS === "1") {
-    correlationContext.attempts = 0;
-    requestContext.trace = correlationContext;
-  }
+  const requestContext = { settings, sourceFormat, sourceBody: body, trace: correlationContext,
+    requiredConnectionId: options.requiredConnectionId };
   if (endpointPath.includes("/chat/completions") && body.stream === undefined) {
     body = { ...body, stream: false };
     if (clientRawRequest?.body) clientRawRequest.body = { ...clientRawRequest.body, stream: false };
@@ -379,6 +396,13 @@ async function handleChatInternal(request, clientRawRequest = null, serverReques
     return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing model");
   }
 
+  // An in-process account probe must not invoke a combo, a fallback adapter
+  // or a different account. A client pin remains a soft preference only.
+  if (requestContext.requiredConnectionId) {
+    if (!modelStr.includes("/")) return errorResponse(400, "A model probe requires a provider-qualified model");
+    return handleSingleModelChat(body, modelStr, clientRawRequest, request, apiKey, rateLimit, requestContext);
+  }
+
   // Bypass naming/warmup requests before combo rotation to avoid wasting rotation slots
   const userAgent = request?.headers?.get("user-agent") || "";
   const bypassResponse = handleBypassRequest(body, modelStr, userAgent, !!settings.ccFilterNaming);
@@ -395,7 +419,8 @@ async function handleChatInternal(request, clientRawRequest = null, serverReques
     }
   }
 
-  const comboModels = await getComboModels(modelStr);
+  if (settings.comboTokenSaverRules?.length) requestContext.comboIds = new Map();
+  const comboModels = await getComboModels(modelStr, requestContext.comboIds);
   const required = detectRequiredCapabilities(body);
   if (!comboModels && !getCapacityAdapterModels(settings, required).length) {
     return handleSingleModelChat(body, modelStr, clientRawRequest, request, apiKey, rateLimit, requestContext);
@@ -518,7 +543,8 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
   // unknown/unavailable — getProviderCredentials only honors ids that are in
   // the resolved provider's active, unexcluded, unlocked selectable set, so a
   // pinned id can never select a cross-provider account.
-  const preferredConnectionId = request?.headers?.get("x-connection-id") || null;
+  const requiredConnectionId = requestContext.requiredConnectionId;
+  const preferredConnectionId = requiredConnectionId || request?.headers?.get("x-connection-id") || null;
   const modelResolutionDone = startRequestPhase("model_resolution");
   let modelInfo;
   try { modelInfo = await getModelInfo(modelStr); }
@@ -527,7 +553,7 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
 
   // If provider is null, this might be a combo name - check and handle
   if (!modelInfo.provider) {
-    const comboModels = await getComboModels(modelStr);
+    const comboModels = await getComboModels(modelStr, requestContext.comboIds);
     if (comboModels) {
       return dispatchChatCombo(body, modelStr, comboModels, {
         clientRawRequest, request, apiKey, rateLimit, requestContext,
@@ -574,14 +600,20 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
   // Extract userAgent from request
   const userAgent = request?.headers?.get("user-agent") || "";
 
-  // Session key for the session-sticky account strategy (derived once per
-  // logical request; cheap and sync). Absent clients degrade to fill-first.
-  let sessionKey = "";
-  try {
-    sessionKey = resolveSessionId({ headers: clientRawRequest?.headers || {}, body, scope: provider }) || "";
-  } catch {
-    sessionKey = "";
-  }
+  // The other strategies do not use a session key. Do not walk long histories
+  // or generate random identifiers for unbound requests on the hot path.
+  const strategy = settings.providerStrategies?.[provider]?.fallbackStrategy || settings.fallbackStrategy;
+  const sessionKey = strategy === "session-sticky" ? resolveAffinityKey(clientRawRequest?.headers, body, provider) : "";
+
+  // Selection, quota gating and the access check must agree on the wire alias.
+  const googleOAuth = provider === "antigravity" || provider === "gemini-cli";
+  const mode = settings.providerThinking?.[provider]?.mode;
+  const thinkingIntent = googleOAuth
+    ? extractThinking(body) || (mode && mode !== "auto" ? extractThinking({ reasoning_effort: mode }) : null)
+    : null;
+  const excluded = excludedTokenSavers(settings.comboTokenSaverRules, comboScope.ancestors, requestContext.comboIds);
+  const pxpipeEnabled = !!settings.pxpipeEnabled && !excluded?.has("pxpipe") &&
+    clientRawRequest?.headers?.[TOKEN_SAVER_HEADER]?.toLowerCase() !== "off";
 
   // Try with available accounts (fallback on errors)
   const excludeConnectionIds = new Set();
@@ -631,7 +663,8 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
     try {
       credentials = await getProviderCredentials(provider, excludeConnectionIds, model, {
         accountLoad, sessionKey, preferredConnectionId, retryConnectionId: retry?.connectionId, signal: request?.signal,
-        service: "llm", surfaceClaudeAccessFailure: true,
+        service: "llm", surfaceClaudeAccessFailure: true, ...(thinkingIntent && { thinkingIntent }),
+        ...(requiredConnectionId && { requiredConnectionId, probeOnly: true }),
       });
     } finally { selectionDone(); }
     if (request?.signal?.aborted) return withRateLimitHeaders(errorResponse(499, "Client Closed Request"), rateLimit);
@@ -658,7 +691,8 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
         // the routing provider and internal wording.
         return unavailableResponse(
           status,
-          publicMessage("all_accounts_unavailable"),
+          credentials.mixedCooldown ? MIXED_COOLDOWN_MESSAGE
+            : publicMessage("all_accounts_unavailable"),
           credentials.retryAfter,
           credentials.retryAfterHuman,
         );
@@ -684,6 +718,10 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
       );
     }
 
+    if (requiredConnectionId && credentials.connectionId !== requiredConnectionId) {
+      return withRateLimitHeaders(errorResponse(409, "The selected connection is unavailable"), rateLimit);
+    }
+
     if (attemptBudget) {
       // Another parallel combo seat may have claimed the last slot while
       // selection was awaiting I/O. Only a real same-account retry is free.
@@ -704,6 +742,8 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
       if (provider === "claude" && error?.claudeAccessFailure) {
         return withRateLimitHeaders(createClaudeAccessError(error.claudeAccessFailure).response, rateLimit);
       }
+      const denied = providerAccessDetails(error?.providerAccessFailure, provider);
+      if (denied) return withRateLimitHeaders(createErrorResult(denied.status, denied.message, null, denied).response, rateLimit);
       if (isAccountRoutingFailure(error) || error?.code === "ACCOUNT_REDIRECT_REFUSED") {
         const failure = createChatRoutingFailure(error);
         log.warn("PROXY", failure.error);
@@ -717,15 +757,17 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
     if (attemptBudget?.expired()) return exhausted();
     entitlementContext = captureCodexEntitlementContext(provider, refreshedCredentials, request?.signal, entitlementContext);
 
+    // A reactive refresh may replace this fence after dispatch. Capture its
+    // latest identity only on a denial, and never mutate the shared snapshot.
+    const accessFence = () => refreshedCredentials._writeFence && { ...refreshedCredentials._writeFence, signal: request?.signal };
+
     let verifiedGoogleModel;
+    let access;
     // A saved project alone does not prove that this token is entitled to it.
     // No inference, provisioning, fallback or identity switching on a failed check.
-    if (provider === "antigravity" || provider === "gemini-cli") {
-      let access;
+    if (googleOAuth) {
       try {
-        const mode = settings.providerThinking?.[provider]?.mode;
-        const intent = extractThinking(body) || (mode && mode !== "auto" ? extractThinking({reasoning_effort: mode}) : null);
-        const wireModel = stripThinkingSuffix(getModelUpstreamId(PROVIDER_ID_TO_ALIAS[provider] || provider, model, intent));
+        const wireModel = stripThinkingSuffix(getModelUpstreamId(PROVIDER_ID_TO_ALIAS[provider] || provider, model, thinkingIntent));
         access = await verifyGoogleAccess({
           wireModel,
           provider, model, proxyOptions, connectionId: credentials.connectionId,
@@ -739,8 +781,16 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
         }
       }
       if (!access?.eligible) {
+        if (request?.signal?.aborted) return withRateLimitHeaders(errorResponse(499, "Client Closed Request"), rateLimit);
+        logGoogleDenial(credentials.connectionId, access);
+        if (access?.accountPolicyDenied) {
+          await recordProviderAccessFailure(credentials.connectionId, access.reason, accessFence());
+        }
+        const retryAfterSec = access?.resetsAtMs > Date.now() ? (access.resetsAtMs - Date.now()) / 1000 : null;
         const blocked = errorResponse(access?.httpStatus || 503,
-          "Google account access, tier or project could not be verified. Check the account with the provider before retrying.");
+          access?.httpStatus === 429 ? "Usage limit reached. Please wait for the provider reset."
+            : "Google account access, tier or project could not be verified. Check the account with the provider before retrying.",
+          access?.accountPolicyDenied ? { code: UPSTREAM_ACCOUNT_POLICY_DENIED } : {}, retryAfterSec);
         blocked.headers.set("x-should-retry", "false");
         return withRateLimitHeaders(blocked, rateLimit);
       }
@@ -766,19 +816,33 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
       }
     }
 
+    const denyGoogleAccess = googleOAuth && (async (code, policyReason) => {
+      if (request?.signal?.aborted) return;
+      const hold = blockGoogleAccess(credentials.connectionId, refreshedCredentials.accessToken, provider, proxyOptions, {
+        access, wireModel: verifiedGoogleModel, projectId: refreshedCredentials.projectId, code, policyReason,
+      });
+      if (hold) logGoogleDenial(credentials.connectionId, hold);
+      // The database verifies the registration separately. A cache revision
+      // may expire while a long stream is still returning policy evidence.
+      if (code === UPSTREAM_ACCOUNT_POLICY_DENIED && policyReason) {
+        await recordProviderAccessFailure(credentials.connectionId, policyReason, accessFence());
+      }
+    });
+
     // Keep feature defaults consistent with the authenticated request snapshot.
     const chatSettings = settings;
     const providerThinking = (chatSettings.providerThinking || {})[provider] || null;
     const providerServiceTier = (chatSettings.providerServiceTier || {})[provider]?.mode || null;
-    // Resolve the optional transform before the last admission check: lazy
-    // module loading can outlive the account window or a cancelled panel.
-    const pxpipeTransform = chatSettings.pxpipeEnabled ? await getPxpipeTransform() : null;
+    const checkAdmission = credentials._healthWriteFence
+      ? () => revalidateAccountAdmission(credentials, refreshedCredentials, model) : null;
+    const pxpipeTransform = pxpipeEnabled ? await getPxpipeTransform() : null;
     if (request?.signal?.aborted) return withRateLimitHeaders(errorResponse(499, "Client Closed Request"), rateLimit);
     if (attemptBudget?.expired()) return exhausted();
-    const trace = requestContext?.trace;
-    if (trace) trace.attempts++;
-    const result = await handleChatCore({
-      attemptBudget,
+    const trace = requestContext.trace;
+    const attempt = ++trace.attempts;
+    const context = { requestId: clientRawRequest.serverRequestId, attempt, comboPath: comboScope.ancestors };
+    const result = await requestLogContext.run(context, handleChatCore, {
+      attemptBudget, checkAdmission,
       onStreamOpen: accountLoad.detach,
       body: { ...body, model: `${provider}/${model}` },
       modelInfo: { provider, model, ...(verifiedGoogleModel ? { verifiedGoogleModel } : {}) },
@@ -790,16 +854,19 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
       userAgent,
       apiKey,
       ccFilterNaming: !!chatSettings.ccFilterNaming,
-      rtkEnabled: !!chatSettings.rtkEnabled,
-      headroomEnabled: !!chatSettings.headroomEnabled,
+      rtkEnabled: !!chatSettings.rtkEnabled && !excluded?.has("rtk"),
+      headroomEnabled: !!chatSettings.headroomEnabled && !excluded?.has("headroom"),
       headroomUrl: chatSettings.headroomUrl || DEFAULT_HEADROOM_URL,
+      // This endpoint is server-controlled. Inbound prompts and headers must
+      // never select a network policy or redirect the compressor.
+      headroomTrustedLocal: true,
       headroomCompressUserMessages: !!chatSettings.headroomCompressUserMessages,
       headroomTimeoutMs: chatSettings.headroomTimeoutMs,
-      cavemanEnabled: !!chatSettings.cavemanEnabled,
+      cavemanEnabled: !!chatSettings.cavemanEnabled && !excluded?.has("caveman"),
       cavemanLevel: chatSettings.cavemanLevel || "full",
-      ponytailEnabled: !!chatSettings.ponytailEnabled,
+      ponytailEnabled: !!chatSettings.ponytailEnabled && !excluded?.has("ponytail"),
       ponytailLevel: chatSettings.ponytailLevel || "full",
-      pxpipeEnabled: !!chatSettings.pxpipeEnabled,
+      pxpipeEnabled,
       pxpipeMinChars: chatSettings.pxpipeMinChars,
       pxpipeTimeoutMs: chatSettings.pxpipeTimeoutMs,
       pxpipeTransform,
@@ -826,6 +893,9 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
           }
           Object.defineProperty(refreshedCredentials, "_writeFence", { value: latest._writeFence, configurable: true });
         }
+        if (checkAdmission && !await checkAdmission()) {
+          throw Object.assign(new Error("Selected credentials changed after refresh"), { code: "STALE_CONNECTION_WRITE" });
+        }
         entitlementContext = captureCodexEntitlementContext(provider, refreshedCredentials, request?.signal, entitlementContext);
       },
       // Mid-stream failure: the upstream returned 200 + SSE and then failed
@@ -836,9 +906,17 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
       // monitoring. No byte can be un-sent at this point, so failover is not
       // possible; the account is still marked so the NEXT request uses another
       // one. A client disconnect never reaches here (it takes the abort path).
-      onStreamFailed: async ({ error: streamError = "upstream stream failed", status, errorCode, resetsAtMs, claudeAccessFailure }) => {
+      onStreamFailed: async ({ error: streamError = "upstream stream failed", status, errorCode, resetsAtMs, claudeAccessFailure, providerAccessFailure }) => {
+        if (googleOAuth && status === 403) {
+          await denyGoogleAccess(errorCode, providerAccessFailure);
+          return;
+        }
+        if (providerAccessFailure) {
+          await recordProviderAccessFailure(credentials.connectionId, providerAccessFailure, accessFence());
+          return;
+        }
         if (provider === "claude" && claudeAccessFailure) {
-          await recordClaudeAccessFailure(credentials.connectionId, claudeAccessFailure, refreshedCredentials._writeFence);
+          await recordClaudeAccessFailure(credentials.connectionId, claudeAccessFailure, accessFence());
           return;
         }
         log.warn("FALLBACK", `⇄ ACC:${redactAccountName(credentials.connectionName, credentials.connectionId)} mid-stream failure (${status}) — marking unavailable`);
@@ -849,10 +927,12 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
           provider,
           model,
           resetsAtMs,
-          entitlementContext
+          entitlementContext,
+          credentials._healthWriteFence
         );
       },
       onRequestSuccess: async ({ completedStream } = {}) => {
+        if (access) clearGoogleModelBackoff(access);
         const clearResult = completedStream
           ? await clearAccountError(credentials.connectionId, credentials, model, entitlementContext, { preserveNewerHealth: true })
           : await clearAccountError(credentials.connectionId, credentials, model, entitlementContext);
@@ -861,7 +941,7 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
         // synthesized 15m block (but keeps a real upstream 0% block intact).
         if (provider === "antigravity" && clearResult !== false) {
           try {
-            clearAntigravityStrikes(credentials.connectionId, model);
+            clearAntigravityStrikes(credentials.connectionId, model, credentials._healthWriteFence);
           } catch {
             // never let quota bookkeeping crash a successful response
           }
@@ -874,24 +954,40 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
     if (request?.signal?.aborted && result.diagnostics?.code === "usage_acceptance_failed") {
       log.error("CHAT", "Durable usage acceptance failed after client cancellation");
     }
+    if (result.staleAdmission) {
+      if (requiredConnectionId) return withRateLimitHeaders(errorResponse(409, "The selected connection changed"), rateLimit);
+      excludeConnectionIds.add(credentials.connectionId);
+      continue;
+    }
     if (result.localRoutingFailure === true) return withRateLimitHeaders(result.response, rateLimit);
-    if (result.success) return withRateLimitHeaders(result.response, rateLimit, trace ? {
+    if (result.success) return withRateLimitHeaders(result.response, rateLimit, trace.exposeRoutes ? {
       provider: Object.hasOwn(PROVIDER_ID_TO_ALIAS, provider) ? PROVIDER_ID_TO_ALIAS[provider] : refreshedCredentials.providerSpecificData?.prefix,
       model,
       combo: comboScope.ancestors?.[0],
+      contextWindow: result.contextWindow,
     } : null);
     if (provider === "claude" && result.diagnostics?.claudeAccessFailure) {
-      await recordClaudeAccessFailure(credentials.connectionId, result.diagnostics.claudeAccessFailure, refreshedCredentials._writeFence);
+      await recordClaudeAccessFailure(credentials.connectionId, result.diagnostics.claudeAccessFailure, accessFence());
       return withRateLimitHeaders(result.response, rateLimit);
     }
-    if (["antigravity", "gemini-cli", "gemini"].includes(provider)
-        && [401, 403].includes(result.status) && result.response) {
-      if (provider !== "gemini" && result.status === 403) {
-        blockGoogleAccess(credentials.connectionId, refreshedCredentials.accessToken, provider, proxyOptions);
+    const restriction = result.diagnostics?.[ACCESS_DECISION];
+    if (restriction && !(googleOAuth && result.status === 403)) {
+      if (!request?.signal?.aborted && !result.credentialsSuperseded) {
+        await recordProviderAccessFailure(credentials.connectionId, restriction, accessFence());
       }
       result.response.headers.set("x-should-retry", "false");
       return withRateLimitHeaders(result.response, rateLimit);
     }
+    if ((googleOAuth || provider === "gemini") && [401, 403].includes(result.status) && result.response) {
+      if (googleOAuth && result.status === 403 && !request?.signal?.aborted && !result.credentialsSuperseded
+          && (result.diagnostics?.code === UPSTREAM_ACCOUNT_POLICY_DENIED
+            || (!requiredConnectionId && result.diagnostics?.requestScoped !== true))) {
+        await denyGoogleAccess(result.diagnostics?.code, restriction);
+      }
+      result.response.headers.set("x-should-retry", "false");
+      return withRateLimitHeaders(result.response, rateLimit);
+    }
+    if (requiredConnectionId || result.diagnostics?.requestScoped === true) return withRateLimitHeaders(result.response, rateLimit);
     if (result.credentialsSuperseded === true || result.response?.headers?.get("x-should-retry") === "false") return withRateLimitHeaders(result.response, rateLimit);
 
     // Client abort: client disconnected / cancelled. Do not lock account or retry/fallback.
@@ -947,8 +1043,13 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
     if (!hasGoogleQuotaDeadline && provider === "antigravity" && (result.status === 409 || result.status === 429)) {
       quotaResetMs = await handleAntigravityQuotaError(
         credentials.connectionId, result.status, model,
-        refreshedCredentials.accessToken, credentials.providerSpecificData
+        refreshedCredentials.accessToken, credentials.providerSpecificData, credentials._healthWriteFence
       );
+      if (request?.signal?.aborted) return withRateLimitHeaders(errorResponse(499, "Client Closed Request"), rateLimit);
+      if (quotaResetMs?.accountPolicyDenied === true) {
+        const blocked = errorResponse(403, "Account authorization or verification is required.", { code: UPSTREAM_ACCOUNT_POLICY_DENIED });
+        return withRateLimitHeaders(blocked, rateLimit);
+      }
       if (quotaResetMs) resetsAtMs = quotaResetMs;
     }
     if (resetsAtMs > Date.now() && [429, 503].includes(Number(result.response?.status))) {
@@ -961,7 +1062,8 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
     // Do not persist a modelLock_* for this path.
     const { shouldFallback, entitlementDenial } = provider === "antigravity" && quotaResetMs
       ? { shouldFallback: true }
-      : await markAccountUnavailable(credentials.connectionId, result.status, errorEvidence, provider, model, resetsAtMs, entitlementContext);
+      : await markAccountUnavailable(credentials.connectionId, result.status, errorEvidence, provider, model, resetsAtMs,
+        entitlementContext, credentials._healthWriteFence);
 
     if (shouldFallback) {
       log.warn("FALLBACK", `⇄ ACC:${redactAccountName(credentials.connectionName, credentials.connectionId)} UNAVAILABLE (${result.status}) → NEXT ACCOUNT`);

@@ -2,16 +2,19 @@ import { nativeProfilesOnly } from "open-sse/services/nativeProfileGuard.js";
 import { withAccountLoad } from "../services/accountLoad.js";
 import {
   extractApiKey, isValidApiKey,
-  getProviderCredentials, markAccountUnavailable,
+  getProviderCredentials, markAccountUnavailable, clearAccountError, revalidateAccountAdmission,
 } from "../services/auth.js";
 import { getSettings, isApiKeyRequired } from "@/lib/localDb";
 import { getModelInfo } from "../services/model.js";
 import { handleSttCore } from "open-sse/handlers/sttCore.js";
+import { transcriptionParameters } from "open-sse/handlers/sttCore/parameters.js";
+import { Response as MultipartResponse } from "undici/index.js";
 import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import { AI_PROVIDERS } from "@/shared/constants/providers";
 import * as log from "../utils/logger.js";
-import { redactAccountName } from "@/shared/utils/accountRedaction.js";
+import { runAudioAttempt } from "./audioAttempt.js";
+import { audioTerminal } from "open-sse/handlers/audioTransport.js";
 import { publicMessage } from "open-sse/utils/clientErrors.js";
 import { withInferenceLimit } from "@/lib/rateLimit/inferenceLimit.js";
 import { getRetiredModelResponse } from "../utils/modelLifecycle.js";
@@ -25,7 +28,7 @@ async function readAudioForm(request) {
   const bytes = await readMediaBody(request, {
     signal: request.signal, maxBytes: MAX_AUDIO_UPLOAD_BYTES, timeoutMs: REQUEST_BODY_LIMITS.timeoutMs,
   });
-  return new Response(bytes, { headers: contentType ? { "Content-Type": contentType } : undefined }).formData();
+  return new MultipartResponse(bytes, { headers: contentType ? { "Content-Type": contentType } : undefined }).formData();
 }
 
 // Providers requiring credentials for STT
@@ -35,8 +38,8 @@ const CREDENTIALED_PROVIDERS = new Set(
     .map(([id]) => id)
 );
 
-export async function handleStt(request) {
-  const cancelledResponse = () => errorResponse(499, "Client closed request");
+export async function handleStt(request, { requiredConnectionId = null } = {}) {
+  const cancelledResponse = () => audioTerminal(499, "Client closed request").response;
   if (request.signal?.aborted) return cancelledResponse();
   const apiKey = extractApiKey(request);
   const settings = await getSettings();
@@ -64,7 +67,7 @@ export async function handleStt(request) {
     const modelStr = formData.get("model");
     if (typeof modelStr !== "string" || !modelStr.trim()) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing model");
     if (typeof formData.get("file")?.arrayBuffer !== "function") return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing required field: file");
-    log.request("POST", `/v1/audio/transcriptions | ${modelStr}`);
+    log.request("POST", "/v1/audio/transcriptions");
 
     const modelInfo = await getModelInfo(modelStr);
     if (request.signal?.aborted) return cancelledResponse();
@@ -73,51 +76,84 @@ export async function handleStt(request) {
     const { provider, model } = modelInfo;
     const retirement = getRetiredModelResponse(provider, model, "stt");
     if (retirement) return retirement;
-    log.info("ROUTING", `Provider: ${provider}, Model: ${model}`);
+    if (requiredConnectionId !== null && (typeof requiredConnectionId !== "string" || !requiredConnectionId.trim()
+      || !CREDENTIALED_PROVIDERS.has(provider))) {
+      return errorResponse(HTTP_STATUS.BAD_REQUEST, publicMessage("no_credentials"));
+    }
+    const sttConfig = AI_PROVIDERS[provider]?.sttConfig;
+    const parameters = transcriptionParameters(provider, model, formData, sttConfig);
+    if (parameters.success === false) return parameters.response;
+    log.info("ROUTING", `Transcription provider: ${provider}`);
+    const transcribe = credentials => runAudioAttempt("STT", {
+      provider, model, credentials, apiKey, signal: request.signal,
+    }, audio => handleSttCore({ provider, model, formData, parameters, credentials, sttConfig, signal: request.signal, audio }));
 
     // noAuth providers
     if (!CREDENTIALED_PROVIDERS.has(provider)) {
       if (nativeProfilesOnly()) return errorResponse(HTTP_STATUS.BAD_REQUEST, "A configured profile is required");
-      const result = await handleSttCore({ provider, model, formData, sttConfig: AI_PROVIDERS[provider]?.sttConfig, signal: request.signal });
+      const result = await transcribe();
       if (request.signal?.aborted || result.status === 499) return cancelledResponse();
-      if (result.success) return result.response;
-      return errorResponse(result.status || HTTP_STATUS.BAD_GATEWAY, result.error || "STT failed");
+      return result.response || errorResponse(result.status || HTTP_STATUS.BAD_GATEWAY, result.error || "STT failed");
     }
 
     // Credentialed — fallback loop
     const excludeConnectionIds = new Set();
-    let lastError = null;
-    let lastStatus = null;
+    let lastRejection;
 
     while (true) {
       if (request.signal?.aborted) return cancelledResponse();
-      const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { accountLoad, signal: request.signal });
+      const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, {
+        accountLoad, signal: request.signal,
+        ...(requiredConnectionId ? { requiredConnectionId, probeOnly: true } : {}),
+      });
       if (request.signal?.aborted) return cancelledResponse();
 
       if (!credentials || credentials.allRateLimited) {
+        if (lastRejection) return lastRejection;
         if (credentials?.allRateLimited) {
-          const msg = lastError || credentials.lastError || "Unavailable";
-          const status = lastStatus || Number(credentials.lastErrorCode) || HTTP_STATUS.SERVICE_UNAVAILABLE;
-          return unavailableResponse(status, `[${provider}/${model}] ${msg}`, credentials.retryAfter, credentials.retryAfterHuman);
+          const status = Number(credentials.lastErrorCode) || HTTP_STATUS.SERVICE_UNAVAILABLE;
+          return unavailableResponse(status, publicMessage("all_accounts_unavailable"), credentials.retryAfter, credentials.retryAfterHuman);
         }
         if (excludeConnectionIds.size === 0) return errorResponse(HTTP_STATUS.BAD_REQUEST, publicMessage("no_credentials"));
-        return errorResponse(lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable");
+        return errorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, publicMessage("all_accounts_unavailable"));
       }
 
-      log.info("AUTH", `\x1b[32mUsing ${provider} account: ${redactAccountName(credentials.connectionName, credentials.connectionId)}\x1b[0m`);
-
-      const result = await handleSttCore({ provider, model, formData, credentials, sttConfig: AI_PROVIDERS[provider]?.sttConfig, signal: request.signal });
+      if (requiredConnectionId && credentials.connectionId !== requiredConnectionId) {
+        return errorResponse(HTTP_STATUS.BAD_REQUEST, publicMessage("no_credentials"));
+      }
+      if (credentials._healthWriteFence && !await revalidateAccountAdmission(credentials, credentials, model)) {
+        if (request.signal?.aborted) return cancelledResponse();
+        if (requiredConnectionId) return errorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, publicMessage("no_credentials"));
+        excludeConnectionIds.add(credentials.connectionId);
+        continue;
+      }
+      const result = await transcribe(credentials);
 
       if (request.signal?.aborted || result.status === 499) return cancelledResponse();
       if (result.localFailure) return result.response;
 
-      if (result.success) return result.response;
+      if (result.success) {
+        const clearHealth = async () => {
+          if (!credentials._healthWriteFence || request.signal?.aborted) return;
+          try {
+            await clearAccountError(credentials.connectionId, credentials, model, null, { preserveNewerHealth: true });
+          } catch {
+            log.warn("STT", "Failed to update account health after successful transcription");
+          }
+        };
+        if (result.transcriptCompleted) {
+          accountLoad.until(result.transcriptCompleted);
+          void result.transcriptCompleted.then(complete => complete && clearHealth());
+        } else await clearHealth();
+        return request.signal?.aborted ? cancelledResponse() : result.response;
+      }
 
-      const { shouldFallback } = await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model);
-      if (shouldFallback) {
+      const { shouldFallback } = await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model,
+        ...(credentials._healthWriteFence || result.resetsAtMs ? [result.resetsAtMs ?? null, null, credentials._healthWriteFence] : []));
+      if (request.signal?.aborted) return cancelledResponse();
+      if (shouldFallback && !requiredConnectionId) {
         excludeConnectionIds.add(credentials.connectionId);
-        lastError = result.error;
-        lastStatus = result.status;
+        lastRejection = result.response;
         continue;
       }
       return result.response || errorResponse(result.status, result.error);

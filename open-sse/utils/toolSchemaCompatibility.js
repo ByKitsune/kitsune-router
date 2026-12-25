@@ -1,3 +1,5 @@
+import { forEachToolSubschema } from "./toolSchemaTraversal.js";
+
 function isValidRegex(pattern) {
   try {
     new RegExp(pattern);
@@ -7,46 +9,60 @@ function isValidRegex(pattern) {
   }
 }
 
-// Recursively strips invalid `pattern` regex constraints from a JSON Schema
-// node. `properties` is special-cased because its keys are arbitrary
-// property *names* (which may themselves be "pattern" or "properties") and
-// must never be mistaken for the schema keywords of the same name — every
-// other key recurses generically as an ordinary schema node.
+// Never recurse into instance data or consume the JavaScript call stack on a
+// deep schema. Memoize finished children before copying only the changed paths.
 function stripPatterns(schema, stats) {
-  if (Array.isArray(schema)) return schema.map((item) => stripPatterns(item, stats));
-  if (!schema || typeof schema !== "object") return schema;
-
-  const cleaned = {};
-  for (const [key, value] of Object.entries(schema)) {
-    if (key === "pattern" && typeof value === "string") {
-      if (isValidRegex(value)) cleaned[key] = value;
-      else stats.removed++;
-      continue;
+  const cleaned = new WeakMap();
+  const stack = [schema];
+  while (stack.length) {
+    const node = stack.at(-1);
+    if (!cleaned.has(node)) {
+      cleaned.set(node, null);
+      forEachToolSubschema(node, child => {
+        if (!cleaned.has(child)) stack.push(child);
+      });
+      if (node !== stack.at(-1)) continue;
     }
-    if (key === "properties" && value && typeof value === "object" && !Array.isArray(value)) {
-      const props = {};
-      for (const [propName, propSchema] of Object.entries(value)) {
-        props[propName] = stripPatterns(propSchema, stats);
+    stack.pop();
+    if (cleaned.get(node) !== null) continue;
+    let result = node;
+    if (typeof node.pattern === "string" && !isValidRegex(node.pattern)) {
+      result = { ...node };
+      delete result.pattern;
+      stats.removed++;
+    }
+    forEachToolSubschema(node, (child, key, member) => {
+      const replacement = cleaned.get(child);
+      if (replacement === null || replacement === child) return;
+      if (result === node) result = { ...node };
+      if (member === undefined) {
+        result[key] = replacement;
+      } else {
+        // Spread creates own data properties even for a name like "__proto__".
+        if (result[key] === node[key]) result[key] = Array.isArray(node[key]) ? node[key].slice() : { ...node[key] };
+        result[key][member] = replacement;
       }
-      cleaned[key] = props;
-      continue;
-    }
-    cleaned[key] = stripPatterns(value, stats);
+    });
+    cleaned.set(node, result);
   }
-  return cleaned;
+  return cleaned.get(schema);
 }
 
 export function normalizeToolSchemasForProvider(provider, tools, log) {
   if (provider !== "openrouter" || !Array.isArray(tools)) return tools;
 
   const stats = { removed: 0 };
-  const normalized = tools.map((tool) => ({
-    ...tool,
-    function: tool.function ? {
-      ...tool.function,
-      parameters: stripPatterns(tool.function.parameters, stats),
-    } : tool.function,
-  }));
+  let normalized = tools;
+  for (let i = 0; i < tools.length; i++) {
+    const tool = tools[i];
+    const schema = tool?.function?.parameters;
+    if (!schema || typeof schema !== "object" || Array.isArray(schema) ||
+        (tool.type != null && tool.type !== "function")) continue;
+    const parameters = stripPatterns(schema, stats);
+    if (schema === parameters) continue;
+    if (normalized === tools) normalized = tools.slice();
+    normalized[i] = { ...tool, function: { ...tool.function, parameters } };
+  }
 
   // Redacted diagnostic: provider + rule + count only, never the schema/field content itself.
   if (stats.removed > 0) {

@@ -25,14 +25,11 @@ describe("Kiro external_idp (CLIProxyAPI) import and refresh", () => {
   });
 
   it("refreshes Microsoft external_idp tokens with form-encoded OAuth body", async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({
-        access_token: "new-access-token",
-        refresh_token: "rotated-refresh-token",
-        expires_in: 3600,
-      }),
-    });
+    const fetchMock = vi.fn().mockResolvedValue(Response.json({
+      access_token: "new-access-token",
+      refresh_token: "rotated-refresh-token",
+      expires_in: 3600,
+    }));
     global.fetch = fetchMock;
 
     const { refreshKiroToken } = await import("../../open-sse/services/tokenRefresh.js");

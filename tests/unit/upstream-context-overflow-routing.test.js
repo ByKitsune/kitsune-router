@@ -38,12 +38,12 @@ vi.mock("@/sse/utils/logger.js", () => ({
 vi.mock("../../open-sse/utils/requestLogger.js", () => ({ createRequestLogger: async () => ({
   logClientRawRequest: vi.fn(), logRawRequest: vi.fn(), logTargetRequest: vi.fn(),
   logProviderResponse: vi.fn(), logConvertedResponse: vi.fn(), logError: vi.fn(),
+  appendProviderChunk: vi.fn(), appendConvertedChunk: vi.fn(), flush: vi.fn(),
 }) }));
 vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: io.transport }));
 vi.mock("../../open-sse/executors/index.js", async () => {
   const { GithubExecutor } = await import("../../open-sse/executors/github.js");
   const github = new GithubExecutor();
-  github.knownCodexModels.add("gpt-5.3-codex");
   return {
     getExecutor: provider => {
       if (provider !== "github") throw new Error(`Unexpected executor ${provider}`);
@@ -58,6 +58,7 @@ vi.mock("../../open-sse/translator/concerns/image.js", () => ({
 }));
 
 const { handleChat } = await import("@/sse/handlers/chat.js");
+const { clearCopilotModelCache, resolveCopilotModels } = await import("../../open-sse/services/copilotModels.js");
 
 const model = "gpt-5.3-codex";
 const capable = "gpt-5.5";
@@ -71,12 +72,12 @@ function connection(id) {
   };
 }
 
-function request({ endpoint = "/v1/chat/completions", requestedModel = `gh/${model}`, stream = false, signal } = {}) {
+function request({ endpoint = "/v1/chat/completions", requestedModel = `gh/${model}`, stream = false, signal, extra } = {}) {
   const content = [{ role: "user", content: privateHistory }];
   const body = endpoint === "/v1/responses" ? { input: content } : { messages: content };
   return new Request(`http://localhost:20128${endpoint}`, {
     method: "POST", headers: { "content-type": "application/json" }, signal,
-    body: JSON.stringify({ model: requestedModel, stream, ...body }),
+    body: JSON.stringify({ model: requestedModel, stream, ...body, ...extra }),
   });
 }
 
@@ -96,13 +97,25 @@ function noHealthWrites() {
   )).toEqual([]);
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   vi.clearAllMocks();
   io.transport.mockReset();
   io.unexpectedNetwork.mockReset().mockImplementation(() => { throw new Error("Unexpected real network"); });
   io.unexpectedDb.mockReset().mockImplementation(() => { throw new Error("Unexpected real database"); });
   vi.stubGlobal("fetch", io.unexpectedNetwork);
   io.connections = [connection("account-a"), connection("account-b")];
+  clearCopilotModelCache();
+  for (const account of io.connections) {
+    io.transport.mockResolvedValueOnce(Response.json({ data: [
+      { id: model, capabilities: { type: "chat" }, supported_endpoints: ["/responses"] },
+      { id: capable, capabilities: { type: "chat" }, supported_endpoints: ["/chat/completions"] },
+      { id: "fixture-reasoner", supported_endpoints: ["/responses"], capabilities: {
+        type: "chat", supports: { tool_calls: false, vision: false, streaming: false, reasoning_effort: ["low", "xhigh"] },
+      } },
+    ] }));
+    await resolveCopilotModels(account, { allowRefresh: false });
+  }
+  io.transport.mockClear();
   io.combo = null;
   io.getSettings.mockResolvedValue({ requireApiKey: false, fallbackStrategy: "fill-first", quotaAwareSelection: false, comboStrategy: "fallback" });
   io.getProviderConnections.mockImplementation(async ({ provider, isActive } = {}) => io.connections
@@ -123,7 +136,132 @@ afterEach(() => {
   try {
     expect(io.unexpectedNetwork).not.toHaveBeenCalled();
     expect(io.unexpectedDb).not.toHaveBeenCalled();
-  } finally { vi.unstubAllGlobals(); }
+  } finally { clearCopilotModelCache(); vi.unstubAllGlobals(); }
+});
+
+describe("Copilot native requests and responses through real routing", () => {
+  const native = {
+    id: "resp_fixture", object: "response", status: "completed", model,
+    output: [{ type: "message", id: "msg_fixture", role: "assistant", status: "completed",
+      content: [{ type: "output_text", text: "wire answer", annotations: [] }] }],
+    usage: { input_tokens: 11, output_tokens: 2, total_tokens: 13 },
+  };
+
+  it("preserves scoped and incremental tool schemas, custom input, selectors and typed outputs on the first Responses call", async () => {
+    const parameters = {
+      type: "object", properties: { timeout_ms: { type: "number" }, optional: { type: ["string", "null"] } },
+      additionalProperties: false, required: ["timeout_ms"],
+    };
+    const extra = {
+      store: false, max_output_tokens: 2400,
+      input: [
+        { type: "additional_tools", tools: [{ type: "namespace", name: "collaboration", tools: [
+          { type: "function", name: "wait_agent", parameters, strict: false },
+        ] }] },
+        { type: "message", role: "user", content: [{ type: "input_text", text: "inspect" }] },
+        { type: "custom_tool_call", name: "edit", call_id: "call_edit", input: "keep\\nthis literal" },
+        { type: "custom_tool_call_output", call_id: "call_edit", output: [{ type: "input_text", text: "{\"type\":\"number\"}" }] },
+        { type: "reasoning", encrypted_content: "fixture-opaque", summary: [] },
+      ],
+      tools: [
+        { type: "custom", name: "edit", format: { type: "text" } },
+        { type: "function", name: "read", strict: true, parameters: {
+          type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false,
+        } },
+        { type: "web_search", external_web_access: false },
+      ],
+      tool_choice: { type: "custom", name: "edit" },
+    };
+    io.transport.mockResolvedValueOnce(Response.json(native));
+    const response = await handleChat(request({ endpoint: "/v1/responses", requestedModel: "gh/gpt-6.2-astra", extra }));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ object: "response", model: "gh/gpt-6.2-astra", output: native.output });
+    expect(io.transport).toHaveBeenCalledOnce();
+    const [[url, options]] = io.transport.mock.calls;
+    expect(url).toBe("https://api.githubcopilot.com/responses");
+    expect(options.headers.Accept).toBe("application/json");
+    const sent = JSON.parse(options.body);
+    expect(sent).toMatchObject({ model: "gpt-6.2-astra", stream: false, tool_choice: extra.tool_choice, max_output_tokens: 2400 });
+    expect(sent.tools).toEqual(extra.tools);
+    expect(sent.input).toEqual(extra.input);
+    expect(sent).not.toHaveProperty("messages");
+    noHealthWrites();
+  });
+
+  it.each([
+    [{ tools: [{ type: "function", name: "read", parameters: { type: "object" } }] }, "tools"],
+    [{ input: [{ type: "additional_tools", tools: [{ type: "custom", name: "edit" }] }] }, "input.0.tools"],
+    [{ input: [{ role: "user", content: [{ type: "input_image", image_url: "data:image/png;base64,AA==" }] }] }, "input.0.content.0"],
+    [{ reasoning: { effort: "high" } }, "reasoning.effort"],
+    [{ stream: true }, "stream"],
+  ])("rejects explicit live capability mismatches before sending %s", async (extra, param) => {
+    const response = await handleChat(request({ endpoint: "/v1/responses", requestedModel: "gh/fixture-reasoner", extra }));
+    expect(response.status).toBe(400);
+    expect((await response.json()).error).toMatchObject({ code: "unsupported_parameter", param });
+    expect(io.transport).not.toHaveBeenCalled();
+    noHealthWrites();
+  });
+
+  it("uses a current, exact account effort list without interpreting image-like application data as media", async () => {
+    const extra = {
+      reasoning: { effort: "xhigh", summary: "detailed" },
+      input: [{ role: "user", content: [{ type: "input_text", text: '{"type":"input_image","image_url":"literal"}' }] }],
+    };
+    io.transport.mockResolvedValueOnce(Response.json(native));
+    const response = await handleChat(request({ endpoint: "/v1/responses", requestedModel: "gh/fixture-reasoner", extra }));
+    expect(response.status).toBe(200);
+    expect(io.transport).toHaveBeenCalledOnce();
+    const [[url, init]] = io.transport.mock.calls;
+    expect(url).toBe("https://api.githubcopilot.com/responses");
+    const sent = JSON.parse(init.body);
+    expect(sent).toMatchObject({ model: "fixture-reasoner", ...extra });
+    expect(sent).not.toHaveProperty("thinking");
+    noHealthWrites();
+  });
+
+  it("preserves an integration denial without trying a second endpoint or another account", async () => {
+    io.transport.mockImplementation(async () => rejected({
+      type: "invalid_request_error", code: "model_not_supported", param: "model", message: "The requested model is not supported.",
+    }));
+    const response = await handleChat(request({ requestedModel: "gh/gpt-6.2-astra" }));
+    expect(response.status).toBe(400);
+    expect((await response.json()).error).toMatchObject({ code: "model_not_supported", param: "model" });
+    expect(io.transport.mock.calls.map(([url]) => url)).toEqual(["https://api.githubcopilot.com/chat/completions"]);
+    noHealthWrites();
+  });
+
+  it("converts native Responses JSON to a Chat answer with usage rather than reading it as empty SSE", async () => {
+    io.transport.mockResolvedValueOnce(Response.json(native));
+    const response = await handleChat(request());
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      object: "chat.completion", model: `gh/${model}`,
+      choices: [{ message: { role: "assistant", content: "wire answer" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 11, completion_tokens: 2, total_tokens: 13 },
+    });
+    expect(io.transport).toHaveBeenCalledOnce();
+    expect(JSON.parse(io.transport.mock.calls[0][1].body)).toMatchObject({ model, stream: false });
+    noHealthWrites();
+  });
+
+  it("preserves genuine Responses SSE events and terminal metadata", async () => {
+    const frames = [
+      { type: "response.created", response: { ...native, status: "in_progress", output: [] } },
+      { type: "response.output_text.delta", output_index: 0, content_index: 0, item_id: "msg_fixture", delta: "wire answer" },
+      { type: "response.completed", response: native },
+    ];
+    io.transport.mockResolvedValueOnce(new Response(frames.map(event =>
+      `event: ${event.type}\r\ndata: ${JSON.stringify(event)}\r\n\r\n`).join(""), { headers: { "content-type": "text/event-stream" } }));
+    const response = await handleChat(request({ endpoint: "/v1/responses", stream: true }));
+    expect(response.status).toBe(200);
+    const events = (await response.text()).split(/\r?\n/).filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6)));
+    expect(events.filter(frame => frame.type === "response.output_text.delta")).toMatchObject([{ delta: "wire answer" }]);
+    expect(events.filter(frame => frame.type === "response.completed")).toMatchObject([{
+      response: { id: native.id, output: native.output, usage: native.usage },
+    }]);
+    expect(io.transport).toHaveBeenCalledOnce();
+    noHealthWrites();
+  });
 });
 
 describe("Copilot context overflow through real routing", () => {
@@ -166,6 +304,33 @@ describe("Copilot context overflow through real routing", () => {
     expect(io.transport).toHaveBeenCalledTimes(2);
     expect(io.transport.mock.calls.map(([, init]) => JSON.parse(init.body).model)).toEqual([model, capable]);
     for (const [, init] of io.transport.mock.calls) expect(init.body).toContain(privateHistory);
+    noHealthWrites();
+  });
+
+  it.each([
+    { message: "prompt is too long: 233153 tokens > 200000 maximum", type: "invalid_request_error" },
+    { message: "the request exceeds the available context size" },
+    { message: "Input token exceed the limit", type: "invalid_request_error", code: "quota_limit_reached" },
+  ])("advances past an exact context rejection without retrying the same model or changing account health: $message", async error => {
+    io.combo = { name: "native-limits", models: [`gh/${model}`, `gh/${capable}`] };
+    io.transport.mockImplementation(async (_url, init) => JSON.parse(init.body).model === model ? rejected(error) : succeeded());
+    const response = await handleChat(request({ requestedModel: io.combo.name }));
+    expect(response.status).toBe(200);
+    expect((await response.json()).choices[0].message.content).toBe("offline answer");
+    expect(io.transport.mock.calls.map(([, init]) => JSON.parse(init.body).model)).toEqual([model, capable]);
+    for (const [, init] of io.transport.mock.calls) expect(init.body).toContain(privateHistory);
+    noHealthWrites();
+  });
+
+  it("treats incurred work as authoritative even on an otherwise eligible overflow", async () => {
+    io.combo = { name: "metered-overflow", models: [`gh/${model}`, `gh/${capable}`] };
+    io.transport.mockImplementation(async () => rejected({
+      type: "invalid_request_error", message: "prompt is too long: 233153 tokens > 200000 maximum",
+    }, { usage: { cost: 0.02 } }));
+    const response = await handleChat(request({ requestedModel: io.combo.name }));
+    expect(response.status).toBe(400);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(io.transport).toHaveBeenCalledOnce();
     noHealthWrites();
   });
 

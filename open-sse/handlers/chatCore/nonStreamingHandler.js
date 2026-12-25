@@ -1,19 +1,24 @@
 import { restoredCustomNames } from "../../translator/concerns/responsesNamespaces.js";
-import { outputBudgetError, emptyNonfinalCompletionError, openAICompletionToClient, nativeGeminiResponseToClient } from "./jsonCompletionOutcome.js";
+import { bufferedFailureDiagnostics, outputBudgetError, emptyNonfinalCompletionError, openAICompletionToClient, nativeGeminiResponseToClient, normalizeResponsesRefusal, OUTPUT_ORDER, recordOutputRun } from "./jsonCompletionOutcome.js";
 export { isTruncatedEmptyCompletion } from "./jsonCompletionOutcome.js";
 import { FORMATS, isGoogleFormat } from "../../translator/formats.js";
 import { needsTranslation } from "../../translator/index.js";
-import { ollamaBodyToOpenAI } from "../../translator/response/ollama-to-openai.js";
+import { ollamaBodyToOpenAI, ollamaJsonFailure } from "../../translator/response/ollama-to-openai.js";
 import { geminiUsageMetadata, toOpenAIUsage } from "../../translator/concerns/usage.js";
-import { filterUsageForFormat } from "../../utils/usageTracking.js";
-import { createClaudeAccessError, createErrorResult } from "../../utils/error.js";
-import { HTTP_STATUS } from "../../config/runtimeConfig.js";
-import { convertSSEToOpenAIResponse, createSSEAggregationState, forwardedChatChoices, responsesJsonToClaudeMessage } from "./sseToJsonHandler.js";
+import { googleCreationTime, googleThoughtSignature, normalizeGeminiFrame } from "../../translator/concerns/googleResponse.js";
+import { geminiAnnotations } from "../../translator/concerns/googleGrounding.js";
+import { assembleGeminiCalls } from "../../translator/concerns/googleFunctionCalls.js";
+import { canonicalizeUsage, filterUsageForFormat } from "../../utils/usageTracking.js";
+import { completeErrorFraming, createClaudeAccessError, createErrorResult } from "../../utils/error.js";
+import { HTTP_STATUS, UPSTREAM_JSON_MAX_BYTES, UPSTREAM_JSON_TIMEOUT_MS } from "../../config/runtimeConfig.js";
+import { createUtf8Text } from "../../utils/utf8Text.js";
+import { mediaBodyChunks } from "../../utils/mediaBody.js";
+import { aggregateGoogleBatch, convertSSEToOpenAIResponse, createSSEAggregationState, forwardedChatChoices, googleResponseBatch, responsesJsonToClaudeMessage } from "./sseToJsonHandler.js";
 import { acceptUsageRecord } from "./streamingHandler.js";
 import { unsupportedResponseMedia } from "../../translator/concerns/responseMedia.js";
 import { convertResponsesStreamToJson } from "../../transformer/streamToJsonConverter.js";
 import { openaiResponsesObjectToCompletion } from "../../translator/response/openai-responses.js";
-import { buildRequestDetail, extractRequestConfig, extractUsageFromResponse, formatDoneLine } from "./requestDetail.js";
+import { buildRequestDetail, extractRequestConfig, extractUsageFromResponse, formatDoneLine, recordBufferedFailure } from "./requestDetail.js";
 import { saveRequestDetail } from "@/lib/usageDb.js";
 import { decloakToolNames } from "../../utils/claudeCloaking.js";
 import { decloakOpenAIChunk } from "../../utils/toolCompressor.js";
@@ -21,36 +26,72 @@ import { claimGeminiToolCallId, geminiFunctionCall, reserveGeminiToolCallIds } f
 import { extractReasoningText } from "../../translator/concerns/reasoning.js";
 import { normalizeTypedContent } from "../../translator/concerns/typedContent.js";
 import { normalizeMediaPart } from "../../translator/concerns/multimodal.js";
-import { geminiFinishReason, responsesSchemaError, toOpenAIFinish } from "../../translator/concerns/finishReason.js";
+import { CLAUDE_REFUSAL_ERROR, claudeRefusalError, geminiFinishReason, geminiGenerationFailure, malformedGeminiCallFailure, responsesSchemaError, toOpenAIFinish } from "../../translator/concerns/finishReason.js";
+import { CLAUDE_BLOCK, OPENAI_FINISH, ROLE } from "../../translator/schema/index.js";
 import { extractResponseError } from "../../translator/concerns/responseError.js";
 import { getServiceTierAccounting } from "../../providers/serviceTiers.js";
 
 import { normalizeResponseIdentity } from "../../utils/streamHelpers.js";
-function extractGeminiThoughtSignature(part) {
-  return part?.thoughtSignature || part?.thought_signature || "";
-}
+import { isCodeBuddy } from "../../config/codebuddy.js";
+import { isCodeBuddyNDJSON, normalizeCodeBuddyFrame } from "../../utils/codebuddyStream.js";
 
-function convertGeminiParts(parts = []) {
+function convertGeminiParts(parts = [], order) {
   const text = [];
   const reasoning = [];
   const toolCalls = [];
   const reservedIds = reserveGeminiToolCallIds(parts);
   const usedIds = new Set();
   for (const part of parts || []) {
-    if (part.thought === true && part.text) reasoning.push(part.text);
-    else if (part.text !== undefined) text.push(String(part.text));
+    if (part.thought === true && typeof part.text === "string" && part.text) {
+      reasoning.push(part.text);
+      recordOutputRun(order, "reasoning_content", part.text.length);
+    } else if (typeof part.text === "string") {
+      const value = part.text;
+      text.push(value);
+      recordOutputRun(order, "content", value.length);
+    }
     const call = geminiFunctionCall(part);
     if (call) {
+      recordOutputRun(order, "tool_calls", 1);
       // The provider's signature belongs only to the associated Part.
-      const signature = extractGeminiThoughtSignature(part);
+      const signature = googleThoughtSignature(part);
       const id = claimGeminiToolCallId(call.name, toolCalls.length, signature, call.id, usedIds, reservedIds);
-      toolCalls.push({ id, type: "function", function: { name: call.name, arguments: JSON.stringify(call.args || {}) } });
+      toolCalls.push({ id, type: "function", function: { name: call.name, arguments: JSON.stringify(call.args ?? {}) } });
     }
   }
   return { text: text.join(""), reasoning: reasoning.join(""), toolCalls };
 }
 
 export const __test__ = { convertGeminiParts };
+
+function convertGeminiChoice(candidate, position, sourceFormat) {
+  const parts = candidate.content?.parts || [];
+  const order = sourceFormat === FORMATS.OPENAI_RESPONSES || sourceFormat === FORMATS.CLAUDE ? [] : null;
+  const { text, reasoning, toolCalls } = convertGeminiParts(parts, order);
+  const message = { role: ROLE.ASSISTANT };
+  if (order) message[OUTPUT_ORDER] = order;
+  if (text || !toolCalls.length) message.content = text;
+  if (reasoning) message.reasoning_content = reasoning;
+  if (toolCalls.length) message.tool_calls = toolCalls;
+  for (const part of parts) {
+    if (!part.inlineData) continue;
+    const image = normalizeMediaPart(part);
+    if (!image?.image_url) continue;
+    const images = message.images ??= [];
+    image.index = images.length;
+    if (part.thoughtSignature) image.extra_content = { google: { thought_signature: part.thoughtSignature } };
+    images.push(image);
+  }
+  if (candidate.groundingMetadata && text && sourceFormat !== FORMATS.CLAUDE) {
+    const annotations = geminiAnnotations(candidate.groundingMetadata,
+      parts.map(part => part.thought || typeof part.text !== "string" ? "" : part.text));
+    if (annotations.length) message.annotations = annotations;
+  }
+  const terminal = geminiFinishReason(candidate);
+  let reason = terminal ? toOpenAIFinish(terminal, FORMATS.GEMINI) : null;
+  if (reason === OPENAI_FINISH.STOP && toolCalls.length) reason = OPENAI_FINISH.TOOL_CALLS;
+  return { index: candidate.index ?? position, message, finish_reason: reason };
+}
 
 
 /**
@@ -65,6 +106,7 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
     }
     return openAICompletionToClient(responseBody, sourceFormat, customToolNames, googleChatParts);
   }
+  if (isGoogleFormat(targetFormat)) responseBody = normalizeGeminiFrame(responseBody);
   if (isGoogleFormat(sourceFormat) &&
       (responseBody?.candidates || responseBody?.response?.candidates)) {
     return nativeGeminiResponseToClient(responseBody, sourceFormat);
@@ -72,54 +114,26 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
   if (targetFormat === sourceFormat) return responseBody;
   if (targetFormat === FORMATS.OPENAI_RESPONSES && responseBody?.object === "response") {
     if (sourceFormat === FORMATS.CLAUDE) return responsesJsonToClaudeMessage(responseBody);
-    return openAICompletionToClient(openaiResponsesObjectToCompletion(responseBody), sourceFormat, customToolNames);
+    return openAICompletionToClient(openaiResponsesObjectToCompletion(responseBody, sourceFormat), sourceFormat, customToolNames);
   }
   if (targetFormat === FORMATS.OPENAI) return responseBody;
 
   // Gemini / Antigravity
-  if (targetFormat === FORMATS.GEMINI || targetFormat === FORMATS.ANTIGRAVITY || targetFormat === FORMATS.GEMINI_CLI || targetFormat === FORMATS.VERTEX) {
+  if (isGoogleFormat(targetFormat)) {
     const response = responseBody.response || responseBody;
     if (!response?.candidates?.[0]) return responseBody;
-
-    const candidate = response.candidates[0];
-    const content = candidate.content;
-    const usage = geminiUsageMetadata(response) || geminiUsageMetadata(responseBody);
-    const convertedParts = convertGeminiParts(content?.parts);
-    const textContent = convertedParts.text;
-    const reasoningContent = convertedParts.reasoning;
-    const toolCalls = convertedParts.toolCalls;
-
-    const images = [];
-    for (const part of content?.parts || []) {
-      const image = normalizeMediaPart(part);
-      if (image?.image_url) {
-        const signature = extractGeminiThoughtSignature(part);
-        images.push({ ...image, index: images.length,
-          ...(signature ? { extra_content: { google: { thought_signature: signature } } } : {}) });
-      }
-    }
-
-    const message = { role: "assistant" };
-    if (textContent) message.content = textContent;
-    if (reasoningContent) message.reasoning_content = reasoningContent;
-    if (toolCalls.length > 0) message.tool_calls = toolCalls;
-    if (images.length > 0) message.images = images;
-    if (!message.content && !message.tool_calls) message.content = "";
-
-    let finishReason = toOpenAIFinish(geminiFinishReason(candidate), "gemini");
-    if (finishReason === "stop" && toolCalls.length > 0) finishReason = "tool_calls";
-
+    const primary = response.candidates.find(candidate => candidate.index === 0) || response.candidates[0];
+    const usage = toOpenAIUsage(geminiUsageMetadata(response), "gemini");
     const result = {
-      id: `chatcmpl-${response.responseId || response.response_id || Date.now()}`,
+      id: `chatcmpl-${response.responseId || crypto.randomUUID()}`,
       object: "chat.completion",
-      created: Math.floor(new Date(response.createTime || response.create_time || Date.now()).getTime() / 1000),
-      model: response.modelVersion || response.model_version || "gemini",
-      choices: [{ index: 0, message, finish_reason: finishReason }]
+      created: googleCreationTime(response.createTime),
+      model: response.modelVersion || FORMATS.GEMINI,
+      choices: sourceFormat === FORMATS.OPENAI
+        ? response.candidates.map((candidate, index) => convertGeminiChoice(candidate, index, sourceFormat))
+        : [convertGeminiChoice(primary, 0, sourceFormat)],
+      ...(usage ? { usage } : {}),
     };
-
-    if (usage) {
-      result.usage = toOpenAIUsage(usage, "gemini");
-    }
     return openAICompletionToClient(result, sourceFormat, customToolNames);
   }
 
@@ -131,22 +145,29 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
     // OpenAI client without a `choices` array and surface as a UI test error.
     if (responseBody.content && !Array.isArray(responseBody.content)) return responseBody;
 
-    let textContent = "", thinkingContent = "";
-    const toolCalls = [];
+    const textParts = [], thinkingParts = [], toolCalls = [];
+    const order = sourceFormat === FORMATS.OPENAI_RESPONSES ? [] : null;
 
     for (const block of (responseBody.content || [])) {
-      if (block.type === "text") {
+      if (block.type === CLAUDE_BLOCK.TEXT) {
         // Strip markdown code block markers (e.g. kimi wraps JSON in ```json...```)
         const raw = block.text ?? "";
         const text = raw.replace(/^\s*```\s*json\s*\n?/i, "").replace(/\n?\s*```\s*$/i, "");
-        textContent += text;
-      } else if (block.type === "thinking") thinkingContent += block.thinking || "";
-      else if (block.type === "tool_use") {
+        textParts.push(text);
+        recordOutputRun(order, "content", text.length);
+      } else if (block.type === CLAUDE_BLOCK.THINKING && typeof block.thinking === "string") {
+        thinkingParts.push(block.thinking);
+        recordOutputRun(order, "reasoning_content", block.thinking.length);
+      } else if (block.type === CLAUDE_BLOCK.TOOL_USE) {
+        recordOutputRun(order, "tool_calls", 1);
         toolCalls.push({ id: block.id, type: "function", function: { name: block.name, arguments: JSON.stringify(block.input || {}) } });
       }
     }
 
     const message = { role: "assistant" };
+    if (order) message[OUTPUT_ORDER] = order;
+    const textContent = textParts.join("");
+    const thinkingContent = thinkingParts.join("");
     if (textContent) message.content = textContent;
     if (thinkingContent) message.reasoning_content = thinkingContent;
     if (toolCalls.length > 0) message.tool_calls = toolCalls;
@@ -165,6 +186,7 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
     if (responseBody.usage) {
       result.usage = toOpenAIUsage(responseBody.usage, "claude");
     }
+    if (sourceFormat === FORMATS.OPENAI_RESPONSES) result[CLAUDE_REFUSAL_ERROR] = claudeRefusalError(responseBody);
     return openAICompletionToClient(result, sourceFormat, customToolNames);
   }
 
@@ -181,25 +203,26 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
   const contentType = (providerResponse.headers.get("content-type") || "").toLowerCase();
   let responseBody;
   let googleChatParts = null;
-  let errorAccountingUsage;
-  let aggregatedClaudeAccessFailure;
+  let accountingUsage;
+  let aggregatedFailure;
   const requestedChoices = forwardedChatChoices(sourceFormat, targetFormat, body, finalBody || translatedBody || body);
 
-  if (contentType.includes("text/event-stream") || (targetFormat === FORMATS.OLLAMA && contentType.includes("application/x-ndjson"))) {
+  const ndjson = isCodeBuddyNDJSON(provider, targetFormat, contentType);
+  if (ndjson || contentType.includes("text/event-stream") || (targetFormat === FORMATS.OLLAMA && contentType.includes("application/x-ndjson"))) {
     const onAbort = snapshot => acceptUsageRecord({ provider, model, tokens: extractUsageFromResponse(snapshot), connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp, endpoint: clientRawRequest?.endpoint, status: "aborted", silent: true, serviceTier: getServiceTierAccounting(provider, serviceTier || { requestedServiceTier: body?.service_tier }, snapshot) });
     try {
       if (targetFormat === FORMATS.OPENAI_RESPONSES) {
         responseBody = await convertResponsesStreamToJson(providerResponse.body, { signal, onAbort, onActivity });
       } else {
         const aggregationState = createSSEAggregationState(targetFormat, sourceFormat, model, requestedChoices);
-        const parsed = await convertSSEToOpenAIResponse(providerResponse.body, model, targetFormat, aggregationState, { signal, onAbort, onActivity, provider });
+        const parsed = await convertSSEToOpenAIResponse(providerResponse.body, model, targetFormat, aggregationState, { signal, onAbort, onActivity, provider, ndjson });
         if (!parsed) {
           appendLog({ status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}` });
           return createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Invalid SSE response for non-streaming request");
         }
         responseBody = parsed.error ? parsed : aggregationState.nativeResponse || parsed;
-        errorAccountingUsage = aggregationState.errorAccountingUsage;
-        aggregatedClaudeAccessFailure = aggregationState.claudeAccessFailure;
+        accountingUsage = aggregationState.accountingUsage;
+        aggregatedFailure = aggregationState.aggregationFailure;
         googleChatParts = aggregationState.googleChatParts;
       }
     } catch (error) {
@@ -208,38 +231,101 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
     }
   } else {
     try {
-      responseBody = await providerResponse.json();
+      const text = createUtf8Text(16 * 1024, Number(providerResponse.headers.get("content-length")));
+      for await (const chunk of mediaBodyChunks(providerResponse, {
+        signal, maxBytes: UPSTREAM_JSON_MAX_BYTES, timeoutMs: UPSTREAM_JSON_TIMEOUT_MS,
+      })) text.append(chunk);
+      signal?.throwIfAborted();
+      if (!completeErrorFraming(providerResponse, text.bytes)) throw new Error("Incomplete upstream JSON");
+      responseBody = JSON.parse(text.finish());
+      if (!responseBody || typeof responseBody !== "object" || (Array.isArray(responseBody) && !isGoogleFormat(targetFormat))) {
+        throw new Error("Invalid upstream response envelope");
+      }
     } catch (err) {
-      appendLog({ status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}` });
-      console.error(`[ChatCore] Failed to parse JSON from ${provider}:`, err.message);
-      return createErrorResult(HTTP_STATUS.BAD_GATEWAY, `Invalid JSON response from ${provider}`);
+      if (signal?.aborted) return createErrorResult(499, "Client closed request");
+      const timeout = err?.code === "media_body_timeout";
+      const status = timeout ? HTTP_STATUS.GATEWAY_TIMEOUT : HTTP_STATUS.BAD_GATEWAY;
+      appendLog({ status: `FAILED ${status}` });
+      // Headers already indicated acceptance. Corrupt output is not proof
+      // that generation did not run and parser errors may contain private text.
+      return createErrorResult(status, timeout ? "Upstream JSON response timed out" : "Invalid or incomplete upstream JSON response",
+        null, { noReplay: true, code: timeout ? "upstream_body_timeout" : "invalid_upstream_response" });
+    }
+    if (targetFormat === FORMATS.OPENAI && isCodeBuddy(provider)) responseBody = normalizeCodeBuddyFrame(responseBody);
+    const batch = isGoogleFormat(targetFormat) && googleResponseBatch(responseBody);
+    if (batch) {
+      const aggregationState = createSSEAggregationState(targetFormat, sourceFormat, model);
+      const parsed = aggregateGoogleBatch(batch, model, aggregationState, provider);
+      responseBody = parsed?.error ? parsed : aggregationState.nativeResponse || parsed;
+      accountingUsage = aggregationState.accountingUsage;
+      aggregatedFailure = aggregationState.aggregationFailure;
     }
   }
+  if (isGoogleFormat(targetFormat)) responseBody = normalizeGeminiFrame(responseBody);
   if (!isGoogleFormat(sourceFormat) && Array.isArray(responseBody?.choices)) {
     for (const choice of responseBody.choices) normalizeTypedContent(choice?.message);
   }
 
   reqLogger.logProviderResponse(providerResponse.status, providerResponse.statusText, providerResponse.headers, responseBody);
-  // Keep incurred tokens on failures as well as successful completions.
-  const usage = errorAccountingUsage || extractUsageFromResponse(responseBody);
+  const refusal = targetFormat === FORMATS.OPENAI_RESPONSES && normalizeResponsesRefusal(responseBody);
+  // A bare failed Responses object is the JSON equivalent of the SSE
+  // response.failed event, even when the provider omitted the error object.
+  const outcome = responseBody?.object === "response" && responseBody.status === "failed"
+    ? { response: responseBody } : responseBody;
+  const failure = aggregatedFailure || (!refusal && extractResponseError(outcome, provider))
+    || (isGoogleFormat(targetFormat) && geminiGenerationFailure(responseBody, provider))
+    || (targetFormat === FORMATS.OLLAMA && ollamaJsonFailure(responseBody))
+    || unsupportedResponseMedia(targetFormat, sourceFormat, responseBody);
+  // The Google RPC decoder can also recover counts inside a data envelope.
+  const usage = accountingUsage || extractUsageFromResponse(responseBody)
+    || (failure?.googleRpc ? canonicalizeUsage(failure.usage) : null);
   const tierAccounting = getServiceTierAccounting(provider, serviceTier || { requestedServiceTier: body?.service_tier }, responseBody);
   const persist = async (status, result) => {
     try {
       await acceptUsageRecord({ provider, model, tokens: usage, connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp, endpoint: clientRawRequest?.endpoint, status, silent: true, serviceTier: tierAccounting });
-      return result;
     } catch (error) {
-      return createErrorResult(503, error.message, null, { code: error.code });
+      result = createErrorResult(503, error.message, null, { code: error.code });
     }
+    if (!result) return;
+    return recordBufferedFailure({ provider, model, connectionId, serviceTier: tierAccounting }, result, usage, requestStartTime, clientRawRequest?.endpoint);
   };
-  const failure = extractResponseError(responseBody, provider) || unsupportedResponseMedia(targetFormat, sourceFormat, responseBody);
   if (failure) {
     appendLog({ tokens: usage, status: `FAILED ${failure.status}` });
-    const claudeAccessFailure = aggregatedClaudeAccessFailure ?? failure.claudeAccessFailure;
-    return persist("error", claudeAccessFailure ? createClaudeAccessError(claudeAccessFailure)
-      : createErrorResult(failure.status, failure.error.message || "Upstream response failed", null, failure.error));
+    return persist("error", failure.claudeAccessFailure ? createClaudeAccessError(failure.claudeAccessFailure)
+      : createErrorResult(failure.status, failure.error.message || "Upstream response failed", failure.resetsAtMs,
+        bufferedFailureDiagnostics(failure, usage)));
   }
-  if (requestedChoices && !contentType.includes("text/event-stream")) {
-    const returnedChoices = Array.isArray(responseBody?.choices) ? responseBody.choices.length : 0;
+  if (isGoogleFormat(targetFormat) && !Array.isArray(responseBody?.choices)) {
+    const native = responseBody?.response || responseBody;
+    const candidates = native?.candidates;
+    if (!Array.isArray(candidates) || !candidates.length || candidates.some(candidate => !geminiFinishReason(candidate))) {
+      appendLog({ tokens: usage, status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}` });
+      return persist("error", createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Upstream generation ended without a terminal candidate.",
+        null, bufferedFailureDiagnostics({ error: { code: "stream_disconnected" } }, usage)));
+    }
+    try {
+      for (const [index, candidate] of candidates.entries()) {
+        const complete = assembleGeminiCalls(candidate, {});
+        if (candidate !== complete) candidates[index] = complete;
+      }
+    } catch (error) {
+      if (error.code !== "malformed_function_call") throw error;
+      const failure = malformedGeminiCallFailure();
+      appendLog({ tokens: usage, status: `FAILED ${failure.status}` });
+      return persist("error", createErrorResult(failure.status, failure.error.message, null,
+        bufferedFailureDiagnostics(failure, usage)));
+    }
+  }
+  if (requestedChoices && !ndjson && !contentType.includes("text/event-stream")) {
+    // A repeated choice or an extra high index cannot satisfy a missing seat.
+    const returned = new Set();
+    if (Array.isArray(responseBody?.choices)) {
+      for (const [position, choice] of responseBody.choices.entries()) {
+        const index = choice?.index ?? position;
+        if (choice?.message && Number.isSafeInteger(index) && index >= 0 && index < requestedChoices) returned.add(index);
+      }
+    }
+    const returnedChoices = returned.size;
     if (returnedChoices < requestedChoices) {
       appendLog({ tokens: usage, status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}` });
       return persist("error", createErrorResult(HTTP_STATUS.BAD_GATEWAY, `Upstream returned ${returnedChoices} of ${requestedChoices} requested choices.`, null,
@@ -264,17 +350,6 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
   const budgetError = outputBudgetError(responseBody, sourceFormat, body, googleChatParts);
   if (budgetError) {
     appendLog({ tokens: usage, status: `FAILED ${HTTP_STATUS.BAD_REQUEST}` });
-    const totalLatency = Date.now() - requestStartTime;
-    saveRequestDetail(buildRequestDetail({
-      provider, model, connectionId, serviceTier: tierAccounting,
-      latency: { ttft: totalLatency, total: totalLatency },
-      tokens: usage,
-      request: extractRequestConfig(body, stream),
-      providerRequest: finalBody || translatedBody || null,
-      providerResponse: responseBody,
-      response: { error: { code: "output_budget_exhausted", message: budgetError.error } },
-      pxpipe, status: "failed"
-    }, { endpoint: clientRawRequest?.endpoint || null })).catch(() => {});
     return persist("error", budgetError);
   }
 
@@ -284,6 +359,27 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
     return persist("error", emptyError);
   }
 
+  // Complete destination serialization before accepting success. Malformed
+  // arguments cannot be repaired by substituting an executable empty object.
+  responseBody = decloakToolNames(responseBody, toolNameMap);
+  responseBody = decloakOpenAIChunk(responseBody, toolNameMap);
+  customToolNames = restoredCustomNames(customToolNames, toolNameMap);
+  for (const choice of responseBody?.choices || []) {
+    const reasoning = extractReasoningText(choice?.message);
+    if (reasoning) choice.message.reasoning_content = reasoning;
+  }
+  let translatedResponse;
+  try {
+    translatedResponse = needsTranslation(targetFormat, sourceFormat) || Array.isArray(responseBody?.choices) || isGoogleFormat(sourceFormat)
+      ? translateNonStreamingResponse(responseBody, targetFormat, sourceFormat, customToolNames, googleChatParts)
+      : responseBody;
+  } catch (error) {
+    if (error.code !== "malformed_function_call") throw error;
+    const failure = malformedGeminiCallFailure();
+    appendLog({ tokens: usage, status: `FAILED ${failure.status}` });
+    return persist("error", createErrorResult(failure.status, failure.error.message, null,
+      bufferedFailureDiagnostics(failure, usage)));
+  }
   const schemaFailure = sourceFormat === FORMATS.OPENAI_RESPONSES &&
     responsesSchemaError(rawChoice?.finish_reason ?? responseBody.stop_reason);
   const accountingError = await persist(schemaFailure ? "error" : "ok");
@@ -297,21 +393,9 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
       });
   }
 
-  // Decloak tool_use names once on raw body, before any translation (INPUT side)
-  responseBody = decloakToolNames(responseBody, toolNameMap);
-  responseBody = decloakOpenAIChunk(responseBody, toolNameMap);
-  customToolNames = restoredCustomNames(customToolNames, toolNameMap);
-  for (const choice of responseBody?.choices || []) {
-    const reasoning = extractReasoningText(choice?.message);
-    if (reasoning) choice.message.reasoning_content = reasoning;
-  }
-
   appendLog({ tokens: usage, status: schemaFailure ? "FAILED schema_enforcement_failed" : "200 OK" });
   if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
 
-  let translatedResponse = needsTranslation(targetFormat, sourceFormat) || Array.isArray(responseBody?.choices)
-    ? translateNonStreamingResponse(responseBody, targetFormat, sourceFormat, customToolNames, googleChatParts)
-    : responseBody;
   const isClaudeMessageResponse = sourceFormat === FORMATS.CLAUDE && translatedResponse?.type === "message";
   // Responses-format translation produces a `object:"response"` body with no
   // `choices`; skip the Chat-Completions-specific post-processing below for it.
@@ -344,7 +428,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
   saveRequestDetail(buildRequestDetail({
     provider, model, connectionId, serviceTier: tierAccounting,
     latency: { ttft: totalLatency, total: totalLatency },
-    tokens: usage || { prompt_tokens: 0, completion_tokens: 0 },
+    tokens: usage,
     request: extractRequestConfig(body, stream),
     providerRequest: finalBody || translatedBody || null,
     providerResponse: responseBody || null,

@@ -7,6 +7,8 @@
 // JSON responses: never for binary payloads or SSE streams, whose bytes
 // would be corrupted by padding.
 
+import { buildErrorBody } from "open-sse/utils/error.js";
+
 const DEFAULT_HEADERS_DELAY_MS = 15_000;
 const DEFAULT_KEEPALIVE_INTERVAL_MS = 20_000;
 const encoder = new TextEncoder();
@@ -15,6 +17,7 @@ const SPACE = encoder.encode(" ");
 export async function withMediaKeepalive(pending, {
   headersDelayMs = DEFAULT_HEADERS_DELAY_MS,
   intervalMs = DEFAULT_KEEPALIVE_INTERVAL_MS,
+  onCancel,
 } = {}) {
   const pendingPromise = Promise.resolve(pending);
   let timer;
@@ -31,12 +34,29 @@ export async function withMediaKeepalive(pending, {
     return raced.value;
   }
 
-  const resultPromise = pendingPromise.then(
-    async (response) => ({ ok: true, text: await response.text().catch(() => "") }),
-    (error) => ({ ok: false, error }),
-  );
   let interval = null;
   let cancelled = false;
+  // The 200 headers are already committed. Carry a late HTTP failure's real
+  // status in its error envelope, not in untrusted exception text.
+  const resultPromise = pendingPromise.then(async response => {
+    if (cancelled) {
+      void response.body?.cancel().catch(() => {});
+      return null;
+    }
+    if (!response.ok) {
+      const { error } = await response.json();
+      const body = buildErrorBody(response.status, error?.message, error);
+      body.error.status = response.status;
+      return encoder.encode(JSON.stringify(body));
+    }
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (!bytes.length) throw new Error("Empty media response");
+    return bytes;
+  }).catch(() => {
+    const body = buildErrorBody(502, "Upstream media generation failed", { code: "upstream_unavailable" });
+    body.error.status = 502;
+    return encoder.encode(JSON.stringify(body));
+  });
   const stop = () => {
     cancelled = true;
     if (interval) clearInterval(interval);
@@ -50,22 +70,20 @@ export async function withMediaKeepalive(pending, {
       };
       enqueueSpace();
       interval = setInterval(enqueueSpace, intervalMs);
-      resultPromise.then(({ ok, text, error }) => {
+      resultPromise.then(bytes => {
         if (interval) clearInterval(interval);
         interval = null;
         if (cancelled) return;
         try {
-          controller.enqueue(encoder.encode(ok
-            ? text
-            : JSON.stringify({ error: { message: error?.message || "Upstream media generation failed", type: "server_error", code: "upstream_unavailable" } })));
+          controller.enqueue(bytes);
           controller.close();
         } catch { /* client already gone */ }
       });
     },
-    cancel() { stop(); },
+    cancel(reason) { stop(); onCancel?.(reason); },
   });
   return new Response(body, {
     status: 200,
-    headers: { "Content-Type": "application/json", "X-Accel-Buffering": "no" },
+    headers: { "Content-Type": "application/json", "X-Accel-Buffering": "no", "x-should-retry": "false" },
   });
 }

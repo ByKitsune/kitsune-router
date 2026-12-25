@@ -1,39 +1,53 @@
-/**
- * Regression test for #4232
- *
- * codebuddy-intl was missing from OAUTH_TEST_CONFIG. The test route handler
- * returned {"valid":false,"error":"Provider test not supported"} for every
- * codebuddy-intl account, regardless of token validity.
- *
- * Fix: add "codebuddy-intl": { tokenExists: true } alongside "codebuddy-cn".
- * Both providers use the same JWT token structure (eyJ…, ~1-year expiry,
- * access + refresh token pair) so the same test strategy applies.
- */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { describe, it, expect } from "vitest";
-import fs from "fs";
-import { fileURLToPath } from "node:url";
+const io = vi.hoisted(() => ({ lookup: vi.fn(), update: vi.fn(), fetch: vi.fn() }));
+vi.mock("@/lib/localDb", () => ({ getProviderConnectionById: io.lookup, updateProviderConnection: io.update }));
+vi.mock("@/lib/network/connectionProxy", () => ({ resolveConnectionProxyConfig: async () => ({}) }));
+vi.mock("open-sse/utils/proxyFetch.js", () => ({ getEnvProxyUrl: () => null, proxyAwareFetch: vi.fn() }));
+vi.mock("@/shared/utils/ssrfGuard.js", () => ({ fetchPublic: io.fetch }));
+vi.mock("@/dashboardGuard", () => ({ hasValidCliToken: async () => true }));
 
-// Read the source file and verify the config entry is present.
-// testUtils.js is a Next.js server file so we inspect the source text
-// rather than importing it (avoids next/server bootstrap requirements).
+import { POST } from "@/app/api/providers/[id]/test/route.js";
 
-const testUtilsPath = fileURLToPath(
-  new URL("../../src/app/api/providers/[id]/test/testUtils.js", import.meta.url)
-);
-const src = fs.readFileSync(testUtilsPath, "utf-8");
+const request = async () => (await POST(new Request("http://local.test", { method: "POST" }), { params: { id: "row" } })).json();
+beforeEach(() => vi.resetAllMocks());
+afterEach(() => vi.unstubAllGlobals());
 
-describe("OAUTH_TEST_CONFIG — codebuddy-intl (#4232)", () => {
-  it('contains "codebuddy-intl" entry', () => {
-    expect(src).toContain('"codebuddy-intl"');
+describe.each([ ["codebuddy-intl", "www.codebuddy.ai"], ["codebuddy-cn", "copilot.tencent.com"] ])("%s saved account verification (#4232)", (provider, host) => {
+  beforeEach(() => {
+    io.lookup.mockResolvedValue({ id: "row", provider, authType: "oauth", accessToken: "fixture-bearer" });
   });
 
-  it('"codebuddy-intl" has tokenExists: true', () => {
-    // Match the specific entry: "codebuddy-intl": { tokenExists: true }
-    expect(src).toMatch(/"codebuddy-intl"\s*:\s*\{\s*tokenExists\s*:\s*true\s*\}/);
+  it("requires an authenticated account resource response, even with zero packages", async () => {
+    io.fetch.mockResolvedValue(Response.json({ code: 0, data: { Response: { Data: { Accounts: [] } } } }));
+    expect(await request()).toMatchObject({ valid: true, refreshed: false });
+    expect(io.fetch).toHaveBeenCalledOnce();
+    const [url, init, policy] = io.fetch.mock.calls[0];
+    expect(url).toBe(`https://${host}/v2/billing/meter/get-user-resource`);
+    expect(init).toMatchObject({ method: "POST", body: "{}", redirect: "error", headers: { Authorization: "Bearer fixture-bearer" } });
+    expect(policy).toEqual({ maxRedirects: 0 });
   });
 
-  it('"codebuddy-cn" still has tokenExists: true (regression guard)', () => {
-    expect(src).toMatch(/"codebuddy-cn"\s*:\s*\{\s*tokenExists\s*:\s*true\s*\}/);
+  it("uses the configuration read, not personal billing or chat, for a WorkBuddy key (#5342)", async () => {
+    const apiKey = "ck_synthetic-account";
+    io.lookup.mockResolvedValue({ id: "row", provider, authType: "apikey", apiKey });
+    io.fetch.mockResolvedValueOnce(Response.json({ code: 0, data: { models: [] } }));
+    expect(await request()).toMatchObject({ valid: true, refreshed: false });
+    expect(io.fetch).toHaveBeenCalledOnce();
+    const [url, init] = io.fetch.mock.calls[0];
+    expect(url).toBe(`https://${host}/v3/config`);
+    expect(init).toMatchObject({ method: "GET", headers: { Authorization: `Bearer ${apiKey}`, "X-API-Key": apiKey } });
+    expect(init.body).toBeUndefined();
+  });
+
+  it.each([200, 401, 403, 429, 503])("does not validate token presence when the resource lookup fails (%i)", async status => {
+    io.fetch.mockResolvedValue(Response.json({ code: 5, msg: "private provider detail" }, { status }));
+    const result = await request();
+    expect(result.valid).toBe(false);
+    expect(JSON.stringify(result)).not.toMatch(/fixture-bearer|private provider detail|not supported/i);
+    if ([401, 403].includes(status)) {
+      expect(result.statusCode).toBe(status);
+      expect(io.update.mock.calls[0][1]).toMatchObject({ testStatus: "error", errorCode: status });
+    } else expect(io.update).not.toHaveBeenCalled();
   });
 });

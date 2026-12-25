@@ -2,15 +2,18 @@
 // Fail-open everywhere: tick errors and per-connection failures never kill the interval.
 
 import * as log from "../utils/logger.js";
-import { getRefreshLeadMs } from "open-sse/services/tokenRefresh.js";
-import { getCredentialExpiryMs } from "open-sse/services/oauthCredentialManager.js";
-import { savedClaudeAccessRestriction } from "open-sse/services/claudeAccountPolicy.js";
+import { shouldRefreshCredentials } from "open-sse/services/oauthCredentialManager.js";
+import { validToken } from "open-sse/services/tokenRefresh/grant.js";
+import { safeRefreshErrorType } from "open-sse/utils/oauthDiagnostics.js";
 import { isShuttingDown } from "../../lib/shutdownLifecycle.js";
 
 /** Refresh when expiry is within 30 minutes (or the provider on-request lead, whichever larger). */
 export const BACKGROUND_REFRESH_LEAD_MS = 30 * 60 * 1000;
 const DEFAULT_INTERVAL_MS = 5 * 60 * 1000;
 const INITIAL_DELAY_MS = 10 * 1000;
+// Reserve transport and grant capacity for interactive callers even when a
+// large batch of idle connections expires together.
+const REFRESH_CONCURRENCY = 4;
 
 let started = false;
 let intervalHandle = null;
@@ -41,8 +44,8 @@ function isNonServerRuntime() {
 }
 
 /**
- * Pure selection: OAuth connections with a refreshToken whose access token
- * expires within max(provider on-request lead, BACKGROUND_REFRESH_LEAD_MS).
+ * Apply the request path's expiry, age and provider-policy rules with a
+ * longer minimum lead for scheduled renewals.
  *
  * @param {Array<object>} connections
  * @param {number} [nowMs]
@@ -53,24 +56,8 @@ export function selectConnectionsNeedingRefresh(connections, nowMs = Date.now())
 
   const out = [];
   for (const conn of connections) {
-    if (!conn || savedClaudeAccessRestriction(conn)) continue;
-
-    const authType = String(conn.authType || "").toLowerCase().replace(/_/g, "");
-    if (authType !== "oauth") continue;
-    if (!conn.refreshToken) continue;
-
-    const expiresAtMs = getCredentialExpiryMs(conn);
-    if (expiresAtMs === null) continue;
-
-    const providerLead = getRefreshLeadMs(conn.provider);
-    const leadMs = Math.max(
-      Number.isFinite(providerLead) ? providerLead : 0,
-      BACKGROUND_REFRESH_LEAD_MS
-    );
-
-    if (expiresAtMs - nowMs < leadMs) {
-      out.push(conn);
-    }
+    if (!conn?.provider || !validToken(conn.refreshToken) || !/^o_?auth$/i.test(conn.authType)) continue;
+    if (shouldRefreshCredentials(conn.provider, conn, nowMs, BACKGROUND_REFRESH_LEAD_MS)) out.push(conn);
   }
   return out;
 }
@@ -79,17 +66,19 @@ function isDraining() {
   return draining || isShuttingDown();
 }
 
-async function loadActiveConnections() {
+async function loadActiveConnections(selection) {
   // Dynamic import avoids circular load with db / app graph at module eval time.
   const { getProviderConnections } = await import("../../lib/db/repos/connectionsRepo.js");
   if (isDraining()) return [];
-  return getProviderConnections({ isActive: true });
+  return getProviderConnections({ isActive: true }, selection);
 }
 
-async function refreshOne(connection, signal) {
+async function refreshOne(connection, signal, selection) {
   const { checkAndRefreshToken } = await import("./tokenRefresh.js");
   if (isDraining()) return;
-  return checkAndRefreshToken(connection.provider, connection, { force: true, signal });
+  return checkAndRefreshToken(connection.provider, connection, {
+    backgroundLeadMs: BACKGROUND_REFRESH_LEAD_MS, importRevision: selection.importRevision, signal,
+  });
 }
 
 /**
@@ -112,7 +101,8 @@ async function runTick(deps, signal) {
     const load = deps.loadConnections || loadActiveConnections;
     const refresh = deps.refreshConnection || refreshOne;
 
-    const connections = await load();
+    const selection = {};
+    const connections = await load(selection);
     if (isDraining()) return;
     signal.throwIfAborted();
     const due = selectConnectionsNeedingRefresh(connections, Date.now());
@@ -124,33 +114,29 @@ async function runTick(deps, signal) {
       return;
     }
 
-    log.info("BG_TOKEN_REFRESH", "Refreshing due OAuth connections", {
-      due: due.length,
-      ids: due.map((c) => c.id).filter(Boolean),
-    });
+    log.info("BG_TOKEN_REFRESH", "Refreshing due OAuth connections", { due: due.length });
 
-    await Promise.allSettled(
-      due.map(async (conn) => {
+    let next = 0;
+    async function worker() {
+      while (!isDraining() && next < due.length) {
+        signal.throwIfAborted();
+        const conn = due[next++];
         try {
-          if (isDraining()) return;
-          signal.throwIfAborted();
-          await refresh(conn, signal);
-          log.info("BG_TOKEN_REFRESH", "Connection refresh finished", {
+          await refresh(conn, signal, selection);
+        } catch (err) {
+          if (err?.code === "STALE_CONNECTION_WRITE") continue;
+          log.warn("BG_TOKEN_REFRESH", "Connection refresh failed (swallowed)", {
             id: conn.id,
             provider: conn.provider,
-          });
-        } catch (err) {
-          log.warn("BG_TOKEN_REFRESH", "Connection refresh failed (swallowed)", {
-            id: conn?.id,
-            provider: conn?.provider,
-            error: err?.message ?? String(err),
+            error: safeRefreshErrorType(err),
           });
         }
-      })
-    );
+      }
+    }
+    await Promise.allSettled(Array.from({ length: Math.min(due.length, REFRESH_CONCURRENCY) }, worker));
   } catch (err) {
     log.warn("BG_TOKEN_REFRESH", "Tick failed (swallowed)", {
-      error: err?.message ?? String(err),
+      error: safeRefreshErrorType(err),
     });
   } finally {
     tickRunning = false;
@@ -174,12 +160,14 @@ export function startBackgroundTokenRefresh({ intervalMs } = {}) {
   }
 
   started = true;
-  const period = Number.isFinite(intervalMs) && intervalMs > 0 ? intervalMs : DEFAULT_INTERVAL_MS;
+  // Out-of-range timers otherwise collapse to a one-millisecond hot loop.
+  const period = Number.isSafeInteger(intervalMs) && intervalMs > 0 && intervalMs <= 2_147_483_647
+    ? intervalMs : DEFAULT_INTERVAL_MS;
 
   const safeTick = () => {
     runBackgroundTokenRefreshTick().catch((err) => {
       log.warn("BG_TOKEN_REFRESH", "Unhandled tick rejection (swallowed)", {
-        error: err?.message ?? String(err),
+        error: safeRefreshErrorType(err),
       });
     });
   };

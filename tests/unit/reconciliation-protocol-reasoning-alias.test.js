@@ -106,7 +106,7 @@ describe("Chat readable reasoning alias reconciliation (#4870/#4881)", () => {
     ], tools: [{ type: "function", function: { name: "read", parameters: { type: "object", properties: {} } } }] };
     const before = structuredClone(request);
     const result = await handleChatCore({ body: { ...request, stream: false }, modelInfo: { provider: "openai-compatible-alias-fixture", model: "gpt-4o" },
-      sourceFormatOverride: FORMATS.OPENAI, credentials: { apiKey: "synthetic-alias-fixture" }, log: { debug() {}, info() {}, warn() {} } });
+      sourceFormatOverride: FORMATS.OPENAI, credentials: { apiKey: "synthetic-alias-fixture", providerSpecificData: { baseUrl: "https://alias.invalid/v1" } }, log: { debug() {}, info() {}, warn() {} } });
     expect(result.success).toBe(true);
     await result.response.text();
     const wire = transport.requests.at(-1);

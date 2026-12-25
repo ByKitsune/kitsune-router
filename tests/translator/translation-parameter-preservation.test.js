@@ -136,14 +136,17 @@ describe("a tool error survives the claude → openai hop", () => {
     model: "gpt-6-luna",
     messages: [
       { role: "user", content: "read the file" },
-      { role: "assistant", content: [{ type: "tool_use", id: "tu_1", name: "read", input: {} }] },
-      {
-        role: "user",
-        content: [
-          { type: "tool_result", tool_use_id: "tu_1", is_error: true, content: [{ type: "text", text: "ENOENT: no such file" }] },
-          { type: "tool_result", tool_use_id: "tu_2", content: [{ type: "text", text: "file contents ok" }] },
-        ],
-      },
+      { role: "assistant", content: [
+        { type: "tool_use", id: "tu_1", name: "read", input: { file: "missing" } },
+        { type: "tool_use", id: "tu_2", name: "read", input: { file: "present" } },
+      ] },
+      { role: "user", content: [
+        { type: "tool_result", tool_use_id: "tu_1", is_error: true, content: [{ type: "text", text: "ENOENT: no such file" }] },
+      ] },
+      { role: "system", content: "Continue after both reads." },
+      { role: "user", content: [
+        { type: "tool_result", tool_use_id: "tu_2", content: [{ type: "text", text: "file contents ok" }] },
+      ] },
     ],
     max_tokens: 100,
   };
@@ -171,7 +174,7 @@ describe("a tool error survives the claude → openai hop", () => {
       ...body,
       messages: [
         body.messages[0],
-        body.messages[1],
+        { role: "assistant", content: [body.messages[1].content[0]] },
         { role: "user", content: [{ type: "tool_result", tool_use_id: "tu_1", is_error: false, content: [{ type: "text", text: "fine" }] }] },
       ],
     };

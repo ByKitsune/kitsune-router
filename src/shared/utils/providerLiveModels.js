@@ -10,13 +10,18 @@
 
 import REGISTRY from "open-sse/providers/registry/index.js";
 import { publisherModelKind, publisherRetirementDate } from "open-sse/providers/models/publisherCatalog.js";
-import { inferModelKind, modelKind } from "open-sse/providers/models/schema.js";
+import { inferModelKind, modelKind, MODEL_DEFAULTS } from "open-sse/providers/models/schema.js";
+import { EFFORT_LEVELS } from "open-sse/translator/concerns/thinking.js";
 import { proxyAwareFetch } from "open-sse/utils/proxyFetch.js";
-import { getAccountRoutingPolicy, hasAccountProxyPolicy } from "open-sse/utils/accountTransport.js";
-import { waitForRefresh } from "open-sse/services/tokenRefresh/dedup.js";
+import { getRefreshProxyKey, waitForRefresh } from "open-sse/services/tokenRefresh/dedup.js";
+import { googleOAuthProfile } from "open-sse/config/googleOAuth.js";
+import {
+  catalogAllowed, catalogDenial, catalogIdentity, catalogProvider, inspectCatalogPage, inspectCatalogResponse,
+} from "open-sse/services/catalogAccess.js";
+import { retryAfterDateMs } from "open-sse/services/accountFallback.js";
 import { createHash } from "node:crypto";
 import { getDbImportGeneration } from "@/lib/db/helpers/importGeneration.js";
-import { readModelCatalogResponse } from "open-sse/utils/modelCatalog.js";
+import { readCatalogPage } from "./catalogRequest.js";
 import { KITSUNE_API_USER_AGENT, PUBLIC_API_ORIGINS } from "open-sse/config/clientVersions.js";
 import {
   MODEL_CATALOG_CACHE_TTL_MS as CACHE_TTL_MS,
@@ -28,7 +33,35 @@ import {
   MODEL_CATALOG_MAX_CACHE_BYTES as MAX_CACHE_BYTES,
 } from "open-sse/config/modelCatalog.js";
 
+// Native lists may contain thousands of models. Preserve the registry's first
+// match for a repeated ID, without scanning every provider and row per result.
+const providers = new Map(REGISTRY.map(entry => [entry.id, entry]));
+const registeredModels = new Map();
+function registeredModel(providerId, id) {
+  let index = registeredModels.get(providerId);
+  if (!index) {
+    const entry = providers.get(providerId);
+    if (!entry) return;
+    index = new Map();
+    for (const row of entry.models || []) if (!index.has(row.id)) index.set(row.id, row);
+    registeredModels.set(providerId, index);
+  }
+  return index.get(id);
+}
+
+// Legacy and compatible dashboard adapters pass through the native row. Only
+// correct a display estimate with an explicit limit from this same listing.
+export function withListedContext(providerId, model) {
+  const context = listedContext(providerId, model);
+  if (!context) return model;
+  return {
+    ...model, contextLength: context, context_length: context,
+    ...(model.contextLengthEstimated === true ? { contextLengthEstimated: false } : {}),
+  };
+}
+
 export function normalizeLiveModel(providerId, model, native = model) {
+  if (native === model) model = withListedContext(providerId, model);
   // Native Models APIs use type:"model" / type:"base" as object discriminators,
   // not as a gateway service kind. Keeping it would hide new native IDs from
   // the LLM catalog even after a successful authenticated discovery.
@@ -39,8 +72,7 @@ export function normalizeLiveModel(providerId, model, native = model) {
   const publishedKind = publisherModelKind(providerId, native);
   if (publishedKind === null) return null;
   const retirementDate = publisherRetirementDate(providerId, native);
-  const entry = REGISTRY.find((r) => r.id === providerId);
-  const registered = entry?.models?.find((m) => m.id === model.id);
+  const registered = registeredModel(providerId, model.id);
   const kind = registered ? modelKind(registered) : (publishedKind || model.kind || model.type || inferModelKind(model));
   return { ...model, ...(kind ? { kind } : {}), ...(retirementDate ? { deprecated: true, deprecationDate: retirementDate } : {}) };
 }
@@ -54,22 +86,40 @@ const state = globalThis[Symbol.for("kitsunerouter.providerLiveModels.v1")] ||= 
 };
 const { cache, pending } = state;
 
-function cacheKey(providerId, apiKey, authProfile) {
-  const credential = createHash("sha256").update(String(apiKey)).digest("hex");
-  return JSON.stringify([providerId, authProfile, credential]);
+function credentialScope(providerId, apiKey) {
+  return createHash("sha256").update(JSON.stringify([providerId, apiKey])).digest("hex") + ":";
+}
+
+// Mirror proxyFetch's aliases, including relay credentials, strictness and
+// exclusions. A missing pool must never hit a direct or working-pool snapshot.
+function routeScope(options) {
+  const enabled = options?.enabled === true || options?.connectionProxyEnabled === true;
+  const proxyPoolId = String(options?.proxyPoolId ?? options?.connectionProxyPoolId ?? "").trim();
+  const vercelRelayUrl = String(options?.vercelRelayUrl ?? "").trim();
+  const explicit = enabled || vercelRelayUrl || (proxyPoolId && proxyPoolId !== "__none__");
+  const url = explicit ? options.url ?? options.connectionProxyUrl
+    : process.env.HTTPS_PROXY || process.env.https_proxy || process.env.ALL_PROXY || process.env.all_proxy;
+  if (!explicit && !url && !options?.strictProxy) return "";
+  const noProxy = explicit ? options.noProxy ?? options.connectionNoProxy : process.env.NO_PROXY || process.env.no_proxy;
+  return getRefreshProxyKey({
+    enabled, proxyPoolId, vercelRelayUrl, strictProxy: options?.strictProxy, url: String(url ?? ""), noProxy: String(noProxy ?? ""),
+  });
 }
 
 function invalidatePending(key) {
   const group = pending.get(key);
   if (!group) return;
   pending.delete(key);
-  for (const operation of group.running) operation.controller.abort();
+  for (const operation of group.running) {
+    operation.invalidated = true;
+    operation.controller.abort();
+  }
 }
 
 export function invalidateApiKeyCatalog(providerId, apiKey) {
-  const key = cacheKey(providerId, apiKey);
-  removeCachedCatalog(key);
-  invalidatePending(key);
+  const scope = credentialScope(catalogProvider(providerId), apiKey);
+  for (const key of cache.keys()) if (key.startsWith(scope)) removeCachedCatalog(key);
+  for (const key of [...pending.keys()]) if (key.startsWith(scope)) invalidatePending(key);
 }
 
 function removeCachedCatalog(key) {
@@ -78,7 +128,7 @@ function removeCachedCatalog(key) {
   cache.delete(key);
 }
 
-function cacheModels(key, models) {
+function cacheModels(key, models, retryAt = null) {
   const bytes = Buffer.byteLength(JSON.stringify(models));
   removeCachedCatalog(key);
   if (bytes > MAX_CACHE_BYTES) return;
@@ -87,8 +137,12 @@ function cacheModels(key, models) {
   while (cache.size && (cache.size >= MAX_CACHE_ENTRIES || state.cacheBytes + bytes > MAX_CACHE_BYTES)) {
     removeCachedCatalog(cache.keys().next().value);
   }
-  // The operation owns this snapshot; every direct caller gets its own copy.
-  cache.set(key, { models, bytes, expiresAt: now + (models === null ? ERROR_COOLDOWN_MS : CACHE_TTL_MS) });
+  // Explicit refreshes bypass cooldown. A server hint can slow passive reads
+  // but cannot pin a negative result longer than a successful snapshot.
+  const expiresAt = models === null
+    ? Math.min(now + CACHE_TTL_MS, Math.max(now + ERROR_COOLDOWN_MS, retryAt || 0))
+    : now + CACHE_TTL_MS;
+  cache.set(key, { models, bytes, expiresAt });
   state.cacheBytes += bytes;
 }
 
@@ -115,15 +169,15 @@ function selectAuthProfile(fetcher, name) {
   };
 }
 
-const tokenLimit = value => (typeof value === "number" || typeof value === "string" && value.trim() !== "")
-  && Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : undefined;
+function tokenLimit(value) {
+  const number = typeof value === "string" ? Number(value) : value;
+  return Number.isSafeInteger(number) && number > 0 ? number : undefined;
+}
 
-function googleApiKind(model, entry) {
-  const methods = model?.supportedGenerationMethods;
+function googleApiKind(model, id, registered) {
+  const methods = model.supportedGenerationMethods ?? model.supported_generation_methods;
   if (!Array.isArray(methods)) return null;
   if (methods.includes("generateContent")) {
-    const id = typeof model.name === "string" ? model.name.replace(/^models\//, "") : model.id;
-    const registered = entry.models?.find(row => row.id === id);
     return registered ? modelKind(registered) : inferModelKind({ ...model, id }) || "llm";
   }
   if (methods.includes("embedContent")) return "embedding";
@@ -132,13 +186,150 @@ function googleApiKind(model, entry) {
   return null;
 }
 
+const ANTHROPIC_FLAGS = [["image_input", "vision"], ["pdf_input", "pdf"], ["thinking", "reasoning"], ["structured_outputs", "structuredOutput"]];
+const LIMIT_FIELDS = ["contextWindow", "maxInput", "maxOutput"];
+const ROUTER_EFFORTS = new Set([...EFFORT_LEVELS, "none"]);
+const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
+const stringList = value => Array.isArray(value) && value.every(item => typeof item === "string");
+
+function listedContext(providerId, row) {
+  // Estimated display fields are not evidence of a runtime limit.
+  return (providerId === "kimi" ? tokenLimit(row.limit?.context) : undefined)
+    ?? (row.contextLengthEstimated === true ? undefined : tokenLimit(row.contextLength) ?? tokenLimit(row.context_length))
+    ?? tokenLimit(row.context_window) ?? tokenLimit(row.contextWindow) ?? tokenLimit(row.max_model_len)
+    ?? tokenLimit(row.max_context_length) ?? tokenLimit(row.max_context_tokens) ?? tokenLimit(row.top_provider?.context_length);
+}
+
+function openRouterCapabilities(caps, row) {
+  // Read only what this exact paid/free variant reports. A shared model name
+  // is not permission to borrow a different route's controls or limits.
+  const parameters = row.supported_parameters;
+  if (stringList(parameters)) {
+    if (parameters.includes("tools")) caps.tools = true;
+    if (parameters.includes("structured_outputs")) caps.structuredOutput = true;
+    if (parameters.includes("temperature")) caps.temperature = true;
+    if (parameters.includes("reasoning")) caps.reasoning = true;
+  }
+  const levels = row.reasoning?.supported_efforts;
+  if (!Array.isArray(levels)) return;
+  const mandatory = row.reasoning.mandatory;
+  const efforts = new Set();
+  for (const level of levels) {
+    if (ROUTER_EFFORTS.has(level) && !(mandatory === true && level === "none")) efforts.add(level);
+  }
+  if (!efforts.size || (efforts.size === 1 && efforts.has("none"))) return;
+  caps.reasoning = true;
+  caps.thinkingEffortSupported = true;
+  caps.thinkingEfforts = [...efforts];
+  if (typeof mandatory === "boolean") caps.thinkingCanDisable = !mandatory;
+}
+
+function modelCapabilities(providerId, type, row, registered) {
+  const caps = {};
+  if (type === "anthropic") {
+    for (const [native, key] of ANTHROPIC_FLAGS) {
+      const value = row.capabilities?.[native]?.supported;
+      if (typeof value === "boolean") caps[key] = value;
+    }
+  }
+  if (type === "mistral" && typeof row.capabilities?.function_calling === "boolean") {
+    caps.tools = row.capabilities.function_calling;
+  }
+  if (type === "gemini" && typeof row.thinking === "boolean") caps.reasoning = row.thinking;
+  if (providerId === "openrouter") openRouterCapabilities(caps, row);
+
+  const context = listedContext(providerId, row);
+  const input = tokenLimit(row.max_input_tokens) ?? tokenLimit(row.maxInput) ?? tokenLimit(row.maxInputTokens)
+    ?? tokenLimit(row.per_request_limits?.prompt_tokens)
+    ?? (type === "gemini" ? tokenLimit(row.inputTokenLimit) ?? tokenLimit(row.input_token_limit) : undefined);
+  const output = tokenLimit(row.max_completion_tokens) ?? tokenLimit(row.max_output_tokens) ?? tokenLimit(row.maxOutput)
+    ?? tokenLimit(row.maxOutputTokens) ?? tokenLimit(row.max_tokens) ?? tokenLimit(row.top_provider?.max_completion_tokens)
+    ?? tokenLimit(row.per_request_limits?.completion_tokens)
+    ?? (providerId === "chutes" ? tokenLimit(row.max_output_length) : undefined)
+    ?? (providerId === "venice" ? tokenLimit(row.model_spec?.maxCompletionTokens) : undefined)
+    ?? (type === "gemini" ? tokenLimit(row.outputTokenLimit) ?? tokenLimit(row.output_token_limit) : undefined);
+  if (context) caps.contextWindow = context;
+  if (input) caps.maxInput = input;
+  if (output) caps.maxOutput = output;
+
+  // Explicit unknowns and negatives are meaningful. Malformed nested limits,
+  // however, must not erase valid facts from the listing itself.
+  const declared = record(row.capabilities) ? row.capabilities : undefined;
+  const overrides = record(row.caps) ? row.caps : undefined;
+  const result = { ...caps, ...declared, ...overrides };
+  for (const key of LIMIT_FIELDS) {
+    if (Object.hasOwn(result, key)) {
+      if (result[key] === null) continue;
+      const value = tokenLimit(result[key]) ?? (declared?.[key] === null ? null : tokenLimit(declared?.[key]) ?? caps[key]);
+      if (value === undefined) delete result[key];
+      else result[key] = value;
+    }
+    // Kimi Code's limit.context is not evidence of an input or output cap.
+    if (providerId === "kimi" && !registered && !Object.hasOwn(result, key)) result[key] = null;
+  }
+  return result;
+}
+
+function parseModel(providerId, type, row) {
+  const nativeId = row?.id || row?.name;
+  if (!record(row) || typeof nativeId !== "string") throw new Error("Invalid catalog model record");
+  const id = type === "gemini" ? nativeId.replace(/^models\//, "") : nativeId;
+  if (!id.trim()) throw new Error("Invalid catalog model record");
+  const registered = registeredModel(providerId, id);
+  let kind = row.kind;
+  if (type === "gemini") {
+    kind = googleApiKind(row, id, registered);
+    if (!kind) return null;
+  } else if (type === "mistral" && row.capabilities?.completion_chat === false) {
+    // Keep supported media, not FIM/classifier cards without chat support.
+    const service = registered ? modelKind(registered) : inferModelKind(row);
+    if (!service || service === "llm") return null;
+  }
+
+  const caps = modelCapabilities(providerId, type, row, registered);
+  const name = row.display_name || row.displayName || row.model_spec?.name || row.name;
+  const inputs = row.input_modalities ?? row.inputModalities;
+  const outputs = row.output_modalities ?? row.outputModalities;
+  const parameters = row.supported_parameters ?? row.supportedParameters;
+  return normalizeLiveModel(providerId, {
+    id, name: typeof name === "string" && name.trim() ? name : id,
+    ...(typeof kind === "string" && kind ? { kind } : {}),
+    ...(row.deprecated === true ? { deprecated: true } : {}),
+    ...(typeof row.type === "string" && row.type ? { type: row.type } : {}),
+    ...(record(row.architecture) ? { architecture: row.architecture } : {}),
+    ...(stringList(inputs) ? { input_modalities: inputs } : {}),
+    ...(stringList(outputs) ? { output_modalities: outputs } : {}),
+    ...(stringList(parameters) ? { supported_parameters: parameters } : {}),
+    ...(Object.keys(caps).length ? { capabilities: caps } : {}),
+    ...(caps.contextWindow ? { context_length: caps.contextWindow } : {}),
+    ...(caps.maxInput ? { max_input_tokens: caps.maxInput } : {}),
+    ...(caps.maxOutput ? { max_completion_tokens: caps.maxOutput } : {}),
+  }, row);
+}
+
+function addModel(models, model) {
+  const key = JSON.stringify([model.id, model.kind || MODEL_DEFAULTS.kind]);
+  const previous = models.get(key);
+  if (previous) {
+    // Cursor pages may overlap. Keep the first row's order and explicit facts
+    // while filling omissions from the same model and service, not a sibling.
+    const merged = { ...model, ...previous };
+    if (previous.name === previous.id) merged.name = model.name;
+    if (previous.capabilities && model.capabilities) merged.capabilities = { ...model.capabilities, ...previous.capabilities };
+    if (previous.architecture && model.architecture) merged.architecture = { ...model.architecture, ...previous.architecture };
+    models.set(key, merged);
+  } else models.set(key, model);
+}
+
 /**
  * Derive the /models URL for a provider from its registry entry, or null when
  * no reliable URL can be found (callers then keep their static fallback).
  */
 export function deriveModelsUrl(providerId) {
-  const entry = REGISTRY.find((r) => r.id === providerId);
-  if (!entry) return null;
+  // Code Assist is account/project-bound. It never uses generic API-key discovery.
+  if (googleOAuthProfile(providerId)) return null;
+  const entry = providers.get(providerId);
+  if (!entry || entry.noAuth || entry.transport?.noAuth) return null;
 
   const fetcher = discoveryConfig(entry);
   if (fetcher?.url) return fetcher.url;
@@ -147,7 +338,7 @@ export function deriveModelsUrl(providerId) {
   if (validateUrl && /\/models(\?|$)/.test(validateUrl)) return validateUrl.split("?")[0];
 
   const baseUrl = entry.transport?.baseUrl;
-  if (!baseUrl) return null;
+  if (!baseUrl || /[{}]/.test(baseUrl)) return null;
   for (const suffix of KNOWN_URL_SUFFIXES) {
     if (baseUrl.endsWith(suffix)) return `${baseUrl.slice(0, -suffix.length)}/models`;
   }
@@ -159,7 +350,7 @@ function transientFailure(error) {
     || error?.name === "TimeoutError" || error?.name === "TypeError";
 }
 
-function startCatalog(key, lane, providerId, apiKey, url, proxyOptions, authProfile) {
+function startCatalog(key, lane, providerId, apiKey, url, { proxyOptions, authProfile, routeId, current, isCurrent }) {
   let group = pending.get(key);
   if (!group) {
     group = { running: new Set(), started: 0, published: 0 };
@@ -175,29 +366,41 @@ function startCatalog(key, lane, providerId, apiKey, url, proxyOptions, authProf
   state.inFlight++;
   const imported = state.importGeneration;
   const signal = operation.controller.signal;
-  const coolDown = () => {
+  const coolDown = retryAt => {
     if (lane !== "ordinary" || operation.order <= group.published || imported !== getDbImportGeneration()) return;
     const current = cache.get(key);
-    if (!current?.models || current.expiresAt <= Date.now()) cacheModels(key, null);
+    if (!current?.models || current.expiresAt <= Date.now()) cacheModels(key, null, retryAt);
   };
   const onTimeout = () => {
     if (signal.aborted) return;
     coolDown();
-    operation.controller.abort();
+    operation.controller.abort(new DOMException("Model catalog request timed out", "TimeoutError"));
   };
-  operation.promise = requestCatalog(providerId, apiKey, url, { proxyOptions, authProfile, signal, imported, onTimeout })
+  operation.promise = requestCatalog(providerId, apiKey, url, { proxyOptions, authProfile, signal, imported, onTimeout, routeId, current, isCurrent })
     .then(models => {
-      if (signal.aborted || imported !== getDbImportGeneration()) return null;
-      if (key && operation.order > group.published) {
-        // A failed or cancelled refresh never displaces a successful read.
-        // Keep the watermark until all overlapping reads finish, even on LRU eviction.
-        cacheModels(key, models);
-        group.published = operation.order;
+      if (!models || signal.aborted || imported !== getDbImportGeneration() || !current()) return null;
+      if (operation.order < group.published) {
+        // A late read can itself be consumed by a shared listing builder. Never
+        // hand it an obsolete snapshot, even if the winning entry was evicted.
+        const newer = cache.get(key);
+        return newer?.expiresAt > Date.now() ? newer.models : null;
       }
+      cacheModels(key, models);
+      operation.retained = cache.has(key);
+      group.published = operation.order;
       return models;
     }, error => {
-      if (signal.aborted || imported !== getDbImportGeneration()) return null;
-      if (transientFailure(error)) coolDown();
+      if (signal.aborted || imported !== getDbImportGeneration() || !current()) return null;
+      const denial = catalogDenial(error);
+      if (denial && !denial.requestScoped) {
+        removeCachedCatalog(key);
+        for (const other of group.running) {
+          if (other === operation) continue;
+          other.invalidated = true;
+          other.controller.abort();
+        }
+      }
+      if (transientFailure(error)) coolDown(error.retryAt);
       throw error;
     }).finally(() => {
       operation.settled = true;
@@ -215,25 +418,35 @@ function startCatalog(key, lane, providerId, apiKey, url, proxyOptions, authProf
  */
 export async function fetchProviderLiveModels(providerId, apiKey, {
   useCache = true, proxyOptions = null, authProfile, allowEmptyCatalog = false, throwHttpErrors = false, signal: callerSignal,
+  connection, isCurrent, importRevision,
 } = {}) {
   callerSignal?.throwIfAborted();
-  if (!apiKey) return null;
+  if (typeof apiKey !== "string" || !apiKey.trim() || googleOAuthProfile(providerId)) return null;
+  providerId = catalogProvider(providerId);
+  const binding = connection && catalogIdentity(connection, importRevision);
+  const current = () => !connection || (catalogAllowed(connection, providerId)
+    && (authProfile === "oauth" ? !connection.apiKey && connection.accessToken === apiKey
+      : (connection.apiKey || (providerId === "kimi" && connection.accessToken)) === apiKey)
+    && catalogIdentity(connection, importRevision) === binding);
+  if (!current()) return null;
   if (state.importGeneration !== getDbImportGeneration()) clearProviderLiveModelsCache();
   const { generation, importGeneration } = state;
   const url = deriveModelsUrl(providerId);
   if (!url || (authProfile !== undefined && typeof authProfile !== "string")) return null;
 
-  // ProxyFetch accepts both enabled flags and both pool-id spellings. A
-  // configured or unavailable route must never hit a direct cache or flight.
-  const proxied = proxyOptions && (proxyOptions.enabled || hasAccountProxyPolicy(getAccountRoutingPolicy(null, proxyOptions)));
-  const key = proxied ? null : cacheKey(providerId, apiKey, authProfile);
+  const routeId = routeScope(proxyOptions);
+  const key = credentialScope(providerId, apiKey) + JSON.stringify([authProfile, binding, routeId]);
+  const strict = proxyOptions?.strictProxy === true;
   // Manual refreshes always dispatch separately. Interactive reads can share
   // with one another without inheriting discovery's transient-failure policy.
-  const lane = key && useCache ? (callerSignal || throwHttpErrors ? "interactive" : "ordinary") : null;
+  const lane = useCache ? (callerSignal || throwHttpErrors ? "interactive" : "ordinary") : null;
   let operation;
   if (lane) {
     const cached = cache.get(key);
-    if (cached && Date.now() < cached.expiresAt && (cached.models || !throwHttpErrors)) {
+    if (cached && Date.now() < cached.expiresAt && (cached.models || lane === "ordinary")) {
+      if (isCurrent && !await isCurrent(callerSignal)) return null;
+      callerSignal?.throwIfAborted();
+      if (cache.get(key) !== cached || importGeneration !== getDbImportGeneration() || !current()) return null;
       cache.delete(key);
       cache.set(key, cached);
       if (!cached.models || (!cached.models.length && !allowEmptyCatalog)) return null;
@@ -247,12 +460,12 @@ export async function fetchProviderLiveModels(providerId, apiKey, {
   // Count real transports, including forced, proxied and invalidated reads,
   // until settlement. Never evict an active identity to start untracked I/O.
   if (operation ? operation.subscriptions >= MAX_CACHE_ENTRIES : state.inFlight >= MAX_CACHE_ENTRIES) {
-    if (throwHttpErrors || proxyOptions?.strictProxy) {
+    if (throwHttpErrors || strict) {
       throw Object.assign(new Error("Model catalog request capacity exceeded"), { status: 503 });
     }
     return null;
   }
-  operation ||= startCatalog(key, lane, providerId, apiKey, url, proxyOptions, authProfile);
+  operation ||= startCatalog(key, lane, providerId, apiKey, url, { proxyOptions, authProfile, routeId, current, isCurrent });
   // Cancelled waits leave promise reactions until settlement, so bound total
   // subscriptions, not only the live waiter count. The deadline releases each
   // caller even if transport setup has not yet observed the abort.
@@ -261,24 +474,26 @@ export async function fetchProviderLiveModels(providerId, apiKey, {
   const waitSignal = callerSignal ? AbortSignal.any([callerSignal, transportSignal]) : transportSignal;
   try {
     const models = await waitForRefresh(operation, waitSignal);
+    if (isCurrent && !await isCurrent(callerSignal)) return null;
     callerSignal?.throwIfAborted();
-    if (generation !== state.generation || importGeneration !== getDbImportGeneration() || transportSignal.aborted) return null;
+    if (generation !== state.generation || importGeneration !== getDbImportGeneration() || transportSignal.aborted || !current()) return null;
+    if (isCurrent && operation.retained && cache.get(key)?.models !== models) return null;
     if (!models || (!models.length && !allowEmptyCatalog)) return null;
-    return key ? structuredClone(models) : models;
+    return structuredClone(models);
   } catch (error) {
     callerSignal?.throwIfAborted();
-    if (generation !== state.generation || importGeneration !== getDbImportGeneration()) return null;
+    if (operation.invalidated || generation !== state.generation || importGeneration !== getDbImportGeneration() || !current()) return null;
+    if (connection && catalogDenial(error)) throw error;
     const httpError = Number.isInteger(error?.status);
-    if ((httpError && throwHttpErrors) || (!httpError && proxyOptions?.strictProxy)) throw error;
+    if ((httpError && throwHttpErrors) || (!httpError && strict)) throw error;
     return null;
   }
 }
 
-async function requestCatalog(providerId, apiKey, url, { proxyOptions, authProfile, signal, imported, onTimeout }) {
+async function requestCatalog(providerId, apiKey, url, { proxyOptions, authProfile, signal, imported, onTimeout, routeId, current, isCurrent }) {
   let tid;
   try {
-    const provider = REGISTRY.find(entry => entry.id === providerId);
-    const fetcher = selectAuthProfile(discoveryConfig(provider), authProfile);
+    const fetcher = selectAuthProfile(discoveryConfig(providers.get(providerId)), authProfile);
     // Later pages must use the same account route as the first dispatch.
     const route = fetcher.pagination && proxyOptions ? { ...proxyOptions } : proxyOptions;
     tid = setTimeout(onTimeout, TIMEOUT_MS);
@@ -294,12 +509,14 @@ async function requestCatalog(providerId, apiKey, url, { proxyOptions, authProfi
     };
     if (fetcher.pagination === "anthropic") pageUrl.searchParams.set("limit", "1000");
     if (fetcher.pagination === "google") pageUrl.searchParams.set("pageSize", "1000");
-    const raw = [];
+    const models = new Map();
     const cursors = new Set();
     const budget = { remaining: MAX_CATALOG_BYTES };
+    const publisher = providerId === "claude" && authProfile !== "oauth" ? "anthropic" : providerId;
     for (let page = 0; ; page++) {
+      if (isCurrent && !await isCurrent(signal)) return null;
       signal.throwIfAborted();
-      if (imported !== getDbImportGeneration()) return null;
+      if (!current() || imported !== getDbImportGeneration() || routeId !== routeScope(route)) return null;
       if (page >= MAX_CATALOG_PAGES) throw new Error("Catalog pagination exceeds page limit");
       const res = await proxyAwareFetch(pageUrl.toString(), {
         headers, cache: "no-store", signal,
@@ -307,28 +524,33 @@ async function requestCatalog(providerId, apiKey, url, { proxyOptions, authProfi
         // every redirect. A fixed catalog contract must not redirect its proof.
         redirect: "error",
       }, route);
-      if (signal.aborted || imported !== getDbImportGeneration() || !res.ok) {
+      if (imported !== getDbImportGeneration() || !current()) {
         void res.body?.cancel().catch(() => {});
-        signal.throwIfAborted();
-        if (imported !== getDbImportGeneration()) return null;
+        return null;
+      }
+      await inspectCatalogResponse(publisher, res, signal);
+      if (!res.ok) {
         const error = new Error(`Model catalog request failed (${res.status})`);
         error.status = res.status;
+        if (error.status === 429 || error.status === 503) error.retryAt = retryAfterDateMs(res.headers.get("retry-after"));
         throw error;
       }
-      const data = await readModelCatalogResponse(res, signal, budget);
+      const data = await readCatalogPage(res, signal, budget, fetcher.pagination, page => inspectCatalogPage(publisher, page));
+      if (isCurrent && !await isCurrent(signal)) return null;
+      signal.throwIfAborted();
+      if (!current() || imported !== getDbImportGeneration() || routeId !== routeScope(route)) return null;
       // OpenAI-style { data: [...] }, { models: [...] }, or a bare array.
       const rows = Array.isArray(data) ? data : (data?.data ?? data?.models);
       if (!Array.isArray(rows)) throw new Error("Invalid catalog model list");
-      raw.push(...rows);
-      let cursor;
-      if (fetcher.pagination === "anthropic") {
-        if (data?.has_more !== true) break;
-        cursor = data.last_id;
-      } else if (fetcher.pagination === "google") {
-        if (data?.nextPageToken === undefined || data?.nextPageToken === "") break;
-        cursor = data.nextPageToken;
-      } else break;
-      if (typeof cursor !== "string" || !cursor || cursors.has(cursor)) throw new Error("Incomplete catalog pagination");
+      for (const row of rows) {
+        const model = parseModel(providerId, fetcher.type, row);
+        if (model) addModel(models, model);
+      }
+      const hasMore = data.has_more ?? data.hasMore;
+      const next = data.nextPageToken ?? data.next_page_token;
+      if (!hasMore && (next == null || next === "")) break;
+      const cursor = hasMore ? data.last_id ?? data.lastId : next;
+      if (typeof cursor !== "string" || !cursor.trim() || cursors.has(cursor)) throw new Error("Incomplete catalog pagination");
       cursors.add(cursor);
       // Only advance a cursor on the registry-owned origin; never follow an
       // upstream-supplied next URL with this connection's credentials.
@@ -341,89 +563,7 @@ async function requestCatalog(providerId, apiKey, url, { proxyOptions, authProfi
         pageUrl.searchParams.set("after_id", cursor);
       }
     }
-    if (raw.some(row => !row || typeof row !== "object" || Array.isArray(row)
-      || typeof (row.id || row.name) !== "string" || !(row.id || row.name).trim())) {
-      throw new Error("Invalid catalog model record");
-    }
-    const seenModels = new Set();
-    const models = raw
-      .filter(model => {
-        if (fetcher.type === "gemini") return googleApiKind(model, provider) !== null;
-        if (fetcher.type !== "mistral" || model?.capabilities?.completion_chat !== false) return true;
-        const registered = provider.models?.find(row => row.id === model.id);
-        const kind = registered ? modelKind(registered) : inferModelKind(model);
-        // The endpoint also returns audio/FIM/classifier cards. Preserve known
-        // supported media, but never publish an unsupported surface as an LLM.
-        return kind && kind !== "llm";
-      })
-      .map((m) => {
-        const nativeId = m?.id || m?.name;
-        const id = fetcher.type === "gemini" && typeof nativeId === "string" ? nativeId.replace(/^models\//, "") : nativeId;
-        const name = m?.display_name || m?.displayName || m?.model_spec?.name || m?.name || m?.id;
-        const contextWindow = tokenLimit(
-          (providerId === "kimi" ? m?.limit?.context : undefined)
-          ?? m?.context_length ?? m?.context_window ?? m?.contextWindow ?? m?.max_context_length ?? m?.max_context_tokens ?? m?.top_provider?.context_length
-        );
-        const maxInput = tokenLimit(m?.max_input_tokens ?? m?.maxInput ?? m?.maxInputTokens ?? m?.per_request_limits?.prompt_tokens
-          ?? (fetcher.type === "gemini" ? m?.inputTokenLimit : undefined));
-        const maxOutput = tokenLimit(
-          m?.max_completion_tokens ?? m?.max_output_tokens ?? m?.maxOutput ?? m?.maxOutputTokens ?? m?.max_tokens ?? m?.top_provider?.max_completion_tokens ?? m?.per_request_limits?.completion_tokens
-          ?? (providerId === "chutes" ? m?.max_output_length : undefined)
-          ?? (providerId === "venice" ? m?.model_spec?.maxCompletionTokens : undefined)
-          ?? (fetcher.type === "gemini" ? m?.outputTokenLimit : undefined)
-        );
-        const caps = {};
-        if (Number.isFinite(contextWindow) && contextWindow > 0) caps.contextWindow = contextWindow;
-        if (Number.isFinite(maxInput) && maxInput > 0) caps.maxInput = maxInput;
-        if (Number.isFinite(maxOutput) && maxOutput > 0) caps.maxOutput = maxOutput;
-        if (fetcher.type === "anthropic") {
-          for (const [native, key] of [["image_input", "vision"], ["pdf_input", "pdf"], ["thinking", "reasoning"], ["structured_outputs", "structuredOutput"]]) {
-            if (typeof m?.capabilities?.[native]?.supported === "boolean") caps[key] = m.capabilities[native].supported;
-          }
-        }
-        if (fetcher.type === "mistral" && typeof m?.capabilities?.function_calling === "boolean") {
-          caps.tools = m.capabilities.function_calling;
-        }
-        if (fetcher.type === "gemini" && typeof m?.thinking === "boolean") caps.reasoning = m.thinking;
-        const declared = { ...caps, ...m?.capabilities, ...m?.caps };
-        for (const key of ["contextWindow", "maxInput", "maxOutput"]) {
-          if (!Object.hasOwn(declared, key) || declared[key] === null) continue;
-          const value = tokenLimit(declared[key]);
-          if (value === undefined) delete declared[key];
-          else declared[key] = value;
-        }
-        // Kimi Code's current /models schema declares the account's context
-        // under limit.context. New account model IDs have no verified static
-        // token ceilings; do not replace omitted limits with generic guesses.
-        if (providerId === "kimi" && !provider.models?.some(row => row.id === id)) {
-          for (const key of ["contextWindow", "maxInput", "maxOutput"]) {
-            if (!Object.hasOwn(declared, key)) declared[key] = null;
-          }
-        }
-        return normalizeLiveModel(providerId, {
-          id,
-          name,
-          ...(fetcher.type === "gemini" ? { kind: googleApiKind(m, provider) } : m?.kind ? { kind: m.kind } : {}),
-          ...(m.deprecated === true ? { deprecated: true } : {}),
-          ...(m?.type ? { type: m.type } : {}),
-          ...(m?.architecture ? { architecture: m.architecture } : {}),
-          ...(m?.input_modalities ? { input_modalities: m.input_modalities } : {}),
-          ...(m?.output_modalities ? { output_modalities: m.output_modalities } : {}),
-          ...(Object.keys(declared).length ? { capabilities: declared } : {}),
-          ...(Number.isFinite(contextWindow) && contextWindow > 0 ? { context_length: contextWindow } : {}),
-          ...(Number.isFinite(maxInput) && maxInput > 0 ? { max_input_tokens: maxInput } : {}),
-          ...(Number.isFinite(maxOutput) && maxOutput > 0 ? { max_completion_tokens: maxOutput } : {}),
-        }, m);
-      })
-      .filter((m) => typeof m?.id === "string" && m.id.trim() !== "")
-      .filter(model => {
-        const key = JSON.stringify([model.id, model.kind || null]);
-        if (seenModels.has(key)) return false;
-        seenModels.add(key);
-        return true;
-      });
-
-    return models;
+    return [...models.values()];
   } finally {
     clearTimeout(tid);
   }
@@ -434,5 +574,5 @@ export function clearProviderLiveModelsCache() {
   state.cacheBytes = 0;
   state.generation++;
   state.importGeneration = getDbImportGeneration();
-  for (const key of pending.keys()) invalidatePending(key);
+  for (const key of [...pending.keys()]) invalidatePending(key);
 }

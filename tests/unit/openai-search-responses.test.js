@@ -16,6 +16,16 @@ beforeEach(() => {
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 describe("OpenAI Responses web search", () => {
+
+  it.each([[undefined, null], [0, 0], [43, 43], [-1, null], [1.5, null], ["12", null]])(
+    "separates measured totals from unknown or invalid token counts %j", async (count, expected) => {
+      mocks.proxyAwareFetch.mockResolvedValueOnce(Response.json({ usage: { total_tokens: count }, output: [
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "Answer" }] },
+      ] }));
+      const result = await handleChatSearch({ provider: "openai", query: "Fixture", credentials });
+      expect(result.data.usage.llm_tokens).toBe(expected);
+      expect(result.data.usage.search_cost_usd).toBeNull();
+    });
   it("sends the verified default to Responses with a required hosted search tool and account egress policy", async () => {
     const policy = {
       connectionProxyEnabled: true, connectionProxyUrl: "http://127.0.0.1:9999",
@@ -34,6 +44,7 @@ describe("OpenAI Responses web search", () => {
     expect(JSON.parse(init.body)).toEqual({
       model: "gpt-6-luna", input: "Current fixture news", store: false,
       tools: [{ type: "web_search" }], tool_choice: "required",
+      include: ["web_search_call.action.sources"],
     });
     expect(actualPolicy).toEqual(policy);
     expect(result.data.answer).toEqual({ source: "openai", text: "Grounded answer", model: "gpt-6-luna" });
@@ -66,6 +77,52 @@ describe("OpenAI Responses web search", () => {
     expect(result.data.usage.llm_tokens).toBe(29);
     expect(JSON.parse(mocks.proxyAwareFetch.mock.calls[0][1].body).model).toBe("gpt-6-astra");
     expect(directFetch).not.toHaveBeenCalled();
+  });
+
+  it("keeps public action sources after answer citations, filtering duplicates and unsafe links before limiting", async () => {
+    mocks.proxyAwareFetch.mockResolvedValueOnce(Response.json({
+      status: "completed",
+      output: [
+        { type: "web_search_call", status: "completed", action: { type: "search", sources: [
+          { type: "url", url: "http://127.0.0.1/admin" }, { type: "url", url: "https://example.com/one" },
+          { type: "url", url: "https://example.com/two" }, { type: "url", url: "https://example.com/three" },
+        ] } },
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "Answer", annotations: [
+          { type: "url_citation", url: "javascript:alert(1)" }, { type: "url_citation", url: "https://user:pass@example.com" },
+          { type: "url_citation", url: "https://example.com/one", title: "Cited" },
+        ] }] },
+      ],
+    }));
+    const result = await handleChatSearch({ provider: "openai", query: "query", maxResults: 2, credentials });
+    expect(result.data.results.map(({ title, url, citation }) => [title, url, citation.rank])).toEqual([
+      ["Cited", "https://example.com/one", 1], ["", "https://example.com/two", 2],
+    ]);
+    expect(mocks.proxyAwareFetch).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { status: "incomplete", output: [] },
+    { output: [{ type: "web_search_call", status: "failed" }, { type: "message", role: "assistant", content: [{ type: "output_text", text: "Partial" }] }] },
+    { output: [{ type: "reasoning", content: [{ type: "output_text", text: "Hidden" }] }] },
+  ])("does not turn failed or incomplete output into a successful answer %#", async payload => {
+    mocks.proxyAwareFetch.mockResolvedValueOnce(Response.json(payload));
+    const result = await handleChatSearch({ provider: "openai", query: "query", credentials });
+    expect(result).toMatchObject({ success: false, localFailure: true, status: 502 });
+    expect(result.data).toBeUndefined();
+    expect(mocks.proxyAwareFetch).toHaveBeenCalledOnce();
+  });
+
+  it("cancels a stalled body even when the transport ignores the deadline after headers", async () => {
+    vi.useFakeTimers();
+    const cancel = vi.fn();
+    mocks.proxyAwareFetch.mockResolvedValueOnce(new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode('{"output":[')); }, cancel,
+    })));
+    const pending = handleChatSearch({ provider: "openai", query: "query", credentials });
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(await pending).toMatchObject({ success: false, status: 504, localFailure: true });
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("returns an upstream rejection without reporting an empty successful search", async () => {

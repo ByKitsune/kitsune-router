@@ -9,7 +9,28 @@ export function parseGrepLine(line) {
   if (second === -1) return null;
   const lineNumber = line.slice(first + 1, second);
   if (!/^\d+$/.test(lineNumber)) return null;
-  return [line.slice(0, first), lineNumber, line.slice(second + 1)];
+  const file = line.slice(0, first);
+  const content = line.slice(second + 1);
+  if (/^(?:\s|at\s)/.test(file) || (/(?:^|\D)\d{1,2}$/.test(file) && /^\d{2}(?:\D|$)/.test(content))
+    || /^\d+\)?\s*$/.test(content)) return null;
+  return [file, lineNumber, content];
+}
+
+// Unlike explicit CLI-style summaries, a post-hoc tool capture has no tee
+// file to recover omitted hits from. Remove repeated paths, not matched text.
+export function compactGrep(input) {
+  const out = [];
+  let previous;
+  for (const line of input.split("\n")) {
+    if (!line) { out.push(line); continue; }
+    const match = parseGrepLine(line);
+    if (!match) return input;
+    const [file, number, content] = match;
+    if (file !== previous) out.push(`[file] ${file}`);
+    previous = file;
+    out.push(`${number}:${content}`);
+  }
+  return out.join("\n");
 }
 
 export function grep(input) {

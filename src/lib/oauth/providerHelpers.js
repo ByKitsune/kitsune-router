@@ -1,4 +1,6 @@
 import { proxyAwareFetch } from "open-sse/utils/proxyFetch.js";
+import { readOAuthGrantBody } from "open-sse/utils/oauthDiagnostics.js";
+import { validToken } from "open-sse/services/tokenRefresh/grant.js";
 import { createHash } from "node:crypto";
 import { createRefreshOperation, getRefreshProxyKey, waitForRefresh } from "open-sse/services/tokenRefresh/dedup.js";
 import { FETCH_CONNECT_TIMEOUT_MS } from "open-sse/config/runtimeConfig.js";
@@ -67,9 +69,14 @@ export async function fetchKiroProfileArn(accessToken, proxyOptions = null, sign
         try { void response.body?.cancel().catch(() => {}); } catch { /* Already closed. */ }
         return null;
       }
-      const data = await response.json();
+      const data = await readOAuthGrantBody(response, requestSignal);
       sharedSignal.throwIfAborted();
-      return data.profiles?.find((p) => p.arn?.trim())?.arn?.trim() || null;
+      if (data.error != null || !Array.isArray(data.profiles)) return null;
+      for (const profile of data.profiles) {
+        const arn = typeof profile?.arn === "string" ? profile.arn.trim() : null;
+        if (validToken(arn) && arn !== accessToken) return arn;
+      }
+      return null;
     } catch {
       sharedSignal.throwIfAborted();
       return null;

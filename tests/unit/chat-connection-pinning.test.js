@@ -112,6 +112,23 @@ describe("chat x-connection-id account pinning (#4718)", () => {
     });
   });
 
+  it("does not refresh or bill an unexpected credential returned to a strict probe", async () => {
+    const response = await handleChat(makeRequest(), null, undefined, { requiredConnectionId: "other" });
+    expect(response.status).toBe(409);
+    expect(mocks.checkAndRefreshToken).not.toHaveBeenCalled();
+    expect(mocks.handleChatCore).not.toHaveBeenCalled();
+    expect(mocks.markAccountUnavailable).not.toHaveBeenCalled();
+  });
+
+  it("returns an upstream probe refusal without a retry or sibling dispatch", async () => {
+    mocks.handleChatCore.mockResolvedValueOnce({ success: false, status: 503, response: new Response(null, { status: 503 }) });
+    const response = await handleChat(makeRequest(), null, undefined, { requiredConnectionId: "conn-pinned" });
+    expect(response.status).toBe(503);
+    expect(mocks.handleChatCore).toHaveBeenCalledOnce();
+    expect(mocks.getProviderCredentials).toHaveBeenCalledOnce();
+    expect(mocks.markAccountUnavailable).not.toHaveBeenCalled();
+  });
+
   it("passes the header value as preferredConnectionId", async () => {
     await handleChat(makeRequest({ "x-connection-id": "conn-pinned" }));
 

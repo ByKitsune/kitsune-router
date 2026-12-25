@@ -5,26 +5,10 @@
 import { register } from "../index.js";
 import { FORMATS } from "../formats.js";
 
-/**
- * Convert Cursor response to OpenAI format
- * Since CursorExecutor.transformProtobufToSSE/JSON already emits OpenAI chunks,
- * this is a passthrough translator (similar to Kiro pattern)
- */
-export function cursorToOpenAIResponse(chunk, state) {
-  if (!chunk) return null;
-
-  // If chunk is already in OpenAI format (from executor transform), return as-is
-  if (chunk.object === "chat.completion.chunk" && chunk.choices) {
-    return chunk;
-  }
-
-  // If chunk is a completion object (non-streaming), return as-is
-  if (chunk.object === "chat.completion" && chunk.choices) {
-    return chunk;
-  }
-
-  // Fallback: return chunk as-is (should not reach here)
-  return chunk;
+// The executor owns binary decoding. Only decoded Chat envelopes belong in
+// the translation pivot; unknown protocol metadata is not assistant output.
+export function cursorToOpenAIResponse(chunk) {
+  return Array.isArray(chunk?.choices) || chunk?.error ? chunk : null;
 }
 
 register(FORMATS.CURSOR, FORMATS.OPENAI, null, cursorToOpenAIResponse);

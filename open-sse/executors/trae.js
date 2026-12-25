@@ -1,5 +1,11 @@
 import { BaseExecutor } from "./base.js";
-import { fetchWithAccountPolicy } from "../utils/accountTransport.js";
+import { agentDocumentFailure, agentFailure, agentPolicy, agentUsage, checkAgentDispatch, fetchAgentRequest, readAgentDocument } from "./agentTransport.js";
+import { envelopeErrorResponse, wrapChatEnvelopeStream } from "./chatEnvelopeStream.js";
+import { retryVetoResponses, unconfirmedDelivery } from "../config/accountTransport.js";
+import { FETCH_CONNECT_TIMEOUT_MS, HTTP_STATUS } from "../config/runtimeConfig.js";
+import { consumeSSEStream, SSE_LIMITS } from "../utils/sse.js";
+import { OPENAI_FINISH, ROLE } from "../translator/schema/index.js";
+import { checkAttemptWindow } from "../services/attemptBudget.js";
 import { PROVIDERS } from "../config/providers.js";
 import { TRAE_APP_VERSION } from "../config/clientVersions.js";
 
@@ -15,7 +21,8 @@ import { TRAE_APP_VERSION } from "../config/clientVersions.js";
 // Auth: header `Authorization: Cloud-IDE-JWT <jwt>` (RS256, ~14-day lifetime).
 // Identity fields for common_params live in credentials.providerSpecificData.
 
-const STREAM_TIMEOUT_MS = parseInt(process.env.TRAE_STREAM_TIMEOUT_MS || "300000", 10);
+const timeout = Number(process.env.TRAE_STREAM_TIMEOUT_MS);
+const STREAM_TIMEOUT_MS = Number.isInteger(timeout) && timeout > 0 && timeout <= 2_147_483_647 ? timeout : 300_000;
 const TRAE_UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 " +
   "(KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36";
@@ -40,6 +47,81 @@ function flattenQuery(messages) {
   }
   // Trae expects query as a JSON-encoded string of typed content blocks.
   return JSON.stringify([{ type: "text", data: { content: parts.join("\n\n") } }]);
+}
+
+function sessionIdentifier(value) {
+  if (Number.isSafeInteger(value) && value >= 0) return String(value);
+  return typeof value === "string" && value.length <= 1024 && value.trim() && value !== "." && value !== ".."
+    && value.isWellFormed() ? value : null;
+}
+
+async function readTurn(response, model, stream, signal, initialUsage, onUsageObserved) {
+  const timeoutSignal = AbortSignal.timeout(STREAM_TIMEOUT_MS);
+  const turnSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+  const identity = { id: `chatcmpl-trae-${Date.now()}`, created: Math.floor(Date.now() / 1000), model };
+  const thoughts = new Map();
+  let sent = 0, events = 0;
+  let usage = initialUsage;
+  let emittedUsage;
+  const interrupted = () => ({
+    status: timeoutSignal.aborted ? HTTP_STATUS.GATEWAY_TIMEOUT : HTTP_STATUS.BAD_GATEWAY, noRetry: true,
+    payload: { error: { code: "stream_disconnected", message: "Upstream turn ended without a complete reply." }, usage },
+  });
+  const chunk = (delta, finish_reason = null) => ({ ...identity, object: "chat.completion.chunk",
+    choices: [{ index: 0, delta, finish_reason }] });
+
+  function decode({ event, data }) {
+    if (++events > SSE_LIMITS.outputItems) return { failure: interrupted() };
+    if (event && !["plan_item", "token_usage", "done", "error", "message"].includes(event)) return null;
+    let value;
+    try { value = JSON.parse(data); } catch { return { failure: interrupted() }; }
+    if (!value || typeof value !== "object" || Array.isArray(value)) return { failure: interrupted() };
+    if (event === "error" || ((!event || event === "done" || event === "message") && (value.error || value.type === "error" || value.response?.error))) {
+      return { failure: agentFailure("trae", value, usage, onUsageObserved) };
+    }
+    if (event === "token_usage") {
+      usage = agentUsage(usage, value, onUsageObserved);
+      if (!stream || !usage) return null;
+      emittedUsage = usage;
+      return { metadata: true, body: { ...identity, object: "chat.completion.chunk", choices: [], usage } };
+    }
+    if (event === "done") {
+      usage = agentUsage(usage, value.usage, onUsageObserved);
+      if (!sent) return { failure: interrupted() };
+      return { done: true, body: { ...chunk({}, OPENAI_FINISH.STOP), ...(usage !== emittedUsage && { usage }) } };
+    }
+    if (event !== "plan_item" || !value.thought) return null;
+    const id = sessionIdentifier(value.id);
+    const text = value.thought;
+    if (id === null || typeof text !== "string") return { failure: interrupted() };
+    const previous = thoughts.get(id) ?? "";
+    if (text.length <= previous.length) return null;
+    if (!text.startsWith(previous) || (!previous && thoughts.size >= SSE_LIMITS.outputItems) ||
+        sent + text.length - previous.length > SSE_LIMITS.eventChars) return { failure: interrupted() };
+    const first = sent === 0;
+    sent += text.length - previous.length;
+    thoughts.set(id, text);
+    if (!stream) return null;
+    return { body: chunk({ ...(first && { role: ROLE.ASSISTANT }), content: text.slice(previous.length) }) };
+  }
+
+  try {
+    if (stream) return await wrapChatEnvelopeStream(response, turnSignal, { decode, usage: () => usage });
+    let terminal;
+    await consumeSSEStream(response.body, event => {
+      const frame = decode(event);
+      if (frame?.done || frame?.failure) { terminal = frame; return false; }
+    }, { signal: turnSignal });
+    turnSignal.throwIfAborted();
+    if (!terminal?.done) return envelopeErrorResponse(terminal?.failure ?? interrupted(), response);
+    return Response.json({ ...identity, object: "chat.completion",
+      choices: [{ index: 0, message: { role: ROLE.ASSISTANT, content: Array.from(thoughts.values()).join("") }, finish_reason: OPENAI_FINISH.STOP }],
+      usage,
+    }, { headers: { "x-should-retry": "false" } });
+  } catch {
+    signal?.throwIfAborted();
+    return envelopeErrorResponse(interrupted(), response);
+  }
 }
 
 export default class TraeExecutor extends BaseExecutor {
@@ -101,7 +183,7 @@ export default class TraeExecutor extends BaseExecutor {
   }
 
   // POST /chat_sessions — creates a session and submits the first turn.
-  async createSession(headers, query, model, psd, signal, proxyOptions = null) {
+  async createSession(headers, query, model, psd, signal, proxyOptions = null, admission = {}) {
     const { mode, strategy, modelName } = this.resolveMode(model);
     const body = {
       mode,
@@ -119,230 +201,55 @@ export default class TraeExecutor extends BaseExecutor {
       auto_create_project: false,
       origin: "web",
     };
-    const res = await fetchWithAccountPolicy(`${this.base()}/chat_sessions`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(body),
-      signal,
-    }, proxyOptions);
-    const text = await res.text();
-    if (!res.ok) throw new Error(`[${res.status}] ${text}`);
-    const json = JSON.parse(text);
-    if (json?.code !== 0) throw new Error(`Trae create_session: ${JSON.stringify(json)}`);
-    return { sessionId: json.data.chat_session_id, messageId: json.data.message_id };
-  }
-
-  // GET /events SSE → invoke onEvent(eventType, dataObj) per frame.
-  // Resolves when `done`/`error` arrives, the stream ends, or timeout fires.
-  async streamEvents(headers, sessionId, replyTo, onEvent, signal, proxyOptions = null) {
-    signal?.throwIfAborted();
-    const url = `${this.base()}/chat_sessions/${sessionId}/events?reply_to_message_id=${encodeURIComponent(replyTo)}`;
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(new Error("trae stream timeout")), STREAM_TIMEOUT_MS);
-    const onAbort = () => ctrl.abort(signal.reason);
-    signal?.addEventListener("abort", onAbort, { once: true });
-    let reader;
-    try {
-      const res = await fetchWithAccountPolicy(url, { method: "GET", headers, signal: ctrl.signal }, proxyOptions);
-      if (!res.ok || !res.body) {
-        await res.body?.cancel().catch(() => {});
-        throw new Error(`[${res.status}] events stream failed`);
-      }
-      reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buf = "";
-      let ev = null;
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        let nl;
-        while ((nl = buf.indexOf("\n")) >= 0) {
-          const line = buf.slice(0, nl).replace(/\r$/, "");
-          buf = buf.slice(nl + 1);
-          if (line.startsWith("event:")) ev = line.slice(6).trim();
-          else if (line.startsWith("data:")) {
-            const payload = line.slice(5).trim();
-            let data;
-            try { data = JSON.parse(payload); } catch { data = { _raw: payload }; }
-            if (onEvent(ev, data)) {
-              await reader.cancel().catch(() => {});
-              return;
-            }
-          } else if (line === "") ev = null;
-        }
-      }
-    } finally {
-      await reader?.cancel().catch(() => {});
-      reader?.releaseLock();
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
+    const request = { method: "POST", headers, body: JSON.stringify(body) };
+    await checkAgentDispatch(admission);
+    const response = await fetchAgentRequest(`${this.base()}/chat_sessions`, request, proxyOptions, signal, FETCH_CONNECT_TIMEOUT_MS);
+    // Core owns bounded non-OK reads, including relay provenance and usage.
+    if (!response.ok) return { response };
+    const json = await readAgentDocument(response, signal);
+    const sessionId = sessionIdentifier(json?.data?.chat_session_id);
+    const messageId = sessionIdentifier(json?.data?.message_id);
+    if (json?.code !== 0 || json.error || !sessionId || !messageId) {
+      return { response: envelopeErrorResponse(agentFailure(this.provider, json, undefined, admission.onUsageObserved), response) };
     }
+    return { sessionId, messageId, usage: agentUsage(undefined, json.usage, admission.onUsageObserved) };
   }
 
-  async execute({ model, body, stream, credentials, signal, proxyOptions = null }) {
-    signal?.throwIfAborted();
+  async execute(options) {
+    const { model, body, stream, credentials, signal, attemptBudget, checkAdmission } = options;
+    checkAttemptWindow(attemptBudget, signal);
+    const policy = agentPolicy(options);
     const headers = this.buildHeaders(credentials, stream !== false);
-    const psd = credentials?.providerSpecificData || {};
-    const query = flattenQuery(body?.messages || []);
-    const responseId = `chatcmpl-trae-${Date.now()}`;
-    const created = Math.floor(Date.now() / 1000);
+    const context = { url: this.base(), headers, transformedBody: body };
+    const session = await this.createSession(headers, flattenQuery(body?.messages || []), model,
+      credentials?.providerSpecificData || {}, signal, policy, options);
+    signal?.throwIfAborted();
+    if (session.response) return { ...context, response: session.response };
 
-    const errResponse = (status, message) => new Response(
-      JSON.stringify({ error: { message, type: "api_error", code: "" } }),
-      { status, headers: { "Content-Type": "application/json" } }
-    );
-
-    let session;
-    try {
-      session = await this.createSession(headers, query, model, psd, signal, proxyOptions);
-    } catch (err) {
+    // This GET retrieves the submitted turn; an expired retry window must
+    // not create a second session or discard work already in progress.
+    try { await checkAgentDispatch({ signal, checkAdmission }); }
+    catch (error) {
       signal?.throwIfAborted();
-      return { response: errResponse(502, err?.message ? String(err.message) : String(err)), url: this.base(), headers, transformedBody: body };
+      if (error?.code === "STALE_CONNECTION_WRITE") throw error;
+      throw unconfirmedDelivery();
     }
-
-    // Shared per-turn state: plan_item thoughts (cumulative, longest wins).
-    const order = [];
-    const thoughts = {};
-    let sent = 0;
-    let usage = null;
-    let errorEvent = null;
-    const renderNewText = (data) => {
-      const pid = data.id;
-      if (!pid) return "";
-      if (!(pid in thoughts)) order.push(pid);
-      const t = data.thought || "";
-      if (t.length >= (thoughts[pid] || "").length) thoughts[pid] = t;
-      const full = order.map((i) => thoughts[i]).join("");
-      const piece = full.slice(sent);
-      sent = full.length;
-      return piece;
-    };
-
-    if (stream !== false) {
-      const enc = new TextEncoder();
-      const sse = new ReadableStream({
-        start: async (controller) => {
-          const emit = (obj) => controller.enqueue(enc.encode(`data: ${JSON.stringify(obj)}\n\n`));
-          emit({
-            id: responseId,
-            object: "chat.completion.chunk",
-            created,
-            model,
-            choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }],
-          });
-          try {
-            await this.streamEvents(headers, session.sessionId, session.messageId, (ev, data) => {
-              if (ev === "error") { errorEvent = data; return true; }
-              if (ev === "token_usage") usage = data;
-              if (ev === "plan_item") {
-                const piece = renderNewText(data);
-                if (piece) {
-                  emit({
-                    id: responseId,
-                    object: "chat.completion.chunk",
-                    created,
-                    model,
-                    choices: [{ index: 0, delta: { content: piece }, finish_reason: null }],
-                  });
-                }
-              }
-              return ev === "done";
-            }, signal, proxyOptions);
-            if (errorEvent) {
-              emit({
-                id: responseId,
-                object: "chat.completion.chunk",
-                created,
-                model,
-                choices: [],
-                error: { message: `trae ${errorEvent.code || ""}: ${errorEvent.message || ""}`, type: "api_error" },
-              });
-            } else {
-              emit({
-                id: responseId,
-                object: "chat.completion.chunk",
-                created,
-                model,
-                choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-              });
-              if (usage) {
-                emit({
-                  id: responseId,
-                  object: "chat.completion.chunk",
-                  created,
-                  model,
-                  choices: [],
-                  usage: {
-                    prompt_tokens: usage.prompt_tokens || 0,
-                    completion_tokens: usage.completion_tokens || 0,
-                    total_tokens: usage.total_tokens || 0,
-                  },
-                });
-              }
-            }
-            controller.enqueue(enc.encode("data: [DONE]\n\n"));
-            controller.close();
-          } catch (err) {
-            controller.error(err);
-          }
-        },
-      });
-      return {
-        response: new Response(sse, {
-          status: 200,
-          headers: {
-            "Content-Type": "text/event-stream",
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-          },
-        }),
-        url: this.base(),
-        headers,
-        transformedBody: body,
-      };
+    const url = `${context.url}/chat_sessions/${encodeURIComponent(session.sessionId)}/events?reply_to_message_id=${encodeURIComponent(session.messageId)}`;
+    const upstream = await fetchAgentRequest(url, {
+      method: "GET", headers: { ...headers, Accept: "text/event-stream" },
+    }, policy, signal);
+    retryVetoResponses.add(upstream);
+    if (!upstream.ok) return { ...context, response: upstream };
+    if (!upstream.body || /json/i.test(upstream.headers.get("content-type"))) {
+      const document = await readAgentDocument(upstream, signal);
+      return { ...context, response: envelopeErrorResponse(agentDocumentFailure(this.provider, document, session.usage, options.onUsageObserved), upstream) };
     }
-
-    // Non-streaming: drive to completion, return chat.completion JSON.
-    try {
-      await this.streamEvents(headers, session.sessionId, session.messageId, (ev, data) => {
-        if (ev === "error") { errorEvent = data; return true; }
-        if (ev === "token_usage") usage = data;
-        if (ev === "plan_item") renderNewText(data);
-        return ev === "done";
-      }, signal, proxyOptions);
-    } catch (err) {
-      signal?.throwIfAborted();
-      return { response: errResponse(502, err?.message ? String(err.message) : String(err)), url: this.base(), headers, transformedBody: body };
-    }
-    if (errorEvent) {
-      return { response: errResponse(502, `trae ${errorEvent.code || ""}: ${errorEvent.message || ""}`), url: this.base(), headers, transformedBody: body };
-    }
-    const content = order.map((i) => thoughts[i]).join("");
-    const out = {
-      id: responseId,
-      object: "chat.completion",
-      created,
-      model,
-      choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
-    };
-    if (usage) {
-      out.usage = {
-        prompt_tokens: usage.prompt_tokens || 0,
-        completion_tokens: usage.completion_tokens || 0,
-        total_tokens: usage.total_tokens || 0,
-      };
-    }
-    return {
-      response: new Response(JSON.stringify(out), { status: 200, headers: { "Content-Type": "application/json" } }),
-      url: this.base(),
-      headers,
-      transformedBody: body,
-    };
+    const response = await readTurn(upstream, model, stream !== false, signal, session.usage, options.onUsageObserved);
+    signal?.throwIfAborted();
+    return { ...context, response };
   }
 
-  // Refresh hook placeholder — Cloud-IDE-JWT is long-lived (~14d); refresh via
-  // ExchangeToken (refresh→access) is wired in services/tokenRefresh/providers.js.
+  // Cloud-IDE-JWT refresh is owned by services/tokenRefresh/providers.js.
   canRefreshCredentials() {
     return false;
   }

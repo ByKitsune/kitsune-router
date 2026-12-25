@@ -25,24 +25,25 @@ describe("codebuddy-cn catalog sync (#4614)", () => {
     }
   });
 
-  it("kimi-k2.8-preview advertises the opt-in-gated 300k window and 131072 output", () => {
+  it("keeps kimi-k2.8-preview's gated window separate from the publisher's 64k output", () => {
     const caps = getCapabilitiesForModel("codebuddy-cn", "kimi-k2.8-preview");
     expect(caps.contextWindow).toBe(300000);
-    expect(caps.maxOutput).toBe(131072);
+    expect(caps.maxOutput).toBe(64000);
     expect(caps.vision).toBe(true);
     expect(caps.reasoning).toBe(true);
     expect(caps.thinkingCanDisable).toBe(true);
   });
 
-  it("applies the snapshot maxOutput corrections", () => {
+  it("uses CN publisher output ceilings while preserving unrelated legacy IDs", () => {
     const expected = {
-      "glm-5.2": 131072,
-      "glm-5.3": 131072,
+      "glm-5.2": 64000,
+      "glm-5.3": 64000,
       "glm-5.3-flash": 131072,
       "minimax-m3": 524288,
       "kimi-k3-1": 1048576,
-      "deepseek-v4-pro": 393216,
-      "deepseek-v4.1-flash": 393216,
+      "deepseek-v4-pro": 128000,
+      "deepseek-v4-flash": 50000,
+      "deepseek-v4.1-flash": 128000,
     };
     for (const [model, maxOutput] of Object.entries(expected)) {
       expect(getCapabilitiesForModel("codebuddy-cn", model).maxOutput, model).toBe(maxOutput);
@@ -50,7 +51,7 @@ describe("codebuddy-cn catalog sync (#4614)", () => {
   });
 
   it("publishes the per-model thinking level sets", () => {
-    expect(getThinkingLevels("codebuddy-cn", "kimi-k2.8-preview")).toEqual(["low", "medium", "high"]);
+    expect(getThinkingLevels("codebuddy-cn", "kimi-k2.8-preview")).toEqual(["low", "high", "max"]);
     expect(getThinkingLevels("codebuddy-cn", "deepseek-v4-pro")).toEqual(["low", "high", "xhigh"]);
     expect(getThinkingLevels("codebuddy-cn", "glm-5.3")).toEqual(["low", "high", "max"]);
     expect(getThinkingLevels("codebuddy-cn", "glm-5.3-flash")).toEqual(["low", "high", "max"]);

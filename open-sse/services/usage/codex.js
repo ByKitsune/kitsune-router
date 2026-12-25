@@ -6,6 +6,9 @@ import { proxyAwareFetch } from "../../utils/proxyFetch.js";
 import { discardAccountResponse } from "../../utils/accountTransport.js";
 import { UPSTREAM_QUOTA_MAX_RESPONSE_BYTES, UPSTREAM_QUOTA_TIMEOUT_MS } from "../../config/runtimeConfig.js";
 import { U, fetchQuotaJson, parseResetTime, readQuotaJson, toFiniteNumber } from "./shared.js";
+import { createQuotaCooldown, createQuotaReader, quotaReadKey, quotaResetTime } from "./quotaRead.js";
+import { classifyProviderAccess } from "../providerAccess.js";
+import { MAX_UPSTREAM_ERROR_BYTES } from "../../utils/error.js";
 
 // Codex (OpenAI) API config
 const CODEX_CONFIG = {
@@ -21,112 +24,131 @@ function getCodexRateLimitBody(snapshot) {
     : snapshot;
 }
 
-function formatCodexWindow(window, strict) {
-  const percent = toFiniteNumber(window?.used_percent ?? window?.percent_used, null);
-  const reset = window?.reset_at ?? window?.resets_at ?? window?.resetAt ?? null;
-  const resetAt = parseResetTime(reset);
-  if (strict && (percent == null || percent < 0 || percent > 100 || (reset != null && !resetAt))) return null;
-  const used = Math.max(0, Math.min(100, percent ?? 0));
-  return {
-    used,
-    total: 100,
-    remaining: Math.max(0, 100 - used),
-    resetAt,
-    unlimited: false,
-  };
+const readDashboardUsage = createQuotaReader(60_000);
+const dashboardCooldown = createQuotaCooldown(60_000);
+const families = {
+  review: ["code_review", "codex_review", "review"],
+  spark: ["gpt-5.3-codex-spark", "gpt_5_3_codex_spark", "spark"],
+};
+
+function formatCodexWindow(window) {
+  const used = window?.used_percent ?? window?.percent_used;
+  const reset = window?.reset_at ?? window?.resets_at ?? window?.resetAt;
+  const resetAt = quotaResetTime(reset);
+  if (!Number.isFinite(used) || used < 0 || used > 100 || (reset != null && !resetAt)
+    || (window.percent_used != null && window.percent_used !== used)
+    || (window.resets_at != null && window.resets_at !== reset)
+    || (window.resetAt != null && window.resetAt !== reset)) return null;
+  return { used, total: 100, remaining: 100 - used, resetAt, unlimited: false };
+}
+
+function codexWindowKind(window, fallback) {
+  const seconds = window?.limit_window_seconds;
+  if (seconds == null) return fallback;
+  // A weekly-only plan can report its seven-day limit as primary.
+  return seconds === 604800 ? "weekly" : seconds === 18000 ? "session" : null;
 }
 
 function appendCodexQuotaWindows(quotas, prefix, snapshot, strict) {
   const rateLimit = getCodexRateLimitBody(snapshot);
-  if (!rateLimit) return false;
-
-  const primary = rateLimit.primary_window || rateLimit.primary || snapshot.primary_window || snapshot.primary;
-  const secondary = rateLimit.secondary_window || rateLimit.secondary || snapshot.secondary_window || snapshot.secondary;
-  let added = false;
-
-  for (const [window, fallback] of [[primary, "session"], [secondary, "weekly"]]) {
-    if (!window) continue;
-    // A weekly-only plan can report its seven-day limit as primary.
-    const seconds = window.limit_window_seconds;
-    const kind = seconds === 604800 ? "weekly" : seconds === 18000 ? "session" : fallback;
-    const key = prefix ? `${prefix}_${kind}` : kind;
-    const ambiguous = seconds != null && ![604800, 18000].includes(seconds);
-    quotas[key] = strict && (ambiguous || Object.hasOwn(quotas, key)) ? null : formatCodexWindow(window, strict);
-    added = true;
+  if (!rateLimit) return;
+  const denied = (rateLimit.allowed != null && rateLimit.allowed !== true)
+    || (rateLimit.limit_reached != null && rateLimit.limit_reached !== false);
+  for (const [position, fallback] of [["primary", "session"], ["secondary", "weekly"]]) {
+    const canonical = `${position}_window`;
+    const window = rateLimit[canonical] ?? rateLimit[position] ?? snapshot[canonical] ?? snapshot[position];
+    if (window == null) continue;
+    const kind = codexWindowKind(window, fallback);
+    const key = prefix ? `${prefix}_${kind || fallback}` : kind || fallback;
+    const duplicate = (rateLimit[canonical] != null && rateLimit[position] != null)
+      || (snapshot !== rateLimit && (snapshot[canonical] != null || snapshot[position] != null));
+    quotas[key] = !kind || duplicate || Object.hasOwn(quotas, key) || (strict && denied) ? null : formatCodexWindow(window);
   }
-
-  return added;
 }
 
-function getCodexReviewRateLimit(data) {
-  if (data.code_review_rate_limit || data.review_rate_limit) {
-    return data.code_review_rate_limit || data.review_rate_limit;
+// Use exact family identities. A feature called "preview" is not code review.
+// Conflicting reports for the same family do not establish any headroom.
+function familyLimits(data, family) {
+  const ids = families[family];
+  const sources = family === "review" ? [data.code_review_rate_limit, data.review_rate_limit]
+    : [data.spark_rate_limit, data.gpt_5_3_codex_spark_rate_limit];
+  const byId = data.rate_limits_by_limit_id;
+  for (const id of ids) if (byId?.[id] != null) sources.push(byId[id]);
+  if (Array.isArray(data.additional_rate_limits)) {
+    for (const item of data.additional_rate_limits) {
+      if ([item?.limit_name, item?.metered_feature, item?.id].some(id =>
+        typeof id === "string" && ids.includes(id.toLowerCase()))) sources.push(item);
+    }
   }
-
-  const byLimitId = data.rate_limits_by_limit_id;
-  if (byLimitId && typeof byLimitId === "object" && !Array.isArray(byLimitId)) {
-    return byLimitId.code_review || byLimitId.codex_review || byLimitId.review || null;
-  }
-
-  const additional = Array.isArray(data.additional_rate_limits) ? data.additional_rate_limits : [];
-  return additional.find((entry) => {
-    const id = String(entry?.limit_name || entry?.metered_feature || entry?.id || "").toLowerCase();
-    return id === "code_review" || id === "codex_review" || id === "review" || id.includes("review");
-  }) || null;
+  return sources.filter(limit => limit != null);
 }
 
-function getCodexSparkRateLimit(data) {
-  if (data.spark_rate_limit || data.gpt_5_3_codex_spark_rate_limit) {
-    return data.spark_rate_limit || data.gpt_5_3_codex_spark_rate_limit;
+// Recovery is stricter than display. It requires an explicit, unambiguous
+// allowance with a current seconds-based reset on every reported window.
+function confirmsCodexAllowance(limit, accountId, now) {
+  if (limit?.allowed !== true || limit.limit_reached !== false || limit.error != null
+    || [limit.account_id, limit.chatgpt_account_id, limit.workspace_id].some(id => id != null && id !== accountId)
+    || limit.primary != null || limit.secondary != null || limit.rate_limit != null) return false;
+  const seen = new Set();
+  for (const [window, fallback] of [[limit.primary_window, "session"], [limit.secondary_window, "weekly"]]) {
+    if (window == null) continue;
+    const kind = codexWindowKind(window, fallback);
+    if (!kind || seen.has(kind) || !Number.isInteger(window.used_percent)
+      || window.used_percent < 0 || window.used_percent >= 100
+      || !Number.isInteger(window.reset_at) || window.reset_at < 1e9 || window.reset_at >= 1e10 || window.reset_at * 1000 <= now
+      || window.percent_used != null || window.resets_at != null || window.resetAt != null) return false;
+    seen.add(kind);
   }
-
-  const byLimitId = data.rate_limits_by_limit_id;
-  if (byLimitId && typeof byLimitId === "object" && !Array.isArray(byLimitId)) {
-    return byLimitId["gpt-5.3-codex-spark"] || byLimitId.gpt_5_3_codex_spark || byLimitId.spark || null;
-  }
-
-  const additional = Array.isArray(data.additional_rate_limits) ? data.additional_rate_limits : [];
-  return additional.find((entry) => {
-    const id = String(entry?.limit_name || entry?.metered_feature || entry?.id || "").toLowerCase();
-    return id.includes("spark") || id.includes("5.3-codex-spark");
-  }) || null;
+  return seen.size > 0;
 }
 
-// Only the official usage schema can prove availability for recovery. The
-// dashboard's permissive aliases and inferred defaults are display data.
-function confirmsCodexAllowance(rateLimit, now) {
-  if (rateLimit?.allowed !== true || rateLimit.limit_reached !== false) return false;
-  const windows = [rateLimit.primary_window, rateLimit.secondary_window].filter(window => window != null);
-  return windows.length > 0 && windows.every(window =>
-    Number.isInteger(window?.used_percent) && window.used_percent >= 0 && window.used_percent < 100
-    && Number.isSafeInteger(window.reset_at) && window.reset_at * 1000 > now);
-}
-
-function codexQuotaRecoveryEvidence(data, accountId, now = Date.now()) {
-  if ([data.account_id, data.chatgpt_account_id].some(id => id != null && id !== accountId)
-    || data.spend_control?.reached === true || !confirmsCodexAllowance(data.rate_limit, now)) return null;
-  const families = ["normal"];
-  for (const [family, ids] of [["review", ["code_review", "codex_review", "review"]], ["spark", ["gpt-5.3-codex-spark", "gpt_5_3_codex_spark", "spark"]]]) {
-    const limits = Array.isArray(data.additional_rate_limits) ? data.additional_rate_limits : [];
-    const matching = limits.filter(entry => [entry?.limit_name, entry?.metered_feature].some(id =>
-      typeof id === "string" && ids.includes(id.toLowerCase())));
+function codexQuotaRecoveryEvidence(data, accountId, limits, now = Date.now()) {
+  if ((data.spend_control != null && data.spend_control.reached !== false)
+    || data.rate_limits != null || data.rate_limits_by_limit_id?.codex != null || data.model_usage != null
+    || (data.additional_rate_limits != null && !Array.isArray(data.additional_rate_limits))
+    || !confirmsCodexAllowance(data.rate_limit, accountId, now)) return null;
+  const confirmed = ["normal"];
+  for (const family of Object.keys(families)) {
+    const [source] = limits[family];
+    if (limits[family].length !== 1) continue;
     const named = family === "review" ? data.code_review_rate_limit : data.spark_rate_limit;
-    const applicable = [named, ...matching.map(entry => entry.rate_limit)].filter(limit => limit != null);
-    if (applicable.length && matching.every(entry => entry.rate_limit != null)
-      && applicable.every(limit => confirmsCodexAllowance(limit, now))) families.push(family);
+    const additional = data.additional_rate_limits?.includes(source) &&
+      [source.limit_name, source.metered_feature].some(id => typeof id === "string" && families[family].includes(id.toLowerCase()));
+    const limit = named === source ? source : additional ? source.rate_limit : null;
+    if (!limit || limits[family === "review" ? "spark" : "review"].includes(source)
+      || source.allowed === false || source.limit_reached === true
+      || [source.account_id, source.chatgpt_account_id, source.workspace_id].some(id => id != null && id !== accountId)) continue;
+    if (confirmsCodexAllowance(limit, accountId, now)) confirmed.push(family);
   }
-  return { accountId, families };
+  return { accountId, families: confirmed };
 }
 
 export async function getCodexUsage(accessToken, proxyOptions = null, options = {}) {
-  const signal = options?.signal ?? AbortSignal.timeout(UPSTREAM_QUOTA_TIMEOUT_MS);
+  options?.signal?.throwIfAborted();
+  if (!isCodexResetToken(accessToken)) return {};
   const recoveryAccountId = options?.recoveryAccountId;
-  const strict = options?.force === true;
-  const accountId = recoveryAccountId || (strict && options.accountId);
-  if (accountId && (typeof accountId !== "string" || !/^[\w-]{1,256}$/.test(accountId))) return {};
+  const accountId = recoveryAccountId ?? options?.accountId ?? getCodexAccountId(options?.providerSpecificData);
+  if (accountId != null && !validId(accountId)) return {};
+  const strict = options?.strict === true || !!recoveryAccountId || (options?.force === true && !options.dashboard);
+  if (options?.dashboard && !strict) {
+    const key = quotaReadKey(accessToken, proxyOptions, accountId);
+    if (dashboardCooldown.active(key)) return { httpStatus: 429, message: "Codex usage checks are rate limited." };
+    return readDashboardUsage(key, options, (signal, owns) =>
+      fetchCodexUsage(accessToken, proxyOptions, signal, accountId, false, null, retryAfter => {
+        if (owns()) dashboardCooldown.start(key, retryAfter);
+      }));
+  }
+  const deadline = AbortSignal.timeout(UPSTREAM_QUOTA_TIMEOUT_MS);
+  const signal = options?.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
+  return fetchCodexUsage(accessToken, proxyOptions, signal, accountId, strict, recoveryAccountId);
+}
+
+async function fetchCodexUsage(accessToken, proxyOptions, signal, accountId, strict, recoveryAccountId, onThrottle) {
   try {
-    const { status, data } = await fetchQuotaJson(CODEX_CONFIG.usageUrl, {
+    const { status, data, authError, retryAfter } = await fetchQuotaJson(CODEX_CONFIG.usageUrl, {
       signal,
+      authErrorMaxBytes: MAX_UPSTREAM_ERROR_BYTES,
+      includeRetryAfter: !!onThrottle,
       headers: {
         "Authorization": `Bearer ${accessToken}`,
         "Accept": "application/json",
@@ -134,26 +156,39 @@ export async function getCodexUsage(accessToken, proxyOptions = null, options = 
       },
     }, proxyOptions);
 
-    if (!data) return { message: `Codex connected. Usage API temporarily unavailable (${status}).` };
-    if (strict && accountId && [data.account_id, data.chatgpt_account_id].some(id => id != null && id !== accountId)) return {};
-    const normalRateLimit = data.rate_limit || data.rate_limits || data.rate_limits_by_limit_id?.codex || {};
-    const reviewRateLimit = getCodexReviewRateLimit(data);
-    const sparkRateLimit = getCodexSparkRateLimit(data);
-    const availableResetCredits = Math.max(0, toFiniteNumber(data.rate_limit_reset_credits?.available_count, 0));
+    const document = data ?? authError;
+    if (accountId && document && [document.account_id, document.chatgpt_account_id, document.workspace_id]
+      .some(id => id != null && id !== accountId)) return {};
+    if (status !== 200 || !data || data.error != null || data.success === false) {
+      if (status === 429) onThrottle?.(retryAfter);
+      const decision = classifyProviderAccess("codex", status, document);
+      if (decision) return { ...decision, httpStatus: decision.status };
+      return { httpStatus: status, message: "Codex usage is unavailable." };
+    }
+    if (strict && data.spend_control != null && data.spend_control.reached !== false) return {};
+    const normal = [data.rate_limit, data.rate_limits, data.rate_limits_by_limit_id?.codex].filter(limit => limit != null);
+    const limits = { review: familyLimits(data, "review"), spark: familyLimits(data, "spark") };
     const quotas = {};
-
-    appendCodexQuotaWindows(quotas, "", normalRateLimit, strict);
-    appendCodexQuotaWindows(quotas, "review", reviewRateLimit, strict);
-    appendCodexQuotaWindows(quotas, "spark", sparkRateLimit, strict);
-
+    const reached = items => {
+      if (items.length !== 1) return null;
+      const flag = getCodexRateLimitBody(items[0])?.limit_reached;
+      return typeof flag === "boolean" ? flag : null;
+    };
+    if (normal.length === 1) appendCodexQuotaWindows(quotas, "", normal[0], strict);
+    else if (normal.length > 1) quotas.session = quotas.weekly = null;
+    for (const [family, sources] of Object.entries(limits)) {
+      if (sources.length === 1) appendCodexQuotaWindows(quotas, family, sources[0], strict);
+      else if (sources.length > 1) quotas[`${family}_session`] = quotas[`${family}_weekly`] = null;
+    }
+    const count = data.rate_limit_reset_credits?.available_count;
     return {
       plan: data.plan_type || data.summary?.plan || "unknown",
-      limitReached: getCodexRateLimitBody(normalRateLimit)?.limit_reached || false,
-      reviewLimitReached: getCodexRateLimitBody(reviewRateLimit)?.limit_reached || false,
-      sparkLimitReached: getCodexRateLimitBody(sparkRateLimit)?.limit_reached || false,
-      resetCredits: { availableCount: availableResetCredits },
+      limitReached: reached(normal),
+      reviewLimitReached: reached(limits.review),
+      sparkLimitReached: reached(limits.spark),
+      resetCredits: { availableCount: Number.isSafeInteger(count) && count >= 0 ? count : null },
       quotas,
-      ...(recoveryAccountId ? { recoveryEvidence: codexQuotaRecoveryEvidence(data, recoveryAccountId) } : {}),
+      ...(recoveryAccountId ? { recoveryEvidence: codexQuotaRecoveryEvidence(data, recoveryAccountId, limits) } : {}),
     };
   } catch {
     signal.throwIfAborted();

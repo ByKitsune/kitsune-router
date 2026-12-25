@@ -1,339 +1,49 @@
 "use client";
 
-import { PROVIDER_ACCOUNT_STRATEGIES, updateAccountStrategy } from "@/shared/components/accountStrategies.js";
-
-import { memo, useState, useEffect, useCallback, useRef, useId } from "react";
-import { CONNECTIONS_PER_PAGE, useConnectionMove } from "../useConnectionMove";
-import { getStatusLabel, getStatusVariant as getConnectionStatusVariant } from "@/shared/utils/connectionStatus";
-import { savedClaudeAccessRestriction } from "open-sse/services/claudeAccountPolicy.js";
+import { useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } from "react";
 import PropTypes from "prop-types";
-import { Card, Badge, Button, Modal, Select, Toggle, EditConnectionModal, ConfirmModal } from "@/shared/components";
+import { translate } from "@/i18n/runtime";
+import { Card, Button, Input, Select, EditConnectionModal, ConfirmModal } from "@/shared/components";
+import { AI_PROVIDERS } from "@/shared/constants/providers";
+import { PROVIDER_ACCOUNT_STRATEGIES, updateAccountStrategy } from "@/shared/components/accountStrategies.js";
+import { useVisibleSelection, setRowsActive } from "@/shared/hooks/useVisibleSelection.js";
+import { getConnectionHoldStatus } from "@/shared/utils/connectionStatus";
+import { CONNECTIONS_PER_PAGE, useConnectionMove } from "../useConnectionMove";
+import ConnectionRow from "../[id]/ConnectionRow";
+import AddApiKeyModal from "../[id]/AddApiKeyModal";
 
-// Only visible, active accounts with a future lock subscribe. One clock
-// drives their small status badges, not the entire connection controls.
-const cooldowns = new Set();
-let cooldownInterval;
+const statusOptions = [
+  { value: "all", label: "All" },
+  { value: "enabled", label: "Enabled" },
+  { value: "disabled", label: "Disabled" },
+];
 
-function watchCooldown(connection, setRemaining) {
-  let until = 0;
-  const stop = () => {
-    if (cooldowns.delete(update) && !cooldowns.size) clearInterval(cooldownInterval);
-  };
-  const update = (now) => {
-    if (until <= now) {
-      until = 0;
-      for (const key in connection) {
-        if (!key.startsWith("modelLock_")) continue;
-        const expires = new Date(connection[key]).getTime();
-        if (expires > now && (!until || expires < until)) until = expires;
-      }
-      if (!until) {
-        setRemaining("");
-        stop();
-        return;
-      }
-    }
-    const s = Math.ceil((until - now) / 1000);
-    if (s < 60) setRemaining(`${s}s`);
-    else if (s < 3600) setRemaining(`${Math.floor(s / 60)}m ${s % 60}s`);
-    else setRemaining(`${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`);
-  };
-  update(Date.now());
-  if (!until) return;
-  if (!cooldowns.size) {
-    cooldownInterval = setInterval(() => {
-      const now = Date.now();
-      for (const tick of cooldowns) tick(now);
-    }, 1000);
-  }
-  cooldowns.add(update);
-  return stop;
-}
-
-function ConnectionStatus({ connection }) {
-  const [remaining, setRemaining] = useState("");
-  useEffect(() => {
-    if (connection.isActive !== false) return watchCooldown(connection, setRemaining);
-  }, [connection]);
-
-  const accessRestricted = Boolean(savedClaudeAccessRestriction(connection));
-  const effectiveStatus = connection.testStatus === "unavailable" && !remaining ? "active" : connection.testStatus;
-  return (
-    <>
-      <Badge variant={getConnectionStatusVariant(accessRestricted || connection.isActive, effectiveStatus)} size="sm" dot>
-        {connection.isActive === false && !accessRestricted ? "disabled" : getStatusLabel(effectiveStatus)}
-      </Badge>
-      {remaining && connection.isActive !== false && <span className="text-xs text-orange-500 font-mono">⏱ {remaining}</span>}
-      {connection.lastError && (connection.isActive !== false || accessRestricted) && (
-        <span className="text-xs text-red-500 truncate max-w-[300px]" title={connection.lastError}>{connection.lastError}</span>
-      )}
-    </>
-  );
-}
-
-// ── ConnectionRow ──────────────────────────────────────────────
-function ConnectionRow({ connection, proxyPools, isOAuth, isFirst, isLast, index, onMoveUp, onMoveDown, onToggleActive, onUpdateProxy, onEdit, onDelete }) {
-  const [showProxyDropdown, setShowProxyDropdown] = useState(false);
-  const [updatingProxy, setUpdatingProxy] = useState(false);
-  const nameId = useId();
-  const proxyDropdownRef = useRef(null);
-
-  const boundProxyPoolId = connection.providerSpecificData?.proxyPoolId || null;
-  const boundProxyPool = boundProxyPoolId ? proxyPools.find(pool => pool.id === boundProxyPoolId) : null;
-  const hasLegacyProxy = connection.providerSpecificData?.connectionProxyEnabled === true && !!connection.providerSpecificData?.connectionProxyUrl;
-  const hasAnyProxy = !!boundProxyPoolId || hasLegacyProxy;
-
-  const proxyDisplayText = boundProxyPool
-    ? `Pool: ${boundProxyPool.name}`
-    : boundProxyPoolId ? `Pool: ${boundProxyPoolId} (inactive/missing)`
-    : hasLegacyProxy ? `Legacy: ${connection.providerSpecificData?.connectionProxyUrl}` : "";
-
-  let maskedProxyUrl = "";
-  const rawProxyUrl = boundProxyPool?.proxyUrl || connection.providerSpecificData?.connectionProxyUrl;
-  if (rawProxyUrl) {
-    try {
-      const p = new URL(rawProxyUrl);
-      maskedProxyUrl = `${p.protocol}//${p.hostname}${p.port ? `:${p.port}` : ""}`;
-    } catch { maskedProxyUrl = rawProxyUrl; }
-  }
-
-  const noProxyText = boundProxyPool?.noProxy || connection.providerSpecificData?.connectionNoProxy || "";
-  const proxyBadgeVariant = boundProxyPool?.isActive === true ? "success" : (boundProxyPoolId || hasLegacyProxy) ? "error" : "default";
-
-  useEffect(() => {
-    if (!showProxyDropdown) return;
-    const handler = (e) => {
-      if (proxyDropdownRef.current && !proxyDropdownRef.current.contains(e.target))
-        setShowProxyDropdown(false);
-    };
-    document.addEventListener("mousedown", handler);
-    return () => document.removeEventListener("mousedown", handler);
-  }, [showProxyDropdown]);
-
-  const displayName = connection.name || connection.email || connection.displayName || (isOAuth ? "OAuth Account" : "API Key");
-
-  const handleSelectProxy = async (poolId) => {
-    setUpdatingProxy(true);
-    try { await onUpdateProxy(connection.id, poolId === "__none__" ? null : poolId); }
-    finally { setUpdatingProxy(false); setShowProxyDropdown(false); }
-  };
-
-  return (
-    <div role="group" aria-labelledby={nameId} className={`group flex min-w-0 flex-col gap-3 rounded-lg border border-transparent px-2 py-3 sm:px-3 sm:flex-row sm:items-center sm:justify-between hover:bg-black/[0.02] dark:hover:bg-white/[0.02] transition-colors ${connection.isActive === false ? "opacity-60" : ""}`}>
-      <div className="flex w-full min-w-0 flex-1 items-start gap-2 sm:items-center sm:gap-3">
-        <div className="flex shrink-0 flex-col">
-          <Button type="button" variant="ghost" size="sm" icon="keyboard_arrow_up" onClick={() => onMoveUp(index)} disabled={isFirst} aria-label="Move up" className="w-11 sm:w-8" />
-          <Button type="button" variant="ghost" size="sm" icon="keyboard_arrow_down" onClick={() => onMoveDown(index)} disabled={isLast} aria-label="Move down" className="w-11 sm:w-8" />
-        </div>
-        <span aria-hidden="true" className="material-symbols-outlined text-base text-text-muted">{isOAuth ? "lock" : "key"}</span>
-        <div className="flex-1 min-w-0">
-          <p id={nameId} data-i18n-skip className="text-sm font-medium truncate">{displayName}</p>
-          <div className="flex flex-wrap items-center gap-2 mt-1">
-            <ConnectionStatus connection={connection} />
-            {hasAnyProxy && <Badge variant={proxyBadgeVariant} size="sm">Proxy</Badge>}
-            <span className="text-xs text-text-muted">#{connection.priority}</span>
-          </div>
-          {hasAnyProxy && (
-            <div className="mt-1 flex flex-wrap items-center gap-2">
-              <span className="text-[11px] text-text-muted truncate max-w-[420px]" title={proxyDisplayText}>{proxyDisplayText}</span>
-              {maskedProxyUrl && <code className="truncate text-[10px] font-mono bg-black/5 dark:bg-white/5 px-1 py-0.5 rounded text-text-muted">{maskedProxyUrl}</code>}
-              {noProxyText && <span className="text-[11px] text-text-muted truncate max-w-[320px]" title={noProxyText}>no_proxy: {noProxyText}</span>}
-            </div>
-          )}
-        </div>
-      </div>
-      <div className="flex w-full flex-wrap items-center justify-between gap-2 sm:w-auto sm:justify-end">
-        <div className="flex flex-wrap gap-1">
-          {(proxyPools || []).length > 0 && (
-            <div className="relative" ref={proxyDropdownRef}>
-              <button
-                onClick={() => setShowProxyDropdown((v) => !v)}
-                className={`flex flex-col items-center px-2 py-1 rounded hover:bg-black/5 dark:hover:bg-white/5 transition-colors ${hasAnyProxy ? "text-primary" : "text-text-muted hover:text-primary"}`}
-                disabled={updatingProxy}
-              >
-                <span className="material-symbols-outlined text-[18px]">{updatingProxy ? "progress_activity" : "lan"}</span>
-                <span className="text-[10px] leading-tight">Proxy</span>
-              </button>
-              {showProxyDropdown && (
-                <div className="absolute left-0 sm:left-auto sm:right-0 top-full mt-1 z-50 bg-bg border border-border rounded-lg shadow-lg py-1 w-40 max-h-48 overflow-y-auto break-words">
-                  <button onClick={() => handleSelectProxy("__none__")} className={`w-full text-left px-3 py-1.5 text-sm hover:bg-black/5 dark:hover:bg-white/5 ${!boundProxyPoolId ? "text-primary font-medium" : "text-text-main"}`}>None</button>
-                  {(proxyPools || []).map((pool) => (
-                    <button key={pool.id} onClick={() => handleSelectProxy(pool.id)} className={`w-full text-left px-3 py-1.5 text-sm hover:bg-black/5 dark:hover:bg-white/5 ${boundProxyPoolId === pool.id ? "text-primary font-medium" : "text-text-main"}`}>{pool.name}</button>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-          <button onClick={() => onEdit(connection)} className="flex min-h-11 min-w-11 flex-col items-center justify-center rounded-lg px-2 py-1 hover:bg-black/5 dark:hover:bg-white/5 text-text-muted hover:text-primary">
-            <span aria-hidden="true" className="material-symbols-outlined text-[18px]">edit</span>
-            <span className="text-[10px] leading-tight">Edit</span>
-          </button>
-          <button onClick={() => onDelete(connection.id)} className="flex min-h-11 min-w-11 flex-col items-center justify-center rounded-lg px-2 py-1 hover:bg-red-500/10 text-red-500">
-            <span aria-hidden="true" className="material-symbols-outlined text-[18px]">delete</span>
-            <span className="text-[10px] leading-tight">Delete</span>
-          </button>
-        </div>
-        <Toggle size="sm" aria-labelledby={nameId} checked={connection.isActive ?? true} onChange={(v) => onToggleActive(connection.id, v)} />
-      </div>
-    </div>
-  );
-}
-
-ConnectionRow.propTypes = {
-  connection: PropTypes.shape({
-    id: PropTypes.string,
-    name: PropTypes.string,
-    email: PropTypes.string,
-    displayName: PropTypes.string,
-    testStatus: PropTypes.string,
-    isActive: PropTypes.bool,
-    lastError: PropTypes.string,
-    priority: PropTypes.number,
-  }).isRequired,
-  proxyPools: PropTypes.array,
-  isOAuth: PropTypes.bool.isRequired,
-  isFirst: PropTypes.bool.isRequired,
-  isLast: PropTypes.bool.isRequired,
-  onMoveUp: PropTypes.func.isRequired,
-  onMoveDown: PropTypes.func.isRequired,
-  onToggleActive: PropTypes.func.isRequired,
-  onUpdateProxy: PropTypes.func,
-  onEdit: PropTypes.func.isRequired,
-  onDelete: PropTypes.func.isRequired,
-  index: PropTypes.number,
-};
-
-const MemoConnectionRow = memo(ConnectionRow);
-
-// ── AddApiKeyModal ─────────────────────────────────────────────
-function AddApiKeyModal({ isOpen, provider, providerName, proxyPools, onSave, onClose }) {
-  const NONE = "__none__";
-  const createInitialFormData = () => ({ name: "", apiKey: "", priority: 1, proxyPoolId: NONE });
-  const [formData, setFormData] = useState(createInitialFormData);
-  const [validating, setValidating] = useState(false);
-  const [validationResult, setValidationResult] = useState(null);
-  const [saving, setSaving] = useState(false);
-
-  // Reset state and close
-  const handleClose = () => {
-    setFormData(createInitialFormData());
-    setValidationResult(null);
-    onClose();
-  };
-
-  const handleValidate = async () => {
-    setValidating(true);
-    try {
-      const res = await fetch("/api/providers/validate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ provider, apiKey: formData.apiKey }),
-      });
-      const data = await res.json();
-      setValidationResult(data.valid ? "success" : "failed");
-    } catch { setValidationResult("failed"); }
-    finally { setValidating(false); }
-  };
-
-  const handleSubmit = async () => {
-    if (!provider || !formData.apiKey) return;
-    setSaving(true);
-    try {
-      let isValid = false;
-      try {
-        setValidating(true); setValidationResult(null);
-        const res = await fetch("/api/providers/validate", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ provider, apiKey: formData.apiKey }),
-        });
-        const data = await res.json();
-        isValid = !!data.valid;
-        setValidationResult(isValid ? "success" : "failed");
-      } catch { setValidationResult("failed"); }
-      finally { setValidating(false); }
-      const saved = await onSave({
-        name: formData.name,
-        apiKey: formData.apiKey,
-        priority: formData.priority,
-        proxyPoolId: formData.proxyPoolId === NONE ? null : formData.proxyPoolId,
-        testStatus: isValid ? "active" : "unknown",
-      });
-      if (saved) handleClose();
-    } finally { setSaving(false); }
-  };
-
-  if (!provider) return null;
-
-  return (
-    <Modal isOpen={isOpen} title={`Add ${providerName || provider} API Key`} onClose={handleClose}>
-      <div className="flex flex-col gap-4">
-        <div>
-          <label className="text-xs text-text-muted mb-1 block">Name</label>
-          <input className="w-full px-3 py-2 text-sm border border-border rounded-lg bg-background focus:outline-none focus:border-primary" value={formData.name} onChange={(e) => setFormData({ ...formData, name: e.target.value })} placeholder="Production Key" />
-        </div>
-        <div className="flex gap-2">
-          <div className="flex-1">
-            <label className="text-xs text-text-muted mb-1 block">API Key</label>
-            <input type="password" className="w-full px-3 py-2 text-sm border border-border rounded-lg bg-background focus:outline-none focus:border-primary" value={formData.apiKey} onChange={(e) => setFormData({ ...formData, apiKey: e.target.value })} />
-          </div>
-          <div className="pt-6">
-            <Button onClick={handleValidate} disabled={!formData.apiKey || validating || saving} variant="secondary">
-              {validating ? "Checking..." : "Check"}
-            </Button>
-          </div>
-        </div>
-        {validationResult && (
-          <Badge variant={validationResult === "success" ? "success" : "error"}>
-            {validationResult === "success" ? "Valid" : "Invalid"}
-          </Badge>
-        )}
-        <div>
-          <label className="text-xs text-text-muted mb-1 block">Priority</label>
-          <input type="number" className="w-full px-3 py-2 text-sm border border-border rounded-lg bg-background focus:outline-none focus:border-primary" value={formData.priority} onChange={(e) => setFormData({ ...formData, priority: Number.parseInt(e.target.value) || 1 })} />
-        </div>
-        <Select label="Proxy Pool" value={formData.proxyPoolId} onChange={(e) => setFormData({ ...formData, proxyPoolId: e.target.value })}
-          options={[{ value: NONE, label: "None" }, ...(proxyPools || []).map((p) => ({ value: p.id, label: p.name }))]} />
-        <div className="flex gap-2">
-          <Button onClick={handleSubmit} fullWidth disabled={!formData.name || !formData.apiKey || saving}>
-            {saving ? "Saving..." : "Save"}
-          </Button>
-          <Button onClick={handleClose} variant="ghost" fullWidth>Cancel</Button>
-        </div>
-      </div>
-    </Modal>
-  );
-}
-
-AddApiKeyModal.propTypes = {
-  isOpen: PropTypes.bool.isRequired,
-  provider: PropTypes.string,
-  providerName: PropTypes.string,
-  proxyPools: PropTypes.array,
-  onSave: PropTypes.func.isRequired,
-  onClose: PropTypes.func.isRequired,
-};
-
-// ── ConnectionsCard ────────────────────────────────────────────
-// Self-contained card: fetches, displays and manages all connections for a provider.
 export default function ConnectionsCard({ providerId, isOAuth }) {
   const [connections, setConnections] = useState([]);
   const [proxyPools, setProxyPools] = useState([]);
   const [loading, setLoading] = useState(true);
   const [showAddModal, setShowAddModal] = useState(false);
-  const [showEditModal, setShowEditModal] = useState(false);
-  const [selectedConnection, setSelectedConnection] = useState(null);
+  const [addError, setAddError] = useState("");
+  const [editor, setEditor] = useState(null);
   const [providerStrategy, setProviderStrategy] = useState(null);
   const [providerStickyLimit, setProviderStickyLimit] = useState("1");
-  const [confirmState, setConfirmState] = useState(null);
-  const [pageIndex, setPageIndex] = useState(0);
+  const [confirmId, setConfirmId] = useState(null);
   const [loadFailed, setLoadFailed] = useState(false);
-  const [deleteFailed, setDeleteFailed] = useState(false);
+  const [settingsFailed, setSettingsFailed] = useState(false);
+  const [saveError, setSaveError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [savingStrategy, setSavingStrategy] = useState(false);
+  const [query, setQuery] = useState("");
+  const [status, setStatus] = useState("all");
   const headingRef = useRef(null);
   const rangeRef = useRef(null);
+  const restoreFocus = useRef(null);
   const readRef = useRef(null);
+  const session = useRef(null);
+  const provider = AI_PROVIDERS[providerId];
 
   const fetchConnections = useCallback(() => {
+    if (!session.current || session.current.signal.aborted) return;
     readRef.current?.abort();
     const controller = new AbortController();
     readRef.current = controller;
@@ -345,153 +55,234 @@ export default function ConnectionsCard({ providerId, isOAuth }) {
           setLoadFailed(true);
           return;
         }
-        const rows = data.connections.filter(c => c.provider === providerId);
-        setConnections(rows);
-        setPageIndex(page => Math.min(page, Math.max(0, Math.ceil(rows.length / CONNECTIONS_PER_PAGE) - 1)));
+        setConnections(data.connections.filter(c => c.provider === providerId));
         setLoadFailed(false);
       })
       .catch(() => { if (!controller.signal.aborted) setLoadFailed(true); });
   }, [providerId]);
 
+  const fetchSettings = useCallback(signal => {
+    const options = { cache: "no-store", signal };
+    return Promise.all(["/api/proxy-pools?isActive=true", "/api/settings"].map(async url => {
+      const response = await fetch(url, options);
+      return response.ok ? response.json() : null;
+    })).then(([pools, settings]) => {
+      if (signal.aborted) return;
+      if (!Array.isArray(pools?.proxyPools) || !settings) {
+        setSettingsFailed(true);
+        return;
+      }
+      setProxyPools(pools.proxyPools);
+      const override = settings.providerStrategies?.[providerId];
+      setProviderStrategy(override?.fallbackStrategy || null);
+      setProviderStickyLimit(String(override?.stickyRoundRobinLimit ?? 1));
+      setSettingsFailed(false);
+    }).catch(() => { if (!signal.aborted) setSettingsFailed(true); });
+  }, [providerId]);
+
   useEffect(() => {
     const controller = new AbortController();
-    const options = { cache: "no-store", signal: controller.signal };
-    const connectionsRead = fetchConnections();
-    const poolsRead = fetch("/api/proxy-pools?isActive=true", options)
-      .then(res => res.ok ? res.json() : null)
-      .then(data => { if (!controller.signal.aborted && data) setProxyPools(data.proxyPools || []); })
-      .catch(error => { if (!controller.signal.aborted) console.log("Error loading proxy pools:", error); });
-    const settingsRead = fetch("/api/settings", options)
-      .then(res => res.ok ? res.json() : null)
-      .then(data => {
-        if (controller.signal.aborted || !data) return;
-        const override = data.providerStrategies?.[providerId] || {};
-        setProviderStrategy(override.fallbackStrategy || null);
-        setProviderStickyLimit(String(override.stickyRoundRobinLimit ?? 1));
-      })
-      .catch(error => { if (!controller.signal.aborted) console.log("Error loading account selection:", error); });
-    // Don't expose editable defaults while the initial settings are in flight.
-    Promise.all([connectionsRead, poolsRead, settingsRead]).then(() => {
+    session.current = controller;
+    Promise.all([fetchConnections(), fetchSettings(controller.signal)]).then(() => {
       if (!controller.signal.aborted) setLoading(false);
     });
     return () => {
       controller.abort();
       readRef.current?.abort();
     };
-  }, [fetchConnections, providerId]);
+  }, [fetchConnections, fetchSettings]);
 
   const saveStrategy = async (strategy, stickyLimit) => {
+    const { signal } = session.current;
+    setSavingStrategy(true);
+    setSaveError("");
     try {
-      const res = await fetch("/api/settings", { cache: "no-store" });
-      if (!res.ok) return;
+      const res = await fetch("/api/settings", { cache: "no-store", signal });
+      if (!res.ok) throw new Error();
       const data = await res.json();
       const updated = updateAccountStrategy(data.providerStrategies, providerId, strategy, stickyLimit);
-      await fetch("/api/settings", { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ providerStrategies: updated }) });
-    } catch (e) { console.log("saveStrategy error:", e); }
+      const saved = await fetch("/api/settings", {
+        method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ providerStrategies: updated }), signal,
+      });
+      if (!saved.ok) throw new Error();
+      setProviderStrategy(strategy);
+      setProviderStickyLimit(String(updated[providerId]?.stickyRoundRobinLimit ?? 1));
+    } catch {
+      if (signal.aborted) return;
+      setSaveError("Failed to save");
+      await fetchSettings(signal);
+    } finally {
+      if (!signal.aborted) setSavingStrategy(false);
+    }
   };
 
   const { handleSwapPriority, listRef, moving, moveFailed } = useConnectionMove(
     providerId, connections, setConnections, fetchConnections
   );
-
-  const handleDelete = useCallback((id) => {
-    const trigger = document.activeElement;
-    setDeleteFailed(false);
-    setConfirmState({
-      title: "Delete Connection",
-      message: "Delete this connection?",
-      onConfirm: async () => {
-        setConfirmState(null);
-        try {
-          const res = await fetch(`/api/providers/${encodeURIComponent(id)}`, { method: "DELETE" });
-          if (!res.ok) {
-            setDeleteFailed(true);
-            return;
-          }
-          if (document.activeElement === trigger) headingRef.current?.focus();
-          // A delete renumbers the provider, including previously tied priorities.
-          await fetchConnections();
-        } catch { setDeleteFailed(true); }
-      }
+  const busy = moving || saving;
+  const search = query.trim().toLowerCase();
+  const filtered = !!search || status !== "all";
+  const matches = useMemo(() => {
+    if (!filtered) return connections;
+    return connections.filter(row => {
+      if (status !== "all" && (row.isActive !== false) !== (status === "enabled")) return false;
+      return !search || [row.name, row.displayName, row.email].some(name => name?.toLowerCase().includes(search));
     });
-  }, [fetchConnections]);
+  }, [connections, filtered, search, status]);
+  const selection = useVisibleSelection(matches, CONNECTIONS_PER_PAGE);
+  const { rows, selected, selectAllRef, pageIndex, pageStart, lastPage } = selection;
+  const toEnable = selected.filter(c => c.isActive === false && !getConnectionHoldStatus(c));
+  const toDisable = selected.filter(c => c.isActive !== false);
 
-  const handleToggleActive = useCallback(async (id, isActive) => {
-    try {
-      const res = await fetch(`/api/providers/${id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ isActive }) });
-      if (res.ok) setConnections((prev) => prev.map((c) => c.id === id ? { ...c, isActive } : c));
-    } catch (e) { console.log("toggle error:", e); }
+  const beginChange = useCallback(() => {
+    restoreFocus.current = document.activeElement;
+    setSaveError("");
+    setSaving(true);
   }, []);
+  useLayoutEffect(() => {
+    if (saving || !restoreFocus.current) return;
+    const trigger = restoreFocus.current;
+    restoreFocus.current = null;
+    if (document.activeElement === document.body) {
+      (trigger.isConnected && !trigger.disabled ? trigger : headingRef.current)?.focus();
+    }
+  }, [saving]);
 
-  const handleUpdateProxy = useCallback(async (connId, proxyPoolId) => {
+  const handleDelete = useCallback(id => setConfirmId(id), []);
+  const deleteConnection = async () => {
+    const id = confirmId;
+    setConfirmId(null);
+    if (!rows.some(row => row.id === id)) return;
+    const { signal } = session.current;
+    beginChange();
     try {
-      const res = await fetch(`/api/providers/${connId}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ proxyPoolId: proxyPoolId || null }) });
-      if (res.ok) setConnections((prev) => prev.map((c) => c.id === connId ? { ...c, providerSpecificData: { ...c.providerSpecificData, proxyPoolId: proxyPoolId || null } } : c));
-    } catch (e) { console.log("proxy error:", e); }
-  }, []);
+      const res = await fetch(`/api/providers/${encodeURIComponent(id)}`, { method: "DELETE", signal });
+      if (!res.ok) throw new Error();
+      // The database renumbers surviving priorities, including formerly tied rows.
+      await fetchConnections();
+    } catch {
+      if (!signal.aborted) setSaveError("Failed to save");
+    } finally {
+      if (!signal.aborted) setSaving(false);
+    }
+  };
 
+  const setActive = useCallback(async (targets, isActive, retainSelection) => {
+    if (!targets.length) return;
+    const { signal } = session.current;
+    beginChange();
+    const { updated, failed } = await setRowsActive("providers", targets, isActive, signal);
+    if (signal.aborted) return;
+    if (updated.size) setConnections(prev => prev.map(c => updated.has(c.id) ? { ...c, isActive } : c));
+    if (failed.size) setSaveError(translate("Connections updated: {updated}. Failed: {failed}.", { updated: updated.size, failed: failed.size }));
+    retainSelection?.(failed);
+    setSaving(false);
+  }, [beginChange]);
+  const handleToggleActive = useCallback((id, isActive) => setActive([{ id }], isActive), [setActive]);
+  const handleUpdateProxy = useCallback(async (id, proxyPoolId) => {
+    const { signal } = session.current;
+    beginChange();
+    try {
+      const response = await fetch(`/api/providers/${encodeURIComponent(id)}`, {
+        method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ proxyPoolId }), signal,
+      });
+      const data = response.ok ? await response.json() : null;
+      if (signal.aborted) return;
+      if (data?.connection?.id !== id || (data.connection.providerSpecificData?.proxyPoolId ?? null) !== proxyPoolId) {
+        setSaveError("Failed to save");
+        return;
+      }
+      setConnections(prev => prev.map(c => c.id === id ? data.connection : c));
+    } catch {
+      if (!signal.aborted) setSaveError("Failed to save");
+    } finally {
+      if (!signal.aborted) setSaving(false);
+    }
+  }, [beginChange]);
   const handleMoveUp = useCallback((index) => handleSwapPriority(index, index - 1), [handleSwapPriority]);
   const handleMoveDown = useCallback((index) => handleSwapPriority(index, index + 1), [handleSwapPriority]);
-  const handleEditConnection = useCallback((conn) => { setSelectedConnection(conn); setShowEditModal(true); }, []);
+  const handleEditConnection = useCallback(connection => setEditor({ connection, open: true }), []);
+  const closeEditor = () => setEditor(current => current === editor && current?.open ? { ...current, open: false } : current);
 
-  const handleSaveApiKey = async (formData) => {
+  const openAdd = () => {
+    setAddError("");
+    setShowAddModal(true);
+  };
+  const handleSaveApiKey = async formData => {
+    const { signal } = session.current;
+    setSaving(true);
+    setAddError("");
     try {
-      const res = await fetch("/api/providers", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ provider: providerId, ...formData }) });
-      if (res.ok) { await fetchConnections(); return true; }
-    } catch (e) { console.log("save apikey error:", e); }
+      const res = await fetch("/api/providers", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ provider: providerId, ...formData }), signal,
+      });
+      if (res.ok) {
+        await fetchConnections();
+        return true;
+      }
+    } catch {
+      if (signal.aborted) return false;
+    } finally {
+      if (!signal.aborted) setSaving(false);
+    }
+    setAddError("Failed to save connection");
     return false;
   };
-
-  const handleUpdateConnection = async (formData) => {
+  const handleUpdateConnection = async formData => {
+    const { signal } = session.current;
+    setSaving(true);
     try {
-      const res = await fetch(`/api/providers/${selectedConnection.id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(formData) });
-      if (res.ok) { await fetchConnections(); setShowEditModal(false); }
-    } catch (e) { console.log("update connection error:", e); }
+      const res = await fetch(`/api/providers/${encodeURIComponent(editor.connection.id)}`, {
+        method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(formData), signal,
+      });
+      if (!res.ok || signal.aborted) return false;
+      await fetchConnections();
+      closeEditor();
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (!signal.aborted) setSaving(false);
+    }
   };
 
-  if (loading) return <Card><div className="h-20 animate-pulse bg-black/5 rounded-lg" /></Card>;
-
-  const pageStart = pageIndex * CONNECTIONS_PER_PAGE;
-  const lastPage = Math.ceil(connections.length / CONNECTIONS_PER_PAGE) - 1;
-  const goToPage = (page) => {
-    setPageIndex(page);
-    // The button used to reach an edge is about to become disabled.
+  if (loading) return <Card><div role="status" aria-label="Loading..." className="h-20 animate-pulse bg-surface-2 rounded-lg" /></Card>;
+  const goToPage = page => {
+    selection.goToPage(page);
     if (page === 0 || page === lastPage) rangeRef.current?.focus();
+  };
+  const resetFilters = () => {
+    setQuery("");
+    setStatus("all");
+    selection.goToPage(0);
+    headingRef.current?.focus();
   };
 
   return (
     <>
       <Card className="provider-detail-section">
-        <div className="provider-detail-toolbar mb-5">
+        <div className="provider-detail-toolbar mb-4">
           <h2 ref={headingRef} tabIndex={-1} className="text-lg font-semibold">Connections</h2>
           <div className="flex flex-wrap items-center gap-2">
-            <Select
-              aria-label="Account selection"
-              options={PROVIDER_ACCOUNT_STRATEGIES}
-              value={providerStrategy || "inherit"}
-              selectClassName="min-h-9 sm:text-xs"
-              onChange={(event) => {
-                const strategy = event.target.value === "inherit" ? null : event.target.value;
-                const enabled = strategy === "round-robin";
-                setProviderStrategy(strategy);
-                if (enabled && !providerStickyLimit) setProviderStickyLimit("1");
-                saveStrategy(strategy, enabled ? (providerStickyLimit || "1") : providerStickyLimit);
-              }}
-            />
+            <Select aria-label="Account selection" options={PROVIDER_ACCOUNT_STRATEGIES} disabled={settingsFailed || savingStrategy}
+              value={providerStrategy || "inherit"} selectClassName="min-h-9 sm:text-xs"
+              onChange={event => saveStrategy(event.target.value === "inherit" ? null : event.target.value, providerStickyLimit)} />
             {providerStrategy === "round-robin" && (
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-xs text-text-muted">Sticky:</span>
-                <input
-                  type="number" min={1} value={providerStickyLimit}
-                  onChange={(e) => { setProviderStickyLimit(e.target.value); saveStrategy("round-robin", e.target.value); }}
-                  className="w-16 px-2 py-1 text-xs border border-border rounded-md bg-background focus:outline-none focus:border-primary"
-                />
-              </div>
+              <label className="flex items-center gap-1.5 text-xs text-text-muted">Sticky:
+                <input type="number" min={1} value={providerStickyLimit} disabled={settingsFailed || savingStrategy}
+                  onChange={event => setProviderStickyLimit(event.target.value)}
+                  onBlur={event => saveStrategy("round-robin", event.target.value || "1")}
+                  onKeyDown={event => { if (event.key === "Enter") event.currentTarget.blur(); }}
+                  className="w-16 rounded-md border border-border bg-surface px-2 py-1 text-xs focus:border-primary" />
+              </label>
             )}
           </div>
         </div>
-
-        {(moveFailed || deleteFailed) && <p role="alert" className="pb-2 text-sm text-red-500">Failed to save</p>}
+        {settingsFailed && <div role="alert" className="mb-3 flex flex-wrap items-center gap-2 text-sm text-red-600 dark:text-red-400">
+          Could not load proxy pools or account settings.
+          <Button size="sm" variant="secondary" onClick={() => fetchSettings(session.current.signal)}>Retry</Button>
+        </div>}
+        {(moveFailed || saveError) && <p role="alert" className="pb-2 text-sm text-red-600 dark:text-red-400">{saveError || "Failed to save"}</p>}
         {loadFailed ? (
           <div role="alert" className="flex flex-wrap items-center gap-3 text-sm text-red-500">
             Could not load
@@ -501,74 +292,75 @@ export default function ConnectionsCard({ providerId, isOAuth }) {
           <div className="provider-empty-state">
             <span aria-hidden="true" className="material-symbols-outlined text-[28px] text-text-muted/60">link</span>
             <p className="text-sm text-text-muted">No connections yet</p>
-            <Button size="sm" icon="add" onClick={() => setShowAddModal(true)}>Add Connection</Button>
+            <Button size="sm" icon="add" disabled={busy || settingsFailed} onClick={openAdd}>Add Connection</Button>
           </div>
         ) : (
           <>
-            {lastPage > 0 && (
-              <div className="flex min-w-0 flex-wrap items-center justify-end gap-x-3 gap-y-1 pb-2">
-                <span ref={rangeRef} tabIndex={-1} className="text-xs tabular-nums text-text-muted" aria-live="polite" aria-atomic="true">
-                  {pageStart + 1}–{Math.min(pageStart + CONNECTIONS_PER_PAGE, connections.length)} / {connections.length}
-                </span>
-                <div className="flex items-center">
-                  {lastPage > 1 && <Button type="button" variant="ghost" size="sm" icon="first_page" className="w-11" aria-label="First Page" disabled={!pageIndex} onClick={() => goToPage(0)} />}
-                  <Button type="button" variant="ghost" size="sm" icon="chevron_left" className="w-11" aria-label="Previous page" disabled={!pageIndex} onClick={() => goToPage(pageIndex - 1)} />
-                  <Button type="button" variant="ghost" size="sm" icon="chevron_right" className="w-11" aria-label="Next page" disabled={pageIndex === lastPage} onClick={() => goToPage(pageIndex + 1)} />
-                  {lastPage > 1 && <Button type="button" variant="ghost" size="sm" icon="last_page" className="w-11" aria-label="Last Page" disabled={pageIndex === lastPage} onClick={() => goToPage(lastPage)} />}
-                </div>
+            {(connections.length > 1 || filtered) && (
+              <div className="mb-2 flex min-w-0 flex-wrap items-center gap-2">
+                <Input type="search" icon="search" aria-label="Search connections" placeholder="Search connections" className="flex-[1_1_12rem]"
+                  inputClassName="sm:min-h-9 sm:py-1.5" value={query} disabled={busy}
+                  onChange={event => { setQuery(event.target.value); selection.goToPage(0); }} />
+                <Select aria-label="Filter connections by status" options={statusOptions} selectClassName="sm:min-h-9 sm:py-1.5"
+                  value={status} disabled={busy} onChange={event => { setStatus(event.target.value); selection.goToPage(0); }} />
+                {filtered && <Button size="sm" variant="ghost" disabled={busy} onClick={resetFilters}>Clear filters</Button>}
               </div>
             )}
-            <fieldset key={pageIndex} ref={listRef} disabled={moving} aria-busy={moving} aria-label="Connections" tabIndex={-1}
+            {filtered && <p className="mb-2 text-xs text-text-muted">{rows.length ? "Clear filters to change priority." : "No connections match your filters."}</p>}
+            {rows.length > 0 && <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-border-subtle pb-2">
+              <label className="flex min-h-9 cursor-pointer items-center gap-2 pl-1 text-xs text-text-muted sm:pl-2">
+                <input ref={selectAllRef} type="checkbox" checked={selection.allSelected} disabled={busy}
+                  onChange={selection.selectAll} className="size-4 accent-primary" />
+                {lastPage > 0 ? "Select page" : "Select all"}
+              </label>
+              <div className="flex flex-wrap items-center gap-x-2">
+                <span ref={rangeRef} tabIndex={-1} className="text-xs tabular-nums text-text-muted" aria-live="polite" aria-atomic="true">
+                  {pageStart + 1}–{pageStart + rows.length} / {matches.length}
+                </span>
+                {lastPage > 0 && <div className="flex items-center">
+                  {lastPage > 1 && <Button variant="ghost" size="sm" icon="first_page" className="w-11" aria-label="First Page" disabled={busy || !pageIndex} onClick={() => goToPage(0)} />}
+                  <Button variant="ghost" size="sm" icon="chevron_left" className="w-11" aria-label="Previous page" disabled={busy || !pageIndex} onClick={() => goToPage(pageIndex - 1)} />
+                  <Button variant="ghost" size="sm" icon="chevron_right" className="w-11" aria-label="Next page" disabled={busy || pageIndex === lastPage} onClick={() => goToPage(pageIndex + 1)} />
+                  {lastPage > 1 && <Button variant="ghost" size="sm" icon="last_page" className="w-11" aria-label="Last Page" disabled={busy || pageIndex === lastPage} onClick={() => goToPage(lastPage)} />}
+                </div>}
+              </div>
+            </div>}
+            {selected.length > 0 && <div className="flex min-w-0 flex-wrap items-center gap-2 border-b border-border-subtle py-2">
+              <span role="status" className="mr-auto text-xs tabular-nums text-text-muted">{translate("{count} selected", { count: selected.length })}</span>
+              <Button size="sm" variant="secondary" disabled={busy || !toEnable.length} onClick={() => setActive(toEnable, true, selection.retainSelection)}>Enable Selected</Button>
+              <Button size="sm" variant="secondary" disabled={busy || !toDisable.length} onClick={() => setActive(toDisable, false, selection.retainSelection)}>Disable Selected</Button>
+              <Button size="sm" variant="ghost" disabled={busy} onClick={selection.clearSelection}>Clear</Button>
+            </div>}
+            <fieldset key={pageIndex} ref={listRef} disabled={busy} aria-busy={busy} aria-label="Connections" tabIndex={-1}
               className="flex min-w-0 flex-col divide-y divide-border-subtle max-h-[min(500px,65dvh)] overflow-y-auto pr-1">
-              {connections.slice(pageStart, pageStart + CONNECTIONS_PER_PAGE).map((conn, offset) => (
-                <MemoConnectionRow
-                  key={conn.id}
-                  connection={conn}
-                  proxyPools={proxyPools}
-                  isOAuth={isOAuth}
-                  isFirst={pageStart + offset === 0}
-                  isLast={pageStart + offset === connections.length - 1}
-                  index={pageStart + offset}
-                  onMoveUp={handleMoveUp}
-                  onMoveDown={handleMoveDown}
-                  onToggleActive={handleToggleActive}
-                  onUpdateProxy={handleUpdateProxy}
-                  onEdit={handleEditConnection}
-                  onDelete={handleDelete}
-                />
+              {rows.map((conn, offset) => (
+                <div key={conn.id} className="flex min-w-0 items-center gap-1 pl-1 sm:pl-2">
+                  <input type="checkbox" aria-label={translate("Select {name}", { name: conn.name || conn.email || conn.displayName || `#${conn.priority}` })}
+                    {...selection.checkboxProps(conn.id)} className="size-4 shrink-0 accent-primary" />
+                  <div className="min-w-0 flex-1">
+                    <ConnectionRow connection={conn} proxyPools={proxyPools} isOAuth={isOAuth}
+                      isFirst={filtered || pageStart + offset === 0} isLast={filtered || pageStart + offset === connections.length - 1}
+                      index={pageStart + offset} onMoveUp={handleMoveUp} onMoveDown={handleMoveDown}
+                      onToggleActive={handleToggleActive} onUpdateProxy={settingsFailed ? null : handleUpdateProxy}
+                      onEdit={handleEditConnection} onDelete={handleDelete} />
+                  </div>
+                </div>
               ))}
             </fieldset>
             <div className="mt-4 flex justify-stretch sm:justify-start">
-              <Button size="sm" icon="add" onClick={() => setShowAddModal(true)}>Add</Button>
+              <Button size="sm" icon="add" disabled={busy || settingsFailed} onClick={openAdd}>Add</Button>
             </div>
           </>
         )}
       </Card>
-
-      <AddApiKeyModal
-        isOpen={showAddModal}
-        provider={providerId}
-        proxyPools={proxyPools}
-        onSave={handleSaveApiKey}
-        onClose={() => setShowAddModal(false)}
-      />
-      <EditConnectionModal
-        isOpen={showEditModal}
-        connection={selectedConnection}
-        proxyPools={proxyPools}
-        onSave={handleUpdateConnection}
-        onClose={() => setShowEditModal(false)}
-      />
-
-      {/* Confirm Modal */}
-      <ConfirmModal
-        isOpen={!!confirmState}
-        onClose={() => setConfirmState(null)}
-        onConfirm={confirmState?.onConfirm}
-        title={confirmState?.title || "Confirm"}
-        message={confirmState?.message}
-        variant="danger"
-      />
+      <AddApiKeyModal isOpen={showAddModal} provider={providerId} providerName={provider?.name} authType={provider?.authType}
+        authHint={provider?.authHint} website={provider?.website} proxyPools={proxyPools}
+        error={addError} existingNames={showAddModal ? connections.map(c => c.name).filter(Boolean) : undefined}
+        onSave={handleSaveApiKey} onBulkDone={fetchConnections} onClose={() => { setAddError(""); setShowAddModal(false); }} />
+      <EditConnectionModal isOpen={!!editor?.open} connection={editor?.connection} proxyPools={proxyPools}
+        onSave={handleUpdateConnection} onClose={closeEditor} />
+      <ConfirmModal isOpen={!!confirmId} onClose={() => setConfirmId(null)} onConfirm={deleteConnection}
+        title="Delete Connection" message="Delete this connection?" variant="danger" />
     </>
   );
 }

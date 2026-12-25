@@ -1,7 +1,9 @@
 import { v4 as uuidv4 } from "uuid";
+import { isDeepStrictEqual } from "node:util";
+import { PROVIDER_IDENTITIES } from "open-sse/providers/identity.js";
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
-import { getScopedCache } from "../helpers/scopedCache.js";
+import { getScopedCache, readScopeRevision } from "../helpers/scopedCache.js";
 import { bumpScopeRevisions, connectionScopes, invalidateCommittedScopes } from "../helpers/cacheRevisions.js";
 import { nodeModelOwners } from "../helpers/nodeOwnership.js";
 
@@ -52,19 +54,100 @@ export async function getProviderNodes(filter = {}) {
     db.all(`SELECT * FROM providerNodes${type ? " WHERE type = ?" : ""}`, type ? [type] : []).map(rowToNode));
 }
 
-export async function getProviderNodeById(id) {
+export async function getProviderNodeById(id, snapshot) {
   const db = await getAdapter();
-  return getScopedCache(db, "nodes").get(["providerNodes", "internal", "id", id], ["nodes"], () =>
+  const read = () => getScopedCache(db, "nodes").get(["providerNodes", "internal", "id", id], ["nodes"], () =>
     rowToNode(db.get(`SELECT * FROM providerNodes WHERE id = ?`, [id])));
+  if (!snapshot) return read();
+  for (;;) {
+    const revision = readScopeRevision(db, ["connectionImport"]);
+    const node = await read();
+    if (readScopeRevision(db, ["connectionImport"]) !== revision) continue;
+    snapshot.importRevision = revision;
+    return node;
+  }
 }
 
-function assertPrefixAvailable(db, prefix, id) {
-  // Check all three compatible types, including inactive nodes, under the
-  // same transaction as the write. A different node's ID is also routable.
-  for (const row of db.all("SELECT id, data FROM providerNodes WHERE id <> ?", [id])) {
-    if (row.id === prefix || parseJson(row.data, {}).prefix === prefix) {
-      throw Object.assign(new Error("Provider prefix conflict"), { code: "PROVIDER_PREFIX_CONFLICT" });
+// Inactive nodes still reserve their public names. An account without a node
+// can also be published under its stored prefix. Never claim either identity.
+function otherOwners(db, id) {
+  return db.all(`SELECT id, json_extract(data, '$.prefix') AS prefix FROM providerNodes WHERE id <> ?
+    UNION ALL
+    SELECT DISTINCT provider, json_extract(data, '$.providerSpecificData.prefix') FROM providerConnections
+    WHERE provider <> ? AND NOT EXISTS (SELECT 1 FROM providerNodes WHERE id = provider)`, [id, id]);
+}
+
+function prefixConflict() {
+  throw Object.assign(new Error("Provider prefix conflict"), { code: "PROVIDER_PREFIX_CONFLICT" });
+}
+
+// Use the indexed providerAlias| range (the next ASCII byte after | is }).
+// Check the stored owner too: older keys can contain literal | characters.
+function ownerModels(db, owner) {
+  const rows = db.all(`SELECT key, value FROM kv WHERE scope = 'customModels' AND key >= ? AND key < ?`,
+    [`${owner}|`, `${owner}}`]);
+  for (const row of rows) row.value = JSON.parse(row.value);
+  return rows.filter(row => row.value.providerAlias === owner);
+}
+
+function assertPrefixAvailable(db, prefix, others) {
+  if (Object.hasOwn(PROVIDER_IDENTITIES, prefix)
+    || others.some(row => row.id === prefix || row.prefix === prefix)
+    || db.get("SELECT 1 FROM kv WHERE scope = 'disabledModels' AND key = ?", [prefix])
+    || ownerModels(db, prefix).length) prefixConflict();
+}
+
+// Prefixes are mutable display names. Move their owned state to the stable
+// node ID on rename, so reusing a former prefix cannot inherit it.
+function migratePrefix(db, { id, prefix }, scopes) {
+  const declarations = ownerModels(db, id);
+  const nativeIds = new Set(declarations.map(row => row.value.id));
+  const legacy = ownerModels(db, prefix);
+  if (legacy.length) {
+    const stored = new Map(declarations.map(row => [row.key, row.value]));
+    for (const row of legacy) {
+      const key = id + row.key.slice(prefix.length);
+      const value = { ...row.value, providerAlias: id };
+      nativeIds.add(value.id);
+      if (stored.has(key)) {
+        if (!isDeepStrictEqual(stored.get(key), value)) {
+          throw Object.assign(new Error("Conflicting model declarations"), { code: "PROVIDER_MODEL_CONFLICT" });
+        }
+        db.run("DELETE FROM kv WHERE scope = 'customModels' AND key = ?", [row.key]);
+      } else {
+        db.run("UPDATE kv SET key = ?, value = ? WHERE scope = 'customModels' AND key = ?",
+          [key, stringifyJson(value), row.key]);
+      }
     }
+    scopes.push("customModels");
+  }
+  const disabled = key => db.get("SELECT value FROM kv WHERE scope = 'disabledModels' AND key = ?", [key]);
+  const previous = disabled(prefix);
+  if (previous) {
+    const current = disabled(id);
+    const ids = new Set([...(current ? JSON.parse(current.value) : []), ...JSON.parse(previous.value)]);
+    db.run(`INSERT INTO kv(scope, key, value) VALUES('disabledModels', ?, ?)
+      ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value`, [id, stringifyJson([...ids])]);
+    db.run("DELETE FROM kv WHERE scope = 'disabledModels' AND key = ?", [prefix]);
+    scopes.push("disabledModels");
+  }
+  return nativeIds;
+}
+
+function removeNodeSettings(db, id, scopes) {
+  const row = db.get("SELECT data FROM settings WHERE id = 1");
+  if (!row) return;
+  const settings = JSON.parse(row.data);
+  let changed = false;
+  for (const key of ["providerStrategies", "providerThinking", "providerServiceTier"]) {
+    if (settings[key] && Object.hasOwn(settings[key], id)) {
+      delete settings[key][id];
+      changed = true;
+    }
+  }
+  if (changed) {
+    db.run("UPDATE settings SET data = ? WHERE id = 1", [stringifyJson(settings)]);
+    scopes.push("settings");
   }
 }
 
@@ -79,7 +162,10 @@ export async function createProviderNode(data, { checkPrefix = false } = {}) {
     ...(data.type === "openai-compatible" ? { forceStream: data.forceStream === true } : {}),
   };
   db.transaction(() => {
-    if (checkPrefix) assertPrefixAvailable(db, node.prefix, node.id);
+    if (checkPrefix) {
+      if (db.get("SELECT 1 FROM providerNodes WHERE id = ?", [node.id])) prefixConflict();
+      assertPrefixAvailable(db, node.prefix, otherOwners(db, node.id));
+    }
     upsert(db, node);
     bumpScopeRevisions(db, ["nodes"]);
   });
@@ -87,7 +173,7 @@ export async function createProviderNode(data, { checkPrefix = false } = {}) {
   return node;
 }
 
-export async function updateProviderNode(id, data) {
+export async function updateProviderNode(id, data, { expected, importRevision, updatedAt } = {}) {
   const db = await getAdapter();
   let result = null;
   let scopes;
@@ -95,16 +181,44 @@ export async function updateProviderNode(id, data) {
     const row = db.get(`SELECT * FROM providerNodes WHERE id = ?`, [id]);
     if (!row) return;
     const current = rowToNode(row);
-    if (data?.prefix && data.prefix !== current.prefix) assertPrefixAvailable(db, data.prefix, id);
-    result = { ...current, ...data, id, updatedAt: new Date().toISOString() };
+    if (Object.hasOwn(PROVIDER_IDENTITIES, id)) prefixConflict();
+    // Disjoint sparse edits may merge. The URL and API type are one decision:
+    // either changing in flight invalidates validation of the other.
+    if ((updatedAt !== undefined && current.updatedAt !== updatedAt)
+      || (importRevision !== undefined && readScopeRevision(db, ["connectionImport"]) !== importRevision)
+      || (expected && (current.type !== expected.type || current.createdAt !== expected.createdAt
+        || Object.keys(data).some(key => current[key] !== expected[key])
+        || (Object.hasOwn(data, "apiType") && current.baseUrl !== expected.baseUrl)
+        || (Object.hasOwn(data, "baseUrl") && current.apiType !== expected.apiType)))) {
+      throw Object.assign(new Error("Provider node changed"), { code: "STALE_PROVIDER_NODE" });
+    }
+    scopes = ["nodes"];
+    let nativeIds;
+    if (data.prefix && data.prefix !== current.prefix) {
+      const others = otherOwners(db, id);
+      assertPrefixAvailable(db, data.prefix, others);
+      if (current.prefix !== id && nodeModelOwners(current, others).has(current.prefix)) {
+        nativeIds = migratePrefix(db, current, scopes);
+      }
+    }
+    const previous = Date.parse(current.updatedAt);
+    const now = Date.now();
+    result = { ...current, ...data, id, updatedAt: new Date(previous >= now ? previous + 1 : now).toISOString() };
     if (result.type !== "openai-compatible") delete result.forceStream;
     else if (Object.hasOwn(result, "forceStream")) result.forceStream = result.forceStream === true;
     upsert(db, result);
-    scopes = ["nodes"];
-    if (["name", "prefix", "apiType", "baseUrl", "type", "forceStream"].some(key => Object.hasOwn(data || {}, key))) {
+    if (["name", "prefix", "apiType", "baseUrl", "type", "forceStream"].some(key => Object.hasOwn(data, key))) {
       for (const account of db.all(`SELECT id, data FROM providerConnections WHERE provider = ?`, [id])) {
-        const extra = parseJson(account.data, {});
+        const extra = JSON.parse(account.data);
         const providerSpecificData = { ...extra.providerSpecificData };
+        if (nativeIds && Array.isArray(providerSpecificData.enabledModels)) {
+          const route = current.prefix + "/";
+          // A declared "team/model" is a native ID, not a prefix to strip.
+          providerSpecificData.enabledModels = providerSpecificData.enabledModels.map(value => {
+            const model = typeof value === "string" ? value.trim() : "";
+            return model.startsWith(route) && !nativeIds.has(model) ? id + model.slice(current.prefix.length) : value;
+          });
+        }
         for (const [source, target] of [["name", "nodeName"], ["prefix", "prefix"], ["baseUrl", "baseUrl"]]) {
           if (result[source] !== undefined) providerSpecificData[target] = result[source];
         }
@@ -115,10 +229,13 @@ export async function updateProviderNode(id, data) {
           delete providerSpecificData.apiType;
           delete providerSpecificData.forceStream;
         }
-        // Read and merge each current row inside the same transaction. Preserve
-        // rotated tokens, per-account proxy/model policy and runtime overlays.
+        // Preserve account credentials, proxy, disabled state and runtime.
+        // Fence delayed probes even after an A -> B -> A endpoint edit.
+        if (isDeepStrictEqual(providerSpecificData, extra.providerSpecificData)) continue;
+        extra.providerSpecificData = providerSpecificData;
+        extra.credentialEpoch = uuidv4();
         db.run(`UPDATE providerConnections SET data = ?, updatedAt = ? WHERE id = ?`,
-          [stringifyJson({ ...extra, providerSpecificData }), result.updatedAt, account.id]);
+          [stringifyJson(extra), result.updatedAt, account.id]);
       }
       scopes.push(...connectionScopes([id]));
     }
@@ -136,19 +253,22 @@ export async function deleteProviderNode(id) {
     const row = db.get(`SELECT * FROM providerNodes WHERE id = ?`, [id]);
     if (!row) return;
     removed = rowToNode(row);
-    const otherNodes = db.all(`SELECT * FROM providerNodes WHERE id <> ?`, [id]).map(rowToNode);
-    const owners = nodeModelOwners(removed, otherNodes);
-    // Keep account, runtime and declaration deletion in the node's transaction.
-    // A failed final DELETE must not leave a retained node without its keys.
-    db.run(`DELETE FROM providerConnections WHERE provider = ?`, [id]);
-    db.run(`DELETE FROM connectionRuntime WHERE provider = ?`, [id]);
-    for (const model of db.all(`SELECT key, value FROM kv WHERE scope = 'customModels'`)) {
-      if (owners.has(parseJson(model.value)?.providerAlias)) {
+    const owners = nodeModelOwners(removed, otherOwners(db, id));
+    scopes = ["nodes"];
+    if (owners.has(id)) {
+      db.run(`DELETE FROM providerConnections WHERE provider = ?`, [id]);
+      db.run(`DELETE FROM connectionRuntime WHERE provider = ?`, [id]);
+      scopes.push(...connectionScopes([id]), ...connectionScopes([id], true));
+      removeNodeSettings(db, id, scopes);
+    }
+    for (const owner of owners) {
+      for (const model of ownerModels(db, owner)) {
         db.run(`DELETE FROM kv WHERE scope = 'customModels' AND key = ?`, [model.key]);
       }
+      db.run("DELETE FROM kv WHERE scope = 'disabledModels' AND key = ?", [owner]);
     }
+    scopes.push("customModels", "disabledModels");
     db.run(`DELETE FROM providerNodes WHERE id = ?`, [id]);
-    scopes = ["nodes", "customModels", ...connectionScopes([id]), ...connectionScopes([id], true)];
     bumpScopeRevisions(db, scopes);
   });
   if (removed) invalidateCommittedScopes(db, scopes);

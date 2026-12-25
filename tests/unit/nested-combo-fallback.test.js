@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const io = vi.hoisted(() => ({ combos: {}, settings: {}, select: vi.fn(), chat: vi.fn(), facts: vi.fn(), network: vi.fn(), health: vi.fn() }));
 vi.mock("open-sse/index.js", () => ({}));
 vi.mock("@/lib/localDb", () => ({
-  getComboByName: async name => io.combos[name] ? { name, models: io.combos[name] } : null,
+  getComboByName: async name => io.combos[name] ? { id: `id-${name}`, name, models: io.combos[name] } : null,
   getSettings: async () => io.settings,
   getModelAliases: async () => ({}), getProviderNodes: async () => [], isApiKeyRequired: () => false,
 }));
@@ -225,12 +225,44 @@ describe("nested multimodal fallback (9router #6212 / #6213)", () => {
   });
 });
 
+describe("combo-specific token saver exclusions", () => {
+  it("combines ancestor and child exclusions without affecting fallback siblings or concurrent direct calls", async () => {
+    io.settings = {
+      rtkEnabled: true, headroomEnabled: true, cavemanEnabled: true, ponytailEnabled: true, pxpipeEnabled: false,
+      comboTokenSaverRules: [
+        { name: "structured", comboIds: ["id-root", "id-extra"], skip: ["caveman", "ponytail"] },
+        { name: "private tools", comboIds: ["id-pool"], skip: ["headroom"] },
+      ],
+    };
+    io.chat.mockImplementation(async ({ body }) => body.model === primary ? fail() : { success: true, response: Response.json(body) });
+    const [root, direct] = await Promise.all([request(), request("direct", undefined, "openai/direct")]);
+    expect(root.status).toBe(200);
+    expect(direct.status).toBe(200);
+    const byModel = Object.fromEntries(io.chat.mock.calls.map(([options]) => [options.body.model, options]));
+    expect(byModel[primary]).toMatchObject({ rtkEnabled: true, headroomEnabled: false, cavemanEnabled: false, ponytailEnabled: false, pxpipeEnabled: false });
+    expect(byModel[backup]).toMatchObject({ rtkEnabled: true, headroomEnabled: true, cavemanEnabled: false, ponytailEnabled: false });
+    expect(byModel["openai/direct"]).toMatchObject({ rtkEnabled: true, headroomEnabled: true, cavemanEnabled: true, ponytailEnabled: true, pxpipeEnabled: false });
+  });
+
+  it("does not restore a disabled saver for the Fusion judge or its parallel panel members", async () => {
+    io.combos.root = [primary, backup];
+    io.settings = { rtkEnabled: true, comboStrategies: { root: { fallbackStrategy: "fusion", judgeModel: "openai/judge" } },
+      comboTokenSaverRules: [{ name: "agents", comboIds: ["id-root"], skip: ["rtk"] }] };
+    io.chat.mockImplementation(async ({ body }) => ({
+      success: true, response: Response.json({ choices: [{ message: { role: "assistant", content: body.model } }] }),
+    }));
+    const response = await request("question");
+    expect((await response.json()).choices[0].message.content).toBe("openai/judge");
+    expect(io.chat.mock.calls.map(([o]) => o.rtkEnabled)).toEqual([false, false, false]);
+  });
+});
+
 describe("operator-controlled route metadata (#5313)", () => {
   afterEach(() => vi.unstubAllEnvs());
 
   it("removes unsolicited routing labels and never exposes them on a failed request", async () => {
     vi.stubEnv("KITSUNE_ROUTER_ROUTE_HEADERS", "0");
-    const fake = { "x-kitsune-router-provider": "forged", "x-kitsune-router-attempts": "888", "x-kitsune-router-combo": "forged" };
+    const fake = { "x-kitsune-router-provider": "forged", "x-kitsune-router-attempts": "888", "x-kitsune-router-combo": "forged", "x-kitsune-router-context-window": "90000" };
     io.chat.mockResolvedValueOnce({ success: true, response: Response.json({ ok: true }, { headers: fake }) });
     const response = await request();
     expect(JSON.stringify(Object.fromEntries(response.headers))).not.toContain("x-kitsune-router-");
@@ -245,12 +277,14 @@ describe("operator-controlled route metadata (#5313)", () => {
   it("identifies the winning nested route independently of simultaneous direct requests", async () => {
     vi.stubEnv("KITSUNE_ROUTER_ROUTE_HEADERS", "1");
     io.chat.mockImplementation(async ({ modelInfo }) => modelInfo.model === "image-a" ? fail() : {
-      success: true, response: Response.json({ answer: modelInfo.model }, { headers: { "access-control-expose-headers": "x-request-id" } }),
+      success: true, contextWindow: modelInfo.model === "image-b" ? 131072 : null,
+      response: Response.json({ answer: modelInfo.model }, { headers: { "access-control-expose-headers": "x-request-id", "x-kitsune-router-context-window": "7" } }),
     });
     const [nested, direct] = await Promise.all([request(), request("hello", undefined, "openai/direct")]);
     expect(Object.fromEntries(nested.headers)).toMatchObject({
       "x-kitsune-router-provider": "openai", "x-kitsune-router-model": "image-b",
       "x-kitsune-router-combo": "root", "x-kitsune-router-attempts": "2",
+      "x-kitsune-router-context-window": "131072",
     });
     expect(nested.headers.get("access-control-expose-headers")).toContain("x-request-id");
     expect(nested.headers.get("access-control-expose-headers")).toContain("x-kitsune-router-attempts");
@@ -258,6 +292,7 @@ describe("operator-controlled route metadata (#5313)", () => {
     expect(direct.headers.get("x-kitsune-router-model")).toBe("direct");
     expect(direct.headers.get("x-kitsune-router-attempts")).toBe("1");
     expect(direct.headers.has("x-kitsune-router-combo")).toBe(false);
+    expect(direct.headers.has("x-kitsune-router-context-window")).toBe(false);
     expect(await nested.json()).toEqual({ answer: "image-b" });
   });
 

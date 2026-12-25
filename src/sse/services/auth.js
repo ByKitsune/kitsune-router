@@ -1,22 +1,22 @@
 import { supportsQuotaCaps } from "@/shared/utils/quotaCaps.js";
+import { admissionModel, hasAccountModelAllowlist, isConnectionModelEnabled, routableAccount } from "@/shared/utils/enabledModels.js";
 import { nativeProfilesOnly, nativeProfileAllows } from "open-sse/services/nativeProfileGuard.js";
-import { leastBusyAccounts } from "./accountLoad.js";
+import { chooseRoundRobin, leastBusyAccounts } from "./accountLoad.js";
 import { getProviderConnections, getProviderConnectionById, validateApiKey, updateProviderConnection, getSettings, getProxyPools } from "@/lib/localDb";
 import { createHash } from "node:crypto";
 import { getDbImportGeneration } from "@/lib/db/helpers/importGeneration.js";
-import { getAdapter } from "@/lib/db/driver.js";
-import { readScopeRevision } from "@/lib/db/helpers/scopedCache.js";
 import { resolveConnectionProxyConfig, pickProxyPoolId } from "@/lib/network/connectionProxy";
 import { formatRetryAfter, checkFallbackError, classifyAvailabilityError, isRequestValidationError, createModelLockReader, getModelLockIdentity, buildModelLockUpdate, needsOperatorReauth, isAccountStateDenial, isGoogleMonthlyAllowanceDenial } from "open-sse/services/accountFallback.js";
 import { MAX_RATE_LIMIT_COOLDOWN_MS, TRANSIENT_COOLDOWN_MS, GOOGLE_MONTHLY_ALLOWANCE_COOLDOWN_MS, CODEX_ENTITLEMENT_DENIAL_MS, CODEX_ENTITLEMENT_DENIAL_TEXT, CODEX_SUBSCRIPTION_SHARING_QUOTA_CODE, OPENCODE_QUOTA_CODES, OPENCODE_QUOTA_PROVIDERS } from "open-sse/config/errorConfig.js";
 import { resolveProviderId, FREE_PROVIDERS } from "@/shared/constants/providers.js";
 import { safeAccountLabel, redactAccountName } from "@/shared/utils/accountRedaction.js";
 import { setBounded, CACHE_LIMITS } from "open-sse/utils/boundedCache.js";
+import { redactClientDiagnostic } from "open-sse/utils/clientErrors.js";
 import { getAntigravityModelQuota, getAntigravityQuotaCache } from "./antigravityQuota.js";
 import { getClaudeUsage } from "open-sse/services/usage/claude.js";
 import { getGlmUsage } from "open-sse/services/usage/glm.js";
 import { getOllamaUsage } from "open-sse/services/usage/ollama.js";
-import { CLAUDE_ACCESS, savedClaudeAccessRestriction } from "open-sse/services/claudeAccountPolicy.js";
+import { CLAUDE_ACCESS } from "open-sse/services/claudeAccountPolicy.js";
 import { recordClaudeAccessFailure } from "./claudeConnectionState.js";
 import { getCodexUsage } from "open-sse/services/usage/codex.js";
 import {
@@ -159,9 +159,9 @@ function syncQuotaSnapshotGeneration() {
   return generation;
 }
 
-function getQuotaCache(ttlMs, provider, connection, proxy, proxyOptions, observations) {
+function getQuotaCache(ttlMs, provider, connection, proxy, proxyOptions, observations, importRevision) {
   const key = createHash("sha256").update(JSON.stringify([
-    codexDatabaseScope, syncQuotaSnapshotGeneration(), provider, connection.id,
+    codexDatabaseScope, syncQuotaSnapshotGeneration(), importRevision, provider, connection.id,
     codexCredentialIdentity(connection), connection.projectId,
     connection.providerSpecificData, proxy.proxyPoolId ?? null, proxyOptions, ttlMs,
   ])).digest("hex");
@@ -205,7 +205,7 @@ function fetchQuotaUsage(provider, { key, connection, proxyOptions }, strict) {
   const signal = AbortSignal.timeout(QUOTA_SELECTION_BUDGET_MS);
   signal.throwIfAborted();
   const options = strict ? { force: true, strict: true, signal } : { force: false, signal };
-  if (strict && provider === "codex") {
+  if (provider === "codex") {
     const data = connection.providerSpecificData;
     options.accountId = data?.workspaceId || data?.chatgptAccountId || data?.accountId;
   }
@@ -237,7 +237,7 @@ const hasCaps = (provider, connection) => supportsQuotaCaps(provider) && connect
 
 const canProbeQuota = (provider, connection) => connection.accessToken || (!supportsQuotaCaps(provider) && connection.apiKey);
 
-async function getConnectionQuotaCache(ttlMs, provider, connection, observations) {
+async function getConnectionQuotaCache(ttlMs, provider, connection, observations, importRevision) {
   // A zero-TTL scope coalesces overlapping probes but cannot reuse a
   // previous selection's observation or a stale fallback on failure.
   if (hasCaps(provider, connection)) ttlMs = 0;
@@ -249,7 +249,8 @@ async function getConnectionQuotaCache(ttlMs, provider, connection, observations
     vercelRelayUrl: proxy.vercelRelayUrl || "",
     strictProxy: proxy.strictProxy === true,
   };
-  return { ...getQuotaCache(ttlMs, provider, connection, proxy, proxyOptions, observations), proxy, proxyOptions };
+  return { ...getQuotaCache(ttlMs, provider, connection, proxy, proxyOptions, observations, importRevision),
+    proxy, proxyOptions, ttlMs, importRevision };
 }
 
 async function primeQuotaSnapshots(provider, targets, callerSignal, observations, ttlMs, generation) {
@@ -271,12 +272,15 @@ async function primeQuotaSnapshots(provider, targets, callerSignal, observations
           const latest = await getProviderConnectionById(connection.id);
           // Do not attach an old denial to a replacement account or transport,
           // even if an operator retained the same OAuth tokens.
-          const current = latest?.provider === provider && await getConnectionQuotaCache(ttlMs, provider, latest);
+          const current = latest?.provider === provider && (target.importRevision == null
+            || target.importRevision === latest._writeFence?.importRevision)
+            && await getConnectionQuotaCache(ttlMs, provider, latest, null, target.importRevision);
           if (generation !== getDbImportGeneration() || current?.key !== key) {
             throw new Error("Observed credential was superseded");
           }
           claudeAccessFailure ??= reason;
-          await recordClaudeAccessFailure(connection.id, reason, latest._writeFence);
+          // The quota read belongs to all waiters, never to just the first HTTP request.
+          await recordClaudeAccessFailure(connection.id, reason, latest._writeFence && { ...latest._writeFence, signal: budget });
           return { claudeAccessFailure: reason };
         }
         if (!usage?.quotas) throw new Error("Quota observation unavailable");
@@ -301,6 +305,146 @@ async function primeQuotaSnapshots(provider, targets, callerSignal, observations
   return generation === getDbImportGeneration() ? claudeAccessFailure : null;
 }
 
+function allowsRoute(connection, provider, model) {
+  return !hasAccountModelAllowlist(provider) || isConnectionModelEnabled(connection, provider, model);
+}
+
+function accountDeadline(connection, now) {
+  const deadline = connection.rateLimitedUntil && new Date(connection.rateLimitedUntil).getTime();
+  const pause = connection.pausedUntil && Date.parse(connection.pausedUntil);
+  return Math.max(deadline > now ? deadline : 0, pause > now ? pause : 0);
+}
+
+// A normal success should not write SQLite just to order another in-flight
+// attempt. Keep bounded process-local high-water marks, not pending requests,
+// tokens or caller model strings. An evicted witness cannot authorize a write.
+const outcomes = globalThis[Symbol.for("kitsunerouter.accountOutcomes.v1")] ??= { next: 0, scopes: new Map() };
+const HEALTH_FIELDS = ["provider", "isActive", "testStatus", "lastError", "errorCode", "lastErrorAt", "rateLimitedUntil", "backoffLevel"];
+const healthDigest = (row, patch) => createHash("sha256").update(JSON.stringify(
+  HEALTH_FIELDS.map(key => patch && Object.hasOwn(patch, key) ? patch[key] : row[key]),
+)).digest("hex");
+
+function outcomeScope(identity) {
+  const key = createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+  const scope = outcomes.scopes.get(key) || { key, last: 0, success: 0, failure: 0 };
+  setBounded(outcomes.scopes, key, scope, CACHE_LIMITS.usageCache * 2);
+  return scope;
+}
+
+function startAccountAttempt(snapshot, connection, model, target, quotaScope, signal, selectedPolicy) {
+  const { provider, id } = connection;
+  const generation = getDbImportGeneration();
+  const order = ++outcomes.next;
+  const account = outcomeScope([codexDatabaseScope, snapshot.importRevision, provider, id, connection.credentialEpoch]);
+  const observedWriter = account.writer;
+  const identity = provider === "codex" ? stripThinkingSuffix(model) : model;
+  const route = outcomeScope([account.key, getModelLockIdentity(provider, identity)]);
+  const current = (whole = false) => !signal?.aborted && generation === getDbImportGeneration()
+    && outcomes.scopes.get(account.key) === account && outcomes.scopes.get(route.key) === route
+    && order >= route.last && order >= account.last && (!whole || order >= account.success);
+  return {
+    ...snapshot, connection, original: connection, model, target, quotaScope, signal, current,
+    record(kind, until) {
+      if (!current(kind === "account")) return false;
+      route.last = order;
+      route.until = until;
+      if (kind === "account") {
+        account.last = order;
+        account.until = until;
+      }
+      if (kind === "success") account.success = Math.max(account.success, order);
+      else if (until) account.failure = Math.max(account.failure, order);
+      return true;
+    },
+    priorFailure(whole, until) {
+      const scope = whole ? account : route;
+      return scope.last < order && scope.until === until;
+    },
+    newerFailure: () => account.failure > order,
+    // Only our own intervening health writes can explain changed fields.
+    // A matching message alone is not evidence that a diagnosis is ours.
+    recognizes(row) {
+      return account.writer && account.writer !== observedWriter && account.writer === healthDigest(row);
+    },
+    wrote(current, patch) {
+      account.writer = healthDigest(current, patch);
+      return patch;
+    },
+    async live() {
+      if (!current()) return false;
+      if (connection.providerSpecificData?.proxyPoolId
+        && !sameProxy(await resolveConnectionProxyConfig(connection.providerSpecificData), selectedPolicy)) return false;
+      if (snapshot.isCurrent()) return current();
+      const latest = await getProviderConnectionById(id);
+      return current() && latest?._writeFence?.importRevision === this.importRevision
+        && latest.credentialEpoch === this.connection.credentialEpoch && latest.provider === provider
+        && routableAccount(latest) && allowsRoute(latest, provider, target)
+        && CREDENTIAL_FIELDS.every(field => latest[field] === this.connection[field])
+        && JSON.stringify(latest.providerSpecificData) === JSON.stringify(this.connection.providerSpecificData);
+    },
+  };
+}
+
+const PROXY_FIELDS = ["connectionProxyEnabled", "connectionProxyUrl", "connectionNoProxy", "vercelRelayUrl", "strictProxy"];
+const CREDENTIAL_FIELDS = ["authType", "apiKey", "accessToken", "refreshToken", "idToken", "projectId"];
+
+function sameProxy(proxy, selected) {
+  return (proxy.proxyPoolId || null) === selected.connectionProxyPoolId
+    && PROXY_FIELDS.every(field => (proxy[field] ?? "") === (selected[field] ?? ""));
+}
+
+// Proactive refresh, project verification and reactive OAuth retries can all
+// outlive admission. Re-read changed state, while retaining the original
+// observed health and order. Never adopt a new network policy mid-attempt.
+export async function revalidateAccountAdmission(selected, credentials, model) {
+  const fence = selected._healthWriteFence;
+  if (!fence) return true;
+  const { original, target, quotaScope } = fence;
+  const { id, provider, providerSpecificData: policy } = original;
+  if (fence.signal?.aborted) return false;
+  if (policy?.proxyPoolId) {
+    // Resolve the selected pool first: a lock or deactivation committed
+    // during that await must participate in the final row check below.
+    const proxy = await resolveConnectionProxyConfig(policy);
+    if (!sameProxy(proxy, selected.providerSpecificData)) return false;
+  }
+  const latest = fence.isCurrent() ? original : await getProviderConnectionById(id);
+  if (fence.signal?.aborted || !latest || !routableAccount(latest)
+    || latest.provider !== provider || latest.credentialEpoch !== original.credentialEpoch
+    || (latest !== original && latest._writeFence?.importRevision !== fence.importRevision)
+    || CREDENTIAL_FIELDS.some(field => latest[field] !== credentials[field])
+    || !allowsRoute(latest, provider, target)) return false;
+
+  if (latest !== original) {
+    if (JSON.stringify(latest.quotaCaps) !== JSON.stringify(original.quotaCaps)) return false;
+    for (const field of ["workspaceId", "chatgptAccountId", "accountId", "baseUrl", "proxyPoolId"]) {
+      if (latest.providerSpecificData?.[field] !== policy?.[field]) return false;
+    }
+    // Refresh may persist the already resolved fields. A third policy
+    // belongs to a subsequent selection, never to this in-flight request.
+    if (PROXY_FIELDS.some(field => latest.providerSpecificData?.[field] !== policy?.[field]
+      && latest.providerSpecificData?.[field] !== selected.providerSpecificData[field])) return false;
+  }
+
+  const now = Date.now();
+  const route = fence.model ?? model;
+  if (fence.signal?.aborted || accountDeadline(latest, now) || createModelLockReader(provider, route)(latest, now)
+    || (target && target !== route && createModelLockReader(provider, target)(latest, now))) return false;
+  if (provider === "antigravity"
+    && getAntigravityModelQuota(getAntigravityQuotaCache().get(id), target, now, latest, fence.importRevision)?.remainingPercentage === 0) return false;
+  if (quotaScope) {
+    const cache = quotaSnapshotCaches.get(quotaScope.key) ?? quotaScope.cache;
+    const snapshot = cache.get(quotaScope.key);
+    const age = now - snapshot?.fetchedAt;
+    const usable = age >= 0 && age < Math.max(quotaScope.ttlMs, DEFAULT_STALE_OK_MS);
+    if (hasCaps(provider, latest) && (!usable || latest.accessToken !== original.accessToken
+      || evaluateQuotaCaps(provider, latest.quotaCaps, snapshot?.usage, target, now).blocked)) return false;
+    if (usable && snapshot?.usage && normalizeQuotasToSnapshot(provider, snapshot.usage, target, now).blockingExhausted) return false;
+  }
+  fence.connection = latest;
+  return true;
+}
+
 const GITHUB_MONTHLY_USAGE_LIMIT = "you've reached your additional usage limit for your plan";
 
 function githubMonthlyResetMs(status, errorText, provider) {
@@ -312,8 +456,8 @@ function githubMonthlyResetMs(status, errorText, provider) {
 }
 
 export function describeProviderError(errorText) {
-  const clamp = (value) => String(value).replace(/\s+/g, " ").trim().slice(0, 100);
-  if (typeof errorText === "string") return errorText.slice(0, 100);
+  const clamp = value => redactClientDiagnostic(value).replace(/\s+/g, " ").slice(0, 100) || "Provider error";
+  if (typeof errorText === "string") return clamp(errorText);
   if (!errorText || typeof errorText !== "object") return "Provider error";
 
   const code = typeof errorText.code === "string" ? errorText.code
@@ -350,6 +494,22 @@ export function getProviderCredentials(provider, excludeConnectionIds = null, mo
   return selectProviderCredentials(provider, excludeSet, model, options, true);
 }
 
+function describeCooldowns(blocked, measuredQuota = false) {
+  let quota = measuredQuota;
+  let capacity = false;
+  let allQuota = true;
+  let earliest;
+  for (const entry of blocked) {
+    if (!earliest || entry.until < earliest.until) earliest = entry;
+    const { connection } = entry;
+    const kind = entry.quota ? "quota" : classifyAvailabilityError(connection.errorCode, connection.lastError).kind;
+    quota ||= kind === "quota";
+    capacity ||= kind === "capacity";
+    allQuota &&= kind === "quota";
+  }
+  return { earliest, allQuota, mixedCooldown: capacity && quota };
+}
+
 async function selectProviderCredentials(provider, excludeSet, model, options, mayRecoverCodexQuota) {
   const preferredConnectionId = options?.preferredConnectionId || null;
   const retryConnectionId = options?.retryConnectionId || null;
@@ -363,7 +523,7 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
 
     // Inject a virtual connection for no-auth free providers (with optional proxy pool from settings)
     if (FREE_PROVIDERS[providerId]?.noAuth) {
-      if (nativeProfilesOnly()) return null;
+      if (nativeProfilesOnly() || options?.probeOnly) return null;
       let plans = noAuthProxyPlans.get(excludeSet);
       if (!plans) {
         plans = new Map();
@@ -432,22 +592,31 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
       };
     }
 
-    const healthDb = options?.healthFence === true ? await getAdapter() : null;
-    let codexScope, healthRevision;
+    const target = admissionModel(providerId, model, options?.thinkingIntent);
+    // Search has a capability-specific lock in addition to the grounding
+    // model's eligibility. Chat uses the actual tier selected by the registry.
+    const lockModel = options?.lockModel ?? target;
+    const snapshot = {};
+    let codexScope;
     const readConnections = async () => {
       codexScope = providerId === "codex" ? Object.freeze({ database: codexDatabaseScope, generation: getDbImportGeneration() }) : null;
-      let rows;
-      do {
-        healthRevision = healthDb ? readScopeRevision(healthDb, ["connectionImport"]) : null;
-        rows = await getProviderConnections({ provider: providerId, isActive: true });
-      } while (healthDb && readScopeRevision(healthDb, ["connectionImport"]) !== healthRevision && !options?.signal?.aborted);
-      if (nativeProfilesOnly()) {
-        rows = rows.filter(row => nativeProfileAllows(providerId, row.id, model, options?.service));
-      }
-      if (providerId === "claude") return rows.filter(connection => !savedClaudeAccessRestriction(connection));
-      return codexScope ? restrictCodexRequestPool(rows, excludeSet) : rows;
+      const rows = await getProviderConnections({ provider: providerId, isActive: true }, snapshot);
+      const profilesOnly = nativeProfilesOnly();
+      const eligible = rows.filter(row => routableAccount(row)
+        && (!options?.requiredConnectionId || row.id === options.requiredConnectionId)
+        && (!options?.probeOnly || !hasCaps(providerId, row))
+        && (!profilesOnly || (nativeProfileAllows(providerId, row.id, model, options?.service)
+          && (target === model || nativeProfileAllows(providerId, row.id, target, options?.service))))
+        && allowsRoute(row, providerId, target));
+      return codexScope ? restrictCodexRequestPool(eligible, excludeSet) : eligible;
     };
-    const readModelLock = createModelLockReader(providerId, model);
+    const readLock = createModelLockReader(providerId, lockModel);
+    const readTargetLock = target && target !== lockModel ? createModelLockReader(providerId, target) : null;
+    const readModelLock = (connection, now) => {
+      const scoped = readLock(connection, now);
+      const resolved = readTargetLock?.(connection, now);
+      return resolved && (!scoped || resolved > scoped) ? resolved : scoped;
+    };
     const quotaGeneration = getDbImportGeneration();
     let connections = await readConnections();
     let selectionSettings;
@@ -456,22 +625,24 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
     if (connections.length && Object.hasOwn(USAGE_FETCHERS, providerId)) {
       selectionSettings = await getSettings();
       const ttlMs = getQuotaTtl(selectionSettings, providerId);
+      const now = Date.now();
       const candidates = connections.filter(conn =>
-        (ttlMs !== null || hasCaps(providerId, conn)) && canProbeQuota(providerId, conn) && !excludeSet.has(conn.id) && !readModelLock(conn));
+        (ttlMs !== null || hasCaps(providerId, conn)) && canProbeQuota(providerId, conn) && !excludeSet.has(conn.id)
+        && !accountDeadline(conn, now) && !readModelLock(conn, now));
       quotaScopes = new Map();
       const targets = [];
       for (const connection of candidates) {
         if (options?.signal?.aborted) return null;
-        const scope = await getConnectionQuotaCache(ttlMs, providerId, connection);
+        const scope = await getConnectionQuotaCache(ttlMs, providerId, connection, observations, snapshot.importRevision);
         quotaScopes.set(connection.id, scope);
-        const snapshot = scope.cache.get(scope.key);
-        const age = snapshot && Date.now() - snapshot.fetchedAt;
-        if (hasCaps(providerId, connection) || !snapshot || age < 0 || age >= ttlMs) {
+        const cached = scope.cache.get(scope.key);
+        const age = cached && Date.now() - cached.fetchedAt;
+        if (hasCaps(providerId, connection) || !cached || age < 0 || age >= ttlMs) {
           // Join at discovery, not after the first four workers finish: an
           // overlapping zero-TTL probe may already have settled by then.
           targets.push({ ...scope, connection, pending: scope.cache.getInFlight(scope.key) });
-        } else if (snapshot.claudeAccessFailure) {
-          return options?.surfaceClaudeAccessFailure === true ? { claudeAccessFailure: snapshot.claudeAccessFailure } : null;
+        } else if (cached.claudeAccessFailure) {
+          return options?.surfaceClaudeAccessFailure === true ? { claudeAccessFailure: cached.claudeAccessFailure } : null;
         }
       }
       if (targets.length && !options?.signal?.aborted) {
@@ -508,10 +679,11 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
     const availableConnections = connections.filter(c => {
       const excluded = excludeSet.has(c.id);
       const lockUntil = readModelLock(c, selectionTime);
-      const quota = antigravityQuotaCache ? getAntigravityModelQuota(antigravityQuotaCache.get(c.id), model, selectionTime) : null;
+      const quota = antigravityQuotaCache ? getAntigravityModelQuota(antigravityQuotaCache.get(c.id), target, selectionTime, c, snapshot.importRevision) : null;
       const quotaUntil = quota?.remainingPercentage === 0 ? Date.parse(quota.resetAt) : 0;
-      const until = Math.max(lockUntil ? Date.parse(lockUntil) : 0, quotaUntil);
-      if (until) blocked.push({ connection: c, until, quota: quotaUntil > 0 });
+      const accountUntil = accountDeadline(c, selectionTime);
+      const until = Math.max(lockUntil ? Date.parse(lockUntil) : 0, quotaUntil, accountUntil);
+      if (until) blocked.push({ connection: c, until, quota: quotaUntil > 0 || accountUntil > 0 });
       if (excluded || lockUntil) {
         log.debug("AUTH", `  → ${c.id?.slice(0, 8)} | ${excluded ? "excluded" : ""} ${lockUntil ? `modelLocked(${model}) until ${lockUntil}` : ""}`);
       } else if (quotaUntil) {
@@ -532,13 +704,18 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
       mutex.release();
       mutex = null;
       const recovered = await recoverCodexQuotaLocks(targets, options?.signal, async (connection, recoveryAccountId, signal) => {
-        const scope = await getConnectionQuotaCache(ttlMs, providerId, connection);
+        const scope = await getConnectionQuotaCache(ttlMs, providerId, connection, null, connection._writeFence?.importRevision);
         signal.throwIfAborted();
-        const usage = await getCodexUsage(connection.accessToken, scope.proxyOptions, { recoveryAccountId, signal });
+        const usage = await getCodexUsage(connection.accessToken, scope.proxyOptions, { recoveryAccountId, signal, force: true });
+        if (scope.proxy.proxyPoolId) {
+          signal.throwIfAborted();
+          const current = await getConnectionQuotaCache(ttlMs, providerId, connection, null, scope.importRevision);
+          if (current.key !== scope.key) return { scope, usage: null };
+        }
         return { scope, usage };
       });
       if (options?.signal?.aborted) return null;
-      if (!recovered.length) return unavailable;
+      if (!recovered.length && (!snapshot.isCurrent || snapshot.isCurrent())) return unavailable;
       for (const item of recovered) {
         item.scope.cache.set(item.scope.key, { usage: item.usage, fetchedAt: Date.now() });
       }
@@ -549,17 +726,17 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
       // Each account must outlast every applicable lock/quota window; across
       // accounts the first truly selectable one determines the retry deadline.
       if (blocked.length) {
-        blocked.sort((a, b) => a.until - b.until);
-        const earliest = new Date(blocked[0].until).toISOString();
-        const earliestConn = blocked[0].connection;
+        const { earliest: first, allQuota, mixedCooldown } = describeCooldowns(blocked);
+        const earliest = new Date(first.until).toISOString();
+        const earliestConn = first.connection;
         log.warn("AUTH", `${provider} | accounts locked for ${model || "all"} (${formatRetryAfter(earliest)})`);
         return await recoverIfExhausted({
           allRateLimited: true,
           retryAfter: earliest,
           retryAfterHuman: formatRetryAfter(earliest),
           lastError: earliestConn.lastError || null,
-          lastErrorCode: blocked.every(({ connection, quota }) =>
-            quota || classifyAvailabilityError(connection.errorCode, connection.lastError).kind === "quota") ? 429 : 503,
+          lastErrorCode: allQuota ? 429 : 503,
+          ...(mixedCooldown && { mixedCooldown }),
         });
       }
       log.warn("AUTH", `${provider} | all ${connections.length} accounts unavailable`);
@@ -579,7 +756,7 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
         quotaScopes = new Map();
         for (const conn of availableConnections) {
           if ((ttlMs === null && !hasCaps(providerId, conn)) || !canProbeQuota(providerId, conn)) continue;
-          const scope = await getConnectionQuotaCache(ttlMs, providerId, conn, observations);
+          const scope = await getConnectionQuotaCache(ttlMs, providerId, conn, observations, snapshot.importRevision);
           if (options?.signal?.aborted) return null;
           quotaScopes.set(conn.id, scope);
         }
@@ -638,14 +815,23 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
     }
 
     if (selectable.length === 0) {
-      const earliest = quotaBlockedResets.filter(value => typeof value === "string" && Date.parse(value) > Date.now()).sort((a, b) => Date.parse(a) - Date.parse(b))[0] || null;
+      // Some rows can be locally locked while the other candidates are
+      // measured exhausted. Report the first known recovery across both.
+      const { earliest: first, mixedCooldown } = describeCooldowns(blocked, !unknownCaps);
+      let next = first?.until ?? Infinity;
+      for (const value of quotaBlockedResets) {
+        const until = Date.parse(value);
+        if (until > selectionTime) next = Math.min(next, until);
+      }
+      const earliest = Number.isFinite(next) ? new Date(next).toISOString() : null;
       log.warn("AUTH", `${provider} | all accounts blocked by quota-aware filter${earliest ? ` (${formatRetryAfter(earliest)})` : ""}`);
       return await recoverIfExhausted({
         allRateLimited: true,
         retryAfter: unknownCaps ? null : earliest,
         retryAfterHuman: !unknownCaps && earliest ? formatRetryAfter(earliest) : "",
         lastError: unknownCaps ? "quota observation unavailable" : "blocking quota exhausted",
-        lastErrorCode: unknownCaps ? 503 : 429,
+        lastErrorCode: unknownCaps || mixedCooldown ? 503 : 429,
+        ...(mixedCooldown && { mixedCooldown }),
       });
     }
 
@@ -703,42 +889,11 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
     } else if (strategy === "round-robin") {
       const stickyLimit = providerOverride.stickyRoundRobinLimit || settings.stickyRoundRobinLimit || 3;
 
-      // Sort by lastUsed (most recent first) to find current candidate
-      const byRecency = [...selectable].sort((a, b) => {
-        if (!a.lastUsedAt && !b.lastUsedAt) return (a.priority || 999) - (b.priority || 999);
-        if (!a.lastUsedAt) return 1;
-        if (!b.lastUsedAt) return -1;
-        return new Date(b.lastUsedAt) - new Date(a.lastUsedAt);
+      const selection = chooseRoundRobin(providerId, selectable, stickyLimit);
+      connection = selection.connection;
+      await updateProviderConnection(connection.id, {
+        lastUsedAt: selection.lastUsedAt, consecutiveUseCount: selection.consecutiveUseCount,
       });
-
-      const current = byRecency[0];
-      const currentCount = current?.consecutiveUseCount || 0;
-
-      if (current && current.lastUsedAt && currentCount < stickyLimit) {
-        // Stay with current account
-        connection = current;
-        // Update lastUsedAt and increment count (await to ensure persistence)
-        await updateProviderConnection(connection.id, {
-          lastUsedAt: new Date().toISOString(),
-          consecutiveUseCount: (connection.consecutiveUseCount || 0) + 1
-        });
-      } else {
-        // Pick the least recently used (excluding current if possible)
-        const sortedByOldest = [...selectable].sort((a, b) => {
-          if (!a.lastUsedAt && !b.lastUsedAt) return (a.priority || 999) - (b.priority || 999);
-          if (!a.lastUsedAt) return -1;
-          if (!b.lastUsedAt) return 1;
-          return new Date(a.lastUsedAt) - new Date(b.lastUsedAt);
-        });
-
-        connection = sortedByOldest[0];
-
-        // Update lastUsedAt and reset count to 1 (await to ensure persistence)
-        await updateProviderConnection(connection.id, {
-          lastUsedAt: new Date().toISOString(),
-          consecutiveUseCount: 1
-        });
-      }
     } else {
       // Default: fill-first (quota-aware reorder when enabled; else DB priority)
       connection = selectable[0];
@@ -746,8 +901,10 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
 
     // All candidates are read-only. Give the caller only its own selected row
     // and nested metadata, isolated from SQLite's shared snapshot.
+    const observed = connection;
     connection = structuredClone(connection);
-    const resolvedProxy = quotaScopes?.get(connection.id)?.proxy ?? await resolveConnectionProxyConfig(connection.providerSpecificData || {});
+    const quotaScope = quotaScopes?.get(connection.id);
+    const resolvedProxy = quotaScope?.proxy ?? await resolveConnectionProxyConfig(connection.providerSpecificData || {});
 
     const selected = {
       authType: connection.authType,
@@ -778,8 +935,10 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
       _connection: connection
     };
     if (codexScope) Object.defineProperty(selected, "_codexEntitlementScope", { value: codexScope });
-    if (healthDb) Object.defineProperty(selected, "_healthWriteFence", { value: { importRevision: healthRevision, connection } });
     if (options?.signal?.aborted) return null;
+    if (snapshot.importRevision != null) Object.defineProperty(selected, "_healthWriteFence", {
+      value: startAccountAttempt(snapshot, observed, lockModel, target, quotaScope, options?.signal, selected.providerSpecificData),
+    });
     // Reserve inside the provider lock, before the next waiter can select.
     options?.accountLoad?.reserve(providerId, connection.id, options.signal, strategy === "least-loaded");
     return selected;
@@ -788,9 +947,29 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
   }
 }
 
+// Called synchronously inside the SQLite write transaction. Time and text
+// alone cannot distinguish two failures arriving in the same millisecond.
+function resolveFailure(current, patch, fence, lockKey, lockUpdate, whole, model) {
+  if (!routableAccount(current) || !fence.current(whole)) return null;
+  const now = Date.now();
+  const until = patch[lockKey];
+  const prior = current[lockKey];
+  const previousAttempt = prior && fence.priorFailure(whole, prior);
+  if (accountDeadline(current, now)
+    || (new Date(prior).getTime() > now && (!previousAttempt || Date.parse(prior) >= Date.parse(until)))
+    || (!previousAttempt && createModelLockReader(current.provider, whole ? null : model)(current, now))) return null;
+
+  const changed = HEALTH_FIELDS.some(key => current[key] !== fence.original[key]);
+  const external = changed && !fence.recognizes(current);
+  if (external && !Object.keys(current).some(key => key !== lockKey
+    && key.startsWith("modelLock_") && new Date(current[key]).getTime() > now)) return null;
+  if (!fence.record(whole ? "account" : "model", until)) return null;
+  if (patch.testStatus !== "needs_reauth" && (fence.newerFailure() || external)) return lockUpdate;
+  return fence.wrote(current, patch);
+}
+
 /**
- * Mark account+model as unavailable — locks modelLock_${model} in DB.
- * All errors (429, 401, 5xx, etc.) lock per model, not per account.
+ * Apply a model cooldown, or a credential-wide gate for an explicit account denial.
  * @param {string} connectionId
  * @param {number} status - HTTP status code from upstream
  * @param {string} errorText
@@ -798,7 +977,7 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
  * @param {string|null} model - The specific model that triggered the error
  * @returns {{ shouldFallback: boolean, cooldownMs: number, entitlementDenial?: boolean }}
  */
-export async function markAccountUnavailable(connectionId, status, errorText, provider = null, model = null, resetsAtMs = null, entitlementContext = null) {
+export async function markAccountUnavailable(connectionId, status, errorText, provider = null, model = null, resetsAtMs = null, entitlementContext = null, healthFence = null) {
   if (!connectionId || connectionId === "noauth") return { shouldFallback: false, cooldownMs: 0 };
   if (isRequestValidationError(status, errorText)) return { shouldFallback: false, cooldownMs: 0 };
   if (connectionId.startsWith(NO_AUTH_PROXY_PREFIX)) {
@@ -818,11 +997,16 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
       cooldownMs: 0,
     };
   }
-  const connections = await getProviderConnections({ provider: resolveProviderId(provider) === "codex" ? "codex" : provider });
-  const conn = connections.find(c => c.id === connectionId);
+  const providerId = resolveProviderId(provider);
+  const observed = healthFence ?? {};
+  const conn = healthFence?.connection ?? (await getProviderConnections({ provider: providerId }, observed)).find(c => c.id === connectionId);
   const backoffLevel = conn?.backoffLevel || 0;
-  const openCodeProvider = OPENCODE_QUOTA_PROVIDERS.has(resolveProviderId(provider));
+  const openCodeProvider = OPENCODE_QUOTA_PROVIDERS.has(providerId);
   const openCodeThrottle = openCodeProvider && Number(status) === 429;
+  const stale = { shouldFallback: !openCodeThrottle, cooldownMs: 0 };
+  if (healthFence?.signal?.aborted) return { shouldFallback: false, cooldownMs: 0 };
+  if (healthFence?.model) model = healthFence.model;
+  const stalePolicy = healthFence?.original.providerSpecificData?.proxyPoolId && !await healthFence.live();
   const workspaceQuota = openCodeThrottle &&
     [OPENCODE_QUOTA_CODES.go, OPENCODE_QUOTA_CODES.workspaceBudget].includes(errorText?.code);
   const codexSharingQuota = resolveProviderId(provider) === "codex" && Number(status) === 429 &&
@@ -835,9 +1019,10 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
   if (isCodexEntitlementDenial(provider, status, errorText, model)) {
     // Legacy callers still get zero-cooldown fallback, but cannot attribute a
     // late response to whichever credentials happen to occupy this ID now.
-    if (entitlementContext && entitlementContext.connectionId === connectionId) {
+    if (!stalePolicy && entitlementContext && entitlementContext.connectionId === connectionId) {
       const latest = await getProviderConnectionById(connectionId);
-      if (codexContextMatches(entitlementContext, latest)) {
+      if (codexContextMatches(entitlementContext, latest) && routableAccount(latest)
+        && (!healthFence || (latest.credentialEpoch === conn.credentialEpoch && healthFence.record("hint")))) {
         setBounded(codexEntitlementDenials, codexEntitlementKey(latest, model, entitlementContext),
           { expiresAt: Date.now() + CODEX_ENTITLEMENT_DENIAL_MS, importRevision: entitlementContext.importRevision }, CACHE_LIMITS.codexEntitlementDenials);
       }
@@ -875,7 +1060,6 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
   } else if (resetsAtMs && resetsAtMs > Date.now()) {
     shouldFallback = true;
     const now = Date.now();
-    const providerId = resolveProviderId(provider);
     // OpenCode and Antigravity can report exact resets beyond the generic cap.
     cooldownMs = openCodeProvider || providerId === "antigravity"
       ? resetsAtMs - now
@@ -896,10 +1080,14 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
   // Zero-cooldown fallback (model-scoped permanent errors, e.g. unentitled
   // slug or retired id): route to the next model/account without touching
   // connection health state — the credential itself is fine.
-  if (!cooldownMs) return { shouldFallback: !openCodeThrottle, cooldownMs: 0 };
+  if (!cooldownMs) return stale;
+  if (healthFence && (stalePolicy || conn.id !== connectionId || conn.provider !== providerId || !healthFence.current())) return stale;
+  if ((conn && !routableAccount(conn)) || (!conn && observed.importRevision != null)) return stale;
 
   const reason = describeProviderError(errorText);
-  const lockUpdate = buildModelLockUpdate(githubResetAtMs || googleMonthlyResetAtMs || accountStateDenial || workspaceQuota || codexSharingQuota ? null : model, cooldownMs);
+  const whole = !model || !!(githubResetAtMs || googleMonthlyResetAtMs || accountStateDenial || workspaceQuota || codexSharingQuota);
+  const lockUpdate = buildModelLockUpdate(whole ? null : model, cooldownMs);
+  const lockKey = Object.keys(lockUpdate)[0];
 
   // A revoked/invalidated OAuth credential cannot be healed by a refresh, so
   // the operator must re-auth. Surface that distinctly instead of the generic
@@ -919,18 +1107,28 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
     lastErrorAt: new Date().toISOString(),
     backoffLevel: newBackoffLevel ?? backoffLevel
   };
+  const expected = healthFence ?? recovery.expected ?? sharingCredential?._writeFence
+    ?? (observed.importRevision != null ? { importRevision: observed.importRevision, connection: conn } : null);
   try {
-    if (recovery.expected || sharingCredential?._writeFence) {
-      await updateProviderConnection(connectionId, update, { expected: recovery.expected || sharingCredential._writeFence, expectedValues: recovery.expectedValues });
+    if (expected) {
+      const updated = await updateProviderConnection(connectionId, update, {
+        expected, expectedValues: recovery.expectedValues,
+        resolveHealth: (current, patch) => {
+          if (healthFence) return resolveFailure(current, patch, healthFence, lockKey,
+            recovery.patch ? { ...lockUpdate, ...recovery.patch } : lockUpdate, whole, model);
+          if (!routableAccount(current) || accountDeadline(current, Date.now())
+            || createModelLockReader(providerId, whole ? null : model)(current)) return null;
+          return patch;
+        },
+      });
+      if (!updated) return stale;
     } else {
       await updateProviderConnection(connectionId, update);
     }
   } catch (error) {
-    if (error.code !== "STALE_CONNECTION_WRITE" || !(recovery.expected || sharingCredential?._writeFence)) throw error;
-    return { shouldFallback: true, cooldownMs: 0 };
+    if (error.code !== "STALE_CONNECTION_WRITE" || !expected) throw error;
+    return stale;
   }
-
-  const lockKey = Object.keys(lockUpdate)[0];
   // Never log the raw identity: connection labels are usually the account email.
   const connName = safeAccountLabel(conn);
   log.warn("AUTH", `${connName} locked ${lockKey} for ${Math.round(cooldownMs / 1000)}s [${status}]${needsReauth ? " · NEEDS RE-AUTH" : ""}`);
@@ -946,22 +1144,29 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
 
 /**
  * Clear account error status on successful request.
- * - Clears modelLock_${model} (the model that just succeeded)
- * - Lazy-cleans any other expired modelLock_* keys
- * - Resets error state only if no active locks remain
+ * - Reclaim expired cooldowns from the admitted snapshot only.
+ * - A live model or account lock is never disproved by an overlapping success.
  * @param {string} connectionId
  * @param {object} currentConnection - credentials object (has _connection) or raw connection
  * @param {string|null} model - model that succeeded
  */
 export async function clearAccountError(connectionId, currentConnection, model = null, entitlementContext = null, { preserveNewerHealth = false } = {}) {
   if (!connectionId || connectionId === "noauth" || connectionId.startsWith(NO_AUTH_PROXY_PREFIX)) return;
+  const healthFence = currentConnection._healthWriteFence;
+  if (healthFence) {
+    if (healthFence.connection.id !== connectionId) return false;
+    if ((healthFence.original.providerSpecificData?.proxyPoolId || healthFence.original.provider === "antigravity")
+      && !await healthFence.live()) return false;
+    if (!healthFence.record("success")) return false;
+  }
   let entitlementFence;
   // Only a success from this same Codex account/import revision proves the
   // remembered denial obsolete. Other providers and stale callbacks cannot.
   if (entitlementContext) {
-    if (entitlementContext.connectionId !== connectionId) return;
+    if (entitlementContext.connectionId !== connectionId) return false;
     const latest = await getProviderConnectionById(connectionId);
-    if (!codexContextMatches(entitlementContext, latest)) return;
+    if (!codexContextMatches(entitlementContext, latest) || !routableAccount(latest)
+      || (healthFence && (!healthFence.current() || latest.credentialEpoch !== healthFence.connection.credentialEpoch))) return false;
     entitlementFence = latest._writeFence;
     if (model && codexEntitlementDenials.size > 0) {
       const key = codexEntitlementKey(latest, model, entitlementContext);
@@ -970,61 +1175,46 @@ export async function clearAccountError(connectionId, currentConnection, model =
       }
     }
   }
-  const conn = currentConnection._connection || currentConnection;
+  const conn = healthFence?.original ?? currentConnection._connection ?? currentConnection;
+  if (!routableAccount(conn)) return false;
   const now = Date.now();
-  const allLockKeys = Object.keys(conn).filter(k => k.startsWith("modelLock_"));
-
-  if (!conn.testStatus && !conn.lastError && allLockKeys.length === 0) return;
-
-  // Keys to clear: current model's lock + all expired locks
-  const keysToClear = allLockKeys.filter(k => {
-    if (model && getModelLockIdentity(conn.provider || currentConnection.provider, k.slice("modelLock_".length)) === getModelLockIdentity(conn.provider || currentConnection.provider, model)) return true; // equivalent succeeded route
-    if (model && k === "modelLock___all") return true;    // account-level lock
-    const expiry = conn[k];
-    return expiry && new Date(expiry).getTime() <= now;   // expired
-  });
-
-  if (keysToClear.length === 0 && conn.testStatus !== "unavailable" && !conn.lastError) return;
-
-  // Check if any active locks remain after clearing
-  const remainingActiveLocks = allLockKeys.filter(k => {
-    if (keysToClear.includes(k)) return false;
-    const expiry = conn[k];
-    return expiry && new Date(expiry).getTime() > now;
-  });
-
-  const clearObj = Object.fromEntries(keysToClear.map(k => [k, null]));
-
-  // Only reset error state if no active locks remain
-  if (remainingActiveLocks.length === 0) {
+  const allLockKeys = Object.keys(conn).filter(key => key.startsWith("modelLock_"));
+  const clearObj = {};
+  let blocked = !!accountDeadline(conn, now);
+  for (const key of allLockKeys) {
+    if (!conn[key]) continue;
+    const until = new Date(conn[key]).getTime();
+    if (until <= now) clearObj[key] = null;
+    else if (until > now) blocked = true;
+  }
+  if (!blocked && (conn.testStatus === "unavailable" || conn.lastError || Object.keys(clearObj).length)) {
     Object.assign(clearObj, {
       testStatus: "active",
       lastError: null,
       errorCode: null,
       lastErrorAt: null,
+      rateLimitedUntil: null,
       backoffLevel: 0
     });
   }
 
+  if (!Object.keys(clearObj).length) return;
+
   try {
-    if (preserveNewerHealth) {
-      // A long-running stream may finish after a different request or an
-      // operator adds a newer cooldown. Compare the entire observed lock set
-      // and health fields inside the write transaction before resetting them.
-      const fields = ["provider", "isActive", "testStatus", "lastError", "errorCode", "lastErrorAt", "rateLimitedUntil", "backoffLevel"];
-      const updated = await updateProviderConnection(connectionId, clearObj, {
-        expected: entitlementFence ?? currentConnection._healthWriteFence,
-        expectedValues: Object.fromEntries(fields.map(key => [key, conn[key]])),
-        expectedModelLocks: Object.fromEntries(allLockKeys.map(key => [key, conn[key]])),
-      });
-      return Boolean(updated);
-    }
-    await updateProviderConnection(connectionId, clearObj, entitlementContext ? { expected: entitlementFence } : undefined);
+    const updated = await updateProviderConnection(connectionId, clearObj, {
+      expected: healthFence ?? entitlementFence ?? currentConnection._writeFence,
+      expectedValues: Object.fromEntries(HEALTH_FIELDS.map(key => [key, conn[key]])),
+      expectedModelLocks: Object.fromEntries(allLockKeys.map(key => [key, conn[key]])),
+      resolveHealth: healthFence ? (current, patch) => {
+        if (!healthFence.current()) return null;
+        return patch.testStatus === "active" ? healthFence.wrote(current, patch) : patch;
+      } : null,
+    });
+    if (healthFence || preserveNewerHealth) return Boolean(updated);
   } catch (error) {
-    // The transaction fence also covers an import/re-auth committed after the
-    // row read above. A stale accounting callback must not fail a valid answer.
-    if ((!entitlementContext && !preserveNewerHealth) || error?.code !== "STALE_CONNECTION_WRITE") throw error;
-    if (preserveNewerHealth) return false;
+    // A stale health observation must not fail an otherwise valid answer.
+    if (error?.code !== "STALE_CONNECTION_WRITE") throw error;
+    return false;
   }
 }
 

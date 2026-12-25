@@ -69,6 +69,33 @@ async function readNextWithTimeout(reader) {
 }
 
 describe("KiroExecutor thinking tag stripping", () => {
+  it.each([
+    [["hello <thi", "nking>private</thi", "nking> world"], "hello  world"],
+    [["<thinking", "\nprivate</thinking>", "\n\n391"], "\n391"],
+    [["a<thinking\n>private</thinking", " >\r", "\nb<thinking>again</thinking>c"], "abc"],
+    [["<thinking>private<thinking>nested</thinking>still private</thinking>visible"], "visible"],
+    [["one < two <th", "inking_mode>text</thinking_mode> <thinking-example> <thi"], "one < two <thinking_mode>text</thinking_mode> <thinking-example> <thi"],
+    [["visible<thinking>private without end</thin"], "visible"],
+    [[..."é<thinking>private</thinking>\nα<em>value</em>"], "éα<em>value</em>"],
+  ])("filters markers across native event boundaries: %j", async (parts, expected) => {
+    const frames = parts.map(content => createMockFrame("assistantResponseEvent", { content }));
+    frames.push(createMockFrame("messageStopEvent", {}));
+    const response = new Response(new ReadableStream({
+      start(controller) {
+        for (const frame of frames) {
+          controller.enqueue(frame.subarray(0, 8));
+          controller.enqueue(frame.subarray(8));
+        }
+        controller.close();
+      },
+    }));
+    const raw = await new KiroExecutor().transformEventStreamToSSE(response, "auto").text();
+    const chunks = raw.split("\n").filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6)));
+    expect(chunks.map(chunk => chunk.choices[0].delta.content).join("")).toBe(expected);
+    expect(raw).not.toContain("private");
+    expect(chunks.at(-1).choices[0].finish_reason).toBe("stop");
+  });
+
   it("strips <thinking> tags from assistantResponseEvent", async () => {
     const executor = new KiroExecutor();
     

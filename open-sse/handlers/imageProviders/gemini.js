@@ -1,5 +1,6 @@
 // Google Gemini adapter (Nano Banana models)
-import { nowSec } from "./_base.js";
+import { nowSec, resolveImageReferences } from "./_base.js";
+import { imageReferences, rasterReference } from "./references.js";
 import { PROVIDER_MEDIA } from "../../providers/index.js";
 import { KITSUNE_API_USER_AGENT } from "../../config/clientVersions.js";
 
@@ -14,16 +15,19 @@ export default {
     "Content-Type": "application/json", "User-Agent": KITSUNE_API_USER_AGENT,
     "x-goog-api-key": credentials?.apiKey || credentials?.accessToken,
   }),
-  buildBody: (_model, body) => ({
-    contents: [{ parts: [{ text: body.prompt }] }],
-    generationConfig: { responseModalities: ["TEXT", "IMAGE"] },
-  }),
-  normalize: (responseBody, prompt) => {
-    const parts = responseBody.candidates?.[0]?.content?.parts || [];
-    const images = parts.filter((p) => p.inlineData?.data).map((p) => ({ b64_json: p.inlineData.data }));
-    return {
-      created: nowSec(),
-      data: images.length > 0 ? images : [{ b64_json: "", revised_prompt: prompt }],
+  buildBody: (_model, body, { clientSignal, transport } = {}) => {
+    const slots = imageReferences(body).map(value => rasterReference(value, { allowRemote: false, strict: true }));
+    const build = () => {
+      const parts = slots.map(({ mimeType, base64 }) => ({ inlineData: { mimeType, data: base64 } }));
+      parts.push({ text: body.prompt });
+      return { contents: [{ parts }], generationConfig: { responseModalities: ["TEXT", "IMAGE"] } };
     };
+    return slots.length ? resolveImageReferences(slots, clientSignal, transport).then(build) : build();
+  },
+  normalize: responseBody => {
+    const parts = responseBody.candidates?.[0]?.content?.parts || [];
+    const images = parts.map(part => part.inlineData || part.inline_data)
+      .filter(image => image?.data).map(image => ({ b64_json: image.data }));
+    return { created: nowSec(), data: images };
   },
 };

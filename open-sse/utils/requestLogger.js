@@ -1,8 +1,11 @@
 import { REQUEST_LOG_STREAM_MAX_BYTES } from "../config/logging.js";
 import { formatLogValue, isSensitiveLogKey } from "./logSanitizer.js";
+import { requestLogContext } from "./requestLogContext.js";
 
 const isNode = typeof process !== "undefined" && process.versions?.node && typeof window === "undefined";
 const LOGGING_ENABLED = typeof process !== "undefined" && process.env?.ENABLE_REQUEST_LOGS === "true";
+const OMIT_PRIVATE_HEADERS = typeof process !== "undefined" && process.env?.KITSUNE_ROUTER_LOG_OMIT_SENSITIVE_HEADERS === "1";
+const PRIVATE_HEADER = /^(?:x-(?:kitsune-router|cpa|internal|forwarded)-|x-connection-id$|x-real-ip$|cf-connecting-ip$|forwarded$|proxy-|x-amz-|x-goog-user-project$)/i;
 const MAX_ITEMS = 1000;
 const MAX_BYTES = 2 * 1024 * 1024;
 const MAX_RECORD_BYTES = 16 * 1024;
@@ -26,13 +29,13 @@ function safeSegment(value) {
 }
 
 function safeUrl(value) {
-  try { const url = new URL(value); return `${url.protocol}//${url.host}${url.pathname}`.slice(0, 512); }
+  try { const url = new URL(value); return formatLogValue(`${url.protocol}//${url.host}${url.pathname}`, 512); }
   catch { return "[REDACTED]"; }
 }
 
 export function maskSensitiveHeaders(headers) {
   if (!headers) return {};
-  const masked = {};
+  const masked = Object.create(null);
   try {
     let method;
     for (let owner = headers, depth = 0; owner && depth < 3; owner = Object.getPrototypeOf(owner), depth++) {
@@ -48,11 +51,14 @@ export function maskSensitiveHeaders(headers) {
     let count = 0;
     for (const [key, value] of entries) {
       if (count++ >= 40) break;
-      const name = formatLogValue(key, 100);
-      masked[name] = isSensitiveLogKey(String(key)) ? "[REDACTED]" : formatLogValue(value, 256);
+      if (typeof key !== "string") continue;
+      const sensitive = isSensitiveLogKey(key) || PRIVATE_HEADER.test(key);
+      if (sensitive && OMIT_PRIVATE_HEADERS) continue;
+      masked[formatLogValue(key, 100)] = sensitive ? "[REDACTED]" : formatLogValue(value, 256);
     }
   } catch { /* Headers are optional diagnostic metadata. */ }
-  return masked;
+  // Stable order makes snapshots comparable across Headers, tuples and maps.
+  return Object.fromEntries(Object.keys(masked).sort().map(name => [name, masked[name]]));
 }
 
 export function safePayloadMetadata(value) {
@@ -173,19 +179,24 @@ export async function flushRequestLogs({ deadline = Date.now() + 5000, stop = fa
   return { ...getRequestLogQueueMetrics(), drained: state.items.length === 0 };
 }
 
-function noOpLogger() {
-  return {
-    sessionPath: null, logClientRawRequest() {}, logRawRequest() {}, logOpenAIRequest() {}, logTargetRequest() {},
-    logProviderResponse() {}, appendProviderChunk() {}, appendOpenAIChunk() {}, logConvertedResponse() {}, appendConvertedChunk() {}, logError() {},
-  };
-}
+const disabledLogger = Object.freeze({
+  sessionPath: null, logClientRawRequest() {}, logRawRequest() {}, logOpenAIRequest() {}, logTargetRequest() {},
+  logProviderResponse() {}, appendProviderChunk() {}, appendOpenAIChunk() {}, logConvertedResponse() {}, appendConvertedChunk() {}, logError() {},
+});
 
 export async function createRequestLogger(sourceFormat, targetFormat, model) {
-  if (!isNode || !LOGGING_ENABLED || state.stopped) return noOpLogger();
+  if (!isNode || !LOGGING_ENABLED || state.stopped) return disabledLogger;
+  const context = requestLogContext.getStore();
   let directory;
-  try { directory = await logRoot(); } catch { state.errors++; return noOpLogger(); }
+  try { directory = await logRoot(); } catch { state.errors++; return disabledLogger; }
   const session = `${safeSegment(sourceFormat)}_${safeSegment(targetFormat)}_${safeSegment(model)}_${Date.now()}_${process.pid}_${state.sequence++}`;
-  const json = (file, data) => enqueue(session, file, data);
+  const json = (file, data) => {
+    if (context) {
+      data.requestId = context.requestId;
+      if (context.attempt) data.attempt = context.attempt;
+    }
+    return enqueue(session, file, data);
+  };
   const streamBytes = new Map();
   const chunk = (file, value) => {
     const body = JSON.stringify({ size: typeof value === "string" ? Buffer.byteLength(value) : value instanceof Uint8Array ? value.byteLength : 0 }) + "\n";
@@ -196,11 +207,11 @@ export async function createRequestLogger(sourceFormat, targetFormat, model) {
   };
   return {
     sessionPath: `${directory}/${session}`,
-    logClientRawRequest(endpoint, body, headers = {}) { json("1_req_client.json", { endpoint: String(endpoint || "").split(/[?#]/, 1)[0].slice(0, 256), headers: maskSensitiveHeaders(headers), body: safePayloadMetadata(body) }); },
+    logClientRawRequest(endpoint, body, headers = {}) { json("1_req_client.json", { endpoint: formatLogValue(String(endpoint || "").split(/[?#]/, 1)[0], 256), headers: maskSensitiveHeaders(headers), body: safePayloadMetadata(body) }); },
     logRawRequest(body, headers = {}) { json("2_req_source.json", { headers: maskSensitiveHeaders(headers), body: safePayloadMetadata(body) }); },
     logOpenAIRequest(body) { json("3_req_openai.json", { body: safePayloadMetadata(body) }); },
     logTargetRequest(url, headers, body) { json("4_req_target.json", { url: safeUrl(url), headers: maskSensitiveHeaders(headers), body: safePayloadMetadata(body) }); },
-    logProviderResponse(status, statusText, headers, body) { json("5_res_provider.json", { status, statusText: typeof statusText === "string" ? statusText.slice(0, 80) : "", headers: maskSensitiveHeaders(headers), body: safePayloadMetadata(body) }); },
+    logProviderResponse(status, statusText, headers, body) { json("5_res_provider.json", { status, statusText: typeof statusText === "string" ? formatLogValue(statusText, 80) : "", headers: maskSensitiveHeaders(headers), body: safePayloadMetadata(body) }); },
     appendProviderChunk(value) { chunk("5_res_provider.txt", value); },
     appendOpenAIChunk(value) { chunk("6_res_openai.txt", value); },
     logConvertedResponse(body) { json("7_res_client.json", { body: safePayloadMetadata(body) }); },

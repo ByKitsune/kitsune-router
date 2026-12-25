@@ -1,8 +1,9 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState } from "react";
 import PropTypes from "prop-types";
-import { Badge, Button, Input, Modal } from "@/shared/components";
+import { Button, Input, Modal } from "@/shared/components";
+import CompatibleNodeCheck from "@/shared/components/CompatibleNodeCheck";
 import CompatibleApiOptions from "./CompatibleApiOptions";
 
 const VARIANT_CONFIG = {
@@ -12,9 +13,8 @@ const VARIANT_CONFIG = {
     defaultBaseUrl: "https://api.openai.com/v1",
     namePlaceholder: "OpenAI Compatible (Prod)",
     prefixPlaceholder: "oc-prod",
-    baseUrlHint: "Use the base URL (ending in /v1) for your OpenAI-compatible API.",
+    baseUrlHint: "Use the API base URL or the full URL for the selected API type.",
     modelIdPlaceholder: "e.g. gpt-4, claude-3-opus",
-    errorLabel: "OpenAI Compatible",
     hasApiType: true,
   },
   anthropic: {
@@ -23,9 +23,8 @@ const VARIANT_CONFIG = {
     defaultBaseUrl: "https://api.anthropic.com/v1",
     namePlaceholder: "Anthropic Compatible (Prod)",
     prefixPlaceholder: "ac-prod",
-    baseUrlHint: "Use the base URL (ending in /v1) for your Anthropic-compatible API. The system will append /messages.",
+    baseUrlHint: "Use the API base URL or the full /messages URL.",
     modelIdPlaceholder: "e.g. claude-3-opus",
-    errorLabel: "Anthropic Compatible",
     hasApiType: false,
   },
 };
@@ -41,40 +40,12 @@ function AddCompatibleModal({ variant, isOpen, onClose, onCreated }) {
 
   const [formData, setFormData] = useState(initialFormData);
   const [submitting, setSubmitting] = useState(false);
-  const [checkKey, setCheckKey] = useState("");
-  const [checkModelId, setCheckModelId] = useState("");
-  const [validating, setValidating] = useState(false);
   const [saveError, setSaveError] = useState(null);
-  const [validationResult, setValidationResult] = useState(null);
-
-  // openai: reset baseUrl when apiType changes; anthropic: reset checks when opened
-  const hasApiType = config.hasApiType;
-  const defaultBaseUrl = config.defaultBaseUrl;
-  const apiType = formData.apiType;
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      // Reading apiType re-runs the reset whenever the selected API type changes.
-      if (hasApiType && apiType) {
-        if (!cancelled) setFormData((prev) => ({ ...prev, baseUrl: defaultBaseUrl }));
-      } else if (!hasApiType && isOpen) {
-        if (!cancelled) {
-          setValidationResult(null);
-          setCheckKey("");
-          setCheckModelId("");
-        }
-      }
-    })();
-    return () => { cancelled = true; };
-  }, [hasApiType, defaultBaseUrl, apiType, isOpen]);
 
   // Reset state and close
   const handleClose = () => {
     setSaveError(null);
     setFormData(initialFormData());
-    setCheckKey("");
-    setCheckModelId("");
-    setValidationResult(null);
     onClose();
   };
 
@@ -106,49 +77,6 @@ function AddCompatibleModal({ variant, isOpen, onClose, onCreated }) {
     } finally {
       setSubmitting(false);
     }
-  };
-
-  const handleValidate = async () => {
-    setValidating(true);
-    try {
-      const res = await fetch("/api/provider-nodes/validate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          baseUrl: formData.baseUrl,
-          apiKey: checkKey,
-          type: config.type,
-          modelId: checkModelId.trim() || undefined,
-        }),
-      });
-      const data = await res.json();
-      setValidationResult(data);
-    } catch {
-      setValidationResult({ valid: false, error: "Network error" });
-    } finally {
-      setValidating(false);
-    }
-  };
-
-  const renderValidationResult = () => {
-    if (!validationResult) return null;
-    const { valid, error, method } = validationResult;
-    if (valid) {
-      return (
-        <>
-          <Badge variant="success">Valid</Badge>
-          {method === "chat" && (
-            <span className="text-sm text-text-muted">(via inference test)</span>
-          )}
-        </>
-      );
-    }
-    return (
-      <div className="flex flex-col gap-1">
-        <Badge variant="error">Invalid</Badge>
-        {error && <span className="text-sm text-red-500">{error}</span>}
-      </div>
-    );
   };
 
   return (
@@ -183,30 +111,13 @@ function AddCompatibleModal({ variant, isOpen, onClose, onCreated }) {
           placeholder={config.defaultBaseUrl}
           hint={config.baseUrlHint}
         />
-        <Input
-          label="API Key (for Check)"
-          type="password"
-          value={checkKey}
-          onChange={(e) => setCheckKey(e.target.value)}
-        />
-        <Input
-          label="Model ID (optional)"
-          value={checkModelId}
-          onChange={(e) => setCheckModelId(e.target.value)}
-          placeholder={config.modelIdPlaceholder}
-          hint="If provider lacks /models endpoint, enter a model ID to validate via chat/completions instead."
-        />
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
-          <Button
-            onClick={handleValidate}
-            disabled={!checkKey || validating || !formData.baseUrl.trim()}
-            variant="secondary"
-            className="w-full sm:w-auto"
-          >
-            {validating ? "Checking..." : "Check"}
-          </Button>
-          {renderValidationResult()}
-        </div>
+        {isOpen && <CompatibleNodeCheck
+          key={`${formData.apiType}:${formData.baseUrl}`}
+          type={config.type}
+          apiType={formData.apiType}
+          baseUrl={formData.baseUrl}
+          modelIdPlaceholder={config.modelIdPlaceholder}
+        />}
         {saveError && <p role="alert" className="text-sm text-red-500">{saveError}</p>}
         <div className="flex flex-col gap-2 sm:flex-row">
           <Button

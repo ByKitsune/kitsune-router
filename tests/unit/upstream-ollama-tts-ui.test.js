@@ -7,7 +7,9 @@ import * as providers from "../../src/shared/constants/providers.js";
 import * as models from "../../src/shared/constants/models.js";
 import * as ttsModels from "../../open-sse/config/ttsModels.js";
 import { TTS_PROVIDER_CONFIG } from "../../src/shared/constants/ttsProviders.js";
+import { mediaModelChoices } from "../../src/shared/utils/providerCustomModels.js";
 import { GOOGLE_TTS_LANGUAGES } from "../../open-sse/config/googleTtsLanguages.js";
+import { jsonExampleCurl } from "../../src/app/(dashboard)/dashboard/media-providers/exampleRequest.js";
 
 const require = createRequire(import.meta.url);
 const babel = require("next/dist/compiled/babel/core");
@@ -51,13 +53,18 @@ function fixture() {
       if (id === "@/i18n/runtime") return { translate: (value) => value };
       if (id === "open-sse/config/ttsModels.js") return ttsModels;
       if (id === "open-sse/config/googleTtsLanguages.js") return { GOOGLE_TTS_LANGUAGES };
-      if (id === "./exampleShared") return { Row: placeholders };
+      if (id === "./exampleShared") return { ExampleKeyRow: placeholders, Row: placeholders };
+      if (id === "../../../exampleRequest") return { jsonExampleCurl, useExampleRequest: () => fetch };
       throw new Error(`Unexpected fixture import: ${id}`);
     },
   }, { filename });
   return {
     fetch, blobs,
-    render(providerId = "ollama-local") { cursor = 0; return fixtureModule.exports.TtsExampleCard({ providerId }); },
+    render(providerId = "ollama-local", custom = [], disabled = []) {
+      cursor = 0;
+      const catalog = mediaModelChoices(providerId, "tts", undefined, custom, disabled);
+      return fixtureModule.exports.TtsExampleCard({ providerId, models: catalog.rows });
+    },
   };
 }
 
@@ -84,6 +91,26 @@ describe("Ollama TTS example card", () => {
     expect(ids).not.toContain("sonic-2");
   });
 
+  it("offers a typed custom TTS route, then clears a removed selection instead of submitting another model", async () => {
+    const view = fixture();
+    const custom = [
+      { providerAlias: "ollama-local", id: "custom", type: "tts" },
+      { providerAlias: "ollama-local", id: "chat", type: "llm" },
+    ];
+    let tree = view.render("ollama-local", custom);
+    const select = find(tree, node => node.type === "select" && node.props["aria-label"] === "Model");
+    const ids = findAll(select, node => node.type === "option").map(node => node.props.value);
+    expect(ids).toContain("custom");
+    expect(ids).not.toContain("chat");
+    select.props.onChange({ target: { value: "custom" } });
+    tree = view.render("ollama-local", custom);
+    expect(find(tree, node => node.type === "pre").props.children).toContain("ollama-local/custom");
+    tree = view.render("ollama-local", custom, ["custom"]);
+    expect(runButton(tree).props.disabled).toBe(true);
+    await runButton(tree).props.onClick();
+    expect(view.fetch).not.toHaveBeenCalled();
+  });
+
   it("does not turn a voice into a model or send a request when all native TTS models retired", async () => {
     const view = fixture();
     const tree = view.render("openai");
@@ -105,7 +132,8 @@ describe("Ollama TTS example card", () => {
     expect(findAll(select, (node) => node.type === "option").map((node) => node.props.value)).toEqual(["wav", "pcm", "json"]);
     const request = findAll(tree, (node) => node.type === "pre")[0].props.children;
     expect(request).toContain("?response_format=wav");
-    expect(request).toContain("--output speech.wav");
+    expect(request).toContain("--output 'speech.wav'");
+    expect(request).toContain("Authorization: Bearer YOUR_KEY");
     expect(request).not.toContain("speech.mp3");
   });
 

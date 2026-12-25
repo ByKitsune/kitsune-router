@@ -25,7 +25,9 @@ export function claimGeminiToolCallId(name, index, signature, suppliedId, used, 
   const key = idKey(suppliedId);
   let rawId = suppliedId;
   if (!key || used.has(key)) {
-    const base = buildToolCallId(name, index);
+    // Independent turns (including simultaneous requests) can share both the
+    // clock tick and the tool index. Never reuse their synthetic replay key.
+    const base = `call_${crypto.randomUUID()}`;
     rawId = base;
     let suffix = 2;
     while (used.has(idKey(rawId)) || reserved?.has(idKey(rawId))) rawId = `${base}_${suffix++}`;

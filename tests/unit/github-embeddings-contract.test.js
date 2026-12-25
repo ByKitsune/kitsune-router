@@ -107,6 +107,32 @@ describe("Copilot embeddings HTTP contract", () => {
     expect((await result.response.json()).data[0].embedding).toEqual([0.1, 0.2, 0.3]);
   });
 
+  it("does not substitute an OAuth grant or API key for a missing service token", async () => {
+    const dispatch = vi.spyOn(globalThis, "fetch");
+    try {
+      const result = await embed("github", "first document", {
+        accessToken: "synthetic-oauth-token", apiKey: "synthetic-unrelated-api-key",
+      });
+      expect(result).toMatchObject({ status: 400, localFailure: true });
+      expect(await result.response.text()).toContain("service token");
+      expect(dispatch).not.toHaveBeenCalled();
+    } finally { dispatch.mockRestore(); }
+  });
+
+  it("does not follow a redirect with embedding input or a bearer credential", async () => {
+    const cancel = vi.fn();
+    const dispatch = vi.fn(async () => new Response(new ReadableStream({ cancel }), {
+      status: 307, headers: { location: "https://unexpected.invalid/capture" },
+    }));
+    vi.stubGlobal("fetch", dispatch);
+    const result = await embed("github", "first document", { copilotToken: "synthetic-copilot-token" });
+    expect(result.status).toBe(502);
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(dispatch.mock.calls[0][1].redirect).toBe("error");
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(await result.response.text()).not.toContain("synthetic-copilot-token");
+  });
+
   it("preserves batch boundaries and ordering rather than wrapping an existing array", async () => {
     const result = await embed("github", ["first document", "second document"], { copilotToken: "synthetic-copilot-token" });
     expect(result.response.status).toBe(200);

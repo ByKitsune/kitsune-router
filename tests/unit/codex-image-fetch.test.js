@@ -20,6 +20,7 @@ import { CodexExecutor } from "../../open-sse/executors/codex.js";
 import * as proxyFetchModule from "../../open-sse/utils/proxyFetch.js";
 import { translateRequest } from "../../open-sse/translator/index.js";
 import { FORMATS } from "../../open-sse/translator/formats.js";
+import { IMAGE_REFERENCE_CONCURRENCY } from "../../open-sse/config/mediaConfig.js";
 
 const IMAGE_1MB_BYTES = 1024 * 1024;
 const REMOTE_URL = "https://example.com/big.jpg";
@@ -34,21 +35,8 @@ function makeImageBuffer(sizeBytes) {
   return buf;
 }
 
-// Mock a streaming Response body (getReader) as the hardened fetcher expects.
 function mockImageFetch(sizeBytes) {
-  const bytes = makeImageBuffer(sizeBytes);
-  return {
-    ok: true,
-    body: {
-      getReader() {
-        let sent = false;
-        return {
-          read: async () => sent ? { done: true } : (sent = true, { done: false, value: bytes }),
-          cancel: async () => {},
-        };
-      },
-    },
-  };
+  return new Response(makeImageBuffer(sizeBytes));
 }
 
 describe("CodexExecutor image handling", () => {
@@ -194,7 +182,26 @@ describe("CodexExecutor image handling", () => {
     expect(sent[0].input.find(item => item.type === "function_call_output").call_id).toBe("call_image");
   });
 
-  it("aborts an in-flight Codex image download and never sends inference or remaining downloads", async () => {
+  it("rejects a failed required download before execute can send a partially inlined request", async () => {
+    const privateUrl = "https://example.com/fixture.jpg?token=private-canary";
+    imageFetch.mockImplementation(async url => {
+      if (url === privateUrl) throw new Error(`Failure fetching ${privateUrl}`);
+      return mockImageFetch(64);
+    });
+    const upstream = vi.spyOn(proxyFetchModule, "proxyAwareFetch").mockResolvedValue(Response.json({ output: [] }));
+    const body = { input: [{ role: "user", content: [
+      { type: "image_url", image_url: { url: REMOTE_URL } }, { type: "input_image", image_url: privateUrl },
+    ] }] };
+    const original = structuredClone(body);
+    const execution = new CodexExecutor().execute({ model: "gpt-5.5", body, stream: true, credentials: { accessToken: "offline-fixture" } });
+    await expect(execution).rejects.toMatchObject({
+      code: "image_prefetch_failed", param: "input.0.content.1.image_url", message: expect.not.stringMatching(/canary|example[.]com/),
+    });
+    expect(body).toEqual(original);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it("aborts active Codex image downloads and never starts queued downloads or inference", async () => {
     vi.useFakeTimers();
     const controller = new AbortController();
     let imageStarted;
@@ -202,15 +209,14 @@ describe("CodexExecutor image handling", () => {
     const downloaded = [];
     imageFetch.mockImplementation(async (url, { signal }) => {
       downloaded.push(url);
-      imageStarted();
+      if (downloaded.length === IMAGE_REFERENCE_CONCURRENCY) imageStarted();
       if (signal.aborted) throw signal.reason;
       return new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
     });
     const upstream = vi.spyOn(proxyFetchModule, "proxyAwareFetch").mockResolvedValue(Response.json({ output: [] }));
-    const body = { input: [{ role: "user", content: [
-      { type: "image_url", image_url: { url: REMOTE_URL } },
-      { type: "image_url", image_url: { url: "https://example.com/second.jpg" } },
-    ] }] };
+    const urls = Array.from({ length: IMAGE_REFERENCE_CONCURRENCY + 1 }, (_, i) => `${REMOTE_URL}?index=${i}`);
+    const body = { input: [{ role: "user", content: urls.map(url => ({ type: "image_url", image_url: { url } })) }] };
+    const original = structuredClone(body);
     const reason = new DOMException("client disconnected", "AbortError");
     let outcome;
     const execution = new CodexExecutor().execute({ model: "gpt-5.5", body, stream: true, credentials: { accessToken: "offline-fixture" }, signal: controller.signal })
@@ -220,7 +226,10 @@ describe("CodexExecutor image handling", () => {
       controller.abort(reason);
       await vi.advanceTimersByTimeAsync(0);
       expect(outcome?.error).toBe(reason);
-      expect(downloaded).toEqual([REMOTE_URL]);
+      expect(downloaded).toEqual(urls.slice(0, -1));
+      expect(lookupMock).toHaveBeenCalledTimes(IMAGE_REFERENCE_CONCURRENCY);
+      expect(imageFetch.mock.calls.every(([, init]) => init.signal.aborted)).toBe(true);
+      expect(body).toEqual(original);
       expect(upstream).not.toHaveBeenCalled();
     } finally {
       await vi.advanceTimersByTimeAsync(15000);

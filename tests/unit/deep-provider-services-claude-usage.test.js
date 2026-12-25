@@ -11,7 +11,7 @@ beforeEach(async () => {
 });
 afterEach(() => vi.restoreAllMocks());
 
-const quota = used => Response.json({ five_hour: { utilization: used, resets_at: "2026-11-18T00:00:00Z" } });
+const quota = used => Response.json({ five_hour: { utilization: used, resets_at: "2090-11-18T00:00:00Z" } });
 
 describe("Claude quota failures recover without force or process restart", () => {
   it("removes a completed failed read so the next normal poll can recover", async () => {
@@ -58,6 +58,53 @@ describe("Claude quota failures recover without force or process restart", () =>
 });
 
 describe("Claude quota response ownership", () => {
+  it("preserves the peer's GET when either dashboard subscriber cancels", async () => {
+    const first = new AbortController();
+    const second = new AbortController();
+    const entered = Promise.withResolvers();
+    const response = Promise.withResolvers();
+    network.fetch.mockImplementationOnce((_url, init) => { entered.resolve(init.signal); return response.promise; });
+    const a = getClaudeUsage("shared", null, { signal: first.signal });
+    const b = getClaudeUsage("shared", null, { signal: second.signal });
+    const upstream = await entered.promise;
+    first.abort(new Error("first left"));
+    await expect(a).rejects.toBe(first.signal.reason);
+    expect(upstream.aborted).toBe(false);
+    response.resolve(quota(7));
+    expect((await b).quotas["session (5h)"].used).toBe(7);
+    expect(network.fetch).toHaveBeenCalledOnce();
+  });
+
+  it("expires the cached observation at the reported reset and recognizes an inactive session with precise usage", async () => {
+    const now = Date.parse("2026-12-01T00:00:00Z");
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    const session = { kind: "session", group: "session", percent: 3, percent_precise: 2.5,
+      is_active: false, resets_at: "2026-12-01T00:00:03Z" };
+    network.fetch.mockResolvedValueOnce(Response.json({ limits: [session, { kind: "weekly", percent: 0 }] }))
+      .mockResolvedValueOnce(Response.json({ limits: [{ ...session, is_active: true, resets_at: "2026-12-01T05:00:03Z" }] }));
+    const initial = await getClaudeUsage("window");
+    expect(initial.quotas["session (5h)"]).toMatchObject({ used: 2.5, remaining: 97.5, isActive: false });
+    expect(initial.quotas["weekly (7d)"].used).toBe(0);
+    clock.mockReturnValue(now + 3000);
+    expect((await getClaudeUsage("window")).quotas["session (5h)"].isActive).toBe(true);
+    expect(network.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("rejects contradictory or malformed evidence instead of clamping it into measured quota", async () => {
+    for (const bad of [
+      { five_hour: { utilization: 101 } },
+      { five_hour: { utilization: 0, resets_at: "2026-12-01T03:00:00" } },
+      { five_hour: { utilization: 0, resets_at: "2026-02-30T03:00:00Z" } },
+      { five_hour: { utilization: 10 }, limits: [{ kind: "session", percent: 0 }] },
+      { limits: [{ kind: "session", percent: 0, is_active: "false" }] },
+    ]) {
+      network.fetch.mockResolvedValueOnce(Response.json(bad));
+      expect((await getClaudeUsage("bad")).quotas["session (5h)"]).toBeNull();
+    }
+    network.fetch.mockResolvedValueOnce(quota(0));
+    expect((await getClaudeUsage("bad")).quotas["session (5h)"].used).toBe(0);
+  });
+
   it("uses the same transport and signal for the legacy fallback, never as strict evidence", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     const proxy = { strictProxy: true };
@@ -71,7 +118,8 @@ describe("Claude quota response ownership", () => {
     expect(cancel).toHaveBeenCalledOnce();
     expect(network.fetch).toHaveBeenCalledTimes(3);
     for (const [, init, route] of network.fetch.mock.calls) {
-      expect(init.signal).toBe(signal);
+      expect(init.signal).toBe(network.fetch.mock.calls[0][1].signal);
+      expect(init.signal.aborted).toBe(false);
       expect(init.redirect).toBe("error");
       expect(route).toBe(proxy);
     }

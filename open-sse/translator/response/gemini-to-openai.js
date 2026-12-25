@@ -1,161 +1,177 @@
 import { register } from "../index.js";
 import { FORMATS } from "../formats.js";
-import { ROLE, OPENAI_BLOCK, OPENAI_FINISH, DEFAULT_IMAGE_MIME } from "../schema/index.js";
+import { ROLE, OPENAI_BLOCK, OPENAI_FINISH } from "../schema/index.js";
 import { buildChunk } from "../concerns/chunk.js";
-import { geminiUsageMetadata, preserveMeasuredWrappedGeminiUsage, toOpenAIUsage } from "../concerns/usage.js";
+import { mergeGeminiUsageMetadata, toOpenAIUsage } from "../concerns/usage.js";
 import { reasoningDelta } from "../concerns/reasoning.js";
-import { encodeDataUri } from "../concerns/image.js";
-import { geminiFinishReason, toOpenAIFinish } from "../concerns/finishReason.js";
+import { normalizeMediaPart } from "../concerns/multimodal.js";
+import { geminiFinishReason, geminiGenerationFailure, toOpenAIFinish } from "../concerns/finishReason.js";
+import { extractResponseError, responseErrorToClient } from "../concerns/responseError.js";
 import { claimGeminiToolCallId, geminiFunctionCall, reserveGeminiToolCallIds } from "../concerns/geminiToolIds.js";
+import { collectGeminiResponse, googleCreationTime, googleResponseEnvelope, normalizeGeminiFrame, observeGeminiFinish } from "../concerns/googleResponse.js";
+import { collectGeminiGrounding, geminiAnnotations } from "../concerns/googleGrounding.js";
+import { assembleGeminiCalls } from "../concerns/googleFunctionCalls.js";
+import { SSE_LIMITS } from "../../utils/sse.js";
 
-// Build chunk meta for current gemini state
-function chunkMeta(state) {
-  return { id: `chatcmpl-${state.messageId}`, created: Math.floor(Date.now() / 1000), model: state.model };
+function functionCallDelta(call, part, state, choice, reservedIds) {
+  const name = state.toolNameMap?.get(call.name) || call.name;
+  const index = choice.toolCount++;
+  const id = claimGeminiToolCallId(name, index, part.thoughtSignature, call.id, choice.ids ??= new Set(), reservedIds);
+  return { tool_calls: [{ id, index, type: OPENAI_BLOCK.FUNCTION,
+    function: { name, arguments: JSON.stringify(call.args ?? {}) } }] };
 }
 
-// Build a tool_call chunk from a gemini functionCall part (shared by sig/non-sig branches)
-function emitFunctionCall(functionCall, state, reservedIds, thoughtSignature) {
-  const rawName = functionCall.name;
-  // Restore original tool name from mapping (AG cloaking)
-  const fcName = state.toolNameMap?.get(rawName) || rawName;
-  const fcArgs = functionCall.args || {};
-  const toolCallIndex = state.functionIndex++;
-  const toolCall = {
-    id: claimGeminiToolCallId(fcName, toolCallIndex, thoughtSignature, functionCall.id, state.geminiUsedToolCallIds ??= new Set(), reservedIds),
-    index: toolCallIndex,
-    type: OPENAI_BLOCK.FUNCTION,
-    function: { name: fcName, arguments: JSON.stringify(fcArgs) },
-  };
-  // Keep Gemini bookkeeping separate from the shared translator state.toolCalls map.
-  // The downstream OpenAI→Claude translator uses state.toolCalls for Claude block
-  // metadata; pre-populating it here makes Anthropic tool deltas lose index.
-  state.geminiToolCallCount = (state.geminiToolCallCount || 0) + 1;
-  return buildChunk(chunkMeta(state), { tool_calls: [toolCall] }, null);
-}
-
-// Convert Gemini response chunk to OpenAI format
-export function geminiToOpenAIResponse(chunk, state) {
+// Native Google formats can exchange generation frames without a lossy Chat
+// pivot. Preserve the provider's original parts, candidate fields and IDs.
+function googleToGoogle(chunk, state) {
   if (!chunk) return null;
-  
-  // Handle Antigravity wrapper
   const response = chunk.response || chunk;
-  if (!response) return null;
-  const usageMeta = geminiUsageMetadata(response) || geminiUsageMetadata(chunk);
-  const reportedUsage = toOpenAIUsage(usageMeta, "gemini");
-  const geminiUsage = chunk.response ? preserveMeasuredWrappedGeminiUsage(state.usage, reportedUsage) : reportedUsage;
-  if (geminiUsage) state.usage = geminiUsage;
-  const candidate = response.candidates?.[0];
-  if (!candidate) {
-    if (state.collectNativeResponse) {
-      const previous = state.nativeResponse?.response || state.nativeResponse || {};
-      const native = { ...previous, ...response };
-      state.nativeResponse = chunk.response ? { ...state.nativeResponse, ...chunk, response: native } : native;
+  const metadata = mergeGeminiUsageMetadata(state.geminiUsageMetadata, response.usageMetadata);
+  state.geminiUsageMetadata = metadata;
+  if (metadata && metadata !== response.usageMetadata && (response.usageMetadata || response.candidates?.some(geminiFinishReason))) {
+    const result = { ...response, usageMetadata: metadata };
+    chunk = chunk.response ? { ...chunk, response: result } : result;
+  }
+  return googleResponseEnvelope(chunk, state.sourceFormat);
+}
+
+function translateGoogle(chunk, state) {
+  if (!chunk) return null;
+  let response = chunk.response || chunk;
+  if (response.usageMetadata) {
+    state.geminiUsageMetadata = mergeGeminiUsageMetadata(state.geminiUsageMetadata, response.usageMetadata);
+    // The second translator can overwrite state.usage with a Messages shape.
+    // Retain the Google snapshot independently across this request's frames.
+    state.geminiUsage = toOpenAIUsage(state.geminiUsageMetadata, "gemini");
+    if (state.geminiUsage) state.usage = state.geminiUsage;
+  }
+  state.geminiId ||= response.responseId;
+  state.geminiModel ||= response.modelVersion;
+  state.geminiTime ||= response.createTime;
+  const results = [];
+  const candidates = response.candidates || [];
+  if (state.googleStreamPending === undefined) observeGeminiFinish(state.geminiOpenCandidates ??= new Set(), candidates);
+  const pending = state.googleStreamPending ?? Boolean(state.geminiOpenCandidates?.size);
+  const client = state.clientFormat || state.sourceFormat;
+  const single = client === FORMATS.CLAUDE || client === FORMATS.OPENAI_RESPONSES;
+  let nativeCandidates, terminal;
+  for (const [position, incoming] of candidates.entries()) {
+    const index = incoming.index ?? position;
+    // Messages and Responses carry one answer. Never splice in a sibling's
+    // text, reasoning, tool arguments or finish reason.
+    if (single && index !== 0) continue;
+    const choices = state.geminiChoices ??= new Map();
+    let choice = choices.get(index);
+    if (!choice) {
+      choice = { toolCount: 0, imageCount: 0 };
+      choices.set(index, choice);
     }
-    if (!geminiUsage) return null;
-    const trailer = buildChunk(chunkMeta(state), {}, null);
+    if (choice.finished) continue;
+    const candidate = assembleGeminiCalls(incoming, choice);
+    if (state.collectNativeResponse && candidate !== incoming) {
+      nativeCandidates ??= candidates.slice();
+      nativeCandidates[position] = candidate;
+    }
+    const finish = geminiFinishReason(candidate);
+    const parts = candidate.content?.parts;
+    const citations = !state.collectNativeResponse && state.sourceFormat !== FORMATS.CLAUDE;
+    if (citations && candidate.groundingMetadata) collectGeminiGrounding(choice.grounding ??= {}, candidate.groundingMetadata);
+    if (!finish && !parts?.length) continue;
+    const meta = state.geminiMeta ??= {
+      id: `chatcmpl-${state.geminiId || crypto.randomUUID()}`,
+      created: googleCreationTime(state.geminiTime), model: state.geminiModel || state.model || FORMATS.GEMINI,
+    };
+    const emit = (delta, reason = null) => {
+      const result = buildChunk(meta, delta, reason);
+      result.choices[0].index = index;
+      results.push(result);
+      return result;
+    };
+    const start = results.length;
+    if (Array.isArray(parts) && !state.collectNativeResponse) {
+      const reservedIds = reserveGeminiToolCallIds(parts);
+      for (const part of parts) {
+        const text = typeof part.text === "string" ? part.text : "";
+        if (citations) {
+          const visible = choice.visible ??= [];
+          if (visible.length >= SSE_LIMITS.outputItems) throw new RangeError("Upstream Gemini parts exceed limit");
+          visible.push(part.thought === true ? "" : text);
+        }
+        if (text) emit(part.thought === true ? reasoningDelta(text) : { content: text });
+        if (part.inlineData?.data) {
+          const image = normalizeMediaPart(part);
+          if (!image?.image_url) throw Object.assign(new Error("Unsupported Gemini response media"), { code: "unsupported_response_media" });
+          image.index = choice.imageCount++;
+          if (part.thoughtSignature) image.extra_content = { google: { thought_signature: part.thoughtSignature } };
+          emit({ images: [image] });
+        }
+        const call = geminiFunctionCall(part);
+        if (call) emit(functionCallDelta(call, part, state, choice, reservedIds));
+      }
+    }
+    if (finish) {
+      let reason = toOpenAIFinish(finish, FORMATS.GEMINI);
+      if (reason === OPENAI_FINISH.STOP && choice.toolCount) reason = OPENAI_FINISH.TOOL_CALLS;
+      const annotations = geminiAnnotations(choice.grounding?.metadata, choice.visible);
+      terminal = emit({}, reason);
+      if (annotations.length) {
+        // The Responses pivot closes a text item when a tool starts. Expose
+        // this frame's citations before that close, not after the done event.
+        const annotated = state.sourceFormat === FORMATS.OPENAI_RESPONSES ? results[start] : terminal;
+        annotated.choices[0].delta.annotations = annotations;
+      }
+      if (single && pending) state.geminiPendingTerminal = results.pop();
+      choice.finished = true;
+      choice.visible = null;
+      choice.grounding = null;
+    }
+    if (!choice.started && results.length > start && !state.collectNativeResponse) {
+      const role = buildChunk(meta, { role: ROLE.ASSISTANT });
+      role.choices[0].index = index;
+      results.splice(start, 0, role);
+      choice.started = true;
+    }
+  }
+  if (state.collectNativeResponse) {
+    if (nativeCandidates) {
+      response = { ...response, candidates: nativeCandidates };
+      chunk = chunk.response ? { ...chunk, response } : response;
+    }
+    collectGeminiResponse(state, chunk, state.geminiUsageMetadata);
+  }
+  if (!pending && state.geminiPendingTerminal) {
+    terminal = state.geminiPendingTerminal;
+    state.geminiPendingTerminal = null;
+    results.push(terminal);
+  }
+  if (terminal && !pending) {
+    state.finishReason = terminal.choices[0].finish_reason;
+    if (state.geminiUsage) terminal.usage = state.geminiUsage;
+  }
+  // Early usage is accounting evidence, not a generated choice or a trailer.
+  if (!results.length && response.usageMetadata && state.finishReason && state.geminiUsage) {
+    const trailer = buildChunk(state.geminiMeta, {});
     trailer.choices = [];
-    trailer.usage = geminiUsage;
+    trailer.usage = state.geminiUsage;
     return trailer;
   }
-
-  const results = [];
-  const content = candidate.content;
-  if (state.collectNativeResponse) {
-    const previous = state.nativeResponse?.response || state.nativeResponse || {};
-    const previousCandidate = previous.candidates?.[0] || {};
-    const parts = state.nativeGeminiParts ??= [];
-    if (Array.isArray(content?.parts)) {
-      for (const part of content.parts) parts.push(part);
-    }
-    const native = {
-      ...previous, ...response,
-      candidates: [{ ...previousCandidate, ...candidate, content: { ...previousCandidate.content, ...content, parts } }],
-    };
-    state.nativeResponse = chunk.response ? { ...state.nativeResponse, ...chunk, response: native } : native;
-  }
-
-  // Initialize state
-  if (!state.messageId) {
-    state.messageId = response.responseId || response.response_id || `msg_${Date.now()}`;
-    state.model = response.modelVersion || response.model_version || "gemini";
-    state.functionIndex = 0;
-    state.geminiToolCallCount = 0;
-    results.push(buildChunk(chunkMeta(state), { role: ROLE.ASSISTANT }, null));
-  }
-
-  // Process parts
-  if (Array.isArray(content?.parts)) {
-    const reservedIds = reserveGeminiToolCallIds(content.parts);
-    for (const part of content.parts) {
-      const hasThoughtSig = part.thoughtSignature || part.thought_signature;
-      const isThought = part.thought === true;
-      const inlineData = part.inlineData || part.inline_data;
-      if (inlineData?.data) {
-        const mimeType = inlineData.mimeType || inlineData.mime_type || DEFAULT_IMAGE_MIME;
-        if (!mimeType.toLowerCase().startsWith("image/")) {
-          const error = new Error("Unsupported non-image Gemini output on a Chat protocol route");
-          error.code = "unsupported_response_media";
-          throw error;
-        }
-        const image = { type: OPENAI_BLOCK.IMAGE_URL, index: state.geminiImageIndex ?? 0,
-          image_url: { url: encodeDataUri(mimeType, inlineData.data) },
-          ...(hasThoughtSig ? { extra_content: { google: { thought_signature: hasThoughtSig } } } : {}) };
-        state.geminiImageIndex = image.index + 1;
-        results.push(buildChunk(chunkMeta(state), { images: [image] }, null));
-        continue;
-      }
-      
-      // Text content. Gemini marks model-internal thinking with `thought: true`.
-      // Some responses include a thoughtSignature, but Google AI Studio/Gemini API
-      // can also stream thought parts without a signature; those must not be
-      // surfaced as normal assistant content in OpenAI-compatible clients.
-      if (part.text !== undefined && part.text !== "") {
-        results.push(buildChunk(
-          chunkMeta(state),
-          isThought ? reasoningDelta(part.text) : { content: part.text },
-          null
-        ));
-      }
-
-      // Function call
-      const functionCall = geminiFunctionCall(part);
-      if (functionCall) {
-        results.push(emitFunctionCall(functionCall, state, reservedIds, hasThoughtSig));
-      }
-
-    }
-  }
-
-  // Finish reason - include usage in final chunk
-  const upstreamFinish = geminiFinishReason(candidate);
-  if (upstreamFinish) {
-    let finishReason = toOpenAIFinish(upstreamFinish, "gemini");
-    if (finishReason === OPENAI_FINISH.STOP && state.geminiToolCallCount > 0) {
-      finishReason = OPENAI_FINISH.TOOL_CALLS;
-    }
-    
-    const finalChunk = buildChunk(chunkMeta(state), {}, finishReason);
-    
-    // Include usage in final chunk for downstream translators. When the
-    // terminal chunk itself omits usageMetadata (early usage already
-    // captured into state.usage), attach the cached snapshot instead of
-    // letting downstream emit a zero-usage terminal
-    // (router-for-me/CLIProxyAPI#9094).
-    const finalUsage = geminiUsage || state.usage;
-    if (finalUsage) {
-      finalChunk.usage = finalUsage;
-    }
-    
-    results.push(finalChunk);
-    state.finishReason = finishReason;
-  }
-
-  return results.length > 0 ? results : null;
+  return results.length ? results : null;
 }
 
-// Register
-register(FORMATS.GEMINI, FORMATS.OPENAI, null, geminiToOpenAIResponse);
-register(FORMATS.GEMINI_CLI, FORMATS.OPENAI, null, geminiToOpenAIResponse);
-register(FORMATS.ANTIGRAVITY, FORMATS.OPENAI, null, geminiToOpenAIResponse);
-register(FORMATS.VERTEX, FORMATS.OPENAI, null, geminiToOpenAIResponse);
+// Zed dispatches provider events directly rather than through the registry.
+export function geminiToOpenAIResponse(chunk, state) {
+  if (!chunk || state.responseErrorSent) return null;
+  const frame = normalizeGeminiFrame(chunk);
+  const failure = extractResponseError(frame, state.provider) || geminiGenerationFailure(frame, state.provider);
+  if (failure) {
+    state.responseErrorSent = true;
+    return responseErrorToClient(FORMATS.OPENAI, failure, state);
+  }
+  return translateGoogle(frame, state);
+}
 
+const googleFormats = [FORMATS.GEMINI, FORMATS.GEMINI_CLI, FORMATS.ANTIGRAVITY, FORMATS.VERTEX];
+for (const from of googleFormats) {
+  register(from, FORMATS.OPENAI, null, translateGoogle);
+  for (const to of googleFormats) if (from !== to) register(from, to, null, googleToGoogle);
+}

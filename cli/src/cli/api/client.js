@@ -1,5 +1,5 @@
-const http = require("http");
-const https = require("https");
+const { networkInterfaces } = require("node:os");
+const { isIPv4 } = require("node:net");
 const { resolveDataDirectory } = require("../../../hooks/dataDirectory");
 const { createInstallationIdentity } = require("../../../hooks/installationIdentity");
 
@@ -11,6 +11,12 @@ const DEFAULT_CONFIG = {
 };
 
 const CLI_TOKEN_HEADER = "x-kitsune-router-cli-token";
+const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+const REQUEST_TIMEOUT_MS = 30_000;
+const DEVICE_ERRORS = new Set([
+  "authorization_pending", "slow_down", "access_denied", "expired_token", "invalid_grant",
+  "invalid_client", "invalid_request", "authorization_failed",
+]);
 let config = { ...DEFAULT_CONFIG };
 let identity;
 
@@ -25,132 +31,169 @@ function configure(options = {}) {
   config = { ...config, ...options };
 }
 
-/**
- * Make HTTP request to API
- * @param {string} method - HTTP method
- * @param {string} path - API path
- * @param {Object} body - Request body (optional)
- * @returns {Promise<Object>} Response with { success, data/error }
- */
-function makeRequest(method, path, body = null) {
-  return new Promise((resolve) => {
-    let settled = false;
-    const settle = (result) => {
-      if (settled) return;
-      settled = true;
-      resolve(result);
-    };
+// The launcher passes the address it actually bound, not the --host name.
+// Do not look up arbitrary DNS names or send installation credentials off-host.
+function getLocalOrigin(port = config.port) {
+  const { protocol } = config;
+  if (port !== config.port) return null;
+  const host = config.host === "localhost" ? "127.0.0.1" : config.host;
+  if (!Number.isInteger(port) || port < 1 || port > 65535 || !["http:", "https:"].includes(protocol)) return null;
+  if (typeof host !== "string") return null;
+  const ipv4 = host.startsWith("::ffff:") ? host.slice(7) : host;
+  if (host !== "::1" && !(ipv4.startsWith("127.") && isIPv4(ipv4)) &&
+      !Object.values(networkInterfaces()).some(entries => entries?.some(entry => entry.address === host))) return null;
+  return `${protocol}//${host.includes(":") ? `[${host}]` : host}:${port}`;
+}
 
-    let cliToken;
+// IDs are single path segments, not routes or query strings.
+function route([before, after], id) {
+  if (typeof id !== "string" || !id || id === "." || id === ".." || /[/\\?#%\p{Cc}\p{Cs}]/u.test(id)) return null;
+  return before + encodeURIComponent(id) + after;
+}
+
+function failure(error, statusCode) {
+  return statusCode === undefined ? { success: false, error } : { success: false, error, statusCode };
+}
+
+// Never put an exception, response text, Location or arbitrary server error
+// into the terminal. Even a JSON parser exception can include credential bytes.
+function httpFailure(status) {
+  if (status >= 300 && status < 400) return failure(`HTTP ${status}: Unexpected redirect. Check the server address.`, status);
+  if (status === 401) return failure("HTTP 401: Authentication failed. Check the local installation.", status);
+  if (status === 403) return failure("HTTP 403: Access denied.", status);
+  if (status === 409) return failure("HTTP 409: Conflict. Reload and check your changes.", status);
+  return failure(`HTTP ${status}`, status);
+}
+
+function isJsonType(type) {
+  if (type === null) return true; // Older installations may omit the media type.
+  const [mime, ...params] = type.split(";");
+  if (!/^application\/(?:[\w!#$&^.+-]+\+)?json$/i.test(mime.trim()) || type.includes(",")) return false;
+  return params.every(param => !/^\s*charset\b/i.test(param) || /^\s*charset\s*=\s*(?:"utf-?8"|utf-?8)\s*$/i.test(param));
+}
+
+async function readResult(response, validate) {
+  const { status, headers } = response;
+  if (!response.ok) return httpFailure(status);
+  if (status === 206) return failure("Network error: partial response", status);
+  if (status === 204 || status === 205) {
+    return validate ? failure("Missing response data", status) : { success: true, data: {}, statusCode: status };
+  }
+
+  const type = headers.get("content-type");
+  const encoding = headers.get("content-encoding");
+  if (!isJsonType(type) || (encoding && encoding.toLowerCase() !== "identity")) {
+    return failure("Expected a JSON response from the local API", status);
+  }
+  const length = headers.get("content-length");
+  const tooLarge = () => failure("API response exceeds the size limit", status);
+  if (Number(length) > MAX_RESPONSE_BYTES) return tooLarge();
+
+  let bytes = 0;
+  let text = "";
+  if (response.body) {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder("utf-8", { fatal: true });
     try {
-      identity ??= createInstallationIdentity(resolveDataDirectory());
-      cliToken = identity.getCliToken();
-    } catch {
-      settle({ success: false, error: "Could not initialize local CLI authentication. Check the installation data directory." });
-      return;
-    }
-
-    const httpModule = config.protocol === "https:" ? https : http;
-    
-    const options = {
-      hostname: config.host,
-      port: config.port,
-      path: path,
-      method: method,
-      headers: {
-        "Content-Type": "application/json",
-        [CLI_TOKEN_HEADER]: cliToken,
-      },
-    };
-
-    // Add Content-Length for POST/PUT requests
-    if (body && (method === "POST" || method === "PUT" || method === "PATCH")) {
-      const bodyString = JSON.stringify(body);
-      options.headers["Content-Length"] = Buffer.byteLength(bodyString);
-    }
-
-    const req = httpModule.request(options, (res) => {
-      let data = "";
-
-      res.on("data", (chunk) => {
-        data += chunk;
-      });
-
-      res.on("end", () => {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (!done) {
+          bytes += value.byteLength;
+          if (bytes > MAX_RESPONSE_BYTES) return tooLarge();
+        }
         try {
-          const parsed = data ? JSON.parse(data) : {};
-          
-          // Check if response indicates error
-          if (res.statusCode >= 400 || parsed.error) {
-            settle({
-              success: false,
-              error: parsed.error || `HTTP ${res.statusCode}`,
-              statusCode: res.statusCode,
-            });
-          } else {
-            settle({
-              success: true,
-              data: parsed,
-              statusCode: res.statusCode,
-            });
-          }
-        } catch (err) {
-          settle({
-            success: false,
-            error: `Failed to parse response: ${err.message}`,
-          });
+          text += decoder.decode(value, { stream: !done });
+        } catch {
+          return failure("Failed to parse response: invalid UTF-8", status);
         }
-      });
-
-      res.on("error", (err) => {
-        settle({
-          success: false,
-          error: `Network error: ${err.message}`,
-        });
-      });
-
-      res.on("aborted", () => {
-        settle({
-          success: false,
-          error: "Network error: response aborted",
-        });
-      });
-
-      res.on("close", () => {
-        if (!res.complete) {
-          settle({
-            success: false,
-            error: "Network error: response closed before completion",
-          });
-        }
-      });
-    });
-
-    req.on("error", (err) => {
-      settle({
-        success: false,
-        error: `Network error: ${err.message}`,
-      });
-    });
-
-    req.on("timeout", () => {
-      req.destroy();
-      settle({
-        success: false,
-        error: "Request timeout",
-      });
-    });
-
-    // Set timeout (30 seconds)
-    req.setTimeout(30000);
-
-    // Write body if present
-    if (body && (method === "POST" || method === "PUT" || method === "PATCH")) {
-      req.write(JSON.stringify(body));
+        if (done) break;
+      }
+    } finally {
+      reader.releaseLock();
     }
+  }
+  if (length !== null && bytes !== Number(length)) return failure("Network error: incomplete response", status);
+  if (!bytes) return failure("Empty API response", status);
 
-    req.end();
-  });
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return failure("Failed to parse response: invalid JSON", status);
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data) || Object.keys(data).length === 0) {
+    return failure("Invalid API response", status);
+  }
+  if (data.error || data.success === false || data.valid === false) {
+    if (DEVICE_ERRORS.has(data.error)) {
+      const result = failure(data.error, status);
+      if (data.error === "authorization_pending" || data.error === "slow_down") result.pending = true;
+      return result;
+    }
+    return failure(data.inconclusive ? "Verification inconclusive" : "The API rejected the request", status);
+  }
+  if (validate && !validate(data)) return failure("Invalid API response", status);
+  return { success: true, data, statusCode: status };
+}
+
+async function makeRequest(method, path, body = null, { signal, validate, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
+  if (signal?.aborted) return failure("Request cancelled");
+  if (!path) return failure("Invalid API identifier");
+  const origin = getLocalOrigin();
+  if (!origin) return failure("Local CLI authentication requires a local server address.");
+  let cliToken;
+  try {
+    identity ??= createInstallationIdentity(resolveDataDirectory());
+    cliToken = identity.getCliToken();
+  } catch {
+    return failure("Could not initialize local CLI authentication. Check the installation data directory.");
+  }
+
+  let payload;
+  try {
+    if (body !== null) payload = JSON.stringify(body);
+  } catch {
+    return failure("Could not encode the request");
+  }
+  // Cover connection, headers and the entire stream, including trickles
+  // that never go idle. Never replay a mutation after an ambiguous close.
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  const deadline = setTimeout(cancel, timeoutMs);
+  signal?.addEventListener("abort", cancel, { once: true });
+  let response;
+  try {
+    response = await fetch(origin + path, {
+      method, body: payload, signal: controller.signal, redirect: "manual",
+      proxy: false, decompress: false, verbose: false, keepalive: method === "GET",
+      headers: {
+        "Content-Type": "application/json", Accept: "application/json",
+        "Accept-Encoding": "identity", [CLI_TOKEN_HEADER]: cliToken,
+      },
+    });
+    const result = await readResult(response, validate);
+    controller.signal.throwIfAborted();
+    // This also closes a rejected stream that has not reached EOF.
+    if (!result.success) controller.abort();
+    return result;
+  } catch {
+    if (signal?.aborted) return failure("Request cancelled");
+    if (controller.signal.aborted) return failure("Request timeout");
+    return failure("Network error: could not read a complete response", response?.status);
+  } finally {
+    clearTimeout(deadline);
+    signal?.removeEventListener("abort", cancel);
+  }
+}
+
+function list(field) {
+  return data => Array.isArray(data[field]) && data[field].every(item => item && typeof item === "object" && !Array.isArray(item));
+}
+
+function validLoginLink(value) {
+  if (typeof value !== "string" || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value) || !URL.canParse(value)) return false;
+  const url = new URL(value);
+  return url.protocol === "https:" && !url.username && !url.password;
 }
 
 // ============================================================================
@@ -161,8 +204,8 @@ function makeRequest(method, path, body = null) {
  * Get all providers
  * @returns {Promise<Object>} { success, data: { connections } }
  */
-async function getProviders() {
-  return makeRequest("GET", "/api/providers");
+async function getProviders({ signal, timeoutMs } = {}) {
+  return makeRequest("GET", "/api/providers", null, { signal, timeoutMs, validate: list("connections") });
 }
 
 /**
@@ -171,7 +214,7 @@ async function getProviders() {
  * @returns {Promise<Object>} { success, data: { connection } }
  */
 async function getProviderById(id) {
-  return makeRequest("GET", `/api/providers/${id}`);
+  return makeRequest("GET", route`/api/providers/${id}`);
 }
 
 /**
@@ -180,7 +223,7 @@ async function getProviderById(id) {
  * @returns {Promise<Object>} { success, data: { valid, error } }
  */
 async function testProvider(id) {
-  return makeRequest("POST", `/api/providers/${id}/test`);
+  return makeRequest("POST", route`/api/providers/${id}/test`, null, { validate: data => data.valid === true });
 }
 
 /**
@@ -189,7 +232,7 @@ async function testProvider(id) {
  * @returns {Promise<Object>} { success, data: { message } }
  */
 async function deleteProvider(id) {
-  return makeRequest("DELETE", `/api/providers/${id}`);
+  return makeRequest("DELETE", route`/api/providers/${id}`);
 }
 
 /**
@@ -198,7 +241,7 @@ async function deleteProvider(id) {
  * @returns {Promise<Object>} { success, data: { provider, connectionId, models } }
  */
 async function getProviderModels(id) {
-  return makeRequest("GET", `/api/providers/${id}/models`);
+  return makeRequest("GET", route`/api/providers/${id}/models`);
 }
 
 // ============================================================================
@@ -212,10 +255,13 @@ async function getProviderModels(id) {
  */
 async function getOAuthAuthUrl(provider) {
   // Codex requires fixed port 1455 and path /auth/callback
-  const redirectUri = provider === "codex" 
+  const redirectUri = provider === "codex"
     ? "http://localhost:1455/auth/callback"
-    : "http://localhost:20128/callback";
-  return makeRequest("GET", `/api/oauth/${provider}/authorize?redirect_uri=${encodeURIComponent(redirectUri)}`);
+    : `http://localhost:${config.port}/callback`;
+  const path = route`/api/oauth/${provider}/authorize`;
+  return makeRequest("GET", path && `${path}?redirect_uri=${encodeURIComponent(redirectUri)}`, null, {
+    validate: data => data.redirectUri === redirectUri && validLoginLink(data.authUrl),
+  });
 }
 
 /**
@@ -225,7 +271,7 @@ async function getOAuthAuthUrl(provider) {
  * @returns {Promise<Object>} { success, data }
  */
 async function exchangeOAuthCode(provider, data) {
-  return makeRequest("POST", `/api/oauth/${provider}/exchange`, data);
+  return makeRequest("POST", route`/api/oauth/${provider}/exchange`, data, { validate: result => result.success === true });
 }
 
 /**
@@ -234,7 +280,11 @@ async function exchangeOAuthCode(provider, data) {
  * @returns {Promise<Object>} { success, data: { device_code, user_code, verification_uri, verification_uri_complete, codeVerifier, extraData } }
  */
 async function getOAuthDeviceCode(provider) {
-  return makeRequest("GET", `/api/oauth/${provider}/device-code`);
+  return makeRequest("GET", route`/api/oauth/${provider}/device-code`, null, {
+    validate: data => typeof data.device_code === "string" && !!data.device_code &&
+      validLoginLink(data.verification_uri_complete || data.verification_uri) &&
+      (data.user_code == null || (typeof data.user_code === "string" && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(data.user_code))),
+  });
 }
 
 /**
@@ -244,7 +294,7 @@ async function getOAuthDeviceCode(provider) {
  * @returns {Promise<Object>} { success, data: { pending } }
  */
 async function pollOAuthToken(provider, data) {
-  return makeRequest("POST", `/api/oauth/${provider}/poll`, data);
+  return makeRequest("POST", route`/api/oauth/${provider}/poll`, data, { validate: result => result.success === true });
 }
 
 /**
@@ -263,7 +313,7 @@ async function createApiKeyProvider(data) {
  * @returns {Promise<Object>} { success, data: { connection } }
  */
 async function updateConnection(id, data) {
-  return makeRequest("PUT", `/api/providers/${id}`, data);
+  return makeRequest("PUT", route`/api/providers/${id}`, data);
 }
 
 // ============================================================================
@@ -275,7 +325,7 @@ async function updateConnection(id, data) {
  * @returns {Promise<Object>} { success, data: { keys } }
  */
 async function getApiKeys() {
-  return makeRequest("GET", "/api/keys");
+  return makeRequest("GET", "/api/keys", null, { validate: list("keys") });
 }
 
 /**
@@ -284,7 +334,7 @@ async function getApiKeys() {
  * @returns {Promise<Object>} { success, data: { key, name, id, machineId } }
  */
 async function createApiKey(name) {
-  return makeRequest("POST", "/api/keys", { name });
+  return makeRequest("POST", "/api/keys", { name }, { validate: data => typeof data.key === "string" && !!data.key });
 }
 
 /**
@@ -293,7 +343,7 @@ async function createApiKey(name) {
  * @returns {Promise<Object>} { success, data: { success } }
  */
 async function deleteApiKey(id) {
-  return makeRequest("DELETE", `/api/keys/${id}`);
+  return makeRequest("DELETE", route`/api/keys/${id}`);
 }
 
 // ============================================================================
@@ -305,7 +355,7 @@ async function deleteApiKey(id) {
  * @returns {Promise<Object>} { success, data: { combos } }
  */
 async function getCombos() {
-  return makeRequest("GET", "/api/combos");
+  return makeRequest("GET", "/api/combos", null, { validate: list("combos") });
 }
 
 /**
@@ -314,7 +364,7 @@ async function getCombos() {
  * @returns {Promise<Object>} { success, data: combo }
  */
 async function getComboById(id) {
-  return makeRequest("GET", `/api/combos/${id}`);
+  return makeRequest("GET", route`/api/combos/${id}`);
 }
 
 /**
@@ -333,7 +383,7 @@ async function createCombo(data) {
  * @returns {Promise<Object>} { success, data: combo }
  */
 async function updateCombo(id, data) {
-  return makeRequest("PUT", `/api/combos/${id}`, data);
+  return makeRequest("PUT", route`/api/combos/${id}`, data);
 }
 
 /**
@@ -342,7 +392,7 @@ async function updateCombo(id, data) {
  * @returns {Promise<Object>} { success, data: { success } }
  */
 async function deleteCombo(id) {
-  return makeRequest("DELETE", `/api/combos/${id}`);
+  return makeRequest("DELETE", route`/api/combos/${id}`);
 }
 
 // ============================================================================
@@ -355,7 +405,7 @@ async function deleteCombo(id) {
  * @returns {Promise<Object>} { success, data: { installed, hasKitsuneRouter, ... } }
  */
 async function getCliToolSettings(tool) {
-  return makeRequest("GET", `/api/cli-tools/${tool}-settings`);
+  return makeRequest("GET", route`/api/cli-tools/${tool}-settings`, null, { validate: data => typeof data.installed === "boolean" });
 }
 
 /**
@@ -365,7 +415,7 @@ async function getCliToolSettings(tool) {
  * @returns {Promise<Object>} { success, data }
  */
 async function applyCliToolSettings(tool, body) {
-  return makeRequest("POST", `/api/cli-tools/${tool}-settings`, body);
+  return makeRequest("POST", route`/api/cli-tools/${tool}-settings`, body);
 }
 
 /**
@@ -374,7 +424,7 @@ async function applyCliToolSettings(tool, body) {
  * @returns {Promise<Object>} { success, data }
  */
 async function resetCliToolSettings(tool) {
-  return makeRequest("DELETE", `/api/cli-tools/${tool}-settings`);
+  return makeRequest("DELETE", route`/api/cli-tools/${tool}-settings`);
 }
 
 // ============================================================================
@@ -386,7 +436,9 @@ async function resetCliToolSettings(tool) {
  * @returns {Promise<Object>} { success, data: settings }
  */
 async function getSettings() {
-  return makeRequest("GET", "/api/settings");
+  return makeRequest("GET", "/api/settings", null, {
+    validate: data => typeof data.rtkEnabled === "boolean" && typeof data.headroomEnabled === "boolean",
+  });
 }
 
 /**
@@ -399,11 +451,11 @@ async function updateSettings(data) {
 }
 
 /**
- * Reset dashboard password to default (clears stored hash server-side)
+ * Restore the installation's initial password (clears stored hash server-side)
  * @returns {Promise<Object>} { success }
  */
 async function resetPassword() {
-  return makeRequest("POST", "/api/auth/reset-password");
+  return makeRequest("POST", "/api/auth/reset-password", null, { validate: data => data.success === true });
 }
 
 // ============================================================================
@@ -415,7 +467,7 @@ async function resetPassword() {
  * @returns {Promise<Object>} { success, data: { models } }
  */
 async function getModels() {
-  return makeRequest("GET", "/api/models");
+  return makeRequest("GET", "/api/models", null, { validate: list("models") });
 }
 
 /**
@@ -423,7 +475,7 @@ async function getModels() {
  * @returns {Promise<Object>} { success, data: { object, data: [...models] } }
  */
 async function getAvailableModels() {
-  return makeRequest("GET", "/v1/models");
+  return makeRequest("GET", "/v1/models", null, { validate: list("data") });
 }
 
 // ============================================================================
@@ -431,7 +483,7 @@ async function getAvailableModels() {
 // ============================================================================
 
 async function getProviderNodes() {
-  return makeRequest("GET", "/api/provider-nodes");
+  return makeRequest("GET", "/api/provider-nodes", null, { validate: list("nodes") });
 }
 
 async function createProviderNode(data) {
@@ -439,11 +491,11 @@ async function createProviderNode(data) {
 }
 
 async function updateProviderNode(id, data) {
-  return makeRequest("PUT", `/api/provider-nodes/${id}`, data);
+  return makeRequest("PATCH", route`/api/provider-nodes/${id}`, data, { validate: result => result.node?.id === id });
 }
 
 async function deleteProviderNode(id) {
-  return makeRequest("DELETE", `/api/provider-nodes/${id}`);
+  return makeRequest("DELETE", route`/api/provider-nodes/${id}`);
 }
 
 async function validateProviderNode(data) {
@@ -456,10 +508,10 @@ async function validateProviderNode(data) {
 
 /**
  * Get tunnel status
- * @returns {Promise<Object>} { success, data: { enabled, tunnelUrl, shortId, running } }
+ * @returns {Promise<Object>} { success, data: { tunnel, tailscale, download } }
  */
 async function getTunnelStatus() {
-  return makeRequest("GET", "/api/tunnel/status");
+  return makeRequest("GET", "/api/tunnel/status", null, { validate: data => typeof data.tunnel?.enabled === "boolean" });
 }
 
 /**
@@ -467,7 +519,8 @@ async function getTunnelStatus() {
  * @returns {Promise<Object>} { success, data: { tunnelUrl, shortId } }
  */
 async function enableTunnel() {
-  return makeRequest("POST", "/api/tunnel/enable");
+  // The server can perform a one-minute health check plus DNS warm-up.
+  return makeRequest("POST", "/api/tunnel/enable", null, { timeoutMs: 90_000, validate: data => data.success === true });
 }
 
 /**
@@ -484,6 +537,7 @@ async function disableTunnel() {
 
 module.exports = {
   configure,
+  getLocalOrigin,
   
   // Providers
   getProviders,

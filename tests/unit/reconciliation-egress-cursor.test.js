@@ -18,7 +18,7 @@ import { resolveConnectionProxyConfig } from "../../src/lib/network/connectionPr
 import { getProxyPoolById } from "@/models";
 
 const credentials = { accessToken: "offline-cursor-egress-fixture", providerSpecificData: { machineId: "a".repeat(64) } };
-const END_SUCCESS = Buffer.from("02000000027b7d", "hex");
+const AGENT_SUCCESS = Buffer.from("00000000080a060a040a026f6b02000000027b7d", "hex");
 const proxyEnvKeys = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "NO_PROXY", "no_proxy"];
 let server, sessions, sockets, requests, tcpConnections;
 
@@ -52,7 +52,7 @@ beforeEach(async () => {
       replied = true;
       requests.push({ headers, frame: Buffer.from(pending) });
       stream.respond({ ":status": 200, "content-type": "application/connect+proto" });
-      stream.end(END_SUCCESS);
+      stream.end(AGENT_SUCCESS);
     });
   });
   await new Promise((resolve, reject) => {

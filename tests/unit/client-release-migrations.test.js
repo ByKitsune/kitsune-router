@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: vi.fn() }));
+vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: vi.fn(), getEnvProxyUrl: () => null }));
+vi.mock("@/shared/utils/ssrfGuard.js", () => ({ fetchPublic: (...args) => fetch(...args) }));
 vi.mock("@/lib/localDb", () => ({ getProviderConnectionById: vi.fn(), updateProviderConnection: vi.fn() }));
 vi.mock("@/lib/network/connectionProxy", () => ({ resolveConnectionProxyConfig: vi.fn(async () => ({})) }));
 vi.mock("@/lib/network/proxyTest", () => ({ testProxyUrl: vi.fn() }));
@@ -46,14 +47,16 @@ describe("verified client release migrations", () => {
 
   it("uses Kiro CLI 3.10.2 in the real dashboard social-refresh probe", async () => {
     getProviderConnectionById.mockResolvedValue({ id: "fixture-kiro", provider: "kiro", accessToken: "old", refreshToken: "fixture-refresh-probe", expiresAt: "2000-01-01T00:00:00Z" });
-    fetch.mockResolvedValue(json({ accessToken: "new", expiresIn: 3600 }));
+    proxyAwareFetch.mockResolvedValueOnce(json({ accessToken: "new", expiresIn: 3600, profileArn: "fixture-profile" }));
+    fetch.mockResolvedValueOnce(json({ usageBreakdownList: [] }));
     expect(await testSingleConnection("fixture-kiro")).toMatchObject({ valid: true, refreshed: true });
-    expect(lastHeaders(fetch).get("user-agent")).toBe("kiro-cli/3.10.2");
+    expect(lastHeaders(proxyAwareFetch).get("user-agent")).toBe("kiro-cli/3.10.2");
+    expect(lastHeaders(fetch).get("authorization")).toBe("Bearer new");
   });
 
   it("uses the same Kiro CLI identity in executor and token service", async () => {
     proxyAwareFetch.mockImplementation(async () => json({ accessToken: "new", expiresIn: 3600 }));
-    await new DefaultExecutor("kiro").refreshKiro("fixture-default-kiro");
+    await new DefaultExecutor("kiro").refreshCredentials({ refreshToken: "fixture-default-kiro", providerSpecificData: { profileArn: "fixture-profile" } });
     expect(lastHeaders(proxyAwareFetch).get("user-agent")).toBe("kiro-cli/3.10.2");
     await refreshKiroToken("fixture-service-kiro", { profileArn: "fixture-profile" });
     expect(lastHeaders(proxyAwareFetch).get("user-agent")).toBe("kiro-cli/3.10.2");

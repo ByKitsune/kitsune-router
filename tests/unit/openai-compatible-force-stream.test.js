@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { MANAGED_RELAY } from "open-sse/config/managedRelay.js";
 
 const calls = [];
 const usage = { prompt_tokens: 19, completion_tokens: 2, total_tokens: 21, prompt_tokens_details: { cached_tokens: 7 } };
@@ -21,7 +22,8 @@ async function serveUpstream(request) {
   const path = new URL(request.url).pathname;
   const body = await request.json();
   const { model, stream } = body;
-  calls.push({ path, body, accept: request.headers.get("accept") });
+  calls.push({ path, body, accept: request.headers.get("accept"),
+    target: request.headers.get(MANAGED_RELAY.targetHeader), upstreamPath: request.headers.get(MANAGED_RELAY.pathHeader) });
   if (path === "/v1/embeddings") {
     return Response.json({ object: "list", model, data: [{ object: "embedding", index: 0, embedding: [0.5] }],
       usage: { prompt_tokens: 2, total_tokens: 2 } });
@@ -148,6 +150,88 @@ describe("native Chat accounting with media and a late usage frame (#4664)", () 
       expect(rows[0].tokens).not.toHaveProperty("estimated");
     } finally {
       await db.deleteProviderConnection(account.id);
+      await db.deleteProxyPool(pool.id);
+    }
+  });
+});
+
+describe("compatible node ownership over the public routes", () => {
+  it("persists a full embedding endpoint as a base, then routes its original model through the renamed prefix", async () => {
+    const created = await post("/api/provider-nodes", {
+      type: "custom-embedding", name: "Local vectors", prefix: "vectors-old", baseUrl: `${upstream.url.origin}/v1///embeddings///`,
+    });
+    expect(created.status).toBe(201);
+    node = (await created.json()).node;
+    expect(node.baseUrl).toBe(`${upstream.url.origin}/v1`);
+    const account = await post("/api/providers", { provider: node.id, name: "Vector account", apiKey: "synthetic-local-key" }, {
+      host: "127.0.0.1", "x-kitsune-router-real-ip": "127.0.0.1", "x-kitsune-router-peer-token": "synthetic-loopback-peer",
+    });
+    expect(account.status).toBe(201);
+    await db.addCustomModel({ providerAlias: node.prefix, id: "vendor/vector", type: "embedding" });
+    const { GET } = await import("@/app/api/v1/models/[...model]/route.js");
+    const vectors = async () => {
+      const result = await GET(new Request("http://127.0.0.1/v1/models/embedding"), { params: { model: ["embedding"] } });
+      return (await result.json()).data.filter(row => row.id.endsWith("/vendor/vector")).map(row => row.id);
+    };
+    expect(await vectors()).toEqual(["vectors-old/vendor/vector"]);
+    const response = await update.PUT(new Request(`http://127.0.0.1/api/provider-nodes/${node.id}`, {
+      method: "PUT", body: JSON.stringify({ ...node, prefix: "vectors-new", baseUrl: `${node.baseUrl}/embeddings/` }),
+    }), { params: { id: node.id } });
+    expect(await response.json()).toMatchObject({ node: { baseUrl: node.baseUrl, prefix: "vectors-new" } });
+    expect(await vectors()).toEqual(["vectors-new/vendor/vector"]);
+    const routed = await post("/v1/embeddings", { model: "vectors-new/vendor/vector", input: "sample" });
+    expect(await routed.json()).toMatchObject({ data: [{ embedding: [0.5] }] });
+    expect(calls).toMatchObject([{ path: "/v1/embeddings", body: { model: "vendor/vector", input: "sample" } }]);
+    await db.flushUsageQueue();
+  });
+
+  it("preserves a strict relay, qualified selections and exclusions through a rename and API switch", async () => {
+    await createNode("chat", false);
+    const pool = await db.createProxyPool({ name: "node-rename", type: "vercel", proxyUrl: upstream.url.origin + responsesPath, strictProxy: true });
+    try {
+      const [active, parked] = await db.getProviderConnections({ provider: node.id });
+      await db.updateProviderConnection(parked.id, { isActive: false });
+      await db.updateProviderConnection(active.id, { providerSpecificData: {
+        ...active.providerSpecificData, proxyPoolId: pool.id, strictProxy: true, enabledModels: [`${node.prefix}/vendor/selected`],
+      } });
+      await db.addCustomModel({ providerAlias: node.prefix, id: "auto", caps: { vision: true } });
+      await db.setModelAlias("auto", `${node.id}/auto`);
+      await db.addCustomModel({ providerAlias: node.prefix, id: "blocked" });
+      await db.disableModels(node.prefix, ["blocked"]);
+      const { GET } = await import("@/app/api/v1/models/route.js");
+      const catalog = async () => (await (await GET()).json()).data.filter(row =>
+        [node.id, node.prefix, "renamed-pool"].includes(row.owned_by));
+      expect((await catalog()).map(row => row.id).sort()).toEqual([`${node.prefix}/auto`, `${node.prefix}/vendor/selected`]);
+      const change = await update.PATCH(new Request(`http://127.0.0.1/api/provider-nodes/${node.id}`, {
+        method: "PATCH", body: JSON.stringify({
+          prefix: "renamed-pool", apiType: "responses", baseUrl: "http://127.0.0.1:9/tenant/v2///responses///", updatedAt: node.updatedAt,
+        }),
+      }), { params: { id: node.id } });
+      expect(await change.json()).toMatchObject({ node: { id: node.id, baseUrl: "http://127.0.0.1:9/tenant/v2", prefix: "renamed-pool" } });
+      const current = await catalog();
+      expect(current.map(row => row.id).sort()).toEqual(["renamed-pool/auto", "renamed-pool/vendor/selected"]);
+      expect(current.find(row => row.id === "renamed-pool/auto")?.capabilities.vision).toBe(true);
+      for (const prefix of ["renamed-pool", node.id]) {
+        expect((await post(chatPath, { model: `${prefix}/blocked`, messages, stream: false })).status).toBe(403);
+      }
+      expect(calls).toEqual([]);
+      const response = await post(chatPath, { model: "renamed-pool/auto", messages, stream: false });
+      expect(await response.json()).toMatchObject({ model: "renamed-pool/auto", choices: [{ message: { content: "two parts" } }] });
+      expect(calls).toMatchObject([{
+        path: responsesPath, upstreamPath: "/tenant/v2/responses", target: "http://127.0.0.1:9", body: { model: "auto" },
+      }]);
+      const bare = await post(chatPath, { model: "auto", messages, stream: false });
+      expect(await bare.json()).toMatchObject({ choices: [{ message: { content: "two parts" } }] });
+      expect(calls[1]).toMatchObject({ upstreamPath: "/tenant/v2/responses", body: { model: "auto" } });
+      expect((await db.getProviderConnectionById(parked.id)).isActive).toBe(false);
+      await db.flushUsageQueue();
+      expect(await db.getUsageHistory({ provider: node.id })).toMatchObject([{ connectionId: active.id }, { connectionId: active.id }]);
+      await db.deleteProviderNode(node.id);
+      expect(await catalog()).toEqual([]);
+      expect(await db.getDisabledModels()).toEqual({});
+      expect((await db.getProxyPoolById(pool.id)).isActive).toBe(true);
+    } finally {
+      await db.deleteModelAlias("auto");
       await db.deleteProxyPool(pool.id);
     }
   });

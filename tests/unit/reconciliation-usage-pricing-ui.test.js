@@ -229,6 +229,64 @@ describe("usage costs retain known estimates beside unpriced requests", () => {
   });
 });
 
+describe("usage overview measurements", () => {
+  it("keeps a reported total visible without inventing input, output or price", () => {
+    const html = renderToStaticMarkup(React.createElement(OverviewCards, { stats: {
+      totalRequests: 1, totalPromptTokens: null, totalCompletionTokens: null, totalTokens: 73291,
+    } }));
+    const text = html.replace(/<[^>]*>/g, " ");
+    expect(text).toContain(formatting.fmt(73291));
+    expect(text).toContain("The input and output breakdown is incomplete.");
+    expect(text.match(/Not specified/g)).toHaveLength(4);
+    expect(text).not.toContain("$0.00");
+    expect(text).not.toContain("~");
+  });
+
+  it("preserves an authoritative total, measured zero cache and unreported split in the table", () => {
+    const summary = { promptTokens: null, cachedTokens: 0, completionTokens: null, totalTokens: 72 };
+    const html = renderToStaticMarkup(React.createElement(UsageTable, {
+      title: "", columns: [{ field: "rawModel", label: "Model" }],
+      groupedData: [{ groupKey: "g", summary, items: [] }],
+      tableType: "model", sortBy: "totalTokens", sortOrder: "asc", onToggleSort() {},
+      viewMode: "tokens", storageKey: "synthetic-measurements",
+      renderSummaryCells: () => null, renderDetailCells: () => null, emptyMessage: "No usage",
+    }));
+    const cells = [...html.matchAll(/<td[^>]*>(.*?)<\/td>/g)].slice(1).map(match => match[1]);
+    expect(cells).toEqual(["Not specified", "0", "Not specified", "72"]);
+    expect(html).not.toContain("aria-expanded");
+  });
+
+  it("distinguishes same-named API keys on touch even when the ID prefixes and suffixes match", () => {
+    const ids = ["sameprefix-one-key-2222", "sameprefix-two-key-2222"];
+    const groups = groupDataByKey(ids.map((keyId, i) => ({
+      keyId, keyName: "Team", requests: 1, totalCost: i + 1, key: `private-map-key-${i}`,
+    })), "keyName", "keyName", "asc");
+    const html = renderToStaticMarkup(React.createElement(UsageTable, {
+      title: "", columns: [{ field: "keyName", label: "API Key Name" }], groupedData: groups,
+      tableType: "apiKey", sortBy: "keyName", sortOrder: "asc", onToggleSort() {},
+      viewMode: "costs", storageKey: "synthetic-keys",
+      renderSummaryCells: () => null, renderDetailCells: () => null, emptyMessage: "No usage",
+    }));
+    const visible = html.replace(/<[^>]*>/g, " ");
+    for (const id of ids) expect(visible).toContain(id);
+    expect(visible).toContain("$1.00");
+    expect(visible).toContain("$2.00");
+    expect(html).not.toContain("private-map-key");
+  });
+
+  it("keeps coverage even if a historical component amount is absent", () => {
+    const html = renderCosts({ totalCost: null, costCoverage: {
+      cachedCost: { knownCost: 0.35, unknownRequests: 3 },
+      outputCost: { knownCost: 0.7, unknownRequests: 2 },
+    } });
+    expect(html).toContain("$0.35");
+    expect(html).toContain("3 unpriced");
+    expect(html).toContain("$0.70");
+    expect(html).toContain("2 unpriced");
+    expect(html).not.toContain("$0.00");
+  });
+});
+
 describe("recorded pricing coverage explanation", () => {
   const render = stats => renderToStaticMarkup(React.createElement(UsagePricingCoverage, { stats }));
 

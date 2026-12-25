@@ -12,6 +12,7 @@ vi.mock("@/lib/localDb", () => ({
 }));
 vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledModels: async () => ({}) }));
 const { buildModelsList } = await import("@/app/api/v1/models/route.js");
+const { GET: info } = await import("@/app/api/v1/models/info/route.js");
 
 beforeEach(() => {
   setCatalogSource(null);
@@ -27,12 +28,23 @@ describe("media model registration is visible on its supported kind only", () =>
     ["fish-audio", "s2.1-pro", "tts"],
     ["fish-audio", "s2.1-pro-free", "tts"],
     ["elevenlabs", "eleven_v3", "tts"],
+    ["elevenlabs", "scribe_v2", "stt"],
+    ["elevenlabs", "scribe_v3", "stt"],
   ])("exposes %s/%s as %s, not an invented chat route", async (provider, id, kind) => {
     expect(getModelsByProviderId(provider).find(model => model.id === id)).toMatchObject({ kind });
     const rows = await buildModelsList([kind]);
     expect(rows.some(model => model.id.endsWith(`/${id}`) && model.metadata?.limits?.kind === kind)).toBe(true);
     expect((await buildModelsList(["llm"])).some(model => model.id === `${provider}/${id}`)).toBe(false);
     expect(getReviewedModelMetadata(provider, id).limits.authenticatedRouteVerified).toBe(false);
+  });
+
+  it("distinguishes Scribe timings and Nova speaker options from Whisper in public model info", async () => {
+    const read = async id => (await info(new Request(`http://localhost/v1/models/info?id=${id}&kind=stt`))).json();
+    expect(await read("el/scribe_v3")).toMatchObject({ endpoint: "/v1/audio/transcriptions",
+      params: expect.arrayContaining(["diarize", "timestamps_granularity", "num_speakers"]) });
+    expect(await read("dg/nova-3")).toMatchObject({ params: expect.arrayContaining(["diarize_model", "multichannel", "response_format"]) });
+    expect((await read("dg/whisper-large")).params).not.toContain("diarize_model");
+    expect(await read("el/scribe_v1")).toMatchObject({ error: { code: "model_not_found" } });
   });
 
   it("does not offer the sunsetted Sonic 2 default after October 20 or retire the live Sonic 3 alias", async () => {

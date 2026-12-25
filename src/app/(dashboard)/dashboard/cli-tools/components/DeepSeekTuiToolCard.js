@@ -1,12 +1,13 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
+import { useState } from "react";
 import { Card, Button, ModelSelectModal, ManualConfigModal } from "@/shared/components";
 import Image from "next/image";
 import BaseUrlSelect from "./BaseUrlSelect";
-import { rememberEndpoint } from "./cliEndpointPresets";
+import { useLocalClientSettings } from "./useLocalClientSettings.js";
 import ApiKeySelect from "./ApiKeySelect";
-import { normalizeV1BaseUrl } from "open-sse/utils/providerNodeUrl.js";
+import { isLiteralKey } from "@/lib/cliTools/keySyntax.js";
+import { PROVIDER_NODE_URL_ERROR } from "open-sse/utils/providerNodeUrl.js";
 import { buildCodewhaleProfile } from "@/shared/utils/codewhaleConfig.js";
 import { matchKnownEndpoint } from "./cliEndpointMatch";
 
@@ -27,173 +28,34 @@ export default function DeepSeekTuiToolCard({
   tailscaleEnabled,
   tailscaleUrl,
 }) {
-  const [deepseekStatus, setDeepseekStatus] = useState(initialStatus || null);
-  const [checking, setChecking] = useState(false);
-  const [applying, setApplying] = useState(false);
-  const [restoring, setRestoring] = useState(false);
-  const [message, setMessage] = useState(null);
-  const [keyChoice, setKeyChoice] = useState(null);
-  const [selectedModel, setSelectedModel] = useState("");
+  const {
+    status: deepseekStatus, checking, checkStatus, modelAliases, currentBaseUrl, effectiveBaseUrl,
+    changeEndpoint, selectedApiKey, selectApiKey, applying, restoring, message, applySettings, resetSettings,
+  } = useLocalClientSettings({
+    endpoint: ENDPOINT, isExpanded, initialStatus, baseUrl, tunnelPublicUrl, tailscaleUrl,
+    getCurrentUrl: status => status?.settings?.["providers.openai"]?.base_url,
+  });
+  const [modelDraft, setSelectedModel] = useState(null);
+  const selectedModel = modelDraft ?? deepseekStatus?.settings?.["providers.openai"]?.model ?? "";
   const [modalOpen, setModalOpen] = useState(false);
-  const [modelAliases, setModelAliases] = useState({});
   const [showManualConfigModal, setShowManualConfigModal] = useState(false);
-  const [customBaseUrl, setCustomBaseUrl] = useState("");
-  const hasInitializedModel = useRef(false);
-
-  const currentBaseUrl = deepseekStatus?.settings?.["providers.openai"]?.base_url || "";
 
   const getConfigStatus = () => {
     if (!deepseekStatus?.installed) return null;
     const openaiSection = deepseekStatus.settings?.["providers.openai"];
-    if (!openaiSection?.base_url) return "not_configured";
-    if (matchKnownEndpoint(openaiSection.base_url, { tunnelPublicUrl, tailscaleUrl })) return "configured";
+    if (!openaiSection?.base_url || deepseekStatus.hasSavedCredential === false) return "not_configured";
+    if (deepseekStatus.hasKitsuneRouter && matchKnownEndpoint(openaiSection.base_url, { tunnelPublicUrl, tailscaleUrl })) return "configured";
     return "other";
   };
 
   const configStatus = getConfigStatus();
 
-  const fetchModelAliases = async () => {
-    try {
-      const res = await fetch("/api/models/alias");
-      const data = await res.json();
-      if (res.ok) setModelAliases(data.aliases || {});
-    } catch (error) {
-      console.log("Error fetching model aliases:", error);
-    }
-  };
-
-  const checkStatus = async () => {
-    setChecking(true);
-    try {
-      const res = await fetch(ENDPOINT);
-      const data = await res.json();
-      setDeepseekStatus(data);
-    } catch (error) {
-      setDeepseekStatus({ installed: false, error: error.message });
-    } finally {
-      setChecking(false);
-    }
-  };
-
-  useEffect(() => {
-    let cancelled = false;
-    if (initialStatus) {
-      const nextStatus = initialStatus;
-      (async () => {
-        if (!cancelled) setDeepseekStatus(nextStatus);
-      })();
-    }
-    return () => { cancelled = true; };
-  }, [initialStatus]);
-
-  useEffect(() => {
-    if (!isExpanded) return;
-    let cancelled = false;
-    if (!deepseekStatus) {
-      (async () => {
-        setChecking(true);
-        try {
-          const res = await fetch(ENDPOINT);
-          const data = await res.json();
-          if (!cancelled) setDeepseekStatus(data);
-        } catch (error) {
-          if (!cancelled) setDeepseekStatus({ installed: false, error: error.message });
-        } finally {
-          if (!cancelled) setChecking(false);
-        }
-      })();
-    }
-    (async () => {
-      try {
-        const res = await fetch("/api/models/alias");
-        const data = await res.json();
-        if (res.ok && !cancelled) setModelAliases(data.aliases || {});
-      } catch (error) {
-        console.log("Error fetching model aliases:", error);
-      }
-    })();
-    return () => { cancelled = true; };
-  }, [isExpanded, deepseekStatus]);
-
-  useEffect(() => {
-    let cancelled = false;
-    if (deepseekStatus?.installed && !hasInitializedModel.current) {
-      hasInitializedModel.current = true;
-      const openaiSection = deepseekStatus.settings?.["providers.openai"];
-      if (openaiSection?.model) {
-        const nextModel = openaiSection.model;
-        (async () => {
-          if (!cancelled) {
-            setSelectedModel(nextModel);
-            if (deepseekStatus.hasKitsuneRouter && openaiSection.base_url) setCustomBaseUrl(openaiSection.base_url);
-          }
-        })();
-      }
-    }
-    return () => { cancelled = true; };
-  }, [deepseekStatus]);
-
-  const normalizeLocalhost = (url) => url.replace("://localhost", "://127.0.0.1");
-
-  const getLocalBaseUrl = () => {
-    if (typeof window !== "undefined") {
-      return normalizeLocalhost(window.location.origin);
-    }
-    return "http://127.0.0.1:20128";
-  };
-
-  const getEffectiveBaseUrl = () => normalizeV1BaseUrl(customBaseUrl || baseUrl || getLocalBaseUrl());
-
-  const endpoint = getEffectiveBaseUrl();
-  const selectedApiKey = keyChoice?.endpoint === endpoint ? keyChoice.key : "";
-  const selectKey = (key) => setKeyChoice({ endpoint, key });
   const handleApply = async () => {
-    setApplying(true);
-    setMessage(null);
-    try {
-      const res = await fetch(ENDPOINT, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          baseUrl: getEffectiveBaseUrl(),
-          apiKey: selectedApiKey.trim() || undefined,
-          model: selectedModel,
-        }),
-      });
-      const data = await res.json();
-      if (res.ok) {
-        // Remember the endpoint so it stays selectable next time
-        rememberEndpoint(getEffectiveBaseUrl(), { tunnelPublicUrl, tailscaleUrl });
-        setMessage({ type: "success", text: "Settings applied successfully!" });
-        checkStatus();
-      } else {
-        setMessage({ type: "error", text: data.error || "Failed to apply settings" });
-      }
-    } catch (error) {
-      setMessage({ type: "error", text: error.message });
-    } finally {
-      setApplying(false);
-    }
+    if (await applySettings({ model: selectedModel }, "Settings applied successfully!")) setSelectedModel(null);
   };
 
   const handleReset = async () => {
-    setRestoring(true);
-    setMessage(null);
-    try {
-      const res = await fetch(ENDPOINT, { method: "DELETE" });
-      const data = await res.json();
-      if (res.ok) {
-        setMessage({ type: "success", text: "Settings reset successfully!" });
-        setSelectedModel("");
-        checkStatus();
-      } else {
-        setMessage({ type: "error", text: data.error || "Failed to reset settings" });
-      }
-    } catch (error) {
-      setMessage({ type: "error", text: error.message });
-    } finally {
-      setRestoring(false);
-    }
+    if (await resetSettings("Settings reset successfully!")) setSelectedModel(null);
   };
 
   const handleModelSelect = (model) => {
@@ -202,13 +64,15 @@ export default function DeepSeekTuiToolCard({
   };
 
   const getManualConfigs = () => {
-    const keyToUse = selectedApiKey.trim() || "<API_KEY_FROM_DASHBOARD>";
+    if (!effectiveBaseUrl) return [];
+    const keyToUse = isLiteralKey(selectedApiKey) ? selectedApiKey : "";
 
     const legacy = deepseekStatus?.client === "deepseek";
     const filename = legacy ? "~/.deepseek/config.toml" : "~/.codewhale/kitsune-router.toml";
     return [{
-      filename: deepseekStatus?.installed ? deepseekStatus.configPath : filename,
-      content: buildCodewhaleProfile(getEffectiveBaseUrl(), keyToUse, selectedModel || "provider/model-id") || "",
+      filename: deepseekStatus?.configPath || filename,
+      content: buildCodewhaleProfile(effectiveBaseUrl, keyToUse, selectedModel || "provider/model-id")
+        .replace(/^api_key = ""$/m, "# Set api_key to an active key for this gateway."),
     }];
   };
 
@@ -241,7 +105,14 @@ export default function DeepSeekTuiToolCard({
             </div>
           )}
 
-          {!checking && deepseekStatus && !deepseekStatus.installed && (
+          {deepseekStatus?.error && (
+            <div role="alert" className="flex items-center gap-2 text-sm text-red-600">
+              {deepseekStatus.error}
+              <Button variant="outline" size="sm" onClick={checkStatus}>Retry</Button>
+            </div>
+          )}
+
+          {deepseekStatus?.installed === false && !deepseekStatus.error && (
             <div className="flex flex-col gap-4">
               <div className="flex flex-col gap-3 p-4 bg-yellow-500/10 border border-yellow-500/30 rounded-lg">
                 <div className="flex items-start gap-3">
@@ -289,8 +160,8 @@ export default function DeepSeekTuiToolCard({
                   <span className="text-xs font-semibold text-text-main sm:text-right sm:text-sm">Select Endpoint</span>
                   <span className="material-symbols-outlined hidden text-text-muted text-[14px] sm:inline">arrow_forward</span>
                   <BaseUrlSelect
-                    value={customBaseUrl || getEffectiveBaseUrl()}
-                    onChange={(url) => { setKeyChoice(null); setCustomBaseUrl(url); }}
+                    value={effectiveBaseUrl || ""}
+                    onChange={changeEndpoint}
                     requiresExternalUrl={tool.requiresExternalUrl}
                     tunnelEnabled={tunnelEnabled}
                     tunnelPublicUrl={tunnelPublicUrl}
@@ -313,8 +184,10 @@ export default function DeepSeekTuiToolCard({
                 <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-[8rem_auto_1fr_auto] sm:items-center sm:gap-2">
                   <span className="text-xs font-semibold text-text-main sm:text-right sm:text-sm">API Key</span>
                   <span className="material-symbols-outlined hidden text-text-muted text-[14px] sm:inline">arrow_forward</span>
-                  <ApiKeySelect key={endpoint} autoSelectFirst={false} value={selectedApiKey} onChange={selectKey} apiKeys={apiKeys} cloudEnabled={cloudEnabled} />
+                  <ApiKeySelect key={effectiveBaseUrl} autoSelectFirst={false} value={selectedApiKey} onChange={selectApiKey} apiKeys={apiKeys} cloudEnabled={cloudEnabled} />
                 </div>
+                {!effectiveBaseUrl && <p role="alert" className="text-xs text-red-600">{PROVIDER_NODE_URL_ERROR}</p>}
+                <p className="text-xs text-text-muted">Leave the key blank to keep this endpoint’s saved key. Only a trusted gateway can use the first active dashboard key.</p>
 
                 <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-[8rem_auto_1fr_auto] sm:items-center sm:gap-2">
                   <span className="text-xs font-semibold text-text-main sm:text-right sm:text-sm">Default Model</span>
@@ -328,20 +201,20 @@ export default function DeepSeekTuiToolCard({
               </div>
 
               {message && (
-                <div className={`flex items-center gap-2 px-2 py-1.5 rounded text-xs ${message.type === "success" ? "bg-green-500/10 text-green-600" : "bg-red-500/10 text-red-600"}`}>
+                <div role={message.type === "success" ? "status" : "alert"} className={`flex items-center gap-2 px-2 py-1.5 rounded text-xs ${message.type === "success" ? "bg-green-500/10 text-green-600" : "bg-red-500/10 text-red-600"}`}>
                   <span className="material-symbols-outlined text-[14px]">{message.type === "success" ? "check_circle" : "error"}</span>
                   <span>{message.text}</span>
                 </div>
               )}
 
               <div className="grid grid-cols-1 gap-2 sm:flex sm:items-center">
-                <Button variant="primary" size="sm" onClick={handleApply} disabled={!selectedModel || !getEffectiveBaseUrl()} loading={applying}>
+                <Button variant="primary" size="sm" onClick={handleApply} disabled={!selectedModel.trim() || !effectiveBaseUrl || restoring} loading={applying}>
                   <span className="material-symbols-outlined text-[14px] mr-1">save</span>Apply
                 </Button>
-                <Button variant="outline" size="sm" onClick={handleReset} disabled={!deepseekStatus?.hasKitsuneRouter} loading={restoring}>
+                <Button variant="outline" size="sm" onClick={handleReset} disabled={!(deepseekStatus.canReset ?? deepseekStatus.hasKitsuneRouter) || applying} loading={restoring}>
                   <span className="material-symbols-outlined text-[14px] mr-1">restore</span>Reset
                 </Button>
-                <Button variant="ghost" size="sm" onClick={() => setShowManualConfigModal(true)}>
+                <Button variant="ghost" size="sm" disabled={!effectiveBaseUrl} onClick={() => setShowManualConfigModal(true)}>
                   <span className="material-symbols-outlined text-[14px] mr-1">content_copy</span>Manual Config
                 </Button>
               </div>

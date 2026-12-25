@@ -64,7 +64,7 @@ export { extractCodexAccountInfo, fetchKiroProfileArn };
 export function getProvider(name) {
   // Legacy kimi-coding → kimi (dual-auth merge)
   const key = name === "kimi-coding" ? "kimi" : name;
-  const provider = PROVIDERS[key];
+  const provider = Object.hasOwn(PROVIDERS, key) && PROVIDERS[key];
   if (!provider) {
     throw new Error(`Unknown provider: ${name}`);
   }
@@ -112,6 +112,7 @@ export async function generateAuthData(providerName, redirectUri, meta) {
     flowType: provider.flowType,
     fixedPort: provider.fixedPort,
     callbackPath: provider.callbackPath || "/callback",
+    ...(config.systemId ? { systemId: config.systemId } : {}),
   };
 }
 
@@ -119,19 +120,18 @@ export async function generateAuthData(providerName, redirectUri, meta) {
  * Exchange code for tokens
  * @param {object} [meta] - Provider-specific metadata (e.g. gitlab clientId/baseUrl)
  */
-export async function exchangeTokens(providerName, code, redirectUri, codeVerifier, state, meta) {
+export async function exchangeTokens(providerName, code, redirectUri, codeVerifier, state, meta, context = {}) {
   const provider = getProvider(providerName);
-  const config = provider.prepareConfig
-    ? await provider.prepareConfig(provider.config, meta || {})
-    : provider.config;
-
-  const tokens = await provider.exchangeToken(config, code, redirectUri, codeVerifier, state, meta || {});
-
-  let extra = null;
-  if (provider.postExchange) {
-    extra = await provider.postExchange(tokens);
-  }
-
+  const { signal } = context;
+  signal?.throwIfAborted();
+  // Trae and Zed prepareConfig allocate a *new* login identity. Only discovery
+  // (xAI) is needed on exchange. The native ID comes from the server receipt.
+  const config = provider === xai ? await provider.prepareConfig(provider.config) : provider.config;
+  signal?.throwIfAborted();
+  const tokens = await provider.exchangeToken(config, code, redirectUri, codeVerifier, state, meta || {}, context);
+  signal?.throwIfAborted();
+  const extra = provider.postExchange ? await provider.postExchange(tokens, context) : null;
+  signal?.throwIfAborted();
   return provider.mapTokens(tokens, extra);
 }
 
@@ -153,26 +153,29 @@ export async function requestDeviceCode(providerName, codeChallenge, options) {
  * @param {string} codeVerifier - PKCE code verifier (optional for some providers)
  * @param {object} extraData - Extra data from device code response (e.g. clientId/clientSecret for Kiro)
  */
-export async function pollForToken(providerName, deviceCode, codeVerifier, extraData) {
+export async function pollForToken(providerName, deviceCode, codeVerifier, extraData, signal) {
+  signal?.throwIfAborted();
   const provider = getProvider(providerName);
   if (provider.flowType !== "device_code") {
     throw new Error(`Provider ${providerName} does not support device code flow`);
   }
 
   const result = await provider.pollToken(provider.config, deviceCode, codeVerifier, extraData);
+  signal?.throwIfAborted();
 
   if (result.ok) {
-    // For device code flows, success is only when we have an access token
-    if (result.data.access_token) {
+    // A contradictory success must not send an untrusted token to a profile endpoint.
+    if (!result.data.error && typeof result.data.access_token === "string" && /^[!-~]+$/.test(result.data.access_token)) {
       // Call postExchange to get additional data (copilotToken, userInfo, etc.)
       let extra = null;
       if (provider.postExchange) {
         extra = await provider.postExchange(result.data);
+        signal?.throwIfAborted();
       }
       const tokens = provider.mapTokens(result.data, extra);
       // Kiro IDC/Builder-ID tokens lack profileArn; resolve it to avoid 403
       if (providerName === "kiro" && !tokens.providerSpecificData?.profileArn) {
-        const profileArn = await fetchKiroProfileArn(tokens.accessToken);
+        const profileArn = await fetchKiroProfileArn(tokens.accessToken, null, signal);
         if (profileArn) tokens.providerSpecificData.profileArn = profileArn;
       }
       return { success: true, tokens };

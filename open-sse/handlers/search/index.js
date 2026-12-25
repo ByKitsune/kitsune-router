@@ -10,17 +10,21 @@
 import { buildSearchRequest } from "./callers.js";
 import { normalizeSearchResponse } from "./normalizers.js";
 import { handleChatSearch } from "./chatSearch.js";
-import { fetchPublic } from "../../../src/shared/utils/ssrfGuard.js";
+import { fetchPublic, fetchTrustedLocal } from "../../../src/shared/utils/ssrfGuard.js";
 import { getAccountRoutingPolicy, hasAccountProxyPolicy } from "../../utils/accountTransport.js";
+import { errorResponse, parseUpstreamError } from "../../utils/error.js";
+import { classifyProviderAccess } from "../../services/providerAccess.js";
+import { readWebBody } from "../fetch/webContent.js";
+import { searchOptionError } from "./options.js";
+import { retryVetoed } from "../../config/accountTransport.js";
 
 const GLOBAL_TIMEOUT_MS = 15000;
-const NON_RETRIABLE = new Set([400, 401, 403, 404]);
 
 const CONTROL_CHAR_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/;
 
 /** Normalize and validate query string. */
 function sanitizeQuery(query) {
-  if (CONTROL_CHAR_RE.test(query)) return { error: "Query contains invalid control characters" };
+  if (typeof query !== "string" || CONTROL_CHAR_RE.test(query)) return { error: "Invalid search query" };
   const clean = query.normalize("NFKC").trim().replace(/\s+/g, " ");
   if (!clean) return { error: "Query is empty after normalization" };
   return { clean };
@@ -45,21 +49,24 @@ function jsonResponse(payload, status = 200) {
 }
 
 /** Wrap an error result with a Response object so the auth wrapper can return it directly. */
-function errorResult(status, error, errorScope, localFailure = false) {
+function errorResult(status, error, errorScope, localFailure = false, diagnostics) {
   const result = {
     success: false,
     status,
     error,
     ...(errorScope ? { errorScope } : {}),
     ...(localFailure ? { localFailure: true } : {}),
-    response: jsonResponse({ error: { message: error, code: status } }, status)
+    ...(diagnostics ? { diagnostics } : {}),
+    response: errorResponse(status, error)
   };
   if (localFailure) result.response.headers.set("x-should-retry", "false");
   return result;
 }
 
 export function getSearchAccountTransportFailure(credentials, providerConfig, proxyOptions = null) {
-  if (!providerConfig || !hasAccountProxyPolicy(getAccountRoutingPolicy(credentials, proxyOptions))) return null;
+  if (!providerConfig) return null;
+  if (!hasAccountProxyPolicy(getAccountRoutingPolicy(credentials)) &&
+      !(proxyOptions && hasAccountProxyPolicy(getAccountRoutingPolicy(null, proxyOptions)))) return null;
   return errorResult(502, "[ProxyFetch] Configured account proxy cannot preserve guarded search URL safety; this search transport is unavailable for that account.", "request", true);
 }
 
@@ -72,17 +79,12 @@ function successResult(data) {
  * Run a single dedicated search provider attempt.
  * @returns {Promise<{success:boolean, status?:number, error?:string, data?:object}>}
  */
-async function tryDedicatedProvider({ provider, providerConfig, body, credentials, log, globalStartTime, signal }) {
+async function tryDedicatedProvider({ provider, providerConfig, body, credentials, log, signal, trustedLocal }) {
   const startTime = Date.now();
   const token = credentials?.apiKey || credentials?.accessToken || undefined;
 
   if (providerConfig.authType !== "none" && !token) {
     return { success: false, status: 401, error: `No credentials for provider: ${provider.id}` };
-  }
-
-  if (provider.id === "jina-reader" && body.max_results != null &&
-      (!Number.isSafeInteger(body.max_results) || body.max_results < 1)) {
-    return { success: false, status: 400, error: "Invalid Jina result count" };
   }
 
   const params = {
@@ -104,49 +106,56 @@ async function tryDedicatedProvider({ provider, providerConfig, body, credential
   try {
     ({ url, init } = buildSearchRequest({ id: provider.id, ...providerConfig }, params));
   } catch (err) {
-    return { success: false, status: 400, error: err?.message || `Invalid request for ${provider.id}` };
+    return { success: false, status: 400, localFailure: true, error: err?.message || "Invalid search request" };
   }
 
-  // Timeout = min(provider timeout, remaining global)
-  const remaining = GLOBAL_TIMEOUT_MS - (Date.now() - globalStartTime);
-  const timeout = Math.min(providerConfig.timeoutMs || 10000, Math.max(remaining, 1000));
+  const timeout = Math.min(providerConfig.timeoutMs || 10000, GLOBAL_TIMEOUT_MS);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
   const requestSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
 
   log?.info?.("SEARCH", `${provider.id} | queryLength=${params.query.length} | type=${params.searchType}`);
 
-  // Admin-configured internal search engines (e.g. SEARXNG_URL on Docker network or local Ollama search)
-  // are trusted when no client-supplied override is present. Client baseUrl overrides must always
-  // be validated through fetchPublic to prevent SSRF (#3714, #3756).
-  const hasClientOverride = Boolean(
-    typeof params.providerOptions?.baseUrl === "string" && params.providerOptions.baseUrl.trim().length > 0
-  );
-  const isTrustedInternal = !hasClientOverride && (provider.id === "searxng" || provider.id === "ollama-search");
+  // Only the operator's fixed, keyless endpoint may use local-network policy,
+  // and only if the app established socket peer trust. A client or account
+  // override always takes the public DNS-pinned path, even for a local peer.
+  const operatorLocal = trustedLocal === true && provider.id === "searxng" && !token &&
+    !params.providerOptions?.baseUrl && !params.providerSpecificData?.baseUrl;
+  const guardedFetch = operatorLocal ? fetchTrustedLocal : fetchPublic;
   try {
     requestSignal.throwIfAborted();
-    const requestInit = { ...init, headers: sanitizeHeaders(init.headers), signal: requestSignal };
-    const resp = isTrustedInternal
-      ? await fetch(url, { ...requestInit, ...(token ? { redirect: "error" } : {}) })
-      : await fetchPublic(url, requestInit, { sameOriginRedirects: Boolean(token) });
+    const resp = await guardedFetch(url, { ...init, headers: sanitizeHeaders(init.headers), signal: requestSignal },
+      { maxRedirects: 0, sameOriginRedirects: true });
     if (!resp.ok) {
-      await resp.body?.cancel().catch(() => {});
-      requestSignal.throwIfAborted();
-      const error = `${provider.id} returned ${resp.status}`;
-      log?.error?.("SEARCH", error);
-      return { success: false, status: resp.status, error };
+      const diagnostics = await parseUpstreamError(resp, { provider: provider.id }, null, { signal: requestSignal });
+      const status = resp.status >= 400 ? diagnostics.statusCode : 502;
+      log?.error?.("SEARCH", `${provider.id} returned ${resp.status}`);
+      return { success: false, status, error: `Search returned HTTP ${status}`, diagnostics,
+        localFailure: retryVetoed(resp) || diagnostics.noReplay || diagnostics.requestScoped || resp.status <= 400 || resp.status === 403 || resp.status === 422 };
     }
-    const data = await resp.json();
-    requestSignal.throwIfAborted();
-    const normalized = normalizeSearchResponse(provider.id, data, params.query, params.searchType);
-    const results = normalized.results.slice(0, params.maxResults);
+    const data = JSON.parse(await readWebBody(resp, requestSignal, timeout));
+    const denial = classifyProviderAccess(provider.id, resp.status, data);
+    if (denial) return { success: false, status: denial.status, error: denial.message, diagnostics: denial, localFailure: true };
+    const normalized = normalizeSearchResponse(provider.id, data, params.query, params.searchType, params);
+    const results = normalized.results;
     const duration = Date.now() - startTime;
     const usage = {
       queries_used: 1,
       search_cost_usd: providerConfig.costPerQuery ?? null,
     };
     if (Number.isFinite(providerConfig.creditsPerResult)) {
-      usage.provider_credits_used = results.length * providerConfig.creditsPerResult;
+      // The provider charged for the returned rows, not our safe projection.
+      const count = provider.id === "xquik" ? data.tweets.length : results.length;
+      usage.provider_credits_used = count * providerConfig.creditsPerResult;
+    }
+    if (provider.id === "tavily") {
+      const options = params.providerOptions?.tavily;
+      if (options?.search_depth === "advanced" || options?.auto_parameters) usage.search_cost_usd = null;
+      if (Number.isFinite(data.usage?.credits) && data.usage.credits >= 0) usage.provider_credits_used = data.usage.credits;
+    } else if (provider.id === "exa") {
+      const options = params.providerOptions?.exa;
+      if (options?.type || options?.contents) usage.search_cost_usd = null;
+      if (Number.isFinite(data.costDollars?.total) && data.costDollars.total >= 0) usage.search_cost_usd = data.costDollars.total;
     }
 
     return {
@@ -155,7 +164,8 @@ async function tryDedicatedProvider({ provider, providerConfig, body, credential
         provider: provider.id,
         query: params.query,
         results,
-        answer: null,
+        answer: normalized.answer ?? null,
+        ...(normalized.images ? { images: normalized.images } : {}),
         usage,
         ...(normalized.pagination ? { pagination: normalized.pagination } : {}),
         metrics: { response_time_ms: duration, upstream_latency_ms: duration, total_results_available: normalized.totalResults },
@@ -164,10 +174,11 @@ async function tryDedicatedProvider({ provider, providerConfig, body, credential
     };
   } catch (err) {
     if (signal?.aborted) return { success: false, status: 499, error: "Client closed request", localFailure: true, errorScope: "request" };
-    const isTimeout = controller.signal.aborted || err.name === "AbortError";
+    const isTimeout = controller.signal.aborted || err?.name === "AbortError" || err?.code === "media_body_timeout";
     const status = isTimeout ? 504 : 502;
-    log?.error?.("SEARCH", `${provider.id} ${isTimeout ? "timeout" : "error"}: ${err.message}`);
-    return { success: false, status, error: `${provider.id} ${isTimeout ? "timeout" : "error"}: ${err.message}` };
+    const error = isTimeout ? "Upstream timeout" : "Search unavailable or invalid upstream response";
+    log?.error?.("SEARCH", `${provider.id} | ${error}`);
+    return { success: false, status, error, localFailure: true };
   } finally {
     clearTimeout(timer);
   }
@@ -184,16 +195,15 @@ async function tryDedicatedProvider({ provider, providerConfig, body, credential
  * @param {object|null} options.credentials  Provider credentials
  * @param {object}   [options.log]           Logger
  */
-export async function handleSearchCore({ body, provider, providerConfig, credentials, log, signal, proxyOptions = null }) {
-  const globalStartTime = Date.now();
+export async function handleSearchCore({ body, provider, providerConfig, credentials, log, signal, proxyOptions = null, trustedLocal = false, observeUsage }) {
   if (signal?.aborted) return errorResult(499, "Client closed request", "request", true);
   const routingFailure = getSearchAccountTransportFailure(credentials, providerConfig, proxyOptions);
   if (routingFailure) return routingFailure;
 
   // 1. Sanitize query
   const { clean, error: sanitizeError } = sanitizeQuery(body.query || "");
-  if (sanitizeError) return errorResult(400, sanitizeError);
-  const normalizedBody = { ...body, query: clean };
+  const invalid = sanitizeError || searchOptionError(provider.id, providerConfig, body);
+  if (invalid) return errorResult(400, invalid, "request", true);
 
   // 2. Route: dedicated search API takes priority over chat-based
   let result;
@@ -201,18 +211,19 @@ export async function handleSearchCore({ body, provider, providerConfig, credent
     result = await tryDedicatedProvider({
       provider,
       providerConfig,
-      body: normalizedBody,
+      body: { ...body, query: clean },
       credentials,
       log,
-      globalStartTime,
+      trustedLocal,
       signal
     });
   } else if (provider.searchViaChat) {
     result = await handleChatSearch({
       provider: provider.id,
       query: clean,
-      maxResults: normalizedBody.max_results,
-      model: normalizedBody.model || provider.searchViaChat.defaultModel,
+      maxResults: body.max_results,
+      model: body.model || provider.searchViaChat.defaultModel,
+      observeUsage,
       credentials,
       log,
       signal,
@@ -222,30 +233,10 @@ export async function handleSearchCore({ body, provider, providerConfig, credent
     return errorResult(400, `Provider ${provider.id} does not support web search`);
   }
 
-  if (result.localFailure || signal?.aborted) return errorResult(signal?.aborted ? 499 : result.status, signal?.aborted ? "Client closed request" : result.error, "request", true);
+  if (signal?.aborted) return errorResult(499, "Client closed request", "request", true);
   if (result.success) return successResult(result.data);
-
-  // 3. Failover within global timeout for retriable errors
-  if (
-    !NON_RETRIABLE.has(result.status || 0) &&
-    Date.now() - globalStartTime < GLOBAL_TIMEOUT_MS &&
-    provider.searchViaChat &&
-    providerConfig
-  ) {
-    log?.warn?.("SEARCH", `${provider.id} dedicated failed (${result.status}), falling back to chat-based search`);
-    const fallback = await handleChatSearch({
-      provider: provider.id,
-      query: clean,
-      maxResults: normalizedBody.max_results,
-      model: normalizedBody.model || provider.searchViaChat.defaultModel,
-      credentials,
-      log,
-      signal,
-      proxyOptions
-    });
-    if (fallback.localFailure || signal?.aborted) return errorResult(signal?.aborted ? 499 : fallback.status, signal?.aborted ? "Client closed request" : fallback.error, "request", true);
-    if (fallback.success) return successResult(fallback.data);
-  }
-
-  return errorResult(result.status || 502, result.error || "Search failed", result.errorScope);
+  // Do not convert a possibly completed provider request into a second paid
+  // search through a chat model that cannot enforce the same filters.
+  return errorResult(result.status || 502, result.error || "Search failed",
+    result.localFailure ? "request" : result.errorScope, result.localFailure, result.diagnostics);
 }

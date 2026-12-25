@@ -1,27 +1,44 @@
-import { ERROR_RULES, BACKOFF_CONFIG, TRANSIENT_COOLDOWN_MS, MAX_RATE_LIMIT_COOLDOWN_MS, FALLBACK_SCOPE, NON_RETRYABLE_ROUTER_CODES, REQUEST_SAFETY_ERROR_CODES, GROQ_REQUEST_TOKEN_BUDGET_CODE, CODEX_SUBSCRIPTION_SHARING_QUOTA_CODE } from "../config/errorConfig.js";
+import {
+  ERROR_RULES, CLIENT_REFUSAL_TEXTS, BACKOFF_CONFIG, TRANSIENT_COOLDOWN_MS, MAX_RATE_LIMIT_COOLDOWN_MS,
+  FALLBACK_SCOPE, NON_RETRYABLE_ROUTER_CODES, REQUEST_SAFETY_ERROR_CODES, GROQ_REQUEST_TOKEN_BUDGET_CODE,
+  CODEX_SUBSCRIPTION_SHARING_QUOTA_CODE, CONTEXT_OVERFLOW,
+} from "../config/errorConfig.js";
 import { getModelUpstreamId, getModelQuotaFamily, PROVIDER_ID_TO_ALIAS } from "../config/providerModels.js";
+import { googleRpcError } from "./googleEligibility.js";
+import { hasExplicitVeto, retryVetoed } from "../config/accountTransport.js";
 
 const QUOTA_CODES = new Set(["rate_limit", "rate_limit_exceeded", "quota_exceeded", "quota_exhausted", "insufficient_quota", "usage_limit_reached", "resource_exhausted", "too_many_requests", CODEX_SUBSCRIPTION_SHARING_QUOTA_CODE]);
 const QUOTA_TYPES = new Set(["rate_limit_error", "quota_error", "resource_exhausted"]);
 const BILLING_CODES = new Set(["insufficient_credits", "insufficient_credit", "insufficient_balance", "insufficient_funds", "credit_balance_exhausted", "balance_zero", "payment_required"]);
 const REQUEST_VALIDATION_CODES = new Set([...REQUEST_SAFETY_ERROR_CODES, "invalid_parameter", "invalid_value", "invalid_argument", "invalid_role", "invalid_type", "invalid_enum", "missing_parameter", "validation_error", "malformed_request", "unsupported_parameter", "invalid_thinking_budget", "invalid_output_budget", "context_length_exceeded", "context_window_exceeded"]);
-const DESTINATION_VALIDATION_CODES = new Set(["unsupported_parameter", "context_length_exceeded", "context_window_exceeded", GROQ_REQUEST_TOKEN_BUDGET_CODE]);
+const DESTINATION_VALIDATION_CODES = new Set(["unsupported_parameter", "context_length_exceeded", "context_window_exceeded", "model_not_found", "request_rate_limited", GROQ_REQUEST_TOKEN_BUDGET_CODE]);
 
 function unquotedDiagnostic(message) {
-  return message.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`/g, "");
+  // A clipped quotation is still rejected input. Apostrophes in contractions
+  // such as "You've reached..." are not opening delimiters.
+  return message.replace(/"(?:\\[\s\S]|[^"\\])*(?:"|\\?$)|(?<![\p{L}\p{N}])'(?:\\[\s\S]|[^'\\])*(?:'|\\?$)|`(?:\\[\s\S]|[^`\\])*(?:`|\\?$)|“[^”]*(?:”|$)|‘[^’]*(?:’|$)/gu, " ");
 }
 
 function errorEvidence(value, diagnostics = {}) {
   let source = value;
-  if (typeof value === "string" && value.length <= 8192 && /^\s*\{/.test(value)) {
-    try { source = JSON.parse(value); } catch { /* not a structured error */ }
+  if (typeof value === "string" && /^\s*(?:upstream error:\s*|\[\d{3}\]:\s*)?(?:\{|\[\s*[{"])/i.test(value)) {
+    // Never scan an unrecognized/partial JSON document as prose: it may
+    // contain an entire rejected request, headers, or unrelated tool output.
+    source = null;
+    if (value.length <= 8192) {
+      try { source = JSON.parse(value.replace(/^\s*(?:upstream error|\[\d{3}\]):\s*/i, "")); } catch { /* incomplete */ }
+    }
   }
-  if (source?.error && typeof source.error === "object" && !Array.isArray(source.error)) source = source.error;
+  const veto = hasExplicitVeto(source);
+  if (source && typeof source === "object") source = googleRpcError(source) || source;
   const scalar = value => typeof value === "string" ? value.trim().toLowerCase() : "";
   return {
-    message: typeof source?.message === "string" ? source.message : typeof source?.detail === "string" ? source.detail : typeof value === "string" ? value : "",
-    code: scalar(diagnostics.code ?? source?.code),
+    message: typeof source?.message === "string" ? source.message : typeof source?.detail === "string" ? source.detail : typeof source === "string" ? source : "",
+    code: scalar(diagnostics.code ?? source?.code ?? source?.error_code),
     type: scalar(diagnostics.type ?? source?.type ?? source?.status),
+    details: source?.details,
+    requestScoped: diagnostics.requestScoped === true || source?.requestScoped === true,
+    noReplay: veto || hasExplicitVeto(diagnostics) || source?.noReplay === true,
   };
 }
 
@@ -51,11 +68,35 @@ export function isGoogleMonthlyAllowanceDenial(status, errorText) {
 }
 
 export function isRequestValidationError(status, errorText, diagnostics = {}) {
-  if (Number(status) === 413) return errorEvidence(errorText, diagnostics).code === GROQ_REQUEST_TOKEN_BUDGET_CODE;
-  if (Number(status) !== 400 && Number(status) !== 422) return false;
-  const evidence = errorEvidence(errorText, diagnostics);
-  if (REQUEST_VALIDATION_CODES.has(evidence.code)) return true;
-  const message = unquotedDiagnostic(evidence.message);
+  return validationEvidence(Number(status), errorEvidence(errorText, diagnostics));
+}
+
+function isNativeContextOverflow(status, { message, type, code }) {
+  if (status !== 400 || (type && type !== "invalid_request_error")) return false;
+  const text = message.trim();
+  if (code === "quota_limit_reached") return type === "invalid_request_error" && CONTEXT_OVERFLOW.inputLimit.test(text);
+  if (code && code !== "bad_request" && code !== "invalid_request_error") return false;
+  if (CONTEXT_OVERFLOW.exceeded.test(text)) return true;
+  const match = CONTEXT_OVERFLOW.counted.exec(text);
+  if (!match) return false;
+  const requested = Number(match[1]);
+  const limit = Number(match[2]);
+  return Number.isSafeInteger(requested) && Number.isSafeInteger(limit) && limit > 0 && requested > limit;
+}
+
+function validationEvidence(status, evidence, unquoted) {
+  if (evidence.requestScoped || evidence.code === "client_not_allowed") return true;
+  if (status === 429 && evidence.code === "request_rate_limited") return true;
+  if (status === 403) {
+    const text = unquoted ?? unquotedDiagnostic(evidence.message).toLowerCase();
+    return /^(?:\[403\]:\s*)?error code:\s*1010$/i.test(evidence.message.trim())
+      || CLIENT_REFUSAL_TEXTS.some(phrase => text.includes(phrase));
+  }
+  if ((status === 400 || status === 401) && evidence.code === "model_not_found" && evidence.type === "invalid_request_error") return true;
+  if (status === 413) return evidence.code === GROQ_REQUEST_TOKEN_BUDGET_CODE;
+  if (status !== 400 && status !== 422) return false;
+  if (REQUEST_VALIDATION_CODES.has(evidence.code) || evidence.type === "invalid_argument" || isNativeContextOverflow(status, evidence)) return true;
+  const message = unquoted ?? unquotedDiagnostic(evidence.message);
   return /\b(?:invalid|unsupported|unknown|unrecognized|unexpected|missing|malformed)\s+(?:(?:request|input|body)\s+)?(?:role|parameter|param|field|value|argument|property|enum|messages?|json)\b|\b(?:role|parameter|param|field|argument|property|enum|messages?)\s+(?:is |was )?(?:invalid|unsupported|unknown|not allowed|not supported|must\b)|\b(?:improperly formed request|expected one of|received value)\b/i.test(message);
 }
 
@@ -63,9 +104,13 @@ export function classifyAvailabilityError(status, errorText, diagnostics = {}) {
   const statusCode = Number(status);
   const evidence = errorEvidence(errorText, diagnostics);
   const text = unquotedDiagnostic(evidence.message).toLowerCase();
-  // Echoed invalid input cannot become a credential fault merely by containing
-  // a quota-looking value or a retry duration supplied by the upstream.
-  if (statusCode === 401 || statusCode === 410 || statusCode === 499 || isRequestValidationError(statusCode, errorText, diagnostics)) return { statusCode, kind: null };
+  if (validationEvidence(statusCode, evidence, text)) return { statusCode, kind: null };
+  return availabilityEvidence(statusCode, evidence, text);
+}
+
+function availabilityEvidence(statusCode, evidence, text) {
+  if (statusCode === 401 || statusCode === 410 || statusCode === 499 || NON_RETRYABLE_ROUTER_CODES.has(evidence.code)
+      || (statusCode === 403 && (evidence.type === "permission_denied" || (evidence.noReplay && evidence.type !== "quota_error")))) return { statusCode, kind: null };
   if (statusCode === 402 || BILLING_CODES.has(evidence.code) || evidence.type === "billing_error" || /\binsufficient (?:credits?|balance|funds)\b|\b(?:credit|balance) (?:exhausted|zero)\b|balance is at \$0|余额不足|请充值/.test(text)) {
     return { statusCode: 503, kind: "billing", code: "insufficient_credits" };
   }
@@ -83,12 +128,13 @@ export function retryAfterDateMs(value, now = Date.now()) {
   const text = value.trim();
   if (/^\d+(?:\.\d+)?$/.test(text)) {
     const seconds = Number(text);
-    const ms = now + seconds * 1000;
+    const ms = now + Math.ceil(seconds * 1000);
     // A finite number can still be outside the ECMAScript Date range.
     // Reject it before a caller turns it into an ISO deadline.
     return seconds > 0 && ms > now && ms <= 8.64e15 ? ms : null;
   }
-  const ms = /[A-Za-z]{3},?\s+\d|^\d{4}-\d{2}-\d{2}T/.test(text) ? Date.parse(text) : NaN;
+  const dated = /^(?:[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT|[A-Za-z]+, \d{2}-[A-Za-z]{3}-\d{2} \d{2}:\d{2}:\d{2} GMT|[A-Za-z]{3} [A-Za-z]{3} [ \d]\d \d{2}:\d{2}:\d{2} \d{4}|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))$/i.test(text);
+  const ms = dated ? Date.parse(text) : NaN;
   return Number.isFinite(ms) && ms > now ? ms : null;
 }
 
@@ -114,16 +160,22 @@ export function getQuotaCooldown(backoffLevel = 0) {
  * @param {string} message - Error message text
  * @returns {number|null} Epoch ms when rate limit resets, or null
  */
-export function extractResetsAtMs(response, message) {
+export function extractResetsAtMs(response, message, now = Date.now()) {
   const header = response?.headers?.get?.("retry-after");
-  const headerReset = retryAfterDateMs(header);
+  const headerReset = retryAfterDateMs(header, now);
   if (headerReset) return headerReset;
+  const millis = response?.headers?.get?.("retry-after-ms")?.trim();
+  if (millis && /^\d+$/.test(millis)) {
+    const ms = Number(millis);
+    const deadline = now + ms;
+    if (ms > 0 && deadline <= 8.64e15) return deadline;
+  }
   if (!message) return null;
   const text = unquotedDiagnostic(errorEvidence(message).message);
-  const resetAt = text.match(/reset at\s+(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})/i);
+  const resetAt = text.match(/\bresets? at\s+(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2}(?:\.\d+)?)(Z|[+-]\d{2}:\d{2})?(?![\w:+-])/i);
   if (resetAt) {
-    const ms = Date.parse(`${resetAt[1]}T${resetAt[2]}Z`);
-    if (Number.isFinite(ms) && ms > Date.now()) return ms;
+    const ms = Date.parse(`${resetAt[1]}T${resetAt[2]}${resetAt[3] || "Z"}`);
+    if (Number.isFinite(ms) && ms > now) return ms;
   }
   // Daily limits often only name a UTC time-of-day ("Resets at 00:00 UTC").
   // Without a date this fell through to the 5-minute backoff cap and was
@@ -132,21 +184,28 @@ export function extractResetsAtMs(response, message) {
   if (timeOfDay) {
     const [hours, minutes, seconds] = [Number(timeOfDay[1]), Number(timeOfDay[2]), Number(timeOfDay[3] || 0)];
     if (hours <= 23 && minutes <= 59 && seconds <= 59) {
-      const now = new Date();
-      let ms = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), hours, minutes, seconds);
-      if (ms <= Date.now()) ms += 24 * 60 * 60 * 1000;
+      const today = new Date(now);
+      let ms = Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate(), hours, minutes, seconds);
+      if (ms <= now) ms += 24 * 60 * 60 * 1000;
       return ms;
     }
   }
-  const duration = text.match(/(?:retry|try again|resets?)\s+(?:after|in)\s+(\d+(?:\.\d+)?\s*(?:hours?|h|minutes?|mins?|m|seconds?|secs?|s)(?:\s*\d+(?:\.\d+)?\s*(?:hours?|h|minutes?|mins?|m|seconds?|secs?|s))*)/i);
-  if (!duration) return null;
-  let seconds = 0;
-  for (const match of duration[1].matchAll(/(\d+(?:\.\d+)?)\s*(h(?:ours?)?|m(?:in(?:utes?)?|ins?)?|s(?:ec(?:onds?)?|ecs?)?)/gi)) {
-    seconds += Number(match[1]) * (match[2][0].toLowerCase() === "h" ? 3600 : match[2][0].toLowerCase() === "m" ? 60 : 1);
-  }
-  const now = Date.now();
-  const ms = now + seconds * 1000;
-  return seconds > 0 && ms > now && ms <= 8.64e15 ? ms : null;
+  const start = /\b(?:retry|try again|resets?)\s+(?:after|in)\s+(?=\d)/i.exec(text);
+  if (!start) return null;
+  // Consume complete units; "350ms" is neither 350 minutes nor a prefix of
+  // an arbitrary word. Never turn a malformed compound unit into a short wait.
+  const unit = /\s*(\d+(?:\.\d+)?)\s*(milliseconds?|ms|hours?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z_])/iy;
+  unit.lastIndex = start.index + start[0].length;
+  let duration = 0;
+  do {
+    const match = unit.exec(text);
+    if (!match) return null;
+    const name = match[2].toLowerCase();
+    const scale = name === "ms" || name.startsWith("milli") ? 1 : name[0] === "h" ? 3600000 : name[0] === "m" ? 60000 : 1000;
+    duration += Number(match[1]) * scale;
+  } while (/^\s*\d/.test(text.slice(unit.lastIndex)));
+  const ms = now + Math.ceil(duration);
+  return duration > 0 && ms <= 8.64e15 ? ms : null;
 }
 
 /**
@@ -196,6 +255,16 @@ export const REVOKED_CREDENTIAL_TEXTS = [
   "refresh_token_reused",
 ];
 
+function hasAuthEvidence(errorText, patterns) {
+  const { message, code, details } = errorEvidence(errorText);
+  const text = unquotedDiagnostic(message).toLowerCase();
+  const matchesCode = value => typeof value === "string" && (patterns.includes(value)
+    || (patterns === PERMANENT_AUTH_DENIAL_TEXTS && value === "oauth_not_allowed_for_organization"));
+  return matchesCode(code) || patterns.some(pattern => text.includes(pattern))
+    || matchesCode(details?.error_code)
+    || (Array.isArray(details) && details.slice(0, 32).some(detail => matchesCode(detail?.error_code)));
+}
+
 /**
  * True when an upstream 401/403 carries a permanent org-policy denial.
  * Callers must skip token refresh AND retry for these — refreshing a
@@ -208,8 +277,7 @@ export const REVOKED_CREDENTIAL_TEXTS = [
 export function isPermanentAuthDenial(status, errorText) {
   if (status !== 401 && status !== 403) return false;
   if (!errorText) return false;
-  const lower = (typeof errorText === "string" ? errorText : JSON.stringify(errorText)).toLowerCase();
-  return PERMANENT_AUTH_DENIAL_TEXTS.some((t) => lower.includes(t));
+  return hasAuthEvidence(errorText, PERMANENT_AUTH_DENIAL_TEXTS);
 }
 
 /**
@@ -224,8 +292,7 @@ export function isPermanentAuthDenial(status, errorText) {
 export function isRevokedCredentialError(status, errorText) {
   if (status !== 401 && status !== 403) return false;
   if (!errorText) return false;
-  const lower = (typeof errorText === "string" ? errorText : JSON.stringify(errorText)).toLowerCase();
-  return REVOKED_CREDENTIAL_TEXTS.some((t) => lower.includes(t));
+  return hasAuthEvidence(errorText, REVOKED_CREDENTIAL_TEXTS);
 }
 
 /**
@@ -255,7 +322,7 @@ export function checkFallbackError(status, errorText, backoffLevel = 0, response
   status = Number(status);
   const evidence = errorEvidence(errorText);
   const lowerError = unquotedDiagnostic(evidence.message).toLowerCase();
-  if (NON_RETRYABLE_ROUTER_CODES.has(evidence.code) || response?.headers?.get("x-should-retry") === "false") return { shouldFallback: false, cooldownMs: 0 };
+  if (evidence.noReplay || NON_RETRYABLE_ROUTER_CODES.has(evidence.code) || retryVetoed(response)) return { shouldFallback: false, cooldownMs: 0 };
 
   // Cancellation is terminal; Google's typed ABORTED quota status is not a
   // client disconnect merely because its name contains "aborted".
@@ -263,20 +330,19 @@ export function checkFallbackError(status, errorText, backoffLevel = 0, response
     return { shouldFallback: false, cooldownMs: 0 };
   }
 
-  // Relay providers refuse non-official clients by code before any credential
-  // judgement (cheaper-inference/OmniRoute#22785): swapping accounts cannot
-  // change the verdict, so never fall back or cool down.
-  if (evidence.code === "client_not_allowed") return { shouldFallback: false, cooldownMs: 0 };
-
-  if (isRequestValidationError(status, errorText)) return { shouldFallback: scope === FALLBACK_SCOPE.COMBO && DESTINATION_VALIDATION_CODES.has(evidence.code), cooldownMs: 0 };
-  const availability = classifyAvailabilityError(status, errorText);
+  if (validationEvidence(status, evidence, lowerError)) {
+    const destination = scope === FALLBACK_SCOPE.COMBO && (DESTINATION_VALIDATION_CODES.has(evidence.code)
+      || (!evidence.requestScoped && isNativeContextOverflow(status, evidence)));
+    return { shouldFallback: destination, cooldownMs: 0 };
+  }
+  const availability = availabilityEvidence(status, evidence, lowerError);
   if ((Number(status) === 404 || Number(status) === 410) && !availability.kind) {
     return { shouldFallback: true, cooldownMs: 0 };
   }
   // A hint does not make a malformed request an account fault. Require an
   // availability status or explicit quota/billing evidence before honoring it.
   const resetBearing = availability.kind || [403, 500, 502, 503, 504, 529].includes(Number(status));
-  const resetsAtMs = resetBearing ? extractResetsAtMs(response, errorText) : null;
+  const resetsAtMs = resetBearing ? extractResetsAtMs(response, evidence.message) : null;
   if (resetsAtMs) {
     const cooldownMs = Math.min(resetsAtMs - Date.now(), MAX_RATE_LIMIT_COOLDOWN_MS);
     if (cooldownMs > 0) return { shouldFallback: true, cooldownMs, resetsAtMs };

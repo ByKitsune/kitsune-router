@@ -1,800 +1,393 @@
-import http from "http";
-import { URL } from "url";
-import { CODEX_CONFIG, TRAE_CONFIG, WINDSURF_CONFIG, ZED_HOSTED_CONFIG } from "../constants/oauth.js";
+import http from "node:http";
+import { CODEX_CONFIG, OAUTH_TIMEOUT, TRAE_CONFIG, WINDSURF_CONFIG, ZED_HOSTED_CONFIG } from "../constants/oauth.js";
+import { XAI_CONFIG } from "../constants/xai.js";
+import { generateCodeChallenge } from "./pkce.js";
 
-// Loopback origin guard for local callback proxies.
-// Legit OAuth redirects are top-level navigations (no `Origin` header); a cross-site
-// page issuing `fetch(..., {mode:"no-cors"})` to scan + hit 127.0.0.1 always sends
-// `Origin: https://attacker`. Reject any non-loopback Origin to block login-CSRF.
-function isLoopbackOrigin(origin) {
-  if (!origin) return true; // navigation redirect — allow
-  return /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin);
+// Only this error class, constructed with local messages, may reach a browser.
+// Provider errors can contain raw callback URLs, codes, tokens or account data.
+export class OAuthInputError extends Error {
+  constructor(message, status = 400, code = "invalid_request") {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
 }
 
+export function oauthFailure(error) {
+  if (error instanceof OAuthInputError) return error;
+  if (error?.code === "EADDRINUSE") return new OAuthInputError("Callback port already in use. Close the other listener and try again.", 409);
+  if (error?.message === "Invalid or expired Google sign-in. Start a new login.") return notPending();
+  if (error?.code === "PROVIDER_ACCESS_RESTRICTED") {
+    return new OAuthInputError("This connection remains restricted. Check access with the provider before signing in again.", 409, "access_restricted");
+  }
 
-/**
- * Start a local HTTP server to receive OAuth callback
- * @param {Function} onCallback - Called with query params when callback received
- * @param {number} fixedPort - Optional fixed port number (default: random)
- * @returns {Promise<{server: http.Server, port: number, close: Function}>}
- */
-export function startLocalServer(onCallback, fixedPort = null) {
+  if (error?.code === "PROVIDER_NAME_CONFLICT") {
+    return new OAuthInputError("This login did not return a replacement refresh token. The saved connection was not changed.", 409);
+  }
+  if (error?.name === "TimeoutError") return new OAuthInputError("Authentication timed out. Start a new login.", 504);
+  if (error?.name === "AbortError") return new OAuthInputError("Authentication cancelled.", 409);
+  // Preserve actionable stage/status diagnostics, never a provider's prose.
+  const stage = /^(Token exchange|User information request|Load Code Assist|Antigravity onboarding|Gemini CLI onboarding) failed \(HTTP [1-5]\d\d\)$/.exec(error?.message);
+  return new OAuthInputError(stage?.[0] || "Authentication failed. Start a new login and try again.", 502);
+}
+
+const BAD_CALLBACK = "Invalid callback. Paste the complete callback for this sign-in, including its original state.";
+const invalidCallback = () => new OAuthInputError(BAD_CALLBACK, 400, "invalid_callback");
+const notPending = () => new OAuthInputError("This login has expired or was already used. Start a new login.", 409, "login_unavailable");
+const validProof = value => typeof value === "string" && /^[!-~]+$/.test(value);
+const loopback = /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d{1,5})?$/;
+const proxyProfiles = new Map([
+  ["codex", { port: CODEX_CONFIG.fixedPort, path: CODEX_CONFIG.callbackPath, host: "localhost" }],
+  ["xai", { port: XAI_CONFIG.loopbackPort, path: XAI_CONFIG.callbackPath }],
+  ["trae", { path: TRAE_CONFIG.callbackPath, timeout: TRAE_CONFIG.oauthTimeoutMs }],
+  ["windsurf", { path: WINDSURF_CONFIG.callbackPath, timeout: WINDSURF_CONFIG.oauthTimeoutMs }],
+  ["zed", { path: "/", timeout: ZED_HOSTED_CONFIG.oauthTimeoutMs }],
+]);
+
+export function validRedirect(redirectUri) {
+  if (typeof redirectUri !== "string" || !/^http:\/\/(?:localhost|127\.0\.0\.1)(?::[1-9]\d{0,4})?\/(?:callback|auth\/callback|windsurf-auth-callback)?$/.test(redirectUri)) return false;
+  return URL.canParse(redirectUri);
+}
+
+// A bare query may contain '/' in a Google code or 'https://' in a denial.
+// Identify the first field before looking for a URL, and decode exactly once.
+function callbackFields(input, redirectUri) {
+  if (typeof input !== "string" || !input || input.length > 32768 || /[\r\n\t#\\]/.test(input)) throw invalidCallback();
+  let query = input;
+  if (query.startsWith("?")) query = query.slice(1);
+  else if (!/^[a-zA-Z_][\w.-]*=/.test(query)) {
+    const delimiter = input.indexOf("?");
+    if (delimiter < 0 || (input.slice(0, delimiter) !== redirectUri && input.slice(0, delimiter) !== new URL(redirectUri).href)) throw invalidCallback();
+    query = input.slice(delimiter + 1);
+  }
+  if (!query || query[0] === "?" || /%(?![\da-f]{2})/i.test(query)) throw invalidCallback();
+  const fields = new Map();
+  for (const [name, value] of new URLSearchParams(query)) {
+    if (fields.has(name) || !name || name.includes("\uFFFD") || value.includes("\uFFFD")) throw invalidCallback();
+    fields.set(name, value);
+  }
+  return fields;
+}
+
+function pick(fields, names) {
+  let value;
+  for (const key of names) {
+    if (!fields.has(key)) continue;
+    if (value !== undefined || !validProof(fields.get(key))) throw invalidCallback();
+    value = fields.get(key);
+  }
+  return value;
+}
+
+export function parseOAuthCallback(input, { provider, state, redirectUri }) {
+  const fields = callbackFields(input, redirectUri);
+  const cbState = pick(fields, ["state"]);
+  // Cline does not send state. Trae uses a trace ID and Zed binds its encrypted
+  // callback to the key generated at consent. Never ignore a supplied mismatch.
+  const optionalState = ["cline", "clinepass", "trae", "zed"].includes(provider);
+  if (!validProof(state) || (cbState !== state && (cbState !== undefined || !optionalState))) throw invalidCallback();
+  const trace = pick(fields, ["loginTraceID", "login_trace_id"]);
+  if (trace !== undefined && (provider !== "trae" || trace !== state)) throw invalidCallback();
+  const error = pick(fields, ["error", "error_code", "errorCode"]);
+  const code = pick(fields, ["code"]);
+  const token = pick(fields, ["token", "access_token", "accessToken", "x-cloudide-token", "xCloudideToken"]);
+  const refresh = pick(fields, ["refreshToken", "RefreshToken", "refresh_token"]);
+  if (error) {
+    if (code || token || refresh) throw invalidCallback();
+    throw new OAuthInputError("Authorization was declined. Start a new login to try again.", 400, "access_denied");
+  }
+  if (fields.has("error_description") || fields.has("error_desc") || fields.has("error_uri")) throw invalidCallback();
+  if (provider === "trae") {
+    const host = pick(fields, ["loginHost", "login_host", "LoginHost", "host", "consoleHost"]);
+    if (code || !refresh || !host) throw invalidCallback();
+    return `?${new URLSearchParams({ refreshToken: refresh, loginHost: host, ...(token ? { access_token: token } : {}) })}`;
+  }
+  if (refresh) throw invalidCallback();
+  if (provider === "zed") {
+    const userId = pick(fields, ["user_id", "userId"]);
+    if (code || !userId || !token || !(fields.has("access_token") || fields.has("accessToken") || fields.has("token"))) throw invalidCallback();
+    return `?${new URLSearchParams({ user_id: userId, access_token: token })}`;
+  }
+  if (provider === "windsurf") {
+    if (code || !token || !(fields.has("access_token") || fields.has("token"))) throw invalidCallback();
+    return `?${new URLSearchParams({ access_token: token, state })}`;
+  }
+  if (provider === "kimchi") {
+    if (code || !fields.has("token")) throw invalidCallback();
+    return token;
+  }
+  if (!code || token || (provider === "claude" && code.includes("#") && code.slice(code.indexOf("#") + 1) !== state)) throw invalidCallback();
+  return code;
+}
+
+function sendResult(res, status, message) {
+  res.writeHead(status, {
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "private, no-store",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+  });
+  // The browser should remain open on rejection so a callback intended for a
+  // different local login can still be copied to that login's manual field.
+  const title = status === 200 ? "Authorization received" : "Authorization not completed";
+  res.end(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title} | Kitsune Router</title>
+<style>body{font-family:system-ui;display:grid;place-items:center;min-height:100dvh;margin:0;background:#fffefa;color:#30241d}main{text-align:center;max-width:32rem;margin:1rem;padding:2rem;background:#f1eee6}p{color:#685647;line-height:1.6}</style></head>
+<body><main><p>Kitsune Router</p><h1>${title}</h1><p>${message.replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c])}</p></main>
+${status === 200 ? "<script>setTimeout(()=>window.close(),3000)</script>" : ""}</body></html>`);
+}
+
+function receive(req, res, path, port) {
+  if (req.method !== "GET") {
+    sendResult(res, 405, "A browser redirect is required.");
+    return null;
+  }
+  if (!["localhost", "127.0.0.1"].some(host => req.headers.host === `${host}:${port}`) ||
+      (req.headers.origin !== undefined && !loopback.test(req.headers.origin))) {
+    sendResult(res, 403, "Untrusted callback origin.");
+    return null;
+  }
+  if (!req.url?.startsWith(`${path}?`)) {
+    sendResult(res, 404, "No callback at this address.");
+    return null;
+  }
+  return req.url.slice(path.length);
+}
+
+function listen(port, handler) {
   return new Promise((resolve, reject) => {
-    const server = http.createServer((req, res) => {
-      const url = new URL(req.url, `http://localhost`);
-
-      if (url.pathname === "/callback" || url.pathname === "/auth/callback") {
-        const params = Object.fromEntries(url.searchParams);
-
-        // Send success response to browser with auto-close attempt
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-        res.end(`<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Authentication Successful | Kitsune Router</title>
-  <style>
-    body { font-family: system-ui; display: flex; justify-content: center; align-items: center; min-height: 100dvh; margin: 0; background: #fffefa; color:#30241d; }
-    .container { text-align: center; max-width:32rem; margin:1rem; padding: 2rem; background: #f1eee6; }
-    .success { color: #22c55e; font-size: 3rem; }
-    h1 { margin: 1rem 0; }
-    p { color: #685647; line-height:1.6; }
-    #countdown { font-weight: bold; }
-  </style>
-</head>
-<body>
-  <div class="container">
-    <p>Kitsune Router</p>
-    <div class="success" aria-hidden="true">&#10003;</div>
-    <h1>Authentication Successful</h1>
-    <p id="message">Closing in <span id="countdown">3</span> seconds...</p>
-  </div>
-  <script>
-    let count = 3;
-    const countdown = document.getElementById("countdown");
-    const message = document.getElementById("message");
-    const timer = setInterval(() => {
-      count--;
-      countdown.textContent = count;
-      if (count <= 0) {
-        clearInterval(timer);
-        window.close();
-        setTimeout(() => {
-          message.textContent = "Please close this tab manually.";
-        }, 500);
-      }
-    }, 1000);
-  </script>
-</body>
-</html>`);
-
-        // Call callback with params
-        onCallback(params);
-      } else {
-        res.writeHead(404);
-        res.end("Not found");
-      }
-    });
-
-    // Listen on fixed port or find available port
-    const portToUse = fixedPort || 0;
-    server.listen(portToUse, "127.0.0.1", () => {
-      const { port } = server.address();
-      resolve({
-        server,
-        port,
-        close: () => server.close(),
-      });
-    });
-
-    server.on("error", (err) => {
-      if (err.code === "EADDRINUSE" && fixedPort) {
-        reject(new Error(`Port ${fixedPort} is already in use. Please close other applications using this port.`));
-      } else {
-        reject(err);
-      }
+    const server = http.createServer(handler);
+    server.once("error", reject);
+    server.listen(port, "127.0.0.1", () => {
+      server.off("error", reject);
+      resolve(server);
     });
   });
 }
 
-/**
- * Wait for callback params with proper timer cleanup on settled/timeout.
- * @param {Function} getParams - Returns callback params when available, or null
- * @param {number} timeoutMs - Timeout in milliseconds
- * @param {number} pollMs - Polling interval in milliseconds
- * @returns {Promise<Object>} - Callback params
- */
-export function waitForCallbackParams(getParams, timeoutMs = 300000, pollMs = 100) {
-  return new Promise((resolve, reject) => {
-    let timeout = null;
-    let interval = null;
-    let settled = false;
-
-    const stop = () => {
-      if (settled) return;
-      settled = true;
-      if (timeout) clearTimeout(timeout);
-      if (interval) clearInterval(interval);
-      timeout = null;
-      interval = null;
-    };
-
-    timeout = setTimeout(() => {
-      stop();
-      reject(new Error("Authentication timeout (5 minutes)"));
-    }, timeoutMs);
-
-    interval = setInterval(() => {
-      try {
-        const params = getParams();
-        if (params) {
-          stop();
-          resolve(params);
-        }
-      } catch (err) {
-        stop();
-        reject(err);
-      }
-    }, pollMs);
+// Local CLI flows know their state before listening. A malformed or foreign
+// callback cannot settle the promise, close the listener, or replace a receipt.
+export async function startLocalServer({ state, provider, fixedPort = 0, path = "/callback", timeout = OAUTH_TIMEOUT }) {
+  if (!validProof(state)) throw invalidCallback();
+  let finish;
+  const result = new Promise(resolve => { finish = resolve; });
+  let settled = false;
+  const close = (params = { error: "Authentication cancelled" }) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    server.close();
+    finish(params);
+  };
+  const server = await listen(fixedPort, (req, res) => {
+    const input = receive(req, res, path, port);
+    if (!input) return;
+    if (settled) return sendResult(res, 409, "Callback already received.");
+    try {
+      const proof = parseOAuthCallback(input, { state, provider });
+      close({ state, [provider === "kimchi" ? "token" : "code"]: proof });
+      sendResult(res, 200, "Return to the terminal to finish signing in.");
+    } catch (error) {
+      const failure = oauthFailure(error);
+      if (failure.code === "access_denied") close({ error: failure.message });
+      sendResult(res, failure.status, failure.message);
+    }
   });
+  const { port } = server.address();
+  const timer = setTimeout(() => close({ error: "Authentication timeout" }), timeout);
+  return { port, result, close };
 }
 
-/**
- * Wait for callback with timeout
- * @param {number} timeoutMs - Timeout in milliseconds
- * @returns {Promise<Object>} - Callback params
- */
-export function waitForCallback(timeoutMs = 300000) {
-  return new Promise((resolve, reject) => {
-    let resolved = false;
+// Login receipts are process-local. A listener belongs to one attempt, never
+// to a provider singleton that another window can replace or stop. A busy
+// fixed port leaves the same PKCE-bound manual flow available.
+const sessions = new Map();
+const MAX_LOGINS = 256;
+let starting = 0;
 
-    const timeout = setTimeout(() => {
-      if (!resolved) {
-        resolved = true;
-        reject(new Error("Authentication timeout"));
-      }
-    }, timeoutMs);
-
-    const onCallback = (params) => {
-      if (!resolved) {
-        resolved = true;
-        clearTimeout(timeout);
-        resolve(params);
-      }
-    };
-
-    // Return the callback function
-    resolve.__onCallback = onCallback;
-  });
+function lookup(provider, state) {
+  const session = sessions.get(state);
+  if (!session || session.provider !== provider) return null;
+  if (session.expires <= Date.now()) {
+    release(session);
+    return null;
+  }
+  return session;
 }
 
-// Singleton proxy server for Codex OAuth callback on fixed port
-let codexProxyServer = null;
-let codexProxyTimeout = null;
+function closeListener(session) {
+  session.server?.close();
+  session.server = null;
+  session.codeVerifier = null;
+}
 
-const CODEX_PROXY_TIMEOUT_MS = 300000; // 5 minutes
-const CODEX_PORT = CODEX_CONFIG.fixedPort;
+function release(session) {
+  if (sessions.get(session.state) !== session) return;
+  sessions.delete(session.state);
+  clearTimeout(session.timer);
+  closeListener(session);
+  session.controller.abort();
+}
 
-// Pending exchange sessions keyed by state — used by server-side exchange mode
-const pendingExchanges = new Map();
-
-/**
- * Register a pending exchange session for server-side mode.
- * Modal client calls this before opening popup.
- */
-export function registerCodexSession({ state, codeVerifier, redirectUri }) {
-  if (!state || !codeVerifier || !redirectUri) return false;
-  pendingExchanges.set(state, {
-    codeVerifier,
-    redirectUri,
-    status: "pending",
-    createdAt: Date.now(),
-  });
+export function cancelOAuthLogin(provider, state) {
+  const session = lookup(provider, state);
+  if (!session || session.status === "committing") return false;
+  release(session);
   return true;
 }
 
-/**
- * Read session status (modal polls this).
- */
-export function getCodexSessionStatus(state) {
-  return pendingExchanges.get(state) || null;
-}
-
-/**
- * Clear a session (called after modal consumes status).
- */
-export function clearCodexSession(state) {
-  pendingExchanges.delete(state);
-}
-
-function escapeHtml(str) {
-  return String(str)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
-function renderCodexResultPage(success, message) {
-  const color = success ? "#22c55e" : "#ef4444";
-  const icon = success ? "&#10003;" : "&#10007;";
-  const title = success ? "Authentication Successful" : "Authentication Failed";
-  const safeMessage = escapeHtml(message);
-  return `<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title} | Kitsune Router</title>
-<style>body{font-family:system-ui;display:flex;justify-content:center;align-items:center;min-height:100dvh;margin:0;background:#fffefa;color:#30241d}.c{text-align:center;margin:1rem;max-width:32rem;padding:2rem;background:#f1eee6}.i{color:${color};font-size:3rem}h1{margin:1rem 0}p{color:#685647;line-height:1.6}</style>
-</head><body><div class="c"><p>Kitsune Router</p><div class="i" aria-hidden="true">${icon}</div><h1>${title}</h1><p>${safeMessage}</p><p>Closing in <span id="cd">3</span>s...</p>
-<script>let n=3;const c=document.getElementById("cd");const t=setInterval(()=>{n--;c.textContent=n;if(n<=0){clearInterval(t);window.close();}},1000);</script>
-</div></body></html>`;
-}
-
-/**
- * Start Codex proxy on fixed port 1455.
- * Mode A (server-side): if any session was registered, proxy auto-exchanges + saves DB.
- * Mode B (channel fallback): if no session, proxy 302 redirects to app port for legacy channel-based flow.
- */
-export function startCodexProxy(appPort) {
-  return new Promise((resolve) => {
-    if (codexProxyServer) {
-      resolve({ success: true });
-      return;
-    }
-
-    const server = http.createServer(async (req, res) => {
-      const url = new URL(req.url, "http://localhost");
-
-      if (url.pathname !== "/callback" && url.pathname !== "/auth/callback") {
-        res.writeHead(404);
-        res.end("Not found");
-        return;
-      }
-
-      const code = url.searchParams.get("code");
-      const state = url.searchParams.get("state");
-      const errorParam = url.searchParams.get("error");
-      const session = state ? pendingExchanges.get(state) : null;
-
-      // Mode A: server-side exchange (session registered)
-      if (session) {
-        try {
-          if (errorParam) {
-            throw new Error(url.searchParams.get("error_description") || errorParam);
-          }
-          if (!code) throw new Error("No authorization code received");
-
-          // Lazy import to avoid circular deps
-          const { exchangeTokens } = await import("../providers.js");
-          const { createProviderConnection } = await import("@/models");
-
-          const tokenData = await exchangeTokens(
-            "codex",
-            code,
-            session.redirectUri,
-            session.codeVerifier,
-            state
-          );
-          const connection = await createProviderConnection({
-            provider: "codex",
-            authType: "oauth",
-            ...tokenData,
-            expiresAt: tokenData.expiresIn
-              ? new Date(Date.now() + tokenData.expiresIn * 1000).toISOString()
-              : null,
-            testStatus: "active",
-          });
-
-          session.status = "done";
-          session.connectionId = connection.id;
-          session.email = connection.email;
-
-          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-          res.end(renderCodexResultPage(true, "You can close this window."));
-        } catch (err) {
-          session.status = "error";
-          session.error = err.message;
-          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-          res.end(renderCodexResultPage(false, err.message));
-        } finally {
-          stopCodexProxy();
-        }
-        return;
-      }
-
-      // Mode B: legacy channel fallback — 302 redirect to app /callback
-      const redirectUrl = `http://localhost:${appPort}/callback${url.search}`;
-      res.writeHead(302, { Location: redirectUrl });
-      res.end();
-      stopCodexProxy();
-    });
-
-    server.listen(CODEX_PORT, "127.0.0.1", () => {
-      codexProxyServer = server;
-      codexProxyTimeout = setTimeout(() => stopCodexProxy(), CODEX_PROXY_TIMEOUT_MS);
-      resolve({ success: true });
-    });
-
-    server.on("error", (err) => {
-      if (err.code === "EADDRINUSE") {
-        resolve({ success: false, reason: "port_busy" });
-      } else {
-        resolve({ success: false, reason: err.message });
-      }
-    });
-  });
-}
-
-/**
- * Stop the Codex proxy server and cleanup
- */
-export function stopCodexProxy() {
-  if (codexProxyTimeout) {
-    clearTimeout(codexProxyTimeout);
-    codexProxyTimeout = null;
+export function readOAuthStatus(provider, state) {
+  const session = lookup(provider, state);
+  if (!session) return { status: "unknown" };
+  // Never serialize an internal session, even once the verifier has been cleared.
+  if (session.status === "done" || session.status === "error") {
+    // The response may be lost. Keep this non-secret receipt available until
+    // the owner acknowledges via stop-proxy, or until its bounded expiry.
+    return session.error ? { status: "error", error: session.error } : { status: "done" };
   }
-  if (codexProxyServer) {
-    codexProxyServer.close();
-    codexProxyServer = null;
+  return { status: "pending" };
+}
+
+async function receiveProxy(session, req, res) {
+  const { state, provider, redirectUri, codeVerifier } = session;
+  const target = new URL(redirectUri);
+  const input = receive(req, res, target.pathname, target.port);
+  if (!input) return;
+  try {
+    await finishOAuthLogin(provider, { state, callbackUrl: input, redirectUri, codeVerifier }, { proxy: true });
+    sendResult(res, 200, "Your account has been connected. You can close this window.");
+  } catch (error) {
+    const failure = oauthFailure(error);
+    sendResult(res, failure.status, failure.message);
   }
 }
 
-// ───────────────────────────────────────────────────────────────────────────
-// xAI fixed-port proxy on 127.0.0.1:56121
-// Same shape as the Codex proxy. Kept as a parallel implementation rather than
-// generalizing the Codex one to keep the codex hot-path byte-equivalent.
-// ───────────────────────────────────────────────────────────────────────────
-
-let xaiProxyServer = null;
-let xaiProxyTimeout = null;
-const XAI_PROXY_TIMEOUT_MS = 300000; // 5 minutes
-const XAI_PROXY_PORT = 56121;
-const xaiPendingExchanges = new Map();
-
-export function registerXaiSession({ state, codeVerifier, redirectUri }) {
-  if (!state || !codeVerifier || !redirectUri) return false;
-  xaiPendingExchanges.set(state, {
-    codeVerifier,
-    redirectUri,
-    status: "pending",
-    createdAt: Date.now(),
-  });
-  return true;
-}
-
-export function getXaiSessionStatus(state) {
-  return xaiPendingExchanges.get(state) || null;
-}
-
-export function clearXaiSession(state) {
-  xaiPendingExchanges.delete(state);
-}
-
-function renderXaiResultPage(success, message) {
-  return renderCodexResultPage(success, message);
-}
-
-/**
- * Start xAI proxy on fixed port 56121.
- * Mode A (server-side): if any session was registered, proxy auto-exchanges + saves DB.
- * Mode B (channel fallback): if no session, proxy 302 redirects to app port.
- */
-export function startXaiProxy(appPort) {
-  return new Promise((resolve) => {
-    if (xaiProxyServer) {
-      resolve({ success: true });
-      return;
+export async function beginOAuthLogin(provider, redirectUri, meta, signal, proxy = false) {
+  const profile = proxyProfiles.get(provider);
+  if (proxy && !profile) throw new OAuthInputError("Provider does not support a callback listener");
+  if (!proxy && !validRedirect(redirectUri)) throw new OAuthInputError("Invalid callback address");
+  if (sessions.size + starting >= MAX_LOGINS) throw new OAuthInputError("Too many sign-ins in progress. Try again later.", 429);
+  const session = { provider, status: "pending", controller: new AbortController() };
+  const cancelled = () => closeListener(session);
+  starting++;
+  try {
+    signal.throwIfAborted();
+    signal.addEventListener("abort", cancelled, { once: true });
+    if (proxy) {
+      const port = profile.port || (provider === "zed" ? ZED_HOSTED_CONFIG.defaultNativeAppPort : 0);
+      const handler = (req, res) => {
+        if (!session.state) return sendResult(res, 409, "No active login.");
+        return receiveProxy(session, req, res);
+      };
+      try {
+        session.server = await listen(port, handler);
+      } catch (error) {
+        if (error?.code !== "EADDRINUSE" || !port) throw error;
+        if (provider === "zed") session.server = await listen(0, handler);
+      }
+      signal.throwIfAborted();
+      const actualPort = session.server?.address().port || port;
+      redirectUri = `http://${profile.host || "127.0.0.1"}:${actualPort}${profile.path}`;
     }
-
-    const server = http.createServer(async (req, res) => {
-      const url = new URL(req.url, "http://localhost");
-      if (url.pathname !== "/callback" && url.pathname !== "/auth/callback") {
-        res.writeHead(404);
-        res.end("Not found");
-        return;
-      }
-
-      const code = url.searchParams.get("code");
-      const state = url.searchParams.get("state");
-      const errorParam = url.searchParams.get("error");
-      const session = state ? xaiPendingExchanges.get(state) : null;
-
-      // Mode A: server-side exchange
-      if (session) {
-        try {
-          if (errorParam) {
-            throw new Error(url.searchParams.get("error_description") || errorParam);
-          }
-          if (!code) throw new Error("No authorization code received");
-
-          const { exchangeTokens } = await import("../providers.js");
-          const { createProviderConnection } = await import("@/models");
-
-          const tokenData = await exchangeTokens(
-            "xai",
-            code,
-            session.redirectUri,
-            session.codeVerifier,
-            state
-          );
-          const connection = await createProviderConnection({
-            provider: "xai",
-            authType: "oauth",
-            ...tokenData,
-            expiresAt: tokenData.expiresIn
-              ? new Date(Date.now() + tokenData.expiresIn * 1000).toISOString()
-              : null,
-            testStatus: "active",
-          });
-
-          session.status = "done";
-          session.connectionId = connection.id;
-          session.email = connection.email;
-
-          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-          res.end(renderXaiResultPage(true, "You can close this window."));
-        } catch (err) {
-          session.status = "error";
-          session.error = err.message;
-          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-          res.end(renderXaiResultPage(false, err.message));
-        } finally {
-          stopXaiProxy();
-        }
-        return;
-      }
-
-      // Mode B: legacy fallback redirect
-      const redirectUrl = `http://localhost:${appPort}/callback${url.search}`;
-      res.writeHead(302, { Location: redirectUrl });
-      res.end();
-      stopXaiProxy();
+    if (provider === "zed") meta = { nativeAppPort: new URL(redirectUri).port };
+    const { generateAuthData } = await import("../providers.js");
+    signal.throwIfAborted();
+    const data = await generateAuthData(provider, redirectUri, meta);
+    signal.throwIfAborted();
+    if (!data.authUrl) throw new OAuthInputError("Provider does not support browser authorization");
+    if (!validProof(data.state) || sessions.has(data.state)) throw new OAuthInputError("Could not register this sign-in. Try again.", 409);
+    const ttl = profile?.timeout || OAUTH_TIMEOUT;
+    Object.assign(session, {
+      state: data.state, redirectUri, expires: Date.now() + ttl,
+      challenge: generateCodeChallenge(data.codeVerifier),
+      codeVerifier: session.server || (proxy && provider === "xai") ? data.codeVerifier : null,
+      systemId: data.systemId, gitlab: provider === "gitlab" ? meta : undefined,
+      timer: setTimeout(() => release(session), ttl),
     });
-
-    server.listen(XAI_PROXY_PORT, "127.0.0.1", () => {
-      xaiProxyServer = server;
-      xaiProxyTimeout = setTimeout(() => stopXaiProxy(), XAI_PROXY_TIMEOUT_MS);
-      resolve({ success: true });
-    });
-
-    server.on("error", (err) => {
-      if (err.code === "EADDRINUSE") {
-        resolve({ success: false, reason: "port_busy" });
-      } else {
-        resolve({ success: false, reason: err.message });
-      }
-    });
-  });
-}
-
-export function stopXaiProxy() {
-  if (xaiProxyTimeout) {
-    clearTimeout(xaiProxyTimeout);
-    xaiProxyTimeout = null;
-  }
-  if (xaiProxyServer) {
-    xaiProxyServer.close();
-    xaiProxyServer = null;
+    session.timer.unref?.();
+    sessions.set(session.state, session);
+    return { ...data, serverSide: !!session.server };
+  } catch (error) {
+    closeListener(session);
+    throw error;
+  } finally {
+    starting--;
+    signal.removeEventListener("abort", cancelled);
   }
 }
 
-// ───────────────────────────────────────────────────────────────────────────
-// Trae dynamic-port proxy. Singleton session (one connect at a time per provider).
-// Callback path = /callback with params refreshToken + loginHost.
-// ───────────────────────────────────────────────────────────────────────────
-
-let traeProxyServer = null;
-let traeProxyTimeout = null;
-let traeProxyPort = null;
-let traeSession = null;
-
-export function registerTraeSession({ state }) {
-  if (!state) return false;
-  traeSession = { state, status: "pending", createdAt: Date.now() };
-  return true;
-}
-export function getTraeSessionStatus(state) {
-  if (!traeSession) return null;
-  if (state && traeSession.state !== state) return null;
-  return traeSession;
-}
-export function clearTraeSession(state) {
-  if (!state || (traeSession && traeSession.state === state)) traeSession = null;
-}
-
-export function startTraeProxy() {
-  return new Promise((resolve) => {
-    if (traeProxyServer) {
-      resolve({ success: true, port: traeProxyPort, callbackUrl: `http://127.0.0.1:${traeProxyPort}${TRAE_CONFIG.callbackPath}` });
-      return;
+export async function saveOAuthCredentials(provider, tokens, signal) {
+  if (!validProof(tokens?.accessToken) || (tokens.refreshToken != null && !validProof(tokens.refreshToken)) ||
+      (tokens.email != null && typeof tokens.email !== "string") || (tokens.displayName != null && typeof tokens.displayName !== "string")) {
+    throw new OAuthInputError("Sign-in returned invalid credentials. No account was saved.", 502);
+  }
+  let expiresAt = null;
+  if (tokens.expiresIn != null) {
+    const seconds = typeof tokens.expiresIn === "string" && /^\d+$/.test(tokens.expiresIn) ? Number(tokens.expiresIn) : tokens.expiresIn;
+    if (!Number.isFinite(seconds) || seconds <= 0 || Date.now() + seconds * 1000 > 8.64e15) {
+      throw new OAuthInputError("Sign-in returned an invalid expiration. No account was saved.", 502);
     }
-    const server = http.createServer(async (req, res) => {
-      const url = new URL(req.url, "http://localhost");
-      if (url.pathname !== TRAE_CONFIG.callbackPath && url.pathname !== "/auth/callback") {
-        res.writeHead(404);
-        res.end("Not found");
-        return;
-      }
-      const session = traeSession;
-      if (!session) {
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-        res.end(renderCodexResultPage(false, "No active Trae login session"));
-        return;
-      }
-      // Anti-CSRF: reject cross-origin fetches (legit redirects send no Origin),
-      // and reject state mismatch when state is present.
-      if (!isLoopbackOrigin(req.headers.origin)) {
-        res.writeHead(403, { "Content-Type": "text/html; charset=utf-8" });
-        res.end(renderCodexResultPage(false, "Cross-origin callback rejected"));
-        return;
-      }
-      const cbState = url.searchParams.get("state");
-      if (cbState && session.state && cbState !== session.state) {
-        session.status = "error";
-        session.error = "Trae callback state mismatch";
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-        res.end(renderCodexResultPage(false, session.error));
-        stopTraeProxy();
-        return;
-      }
-      // Pass the raw callback query to exchangeTokens → parseTraeCallback
-      const rawCallback = `${url.pathname}?${url.searchParams.toString()}`;
-      try {
-        const { exchangeTokens } = await import("../providers.js");
-        const { createProviderConnection } = await import("@/models");
-        const tokenData = await exchangeTokens("trae", rawCallback);
-        const connection = await createProviderConnection({
-          provider: "trae",
-          authType: "oauth",
-          ...tokenData,
-          expiresAt: tokenData.expiresIn
-            ? new Date(Date.now() + tokenData.expiresIn * 1000).toISOString()
-            : null,
-          testStatus: "active",
-        });
-        session.status = "done";
-        session.connectionId = connection.id;
-        session.email = connection.email;
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-        res.end(renderCodexResultPage(true, "You can close this window."));
-      } catch (err) {
-        session.status = "error";
-        session.error = err.message;
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-        res.end(renderCodexResultPage(false, err.message));
-      } finally {
-        stopTraeProxy();
-      }
-    });
-    server.listen(0, "127.0.0.1", () => {
-      traeProxyServer = server;
-      traeProxyPort = server.address().port;
-      traeProxyTimeout = setTimeout(() => stopTraeProxy(), TRAE_CONFIG.oauthTimeoutMs);
-      resolve({ success: true, port: traeProxyPort, callbackUrl: `http://127.0.0.1:${traeProxyPort}${TRAE_CONFIG.callbackPath}` });
-    });
-    server.on("error", (err) => resolve({ success: false, reason: err.message }));
+    expiresAt = new Date(Date.now() + seconds * 1000).toISOString();
+  }
+  const { createProviderConnection } = await import("@/models");
+  signal.throwIfAborted();
+  const connection = await createProviderConnection({
+    ...tokens, provider, authType: provider === "windsurf" ? "api_key" : "oauth", expiresAt, testStatus: "active",
+    // A provider can omit a refresh proof on a repeat grant. Do not merge
+    // undefined/null over a previously working rotating credential.
+    ...(!tokens.refreshToken && ["codex", "claude", "xai", "antigravity", "gemini-cli"].includes(provider) ? { allowOverwrite: false } : {}),
   });
+  return { id: connection.id, provider: connection.provider };
 }
 
-export function stopTraeProxy() {
-  if (traeProxyTimeout) { clearTimeout(traeProxyTimeout); traeProxyTimeout = null; }
-  if (traeProxyServer) { traeProxyServer.close(); traeProxyServer = null; }
-  traeProxyPort = null;
-}
-
-// ───────────────────────────────────────────────────────────────────────────
-// Windsurf dynamic-port proxy. Singleton session.
-// Callback path = /windsurf-auth-callback with params access_token (firebase JWT) + state.
-// ───────────────────────────────────────────────────────────────────────────
-
-let windsurfProxyServer = null;
-let windsurfProxyTimeout = null;
-let windsurfProxyPort = null;
-let windsurfSession = null;
-
-export function registerWindsurfSession({ state }) {
-  if (!state) return false;
-  windsurfSession = { state, status: "pending", createdAt: Date.now() };
-  return true;
-}
-export function getWindsurfSessionStatus(state) {
-  if (!windsurfSession) return null;
-  if (state && windsurfSession.state !== state) return null;
-  return windsurfSession;
-}
-export function clearWindsurfSession(state) {
-  if (!state || (windsurfSession && windsurfSession.state === state)) windsurfSession = null;
-}
-
-export function startWindsurfProxy() {
-  return new Promise((resolve) => {
-    if (windsurfProxyServer) {
-      resolve({ success: true, port: windsurfProxyPort, callbackUrl: `http://127.0.0.1:${windsurfProxyPort}${WINDSURF_CONFIG.callbackPath}` });
-      return;
+export async function finishOAuthLogin(provider, body, { signal, proxy = false, manualCode = false, local = false } = {}) {
+  const { state, redirectUri, callbackUrl, meta } = body;
+  const session = lookup(provider, state);
+  if (!session) throw notPending();
+  if (session.status !== "pending") throw new OAuthInputError("A callback was already received for this login.", 409, "callback_claimed");
+  const verifier = manualCode ? session.codeVerifier : body.codeVerifier;
+  if (!validProof(verifier) || generateCodeChallenge(verifier) !== session.challenge ||
+      (!manualCode && redirectUri !== session.redirectUri) || (body.systemId != null && body.systemId !== session.systemId)) throw invalidCallback();
+  if (manualCode && (body.codeVerifier !== undefined || body.redirectUri !== undefined || body.meta !== undefined)) throw invalidCallback();
+  if (provider === "gitlab" && (meta?.baseUrl !== session.gitlab.baseUrl || meta?.clientId !== session.gitlab.clientId)) throw invalidCallback();
+  let code = body.code;
+  if (callbackUrl !== undefined && code !== undefined) throw invalidCallback();
+  try {
+    if (callbackUrl !== undefined) code = parseOAuthCallback(callbackUrl, session);
+    else if (["zed", "trae", "windsurf"].includes(provider) || (typeof code === "string" && /^(?:https?:\/\/|\?|(?:code|token|state|error)=)/i.test(code))) {
+      code = parseOAuthCallback(code, session);
     }
-    const server = http.createServer(async (req, res) => {
-      const url = new URL(req.url, "http://localhost");
-      if (url.pathname !== WINDSURF_CONFIG.callbackPath) {
-        res.writeHead(404);
-        res.end("Not found");
-        return;
-      }
-      const session = windsurfSession;
-      if (!session) {
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-        res.end(renderCodexResultPage(false, "No active Windsurf login session"));
-        return;
-      }
-      // Anti-CSRF: reject cross-origin fetches, and require state present + matching.
-      if (!isLoopbackOrigin(req.headers.origin)) {
-        res.writeHead(403, { "Content-Type": "text/html; charset=utf-8" });
-        res.end(renderCodexResultPage(false, "Cross-origin callback rejected"));
-        return;
-      }
-      const cbState = url.searchParams.get("state");
-      if (!cbState || !session.state || cbState !== session.state) {
-        session.status = "error";
-        session.error = "Windsurf callback state mismatch";
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-        res.end(renderCodexResultPage(false, session.error));
-        stopWindsurfProxy();
-        return;
-      }
-      const rawCallback = `${url.pathname}?${url.searchParams.toString()}`;
-      try {
-        const { exchangeTokens } = await import("../providers.js");
-        const { createProviderConnection } = await import("@/models");
-        const tokenData = await exchangeTokens("windsurf", rawCallback, null, null, session.state);
-        const connection = await createProviderConnection({
-          provider: "windsurf",
-          authType: "api_key",
-          ...tokenData,
-          testStatus: "active",
-        });
-        session.status = "done";
-        session.connectionId = connection.id;
-        session.email = connection.email;
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-        res.end(renderCodexResultPage(true, "You can close this window."));
-      } catch (err) {
-        session.status = "error";
-        session.error = err.message;
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-        res.end(renderCodexResultPage(false, err.message));
-      } finally {
-        stopWindsurfProxy();
-      }
-    });
-    server.listen(0, "127.0.0.1", () => {
-      windsurfProxyServer = server;
-      windsurfProxyPort = server.address().port;
-      windsurfProxyTimeout = setTimeout(() => stopWindsurfProxy(), WINDSURF_CONFIG.oauthTimeoutMs);
-      resolve({ success: true, port: windsurfProxyPort, callbackUrl: `http://127.0.0.1:${windsurfProxyPort}${WINDSURF_CONFIG.callbackPath}` });
-    });
-    server.on("error", (err) => resolve({ success: false, reason: err.message }));
-  });
-}
-
-export function stopWindsurfProxy() {
-  if (windsurfProxyTimeout) { clearTimeout(windsurfProxyTimeout); windsurfProxyTimeout = null; }
-  if (windsurfProxyServer) { windsurfProxyServer.close(); windsurfProxyServer = null; }
-  windsurfProxyPort = null;
-}
-
-// ───────────────────────────────────────────────────────────────────────────
-// Zed RSA native-app proxy. Singleton session.
-// Callback: GET http://127.0.0.1:<port>/?user_id=...&access_token=<RSA-encrypted>
-// The proxy decrypts the access token using the private key stored in session.codeVerifier.
-// ───────────────────────────────────────────────────────────────────────────
-
-let zedProxyServer = null;
-let zedProxyTimeout = null;
-let zedProxyPort = null;
-let zedSession = null;
-
-export function registerZedSession({ state, codeVerifier }) {
-  if (!state || !codeVerifier) return false;
-  zedSession = { state, codeVerifier, status: "pending", createdAt: Date.now() };
-  return true;
-}
-export function getZedSessionStatus(state) {
-  if (!zedSession) return null;
-  if (state && zedSession.state !== state) return null;
-  return zedSession;
-}
-export function clearZedSession(state) {
-  if (!state || (zedSession && zedSession.state === state)) zedSession = null;
-}
-
-export function startZedProxy(preferredPort = 0) {
-  return new Promise((resolve) => {
-    if (zedProxyServer) {
-      resolve({ success: true, port: zedProxyPort, callbackUrl: `http://127.0.0.1:${zedProxyPort}/` });
-      return;
+    if (!validProof(code) || (provider === "claude" && code.includes("#") && code.slice(code.indexOf("#") + 1) !== state) ||
+        (manualCode && /[?&]|:\/\/|code=/.test(code))) throw invalidCallback();
+  } catch (error) {
+    if (error?.code === "access_denied") {
+      session.status = "error";
+      session.error = error.message;
+      closeListener(session);
+      if (!proxy) release(session);
     }
-    const server = http.createServer(async (req, res) => {
-      const url = new URL(req.url, "http://localhost");
-      // Log path + redacted params (access_token is the RSA-encrypted credential).
-      const redacted = Object.fromEntries(url.searchParams);
-      for (const k of ["access_token", "user_id", "code_verifier", "state"]) {
-        if (redacted[k]) redacted[k] = "<redacted>";
-      }
-      console.log("[Zed proxy]", req.method, url.pathname, JSON.stringify(redacted));
-      if (url.pathname !== "/" && url.pathname !== "/callback") {
-        res.writeHead(404);
-        res.end("Not found");
-        return;
-      }
-      const session = zedSession;
-      if (!session) {
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-        res.end(renderCodexResultPage(false, "No active Zed login session"));
-        return;
-      }
-      // Anti-CSRF: Zed tokens are RSA-encrypted to our keypair so they can't be
-      // forged cross-site, but still reject cross-origin fetches for defense-in-depth.
-      if (!isLoopbackOrigin(req.headers.origin)) {
-        res.writeHead(403, { "Content-Type": "text/html; charset=utf-8" });
-        res.end(renderCodexResultPage(false, "Cross-origin callback rejected"));
-        return;
-      }
-      // Pass raw callback path+query to exchangeTokens → parseZedCallbackPayload.
-      // codeVerifier carries the encoded RSA private key for decryption.
-      const rawCallback = url.search ? `${url.pathname}?${url.searchParams.toString()}` : url.pathname;
-      try {
-        const { exchangeTokens } = await import("../providers.js");
-        const { createProviderConnection } = await import("@/models");
-        const tokenData = await exchangeTokens("zed", rawCallback, null, session.codeVerifier, session.state);
-        const connection = await createProviderConnection({
-          provider: "zed",
-          authType: "oauth",
-          ...tokenData,
-          testStatus: "active",
-        });
-        session.status = "done";
-        session.connectionId = connection.id;
-        session.email = connection.email;
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-        res.end(renderCodexResultPage(true, "You can close this window."));
-      } catch (err) {
-        session.status = "error";
-        session.error = err.message;
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-        res.end(renderCodexResultPage(false, err.message));
-      } finally {
-        stopZedProxy();
-      }
-    });
-    const tryPort = Number(preferredPort) || 0;
-    server.on("error", (err) => {
-      // If the preferred port (e.g. 58443) is busy, fall back to a random port.
-      if (err.code === "EADDRINUSE" && tryPort !== 0) {
-        console.log(`[Zed proxy] port ${tryPort} busy, falling back to random`);
-        server.listen(0, "127.0.0.1", () => {
-          zedProxyServer = server;
-          zedProxyPort = server.address().port;
-          zedProxyTimeout = setTimeout(() => stopZedProxy(), ZED_HOSTED_CONFIG.oauthTimeoutMs);
-          console.log(`[Zed proxy] listening on random port ${zedProxyPort}`);
-          resolve({ success: true, port: zedProxyPort, callbackUrl: `http://127.0.0.1:${zedProxyPort}/` });
-        });
-      } else {
-        console.log(`[Zed proxy] listen error: ${err.message}`);
-        resolve({ success: false, reason: err.message });
-      }
-    });
-    server.listen(tryPort, "127.0.0.1", () => {
-      zedProxyServer = server;
-      zedProxyPort = server.address().port;
-      zedProxyTimeout = setTimeout(() => { console.log("[Zed proxy] timeout, stopping"); stopZedProxy(); }, ZED_HOSTED_CONFIG.oauthTimeoutMs);
-      console.log(`[Zed proxy] listening on port ${zedProxyPort}`);
-      resolve({ success: true, port: zedProxyPort, callbackUrl: `http://127.0.0.1:${zedProxyPort}/` });
-    });
-  });
-}
-
-export function stopZedProxy() {
-  console.log(`[Zed proxy] stopping (port ${zedProxyPort || "-"})`);
-  if (zedProxyTimeout) { clearTimeout(zedProxyTimeout); zedProxyTimeout = null; }
-  if (zedProxyServer) { zedProxyServer.close(); zedProxyServer = null; }
-  zedProxyPort = null;
+    throw error;
+  }
+  // Claim synchronously, before loading a provider or touching the network.
+  session.status = "exchanging";
+  const ownedSignal = signal ? AbortSignal.any([signal, session.controller.signal]) : session.controller.signal;
+  try {
+    const { exchangeTokens } = await import("../providers.js");
+    ownedSignal.throwIfAborted();
+    const tokens = await exchangeTokens(provider, code, session.redirectUri, verifier, state, meta,
+      { signal: ownedSignal, systemId: session.systemId, local });
+    ownedSignal.throwIfAborted();
+    if (lookup(provider, state) !== session) throw notPending();
+    session.status = "committing";
+    const connection = await saveOAuthCredentials(provider, tokens, ownedSignal);
+    session.status = "done";
+    return connection;
+  } catch (error) {
+    const failure = oauthFailure(error);
+    session.status = "error";
+    session.error = failure.message;
+    throw failure;
+  } finally {
+    closeListener(session);
+    if (!proxy) release(session);
+  }
 }

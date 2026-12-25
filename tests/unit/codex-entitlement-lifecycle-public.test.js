@@ -183,6 +183,11 @@ beforeEach(async () => {
           return;
         }
         response.write(frame("response.created", { response: { ...completion, status: "in_progress", output: [], usage: null } }));
+        if (fixture.stream.preAdmission) {
+          response.end(frame("response.in_progress", { response: { id: completion.id, status: "in_progress", output: [] } })
+            + frame("error", { error: fixture.stream.preAdmission }));
+          return;
+        }
         if (fixture.stream.error) {
           response.end(frame("response.failed", { response: { id: completion.id, status: "failed", error: fixture.stream.error } }));
           return;
@@ -244,6 +249,83 @@ describe("Codex routing limits on loopback", () => {
     expect(fixture.usageAccounts).toEqual(["account-a", "account-a"]);
     expect(fixture.requests.map(row => row.token)).toEqual([A_OLD]);
     expectNoAccountWrites();
+  });
+
+  it("routes only the winning response after an explicit empty-handshake credit rejection", async () => {
+    fixture.denied.clear();
+    fixture.stream = { token: A_OLD, preAdmission: { type: "insufficient_quota", code: "credit_balance_exhausted" } };
+    const result = await call();
+    expect(result.status).toBe(200);
+    expect(result.body.choices[0].message.content).toBe("ok");
+    expect(fixture.requests.map(row => row.token)).toEqual([A_OLD, B]);
+    expect(errorSpy).toHaveBeenCalledOnce();
+    errorSpy.mockClear();
+  });
+
+  it("learns the same account-scoped entitlement from an unbound SSE denial as from HTTP 400", async () => {
+    fixture.denied.clear();
+    fixture.stream = { token: A_OLD, preAdmission: denial(ASTRA).error };
+    expect((await call()).status).toBe(200);
+    expect((await call()).status).toBe(200);
+    expect(fixture.requests.map(row => row.token)).toEqual([A_OLD, B, B]);
+    expectNoAccountWrites();
+  });
+
+  it("persists only the typed account ban without retrying the prompt on a sibling", async () => {
+    fixture.denied.clear();
+    fixture.stream = { token: A_OLD, preAdmission: { code: "workspace_deactivated", message: "private-internal-note" } };
+    const result = await call();
+    expect(result.status).toBe(403);
+    expect(result.headers.get("x-should-retry")).toBe("false");
+    expect(result.body.error.code).toBe("upstream_account_restricted");
+    expect(JSON.stringify(result.body)).not.toMatch(/private|workspace_deactivated/);
+    expect(fixture.requests.map(row => row.token)).toEqual([A_OLD]);
+    expect(await db.getProviderConnectionById("account-a")).toMatchObject({
+      isActive: false, testStatus: "restricted", providerAccessFailure: "account_deactivated",
+    });
+    expect((await db.getProviderConnectionById("account-b")).isActive).toBe(true);
+  });
+
+  it("rejects an official-client restriction without retry, rotation or a lasting account ban", async () => {
+    fixture.denied.clear();
+    fixture.stream = { token: A_OLD, preAdmission: {
+      type: "forbidden_error", message: "This account only allows Codex official clients", providerAccessFailure: "account_suspended",
+    } };
+    const result = await call();
+    expect(result.status).toBe(403);
+    expect(result.body.error.code).toBe("upstream_request_blocked");
+    expect(result.headers.get("x-should-retry")).toBe("false");
+    expect(fixture.requests.map(row => row.token)).toEqual([A_OLD]);
+    expectNoAccountWrites();
+  });
+
+  it("keeps an explicit quota veto terminal on the HTTP route even with a healthy sibling", async () => {
+    fixture.denied.clear();
+    fixture.stream = { token: A_OLD, preAdmission: {
+      type: "usage_limit_reached", retryable: false, headers: { "retry-after": "36000" },
+    } };
+    const result = await call();
+    expect(result.status).toBe(429);
+    expect(result.headers.get("x-should-retry")).toBe("false");
+    expect(result.headers.get("retry-after")).toBeNull();
+    expect(result.body.error.code).toBe("usage_limit_reached");
+    expect(fixture.requests.map(row => row.token)).toEqual([A_OLD]);
+    expectNoAccountWrites();
+  });
+
+  it("preserves a nested sharing-quota code and reset through admission and cross-model locks", async () => {
+    fixture.denied.clear();
+    fixture.stream = { token: A_OLD, preAdmission: {
+      type: "invalid_request_error", code: "subscription_sharing_usage_limit_exceeded",
+      headers: { "retry-after-ms": "121000" }, resets_in_seconds: 30,
+    } };
+    expect((await call()).status).toBe(200);
+    const account = await db.getProviderConnectionById("account-a");
+    expect(Date.parse(account[MODEL_LOCK_ALL]) - Date.now()).toBeGreaterThan(115_000);
+    expect((await call(LUNA)).status).toBe(200);
+    expect(fixture.requests.map(row => row.token)).toEqual([A_OLD, B, B]);
+    expect(errorSpy).toHaveBeenCalledOnce();
+    errorSpy.mockClear();
   });
 
   it.each(["overloaded", "httpBusy"])("does not replay a Codex pre-admission %s through the outer 5xx loop", async failure => {

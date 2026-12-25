@@ -400,8 +400,8 @@ function decryptPassword(stored) {
     // Only a well-formed, unversioned legacy value may try historical keys.
     // A working machine ID may have become available since a fallback write.
     try {
-      const { machineIdSync } = require("node-machine-id");
-      const key = crypto.createHash("sha256").update(machineIdSync() + ENCRYPT_SALT).digest();
+      const { readSystemMachineId } = require("../../cli/hooks/installationIdentity.js");
+      const key = crypto.createHash("sha256").update(readSystemMachineId() + ENCRYPT_SALT).digest();
       return decryptWithPasswordKey(envelope, key);
     } catch { /* Try the historical fixed-salt key for this legacy read only. */ }
     return decryptWithPasswordKey(envelope, crypto.createHash("sha256").update(ENCRYPT_SALT).digest());

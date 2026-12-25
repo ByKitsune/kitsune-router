@@ -73,6 +73,15 @@ describe("Codex image usage persistence (#4643)", () => {
     mocks.clearAccountError.mockResolvedValue(undefined);
   });
 
+  it("does not submit a diagnostic image to an account other than the one selected", async () => {
+    const response = await handleImageGeneration(new Request("http://localhost/v1/images/generations", {
+      method: "POST", body: JSON.stringify({ model: "cx/gpt-5.6-sol-image", prompt: "fixture" }),
+    }), { requiredConnectionId: "connection-b" });
+    expect(response.status).toBe(409);
+    expect(mocks.handleImageGenerationCore).not.toHaveBeenCalled();
+    expect(mocks.enqueueRequestUsage).not.toHaveBeenCalled();
+  });
+
   it("persists exact provider-reported input/output tokens", async () => {
     mocks.handleImageGenerationCore.mockImplementation(async ({ onUsage, onRequestSuccess }) => {
       await onUsage?.({
@@ -129,6 +138,19 @@ describe("Codex image usage persistence (#4643)", () => {
       model: "gpt-5.6-sol-image", connectionId: "connection-a",
     });
     expect(mocks.enqueueRequestUsage.mock.calls[0][0].tokens).not.toHaveProperty("prompt_tokens");
+  });
+
+  it("keeps an aggregate-only receipt instead of replacing it at the success callback", async () => {
+    mocks.handleImageGenerationCore.mockImplementation(async ({ onUsage, onRequestSuccess }) => {
+      await onUsage({ total_tokens: 42, token_counts_partial: true });
+      await onRequestSuccess();
+      return { success: true, response: Response.json({ data: [{ b64_json: "image" }] }) };
+    });
+    await handleImageGeneration(new Request("http://localhost/v1/images/generations", {
+      method: "POST", body: JSON.stringify({ model: "cx/gpt-5.6-sol-image", prompt: "fixture" }),
+    }));
+    expect(mocks.enqueueRequestUsage).toHaveBeenCalledOnce();
+    expect(mocks.enqueueRequestUsage.mock.calls[0][0].tokens).toEqual({ total_tokens: 42, token_counts_partial: true });
   });
 
   it("ignores a usage payload without exact integer counts", async () => {

@@ -13,6 +13,7 @@ import {
   isLegacyThoughtSignature,
   isValidBase64,
   splitToolCallId,
+  validateGoogleThoughtSignatures,
   validateThoughtSignature,
 } from "../../open-sse/translator/concerns/thoughtSignature.js";
 import { GOOGLE_MIGRATED_HISTORY_MARKER } from "../../open-sse/config/thoughtSignatures.js";
@@ -34,6 +35,13 @@ describe("Google retired-signature byte quarantine", () => {
     expect(() => splitToolCallId(id, null, { strict: true })).toThrowError(expect.objectContaining({ code: "invalid_thought_signature" }));
     expect(splitToolCallId(id).thoughtSignature).toBe("");
     expect(splitToolCallId("synthetic-call", new Map([["synthetic-call", signature]])).thoughtSignature).toBe("");
+  });
+
+  it.each([padded, unpadded])("rejects quarantined bytes supplied only in nested metadata: %s", value => {
+    const contents = [{ role: "MODEL", parts: [{ functionCall: { name: "lookup", args: {} },
+      thoughtSignature: null, extraContent: { google: { thought_signature: value } } }] }];
+    expect(() => validateGoogleThoughtSignatures(contents, "gemini-3-pro"))
+      .toThrowError(expect.objectContaining({ code: "invalid_thought_signature" }));
   });
 
   it("preserves other synthetic opaque values exactly, including permitted padding", () => {

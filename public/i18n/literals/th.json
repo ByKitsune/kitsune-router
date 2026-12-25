@@ -193,7 +193,7 @@
   "Checking OpenCode CLI...": "กำลังตรวจสอบ OpenCode CLI...",
   "Checking jcode CLI...": "กำลังตรวจสอบ jcode CLI...",
   "Checking...": "กำลังตรวจสอบ...",
-  "Choose API Provider → Ollama": "เลือก API Provider → Ollama",
+  "Choose API Provider → OpenAI Compatible": "เลือก API Provider → OpenAI Compatible",
   "Choose how to authenticate with GitLab Duo:": "เลือกวิธียืนยันตัวตนกับ GitLab Duo:",
   "Choose your authentication method:": "เลือกวิธียืนยันตัวตน:",
   "Claude": "Claude",

@@ -33,13 +33,10 @@ describe("openaiToClaudeRequest", () => {
       expect(choiceOf({ type: "none" })).toEqual({ type: "none" });
     });
 
-    it("never leaks an invalid type (falls back to auto)", () => {
-      // Malformed forced choice with no tool name, and unknown types, must not
-      // pass an invalid `type` through to Claude.
-      expect(choiceOf({ type: "function", function: {} })).toEqual({ type: "auto" });
-      expect(choiceOf({ type: "function" })).toEqual({ type: "auto" });
-      expect(choiceOf({ type: "bogus" })).toEqual({ type: "auto" });
-    });
+    it.each([{ type: "function", function: {} }, { type: "function" }, { type: "bogus" }])(
+      "rejects an invalid tool restriction without enabling auto: %j", choice => {
+        expect(() => choiceOf(choice)).toThrow(expect.objectContaining({ code: "unsupported_parameter", param: "tool_choice" }));
+      });
 
     it("omits tool_choice entirely when the request has none", () => {
       const result = openaiToClaudeRequest("claude-sonnet-4.5", baseBody, false);

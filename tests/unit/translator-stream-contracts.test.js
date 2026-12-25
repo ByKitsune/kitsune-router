@@ -255,6 +255,9 @@ function clientBody(source, names = CALLS.map(call => call.name), prompt = "Run 
   return { messages: [{ role: "user", content: prompt }], tools: names.map(name => ({ type: "function", function: { name, parameters: schema } })) };
 }
 async function dispatch(provider, model, source, body = clientBody(source), stream = true, credentials = { apiKey: "offline-stream-contract" }) {
+  if (provider === "openai-compatible-chat-stream-contract") {
+    credentials = { ...credentials, providerSpecificData: { baseUrl: `${socket.origin}/v1` } };
+  }
   return handleChatCore({
     body: { model, stream, ...body }, modelInfo: { provider, model }, sourceFormatOverride: source,
     credentials, connectionId: `stream-contract-${provider}`, log,
@@ -309,7 +312,7 @@ describe("real same-format stream consumer wiring", () => {
 
   it.each([
     ["compressed", [LONG_A, "lookup_many"], [SHORT_A, "lookup_many"], { apiKey: "offline-claude-fixture" }],
-    ["cloaked", ["lookup", "lookup_many"], ["lookup_ide", "lookup_many_ide"], { accessToken: "sk-ant-oat-offline-fixture" }],
+    ["OAuth", [LONG_A, "mcp_lookup"], [SHORT_A, "mcp_lookup"], { accessToken: "sk-ant-oat-offline-fixture" }],
   ])("restores %s complete native Claude names without changing fields or injecting Chat terminators", async (_kind, names, upstreamNames, credentials) => {
     const upstream = CALLS.map((call, index) => ({ ...call, name: upstreamNames[index] }));
     const expected = CALLS.map((call, index) => ({ ...call, name: names[index] }));
@@ -1140,8 +1143,8 @@ describe("signed image occurrences and exact native tool names", () => {
     else expect((await result.response.json()).content[0]).toMatchObject({ type: "tool_use", id: call.id, name: "lookup_ide", input: JSON.parse(ARGS_A) });
   });
 
-  it.each([true, false])("restores a legitimately suffixed original exactly once after OAuth cloaking with stream=%s", async stream => {
-    const upstream = { ...CALLS[0], name: "lookup_ide_ide" };
+  it.each([true, false])("never appends another suffix to a caller's OAuth tool with stream=%s", async stream => {
+    const upstream = { ...CALLS[0], name: "lookup_ide" };
     socket.reply = stream ? { sse: true, body: claudeWire([upstream]) } : { body: {
       id: "msg_mapped_suffix", type: "message", role: "assistant", model: "wire-model",
       content: [{ type: "tool_use", id: upstream.id, name: upstream.name, input: JSON.parse(upstream.arguments) }],
@@ -1151,7 +1154,7 @@ describe("signed image occurrences and exact native tool names", () => {
     expect(result.success).toBe(true);
     if (stream) assertMessages(await result.response.text(), [{ ...CALLS[0], name: "lookup_ide" }]);
     else expect((await result.response.json()).content[0].name).toBe("lookup_ide");
-    expect(socket.requests[0].body.tools[0].name).toBe("lookup_ide_ide");
+    expect(socket.requests[0].body.tools[0].name).toBe("lookup_ide");
   });
 
   it("does not remove a legitimate proxy_ prefix during Chat to Messages translation", async () => {

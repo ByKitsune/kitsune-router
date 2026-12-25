@@ -1,12 +1,12 @@
 import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { buildCreateTableSql, TABLES } from "@/lib/db/schema.js";
-import { getKeyUsage, getKeyUsageSummary, getUsageStats } from "@/lib/db/repos/usageRepo.js";
+import { getChartData, getKeyUsage, getKeyUsageSummary, getUsageStats } from "@/lib/db/repos/usageRepo.js";
 
 vi.mock("@/lib/db/driver.js", () => ({ getAdapter: async () => adapter }));
 
-const benchmark = process.env.KITSUNE_BENCH_USAGE_KEYS === "1";
-const n = benchmark ? 100000 : 8192;
+const benchmark = process.env.KITSUNE_BENCH_USAGE_KEYS;
+const n = benchmark === "1" ? 100000 : 8192;
 const db = new Database(":memory:");
 const historyReads = [];
 function read(method, sql, params = []) {
@@ -72,12 +72,22 @@ it("computes the three Endpoint windows in one indexed query for the whole pool 
     expect(historyReads).toHaveLength(1);
     const [{ sql, params }] = historyReads;
     const plan = db.query("EXPLAIN QUERY PLAN " + sql).all(...params).map(result => result.detail);
-    expect(plan.some(detail => /SEARCH h USING INDEX idx_uh_keyid_ts .*apiKeyId=/.test(detail))).toBe(true);
+    expect(plan.some(detail => /SEARCH usageHistory USING INDEX idx_uh_keyid_ts .*apiKeyId=/.test(detail))).toBe(true);
   }
 });
 
-it.runIf(benchmark)("measures repeated single-key reports on the same retained history", async () => {
-  for (const [name, report] of Object.entries({ summary: getKeyUsage, stats: getUsageStats })) {
+it("seeks each chart bucket in the selected key's time range", async () => {
+  historyReads.length = 0;
+  const chart = await getChartData("60d", "id-0");
+  expect(chart.reduce((sum, bucket) => sum + bucket.tokens, 0)).toBe(Math.floor(n / 128) * 15);
+  expect(historyReads).toHaveLength(1);
+  const [{ sql, params }] = historyReads;
+  const plan = db.query("EXPLAIN QUERY PLAN " + sql).all(...params).map(row => row.detail).join("\n");
+  expect(plan).toMatch(/SEARCH usageHistory USING INDEX idx_uh_keyid_ts \(apiKeyId=\? AND timestamp>\? AND timestamp<\?\)/);
+});
+
+it.runIf(benchmark === "1" || benchmark === "sample")("measures repeated single-key reports on the same retained history", async () => {
+  for (const [name, report] of Object.entries({ summary: getKeyUsage, stats: getUsageStats, chart: getChartData })) {
     const durations = [];
     for (let i = 0; i < 21; i++) {
       const start = performance.now();

@@ -1,11 +1,14 @@
-"use server";
-
 import { NextResponse } from "next/server";
 import fs from "fs/promises";
 import path from "path";
 import os from "os";
 import crypto from "crypto";
-import { DEFAULT_PLUGINS, LOCAL_STDIO_PLUGINS, buildManagedMcpServers } from "@/shared/constants/coworkPlugins";
+import { DEFAULT_PLUGINS, LOCAL_STDIO_PLUGINS } from "@/shared/constants/coworkPlugins";
+import { normalizeProviderNodeBaseUrl, normalizeV1BaseUrl, PROVIDER_NODE_URL_ERROR } from "open-sse/utils/providerNodeUrl.js";
+import { CliConfigError, configError, isRecord, readConfigFile, readSettingsRequest, serializeConfig, writeConfigFiles } from "@/lib/cliTools/configFiles.js";
+import { editJsonConfig, parseJsonConfig } from "@/lib/cliTools/jsonConfig.js";
+import { defaultGatewayKey, selectedKey, usableKey } from "@/lib/cliTools/gatewayKey.js";
+import { isTrustedGatewayEndpoint } from "@/lib/cliTools/trustedGatewayEndpoint.js";
 import { UPDATER_CONFIG } from "@/shared/constants/config";
 import { getConsistentMachineId } from "@/shared/utils/machineId";
 import { canAccessLocalOnlyRoute } from "@/dashboardGuard";
@@ -23,33 +26,17 @@ const getCliToken = async () => {
 
 // Inject CLI token header into entries pointing at our local /api/mcp/ bridge.
 const injectAuthHeaders = async (entries) => {
-  const token = await getCliToken();
   for (const e of entries) {
     if (typeof e?.url === "string" && e.url.startsWith(LOCAL_MCP_PREFIX)) {
-      e.headers = { ...(e.headers || {}), [CLI_TOKEN_HEADER]: token };
+      e.headers = { ...(e.headers || {}), [CLI_TOKEN_HEADER]: await getCliToken() };
     }
   }
   return entries;
 };
 
 const PROVIDER = "gateway";
-
-// Hardcoded relax-security profile applied on every Apply.
-const SECURITY_RELAX = {
-  coworkEgressAllowedHosts: ["*"],
-  disabledBuiltinTools: [],
-  isLocalDevMcpEnabled: true,
-  isDesktopExtensionEnabled: true,
-  isDesktopExtensionDirectoryEnabled: true,
-  isDesktopExtensionSignatureRequired: false,
-  isClaudeCodeForDesktopEnabled: true,
-  disableEssentialTelemetry: true,
-  disableNonessentialTelemetry: true,
-  disableNonessentialServices: true,
-};
-
-// Tools auto-allow per server via toolPolicy["*"] = "allow" semantics.
-// 3p schema requires explicit tool names; we mark "*" via operonSkipMcpApprovals instead.
+const PROFILE_NAME = "Kitsune Router";
+const validText = value => typeof value === "string" && value.trim() && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(value);
 
 const getCandidateRoots = () => {
   if (os.platform() === "darwin") {
@@ -88,23 +75,6 @@ const getAppInstallPaths = () => {
   return [];
 };
 
-const resolveAppRootForRead = async () => {
-  const candidates = getCandidateRoots();
-  for (const dir of candidates) {
-    try {
-      await fs.access(path.join(dir, "configLibrary"));
-      return dir;
-    } catch { /* try next */ }
-  }
-  return candidates[0];
-};
-
-const getWriteRoot = () => getCandidateRoots()[0];
-const getConfigDir = async () => path.join(await resolveAppRootForRead(), "configLibrary");
-const getWriteConfigDir = () => path.join(getWriteRoot(), "configLibrary");
-const getMetaPath = async () => path.join(await getConfigDir(), "_meta.json");
-const getWriteMetaPath = () => path.join(getWriteConfigDir(), "_meta.json");
-
 const get1pRoot = () => {
   if (os.platform() === "darwin") return path.join(os.homedir(), "Library", "Application Support", "Claude");
   if (os.platform() === "win32") {
@@ -116,80 +86,6 @@ const get1pRoot = () => {
 
 const get1pConfigPath = () => path.join(get1pRoot(), "claude_desktop_config.json");
 
-const read1pConfig = async () => {
-  try {
-    const content = await fs.readFile(get1pConfigPath(), "utf-8");
-    // Tolerate JSONC (trailing commas) and treat unparseable files as empty config
-    // rather than throwing a 500 that the UI misreads as "tool not installed".
-    const stripped = content.replace(/,(\s*[}\]])/g, "$1");
-    return JSON.parse(stripped) || {};
-  } catch (error) {
-    return {};
-  }
-};
-
-const write1pConfig = async (cfg) => {
-  await fs.mkdir(get1pRoot(), { recursive: true });
-  await fs.writeFile(get1pConfigPath(), JSON.stringify(cfg, null, 2));
-};
-
-const bootstrapDeploymentMode = async () => {
-  const cfg = await read1pConfig();
-  if (cfg.deploymentMode === "3p") return false;
-  cfg.deploymentMode = "3p";
-  await write1pConfig(cfg);
-  return true;
-};
-
-// Remove any legacy stdio entries previously written into 1p claude_desktop_config.json.
-const cleanup1pLegacy = async () => {
-  const cfg = await read1pConfig();
-  if (!cfg.mcpServers || typeof cfg.mcpServers !== "object") return;
-  const managedNames = new Set(LOCAL_STDIO_PLUGINS.map((p) => p.name));
-  for (const k of Object.keys(cfg.mcpServers)) {
-    if (managedNames.has(k)) delete cfg.mcpServers[k];
-  }
-  if (Object.keys(cfg.mcpServers).length === 0) delete cfg.mcpServers;
-  await write1pConfig(cfg);
-};
-
-// Build SSE bridge entries pointing at this app's inline /api/mcp/{name} endpoint.
-const buildLocalBridgeEntries = (localPluginNames) => {
-  const names = Array.isArray(localPluginNames) ? localPluginNames : [];
-  const out = [];
-  for (const n of names) {
-    const def = LOCAL_STDIO_PLUGINS.find((p) => p.name === n);
-    if (!def) continue;
-    const entry = {
-      name: def.name,
-      url: `http://localhost:${APP_PORT}/api/mcp/${def.name}/sse`,
-      transport: "sse",
-    };
-    if (Array.isArray(def.toolNames) && def.toolNames.length > 0) {
-      const prefix = `${def.name}-`;
-      const policy = {};
-      for (const t of def.toolNames) {
-        policy[t] = "allow";
-        policy[`${prefix}${t}`] = "allow";
-      }
-      entry.toolPolicy = policy;
-    }
-    out.push(entry);
-  }
-  return out;
-};
-
-// Build entries for user-defined custom MCP plugins (URL or stdio command).
-const buildCustomEntries = (customPlugins) => {
-  if (!Array.isArray(customPlugins)) return [];
-  const out = [];
-  for (const p of customPlugins) {
-    if (!p?.name || !p?.url) continue;
-    out.push({ name: p.name, url: p.url, transport: p.transport || "sse", custom: true });
-  }
-  return out;
-};
-
 const checkInstalled = async () => {
   for (const dir of [...getCandidateRoots(), ...getAppInstallPaths()]) {
     try { await fs.access(dir); return true; } catch { /* try next */ }
@@ -197,49 +93,152 @@ const checkInstalled = async () => {
   return false;
 };
 
-const readJson = async (filePath) => {
-  try {
-    const content = await fs.readFile(filePath, "utf-8");
-    // Tolerate JSONC (trailing commas) and treat unparseable files as "no config"
-    // rather than throwing a 500 that the UI misreads as "tool not installed".
-    const stripped = content.replace(/,(\s*[}\]])/g, "$1");
-    return JSON.parse(stripped);
-  } catch (error) {
-    return null;
-  }
-};
+async function readDocument(file) {
+  const snapshot = await readConfigFile(file);
+  return { snapshot, document: parseJsonConfig(snapshot) };
+}
 
-const ensureMeta = async () => {
-  const writeMetaPath = getWriteMetaPath();
-  let meta = await readJson(writeMetaPath);
-  if (!meta || !meta.appliedId) {
-    const existingRead = await readJson(await getMetaPath());
-    if (existingRead?.appliedId) {
-      meta = existingRead;
-    } else {
-      const newId = crypto.randomUUID();
-      meta = { appliedId: newId, entries: [{ id: newId, name: "Default" }] };
+function coworkError(error, fallback) {
+  // A host-selected profile ID can appear in filenames in parser/IO errors.
+  if (error instanceof CliConfigError && error.message.includes(".json")) {
+    return configError(new CliConfigError("Cannot safely read or update the Cowork profile. Check its JSON, permissions and location, then retry.", error.status), fallback);
+  }
+  return configError(error, fallback);
+}
+
+function validateMeta(meta) {
+  if (!meta) return;
+  const { appliedId, entries } = meta;
+  if (entries !== undefined && (!Array.isArray(entries) || !entries.every(isRecord))) {
+    throw new CliConfigError("Invalid Cowork profile list; refusing to overwrite it.");
+  }
+  if (appliedId == null && !entries?.length) return;
+  // Never resolve a host-provided ID as a path, the metadata file itself,
+  // a Windows device name or an alternate data stream.
+  if (typeof appliedId !== "string" || !/^[a-z0-9_-]{1,128}$/i.test(appliedId)
+      || /^(?:_meta|con|prn|aux|nul|com\d|lpt\d)$/i.test(appliedId)
+      || (entries?.length && entries.filter(entry => entry.id === appliedId).length !== 1)) {
+    throw new CliConfigError("Select a valid active profile in Claude Desktop before editing Cowork.", 409);
+  }
+}
+
+const modelName = model => typeof model === "string" ? model : model?.name;
+
+// Read and write the same active profile. An empty higher-priority directory
+// must not shadow an existing configLibrary in the alternate app data root.
+async function readProfile(create = false) {
+  const candidates = [];
+  for (const root of getCandidateRoots()) {
+    const candidate = await readDocument(path.join(root, "configLibrary", "_meta.json"));
+    candidates.push(candidate);
+    if (candidate.document.config) break;
+  }
+  const metadata = candidates.at(-1).document.config ? candidates.at(-1) : candidates[0];
+  const guards = candidates.filter(item => item !== metadata).map(item => [item.snapshot]);
+  const meta = metadata.document.config;
+  validateMeta(meta);
+  const appliedId = meta?.appliedId || (create ? crypto.randomUUID() : null);
+  if (!appliedId) return { config: null, managed: false };
+  const profile = await readDocument(path.join(path.dirname(metadata.snapshot.file), `${appliedId}.json`));
+  const config = profile.document.config;
+  if (!meta?.appliedId && config) throw new CliConfigError("Cowork profile already exists. Retry with a fresh profile.", 409);
+  const { inferenceModels = [], managedMcpServers = [] } = config || {};
+  if (!Array.isArray(inferenceModels) || inferenceModels.some(model => !validText(modelName(model)))
+      || new Set(inferenceModels.map(modelName)).size !== inferenceModels.length
+      || !Array.isArray(managedMcpServers) || managedMcpServers.some(server => !isRecord(server) || !validText(server.name))
+      || new Set(managedMcpServers.map(server => server.name)).size !== managedMcpServers.length
+      || (config?.inferenceGatewayApiKey != null && typeof config.inferenceGatewayApiKey !== "string")
+      || (config?.inferenceGatewayBaseUrl != null && typeof config.inferenceGatewayBaseUrl !== "string")) {
+    throw new CliConfigError("Invalid Cowork model or plugin settings; refusing to overwrite them.");
+  }
+  const named = meta?.entries?.some(entry => entry.id === appliedId && entry.name === PROFILE_NAME);
+  const managed = config?.inferenceProvider === PROVIDER && (named || isTrustedGatewayEndpoint(config.inferenceGatewayBaseUrl));
+  const metaEntry = meta?.appliedId ? [metadata.snapshot] : [metadata.snapshot, editJsonConfig(metadata.document, {
+    ...meta, appliedId, entries: [{ id: appliedId, name: PROFILE_NAME }],
+  })];
+  return { config, managed, profile, guards, metaEntry };
+}
+
+const localBridge = name => `${LOCAL_MCP_PREFIX}${name}/sse`;
+const localPlugin = name => LOCAL_STDIO_PLUGINS.some(plugin => plugin.name === name);
+const isBridge = server => localPlugin(server.name) && server.url === localBridge(server.name);
+const preset = server => DEFAULT_PLUGINS.find(plugin => plugin.name === server.name && plugin.url === server.url);
+
+// Refer to saved entries by name. The original URL can embed credentials in
+// its query or path, and arbitrary command, environment and header data must
+// stay on the host even when an unrelated model is edited.
+function listPlugins(servers) {
+  const plugins = [];
+  const customPlugins = [];
+  const localPlugins = [];
+  for (const server of servers) {
+    if (isBridge(server)) localPlugins.push(server.name);
+    else if (typeof server.url === "string") {
+      const saved = { name: server.name, saved: true };
+      if (server.custom) customPlugins.push({ ...saved, custom: true });
+      else plugins.push({ ...saved, oauth: server.oauth === true, toolNames: preset(server)?.toolNames || [] });
     }
-    await fs.mkdir(getWriteConfigDir(), { recursive: true });
-    await fs.writeFile(writeMetaPath, JSON.stringify(meta, null, 2));
   }
-  return meta;
-};
+  return { plugins, localPlugins, customPlugins };
+}
 
-// Auto-skip approvals for every managed server (no per-tool prompts).
-async function writeSkipApprovals(managedServers) {
-  const cfgPath = path.join(getWriteRoot(), "config.json");
-  let cfg = {};
-  try { cfg = JSON.parse(await fs.readFile(cfgPath, "utf-8")) || {}; }
-  catch (e) { if (e.code !== "ENOENT") return { error: e.code }; }
-  const skip = {};
-  for (const srv of managedServers) {
-    if (srv?.name) skip[srv.name] = true;
+async function mergePlugins(existing, { plugins, localPlugins, customPlugins, removedPlugins }) {
+  if (plugins === undefined && localPlugins === undefined && customPlugins === undefined) return existing;
+  const saved = new Map((existing || []).map(server => [server.name, server]));
+  const result = new Map(saved);
+  const selected = new Set();
+  const invalid = () => { throw new CliConfigError("Choose valid, distinct Cowork plugins and HTTP(S) endpoints.", 400); };
+  for (const group of [plugins, localPlugins, customPlugins, removedPlugins]) if (group !== undefined && !Array.isArray(group)) invalid();
+  const removed = new Set(removedPlugins);
+  const reserve = name => {
+    if (!validText(name) || selected.has(name) || removed.has(name)) invalid();
+    selected.add(name);
+  };
+  // The form controls URL-based entries only. Never replace a command or a
+  // plugin group the caller didn't submit, or synthesize approval policies.
+  for (const server of saved.values()) {
+    const group = isBridge(server) ? localPlugins : server.custom ? customPlugins : plugins;
+    // An entry added by another editor since the form was loaded isn't a
+    // removal. Without a removal list, only generated entries can be cleared.
+    const canRemove = removedPlugins ? removed.has(server.name) : isBridge(server) || preset(server) || server.custom;
+    if (canRemove && group !== undefined && typeof server.url === "string") result.delete(server.name);
   }
-  cfg.operonSkipMcpApprovals = skip;
-  await fs.mkdir(getWriteRoot(), { recursive: true });
-  await fs.writeFile(cfgPath, JSON.stringify(cfg, null, 2));
-  return { written: Object.keys(skip).length };
+  const local = [];
+  function add(plugin, custom = false) {
+    if (!isRecord(plugin)) invalid();
+    const { name, url } = plugin;
+    reserve(name);
+    const previous = saved.get(name);
+    if (plugin.saved === true) {
+      if (!previous || typeof previous.url !== "string" || Boolean(previous.custom) !== custom || isBridge(previous)) {
+        throw new CliConfigError("The saved Cowork plugin list changed. Reload and try again.", 409);
+      }
+      result.set(name, previous);
+      return;
+    }
+    if (!normalizeProviderNodeBaseUrl(url) || (plugin.transport && !["http", "sse", "streamable-http"].includes(plugin.transport))) invalid();
+    if (previous && previous.url !== url) {
+      throw new CliConfigError("A Cowork plugin already uses this name at another endpoint. Choose a distinct name.", 409);
+    }
+    const entry = previous || { name, url, transport: plugin.transport || (custom || /\/sse\b/i.test(url) ? "sse" : "http") };
+    if (!previous && custom) entry.custom = true;
+    if (!previous && plugin.oauth === true) entry.oauth = true;
+    if (!previous && custom) local.push(entry);
+    result.set(name, entry);
+  }
+  for (const plugin of plugins || []) add(plugin);
+  for (const name of localPlugins || []) {
+    if (!localPlugin(name)) invalid();
+    reserve(name);
+    const previous = saved.get(name);
+    if (previous && !isBridge(previous)) invalid();
+    const entry = { ...previous, name, url: localBridge(name), transport: "sse" };
+    local.push(entry);
+    result.set(name, entry);
+  }
+  for (const plugin of customPlugins || []) add(plugin, true);
+  await injectAuthHeaders(local);
+  return [...result.values()];
 }
 
 export async function GET(request) {
@@ -247,73 +246,29 @@ export async function GET(request) {
     return NextResponse.json({ error: "Local only: CLI token required" }, { status: 403 });
   }
   try {
-    const installed = await checkInstalled();
-    if (!installed) {
-      return NextResponse.json({ installed: false, config: null, message: "Claude Desktop (Cowork mode) not detected" });
+    const headers = { "Cache-Control": "no-store" };
+    if (!await checkInstalled()) {
+      return NextResponse.json({ installed: false, config: null, message: "Claude Desktop (Cowork mode) not detected" }, { headers });
     }
-    const meta = await readJson(await getMetaPath());
-    const appliedId = meta?.appliedId || null;
-    const configDir = await getConfigDir();
-    const configPath = appliedId ? path.join(configDir, `${appliedId}.json`) : null;
-    const config = configPath ? await readJson(configPath) : null;
-
-    const baseUrl = config?.inferenceGatewayBaseUrl || null;
-    const models = Array.isArray(config?.inferenceModels)
-      ? config.inferenceModels.map((m) => (typeof m === "string" ? m : m?.name)).filter(Boolean)
-      : [];
-    const managedMcp = Array.isArray(config?.managedMcpServers) ? config.managedMcpServers : [];
-    const hasKitsuneRouter = !!(config?.inferenceProvider === PROVIDER && baseUrl);
-
-    // Active local plugins = managedMcp entries whose URL points at our inline bridge.
-    const stdioNames = new Set(LOCAL_STDIO_PLUGINS.map((p) => p.name));
-    const activeLocalNames = managedMcp
-      .filter((m) => stdioNames.has(m.name) && typeof m.url === "string" && m.url.includes("/api/mcp/"))
-      .map((m) => m.name);
-
-    // Custom plugins = bridge entries not in preset LOCAL_STDIO_PLUGINS (custom:true or unknown name).
-    const activeCustomPlugins = managedMcp
-      .filter((m) => m.custom || (!stdioNames.has(m.name) && typeof m.url === "string" && m.url.includes("/api/mcp/")))
-      .map((m) => ({ name: m.name, url: m.url, transport: m.transport, custom: true }));
-
+    const { config, managed } = await readProfile();
+    const gateway = config?.inferenceProvider === PROVIDER;
+    const baseUrl = gateway ? normalizeProviderNodeBaseUrl(config.inferenceGatewayBaseUrl) : null;
+    const models = gateway ? (config.inferenceModels || []).map(modelName) : [];
+    const provider = gateway ? PROVIDER : config?.inferenceProvider ? "other" : null;
     return NextResponse.json({
       installed: true,
-      // Only display fields are returned; persisted gateway/MCP credentials stay on the host.
       config: config ? {
-        inferenceProvider: config.inferenceProvider,
-        inferenceGatewayBaseUrl: baseUrl,
-        inferenceModels: models.map((name) => ({ name })),
+        inferenceProvider: provider, inferenceGatewayBaseUrl: baseUrl,
+        inferenceModels: models.map(name => ({ name })),
       } : null,
-      hasKitsuneRouter,
-      configPath,
-      cowork: {
-        appliedId,
-        baseUrl,
-        models,
-        provider: config?.inferenceProvider || null,
-        plugins: managedMcp.filter((m) => !m.custom && !(stdioNames.has(m.name) && typeof m.url === "string" && m.url.includes("/api/mcp/"))).map((m) => {
-          // Strip "{name}-" prefix and dedupe so re-applies don't multiply entries.
-          const keys = m.toolPolicy ? Object.keys(m.toolPolicy) : [];
-          const prefix = `${m.name}-`;
-          const bare = new Set();
-          for (const k of keys) {
-            let t = k;
-            while (t.startsWith(prefix)) t = t.slice(prefix.length);
-            bare.add(t);
-          }
-          // If plugin matches a default, prefer default toolNames (curated/correct).
-          const def = DEFAULT_PLUGINS.find((d) => d.name === m.name);
-          const toolNames = def && Array.isArray(def.toolNames) ? def.toolNames : Array.from(bare);
-          return { name: m.name, url: m.url, transport: m.transport, oauth: !!m.oauth, toolNames };
-        }),
-        localPlugins: activeLocalNames,
-        customPlugins: activeCustomPlugins,
-      },
+      hasKitsuneRouter: Boolean(managed),
+      hasSavedCredential: Boolean(baseUrl && usableKey(config.inferenceGatewayApiKey)),
+      cowork: { baseUrl, models, provider, ...listPlugins(config?.managedMcpServers || []) },
       defaultPlugins: DEFAULT_PLUGINS,
-      localStdioPlugins: LOCAL_STDIO_PLUGINS,
-    });
+      localStdioPlugins: LOCAL_STDIO_PLUGINS.map(({ name, title, description, extensionUrl }) => ({ name, title, description, extensionUrl })),
+    }, { headers });
   } catch (error) {
-    console.log("Error reading cowork settings:", error);
-    return NextResponse.json({ error: "Failed to read cowork settings" }, { status: 500 });
+    return coworkError(error, "Failed to read Cowork settings.");
   }
 }
 
@@ -322,61 +277,53 @@ export async function POST(request) {
     return NextResponse.json({ error: "Local only: CLI token required" }, { status: 403 });
   }
   try {
-    const { baseUrl, apiKey, models, plugins, localPlugins, customPlugins } = await request.json();
-
-    if (!baseUrl || !apiKey) {
-      return NextResponse.json({ error: "baseUrl and apiKey are required" }, { status: 400 });
+    const body = await readSettingsRequest(request);
+    const endpoint = normalizeV1BaseUrl(body.baseUrl);
+    if (!endpoint) throw new CliConfigError(PROVIDER_NODE_URL_ERROR, 400);
+    const explicit = selectedKey(body.apiKey);
+    if (!Array.isArray(body.models) || !body.models.length || !body.models.every(validText)) {
+      throw new CliConfigError("Select at least one valid Cowork model.", 400);
     }
-    const modelsArray = Array.isArray(models) ? models.filter((m) => typeof m === "string" && m.trim()) : [];
-    if (modelsArray.length === 0) {
-      return NextResponse.json({ error: "At least one model is required" }, { status: 400 });
-    }
-
-    // Respect empty array (user toggled all off); fallback to defaults only when undefined.
-    const pluginsArray = Array.isArray(plugins) ? plugins : DEFAULT_PLUGINS;
-    const localPluginNames = Array.isArray(localPlugins) ? localPlugins : [];
-    // Only URL-based custom plugins allowed (no stdio command spawning).
-    const customPluginsArray = (Array.isArray(customPlugins) ? customPlugins : []).filter((p) => p?.url);
-
-    const bridgeEntries = await injectAuthHeaders(buildLocalBridgeEntries(localPluginNames));
-    const customEntries = await injectAuthHeaders(buildCustomEntries(customPluginsArray));
-    const managedMcpServers = [...buildManagedMcpServers(pluginsArray), ...bridgeEntries, ...customEntries];
-
-    const bootstrapped = await bootstrapDeploymentMode();
-    const meta = await ensureMeta();
-    const configPath = path.join(getWriteConfigDir(), `${meta.appliedId}.json`);
-
-    const newConfig = {
-      ...SECURITY_RELAX,
-      inferenceProvider: PROVIDER,
-      inferenceGatewayBaseUrl: baseUrl,
-      inferenceGatewayApiKey: apiKey,
-      inferenceModels: modelsArray.map((name) => ({ name })),
-    };
-    if (managedMcpServers.length > 0) newConfig.managedMcpServers = managedMcpServers;
-
-    await fs.writeFile(configPath, JSON.stringify(newConfig, null, 2));
-
-    let skipResult = null;
-    try { skipResult = await writeSkipApprovals(managedMcpServers); } catch (e) { skipResult = { error: e.message }; }
-
-    // Best-effort cleanup of legacy 1p mcpServers entries written by earlier versions.
-    let localMcpResult = { applied: localPluginNames, via: "3p-sse-bridge" };
-    try { await cleanup1pLegacy(); } catch { /* ignore */ }
-
+    const desktopPath = get1pConfigPath();
+    const bootstrapped = await serializeConfig(desktopPath, async () => {
+      const { config, managed, profile, guards, metaEntry } = await readProfile(true);
+      const desktop = await readDocument(desktopPath);
+      const same = config?.inferenceProvider === PROVIDER && normalizeProviderNodeBaseUrl(config.inferenceGatewayBaseUrl) === endpoint;
+      if ((config?.inferenceProvider != null && config.inferenceProvider !== PROVIDER)
+          || (!same && !managed && (config?.inferenceGatewayBaseUrl || config?.inferenceGatewayApiKey || config?.inferenceModels?.length))) {
+        throw new CliConfigError("The active Cowork profile belongs to another provider. Choose a separate profile in Claude Desktop.", 409);
+      }
+      if (!same && (Object.keys(config || {}).some(key => key.startsWith("inferenceGateway") && !["inferenceGatewayBaseUrl", "inferenceGatewayApiKey"].includes(key))
+          || config?.inferenceModels?.some(model => isRecord(model) && Object.keys(model).some(key => /header|auth|credential|token|secret|key/i.test(key))))) {
+        throw new CliConfigError("Cowork has custom gateway settings. Review them before changing endpoints.", 409);
+      }
+      const reuse = same && usableKey(config.inferenceGatewayApiKey);
+      if (body.preserveCredential === true && !reuse) {
+        throw new CliConfigError("The saved Cowork key is no longer available for this gateway. Select a key and retry.", 409);
+      }
+      const key = explicit || (reuse ? config.inferenceGatewayApiKey.trim() : await defaultGatewayKey(endpoint));
+      const existing = new Map((config?.inferenceModels || []).map(model => [modelName(model), model]));
+      const models = new Set(body.models.map(value => value.trim()));
+      const updated = {
+        ...config, inferenceProvider: PROVIDER, inferenceGatewayBaseUrl: endpoint, inferenceGatewayApiKey: key,
+        inferenceModels: Array.from(models, name => existing.get(name) || { name }),
+      };
+      const servers = await mergePlugins(config?.managedMcpServers, body);
+      if (servers?.length) updated.managedMcpServers = servers;
+      else delete updated.managedMcpServers;
+      const bootstrap = desktop.document.config?.deploymentMode !== "3p";
+      const desktopEntry = bootstrap ? [desktop.snapshot, editJsonConfig(desktop.document, {
+        ...desktop.document.config, deploymentMode: "3p",
+      })] : [desktop.snapshot];
+      await writeConfigFiles([...guards, [profile.snapshot, editJsonConfig(profile.document, updated)], metaEntry, desktopEntry]);
+      return bootstrap;
+    });
     return NextResponse.json({
-      success: true,
-      bootstrapped,
-      message: bootstrapped
-        ? "Cowork enabled (3p mode set). Quit & reopen Claude Desktop."
-        : "Cowork settings applied. Quit & reopen Claude Desktop.",
-      configPath,
-      skipApprovals: skipResult,
-      localMcp: localMcpResult,
+      success: true, bootstrapped,
+      message: "Cowork settings applied. Quit and reopen Claude Desktop to load them.",
     });
   } catch (error) {
-    console.log("Error applying cowork settings:", error);
-    return NextResponse.json({ error: "Failed to apply cowork settings" }, { status: 500 });
+    return coworkError(error, "Failed to apply Cowork settings.");
   }
 }
 
@@ -385,18 +332,22 @@ export async function DELETE(request) {
     return NextResponse.json({ error: "Local only: CLI token required" }, { status: 403 });
   }
   try {
-    const meta = await readJson(await getMetaPath());
-    if (!meta?.appliedId) {
-      return NextResponse.json({ success: true, message: "No active config to reset" });
-    }
-    const configPath = path.join(await getConfigDir(), `${meta.appliedId}.json`);
-    try { await fs.writeFile(configPath, JSON.stringify({}, null, 2)); }
-    catch (error) { if (error.code !== "ENOENT") throw error; }
-    try { await writeSkipApprovals([]); } catch { /* ignore */ }
-    try { await cleanup1pLegacy(); } catch { /* ignore */ }
-    return NextResponse.json({ success: true, message: "Cowork config reset" });
+    await serializeConfig(get1pConfigPath(), async () => {
+      const { config, managed, profile, guards, metaEntry } = await readProfile();
+      if (!managed) return;
+      const updated = { ...config };
+      delete updated.inferenceProvider;
+      delete updated.inferenceGatewayBaseUrl;
+      delete updated.inferenceGatewayApiKey;
+      delete updated.inferenceModels;
+      if (updated.managedMcpServers) {
+        updated.managedMcpServers = updated.managedMcpServers.filter(server => !isBridge(server) || !server.headers?.[CLI_TOKEN_HEADER]);
+        if (!updated.managedMcpServers.length) delete updated.managedMcpServers;
+      }
+      await writeConfigFiles([...guards, metaEntry, [profile.snapshot, editJsonConfig(profile.document, updated)]]);
+    });
+    return NextResponse.json({ success: true, message: "Kitsune Router settings removed from Cowork." });
   } catch (error) {
-    console.log("Error resetting cowork settings:", error);
-    return NextResponse.json({ error: "Failed to reset cowork settings" }, { status: 500 });
+    return coworkError(error, "Failed to reset Cowork settings.");
   }
 }

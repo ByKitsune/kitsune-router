@@ -1,42 +1,33 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState } from "react";
 import PropTypes from "prop-types";
-import { Button, Badge, Input, Modal } from "@/shared/components";
+import { Button, Input, Modal } from "@/shared/components";
+import CompatibleNodeCheck from "@/shared/components/CompatibleNodeCheck";
 import CompatibleApiOptions from "../components/CompatibleApiOptions";
 
 export default function EditCompatibleNodeModal({ isOpen, node, onSave, onClose, isAnthropic }) {
-  const [formData, setFormData] = useState({
-    name: "",
-    prefix: "",
-    apiType: "chat",
-    forceStream: false,
-    baseUrl: "https://api.openai.com/v1",
-  });
-  const [saving, setSaving] = useState(false);
-  const [checkKey, setCheckKey] = useState("");
-  const [checkModelId, setCheckModelId] = useState("");
-  const [validating, setValidating] = useState(false);
-  const [saveError, setSaveError] = useState(null);
-  const [validationResult, setValidationResult] = useState(null);
+  if (!node) return null;
+  return (
+    <Modal isOpen={isOpen} title={`Edit ${isAnthropic ? "Anthropic" : "OpenAI"} Compatible`} onClose={onClose}>
+      {isOpen && <NodeDraft key={node.id} node={node} onSave={onSave} onClose={onClose} isAnthropic={isAnthropic} />}
+    </Modal>
+  );
+}
 
-  useEffect(() => {
-    if (!node) return undefined;
-    let cancelled = false;
-    (async () => {
-      if (!cancelled) {
-        setSaveError(null);
-        setFormData({
-          name: node.name || "",
-          prefix: node.prefix || "",
-          apiType: node.apiType || "chat",
-          forceStream: node.forceStream === true,
-          baseUrl: node.baseUrl || (isAnthropic ? "https://api.anthropic.com/v1" : "https://api.openai.com/v1"),
-        });
-      }
-    })();
-    return () => { cancelled = true; };
-  }, [node, isAnthropic, isOpen]);
+function NodeDraft({ node, onSave, onClose, isAnthropic }) {
+  // Bind the draft and its write precondition to the same opening snapshot.
+  // A background list refresh must not bless old edits with a newer version.
+  const [formData, setFormData] = useState(() => ({
+    name: node.name || "",
+    prefix: node.prefix || "",
+    apiType: node.apiType || "chat",
+    forceStream: node.forceStream === true,
+    baseUrl: node.baseUrl || "",
+    updatedAt: node.updatedAt,
+  }));
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState(null);
 
   const handleSubmit = async () => {
     if (!formData.name.trim() || !formData.prefix.trim() || !formData.baseUrl.trim()) return;
@@ -47,6 +38,7 @@ export default function EditCompatibleNodeModal({ isOpen, node, onSave, onClose,
         name: formData.name,
         prefix: formData.prefix,
         baseUrl: formData.baseUrl,
+        updatedAt: formData.updatedAt,
       };
       if (!isAnthropic) {
         payload.apiType = formData.apiType;
@@ -58,32 +50,7 @@ export default function EditCompatibleNodeModal({ isOpen, node, onSave, onClose,
     }
   };
 
-  const handleValidate = async () => {
-    setValidating(true);
-    try {
-      const res = await fetch("/api/provider-nodes/validate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          baseUrl: formData.baseUrl,
-          apiKey: checkKey,
-          type: isAnthropic ? "anthropic-compatible" : "openai-compatible",
-          modelId: checkModelId.trim() || undefined
-        }),
-      });
-      const data = await res.json();
-      setValidationResult(data.valid ? "success" : "failed");
-    } catch {
-      setValidationResult("failed");
-    } finally {
-      setValidating(false);
-    }
-  };
-
-  if (!node) return null;
-
   return (
-    <Modal isOpen={isOpen} title={`Edit ${isAnthropic ? "Anthropic" : "OpenAI"} Compatible`} onClose={onClose}>
       <div className="flex flex-col gap-4">
         <Input
           label="Name"
@@ -112,34 +79,15 @@ export default function EditCompatibleNodeModal({ isOpen, node, onSave, onClose,
           value={formData.baseUrl}
           onChange={(e) => setFormData({ ...formData, baseUrl: e.target.value })}
           placeholder={isAnthropic ? "https://api.anthropic.com/v1" : "https://api.openai.com/v1"}
-          hint={`Use the base URL (ending in /v1) for your ${isAnthropic ? "Anthropic" : "OpenAI"}-compatible API.`}
+          hint={isAnthropic ? "Use the API base URL or the full /messages URL." : "Use the API base URL or the full URL for the selected API type."}
         />
-        <div className="flex gap-2">
-          <Input
-            label="API Key (for Check)"
-            type="password"
-            value={checkKey}
-            onChange={(e) => setCheckKey(e.target.value)}
-            className="flex-1"
-          />
-          <div className="pt-6">
-            <Button onClick={handleValidate} disabled={!checkKey || validating || !formData.baseUrl.trim()} variant="secondary">
-              {validating ? "Checking..." : "Check"}
-            </Button>
-          </div>
-        </div>
-        <Input
-          label="Model ID (optional)"
-          value={checkModelId}
-          onChange={(e) => setCheckModelId(e.target.value)}
-          placeholder="e.g. my-model-id"
-          hint="If provider lacks /models endpoint, enter a model ID to validate via chat/completions instead."
+        <CompatibleNodeCheck
+          key={`${formData.apiType}:${formData.baseUrl}`}
+          type={isAnthropic ? "anthropic-compatible" : "openai-compatible"}
+          apiType={isAnthropic ? undefined : formData.apiType}
+          baseUrl={formData.baseUrl}
+          modelIdPlaceholder="e.g. my-model-id"
         />
-        {validationResult && (
-          <Badge variant={validationResult === "success" ? "success" : "error"}>
-            {validationResult === "success" ? "Valid" : "Invalid"}
-          </Badge>
-        )}
         {saveError && <p role="alert" className="text-sm text-red-500">{saveError}</p>}
         <div className="flex gap-2">
           <Button onClick={handleSubmit} fullWidth disabled={!formData.name.trim() || !formData.prefix.trim() || !formData.baseUrl.trim() || saving}>
@@ -150,12 +98,10 @@ export default function EditCompatibleNodeModal({ isOpen, node, onSave, onClose,
           </Button>
         </div>
       </div>
-    </Modal>
   );
 }
 
-EditCompatibleNodeModal.propTypes = {
-  isOpen: PropTypes.bool.isRequired,
+NodeDraft.propTypes = {
   node: PropTypes.shape({
     id: PropTypes.string,
     name: PropTypes.string,
@@ -163,8 +109,14 @@ EditCompatibleNodeModal.propTypes = {
     apiType: PropTypes.string,
     forceStream: PropTypes.bool,
     baseUrl: PropTypes.string,
+    updatedAt: PropTypes.string,
   }),
   onSave: PropTypes.func.isRequired,
   onClose: PropTypes.func.isRequired,
   isAnthropic: PropTypes.bool,
+};
+
+EditCompatibleNodeModal.propTypes = {
+  ...NodeDraft.propTypes,
+  isOpen: PropTypes.bool.isRequired,
 };

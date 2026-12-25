@@ -5,6 +5,8 @@ import Link from "next/link";
 import clientReleases from "open-sse/config/clientReleases.json";
 import { CardSkeleton } from "@/shared/components";
 import { CLI_TOOLS } from "@/shared/constants/cliTools";
+
+import { isLiteralKey } from "@/lib/cliTools/keySyntax.js";
 import { getModelsByProviderId, PROVIDER_ID_TO_ALIAS, filterAdvertisedModels } from "@/shared/constants/models";
 import {
   ClaudeToolCard, CodexToolCard, DroidToolCard, OpenClawToolCard,
@@ -58,7 +60,7 @@ export default function ToolDetailClient({ toolId, machineId }) {
         }
         if (keysRes.ok) {
           const data = await keysRes.json();
-          setApiKeys(data.keys || []);
+          setApiKeys((data.keys || []).filter(item => item.isActive !== false && isLiteralKey(item.key)));
         }
       } catch (error) {
         console.log("Error loading tool data:", error);
@@ -174,7 +176,7 @@ export default function ToolDetailClient({ toolId, machineId }) {
       case "grok-build":
         return <GrokBuildToolCard {...commonProps} activeProviders={getActiveProviders()} hasActiveProviders={hasActiveProviders} cloudEnabled={cloudEnabled} />;
       default:
-        return <DefaultToolCard toolId={toolId} {...commonProps} activeProviders={getActiveProviders()} cloudEnabled={cloudEnabled} tunnelEnabled={tunnelEnabled} />;
+        return <DefaultToolCard key={`${toolId}:${commonProps.baseUrl}`} toolId={toolId} {...commonProps} activeProviders={getActiveProviders()} cloudEnabled={cloudEnabled} tunnelEnabled={tunnelEnabled} />;
     }
   };
 

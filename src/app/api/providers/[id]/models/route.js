@@ -1,4 +1,9 @@
 import { requiresOfficialAgent, officialAgentResponse } from "open-sse/services/antigravityAccess.js";
+import {
+  catalogAllowed, catalogDenial, catalogProvider, claudeCatalogDecision, inspectCatalogPage, inspectCatalogResponse, rejectCatalogAccess,
+} from "open-sse/services/catalogAccess.js";
+import { providerAccessDetails } from "open-sse/services/providerAccess.js";
+import { selectCatalogAccount } from "@/sse/services/catalogAccount.js";
 import { NextResponse } from "next/server";
 import { invalidateModelsResponse } from "@/lib/modelsResponseCache.js";
 import { getProviderConnectionById } from "@/models";
@@ -20,11 +25,11 @@ import { resolveGrokCliModels } from "open-sse/services/grokCliModels.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { proxyAwareFetch } from "open-sse/utils/proxyFetch.js";
 import { normalizeProviderNodeBaseUrl, PROVIDER_NODE_URL_ERROR } from "open-sse/utils/providerNodeUrl.js";
-import { readModelCatalogResponse } from "open-sse/utils/modelCatalog.js";
+import { readCatalogPage, waitForCatalogHeaders } from "@/shared/utils/catalogRequest.js";
 import { resolveCursorModels } from "open-sse/services/cursorModels.js";
 import { resolveGoogleOAuthModels } from "open-sse/services/googleOAuthModels.js";
 import { resolveCodexModels } from "open-sse/services/codexModels.js";
-import { deriveModelsUrl, fetchProviderLiveModels, invalidateApiKeyCatalog, normalizeLiveModel } from "@/shared/utils/providerLiveModels";
+import { deriveModelsUrl, fetchProviderLiveModels, invalidateApiKeyCatalog, normalizeLiveModel, withListedContext } from "@/shared/utils/providerLiveModels";
 import {
   VSCODE_VERSION,
   COPILOT_CHAT_VERSION,
@@ -36,28 +41,70 @@ import {
 
 const SAVED_CATALOG_TIMEOUT_MS = 10000;
 
-async function fetchSavedCatalog(url, options, proxyOptions, callerSignal) {
-  const timeout = AbortSignal.timeout(SAVED_CATALOG_TIMEOUT_MS);
-  const signal = callerSignal ? AbortSignal.any([callerSignal, timeout]) : timeout;
-  const response = await proxyAwareFetch(url, { ...options, redirect: "error", cache: "no-store", signal }, proxyOptions);
-  if (!response.ok || signal.aborted) {
-    void response.body?.cancel().catch(() => {});
-    signal.throwIfAborted();
-    const status = response.status >= 400 ? response.status : 502;
-    return { error: `Failed to fetch models: ${status}`, status };
-  }
-  try {
-    return { data: await readModelCatalogResponse(response, signal) };
-  } catch {
-    signal.throwIfAborted();
-    return { error: "Invalid provider catalog response", status: 502 };
-  }
+const parseOpenAIStyleModels = data => Array.isArray(data) ? data : data?.data ?? data?.models ?? data?.results;
+
+function validCatalogRow(row) {
+  if (typeof row === "string") return Boolean(row.trim());
+  const id = row?.id ?? row?.name;
+  return typeof id === "string" && Boolean(id.trim());
 }
 
-const parseOpenAIStyleModels = (data) => {
-  if (Array.isArray(data)) return data;
-  return data?.data || data?.models || data?.results || [];
-};
+function listedModel(row) {
+  if (typeof row === "string") return { id: row, name: row };
+  return row.id == null ? { ...row, id: row.name } : row;
+}
+
+function catalogRefusal({ status, code, message }) {
+  return NextResponse.json({ error: message, code }, { status, headers: { "x-should-retry": "false", "Cache-Control": "no-store" } });
+}
+
+function unavailable(connection) {
+  const provider = catalogProvider(connection.provider);
+  if (requiresOfficialAgent(provider)) return officialAgentResponse();
+  const saved = providerAccessDetails(connection.providerAccessFailure, provider)
+    || (provider === "claude" && claudeCatalogDecision(connection.claudeAccessFailure));
+  if (saved) return catalogRefusal(saved);
+  if (connection.testStatus === "needs_reauth") return catalogRefusal(providerAccessDetails("credential_reauthentication", provider));
+  if (connection.testStatus === "restricted") return catalogRefusal({
+    status: 403, code: "upstream_account_restricted", message: "The upstream account is restricted.",
+  });
+  return catalogRefusal({ status: 409, code: "catalog_account_unavailable", message: "The selected connection changed or is unavailable." });
+}
+
+async function fetchSavedCatalog(url, options, proxyOptions, callerSignal, publisher) {
+  const deadline = new AbortController();
+  const signal = callerSignal ? AbortSignal.any([callerSignal, deadline.signal]) : deadline.signal;
+  const timer = setTimeout(() => deadline.abort(), SAVED_CATALOG_TIMEOUT_MS);
+  let response;
+  try {
+    signal.throwIfAborted();
+    response = await waitForCatalogHeaders(proxyAwareFetch(url, {
+      ...options, redirect: "error", cache: "no-store", signal,
+    }, proxyOptions), signal);
+    // Only a fixed publisher endpoint can establish durable account policy.
+    if (publisher) await inspectCatalogResponse(publisher, response, signal);
+    if (!response.ok) {
+      if (!publisher) void response.body?.cancel().catch(() => {});
+      const status = response.status >= 400 ? response.status : 502;
+      return { error: `Failed to fetch models: ${status}`, status };
+    }
+    const data = await readCatalogPage(response, signal, undefined, undefined,
+      publisher ? page => inspectCatalogPage(publisher, page) : undefined);
+    signal.throwIfAborted();
+    const rows = parseOpenAIStyleModels(data);
+    if (!Array.isArray(rows) || !rows.every(validCatalogRow)) {
+      return { error: "Invalid provider catalog response", status: 502 };
+    }
+    return { data, rows };
+  } catch (error) {
+    callerSignal?.throwIfAborted();
+    if (deadline.signal.aborted) return { error: "Provider catalog request timed out", status: 504 };
+    if (!response || catalogDenial(error)) throw error;
+    return { error: "Invalid provider catalog response", status: 502 };
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 const createOpenAIModelsConfig = (url) => ({
   url,
@@ -69,15 +116,17 @@ const createOpenAIModelsConfig = (url) => ({
 });
 
 const createNativeApiModelsConfig = (provider, useCache = false) => ({
-  customResolver: async (connection, proxyOptions, signal) => {
-    if (!connection.apiKey) return { error: "No valid API key found", status: 401 };
+  customResolver: async (connection, proxyOptions, signal, account) => {
+    const proof = connection.apiKey || (provider === "kimi" && connection.accessToken);
+    if (!proof) return { error: "No valid API key found", status: 401 };
     let models;
     try {
-      models = await fetchProviderLiveModels(provider, connection.apiKey, {
-        useCache, proxyOptions, signal, allowEmptyCatalog: true, throwHttpErrors: true,
+      models = await fetchProviderLiveModels(provider, proof, {
+        ...account.options, connection, useCache, proxyOptions, signal, allowEmptyCatalog: true, throwHttpErrors: true,
       });
     } catch (error) {
       signal?.throwIfAborted();
+      if (catalogDenial(error)) throw error;
       if (Number.isInteger(error?.status) && error.status >= 400 && error.status <= 599) {
         return { error: `Failed to fetch native model catalog (${error.status})`, status: error.status };
       }
@@ -95,47 +144,31 @@ const getStaticProviderModels = (providerId) =>
     name: model.name || model.id,
   }));
 
-const googleModelsResolver = provider => async (connection, proxyOptions, signal) => {
+const googleModelsResolver = provider => async (connection, proxyOptions, signal, account) => {
   if (!connection.accessToken) return provider === "antigravity"
     ? { models: getStaticProviderModels(provider), warning: "Live Google model catalog unavailable; using configured model suggestions." }
     : { error: "No valid token found", status: 401 };
-  const onUnauthorized = provider === "gemini-cli" && connection.refreshToken ? async refreshSignal => {
+  const onUnauthorized = provider === "gemini-cli" && connection.refreshToken && account.canRefresh ? async refreshSignal => {
     const refreshed = await refreshGoogleToken(connection.refreshToken, GEMINI_CONFIG.clientId, GEMINI_CONFIG.clientSecret, proxyOptions, refreshSignal);
-    if (!refreshed?.accessToken) return null;
-    await updateProviderCredentials(connection.id, {
-      accessToken: refreshed.accessToken,
-      refreshToken: refreshed.refreshToken || connection.refreshToken,
-      expiresIn: refreshed.expiresIn,
-    });
-    connection.accessToken = refreshed.accessToken;
-    if (refreshed.refreshToken) connection.refreshToken = refreshed.refreshToken;
-    return connection;
+    return account.commit(refreshed, refreshSignal, updateProviderCredentials);
   } : undefined;
-  const result = await resolveGoogleOAuthModels(provider, connection, { proxyOptions, signal, forceRefresh: true, onUnauthorized });
+  const result = await resolveGoogleOAuthModels(provider, connection, { ...account.options, proxyOptions, signal, forceRefresh: true, onUnauthorized });
+  if (result?.accountPolicyDenied) rejectCatalogAccess(providerAccessDetails(result.policyReason, provider));
   if (result?.models?.length || result?.complete === true) return result;
   return { models: getStaticProviderModels(provider), warning: "Live Google model catalog unavailable; using configured model suggestions." };
 };
 
 // Provider models endpoints configuration
 const PROVIDER_MODELS_CONFIG = {
-  kimi: {
-    customResolver: async (connection, proxyOptions, signal) => {
-      // Match execution's proof priority. Both OAuth and API-key Kimi Code
-      // accounts expose exact IDs/limits through the existing native URL.
-      const credential = connection.apiKey || connection.accessToken;
-      if (!credential) return { error: "No valid token found", status: 401 };
-      return createNativeApiModelsConfig("kimi").customResolver(
-        { ...connection, apiKey: credential }, proxyOptions, signal,
-      );
-    },
-  },
+  kimi: createNativeApiModelsConfig("kimi"),
   claude: {
-    customResolver: async (connection, proxyOptions, signal) => {
+    customResolver: async (connection, proxyOptions, signal, account) => {
       // Match execution's credential priority and the publisher's separate
       // API-key/OAuth models.list profiles. Never use an OAuth proof as an API key.
       const token = connection.apiKey || connection.accessToken;
       if (!token) return { error: "No valid token found", status: 401 };
       const models = await fetchProviderLiveModels("claude", token, {
+        ...account.options, connection,
         authProfile: connection.apiKey ? undefined : "oauth",
         useCache: false,
         proxyOptions,
@@ -149,23 +182,13 @@ const PROVIDER_MODELS_CONFIG = {
   },
   gemini: createNativeApiModelsConfig("gemini"),
   codex: {
-    customResolver: async (connection, proxyOptions, signal) => {
+    customResolver: async (connection, proxyOptions, signal, account) => {
       if (!connection.accessToken) return { error: "No valid token found", status: 401 };
-      const onUnauthorized = connection.refreshToken ? async refreshSignal => {
+      const onUnauthorized = connection.refreshToken && account.canRefresh ? async refreshSignal => {
         const refreshed = await refreshCodexToken(connection.refreshToken, proxyOptions, refreshSignal);
-        refreshSignal.throwIfAborted();
-        if (!refreshed?.accessToken) return null;
-        await updateProviderCredentials(connection.id, {
-          accessToken: refreshed.accessToken,
-          refreshToken: refreshed.refreshToken || connection.refreshToken,
-          expiresIn: refreshed.expiresIn,
-        });
-        refreshSignal.throwIfAborted();
-        connection.accessToken = refreshed.accessToken;
-        if (refreshed.refreshToken) connection.refreshToken = refreshed.refreshToken;
-        return refreshed;
+        return account.commit(refreshed, refreshSignal, updateProviderCredentials);
       } : undefined;
-      const result = await resolveCodexModels(connection, { proxyOptions, signal, forceRefresh: true, onUnauthorized });
+      const result = await resolveCodexModels(connection, { ...account.options, proxyOptions, signal, forceRefresh: true, onUnauthorized });
       return result || { models: [], warning: "Live Codex model catalog unavailable." };
     },
   },
@@ -186,7 +209,7 @@ const PROVIDER_MODELS_CONFIG = {
     authHeader: "Authorization",
     authPrefix: "Bearer ",
     parseResponse: (data) => {
-      if (!data?.data) return [];
+      if (!Array.isArray(data?.data)) return null;
       // Filter out embeddings, non-chat models, and disabled models
       return data.data
         .filter(m => m.capabilities?.type === "chat")
@@ -210,7 +233,7 @@ const PROVIDER_MODELS_CONFIG = {
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    parseResponse: (data) => data.data || []
+    parseResponse: (data) => data.data
   },
   "alicode-intl": {
     url: "https://coding-intl.dashscope.aliyuncs.com/v1/models",
@@ -218,7 +241,7 @@ const PROVIDER_MODELS_CONFIG = {
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    parseResponse: (data) => data.data || []
+    parseResponse: (data) => data.data
   },
   "alims-intl": {
     url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/models",
@@ -226,7 +249,7 @@ const PROVIDER_MODELS_CONFIG = {
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    parseResponse: (data) => data.data || []
+    parseResponse: (data) => data.data
   },
   "volcengine-ark": createOpenAIModelsConfig("https://ark.cn-beijing.volces.com/api/coding/v3/models"),
   byteplus: createOpenAIModelsConfig("https://ark.ap-southeast.bytepluses.com/api/coding/v3/models"),
@@ -288,32 +311,14 @@ const PROVIDER_MODELS_CONFIG = {
 
   // Custom resolvers (non-OpenAI-shaped APIs / token-refresh flows)
   kiro: {
-    customResolver: async (connection, proxyOptions, signal) => {
-      const credentials = {
-        id: connection.id,
-        accessToken: connection.accessToken,
-        refreshToken: connection.refreshToken,
-        providerSpecificData: connection.providerSpecificData || {}
-      };
+    customResolver: async (connection, proxyOptions, signal, account, refresh) => {
       let warning;
       try {
-        const result = await resolveKiroModels(credentials, {
-          log: console,
-          proxyOptions,
-          signal,
-          onCredentialsRefreshed: async (refreshed) => {
-            signal?.throwIfAborted();
-            if (refreshed?.accessToken) {
-              await updateProviderCredentials(connection.id, {
-                accessToken: refreshed.accessToken,
-                refreshToken: refreshed.refreshToken || connection.refreshToken,
-                expiresIn: refreshed.expiresIn,
-              });
-              signal?.throwIfAborted();
-              connection.accessToken = refreshed.accessToken;
-              if (refreshed.refreshToken) connection.refreshToken = refreshed.refreshToken;
-            }
-          }
+        // Kiro updates its local proof after a successful retry. Keep the
+        // selected registration and its health-write fence immutable.
+        const result = await resolveKiroModels({ ...connection }, {
+          ...account.options, log: console, proxyOptions, signal, forceRefresh: refresh, allowRefresh: account.canRefresh,
+          onCredentialsRefreshed: async refreshed => !!await account.commit(refreshed, signal, updateProviderCredentials),
         });
         if (result?.models?.length) {
           return {
@@ -333,9 +338,8 @@ const PROVIDER_MODELS_CONFIG = {
         warning = "Kiro returned no models; falling back to static catalog.";
       } catch (error) {
         signal?.throwIfAborted();
-        if (error.message?.includes("strictProxy=true")) throw error;
-        warning = `Failed to fetch Kiro models: ${error.message}`;
-        console.log("Failed to fetch Kiro models dynamically, falling back to static:", error.message);
+        if (catalogDenial(error) || error.message?.includes("strictProxy=true")) throw error;
+        warning = "Failed to fetch Kiro models.";
       }
       return { models: [], warning };
     }
@@ -375,8 +379,7 @@ const PROVIDER_MODELS_CONFIG = {
       } catch (error) {
         signal?.throwIfAborted();
         if (error.message?.includes("strictProxy=true")) throw error;
-        warning = `Failed to fetch Qoder models: ${error.message}`;
-        console.log("Failed to fetch Qoder models dynamically, falling back to static:", error.message);
+        warning = "Failed to fetch Qoder models.";
       }
       return { models: [], warning };
     },
@@ -384,12 +387,13 @@ const PROVIDER_MODELS_CONFIG = {
   zed: {
     // Zed serves a rotating hosted catalog; resolve it live through the LLM
     // token exchange so combos can pick current models (9router #4244).
-    customResolver: async (connection, proxyOptions) => {
+    customResolver: async (connection, proxyOptions, signal, account) => {
       if (!connection.accessToken) {
         return { error: "No valid token found", status: 401 };
       }
       try {
         const { resolveZedModels } = await import("open-sse/shared/zedAuth.js");
+        if (!await account.isCurrent(signal)) return { error: "Connection unavailable", status: 409 };
         const entry = await resolveZedModels({
           accessToken: connection.accessToken,
           apiKey: connection.apiKey,
@@ -400,7 +404,8 @@ const PROVIDER_MODELS_CONFIG = {
         return { error: "Zed returned no models", status: 502 };
       } catch (error) {
         if (error.message?.includes("strictProxy=true")) throw error;
-        return { error: `Failed to fetch Zed models: ${error.message}`, status: 500 };
+        signal?.throwIfAborted();
+        return { error: "Failed to fetch Zed models.", status: 500 };
       }
     },
   },
@@ -408,20 +413,13 @@ const PROVIDER_MODELS_CONFIG = {
     customResolver: googleModelsResolver("gemini-cli")
   },
   "grok-cli": {
-    customResolver: async (connection, proxyOptions, signal) => {
+    customResolver: async (connection, proxyOptions, signal, account) => {
       const result = await resolveGrokCliModels({
         ...connection,
         connectionId: connection.id,
       }, {
-        log: console,
-        proxyOptions,
-        signal,
-        onCredentialsRefreshed: async (refreshed) => {
-          await updateProviderCredentials(connection.id, {
-            ...refreshed,
-            existingProviderSpecificData: connection.providerSpecificData || {},
-          });
-        },
+        ...account.options, log: console, proxyOptions, signal, allowRefresh: account.canRefresh,
+        onCredentialsRefreshed: async refreshed => !!await account.commit(refreshed, signal, updateProviderCredentials),
       });
       if (result.models.length || result.complete === true) return result;
       return {
@@ -431,19 +429,12 @@ const PROVIDER_MODELS_CONFIG = {
     },
   },
   "ollama-local": {
-    customResolver: async (connection, proxyOptions) => {
+    customResolver: async (connection, proxyOptions, signal) => {
       const url = `${resolveOllamaLocalHost(connection)}/api/tags`;
-      const response = await proxyAwareFetch(url, {
-        method: "GET",
-        headers: { "Content-Type": "application/json" }
-      }, proxyOptions);
-      if (!response.ok) {
-        const errorText = await response.text();
-        console.log("Error fetching models from ollama-local:", errorText);
-        return { error: `Failed to fetch models: ${response.status}`, status: response.status };
-      }
-      const data = await response.json();
-      return { models: parseOpenAIStyleModels(data) };
+      const result = await fetchSavedCatalog(url, {
+        method: "GET", headers: { "Content-Type": "application/json" },
+      }, proxyOptions, signal);
+      return result.error ? result : { models: result.rows };
     }
   }
 };
@@ -456,21 +447,23 @@ export async function GET(request, { params }) {
   if (!(await requireAuth(request))) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
+  let account;
   try {
     request.signal?.throwIfAborted();
     const { id } = await params;
     const connection = await getProviderConnectionById(id);
-
+    request.signal?.throwIfAborted();
     if (!connection) {
       return NextResponse.json({ error: "Connection not found" }, { status: 404 });
     }
-    if (requiresOfficialAgent(connection.provider)) return officialAgentResponse();
-
+    const provider = catalogProvider(connection.provider);
+    if (!catalogAllowed(connection, provider)) return unavailable(connection);
+    account = selectCatalogAccount(connection, { read: getProviderConnectionById });
     const proxyOptions = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
-    request.signal?.throwIfAborted();
+    if (!await account.isCurrent(request.signal)) return unavailable(connection);
 
-    const anthropicCompatible = isAnthropicCompatibleProvider(connection.provider);
-    if (anthropicCompatible || isOpenAICompatibleProvider(connection.provider)) {
+    const anthropicCompatible = isAnthropicCompatibleProvider(provider);
+    if (anthropicCompatible || isOpenAICompatibleProvider(provider)) {
       const baseUrl = normalizeProviderNodeBaseUrl(connection.providerSpecificData?.baseUrl, anthropicCompatible ? "/messages" : "");
       if (!baseUrl) {
         return NextResponse.json({ error: PROVIDER_NODE_URL_ERROR }, { status: 400 });
@@ -482,14 +475,12 @@ export async function GET(request, { params }) {
           ...(anthropicCompatible ? { "x-api-key": connection.apiKey, "anthropic-version": "2023-06-01" } : {}),
         },
       }, proxyOptions, request.signal);
+      if (!await account.isCurrent(request.signal)) return unavailable(connection);
       if (result.error) return NextResponse.json({ error: result.error }, { status: result.status });
-      const data = result.data;
-      if (!data || typeof data !== "object") {
-        return NextResponse.json({ error: "Invalid compatible provider catalog response" }, { status: 502 });
-      }
-      const models = (data.data || data.models || []).map((m) => {
-        if (!m || typeof m !== "object") return { id: String(m), name: String(m) };
-        return { ...m, name: m.name || m.label || m.id };
+      request.signal?.throwIfAborted();
+      const models = result.rows.map(row => {
+        const model = listedModel(row);
+        return withListedContext(connection.provider, { ...model, name: model.name || model.label || model.id });
       });
 
       return NextResponse.json({
@@ -501,8 +492,8 @@ export async function GET(request, { params }) {
 
     // Registry-backed discovery, including TokenRouter, must distinguish a
     // successful empty list from HTTP/auth failures and unsupported providers.
-    const config = PROVIDER_MODELS_CONFIG[connection.provider] || (deriveModelsUrl(connection.provider)
-      ? createNativeApiModelsConfig(connection.provider, !refresh) : null);
+    const config = Object.hasOwn(PROVIDER_MODELS_CONFIG, provider) ? PROVIDER_MODELS_CONFIG[provider]
+      : deriveModelsUrl(provider) ? createNativeApiModelsConfig(provider, !refresh) : null;
     if (!config) {
       return NextResponse.json(
         { error: `Provider ${connection.provider} does not support models listing` },
@@ -512,21 +503,24 @@ export async function GET(request, { params }) {
 
     // Config-driven custom resolver path (OAuth refresh, non-OpenAI shape, etc.)
     if (typeof config.customResolver === "function") {
-      const result = await config.customResolver(connection, proxyOptions, request.signal);
-      request.signal?.throwIfAborted();
+      const result = await config.customResolver(connection, proxyOptions, request.signal, account, refresh);
+      if (!await account.isCurrent(request.signal)) return unavailable(connection);
       if (result.error) {
         return NextResponse.json({ error: result.error }, { status: result.status || 500 });
       }
-      if (refresh && !result.warning) await invalidateModelsResponse();
+      if (refresh && !result.warning) {
+        await invalidateModelsResponse();
+        if (!await account.isCurrent(request.signal)) return unavailable(connection);
+      }
       return NextResponse.json({
         provider: connection.provider,
         connectionId: connection.id,
-        models: filterAdvertisedModels(connection.provider, result.models),
+        models: filterAdvertisedModels(provider, result.models),
         ...(result.warning ? { warning: result.warning } : {})
       });
     }
 
-    const token = connection.provider === "github"
+    const token = provider === "github"
       ? connection.providerSpecificData?.copilotToken || connection.accessToken || connection.apiKey
       : connection.apiKey || connection.accessToken;
     if (!token) {
@@ -537,7 +531,7 @@ export async function GET(request, { params }) {
     if (config.authHeader) {
       headers[config.authHeader] = (config.authPrefix || "") + token;
     }
-    if (connection.apiKey && token === connection.apiKey && new URL(config.url).origin === PUBLIC_API_ORIGINS[connection.provider]) {
+    if (connection.apiKey && token === connection.apiKey && new URL(config.url).origin === PUBLIC_API_ORIGINS[provider]) {
       headers["User-Agent"] = KITSUNE_API_USER_AGENT;
     }
 
@@ -551,23 +545,42 @@ export async function GET(request, { params }) {
       fetchOptions.body = JSON.stringify(config.body);
     }
 
-    const result = await fetchSavedCatalog(config.url, fetchOptions, proxyOptions, request.signal);
+    const result = await fetchSavedCatalog(config.url, fetchOptions, proxyOptions, request.signal, provider);
+    if (!await account.isCurrent(request.signal)) return unavailable(connection);
     if (result.error) return NextResponse.json({ error: result.error }, { status: result.status });
-    const data = result.data;
-    const models = config.parseResponse(data).map((model) => normalizeLiveModel(connection.provider, model)).filter(Boolean);
+    request.signal?.throwIfAborted();
+    const rows = config.parseResponse(result.data);
+    if (!Array.isArray(rows)) {
+      return NextResponse.json({ error: "Invalid provider catalog response" }, { status: 502 });
+    }
+    const models = rows.map(row => normalizeLiveModel(provider, listedModel(row))).filter(Boolean);
 
     if (refresh && connection.apiKey && token === connection.apiKey) {
       // Legacy adapters parse their own wire format. Let public discovery
       // rebuild with its own parser instead of publishing raw dashboard rows.
-      invalidateApiKeyCatalog(connection.provider, connection.apiKey);
+      invalidateApiKeyCatalog(provider, connection.apiKey);
       await invalidateModelsResponse();
+      if (!await account.isCurrent(request.signal)) return unavailable(connection);
     }
     return NextResponse.json({
       provider: connection.provider,
       connectionId: connection.id,
-      models: filterAdvertisedModels(connection.provider, models)
+      models: filterAdvertisedModels(provider, models)
     });
   } catch (error) {
+    if (account && requiresOfficialAgent(account.provider)) return officialAgentResponse();
+    const decision = catalogDenial(error);
+    if (decision && account) {
+      if (request.signal?.aborted) return new Response(null, { status: 499 });
+      try {
+        await account.record(decision, request.signal);
+      } catch {
+        if (request.signal?.aborted) return new Response(null, { status: 499 });
+        return catalogRefusal({ status: 503, code: "catalog_account_unavailable", message: "Unable to verify the selected connection." });
+      }
+      if (requiresOfficialAgent(account.provider)) return officialAgentResponse();
+      return catalogRefusal(decision);
+    }
     const proxyRejected = error.message?.includes("strictProxy=true");
     const message = proxyRejected ? "Configured account proxy unavailable (strictProxy=true)" : "Failed to fetch models";
     console.log("Error fetching provider models:", message);

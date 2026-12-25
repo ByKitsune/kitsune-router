@@ -2,19 +2,21 @@ import { nativeProfilesOnly } from "open-sse/services/nativeProfileGuard.js";
 import { withAccountLoad } from "../services/accountLoad.js";
 import {
   extractApiKey, isValidApiKey,
-  getProviderCredentials, markAccountUnavailable, clearAccountError,
+  getProviderCredentials, markAccountUnavailable, clearAccountError, revalidateAccountAdmission,
 } from "../services/auth.js";
 import { getSettings, isApiKeyRequired } from "@/lib/localDb";
 import { getModelInfo, getComboModels } from "../services/model.js";
 import { handleTtsCore } from "open-sse/handlers/ttsCore.js";
 import { getTtsAdapter } from "open-sse/handlers/ttsProviders/index.js";
 import { discardTtsBody } from "open-sse/handlers/ttsProviders/_base.js";
+import { speechParameters } from "open-sse/handlers/ttsProviders/parameters.js";
 import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import { AI_PROVIDERS } from "@/shared/constants/providers";
 import { handleComboChat } from "open-sse/services/combo.js";
 import * as log from "../utils/logger.js";
-import { redactAccountName } from "@/shared/utils/accountRedaction.js";
+import { runAudioAttempt } from "./audioAttempt.js";
+import { audioTerminal } from "open-sse/handlers/audioTransport.js";
 import { publicMessage } from "open-sse/utils/clientErrors.js";
 import { withInferenceLimit } from "@/lib/rateLimit/inferenceLimit.js";
 import { withInferenceJsonBody } from "../utils/inferenceJson.js";
@@ -28,7 +30,7 @@ const CREDENTIALED_PROVIDERS = new Set(
 );
 
 export async function handleTts(request) {
-  const cancelled = () => errorResponse(499, "Client closed request");
+  const cancelled = () => audioTerminal(499, "Client closed request").response;
   if (request.signal?.aborted) return cancelled();
   const apiKey = extractApiKey(request);
   const settings = await getSettings();
@@ -44,12 +46,14 @@ export async function handleTts(request) {
     if (request.signal?.aborted) return cancelled();
     const url = new URL(request.url);
     const modelStr = body.model;
-    const responseFormat = url.searchParams.get("response_format");
+    const responseFormat = url.searchParams.get("response_format") ?? body.response_format;
     const language = body.language || "";
     const style = body.style || "";
-    log.request("POST", `${url.pathname} | ${modelStr} | format=${responseFormat}${language ? ` | lang=${language}` : ""}`);
     if (typeof modelStr !== "string" || !modelStr.trim()) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing model");
     if (typeof body.input !== "string" || !body.input.trim()) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing required field: input");
+    if (responseFormat != null && typeof responseFormat !== "string") return errorResponse(400, "Expected a speech response format", { param: "response_format" });
+    if (typeof language !== "string" || typeof style !== "string") return errorResponse(400, "Speech language and style must be strings");
+    log.request("POST", url.pathname);
 
     // Combo expansion: model may be a combo name → run fallback/round-robin across models
     const comboModels = await getComboModels(modelStr);
@@ -62,7 +66,7 @@ export async function handleTts(request) {
       const combo = handleComboChat({
         body,
         models: comboModels,
-        handleSingleModel: (b, m) => handleSingleModelTts(b, m, responseFormat, language, style, request.signal),
+        handleSingleModel: (b, m) => handleSingleModelTts(b, m, responseFormat, language, style, request.signal, apiKey),
         log,
         signal: request.signal,
         comboName: modelStr,
@@ -82,46 +86,46 @@ export async function handleTts(request) {
       finally { request.signal?.removeEventListener("abort", onAbort); }
     }
 
-    return handleSingleModelTts(body, modelStr, responseFormat, language, style, request.signal);
+    return handleSingleModelTts(body, modelStr, responseFormat, language, style, request.signal, apiKey);
   }));
 }
 
-const handleSingleModelTts = withAccountLoad(async (accountLoad, body, modelStr, responseFormat, language, style, signal) => {
-  const cancelled = () => errorResponse(499, "Client closed request");
+const handleSingleModelTts = withAccountLoad(async (accountLoad, body, modelStr, responseFormat, language, style, signal, apiKey) => {
+  const cancelled = () => audioTerminal(499, "Client closed request").response;
   if (signal?.aborted) return cancelled();
   const modelInfo = await getModelInfo(modelStr);
   if (signal?.aborted) return cancelled();
   if (!modelInfo.provider) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid model format");
 
   const { provider, model } = modelInfo;
+  if (typeof model !== "string" || !model.trim()) return errorResponse(400, "Missing speech model", { param: "model" });
   const voice = body.voice;
-  const usesBodyVoice = provider === "openrouter" || provider === "fish-audio" && !model.includes("/")
-    || provider === "elevenlabs" && /^eleven_[^/]+$/.test(model);
-  if (usesBodyVoice && voice !== undefined && (typeof voice !== "string" || !voice.trim())) {
-    return errorResponse(HTTP_STATUS.BAD_REQUEST, "voice must be a nonempty string", { param: "voice" });
-  }
-  const modelVoice = provider === "openai" && typeof model === "string" ? model.split("/") : null;
-  const retirement = getRetiredModelResponse(provider, modelVoice?.length === 2 ? modelVoice[0] : model, "tts");
+  const modelId = ["openai", "elevenlabs", "gemini", "fish-audio"].includes(provider) ? model.split("/", 1)[0] : model;
+  const retirement = getRetiredModelResponse(provider, modelId, "tts");
   if (retirement) return retirement;
-  const format = provider === "openrouter" ? responseFormat ?? body.response_format ?? null
-    : provider === "openai" || provider === "ollama-local"
-      ? responseFormat ?? body.response_format ?? (provider === "openai" ? "mp3" : "wav")
-      : responseFormat || "mp3";
-  log.info("ROUTING", `Provider: ${provider}, Voice: ${model}`);
+  const parameters = speechParameters(provider, model, responseFormat, body);
+  if (parameters.success === false) return parameters.response;
+  const format = parameters.responseFormat;
+  log.info("ROUTING", `Speech provider: ${provider}`);
+  const synthesize = credentials => runAudioAttempt("TTS", {
+    provider, model, credentials, apiKey, signal,
+  }, audio => provider === "ollama-local"
+    ? getTtsAdapter(provider).synthesize(body.input, model, credentials, format, {
+        signal, voice, speed: body.speed, instructions: body.instructions, audio,
+      })
+    : handleTtsCore({ provider, model, input: body.input, credentials, responseFormat: format, language, style, signal, voice, parameters, audio }));
 
   // noAuth providers — no credential needed
   if (!CREDENTIALED_PROVIDERS.has(provider)) {
     if (nativeProfilesOnly()) return errorResponse(HTTP_STATUS.BAD_REQUEST, "A configured profile is required");
-    const result = await handleTtsCore({ provider, model, input: body.input, responseFormat: format, language, style, signal, voice });
+    const result = await synthesize();
     if (signal?.aborted) { discardTtsBody(result.response); return cancelled(); }
-    if (result.success) return result.response;
-    return errorResponse(result.status || HTTP_STATUS.BAD_GATEWAY, result.error || "TTS failed");
+    return result.response || errorResponse(result.status || HTTP_STATUS.BAD_GATEWAY, result.error || "TTS failed");
   }
 
   // Credentialed providers — fallback loop (same pattern as embeddings)
   const excludeConnectionIds = new Set();
-  let lastError = null;
-  let lastStatus = null;
+  let lastRejection;
 
   while (true) {
     if (signal?.aborted) return cancelled();
@@ -129,24 +133,21 @@ const handleSingleModelTts = withAccountLoad(async (accountLoad, body, modelStr,
     if (signal?.aborted) return cancelled();
 
     if (!credentials || credentials.allRateLimited) {
+      if (lastRejection) return lastRejection;
       if (credentials?.allRateLimited) {
-        const msg = lastError || credentials.lastError || "Unavailable";
-        const status = lastStatus || Number(credentials.lastErrorCode) || HTTP_STATUS.SERVICE_UNAVAILABLE;
-        return unavailableResponse(status, `[${provider}/${model}] ${msg}`, credentials.retryAfter, credentials.retryAfterHuman);
+        const status = Number(credentials.lastErrorCode) || HTTP_STATUS.SERVICE_UNAVAILABLE;
+        return unavailableResponse(status, publicMessage("all_accounts_unavailable"), credentials.retryAfter, credentials.retryAfterHuman);
       }
       if (excludeConnectionIds.size === 0) return errorResponse(HTTP_STATUS.BAD_REQUEST, publicMessage("no_credentials"));
-      return errorResponse(lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable");
+      return errorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, publicMessage("all_accounts_unavailable"));
     }
 
-    log.info("AUTH", `\x1b[32mUsing ${provider} account: ${redactAccountName(credentials.connectionName, credentials.connectionId)}\x1b[0m`);
-
-    // Preserve Ollama's native voice/format/error contract; other adapters use
-    // the shared account-bound transport and caller cancellation in TTS core.
-    const result = provider === "ollama-local"
-      ? await getTtsAdapter(provider).synthesize(body.input, model, credentials, format, {
-          signal, voice: body.voice, speed: body.speed, instructions: body.instructions,
-        })
-      : await handleTtsCore({ provider, model, input: body.input, credentials, responseFormat: format, language, style, signal, voice });
+    if (credentials._healthWriteFence && !await revalidateAccountAdmission(credentials, credentials, model)) {
+      if (signal?.aborted) return cancelled();
+      excludeConnectionIds.add(credentials.connectionId);
+      continue;
+    }
+    const result = await synthesize(credentials);
 
     if (signal?.aborted || result.status === 499) { discardTtsBody(result.response); return cancelled(); }
     if (result.localFailure) return result.response;
@@ -167,12 +168,12 @@ const handleSingleModelTts = withAccountLoad(async (accountLoad, body, modelStr,
       return result.response;
     }
 
-    const { shouldFallback } = await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model);
+    const { shouldFallback } = await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model,
+      ...(credentials._healthWriteFence || result.resetsAtMs ? [result.resetsAtMs ?? null, null, credentials._healthWriteFence] : []));
     if (signal?.aborted) return cancelled();
     if (shouldFallback) {
       excludeConnectionIds.add(credentials.connectionId);
-      lastError = result.error;
-      lastStatus = result.status;
+      lastRejection = result.response;
       continue;
     }
     return result.response || errorResponse(result.status, result.error);

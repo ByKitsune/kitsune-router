@@ -4,6 +4,7 @@ import { OLLAMA_USAGE_CONFIG } from "../../open-sse/config/ollamaUsageConfig.js"
 vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: vi.fn() }));
 import { proxyAwareFetch } from "../../open-sse/utils/proxyFetch.js";
 import { getUsageForProvider } from "../../open-sse/services/usage.js";
+import { getOllamaUsage } from "../../open-sse/services/usage/ollama.js";
 import { parseQuotaData } from "../../src/app/(dashboard)/dashboard/usage/components/ProviderLimits/utils.js";
 import { normalizeQuotasToSnapshot } from "../../src/sse/services/quotaAwareSelection.js";
 
@@ -31,13 +32,66 @@ describe("Ollama Cloud balance migration (9router #5025/#5026)", () => {
     } });
     expect(usage.quotas["Session (5h)"].remaining).toBeUndefined();
     expect(proxyAwareFetch.mock.calls.map(([url]) => url)).toEqual([
-      OLLAMA_USAGE_CONFIG.usageUrl, OLLAMA_USAGE_CONFIG.meUrl, OLLAMA_USAGE_CONFIG.balanceUrl,
+      `${OLLAMA_USAGE_CONFIG.usageUrl}?range=7d&group_by=model`, OLLAMA_USAGE_CONFIG.meUrl, OLLAMA_USAGE_CONFIG.balanceUrl,
     ]);
     for (const [, options, route] of proxyAwareFetch.mock.calls) {
       expect(options.headers.Authorization).toBe("Bearer fixture-ollama-key");
       expect(options.signal).toBeInstanceOf(AbortSignal);
+      expect(options.redirect).toBe("error");
       expect(route).toEqual(proxy);
     }
+  });
+
+  it("does not request model activity or account details during a routing probe", async () => {
+    proxyAwareFetch.mockResolvedValueOnce(response({ included: { session: { remaining_percent: 13 } } }));
+    const usage = await getOllamaUsage(connection.apiKey);
+    expect(usage.quotas["Session (5h)"].remainingPercentage).toBe(13);
+    expect(proxyAwareFetch.mock.calls.map(([url]) => url)).toEqual([OLLAMA_USAGE_CONFIG.balanceUrl]);
+  });
+
+  it("separates reported model activity from quota even when no budget is reported", async () => {
+    proxyAwareFetch.mockResolvedValueOnce(response({
+      range: "7d", scope: "self", totals: {
+        request_count: 12, usage_usd: 0.00123, groups: [
+          { model: "example:model", request_count: 11, usage_usd: 0.00123, extra: "private" },
+          { model: "legacy", request_count: 1 },
+          { model: "unmeasured", request_count: -1, usage_usd: "" },
+        ],
+      },
+    })).mockResolvedValueOnce(response({ Plan: "free" })).mockResolvedValueOnce(response({ purchased: { balance_usd: 0 } }));
+    const usage = await getUsageForProvider(connection);
+    expect(usage.activity).toEqual({
+      range: "7d", requests: 12, usageUsd: 0.00123,
+      models: [
+        { model: "example:model", requests: 11, usageUsd: 0.00123 },
+        { model: "legacy", requests: 1, usageUsd: null },
+      ],
+    });
+    expect(Object.keys(usage.quotas)).toEqual(["Purchased Credits"]);
+    expect(normalizeQuotasToSnapshot("ollama", usage).remainingFraction).toBeNull();
+  });
+
+  it("does not mistake a positive sub-cent balance for an exhausted monthly window", async () => {
+    mockBalance({ included: { allowance_usd: 100, balance_usd: 0.0001 } });
+    const usage = await getUsageForProvider(connection);
+    expect(usage.quotas["Allowance ($)"].remainingPercentage).toBeGreaterThan(0);
+    expect(normalizeQuotasToSnapshot("ollama", usage).blockingExhausted).toBe(false);
+  });
+
+  it("keeps an included balance without inventing an unreported allowance", async () => {
+    mockBalance({ included: { balance_usd: 1.25 } });
+    const usage = await getUsageForProvider(connection);
+    expect(usage.quotas["Included Credits"]).toMatchObject({ balance: 1.25, isCreditBalance: true });
+    expect(normalizeQuotasToSnapshot("ollama", usage).remainingFraction).toBeNull();
+  });
+
+  it("rejects a partial successful balance response and keeps live history", async () => {
+    proxyAwareFetch.mockResolvedValueOnce(response({ range: "7d", scope: "self", totals: { request_count: 0 } }))
+      .mockResolvedValueOnce(response({ Plan: "free" }))
+      .mockResolvedValueOnce(response({ included: { weekly: { remaining_percent: 100 } } }, 206));
+    expect(await getUsageForProvider(connection)).toMatchObject({
+      activity: { requests: 0, usageUsd: null }, message: "Unable to fetch Ollama Cloud usage.", quotas: {},
+    });
   });
 
   it.each([404, 410])("uses the replacement endpoint after history endpoint HTTP %s", async (status) => {
@@ -116,7 +170,7 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import * as quotaHelpers from "../../src/app/(dashboard)/dashboard/usage/components/ProviderLimits/utils.js";
 
-function renderQuotas(quotas) {
+function renderQuotas(quotas, options = {}) {
   const require = createRequire(import.meta.url);
   const filename = fileURLToPath(new URL("../../src/app/(dashboard)/dashboard/usage/components/ProviderLimits/QuotaTable.js", import.meta.url));
   const code = require("next/dist/compiled/babel/core").transformSync(readFileSync(filename, "utf8"), {
@@ -134,7 +188,7 @@ function renderQuotas(quotas) {
       return require(id);
     },
   }, { filename });
-  return renderToStaticMarkup(React.createElement(fixtureModule.exports.default, { quotas }));
+  return renderToStaticMarkup(React.createElement(fixtureModule.exports.default, { quotas, ...options }));
 }
 
 describe("Ollama quota monetary display", () => {
@@ -149,6 +203,42 @@ describe("Ollama quota monetary display", () => {
     expect(html).not.toContain("Unlimited");
     expect(html).not.toContain("width:");
     expect(html).not.toContain("NaN");
+  });
+
+  it("shows model usage independently from limits and distinguishes unreported USD from zero", () => {
+    const html = renderQuotas([], { activity: {
+      requests: 9, usageUsd: 0.00001, models: [
+        { model: "first:model", requests: 8, usageUsd: null },
+        { model: "second:model", requests: 1, usageUsd: 0 },
+      ],
+    } });
+    expect(html).toContain("$0.00001");
+    expect(html).toContain("first:model");
+    expect(html).toContain("—");
+    expect(html).toContain("$0.00");
+    expect(html).not.toContain("width:");
+  });
+
+  it("shows an unknown quota, zero limit and explicit unlimited as distinct text without a meter", () => {
+    const rows = parseQuotaData("openrouter", { quotas: { budget: { name: "Budget", total: 0, used: 0, unit: "USD" } } });
+    const html = renderQuotas([...rows, { name: "Missing", used: null, total: 100 }, { name: "Extras", used: 2, unlimited: true }],
+      { provider: "openrouter" });
+    expect(html).toContain("Zero limit");
+    expect(html).toContain("Not reported");
+    expect(html).toContain("Unlimited");
+    expect(html).not.toContain("width:");
+    expect(html).not.toContain("NaN");
+  });
+
+  it("keeps a fractional window above zero and a non-recurring expiration separate from a reset", () => {
+    const html = renderQuotas([
+      { name: "Bonus", total: 100, used: 99.999, recurring: false, resetAt: "2026-11-01T00:00:00Z" },
+      { name: "Regular", total: 100, used: 100, resetAt: "2026-11-02T00:00:00Z" },
+    ], { now: Date.parse("2026-10-31T00:00:00Z") });
+    expect(html).toContain("&lt;0.01%");
+    expect(html).toContain("Expires in 1d");
+    expect(html).toContain("Resets in 2d");
+    expect(html).toContain("aria-valuenow=\"0\"");
   });
 
   it("renders included USD allowance with its genuine used/total and percent", () => {

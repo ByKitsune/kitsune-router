@@ -3,6 +3,7 @@
 // never hardcoded per-model here. See .docs/thinking/plan.md MATRIX VI-A.
 
 import { claude56Family } from "./claude56.js";
+import { normalizeGoogleThinkingAliases, readGoogleThinking } from "./googleThinking.js";
 import { getCapabilitiesForModel } from "../../providers/capabilities.js";
 import { getThinkingLevels } from "../../providers/thinkingLevels.js";
 import { getReviewedModelMetadata } from "../../providers/metadata/reviewed.js";
@@ -42,8 +43,8 @@ export function parseSuffix(model) {
   if (!m) return { cleanModel: model, override: null };
   const cleanModel = m[1].trim();
   const raw = m[2].trim().toLowerCase();
-  if (raw === "none" || raw === "off") return { cleanModel, override: { mode: "none" } };
-  if (raw === "auto" || raw === "thinking" || raw === "on") return { cleanModel, override: { mode: "auto" } };
+  if (raw === "none" || raw === "off" || raw === "disabled") return { cleanModel, override: { mode: "none" } };
+  if (raw === "auto" || raw === "thinking" || raw === "on" || raw === "enabled") return { cleanModel, override: { mode: "auto" } };
   if (raw === "ultra") return { cleanModel, override: { mode: "level", level: raw } };
   if (/^\d+$/.test(raw)) return { cleanModel, override: budgetIntent(raw) };
   if (Object.hasOwn(LEVEL_TO_BUDGET, raw)) return { cleanModel, override: { mode: "level", level: raw } };
@@ -59,21 +60,20 @@ function stringIntent(value) {
 }
 
 function budgetIntent(value) {
-  if (value == null || value === "" || typeof value === "boolean") return null;
+  if (typeof value !== "number" && (typeof value !== "string" || !/^(?:-1|\d+)$/.test(value.trim()))) return null;
   const budget = Number(value);
-  if (!Number.isFinite(budget)) return null;
-  return budget === 0 ? { mode: "none" } : budget < 0 ? { mode: "auto" } : { mode: "budget", budget };
-}
-
-function nativeThinkingConfig(body) {
-  return body.thinkingConfig || body.generationConfig?.thinkingConfig || body.request?.generationConfig?.thinkingConfig;
+  if (!Number.isSafeInteger(budget) || budget < -1) return null;
+  return budget === 0 ? { mode: "none" } : budget === -1 ? { mode: "auto" } : { mode: "budget", budget };
 }
 
 // Extract unified thinking intent from a request body (post-translation, mixed shapes).
 // Returns { mode, budget?, level? } or null when no thinking intent present.
 export function extractThinking(body) {
   if (!body || typeof body !== "object") return null;
+  return extractRequestThinking(body, readGoogleThinking(body));
+}
 
+function extractRequestThinking(body, google) {
   const outputEffort = stringIntent(body.output_config?.effort);
   if (outputEffort) return outputEffort;
 
@@ -94,31 +94,21 @@ export function extractThinking(body) {
 
   const thinking = body.thinking;
   if (typeof thinking === "boolean") return { mode: thinking ? "auto" : "none" };
-  if (typeof thinking === "string") return stringIntent(thinking);
+  if (typeof thinking === "string" && thinking.trim()) return stringIntent(thinking);
   if (thinking && typeof thinking === "object") {
     if (thinking.type === "disabled") return { mode: "none" };
-    if (thinking.type === "adaptive" || thinking.type === "enabled") {
-      const budget = Number(thinking.budget_tokens);
-      return Number.isFinite(budget) && budget > 0 ? { mode: "budget", budget } : { mode: "auto" };
+    if (thinking.type === "adaptive" || thinking.type === "enabled" || thinking.type === "auto") {
+      return budgetIntent(thinking.budget_tokens) || { mode: "auto" };
     }
   }
 
-  const config = nativeThinkingConfig(body);
-  if (config && typeof config === "object") {
-    const level = stringIntent(config.thinkingLevel);
-    if (level) return level;
-    const budget = budgetIntent(config.thinkingBudget);
-    if (budget) return budget;
-  }
-
+  const native = stringIntent(google?.level) || budgetIntent(google?.budget);
+  if (native) return native;
   if (body.enable_thinking === false) return { mode: "none" };
-  if (body.enable_thinking === true) {
-    const budget = Number(body.thinking_budget);
-    return Number.isFinite(budget) && budget > 0 ? { mode: "budget", budget } : { mode: "auto" };
-  }
-  const budget = budgetIntent(body.budget_tokens);
+  const budget = budgetIntent(body.thinking_budget) || budgetIntent(body.budget_tokens);
   if (budget) return budget;
-
+  if (body.enable_thinking === true) return { mode: "auto" };
+  if (body.request && google !== undefined) return extractRequestThinking(body.request);
   return null;
 }
 
@@ -131,26 +121,22 @@ export function captureThinking(body) {
   // Claude effort also controls visible output with thinking disabled. Preserve
   // its off switch across formats; transports with independent controls (Kiro)
   // still use extractThinking to read the separate effort.
-  const explicitlyDisabled = body?.thinking === false || body?.thinking?.type === "disabled"
-    || body?.reasoning === false || body?.reasoning?.enabled === false || body?.enable_thinking === false;
-  const cfg = explicitlyDisabled ? { mode: "none" } : extractThinking(body);
-  const config = nativeThinkingConfig(body);
+  const google = readGoogleThinking(body);
+  const cfg = disabledThinkingParam(body, google) ? { mode: "none" } : extractRequestThinking(body, google);
   const nativeDisplay = typeof body.thinking?.display === "string" ? body.thinking.display : undefined;
   const requestedDisplay = nativeDisplay || (body.reasoning && typeof body.reasoning === "object" ? openAIThinkingDisplay(body) : undefined);
-  const includeThoughts = typeof config?.includeThoughts === "boolean" ? config.includeThoughts
+  const includeThoughts = google?.includeThoughts !== undefined ? google.includeThoughts
     : typeof body.reasoning?.exclude === "boolean" ? !body.reasoning.exclude
       : requestedDisplay ? requestedDisplay === "summarized" : undefined;
-  const display = cfg?.mode === "none" ? undefined : nativeDisplay
-    || (includeThoughts === undefined ? openAIThinkingDisplay(body) : includeThoughts ? "summarized" : "omitted");
+  const display = nativeDisplay || (includeThoughts !== undefined ? includeThoughts ? "summarized" : "omitted"
+    : cfg?.mode !== "none" ? openAIThinkingDisplay(body) : undefined);
   if (!cfg && includeThoughts === undefined && !display) return null;
   const responsesReasoning = body.reasoning && typeof body.reasoning === "object" && !Array.isArray(body.reasoning)
     ? { ...body.reasoning } : undefined;
   const claudeOutputConfig = body.output_config && typeof body.output_config === "object"
     ? { ...body.output_config } : undefined;
   const context = getThinkingContext(body);
-  const outputParam = context?.outputParam || ["max_completion_tokens", "max_tokens", "max_output_tokens"].find(key => body[key] != null)
-    || (body.request?.generationConfig?.maxOutputTokens != null ? "request.generationConfig.maxOutputTokens"
-      : body.generationConfig?.maxOutputTokens != null ? "generationConfig.maxOutputTokens" : undefined);
+  const outputParam = context?.outputParam || outputParameter(body);
   return {
     ...cfg, ...(display ? { display } : {}),
     ...(includeThoughts === undefined ? {} : { includeThoughts }),
@@ -163,6 +149,14 @@ export function captureThinking(body) {
   };
 }
 
+function outputParameter(body) {
+  if (body.max_completion_tokens != null) return "max_completion_tokens";
+  if (body.max_tokens != null) return "max_tokens";
+  if (body.max_output_tokens != null) return "max_output_tokens";
+  if (body.request?.generationConfig?.maxOutputTokens != null) return "request.generationConfig.maxOutputTokens";
+  if (body.generationConfig?.maxOutputTokens != null) return "generationConfig.maxOutputTokens";
+}
+
 function unsupportedThinking(param, message) {
   const error = new Error(`${param}: ${message}`);
   error.code = "unsupported_parameter";
@@ -170,46 +164,75 @@ function unsupportedThinking(param, message) {
   throw error;
 }
 
-function requestedThinkingBudgets(body) {
-  return [["thinking.budget_tokens", body.thinking?.budget_tokens], ["thinking_budget", body.thinking_budget], ["budget_tokens", body.budget_tokens],
-    ["thinkingConfig.thinkingBudget", body.thinkingConfig?.thinkingBudget], ["generationConfig.thinkingConfig.thinkingBudget", body.generationConfig?.thinkingConfig?.thinkingBudget],
-    ["request.generationConfig.thinkingConfig.thinkingBudget", body.request?.generationConfig?.thinkingConfig?.thinkingBudget]];
+function requestedThinkingBudgets(body, google) {
+  const budgets = [];
+  for (const [prefix, fields] of [["", body], ["request.", body.request]]) {
+    if (!fields) continue;
+    if (fields.thinking?.budget_tokens != null) budgets.push([`${prefix}thinking.budget_tokens`, fields.thinking.budget_tokens]);
+    if (fields.thinking_budget != null) budgets.push([`${prefix}thinking_budget`, fields.thinking_budget]);
+    if (fields.budget_tokens != null) budgets.push([`${prefix}budget_tokens`, fields.budget_tokens]);
+    if (fields.reasoning?.max_tokens != null) budgets.push([`${prefix}reasoning.max_tokens`, fields.reasoning.max_tokens]);
+  }
+  if (google?.budgetParam) budgets.push([google.budgetParam, google.budget]);
+  return budgets;
 }
 
-function disabledThinkingParam(body) {
+function isOff(value) {
+  return typeof value === "string" && /^(?:none|off|disabled)$/i.test(value.trim());
+}
+
+function isZeroBudget(value) {
+  return value === 0 || (typeof value === "string" && /^0+$/.test(value.trim()));
+}
+
+function disabledControl(body) {
   if (body.thinking?.type === "disabled") return "thinking.type";
-  if (body.thinking === false) return "thinking";
-  if (body.reasoning === false) return "reasoning";
+  if (body.thinking === false || isOff(body.thinking)) return "thinking";
+  if (body.reasoning === false || isOff(body.reasoning)) return "reasoning";
   if (body.reasoning?.enabled === false) return "reasoning.enabled";
   if (body.enable_thinking === false) return "enable_thinking";
-  const efforts = [["reasoning_effort", body.reasoning_effort], ["reasoning.effort", body.reasoning?.effort],
-    ["output_config.effort", body.output_config?.effort], ["thinking", body.thinking], ["reasoning", body.reasoning]];
-  for (const [param, value] of efforts) if (stringIntent(value)?.mode === "none") return param;
-  const budgets = [["reasoning.max_tokens", body.reasoning?.max_tokens], ["budget_tokens", body.budget_tokens]];
-  for (const [param, value] of budgets) if (budgetIntent(value)?.mode === "none") return param;
-  for (const [param, config] of [["thinkingConfig", body.thinkingConfig], ["generationConfig.thinkingConfig", body.generationConfig?.thinkingConfig],
-    ["request.generationConfig.thinkingConfig", body.request?.generationConfig?.thinkingConfig]]) {
-    if (stringIntent(config?.thinkingLevel)?.mode === "none") return `${param}.thinkingLevel`;
-    if (budgetIntent(config?.thinkingBudget)?.mode === "none") return `${param}.thinkingBudget`;
-  }
+  if (isOff(body.reasoning_effort)) return "reasoning_effort";
+  if (isOff(body.reasoning?.effort)) return "reasoning.effort";
+  if (isOff(body.output_config?.effort)) return "output_config.effort";
+  if (isZeroBudget(body.reasoning?.max_tokens)) return "reasoning.max_tokens";
+  if (isZeroBudget(body.budget_tokens)) return "budget_tokens";
+  if (isZeroBudget(body.thinking_budget)) return "thinking_budget";
+  if (isZeroBudget(body.thinking?.budget_tokens)) return "thinking.budget_tokens";
   return null;
+}
+
+function disabledThinkingParam(body, google) {
+  const path = disabledControl(body);
+  if (path) return path;
+  if (isOff(google?.level)) return google.levelParam;
+  if (google?.budget === 0) return google.budgetParam;
+  const nested = body.request && disabledControl(body.request);
+  return nested ? `request.${nested}` : null;
 }
 
 // Admission runs before translation as well as at native dispatch. Never let a
 // registry preset, precedence rule or ordinal clamp hide rejected client intent.
 export function validateThinkingParams(provider, model, body, targetFormat = null, requestedModel = null, options = {}) {
   const nativeProvider = canonicalizeProviderId(provider);
+  if (PROVIDERS[nativeProvider]?.quirks?.preserveReasoningControls) return;
   const alias = PROVIDER_ID_TO_ALIAS[nativeProvider] || nativeProvider;
   const localModel = value => typeof value === "string" && (value.startsWith(`${alias}/`) || value.startsWith(`${nativeProvider}/`))
     ? value.slice(value.indexOf("/") + 1) : value;
   const cleanModel = stripThinkingSuffix(localModel(model));
+  const google = readGoogleThinking(body, true);
+  if (targetFormat === "claude" && (nativeProvider === "claude" || nativeProvider === "anthropic")) {
+    const display = body.thinking?.display;
+    if (display != null && display !== "omitted" && display !== "summarized") {
+      unsupportedThinking("thinking.display", "choose summarized or omitted.");
+    }
+  }
   if (nativeProvider === "kimi") {
     const route = getReviewedModelMetadata(nativeProvider, cleanModel)?.limits;
     if (!route?.rejectsDisabledThinking || route.catalogModelId !== cleanModel || !body || typeof body !== "object") return;
     const context = getThinkingContext(body);
     const requested = localModel(requestedModel || context?.requestedModel || model);
     const providerDefault = options.providerThinkingInjected ?? context?.providerDefault ?? false;
-    const param = parseSuffix(requested).override?.mode === "none" ? "model" : !providerDefault && disabledThinkingParam(body);
+    const param = parseSuffix(requested).override?.mode === "none" ? "model" : !providerDefault && disabledThinkingParam(body, google);
     if (param) unsupportedThinking(param, "this Kimi Code model requires thinking; supply an enabled effort or omit the control.");
     return;
   }
@@ -225,10 +248,10 @@ export function validateThinkingParams(provider, model, body, targetFormat = nul
   const providerDefault = options.providerThinkingInjected ?? context?.providerDefault ?? false;
   setThinkingContext(body, { requestedModel: requested, ...(providerDefault ? { providerDefault: true, explicitBudget: false } : {}) });
   if (miniMaxEfforts && !providerDefault) {
-    const disabled = disabledThinkingParam(body);
+    const disabled = disabledThinkingParam(body, google);
     if (disabled) unsupportedThinking(disabled, "this MiniMax model requires thinking; select a published effort or omit the control.");
     if (body.reasoning_split === false) unsupportedThinking("reasoning_split", "this MiniMax model returns thinking in a separate field.");
-    const numericBudget = [...requestedThinkingBudgets(body), ["reasoning.max_tokens", body.reasoning?.max_tokens]]
+    const numericBudget = requestedThinkingBudgets(body, google)
       .find(([, value]) => budgetIntent(value)?.mode === "budget");
     if (numericBudget || parsed.override?.mode === "budget") unsupportedThinking(numericBudget?.[0] || "model", "this MiniMax model accepts effort levels and has no numeric thinking budget.");
   }
@@ -237,14 +260,14 @@ export function validateThinkingParams(provider, model, body, targetFormat = nul
     const wire = parseSuffix(value.upstreamModelId || value.id);
     return wire.cleanModel === cleanModel && (!parsed.override || parsed.override.mode !== "level" || wire.override?.level === parsed.override.level);
   });
-  const caps = getCapabilitiesForModel(nativeProvider, wireEntry?.id || cleanModel);
   const efforts = [];
   for (const [prefix, value] of [["", body], ["request.", body.request]]) {
     if (!value || providerDefault) continue;
-    for (const [path, effort] of [["reasoning_effort", value.reasoning_effort], ["reasoning.effort", value.reasoning?.effort], ["output_config.effort", value.output_config?.effort]]) {
+    for (const [path, effort] of [["reasoning_effort", value.reasoning_effort], ["reasoning.effort", value.reasoning?.effort], ["output_config.effort", value.output_config?.effort],
+      ["reasoning", typeof value.reasoning === "string" ? value.reasoning : null], ["thinking", typeof value.thinking === "string" ? value.thinking : null]]) {
       // Claude output_config is translated to the closest OpenAI effort.
       if (strictOpenAI && path === "output_config.effort") continue;
-      if (effort != null) efforts.push([`${prefix}${path}`, effort]);
+      if (effort != null && (typeof effort !== "string" || effort.trim())) efforts.push([`${prefix}${path}`, effort]);
     }
   }
   if (parsed.override?.mode === "level") efforts.push(["model", parsed.override.level]);
@@ -255,6 +278,13 @@ export function validateThinkingParams(provider, model, body, targetFormat = nul
 
   if (nativeProvider === "codex" || strictOpenAI || strictZen || miniMaxEfforts) {
     const levels = miniMaxEfforts || (strictOpenAI ? publishedOpenAIEfforts : getThinkingLevels(nativeProvider, cleanModel));
+    if (!providerDefault && (nativeProvider === "codex" || strictZen)) {
+      const disabled = disabledThinkingParam(body, google);
+      if (disabled && !levels?.includes("none")) {
+        const supported = levels?.length ? `this model accepts reasoning effort ${levels.join(", ")}` : "supply a supported effort";
+        unsupportedThinking(disabled, `this model cannot disable thinking; ${supported} or omit the control.`);
+      }
+    }
     for (const [param, raw] of efforts) {
       const effort = typeof raw === "string" ? raw.trim().toLowerCase() : null;
       if (strictOpenAI && effort === "auto") continue;
@@ -268,18 +298,23 @@ export function validateThinkingParams(provider, model, body, targetFormat = nul
     return;
   }
 
+  const caps = getCapabilitiesForModel(nativeProvider, wireEntry?.id || cleanModel);
   const entry = models.find(value => value.id === parsed.cleanModel) || wireEntry;
   const preset = entry && !entry.resolveThinkingTier ? parseSuffix(entry.upstreamModelId || entry.id).override : null;
   const fixed = caps.fixedThinkingEffort || (preset?.mode === "level" ? preset.level : null);
   const geminiLevels = caps.thinkingFormat === "gemini-level" && /^gemini(?:-|$)/i.test(cleanModel);
   const levels = fixed ? [fixed] : caps.thinkingEfforts?.length ? caps.thinkingEfforts
-    : geminiLevels && entry ? ["low", "medium", "high"] : [];
+    : geminiLevels ? (entry ? ["low", "medium", "high"] : getThinkingLevels(nativeProvider, cleanModel) || []) : [];
+  const budgetRoute = !fixed && caps.thinkingFormat === "gemini-budget";
+  const canDisable = budgetRoute && caps.thinkingCanDisable !== false;
+  const disabled = !providerDefault && disabledThinkingParam(body, google);
+  if (disabled && !canDisable) unsupportedThinking(disabled, "this route cannot disable thinking; select a supported effort or a different route.");
+  if (parsed.override?.mode === "auto") efforts.push(["model", "auto"]);
+  if (!providerDefault && body.thinking?.type === "auto" && !body.output_config?.effort) efforts.push(["thinking.type", "auto"]);
   let selected;
   for (const [param, raw] of efforts) {
-    const effort = typeof raw === "string" ? raw.trim().toLowerCase() : null;
-    const canDisable = !fixed && caps.thinkingCanDisable !== false && caps.thinkingFormat === "gemini-budget";
-    if (effort === "none" && canDisable) continue;
-    if (!effort || !levels.includes(effort)) {
+    const effort = isOff(raw) ? "none" : typeof raw === "string" ? raw.trim().toLowerCase() : null;
+    if (!(effort === "none" && canDisable) && !(effort === "auto" && budgetRoute) && !levels.includes(effort)) {
       unsupportedThinking(param, fixed
         ? `this route fixes thinking effort to ${fixed}; use that effort, omit ${param}, or select a different tier.`
         : levels.length ? `this route accepts thinking effort ${levels.join(", ")}; use a supported value or omit ${param}.`
@@ -288,17 +323,33 @@ export function validateThinkingParams(provider, model, body, targetFormat = nul
     if (selected && selected !== effort) unsupportedThinking(param, "conflicting effort controls cannot be preserved; supply one matching effort.");
     selected = effort;
   }
-  const numeric = requestedThinkingBudgets(body);
-  if (parsed.override?.mode === "budget") numeric.push(["model", parsed.override.budget]);
-  if (fixed && !providerDefault && context?.explicitBudget !== false) {
-    for (const [param, value] of numeric) if (value != null) unsupportedThinking(param, `this route fixes thinking effort to ${fixed}; omit the numeric budget or select a route that supports it.`);
-    if (body.thinking?.type === "disabled") unsupportedThinking("thinking.type", `this route fixes thinking effort to ${fixed}; select a route that supports disabled thinking.`);
-  }
-  for (const [prefix, value] of [["thinkingConfig", body.thinkingConfig], ["generationConfig.thinkingConfig", body.generationConfig?.thinkingConfig], ["request.generationConfig.thinkingConfig", body.request?.generationConfig?.thinkingConfig]]) {
-    if (value?.thinkingLevel == null) continue;
-    const level = value.thinkingLevel;
-    if (!geminiLevels || !levels.includes(level)) unsupportedThinking(`${prefix}.thinkingLevel`, "this route does not support that native thinking level; use a declared tier or a supported native thinking budget.");
+  if (google?.level !== undefined) {
+    const level = isOff(google.level) ? "none" : google.level;
+    const supported = geminiLevels && levels.includes(level) || level === "none" && canDisable || level === "auto" && budgetRoute;
+    if (!supported) unsupportedThinking(google.levelParam, "this route does not support that native thinking level; use a declared tier or a supported native thinking budget.");
     if (selected && selected !== level) unsupportedThinking(efforts[0][0], "the effort conflicts with the native thinking level; supply one matching control.");
+    selected = level;
+  }
+  // Generated budgets are fitted by final dispatch. A caller's numeric choice
+  // must never be discarded by a registry tier, another alias or a suffix.
+  const numeric = !providerDefault && context?.explicitBudget !== false ? requestedThinkingBudgets(body, google) : [];
+  if (parsed.override?.mode === "budget") numeric.push(["model", parsed.override.budget]);
+  let selectedBudget;
+  for (const [param, value] of numeric) {
+    if (fixed || geminiLevels) unsupportedThinking(param, "this route only accepts declared thinking levels; omit the numeric budget or choose a budgeted route.");
+    if (!Number.isSafeInteger(value) || value < -1) {
+      throw Object.assign(new Error(`${param} must be an integer at least -1.`), { code: "invalid_thinking_budget", param });
+    }
+    if ((selectedBudget !== undefined && value !== selectedBudget) || (selected && !(selected === "none" && value === 0) && !(selected === "auto" && value === -1))) {
+      unsupportedThinking(param, "conflicting thinking controls cannot be preserved; supply one matching control.");
+    }
+    if (value > 0 && value < caps.thinkingRange?.min) {
+      throw Object.assign(new Error(`${param} must be at least ${caps.thinkingRange.min} tokens for enabled thinking.`), { code: "invalid_thinking_budget", param });
+    }
+    if (caps.thinkingRange?.max > 0 && value > caps.thinkingRange.max) {
+      throw Object.assign(new Error(`${param} (${value}) exceeds the supported budget of ${caps.thinkingRange.max} tokens.`), { code: "invalid_thinking_budget", param });
+    }
+    selectedBudget = value;
   }
 }
 
@@ -311,7 +362,7 @@ function openAIThinkingDisplay(body) {
   }
   // Chat Completions has no summary knob. A client setting reasoning_effort is
   // asking for reasoning, and reasoning_content is how it would receive it.
-  if (typeof body.reasoning_effort === "string") return "summarized";
+  if (typeof body.reasoning_effort === "string" && body.reasoning_effort.trim()) return "summarized";
   return undefined;
 }
 
@@ -335,12 +386,14 @@ function resolveFormat(targetFormat, provider, caps) {
 function toBudget(cfg, range) {
   let budget;
   if (cfg.mode === "budget") budget = cfg.budget;
-  else if (cfg.mode === "level") budget = effortToBudget(cfg.level);
-  else if (cfg.mode === "auto") return -1;
+  else if (cfg.mode === "level") {
+    budget = effortToBudget(cfg.level === "ultra" ? "max" : cfg.level);
+    if (budget === undefined) unsupportedThinking("reasoning_effort", "use an effort with a supported thinking budget.");
+  } else if (cfg.mode === "auto") return -1;
   if (!Number.isFinite(budget)) return undefined;
   if (range) {
     if (range.min != null && budget < range.min) budget = range.min;
-    if (range.max != null && budget > range.max) budget = range.max;
+    if (range.max > 0 && budget > range.max) budget = range.max;
   }
   return budget;
 }
@@ -353,8 +406,10 @@ function toLevel(cfg) {
   return null;
 }
 
+const ORDERED_EFFORTS = ["none", ...EFFORT_LEVELS, "ultra"];
+
 function normalizeOpenAILevel(level, supportedLevels) {
-  const ordered = ["none", ...EFFORT_LEVELS, "ultra"];
+  const ordered = ORDERED_EFFORTS;
   // Binary picker choices ("thinking") are not a declaration of effort enums,
   // particularly when a reseller overrides the model's native wire format.
   if (supportedLevels?.every(value => ordered.includes(value)) && !supportedLevels.includes(level)) {
@@ -374,12 +429,32 @@ function toGeminiThinkingLevel(cfg, supportedLevels) {
   const raw = cfg.mode === "auto" ? "high" : (toLevel(cfg) || "high");
   if (raw === "xhigh" && supportedLevels?.includes("xhigh")) return "xhigh";
   const level = effortToThinkingLevel(raw);
-  const ordered = ["minimal", "low", "medium", "high"];
-  const allowed = ordered.filter(value => !supportedLevels || supportedLevels.includes(value));
-  if (allowed.includes(level)) return level;
-  // Use the nearest supported level; never forward an unknown Gemini enum.
-  const rank = ordered.indexOf(level);
-  return allowed.find(value => ordered.indexOf(value) >= rank) || allowed.at(-1) || "high";
+  if (!["minimal", "low", "medium", "high"].includes(level)) {
+    unsupportedThinking("reasoning_effort", "use a supported thinking level.");
+  }
+  return normalizeOpenAILevel(level, supportedLevels);
+}
+
+function claudeEffort(level, supportedLevels) {
+  if (level === "auto") level = "high";
+  if (level === "minimal") level = "low";
+  if (level === "ultra") level = supportedLevels?.includes("max") ? "max" : "high";
+  if (level === "xhigh" && !supportedLevels?.includes("xhigh")) level = "high";
+  if (!EFFORT_LEVELS.includes(level)) unsupportedThinking("output_config.effort", "use a supported Claude effort.");
+  return supportedLevels?.length ? normalizeOpenAILevel(level, supportedLevels) : level;
+}
+
+// Effort also controls visible output on disabled/manual Messages turns.
+function normalizeClaudeOutputEffort(config, supportedLevels) {
+  if (config.effort === undefined) return config;
+  const effort = stringIntent(config.effort);
+  if (effort?.mode !== "level") {
+    const rest = { ...config };
+    delete rest.effort;
+    return Object.keys(rest).length ? rest : undefined;
+  }
+  const level = claudeEffort(effort.level, supportedLevels);
+  return config.effort === level ? config : { ...config, effort: level };
 }
 
 function toKimiReasoningEffort(cfg) {
@@ -453,7 +528,10 @@ function stripAll(body) {
   delete body.thinking_budget;
   delete body.budget_tokens;
   delete body.output_config;
-  if (body.generationConfig) delete body.generationConfig.thinkingConfig;
+  if (body.generationConfig?.thinkingConfig !== undefined) {
+    delete body.generationConfig.thinkingConfig;
+    if (!Object.keys(body.generationConfig).length) delete body.generationConfig;
+  }
   if (body.request?.generationConfig) delete body.request.generationConfig.thinkingConfig;
 }
 
@@ -506,6 +584,9 @@ function applyFormat(fmt, body, cfg, caps, supportedLevels, display, provider, i
       }
       if (eff.mode === "auto") break;
       const level = toLevel(eff);
+      if (caps.thinkingEfforts?.length && !ORDERED_EFFORTS.includes(level) && !caps.thinkingEfforts.includes(level)) {
+        unsupportedThinking(targetFormat === "openai" ? "reasoning_effort" : "reasoning.effort", "use a supported reasoning effort.");
+      }
       if (level) body.reasoning_effort = normalizeOpenAILevel(level, supportedLevels);
       break;
     }
@@ -527,14 +608,7 @@ function applyFormat(fmt, body, cfg, caps, supportedLevels, display, provider, i
       // display intent still needs the adaptive object to control returned text.
       if (canDisable || display) body.thinking = { type: "adaptive", ...(display ? { display } : {}) };
       else delete body.thinking;
-      const level = toLevel(eff);
-      // xhigh is model-gated (Opus/Sonnet 4.6 reject it) — clamp when not advertised.
-      // Claude effort has no "minimal" (always-on models clamp "none" to it), so
-      // an always-on model must send "low" instead of an invalid level (#4600).
-      body.output_config = { effort: level === "auto" ? "high"
-        : level === "minimal" ? "low"
-        : level === "ultra" ? (supportedLevels?.includes("max") ? "max" : "high")
-        : level === "xhigh" && !supportedLevels?.includes("xhigh") ? "high" : level };
+      body.output_config = { effort: claudeEffort(toLevel(eff), supportedLevels) };
       break;
     }
     case "claude-budget": {
@@ -544,16 +618,23 @@ function applyFormat(fmt, body, cfg, caps, supportedLevels, display, provider, i
       break;
     }
     case "gemini-level": {
-      const level = toGeminiThinkingLevel(none ? { mode: "level", level: "minimal" } : eff, supportedLevels);
-      setGeminiThinking(body, { thinkingLevel: level, includeThoughts: includeThoughts ?? level !== "minimal" });
+      if (none && canDisable) { setGeminiThinking(body, { thinkingBudget: 0, includeThoughts: includeThoughts ?? false }); break; }
+      const level = toGeminiThinkingLevel(eff, supportedLevels);
+      setGeminiThinking(body, { thinkingLevel: level, includeThoughts: includeThoughts ?? (!none && level !== "minimal") });
       ensureGeminiOutputFloor(body, geminiLevelOutputFloor(level), caps);
       break;
     }
     case "gemini-budget": {
       if (none && canDisable) { setGeminiThinking(body, { thinkingBudget: 0, includeThoughts: includeThoughts ?? false }); break; }
-      const budget = toBudget(eff, caps.thinkingRange);
-      setGeminiThinking(body, { thinkingBudget: budget ?? -1, includeThoughts: includeThoughts ?? true });
-      ensureGeminiOutputFloor(body, geminiBudgetOutputFloor(budget ?? -1), caps);
+      let budget = toBudget(eff, caps.thinkingRange) ?? -1;
+      // Cloud Code's Claude bridge requires a positive manual budget, not
+      // Gemini's dynamic -1. This remains a generated default, so the executor
+      // can fit it under the caller's cap without altering explicit budgets.
+      if (budget === -1 && targetFormat === "antigravity" && caps.thinkingRange?.min === CLAUDE_MIN_THINKING_BUDGET) {
+        budget = LEVEL_TO_BUDGET.medium;
+      }
+      setGeminiThinking(body, { thinkingBudget: budget, includeThoughts: includeThoughts ?? !none });
+      ensureGeminiOutputFloor(body, geminiBudgetOutputFloor(budget), caps);
       break;
     }
     case "zai": {
@@ -663,6 +744,10 @@ function applyFormat(fmt, body, cfg, caps, supportedLevels, display, provider, i
 export function applyThinking(targetFormat, model, body, provider = null, intent = undefined, capabilities = null) {
   if (!body || typeof body !== "object") return body;
 
+  const googleWire = FORMAT_TO_NATIVE[targetFormat] === "gemini-budget";
+  if (googleWire || body.generation_config || body.generationConfig?.thinking_config || body.thinking_config || body.extra_body?.google) {
+    normalizeGoogleThinkingAliases(body);
+  }
   const nativeExtensions = nativeClaudeThinkingExtensions(targetFormat, body, provider);
   if (nativeExtensions) validateClaudeThinkingBinding(body.thinking);
 
@@ -677,13 +762,15 @@ export function applyThinking(targetFormat, model, body, provider = null, intent
   });
   else if (override) setThinkingContext(body, { explicitBudget: override.mode === "budget" });
   if (!getThinkingContext(body)?.outputParam) {
-    const outputParam = ["max_completion_tokens", "max_tokens", "max_output_tokens"].find(key => body[key] != null)
-      || (body.request?.generationConfig?.maxOutputTokens != null ? "request.generationConfig.maxOutputTokens"
-        : body.generationConfig?.maxOutputTokens != null ? "generationConfig.maxOutputTokens" : undefined);
+    const outputParam = outputParameter(body);
     if (outputParam) setThinkingContext(body, { outputParam });
   }
   validateThinkingParams(provider, model, body, targetFormat, captured?.requestedModel);
   const caps = capabilities || getCapabilitiesForModel(provider, cleanModel);
+  const googleCap = getThinkingContext(body)?.googleOutputCap;
+  if (googleWire && googleCap !== undefined) {
+    getGeminiGenerationConfig(body).maxOutputTokens = caps.maxOutput > 0 ? Math.min(googleCap, caps.maxOutput) : googleCap;
+  }
 
   // Model cannot reason → strip any stray thinking fields.
   if (!caps.reasoning) {
@@ -701,7 +788,7 @@ export function applyThinking(targetFormat, model, body, provider = null, intent
 
   const fmt = resolveFormat(targetFormat, provider, caps);
   // Native API constraints are reference-only when the bridge uses another wire.
-  const foreignGoogleCaps = FORMAT_TO_NATIVE[targetFormat] === "gemini-budget"
+  const foreignGoogleCaps = googleWire
     && caps.thinkingFormat && !caps.thinkingFormat.startsWith("gemini-");
   const thinkingCaps = foreignGoogleCaps ? {
     ...caps,
@@ -710,6 +797,7 @@ export function applyThinking(targetFormat, model, body, provider = null, intent
     thinkingRange: targetFormat === "antigravity" && caps.thinkingFormat.startsWith("claude-")
       ? { min: CLAUDE_MIN_THINKING_BUDGET } : undefined,
   } : caps;
+  const supportedLevels = thinkingCaps.thinkingEfforts?.length ? thinkingCaps.thinkingEfforts : getThinkingLevels(provider, cleanModel);
   // Native reduced-thinking requests carry an independent effort. Do not let
   // effort capture turn disabled/between_tools into unrestricted adaptive
   // thinking, or drop output_config's other fields. Explicit model suffixes
@@ -720,15 +808,17 @@ export function applyThinking(targetFormat, model, body, provider = null, intent
     stripAll(body);
     body.thinking = { type: caps.thinkingOffType };
     restoreNativeClaudeThinkingExtensions(body, nativeExtensions);
-    if (outputConfig) body.output_config = outputConfig;
+    if (outputConfig) body.output_config = normalizeClaudeOutputEffort(outputConfig, supportedLevels);
     return body;
   }
   // 4.6 still accepts explicit manual mode even though adaptive is preferred.
   // Preserve its numeric budget for final preparation, which knows beta headers.
   // Do not force this legacy mode onto 4.7+ or unknown reseller specifications.
   if (!override && targetFormat === "claude" && (provider === "claude" || provider === "anthropic") && body.thinking?.type === "enabled" &&
-      /^claude-(?:sonnet|opus)-4[.-]6(?:-\d{8})?$/.test(cleanModel)) return body;
-  const supportedLevels = getThinkingLevels(provider, cleanModel);
+      /^claude-(?:sonnet|opus)-4[.-]6(?:-\d{8})?$/.test(cleanModel)) {
+    if (body.output_config) body.output_config = normalizeClaudeOutputEffort(body.output_config, supportedLevels);
+    return body;
+  }
   // Anthropic's `display` (summarized | omitted) decides whether thinking text
   // comes back at all; keep what the client asked for instead of resetting it.
   // An OpenAI-shaped client's ask arrives via the captured intent instead.
@@ -762,7 +852,8 @@ export function applyThinking(targetFormat, model, body, provider = null, intent
   }
   restoreNativeClaudeThinkingExtensions(body, nativeExtensions);
   if (targetFormat === "claude" && claudeOutputConfig) {
-    body.output_config = { ...claudeOutputConfig, ...body.output_config };
+    const outputConfig = { ...claudeOutputConfig, ...body.output_config };
+    body.output_config = fmt === "claude-adaptive" ? normalizeClaudeOutputEffort(outputConfig, supportedLevels) : outputConfig;
   }
   if (isResponses) {
     const effort = body.reasoning_effort;

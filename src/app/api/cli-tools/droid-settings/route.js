@@ -1,215 +1,140 @@
-"use server";
-
 import { NextResponse } from "next/server";
-import { exec } from "child_process";
-import { promisify } from "util";
-import fs from "fs/promises";
-import path from "path";
-import os from "os";
+import path from "node:path";
+import os from "node:os";
+import { normalizeProviderNodeBaseUrl, normalizeV1BaseUrl, PROVIDER_NODE_URL_ERROR } from "open-sse/utils/providerNodeUrl.js";
+import { CliConfigError, configError, hasCliBinary, isRecord, readConfigFile, readSettingsRequest, serializeConfig, writeConfigFiles } from "@/lib/cliTools/configFiles.js";
+import { editJsonConfig, parseJsonConfig } from "@/lib/cliTools/jsonConfig.js";
+import { defaultGatewayKey, selectedKey, usableKey } from "@/lib/cliTools/gatewayKey.js";
 
-const execAsync = promisify(exec);
+const settingsPath = () => path.join(os.homedir(), ".factory", "settings.json");
+const managed = entry => typeof entry.id === "string" && /^custom:Kitsune Router(?:-\d+)?$/.test(entry.id);
+const validModel = value => typeof value === "string" && value.trim() && !/[\p{Cc}\p{Zl}\p{Zp}]|\$\{/u.test(value);
+const portableFields = new Set(["model", "id", "index", "baseUrl", "apiKey", "displayName", "provider", "contextWindow", "maxOutputTokens", "noImageSupport"]);
 
-const getDroidDir = () => path.join(os.homedir(), ".factory");
-const getDroidSettingsPath = () => path.join(getDroidDir(), "settings.json");
-
-// Check if droid CLI is installed (via which/where or config file exists)
-const checkDroidInstalled = async () => {
-  try {
-    const isWindows = os.platform() === "win32";
-    const command = isWindows ? "where droid" : "which droid";
-    const env = isWindows
-      ? { ...process.env, PATH: `${process.env.APPDATA}\\npm;${process.env.PATH}` }
-      : process.env;
-    await execAsync(command, { windowsHide: true, env });
-    return true;
-  } catch {
-    try {
-      await fs.access(getDroidSettingsPath());
-      return true;
-    } catch {
-      return false;
+async function readSettings(file) {
+  const snapshot = await readConfigFile(file);
+  const document = parseJsonConfig(snapshot);
+  const { customModels = [] } = document.config || {};
+  if (!Array.isArray(customModels) || !customModels.every(isRecord)) {
+    throw new CliConfigError("Invalid customModels in settings.json; refusing to overwrite it.");
+  }
+  const models = new Map();
+  const ids = new Set();
+  for (const entry of customModels) {
+    if (!managed(entry)) continue;
+    if (!validModel(entry.model) || ids.has(entry.id) || models.has(entry.model)
+        || (entry.baseUrl != null && typeof entry.baseUrl !== "string") || (entry.apiKey != null && typeof entry.apiKey !== "string")) {
+      throw new CliConfigError("Invalid or duplicate Droid model in settings.json; refusing to overwrite it.");
     }
+    models.set(entry.model, entry);
+    ids.add(entry.id);
   }
-};
+  return { snapshot, document, customModels, models, ids };
+}
 
-// Read current settings.json
-const readSettings = async () => {
-  try {
-    const settingsPath = getDroidSettingsPath();
-    const content = await fs.readFile(settingsPath, "utf-8");
-    // Tolerate JSONC (trailing commas) and treat unparseable files as "no config"
-    // rather than throwing a 500 that the UI misreads as "tool not installed".
-    const stripped = content.replace(/,(\s*[}\]])/g, "$1");
-    return JSON.parse(stripped);
-  } catch (error) {
-    return null;
-  }
-};
-
-// Check if settings has Kitsune Router customModels
-const hasKitsuneRouterConfig = (settings) => {
-  if (!settings || !settings.customModels) return false;
-  return settings.customModels.some(m => m.id?.startsWith("custom:Kitsune Router"));
-};
-
-// GET - Check droid CLI and read current settings
 export async function GET() {
   try {
-    const isInstalled = await checkDroidInstalled();
-    
-    if (!isInstalled) {
-      return NextResponse.json({
-        installed: false,
-        settings: null,
-        message: "Factory Droid CLI is not installed",
-      });
+    const { document, models } = await readSettings(settingsPath());
+    const headers = { "Cache-Control": "no-store" };
+    if (!document.config && !hasCliBinary("droid")) {
+      return NextResponse.json({ installed: false, settings: null, message: "Factory Droid CLI is not installed" }, { headers });
     }
-
-    const settings = await readSettings();
-
+    const customModels = Array.from(models.values(), ({ id, model, index, baseUrl }) => ({
+      id, model, index: Number.isInteger(index) ? index : 0, baseUrl: normalizeProviderNodeBaseUrl(baseUrl),
+    })).sort((a, b) => a.index - b.index);
     return NextResponse.json({
       installed: true,
-      settings,
-      hasKitsuneRouter: hasKitsuneRouterConfig(settings),
-      settingsPath: getDroidSettingsPath(),
-    });
+      settings: document.config ? { customModels } : null,
+      hasKitsuneRouter: models.size > 0,
+      hasSavedCredential: Boolean(customModels[0]?.baseUrl) && customModels.every(entry =>
+        entry.baseUrl === customModels[0].baseUrl && usableKey(models.get(entry.model).apiKey)),
+    }, { headers });
   } catch (error) {
-    console.log("Error checking droid settings:", error);
-    return NextResponse.json({ error: "Failed to check droid settings" }, { status: 500 });
+    return configError(error, "Failed to check Droid settings.");
   }
 }
 
-// POST - Update Kitsune Router customModels (merge with existing settings)
-// Accepts either `model` (string, legacy single-model) or `models` (array of strings, multi-model)
-// Also accepts `activeModel` to set which model is active/primary
 export async function POST(request) {
   try {
-    const { baseUrl, apiKey, model, models, activeModel } = await request.json();
-    
-    // Accept either `models` (array) or `model` (string, legacy)
-    const modelsArray = Array.isArray(models) ? models.slice() : (typeof model === "string" ? [model] : []);
-    
-    if (!baseUrl || modelsArray.length === 0) {
-      return NextResponse.json({ error: "baseUrl and at least one model are required" }, { status: 400 });
+    const { baseUrl, apiKey, model, models = [model], activeModel, preserveCredential } = await readSettingsRequest(request);
+    const endpoint = normalizeV1BaseUrl(baseUrl);
+    if (!endpoint) throw new CliConfigError(PROVIDER_NODE_URL_ERROR, 400);
+    const explicit = selectedKey(apiKey);
+    if (!Array.isArray(models) || !models.length || !models.every(validModel)) {
+      throw new CliConfigError("Select at least one valid Droid model.", 400);
     }
-
-    const droidDir = getDroidDir();
-    const settingsPath = getDroidSettingsPath();
-
-    // Ensure directory exists
-    await fs.mkdir(droidDir, { recursive: true });
-
-    // Read existing settings or create new
-    let settings = {};
-    try {
-      const existingSettings = await fs.readFile(settingsPath, "utf-8");
-      settings = JSON.parse(existingSettings);
-    } catch { /* No existing settings */ }
-
-    // Ensure customModels array exists
-    if (!settings.customModels) {
-      settings.customModels = [];
-    }
-
-    // Remove all existing Kitsune Router configs
-    settings.customModels = settings.customModels.filter(m => !m.id?.startsWith("custom:Kitsune Router"));
-
-    // Normalize baseUrl to ensure /v1 suffix
-    const normalizedBaseUrl = baseUrl.endsWith("/v1") ? baseUrl : `${baseUrl}/v1`;
-    const keyToUse = apiKey || "your_api_key";
-
-    // Determine active model: prefer explicit activeModel, else first of modelsArray
-    // If activeModel is explicitly empty string, no model will be set as default
-    let defaultIndex = 0;
-    if (typeof activeModel === "string") {
-      if (activeModel === "") {
-        defaultIndex = -1; // signal: don't set a default
-      } else {
-        const idx = modelsArray.indexOf(activeModel);
-        defaultIndex = idx >= 0 ? idx : 0;
+    const selected = new Set(models.map(value => value.trim()));
+    const requested = [...selected];
+    if (activeModel !== undefined && activeModel !== "") {
+      if (!validModel(activeModel) || !selected.has(activeModel.trim())) {
+        throw new CliConfigError("Choose a default model from the selected Droid models.", 400);
       }
+      const index = requested.indexOf(activeModel.trim());
+      if (index > 0) requested.unshift(...requested.splice(index, 1));
     }
 
-    // Add entries for all requested models
-    // The first one (index 0) will be the default if defaultIndex >= 0
-    for (let i = 0; i < modelsArray.length; i++) {
-      const m = modelsArray[i];
-      if (!m || typeof m !== "string") continue;
-      settings.customModels.push({
-        model: m,
-        id: `custom:Kitsune Router-${i}`,
-        index: i,
-        baseUrl: normalizedBaseUrl,
-        apiKey: keyToUse,
-        displayName: m,
-        maxOutputTokens: 131072,
-        noImageSupport: false,
-        provider: "openai",
+    const file = settingsPath();
+    await serializeConfig(file, async () => {
+      const { snapshot, document, customModels, models: previous, ids } = await readSettings(file);
+      const other = customModels.filter(entry => !managed(entry));
+      // Droid permits a separate credential on every model. Keep each one in
+      // place; a new model may inherit only an unambiguous same-target key.
+      const keys = new Map();
+      const candidates = new Set();
+      for (const entry of previous.values()) {
+        if (normalizeProviderNodeBaseUrl(entry.baseUrl) !== endpoint) {
+          if (selected.has(entry.model) && Object.keys(entry).some(field => !portableFields.has(field))) {
+            throw new CliConfigError("A Droid model has custom settings for another endpoint. Review them in settings.json before changing gateways.", 409);
+          }
+        } else if (!explicit && usableKey(entry.apiKey)) {
+          keys.set(entry.model, entry.apiKey.trim());
+          candidates.add(entry.apiKey.trim());
+        }
+      }
+      if (preserveCredential === true && (!keys.size || keys.size !== previous.size)) {
+        throw new CliConfigError("The saved Droid keys are no longer available for this gateway. Select a key and retry.", 409);
+      }
+      if (!explicit && keys.size && requested.some(name => previous.has(name) && !keys.has(name) && usableKey(previous.get(name).apiKey))) {
+        throw new CliConfigError("Droid models use different gateways. Select a key to change their endpoints.", 409);
+      }
+      let fallback = explicit;
+      if (!explicit && requested.some(name => !keys.has(name))) {
+        if (candidates.size > 1) throw new CliConfigError("Droid has multiple keys for this endpoint. Select the key to use.", 409);
+        fallback = candidates.values().next().value || await defaultGatewayKey(endpoint);
+      }
+      let nextId = 0;
+      const owned = requested.map((name, index) => {
+        const saved = previous.get(name);
+        while (ids.has(`custom:Kitsune Router-${nextId}`)) nextId++;
+        return {
+          displayName: name, maxOutputTokens: 131072, noImageSupport: false, provider: "openai",
+          ...saved, model: name, id: saved?.id || `custom:Kitsune Router-${nextId++}`,
+          index: activeModel === "" ? other.length + index : index,
+          baseUrl: endpoint, apiKey: keys.get(name) || fallback,
+        };
       });
-    }
-
-    // Set default model if applicable
-    if (defaultIndex >= 0 && settings.customModels[defaultIndex]) {
-      // Reorder so the default comes first
-      const [defaultEntry] = settings.customModels.splice(defaultIndex, 1);
-      settings.customModels.unshift({ ...defaultEntry, index: 0 });
-      // Re-index the rest
-      settings.customModels.forEach((m, i) => { m.index = i; });
-    }
-
-    // Write settings
-    await fs.writeFile(settingsPath, JSON.stringify(settings, null, 2));
-
-    return NextResponse.json({
-      success: true,
-      message: "Factory Droid settings applied successfully!",
-      settingsPath,
+      const updated = activeModel === "" ? [...other, ...owned] : [...owned, ...other];
+      const settings = { ...document.config, customModels: updated };
+      await writeConfigFiles([[snapshot, editJsonConfig(document, settings)]]);
     });
+    return NextResponse.json({ success: true, message: "Factory Droid settings applied." });
   } catch (error) {
-    console.log("Error updating droid settings:", error);
-    return NextResponse.json({ error: "Failed to update droid settings" }, { status: 500 });
+    return configError(error, "Failed to update Droid settings.");
   }
 }
 
-// DELETE - Remove Kitsune Router customModels only (keep other settings)
 export async function DELETE() {
   try {
-    const settingsPath = getDroidSettingsPath();
-
-    // Read existing settings
-    let settings = {};
-    try {
-      const existingSettings = await fs.readFile(settingsPath, "utf-8");
-      settings = JSON.parse(existingSettings);
-    } catch (error) {
-      if (error.code === "ENOENT") {
-        return NextResponse.json({
-          success: true,
-          message: "No settings file to reset",
-        });
-      }
-      throw error;
-    }
-
-    // Remove Kitsune Router customModels
-    if (settings.customModels) {
-      settings.customModels = settings.customModels.filter(m => !m.id?.startsWith("custom:Kitsune Router"));
-      
-      // Remove customModels array if empty
-      if (settings.customModels.length === 0) {
-        delete settings.customModels;
-      }
-    }
-
-    // Write updated settings
-    await fs.writeFile(settingsPath, JSON.stringify(settings, null, 2));
-
-    return NextResponse.json({
-      success: true,
-      message: "Kitsune Router settings removed successfully",
+    const file = settingsPath();
+    await serializeConfig(file, async () => {
+      const { snapshot, document, customModels, models } = await readSettings(file);
+      if (!models.size) return;
+      const settings = { ...document.config, customModels: customModels.filter(entry => !managed(entry)) };
+      if (!settings.customModels.length) delete settings.customModels;
+      await writeConfigFiles([[snapshot, editJsonConfig(document, settings)]]);
     });
+    return NextResponse.json({ success: true, message: "Kitsune Router models removed from Droid." });
   } catch (error) {
-    console.log("Error resetting droid settings:", error);
-    return NextResponse.json({ error: "Failed to reset droid settings" }, { status: 500 });
+    return configError(error, "Failed to reset Droid settings.");
   }
 }

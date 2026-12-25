@@ -11,6 +11,15 @@ const NATIVE_PAIRS = {
   "codex": ["codex"],
 };
 
+// A presentation hint only, never an authentication or account signal.
+export function isCodexDesktop(headers) {
+  if (!headers) return false;
+  const ua = typeof headers.get === "function" ? headers.get("user-agent") : headers["user-agent"];
+  const originator = typeof headers.get === "function" ? headers.get("originator") : headers.originator;
+  return (typeof ua === "string" && /\bcodex desktop\b/i.test(ua))
+    || (typeof originator === "string" && originator.toLowerCase() === "codex_work_desktop");
+}
+
 /**
  * Detect which CLI tool is making the request.
  * Returns one of: "claude" | "gemini-cli" | "antigravity" | "codex" | null
@@ -44,7 +53,7 @@ export function detectClientTool(headers = {}, body = {}) {
   // Codex CLI/Desktop — codex-tui is the current Rust CLI, codex-cli/codex_cli_rs legacy;
   // Codex Desktop identifies via UA "Codex Desktop" or originator "codex_work_desktop"
   if (ua.includes("codex-tui") || ua.includes("codex-cli") || ua.includes("codex_cli_rs") ||
-      ua.includes("codex desktop") || originator.startsWith("codex_")) return "codex";
+      isCodexDesktop(headers) || originator.startsWith("codex_")) return "codex";
 
   // DeepSeek TUI
   if (ua.includes("deepseek-tui")) return "deepseek-tui";

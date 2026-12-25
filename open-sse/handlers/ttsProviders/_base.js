@@ -1,51 +1,16 @@
 // Shared TTS helpers
-import { Buffer } from "node:buffer";
-import { createAccountTransport } from "../../utils/accountTransport.js";
+import { AudioProviderError, audioRejection, createAudioTransport, observeAudioDocument } from "../audioTransport.js";
 import { FETCH_CONNECT_TIMEOUT_MS } from "../../config/runtimeConfig.js";
-import { AUDIO_RESPONSE_BODY_TIMEOUT_MS, MAX_BUFFERED_TTS_BYTES, MEDIA_ERROR_BODY_TIMEOUT_MS } from "../../config/mediaConfig.js";
-import { MAX_UPSTREAM_ERROR_BYTES } from "../../utils/error.js";
+import { AUDIO_RESPONSE_BODY_TIMEOUT_MS, MAX_BUFFERED_TTS_BYTES, MEDIA_ERROR_BODY_TIMEOUT_MS, OPENAI_SPEECH_MIME_TYPES } from "../../config/mediaConfig.js";
+import { completeErrorFraming, MAX_UPSTREAM_ERROR_BYTES } from "../../utils/error.js";
 import { MediaBodyError, mediaBodyChunks, readMediaBody } from "../../utils/mediaBody.js";
 
 export function discardTtsBody(response, reason) {
   try { void response?.body?.cancel(reason).catch(() => {}); } catch {}
 }
 
-// Keep a finite header deadline without cutting off a long, active audio body.
-// Each request keeps the caller's signal after its header timer is cleared.
 export function getTtsTransport(credentials, options = {}) {
-  if (typeof options.fetch === "function") return options;
-  const account = createAccountTransport(credentials, options);
-  return Object.freeze({
-    ...account,
-    async fetch(url, init = {}) {
-      const deadline = new AbortController();
-      const signal = AbortSignal.any([deadline.signal, ...[account.signal, init.signal].filter(Boolean)]);
-      let onAbort;
-      const timer = setTimeout(() => deadline.abort(new DOMException("TTS response headers timed out", "TimeoutError")), FETCH_CONNECT_TIMEOUT_MS);
-      timer.unref?.();
-      try {
-        signal.throwIfAborted();
-        const aborted = new Promise((_, reject) => {
-          onAbort = () => reject(signal.reason);
-          signal.addEventListener("abort", onAbort, { once: true });
-          if (signal.aborted) onAbort();
-        });
-        const pending = Promise.resolve().then(() => account.fetch(url, { ...init, signal })).then(response => {
-          if (signal.aborted) { discardTtsBody(response, signal.reason); signal.throwIfAborted(); }
-          return response;
-        });
-        return await Promise.race([pending, aborted]);
-      } catch (error) {
-        if (deadline.signal.aborted && !account.signal?.aborted) {
-          throw Object.assign(new Error("TTS response headers timed out"), { code: "TTS_HEADER_TIMEOUT" });
-        }
-        throw error;
-      } finally {
-        clearTimeout(timer);
-        signal.removeEventListener("abort", onAbort);
-      }
-    },
-  });
+  return typeof options.fetch === "function" ? options : createAudioTransport(credentials, options, "TTS");
 }
 
 function ttsBodyLimits(response, signal) {
@@ -69,11 +34,14 @@ export async function readTtsText(response, signal) {
   return (await readTtsBuffer(response, signal)).toString("utf8");
 }
 
-export async function readTtsJson(response, signal) {
+export async function readTtsJson(response, signal, audio) {
   if (!response.body?.getReader && typeof response.json === "function") {
     const json = await response.json(); signal?.throwIfAborted(); return json;
   }
-  return JSON.parse(await readTtsText(response, signal));
+  const bytes = await readTtsBuffer(response, signal);
+  if (!completeErrorFraming(response, bytes.length)) throw new MediaBodyError("invalid_media_body", "Incomplete speech provider response");
+  const data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  return audio ? observeAudioDocument(data, audio) : data;
 }
 
 export async function streamingTtsAudio(response, format, signal, minBytes = 0, contentType = `audio/${format}`) {
@@ -83,9 +51,13 @@ export async function streamingTtsAudio(response, format, signal, minBytes = 0, 
   let completeAudio;
   const audioCompleted = new Promise(resolve => { completeAudio = resolve; });
   const prefix = [];
+  const length = response.headers.get("content-encoding") ? null : response.headers.get("content-length");
+  let received = 0;
+  let consumerDeadline;
   const finish = (cancel = false, reason) => {
     if (finished) return;
     finished = true;
+    clearTimeout(consumerDeadline);
     completeAudio(!cancel);
     signal?.removeEventListener("abort", onAbort);
     if (cancel) { try { void reader.cancel(reason).catch(() => {}); } catch {} }
@@ -103,7 +75,14 @@ export async function streamingTtsAudio(response, format, signal, minBytes = 0, 
         timer = setTimeout(() => reject(new MediaBodyError("media_body_timeout", "TTS audio stream stalled")), FETCH_CONNECT_TIMEOUT_MS);
         timer.unref?.();
       });
-      return await Promise.race([reader.read(), stalled]);
+      const chunk = await Promise.race([reader.read(), stalled]);
+      if (length !== null) {
+        received += chunk.value?.byteLength || 0;
+        if (received > Number(length) || (chunk.done && received !== Number(length))) {
+          throw new MediaBodyError("invalid_media_body", "Incomplete TTS audio stream");
+        }
+      }
+      return chunk;
     } finally {
       clearTimeout(timer);
     }
@@ -119,60 +98,85 @@ export async function streamingTtsAudio(response, format, signal, minBytes = 0, 
       prefix.push(value);
       bytes += value.byteLength;
     }
-  } catch (error) { finish(true, error); throw error; }
+  } catch (error) {
+    finish(true, error);
+    if (error instanceof MediaBodyError) throw error;
+    signal?.throwIfAborted();
+    throw new MediaBodyError("invalid_media_body", "Incomplete TTS audio stream");
+  }
+  const waitForConsumer = () => {
+    consumerDeadline = setTimeout(() => {
+      if (finished) return;
+      const error = new MediaBodyError("media_body_timeout", "TTS consumer stopped reading");
+      finish(true, error);
+      output.error(error);
+    }, AUDIO_RESPONSE_BODY_TIMEOUT_MS);
+    consumerDeadline.unref?.();
+  };
   const body = new ReadableStream({
     start(controller) {
       output = controller;
       if (signal?.aborted) onAbort();
+      else waitForConsumer();
     },
     async pull(controller) {
+      clearTimeout(consumerDeadline);
       try {
-        if (prefix.length) { controller.enqueue(prefix.shift()); return; }
+        if (prefix.length) { controller.enqueue(prefix.shift()); waitForConsumer(); return; }
         const { done, value } = await read();
         if (finished) return;
         signal?.throwIfAborted();
         if (done) { finish(); controller.close(); }
-        else controller.enqueue(value);
+        else { controller.enqueue(value); waitForConsumer(); }
       } catch (error) {
         if (finished) return;
         finish(true, error);
-        controller.error(error);
+        controller.error(error instanceof MediaBodyError ? error :
+          new MediaBodyError("invalid_media_body", "Incomplete TTS audio stream"));
       }
     },
     cancel(reason) { finish(true, reason); },
   }, { highWaterMark: 0 });
-  const headers = { "Content-Type": contentType, "Access-Control-Allow-Origin": "*" };
-  const length = response.headers.get("content-length");
-  if (length && !response.headers.get("content-encoding")) headers["Content-Length"] = length;
+  const headers = { "Content-Type": contentType, "Access-Control-Allow-Origin": "*", "x-should-retry": "false" };
+  if (length) headers["Content-Length"] = length;
   return { success: true, response: new Response(body, { headers }), audioCompleted };
 }
 
 export const UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36";
 
-// Convert upstream Response (binary audio) to { base64, format }
-export async function responseToBase64(res, defaultFormat = "mp3", signal, responseFormat) {
-  const ctype = res.headers.get("content-type") || "";
-  let format = defaultFormat;
-  if (ctype.includes("wav")) format = "wav";
-  else if (ctype.includes("mpeg") || ctype.includes("mp3")) format = "mp3";
-  else if (ctype.includes("ogg")) format = "ogg";
+const AUDIO_FORMATS = new Map([
+  ...Object.entries(OPENAI_SPEECH_MIME_TYPES).map(([format, type]) => [type, format]),
+  ["audio/mp3", "mp3"], ["audio/x-mpeg", "mp3"], ["audio/x-wav", "wav"], ["audio/wave", "wav"],
+  ["audio/vnd.wave", "wav"], ["audio/l16", "pcm"], ["audio/x-flac", "flac"], ["audio/x-aac", "aac"],
+  ["audio/ogg", "opus"], ["application/ogg", "opus"],
+]);
+
+// JSON is a gateway envelope, not a native audio encoding. A declared
+// incompatible type is a failed provider response, never relabeled bytes.
+export async function responseToBase64(res, defaultFormat = "mp3", signal, responseFormat, minimum = 100, audio) {
+  const type = res.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+  if (type === "application/json" || type?.endsWith("+json")) return audioRejection(res, "Speech", { signal, audio });
+  const binary = !type || type === "application/octet-stream" || type === "binary/octet-stream";
+  const format = binary ? defaultFormat : AUDIO_FORMATS.get(type);
+  if (!format || (responseFormat && responseFormat !== "json" && format !== responseFormat)) {
+    discardTtsBody(res);
+    throw new MediaBodyError("invalid_media_body", "Unexpected audio response format");
+  }
   if (responseFormat && responseFormat !== "json") {
-    const streaming = await streamingTtsAudio(res, format, signal, 100);
+    const contentType = binary ? OPENAI_SPEECH_MIME_TYPES[format] : res.headers.get("content-type");
+    const streaming = await streamingTtsAudio(res, format, signal, minimum, contentType);
     if (streaming) return streaming;
   }
   const buf = await readTtsBuffer(res, signal);
-  if (buf.byteLength < 100) throw new Error("Upstream returned empty audio");
-  return { base64: Buffer.from(buf).toString("base64"), format };
+  const length = res.headers.get("content-length");
+  if (buf.byteLength < minimum || (length && !res.headers.has("content-encoding") && buf.length !== Number(length))) {
+    throw new MediaBodyError("invalid_media_body", "Upstream returned empty or incomplete audio");
+  }
+  return { base64: buf.toString("base64"), format };
 }
 
-export async function throwUpstreamError(res, signal) {
-  const text = await readTtsText(res, signal).catch(() => { signal?.throwIfAborted(); return ""; });
-  let msg = `Upstream error (${res.status})`;
-  try {
-    const parsed = JSON.parse(text);
-    msg = parsed?.error?.message || parsed?.message || parsed?.detail?.message || (typeof parsed?.detail === "string" ? parsed.detail : null) || text || msg;
-  } catch { msg = text || msg; }
-  throw new Error(msg);
+export async function throwUpstreamError(res, signal, audio) {
+  throw new AudioProviderError(await audioRejection(res, "Speech", { signal, audio }));
 }
 
 // Parse `model` string as "modelId/voiceId" — match against known model list (longest prefix wins)

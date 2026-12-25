@@ -5,11 +5,15 @@ import { OAUTH_ENDPOINTS, REFRESH_LEAD_MS } from "../config/appConstants.js";
 import { proxyAwareFetch } from "../utils/proxyFetch.js";
 import { dedupRefresh, getRefreshProxyKey, MAX_DEDUP_CACHE_SIZE } from "./tokenRefresh/dedup.js";
 import { isAccountRoutingFailure } from "../utils/accountTransport.js";
+import { ManagedRelayConfigurationError } from "../config/managedRelay.js";
+import { parseExpiresIn, permitsRefresh, refreshPolicy, validToken } from "./tokenRefresh/grant.js";
 import { safeRefreshErrorType } from "../utils/oauthDiagnostics.js";
 import { CLAUDE_ACCESS } from "./claudeAccountPolicy.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { createHash } from "node:crypto";
 import { setBounded } from "../utils/boundedCache.js";
+import { parseVertexCredentialJson, readVertexMetadata, validVertexServiceAccount, validVertexBearer } from "./vertexCredentials.js";
+import { VERTEX_CONFIG } from "../config/vertexConfig.js";
 import {
   refreshXaiToken,
   refreshAccessToken,
@@ -65,23 +69,15 @@ export function isUnrecoverableRefreshError(result) {
 }
 
 export function getRefreshLeadMs(provider) {
-  if (REFRESH_LEAD_MS[provider]) return REFRESH_LEAD_MS[provider];
+  if (Number.isFinite(REFRESH_LEAD_MS[provider])) return REFRESH_LEAD_MS[provider];
   // Legacy id after kimi-coding → kimi merge
   if (provider === "kimi-coding" && REFRESH_LEAD_MS.kimi) return REFRESH_LEAD_MS.kimi;
   return TOKEN_EXPIRY_BUFFER_MS;
 }
 
 export function parseVertexSaJson(apiKey) {
-  if (typeof apiKey !== "string") return null;
-  try {
-    const parsed = JSON.parse(apiKey);
-    if (parsed.type === "service_account" && parsed.client_email && parsed.private_key && parsed.project_id) {
-      return parsed;
-    }
-    return null;
-  } catch {
-    return null;
-  }
+  const document = parseVertexCredentialJson(apiKey);
+  return document?.type === "service_account" ? document : null;
 }
 
 // Bind bearer reuse to the supplied signing proof as well as account and policy.
@@ -89,13 +85,11 @@ const vertexTokenCache = new Map();
 
 export async function refreshVertexToken(saJson, log, proxyOptions = null, signal = null) {
   signal?.throwIfAborted();
-  if (typeof saJson?.client_email !== "string" || !saJson.client_email
-    || typeof saJson?.private_key !== "string" || !saJson.private_key) return null;
+  if (!validVertexServiceAccount(saJson)) return null;
   const signingProof = saJson.private_key.replace(/\\n/g, "\n");
-  const cacheKey = JSON.stringify([
-    saJson.client_email, saJson.project_id, saJson.private_key_id,
-    createHash("sha256").update(signingProof).digest("hex"), getRefreshProxyKey(proxyOptions),
-  ]);
+  const cacheKey = createHash("sha256").update(JSON.stringify([
+    saJson.client_email, saJson.project_id, saJson.private_key_id, getRefreshProxyKey(proxyOptions),
+  ])).update(signingProof).digest("hex");
   const cached = vertexTokenCache.get(cacheKey);
 
   if (cached && cached.expiresAt - Date.now() > 5 * 60 * 1000) {
@@ -117,8 +111,10 @@ export async function refreshVertexToken(saJson, log, proxyOptions = null, signa
       .setExpirationTime(now + 3600)
       .sign(privateKey);
 
+    const grantSignal = AbortSignal.any([refreshSignal, AbortSignal.timeout(VERTEX_CONFIG.metadataTimeoutMs)]);
+    grantSignal.throwIfAborted();
     const res = await proxyAwareFetch(OAUTH_ENDPOINTS.google.token, {
-      signal: refreshSignal,
+      signal: grantSignal,
       redirect: "error",
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -128,22 +124,21 @@ export async function refreshVertexToken(saJson, log, proxyOptions = null, signa
       }),
     }, proxyOptions);
 
-    if (!res.ok) {
+    if (res.status !== 200) {
       try { void res.body?.cancel().catch(() => {}); } catch { /* Already closed. */ }
       log?.error?.("TOKEN_REFRESH", "Vertex token mint failed", { status: res.status });
       return null;
     }
 
-    const { access_token, expires_in } = await res.json();
-    const expiresIn = expires_in == null ? 3600
-      : typeof expires_in === "number" || typeof expires_in === "string" && expires_in.trim() ? Number(expires_in) : NaN;
-    if (typeof access_token !== "string" || !access_token
-      || !Number.isSafeInteger(expiresIn) || expiresIn <= 0) {
+    const tokens = await readVertexMetadata(res, grantSignal);
+    const access_token = tokens?.access_token;
+    const expiresIn = parseExpiresIn(tokens?.expires_in);
+    if (tokens?.error != null || !validVertexBearer(access_token) || access_token === jwt || expiresIn === null ||
+      (tokens.token_type !== undefined && (typeof tokens.token_type !== "string" || tokens.token_type.toLowerCase() !== "bearer"))) {
       log?.error?.("TOKEN_REFRESH", "Vertex token response has invalid credentials", { status: res.status });
       return null;
     }
-    const expiresAt = Date.now() + expiresIn * 1000;
-    if (!Number.isSafeInteger(expiresAt)) return null;
+    const expiresAt = Date.now() + Math.round(expiresIn * 1000);
 
     setBounded(vertexTokenCache, cacheKey, { token: access_token, expiresAt }, MAX_DEDUP_CACHE_SIZE);
     log?.info?.("TOKEN_REFRESH", "Vertex token minted");
@@ -151,6 +146,7 @@ export async function refreshVertexToken(saJson, log, proxyOptions = null, signa
     return { accessToken: access_token, expiresAt };
   } catch (error) {
     refreshSignal.throwIfAborted();
+    if (isAccountRoutingFailure(error)) throw error;
     log?.error?.("TOKEN_REFRESH", "Vertex token error", { error: safeRefreshErrorType(error) });
     return null;
   }
@@ -192,18 +188,28 @@ const REFRESH_HANDLERS = {
 export async function getAccessToken(provider, credentials, log, proxyOptions = null, signal = null) {
   signal?.throwIfAborted();
   if (requiresOfficialAgent(provider)) return null;
-  if (!credentials || !credentials.refreshToken || typeof credentials.refreshToken !== "string") {
+  if (!permitsRefresh(credentials) || !validToken(credentials.refreshToken)) {
     log?.warn?.("TOKEN_REFRESH", `No valid refresh token available for provider: ${provider}`);
     return null;
   }
-  return _getAccessTokenInternal(provider, credentials, log, proxyOptions, signal);
+  try {
+    return await _getAccessTokenInternal(provider, credentials, log, refreshPolicy(credentials, proxyOptions), signal);
+  } catch (error) {
+    signal?.throwIfAborted();
+    // A passive lookup returns no token when its configured route is down.
+    // Never let this obscure an uncertain delivery or a confirmed relay denial.
+    if (!isAccountRoutingFailure(error) || error.code || error instanceof ManagedRelayConfigurationError) throw error;
+    const label = provider.charAt(0).toUpperCase() + provider.slice(1);
+    log?.error?.("TOKEN_REFRESH", `Network error refreshing ${label} token`, { error: safeRefreshErrorType(error) });
+    return null;
+  }
 }
 
 async function _getAccessTokenInternal(provider, credentials, log, proxyOptions = null, signal = null) {
   if (provider === "gemini") {
     return refreshGoogleToken(credentials.refreshToken, PROVIDERS.gemini.clientId, PROVIDERS.gemini.clientSecret, log, proxyOptions, signal);
   }
-  const handler = REFRESH_HANDLERS[provider];
+  const handler = Object.hasOwn(REFRESH_HANDLERS, provider) && REFRESH_HANDLERS[provider];
   if (!handler) {
     log?.warn?.("TOKEN_REFRESH", `Unsupported provider for token refresh: ${provider}`);
     return null;
@@ -214,9 +220,10 @@ async function _getAccessTokenInternal(provider, credentials, log, proxyOptions 
 export async function refreshTokenByProvider(provider, credentials, log, proxyOptions = null, signal = null) {
   signal?.throwIfAborted();
   if (requiresOfficialAgent(provider)) return null;
-  if (!credentials.refreshToken) return null;
-  const handler = REFRESH_HANDLERS[provider];
-  return handler ? handler(credentials, log, proxyOptions, signal) : refreshAccessToken(provider, credentials.refreshToken, credentials, log, proxyOptions, signal);
+  if (!permitsRefresh(credentials) || !validToken(credentials.refreshToken)) return null;
+  const policy = refreshPolicy(credentials, proxyOptions);
+  const handler = Object.hasOwn(REFRESH_HANDLERS, provider) && REFRESH_HANDLERS[provider];
+  return handler ? handler(credentials, log, policy, signal) : refreshAccessToken(provider, credentials.refreshToken, credentials, log, policy, signal);
 }
 
 export function formatProviderCredentials(provider, credentials, log) {
@@ -275,9 +282,8 @@ export async function getAllAccessTokens(userInfo, log, signal = null) {
   if (userInfo.connections && Array.isArray(userInfo.connections)) {
     for (const connection of userInfo.connections) {
       if (connection.isActive && connection.provider) {
-        const token = await getAccessToken(connection.provider, {
-          refreshToken: connection.refreshToken
-        }, log, null, signal);
+        const token = await getAccessToken(connection.provider, connection, log, null, signal);
+        signal?.throwIfAborted();
 
         if (token) {
           results[connection.provider] = token;
@@ -311,7 +317,8 @@ export async function refreshWithRetry(refreshFn, maxRetries = 3, log = null, si
       if (result) return result;
     } catch (error) {
       signal?.throwIfAborted();
-      if (isAccountRoutingFailure(error) || error?.code === "ACCOUNT_REDIRECT_REFUSED") throw error;
+      if (isAccountRoutingFailure(error) || error?.code === "ACCOUNT_REDIRECT_REFUSED" || error?.providerAccessFailure
+          || error?.claudeAccessFailure || error?.code === "STALE_CONNECTION_WRITE") throw error;
       log?.warn?.("TOKEN_REFRESH", `Attempt ${attempt + 1}/${maxRetries} failed`, { error: safeRefreshErrorType(error) });
     }
   }

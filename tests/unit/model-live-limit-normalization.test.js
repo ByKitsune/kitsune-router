@@ -149,6 +149,20 @@ describe("native live catalog fields reach effective public model metadata", () 
       capabilities: { contextWindow: 1050000, maxInput: 922000, maxOutput: 128000, vision: false, reasoning: true, tools: false } });
   });
 
+  it("projects typed effort levels and limits but not private or malformed nested account facts", async () => {
+    fixture.body = { data: [
+      { id: "account-reasoner", capabilities: { reasoning: true, thinkingEfforts: ["low", "high"], maxInput: 31234,
+        privateCredential: "not-public", transport: { proof: "not-public" } } },
+      { id: "account-private", caps: { reasoning: true, thinkingEfforts: ["not-public"], maxOutput: { raw: "not-public" } } },
+    ] };
+    const rows = await buildModelsList(["llm"]);
+    expect(rows.find(row => row.id === "openai/account-reasoner")).toMatchObject({
+      thinking: { levels: ["low", "high"] }, max_input_tokens: 31234,
+    });
+    expect(rows.find(row => row.id === "openai/account-private")).not.toHaveProperty("thinking");
+    expect(JSON.stringify(rows)).not.toContain("not-public");
+  });
+
   it("does not relabel a per-request prompt ceiling as the total context window", async () => {
     fixture.body = { data: [{ id: "opaque-prompt-only", per_request_limits: { prompt_tokens: 480000, completion_tokens: 32000 } }] };
     const rows = await fetchProviderLiveModels("openai", "offline-fixture", { useCache: false });

@@ -1,254 +1,236 @@
 import { requiresOfficialAgent, officialAgentResponse } from "open-sse/services/antigravityAccess.js";
-// Ensure proxyFetch is loaded to patch globalThis.fetch
 import "open-sse/index.js";
 
 import { getProviderConnectionById, updateProviderConnection } from "@/lib/localDb";
 import { getUsageForProvider } from "open-sse/services/usage.js";
 import { isUnrecoverableRefreshError } from "open-sse/services/tokenRefresh.js";
 import { getAcquiredRefreshResult } from "open-sse/services/tokenRefresh/dedup.js";
-import { mergeRefreshedCredentials } from "open-sse/services/oauthCredentialManager.js";
+import { matchesKiroGrant } from "open-sse/services/tokenRefresh/providers.js";
+import { validToken } from "open-sse/services/tokenRefresh/grant.js";
+import { getCredentialExpiryMs, mergeRefreshedCredentials } from "open-sse/services/oauthCredentialManager.js";
 import { getExecutor } from "open-sse/executors/index.js";
+import { getAccountRoutingPolicy } from "open-sse/utils/accountTransport.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { USAGE_APIKEY_PROVIDERS } from "@/shared/constants/providers";
 import { CLAUDE_ACCESS, claudeAccessDetails, savedClaudeAccessRestriction } from "open-sse/services/claudeAccountPolicy.js";
+import { ACCESS_DECISION, providerAccessDetails, refreshAccessDecision } from "open-sse/services/providerAccess.js";
+import { UPSTREAM_ACCOUNT_POLICY_DENIED } from "open-sse/config/errorConfig.js";
 import { claudeAccessError, recordClaudeAccessFailure } from "@/sse/services/claudeConnectionState.js";
+import { recordProviderAccessFailure } from "@/sse/services/providerAccessState.js";
 
-function deniedClaudeUsage(reason) {
-  const { status, message } = claudeAccessDetails(reason);
-  return Response.json({ error: message, code: reason }, { status, headers: { "Cache-Control": "no-store", "x-should-retry": "false" } });
-}
-
-// Detect auth-expired messages returned by usage providers instead of throwing
-const AUTH_EXPIRED_PATTERNS = ["expired", "authentication", "unauthorized", "401", "re-authorize"];
-function isAuthExpiredMessage(usage) {
-  if (!usage?.message) return false;
-  const msg = usage.message.toLowerCase();
-  return AUTH_EXPIRED_PATTERNS.some((p) => msg.includes(p));
-}
-
-/**
- * Refresh credentials using executor and update database
- * @param {boolean} force - Skip needsRefresh check and always attempt refresh
- * @param {object|null} proxyOptions - Egress policy resolved for this connection
- * @param {((latest: object) => boolean)|null} admit - Optional admission check before acquiring a rotating grant
- * @param {AbortSignal|null} signal - Stop before acquisition; a received rotation still needs to commit
- * @returns Promise<{ connection, refreshed: boolean }>
- */
-export async function refreshAndUpdateCredentials(connection, force = false, proxyOptions = null, admit = null, signal = null) {
-  signal?.throwIfAborted();
-  // Re-read latest tokens: OpenAI rotates the refresh token on every refresh, and
-  // refreshing with a stale snapshot (reuse) revokes the whole session → account logout.
-  const latest = await getProviderConnectionById(connection.id);
-  signal?.throwIfAborted();
-  // A new token for the same account is safe to adopt, but a replacement
-  // connection must not inherit the previous caller's proxy or permissions.
-  if (!latest || latest.provider !== connection.provider || latest.authType !== connection.authType
-      || latest.isActive !== connection.isActive
-      || (connection._writeFence && connection._writeFence.importRevision !== latest._writeFence?.importRevision)
-      || JSON.stringify(latest.providerSpecificData) !== JSON.stringify(connection.providerSpecificData)
-      || (admit && !admit(latest))) {
-    throw Object.assign(new Error("Connection changed before refresh"), { code: "STALE_CONNECTION_WRITE" });
+const headers = { "Cache-Control": "private, no-store", "x-should-retry": "false" };
+const json = (body, status = 200) => Response.json(body, { status, headers });
+const changed = () => Object.assign(new Error("Connection changed during usage check"), { code: "STALE_CONNECTION_WRITE" });
+class UsageAccessError extends Error {
+  constructor(decision) {
+    super(decision.message);
+    this.decision = decision;
   }
-  connection = latest;
+}
+const denied = decision => new UsageAccessError(decision);
+const unauthorized = () => denied({ status: 401, code: "upstream_reauthentication_required", message: "The upstream credential needs to be renewed." });
+
+function checkAccess(connection) {
   const restriction = savedClaudeAccessRestriction(connection);
   if (restriction) throw claudeAccessError(restriction);
+  const decision = providerAccessDetails(connection.providerAccessFailure, connection.provider);
+  if (decision) throw denied(decision);
+  if (connection.testStatus === "needs_reauth") throw unauthorized();
+  if (connection.providerAccessFailure || connection.testStatus === "restricted" || requiresOfficialAgent(connection.provider)) {
+    throw denied({ status: 403, code: "upstream_account_restricted", message: "The upstream account is restricted." });
+  }
+}
 
+function sameRegistration(current, original) {
+  return current?.id === original.id && current.provider === original.provider && current.authType === original.authType
+    && current.credentialEpoch === original.credentialEpoch && current.isActive === original.isActive
+    && current.projectId === original.projectId && current._writeFence?.importRevision === original._writeFence?.importRevision;
+}
+
+function sameProof(current, original) {
+  return current.accessToken === original.accessToken && current.refreshToken === original.refreshToken
+    && current.idToken === original.idToken && current.apiKey === original.apiKey
+    && current.expiresAt === original.expiresAt && current.tokenExpiresAt === original.tokenExpiresAt
+    && current.lastRefreshAt === original.lastRefreshAt
+    && JSON.stringify(current.providerSpecificData) === JSON.stringify(original.providerSpecificData);
+}
+
+function writeFence(connection, signal) {
+  return connection._writeFence && signal ? { ...connection._writeFence, signal } : connection._writeFence;
+}
+
+// The request may stop waiting for a rotating grant, but must not leave the
+// only issued replacement uncommitted. No other late result authorizes work.
+export async function refreshAndUpdateCredentials(connection, force = false, proxyOptions = null, admit = null, signal = null) {
+  signal?.throwIfAborted();
+  const latest = await getProviderConnectionById(connection.id);
+  signal?.throwIfAborted();
+  if (!latest || latest.provider !== connection.provider || latest.authType !== connection.authType
+    || latest.isActive !== connection.isActive || (connection._writeFence && connection._writeFence.importRevision !== latest._writeFence?.importRevision)
+    || JSON.stringify(latest.providerSpecificData) !== JSON.stringify(connection.providerSpecificData)
+    || (admit && (connection.credentialEpoch !== latest.credentialEpoch || !admit(latest)))) throw changed();
+  connection = latest;
+  checkAccess(connection);
   const executor = getExecutor(connection.provider);
-
-  // Build credentials object from connection
   const credentials = {
-    accessToken: connection.accessToken,
-    refreshToken: connection.refreshToken,
-    idToken: connection.idToken,
-    expiresAt: connection.expiresAt || connection.tokenExpiresAt,
-    lastRefreshAt: connection.lastRefreshAt,
-    connectionId: connection.id,
-    providerSpecificData: connection.providerSpecificData,
-    // For GitHub
+    accessToken: connection.accessToken, refreshToken: connection.refreshToken, idToken: connection.idToken,
+    expiresAt: connection.expiresAt, tokenExpiresAt: connection.tokenExpiresAt, expiresIn: connection.expiresIn,
+    lastRefreshAt: connection.lastRefreshAt, connectionId: connection.id, providerSpecificData: connection.providerSpecificData,
     copilotToken: connection.providerSpecificData?.copilotToken,
     copilotTokenExpiresAt: connection.providerSpecificData?.copilotTokenExpiresAt,
   };
-
-  // Check if refresh is needed (skip when force=true)
-  const needsRefresh = force || executor.needsRefresh(credentials);
-
-  if (!needsRefresh) {
+  const expires = getCredentialExpiryMs(credentials);
+  const expired = expires != null && expires <= Date.now();
+  if (!force && !expired && connection.accessToken && !executor.needsRefresh(credentials)) {
     return { connection, refreshed: false };
   }
+  if (connection.isActive === false) throw unauthorized();
 
-  // Use executor's refreshCredentials method (with optional proxy)
-  let refreshResult;
+  let grant;
   try {
-    refreshResult = await executor.refreshCredentials(credentials, console, proxyOptions, signal);
+    grant = await executor.refreshCredentials(credentials, console, proxyOptions, signal);
   } catch (error) {
-    if (connection.provider !== "codex" || !signal?.aborted || !credentials.refreshToken) throw error;
-    // Cancellation can detach the last waiter as a rotating grant settles.
-    // Observe that grant without ever starting a second network request.
-    const acquired = await getAcquiredRefreshResult("codex", credentials.refreshToken, proxyOptions);
-    if (!acquired) throw error;
-    refreshResult = mergeRefreshedCredentials("codex", credentials, acquired);
+    if (!signal?.aborted || !credentials.refreshToken) throw error;
+    grant = await getAcquiredRefreshResult(connection.provider, credentials.refreshToken, proxyOptions);
+    if (!grant || (connection.provider === "kiro" && !matchesKiroGrant(grant, credentials.providerSpecificData))) throw error;
   }
-  if (connection.provider === "claude" && refreshResult?.claudeAccessFailure) {
-    await recordClaudeAccessFailure(connection.id, refreshResult.claudeAccessFailure, connection._writeFence);
-    throw claudeAccessError(refreshResult.claudeAccessFailure);
+  if (connection.provider === "claude" && claudeAccessDetails(grant?.claudeAccessFailure)) {
+    signal?.throwIfAborted();
+    await recordClaudeAccessFailure(connection.id, grant.claudeAccessFailure, writeFence(connection, signal));
+    throw claudeAccessError(grant.claudeAccessFailure);
   }
-
-  // Refresh token reused/invalidated — token family is revoked; do not continue with the dead token.
-  if (refreshResult && isUnrecoverableRefreshError(refreshResult)) {
-    throw new Error("Refresh token invalid or reused. Please re-authorize the connection.");
-  }
-
-  if (!refreshResult) {
-    // Refresh failed but we still have an accessToken — try with existing token
-    if (connection.accessToken) {
-      return { connection, refreshed: false };
+  const decision = refreshAccessDecision(connection.provider, grant);
+  if (decision) {
+    signal?.throwIfAborted();
+    if (decision.providerAccessFailure) {
+      await recordProviderAccessFailure(connection.id, decision.providerAccessFailure, writeFence(connection, signal));
     }
-    throw new Error("Failed to refresh credentials. Please re-authorize the connection.");
+    throw denied(decision);
   }
-
-  // Build update object
-  const now = new Date().toISOString();
-  const updateData = {
-    updatedAt: now,
-  };
-
-  // Update accessToken if present
-  if (refreshResult.accessToken) {
-    updateData.accessToken = refreshResult.accessToken;
+  if (isUnrecoverableRefreshError(grant) || grant?.error || grant?.providerAccessFailure) throw unauthorized();
+  // A Copilot service token cannot satisfy a GitHub OAuth quota challenge.
+  if (force && !validToken(grant?.accessToken)) throw unauthorized();
+  if (!validToken(grant?.accessToken) && !validToken(grant?.copilotToken)) {
+    // Early renewal can fail while a known-live token still works. A 401 or
+    // expired token is never permission to try the same bearer again.
+    if (!force && !grant && connection.accessToken && expires > Date.now()) return { connection, refreshed: false };
+    throw unauthorized();
   }
-
-  // Update refreshToken if present
-  if (refreshResult.refreshToken) {
-    updateData.refreshToken = refreshResult.refreshToken;
-  }
-
-  if (refreshResult.idToken) {
-    updateData.idToken = refreshResult.idToken;
-  }
-
-  if (refreshResult.lastRefreshAt) {
-    updateData.lastRefreshAt = refreshResult.lastRefreshAt;
-  }
-
-  // Update token expiry
-  if (refreshResult.expiresIn) {
-    updateData.expiresAt = new Date(Date.now() + refreshResult.expiresIn * 1000).toISOString();
-    updateData.expiresIn = refreshResult.expiresIn;
-  } else if (refreshResult.expiresAt) {
-    updateData.expiresAt = refreshResult.expiresAt;
-  }
-
-  // Handle provider-specific data (copilotToken for GitHub, etc.)
-  const providerSpecificUpdates = {
-    ...(refreshResult.providerSpecificData || {}),
-    ...(refreshResult.copilotToken ? { copilotToken: refreshResult.copilotToken } : {}),
-    ...(refreshResult.copilotTokenExpiresAt ? { copilotTokenExpiresAt: refreshResult.copilotTokenExpiresAt } : {}),
-  };
-  if (Object.keys(providerSpecificUpdates).length > 0) {
-    updateData.providerSpecificData = {
-      ...(connection.providerSpecificData || {}),
-      ...providerSpecificUpdates,
+  const update = mergeRefreshedCredentials(connection.provider, credentials, grant);
+  if (grant.copilotToken) {
+    update.providerSpecificData = {
+      ...connection.providerSpecificData, ...update.providerSpecificData, copilotToken: grant.copilotToken,
+      ...(grant.copilotTokenExpiresAt && { copilotTokenExpiresAt: grant.copilotTokenExpiresAt }),
     };
+    delete update.copilotToken;
+    delete update.copilotTokenExpiresAt;
   }
-
-  // Commit only against the account that actually supplied the grant.
-  const updatedConnection = await updateProviderConnection(connection.id, updateData, { expected: connection._writeFence });
-  if (!updatedConnection) {
-    throw Object.assign(new Error("Connection removed during refresh"), { code: "STALE_CONNECTION_WRITE" });
-  }
-
+  if (signal?.aborted && (!grant.refreshToken || grant.refreshToken === credentials.refreshToken)) signal.throwIfAborted();
+  const updated = await updateProviderConnection(connection.id, update, { expected: connection._writeFence });
   signal?.throwIfAborted();
-  return {
-    connection: updatedConnection,
-    refreshed: true,
-  };
+  if (!updated) throw changed();
+  // Repository mutation results are not read snapshots and have no write
+  // fence. Reacquire one before a subsequent 401 retry or denial write.
+  const current = await getProviderConnectionById(connection.id);
+  signal?.throwIfAborted();
+  if (!sameRegistration(current, connection) || !sameProof(current, updated)) throw changed();
+  checkAccess(current);
+  const expiry = getCredentialExpiryMs(current);
+  if ((force && current.accessToken === connection.accessToken) || (expiry != null && expiry <= Date.now())) throw unauthorized();
+  return { connection: current, refreshed: true };
 }
 
-/**
- * GET /api/usage/[connectionId] - Get usage data for a specific connection
- */
-export async function GET(request, { params }) {
-  let connection;
-  try {
-    const { connectionId } = await params;
-    const force = new URL(request.url).searchParams.get("force") === "1";
+function usageDenial(provider, usage) {
+  if ((provider === "gemini-cli" || provider === "antigravity") && usage?.accountPolicyDenied === true
+    && usage.httpStatus === 403 && usage.code === UPSTREAM_ACCOUNT_POLICY_DENIED) {
+    const decision = providerAccessDetails(usage.policyReason, provider);
+    if (decision?.code === UPSTREAM_ACCOUNT_POLICY_DENIED) return decision;
+  }
+  return providerAccessDetails(usage?.[ACCESS_DECISION], provider);
+}
 
+async function readUsage(request, params) {
+  const { signal } = request;
+  const { connectionId } = await params;
+  signal.throwIfAborted();
+  const force = new URL(request.url).searchParams.get("force") === "1";
+  let connection = await getProviderConnectionById(connectionId);
+  signal.throwIfAborted();
+  if (!connection) return json({ error: "Connection not found" }, 404);
+  if (requiresOfficialAgent(connection.provider)) return officialAgentResponse();
+  checkAccess(connection);
+  const isOAuth = connection.authType === "oauth";
+  const isApikey = ["apikey", "api_key"].includes(connection.authType) && USAGE_APIKEY_PROVIDERS.includes(connection.provider);
+  if (!isOAuth && !isApikey) return json({ message: "Usage not available for this connection" });
 
-    // Get connection from database
-    connection = await getProviderConnectionById(connectionId);
-    if (!connection) {
-      return Response.json({ error: "Connection not found" }, { status: 404 });
+  const policy = getAccountRoutingPolicy(connection, await resolveConnectionProxyConfig(connection.providerSpecificData));
+  signal.throwIfAborted();
+  const owns = row => sameRegistration(row, connection) && sameProof(row, connection);
+  async function revalidate() {
+    signal.throwIfAborted();
+    if (policy.proxyPoolId) {
+      const currentPolicy = getAccountRoutingPolicy(connection, await resolveConnectionProxyConfig(connection.providerSpecificData));
+      signal.throwIfAborted();
+      if (JSON.stringify(currentPolicy) !== JSON.stringify(policy)) throw changed();
     }
-    if (requiresOfficialAgent(connection.provider)) return officialAgentResponse();
-    const restriction = savedClaudeAccessRestriction(connection);
-    if (restriction) return deniedClaudeUsage(restriction);
+    const current = await getProviderConnectionById(connectionId);
+    signal.throwIfAborted();
+    if (!owns(current)) throw changed();
+    checkAccess(current);
+    connection = current;
+  }
 
-    // Allow OAuth connections, plus whitelisted apikey providers (glm/minimax/kiro/...)
-    // Kiro's headless api-key flow persists authType "api_key" (underscore) while
-    // generic apikey providers persist "apikey" — accept both spellings here.
-    const isOAuth = connection.authType === "oauth";
-    const isApikeyAuth =
-      connection.authType === "apikey" || connection.authType === "api_key";
-    const isApikeyEligible =
-      isApikeyAuth && USAGE_APIKEY_PROVIDERS.includes(connection.provider);
-
-    if (!isOAuth && !isApikeyEligible) {
-      return Response.json({ message: "Usage not available for this connection" });
-    }
-
-    // Quota requests and credential refresh must honor the configured egress policy.
-    const proxyConfig = await resolveConnectionProxyConfig(connection.providerSpecificData);
-    const proxyOptions = {
-      connectionProxyEnabled: proxyConfig.connectionProxyEnabled === true,
-      connectionProxyUrl: proxyConfig.connectionProxyUrl || "",
-      connectionNoProxy: proxyConfig.connectionNoProxy || "",
-      vercelRelayUrl: proxyConfig.vercelRelayUrl || "",
-      strictProxy: proxyConfig.strictProxy === true,
-    };
-
-    // Refresh credentials only for OAuth connections (apikey has no token refresh)
+  for (let attempt = 0; ; attempt++) {
     if (isOAuth) {
-      try {
-        const result = await refreshAndUpdateCredentials(connection, false, proxyOptions);
-        connection = result.connection;
-      } catch (refreshError) {
-        if (refreshError?.claudeAccessFailure) return deniedClaudeUsage(refreshError.claudeAccessFailure);
-        console.error("[Usage API] Credential refresh failed:", refreshError);
-        return Response.json({
-          error: `Credential refresh failed: ${refreshError.message}`
-        }, { status: 401 });
-      }
+      const result = await refreshAndUpdateCredentials(connection, attempt > 0, policy, owns, signal);
+      connection = result.connection;
+      if (result.refreshed || policy.proxyPoolId) await revalidate();
+    } else await revalidate();
+    signal.throwIfAborted();
+    const usage = await getUsageForProvider(connection, policy, { force, signal });
+    await revalidate();
+    signal.throwIfAborted();
+    const restriction = connection.provider === "claude" && usage?.claudeAccessFailure;
+    if (claudeAccessDetails(restriction)) {
+      if (restriction !== CLAUDE_ACCESS.refused) await recordClaudeAccessFailure(connection.id, restriction, writeFence(connection, signal));
+      throw claudeAccessError(restriction);
     }
-
-    // Fetch usage from provider API
-    let usage = await getUsageForProvider(connection, proxyOptions, { force });
-
-    // If provider returned an auth-expired message instead of throwing,
-    // force-refresh token and retry once (OAuth only)
-    if (isOAuth && !usage?.claudeAccessFailure && isAuthExpiredMessage(usage) && connection.refreshToken) {
-      try {
-        const retryResult = await refreshAndUpdateCredentials(connection, true, proxyOptions);
-        connection = retryResult.connection;
-        usage = await getUsageForProvider(connection, proxyOptions, { force });
-      } catch (retryError) {
-        if (retryError?.claudeAccessFailure) return deniedClaudeUsage(retryError.claudeAccessFailure);
-        console.warn(`[Usage] ${connection.provider}: force refresh failed: ${retryError.message}`);
-      }
+    const decision = usageDenial(connection.provider, usage);
+    if (decision) {
+      await recordProviderAccessFailure(connection.id, decision.providerAccessFailure, writeFence(connection, signal));
+      throw denied(decision);
     }
-    if (connection.provider === "claude" && usage?.claudeAccessFailure) {
-      if (usage.claudeAccessFailure !== CLAUDE_ACCESS.refused) {
-        const observed = connection._writeFence ? connection : await getProviderConnectionById(connection.id);
-        if (observed?.accessToken === connection.accessToken) {
-          await recordClaudeAccessFailure(connection.id, usage.claudeAccessFailure, observed?._writeFence);
-        }
-      }
-      return deniedClaudeUsage(usage.claudeAccessFailure);
-    }
+    // Only a provider adapter's authentication challenge can rotate a token.
+    // Do not mine arbitrary provider diagnostics for "expired" or "401".
+    const challenged = usage?.httpStatus === 401 || (connection.provider === "kimi"
+      && usage?.message === "Kimi authentication expired. Please re-authorize.");
+    if (challenged && !usage?.noReplay && !usage?.accountPolicyDenied && !attempt && isOAuth && connection.refreshToken) continue;
+    if (challenged) throw unauthorized();
+    if (usage?.httpStatus === 403) return json({ error: "Quota access denied." }, 403);
+    if (usage?.httpStatus === 429) return json({ error: "Quota checks are rate limited." }, 429);
+    return json(usage);
+  }
+}
 
-    return Response.json(usage);
+/** GET /api/usage/[connectionId] - a read-only observation, not an inference or a cooldown reset. */
+export async function GET(request, { params }) {
+  const { signal } = request;
+  let onAbort;
+  try {
+    signal.throwIfAborted();
+    const cancelled = new Promise((_, reject) => {
+      onAbort = () => reject(signal.reason);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    return await Promise.race([readUsage(request, params), cancelled]);
   } catch (error) {
-    const provider = connection?.provider ?? "unknown";
-    console.warn(`[Usage] ${provider}: ${error.message}`);
-    return Response.json({ error: error.message }, { status: 500 });
+    if (signal.aborted) return json({ error: "Request cancelled" }, 499);
+    const reason = error?.claudeAccessFailure;
+    const decision = claudeAccessDetails(reason) || (error instanceof UsageAccessError && error.decision);
+    if (decision) return json({ error: decision.message, code: reason || decision.code }, decision.status);
+    if (error?.code === "STALE_CONNECTION_WRITE") return json({ error: "Connection changed. Reload the account list." }, 409);
+    return json({ error: "Unable to load provider usage." }, error?.name === "TimeoutError" ? 504 : 502);
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
   }
 }

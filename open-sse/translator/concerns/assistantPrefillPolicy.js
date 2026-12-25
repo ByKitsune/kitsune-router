@@ -16,13 +16,16 @@ function getHeader(headers, name) {
 function hasText(content) {
   if (typeof content === "string") return !!content.trim();
   return Array.isArray(content) && content.some((block) =>
-    block?.type === CLAUDE_BLOCK.TEXT && block.text?.trim()
+    block?.type === CLAUDE_BLOCK.TEXT && typeof block.text === "string" && block.text.trim()
   );
 }
 
+export function wantsAssistantPrefill(rawHeaders) {
+  return String(getHeader(rawHeaders, PRESERVE_HEADER) || "").toLowerCase() === "preserve";
+}
+
 export function applyAssistantPrefillPolicy(body, rawHeaders = null) {
-  if (!Array.isArray(body?.messages)) return body;
-  if (String(getHeader(rawHeaders, PRESERVE_HEADER) || "").toLowerCase() === "preserve") return body;
+  if (!Array.isArray(body?.messages) || wantsAssistantPrefill(rawHeaders)) return body;
 
   const trailingAssistant = body.messages.at(-1);
   if (trailingAssistant?.role !== ROLE.ASSISTANT) return body;

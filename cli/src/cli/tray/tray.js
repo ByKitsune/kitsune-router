@@ -1,14 +1,19 @@
-const { exec } = require("child_process");
+const { spawn } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 
 let trayInstance = null;
 let isWinTray = false;
-let cancelTrayReadiness = null;
+let stopWatchingTray = null;
+let disposing;
 const TRAY_READY_TIMEOUT_MS = 3000;
 
 function reportTrayError(options, error) {
-  const failure = error?.message ? error : new Error(String(error || "Tray startup failed"));
+  let failure = error?.message ? error : new Error(String(error || "Tray startup failed"));
+  if (process.platform === "darwin" && (error?.code === "EBADARCH" || error?.errno === -86 ||
+      /(?:error -86|bad cpu type|EBADARCH)/i.test(failure.message))) {
+    failure = new Error("The installed tray executable is incompatible with this Mac. The Intel tray requires Rosetta 2 on Apple Silicon. Use --foreground without a tray.");
+  }
   if (typeof options.onError === "function") options.onError(failure);
   else process.stderr.write(`[kitsunerouter] tray failed to start: ${failure.message}\n`);
 }
@@ -18,35 +23,32 @@ function ownedTrayProcess(instance) {
   catch { return null; }
 }
 
-function watchTrayReadiness(instance, options, promiseReady, windows = false) {
-  let settled = false;
+function watchTrayReadiness(instance, options, promiseReady) {
+  let ready = false, stopped = false;
   const child = ownedTrayProcess(instance);
-  const cleanup = () => {
+  const cancel = () => {
+    stopped = true;
     clearTimeout(timer);
     child?.off?.("error", fail);
     child?.off?.("exit", exited);
-    if (cancelTrayReadiness === cancel) cancelTrayReadiness = null;
+    if (stopWatchingTray === cancel) stopWatchingTray = null;
   };
-  const cancel = () => { settled = true; cleanup(); };
-  const ready = () => {
-    if (settled) return;
-    settled = true;
-    cleanup();
+  const acknowledge = () => {
+    if (ready || stopped) return;
+    ready = true;
+    clearTimeout(timer);
+    // Keep watching the actual child after startup. A dead icon must never
+    // authorize a later Hide or dispose a newer tray.
     options.onReady?.();
   };
   const fail = error => {
-    if (settled) return;
-    settled = true;
-    cleanup();
-    // Failure only owns the native tray resource. The working gateway must
-    // continue serving, and a late failure cannot dispose a replacement tray.
-    const disposal = trayInstance === instance ? killTray() : disposeTrayInstance(instance, windows);
-    Promise.resolve(disposal).catch(() => {});
+    if (stopped || trayInstance !== instance) return;
+    void killTray();
     reportTrayError(options, error);
   };
-  const exited = (code, signal) => fail(new Error(`Tray process exited before startup (${signal || code})`));
+  const exited = (code, signal) => fail(new Error(`Tray process exited ${ready ? "after startup" : "before startup"} (${signal || code})`));
   const timer = setTimeout(() => fail(new Error(`No tray startup handshake within ${TRAY_READY_TIMEOUT_MS}ms`)), TRAY_READY_TIMEOUT_MS);
-  cancelTrayReadiness = cancel;
+  stopWatchingTray = cancel;
   child?.once?.("error", fail);
   child?.once?.("exit", exited);
   if (child && (child.exitCode != null || child.signalCode != null)) {
@@ -54,8 +56,8 @@ function watchTrayReadiness(instance, options, promiseReady, windows = false) {
     return;
   }
   try {
-    if (promiseReady) Promise.resolve(instance.ready()).then(ready, fail);
-    else { instance.onReady(ready); instance.onError(fail); }
+    if (promiseReady) Promise.resolve(instance.ready()).then(acknowledge, fail);
+    else { instance.onReady(acknowledge); instance.onError(fail); }
   } catch (error) { fail(error); }
 }
 
@@ -84,7 +86,7 @@ function isTraySupported() {
   if (!["darwin", "win32", "linux"].includes(platform)) {
     return false;
   }
-  if (platform === "linux" && !process.env.DISPLAY) {
+  if (platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
     return false;
   }
   return true;
@@ -98,6 +100,11 @@ function isTraySupported() {
 function initTray(options) {
   if (!isTraySupported()) {
     reportTrayError(options, new Error("System tray is unavailable without a supported graphical session"));
+    return null;
+  }
+
+  if (trayInstance) {
+    reportTrayError(options, new Error("A tray is already active"));
     return null;
   }
 
@@ -151,15 +158,15 @@ function handleClick(index, options, onAutostartToggle) {
     const enabled = getAutostartEnabled();
     try {
       const { enableAutoStart, disableAutoStart } = require("./autostart");
-      if (enabled) disableAutoStart();
-      else enableAutoStart();
-      onAutostartToggle(!enabled);
+      const changed = enabled ? disableAutoStart() : enableAutoStart();
+      if (changed) onAutostartToggle(getAutostartEnabled());
+      else process.stderr.write("[kitsune-router] Could not change auto-start. Check the startup record and permissions.\n");
     } catch (e) {}
   } else if (index === MENU_INDEX.QUIT) {
-    console.log("\n👋 Shutting down...");
-    if (onQuit) onQuit();
-    killTray();
-    setTimeout(() => process.exit(0), 500);
+    // Only the owning launcher can decide when HTTP and durable writes have
+    // drained. A tray timeout must never force a successful process exit.
+    if (onQuit) void onQuit();
+    else void killTray();
   }
 }
 
@@ -174,21 +181,23 @@ function initWindowsTray(options) {
     const autostartEnabled = getAutostartEnabled();
     const items = buildMenuItems(port, autostartEnabled);
 
-    trayInstance = initWinTray({
+    const instance = initWinTray({
       iconPath,
       tooltip: `Kitsune Router - Port ${port}`,
       items,
       onClick: (index) => {
+        if (trayInstance !== instance) return;
         handleClick(index, options, (newEnabled) => {
           const newTitle = newEnabled ? "✓ Auto-start Enabled" : "Enable Auto-start";
-          trayInstance.updateItem(MENU_INDEX.AUTOSTART, newTitle, true);
+          instance.updateItem(MENU_INDEX.AUTOSTART, newTitle, true);
         });
       }
     });
 
+    if (!instance) throw new Error("Windows tray process did not start");
+    trayInstance = instance;
     isWinTray = true;
-    if (!trayInstance) throw new Error("Windows tray process did not start");
-    watchTrayReadiness(trayInstance, options, true, true);
+    watchTrayReadiness(instance, options, true);
     return trayInstance;
   } catch (err) {
     reportTrayError(options, err);
@@ -266,12 +275,14 @@ function initUnixTray(options) {
       items
     };
 
-    trayInstance = new SysTray({ menu, debug: false, copyDir: true });
+    const instance = new SysTray({ menu, debug: false, copyDir: true });
+    trayInstance = instance;
     isWinTray = false;
 
-    trayInstance.onClick((action) => {
+    instance.onClick((action) => {
+      if (trayInstance !== instance) return;
       handleClick(action.seq_id, options, (newEnabled) => {
-        trayInstance.sendAction({
+        instance.sendAction({
           type: "update-item",
           item: {
             title: newEnabled ? "✓ Auto-start Enabled" : "Enable Auto-start",
@@ -299,11 +310,12 @@ function initUnixTray(options) {
  * spawns a new tray, otherwise the new icon silently fails to register.
  */
 function killTray() {
+  if (!trayInstance) return disposing ?? Promise.resolve();
   const instance = trayInstance;
-  const wasWin = isWinTray;
-  cancelTrayReadiness?.();
+  stopWatchingTray?.();
   trayInstance = null;
-  return disposeTrayInstance(instance, wasWin);
+  disposing = disposeTrayInstance(instance, isWinTray);
+  return disposing;
 }
 
 function disposeTrayInstance(instance, wasWin) {
@@ -320,41 +332,43 @@ function disposeTrayInstance(instance, wasWin) {
   // Graceful shutdown: send {type:"exit"} via IPC so the Go binary can call
   // systray.Quit() and release NSStatusItem. SIGKILL leaves a ghost icon on
   // the macOS menubar until logout, causing duplicate icons after re-spawn.
-  const gracefulQuit = () => { try { instance.kill(true); } catch (e) {} };
-  const closeIpc = () => { try { instance.kill(false); } catch (e) {} };
+  const quit = graceful => {
+    try { Promise.resolve(instance.kill(graceful)).catch(() => {}); } catch {}
+  };
+  if (proc && (proc.exitCode != null || proc.signalCode != null)) {
+    quit(false);
+    return Promise.resolve();
+  }
 
   if (!proc || !proc.pid) {
-    gracefulQuit();
-    closeIpc();
+    quit(true);
+    quit(false);
     return Promise.resolve();
   }
 
   return new Promise((resolve) => {
     let done = false;
-    let termTimer, killTimer, poll;
+    let termTimer, killTimer, deadline;
     const finish = () => {
       if (done) return;
       done = true;
-      clearTimeout(termTimer); clearTimeout(killTimer); clearInterval(poll);
+      clearTimeout(termTimer); clearTimeout(killTimer); clearTimeout(deadline);
       proc.off?.("exit", finish);
-      closeIpc();
+      proc.off?.("close", finish);
+      quit(false);
       resolve();
     };
 
     proc.once("exit", finish);
-    gracefulQuit();
+    proc.once("close", finish);
+    quit(true);
     if (done) return;
 
     // Escalate: SIGTERM after 800ms, SIGKILL after 1600ms if still alive.
     termTimer = setTimeout(() => { try { proc.kill("SIGTERM"); } catch (e) {} }, 800);
     killTimer = setTimeout(() => { try { proc.kill("SIGKILL"); } catch (e) {} }, 1600);
 
-    // Fallback poll in case "exit" never fires (detached child, pipe closed)
-    const deadline = Date.now() + 3000;
-    poll = setInterval(() => {
-      try { process.kill(proc.pid, 0); } catch { clearInterval(poll); finish(); return; }
-      if (Date.now() > deadline) { clearInterval(poll); finish(); }
-    }, 50);
+    deadline = setTimeout(finish, 3000);
   });
 }
 
@@ -362,21 +376,13 @@ function disposeTrayInstance(instance, wasWin) {
  * Open browser
  */
 function openBrowser(url) {
-  const platform = process.platform;
-  let cmd;
-
-  if (platform === "darwin") {
-    cmd = `open "${url}"`;
-  } else if (platform === "win32") {
-    cmd = `start "" "${url}"`;
-  } else {
-    cmd = `xdg-open "${url}"`;
-  }
-
-  exec(cmd);
+  const command = process.platform === "darwin" ? "open" : process.platform === "win32" ? "rundll32.exe" : "xdg-open";
+  const args = process.platform === "win32" ? ["url.dll,FileProtocolHandler", url] : [url];
+  const opener = spawn(command, args, { windowsHide: true, stdio: "ignore" });
+  const failed = () => console.log(`Open browser manually: ${url}`);
+  opener.once("error", failed);
+  opener.once("exit", code => { if (code !== 0) failed(); });
+  opener.unref();
 }
 
-module.exports = {
-  initTray,
-  killTray
-};
+module.exports = { initTray, killTray, openBrowser };

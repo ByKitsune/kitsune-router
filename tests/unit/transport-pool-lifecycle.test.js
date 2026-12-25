@@ -45,19 +45,21 @@ async function until(predicate) {
   expect(predicate()).toBe(true);
 }
 
-async function connectProxy(target) {
+async function connectProxy(target, waitForDial) {
   const connects = [];
   const forwarded = [];
   const fixture = await serve((req, res) => {
     forwarded.push(req.url);
     res.writeHead(405).end();
   });
-  fixture.server.on("connect", (req, socket, head) => {
+  fixture.server.on("connect", async (req, socket, head) => {
     connects.push({ authority: req.url, auth: req.headers["proxy-authorization"] });
     if (req.url !== "upstream.fixture.invalid:80") {
       socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
       return;
     }
+    if (waitForDial) await waitForDial();
+    if (socket.destroyed) return;
     const upstream = track(createConnection(target.server.address().port, "127.0.0.1"));
     upstream.once("connect", () => {
       socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
@@ -210,6 +212,120 @@ describe("managed upstream pools on real HTTP transports", () => {
     expect(await (await next).text()).toBe("/next");
     expect(paths).toEqual(["/held", "/next"]);
     expect(pool.stats()).toMatchObject({ queued: 0, active: 0, rejected: 1 });
+  });
+
+  it("bounds concurrent tunnel opens without holding the dial slot for an active stream", async () => {
+    const held = [];
+    const target = await serve((_req, res) => { held.push(res); res.write("streaming"); });
+    const gates = [];
+    const proxy = await connectProxy(target, () => new Promise(resolve => gates.push(resolve)));
+    const pool = manager({ connectionsPerOrigin: 3, maxConnectingPerOrigin: 1 });
+    const submit = () => request(pool, "http://upstream.fixture.invalid/chat", {}, { proxyUrl: proxy.url });
+    const responses = Promise.all([submit(), submit(), submit()]);
+    await until(() => gates.length === 1 && pool.stats().queued === 2);
+    expect(proxy.connects).toHaveLength(1);
+    for (let i = 0; i < 3; i++) {
+      await until(() => gates.length === i + 1);
+      gates[i]();
+      await until(() => held.length === i + 1);
+    }
+    const streams = await responses;
+    expect(pool.stats()).toMatchObject({ active: 3, queued: 0, pools: [{ connecting: 0 }] });
+    for (const res of held) res.end("-done");
+    expect(await Promise.all(streams.map(stream => stream.text()))).toEqual(Array(3).fill("streaming-done"));
+  });
+
+  it.each(["cancel", "timeout", "shutdown"])("releases a stalled proxy CONNECT on %s before an origin controller exists", async mode => {
+    let dial;
+    const proxy = await serve();
+    proxy.server.on("connect", (_request, socket) => {
+      dial = socket;
+      socket.on("end", () => socket.end());
+      socket.resume();
+    });
+    const pool = manager({ connectTimeoutMs: mode === "timeout" ? 150 : 10000 });
+    const caller = new AbortController();
+    const pending = request(pool, "http://upstream.fixture.invalid/chat", { signal: caller.signal }, { proxyUrl: proxy.url });
+    const outcome = pending.catch(error => error);
+    await until(() => !!dial);
+    const reason = new Error("caller withdrew while opening proxy");
+    if (mode === "cancel") caller.abort(reason);
+    if (mode === "shutdown") await pool.close({ timeoutMs: 100 });
+    const failure = await outcome;
+    if (mode === "cancel") expect(failure).toBe(reason);
+    else expect(failure.cause?.code).toBe(mode === "timeout" ? "UND_ERR_CONNECT_TIMEOUT" : "UPSTREAM_POOL_CLOSED");
+    await until(() => dial.destroyed && pool.stats().active === 0);
+  });
+
+  it("closes a detached CONNECT tunnel when the caller leaves during TLS", async () => {
+    let dial;
+    let clientHello = false;
+    const proxy = await serve();
+    proxy.server.on("connect", (_request, socket) => {
+      dial = socket;
+      socket.on("end", () => socket.end());
+      socket.on("data", bytes => { if (bytes[0] === 22) clientHello = true; });
+      socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    });
+    const pool = manager({ connectTimeoutMs: 10000 });
+    const caller = new AbortController();
+    const reason = new Error("caller left during proxied TLS");
+    const pending = request(pool, "https://upstream.fixture.invalid/chat", { signal: caller.signal }, { proxyUrl: proxy.url });
+    const failure = expect(pending).rejects.toBe(reason);
+    await until(() => clientHello);
+    caller.abort(reason);
+    await failure;
+    await until(() => dial.destroyed && pool.stats().active === 0);
+  });
+
+  it("finishes a rejected CONNECT even if the proxy leaves a chunked denial open", async () => {
+    let dial;
+    const proxy = await serve();
+    proxy.server.on("connect", (_request, socket) => {
+      dial = socket;
+      socket.once("end", () => socket.end());
+      socket.resume();
+      socket.write("HTTP/1.1 502 Rejected\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n");
+    });
+    const pool = manager();
+    const pending = request(pool, "http://upstream.fixture.invalid/chat", {}, { proxyUrl: proxy.url });
+    await expect(pending).rejects.toMatchObject({ cause: { cause: { message: expect.stringContaining("502") } } });
+    await until(() => dial?.destroyed && pool.stats().active === 0);
+  });
+
+  it("expires a waiting request at its own header budget and never sends it", async () => {
+    let held;
+    const paths = [];
+    const fixture = await serve((req, res) => { paths.push(req.url); held = res; res.write("start"); });
+    const pool = manager();
+    const first = await request(pool, `${fixture.url}/first`);
+    await expect(request(pool, `${fixture.url}/expired`, {}, { headersTimeoutMs: 50 }))
+      .rejects.toMatchObject({ cause: { code: "UND_ERR_HEADERS_TIMEOUT" } });
+    expect(pool.stats()).toMatchObject({ active: 1, queued: 0, headersTimedOut: 1 });
+    held.end("-end");
+    expect(await first.text()).toBe("start-end");
+    expect(paths).toEqual(["/first"]);
+  });
+
+  it("keeps the same per-origin connection cap across LRU churn", async () => {
+    let held;
+    const visits = [];
+    const a = await serve((req, res) => {
+      visits.push(req.url);
+      if (req.url === "/held") { held = res; res.write("held"); }
+      else res.end("next");
+    });
+    const b = await serve();
+    const pool = manager({ maxOriginsPerRoute: 1, maxLivePools: 3 });
+    const first = await request(pool, `${a.url}/held`);
+    await (await request(pool, b.url)).text();
+    const next = request(pool, `${a.url}/next`);
+    await until(() => pool.stats().queued === 1 || visits.length > 1);
+    expect(visits).toEqual(["/held"]);
+    held.end();
+    expect(await first.text()).toBe("held");
+    expect(await (await next).text()).toBe("next");
+    expect(visits).toEqual(["/held", "/next"]);
   });
 
   it("keeps active cancellation attached after response headers", async () => {

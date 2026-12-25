@@ -67,6 +67,7 @@ async function headroom(body, format, compressor) {
   return compressWithHeadroom(body, {
     enabled: true,
     url: compressor.url,
+    trustedLocal: true,
     model: "offline-vision-fixture",
     format,
     compressUserMessages: true,

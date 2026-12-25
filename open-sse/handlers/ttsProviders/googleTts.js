@@ -1,5 +1,6 @@
 // Google Translate TTS (no auth) — scrape token + batchexecute RPC
-import { getTtsTransport, readTtsText, UA } from "./_base.js";
+import { discardTtsBody, getTtsTransport, readTtsText, UA } from "./_base.js";
+import { audioRejection } from "../audioTransport.js";
 
 const REFRESH_MS = 11 * 60 * 1000;
 const cache = { token: null, tokenTime: 0 };
@@ -9,7 +10,7 @@ async function getToken(fetch, signal) {
   const now = Date.now();
   if (cache.token && now - cache.tokenTime < REFRESH_MS) return cache.token;
   const res = await fetch("https://translate.google.com/", { signal, headers: { "User-Agent": UA } });
-  if (!res.ok) throw new Error(`Google translate fetch failed: ${res.status}`);
+  if (!res.ok) { discardTtsBody(res); throw new Error(`Google translate fetch failed: ${res.status}`); }
   const html = await readTtsText(res, signal);
   const fSid = html.match(/"FdrFJe":"(.*?)"/)?.[1];
   const bl = html.match(/"cfb2h":"(.*?)"/)?.[1];
@@ -46,7 +47,7 @@ export default {
       headers: { "Content-Type": "application/x-www-form-urlencoded", "Referer": "https://translate.google.com/" },
       body: body.toString(),
     });
-    if (!res.ok) throw new Error(`Google TTS failed: ${res.status}`);
+    if (!res.ok) return audioRejection(res, "Google Speech", options);
     const data = await readTtsText(res, signal);
     const split = JSON.parse(data.split("\n")[3]);
     const base64 = JSON.parse(split[0][2])[0];

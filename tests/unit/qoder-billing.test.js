@@ -3,13 +3,16 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 const { fetchUpstream } = vi.hoisted(() => ({ fetchUpstream: vi.fn() }));
 vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: fetchUpstream }));
 vi.mock("../../open-sse/services/qoderModels.js", () => ({
-  getQoderModelConfig: async () => ({ key: "ultimate", max_output_tokens: 4096 }),
+  getQoderModelConfig: vi.fn(async () => ({ key: "ultimate", max_output_tokens: 4096 })),
   resolveQoderModels: vi.fn(),
   isQoderPat: () => false,
   resolveQoderCredentials: vi.fn(),
 }));
 
 import { QoderExecutor } from "../../open-sse/executors/qoder.js";
+import { getQoderModelConfig } from "../../open-sse/services/qoderModels.js";
+import { parseUpstreamError } from "../../open-sse/utils/error.js";
+import { translateRequest } from "../../open-sse/translator/index.js";
 import { QODER_SSE_PEEK_TIMEOUT_MS, QODER_SSE_PEEK_MAX_BYTES } from "../../open-sse/config/runtimeConfig.js";
 
 const encoder = new TextEncoder();
@@ -27,7 +30,7 @@ function upstream(chunks, options = {}) {
   }), { headers: { "Content-Type": options.contentType || "text/event-stream" } });
 }
 
-async function execute(response, signal) {
+async function execute(response, signal, overrides = {}) {
   fetchUpstream.mockResolvedValueOnce(response);
   return new QoderExecutor().execute({
     model: "ultimate",
@@ -35,6 +38,7 @@ async function execute(response, signal) {
     stream: true,
     credentials: { accessToken: "dt-test", providerSpecificData: { userId: "test-user", machineId: "test-machine" } },
     signal,
+    ...overrides,
   });
 }
 
@@ -44,6 +48,41 @@ afterEach(() => {
 });
 
 describe("Qoder upstream errors", () => {
+  it.each(["json", "sse", "ndjson"])("recognizes a typed %s queue denial without recategorizing it as billing", async format => {
+    const rejection = { statusCodeValue: 403, body: JSON.stringify({ isQueued: true, queueType: "p3", retryAfterSeconds: "17" }) };
+    const original = format === "json" ? Response.json(rejection)
+      : format === "ndjson" ? upstream([JSON.stringify(rejection)], { contentType: "application/x-ndjson" })
+        : upstream([frame(JSON.stringify({ request_id: "metadata" })) + frame(rejection.body, 403)]);
+    original.headers.set("retry-after", "32");
+    const { response } = await execute(original);
+    expect(response.status).toBe(429);
+    expect(response.headers.get("retry-after")).toBe("32");
+    expect(await response.json()).toMatchObject({ error: { message: "Upstream queue is full.", retryAfterSeconds: "17" } });
+    expect(fetchUpstream).toHaveBeenCalledOnce();
+  });
+
+  it.each(["wrapped HTTP", "success JSON", "SSE"])("reports code 105 from %s as expired authorization with reconnect guidance", async kind => {
+    const expired = { code: kind === "success JSON" ? 105 : "105", message: "Login expired" };
+    const raw = kind === "wrapped HTTP" ? Response.json({ error: { code: 403, message: JSON.stringify(expired) } }, { status: 403 })
+      : kind === "success JSON" ? Response.json(expired) : upstream([frame(expired, 403)]);
+    const { response } = await execute(raw);
+    const parsed = await parseUpstreamError(response, new QoderExecutor());
+    expect(parsed).toMatchObject({ statusCode: 401, type: "authentication_error", code: "upstream_reauthentication_required",
+      noReplay: true, providerAccessFailure: "credential_reauthentication" });
+    expect(fetchUpstream).toHaveBeenCalledOnce();
+  });
+
+  it("does not classify a quoted error example, or replay an incurred queue rejection", async () => {
+    const auth = await parseUpstreamError(Response.json({ error: { code: 403, message: 'unknown field: {"code":"105"}' } },
+      { status: 403 }), new QoderExecutor());
+    expect(auth.providerAccessFailure).toBeUndefined();
+    const { response } = await execute(upstream([frame({ ...answer, code: "10605", message: "queue limit" }, 403)]));
+    expect(response.status).toBe(429);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(await response.text()).not.toContain("first");
+    expect(fetchUpstream).toHaveBeenCalledOnce();
+  });
+
   it.each([
     [10605, false], ["10605", false], [10605, true], ["10605", true],
   ])("returns queue code %s (string body: %s) as 429 with precise retry timing", async (code, stringBody) => {
@@ -94,6 +133,58 @@ describe("Qoder upstream errors", () => {
   });
 });
 
+describe("Qoder dispatch controls", () => {
+  it.each([["qmodel_latest", "max", "max"], ["qmodel_latest(xhigh)", "low", "xhigh"], ["dmodel", "auto", undefined]])(
+    "keeps %s effort precedence through the public translator and submitted payload", async (model, effort, expected) => {
+      const request = { messages: [{ role: "user", content: "Question" }], reasoning_effort: effort };
+      const body = translateRequest("openai", "openai", model, request, true, null, "qoder");
+      const result = await execute(upstream([frame("[DONE]")]), undefined, { model, body });
+      expect(result.transformedBody.parameters.reasoning_effort).toBe(expected);
+      expect(request.reasoning_effort).toBe(effort);
+      await result.response.body.cancel();
+    });
+  it("preserves explicit effort, the modern output cap, and the selected tool without mutating the caller", async () => {
+    const body = {
+      messages: [
+        { role: "developer", content: "Output a number." },
+        { role: "user", content: "Unrelated earlier turn" },
+        { role: "user", content: [{ type: "image_url", image_url: "data:image/png;base64,AAAA" }, { type: "text", text: "Read this" }] },
+      ],
+      tools: ["read", "write"].map(name => ({ type: "function", function: { name } })),
+      tool_choice: { type: "function", function: { name: "read" } },
+      reasoning_effort: "max", max_completion_tokens: 30, max_tokens: 12,
+    };
+    const before = structuredClone(body);
+    const result = await execute(upstream([frame("[DONE]")]), undefined, { body });
+    expect(result.transformedBody).toMatchObject({
+      parameters: { max_tokens: 30, reasoning_effort: "max" },
+      system: "Output a number.",
+      chat_context: { text: "Read this", extra: { originalContent: "Read this" } },
+    });
+    expect(result.transformedBody.messages.at(-1).content[0]).toEqual({ type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } });
+    expect(result.transformedBody.tools).toEqual([body.tools[0]]);
+    expect(body).toEqual(before);
+    await result.response.body.cancel();
+  });
+
+  it("keeps the upstream effort default and does not expose tools disabled by the caller", async () => {
+    const result = await execute(upstream([frame("[DONE]")]), undefined, {
+      body: { messages: [{ role: "user", content: "Hi" }], reasoning_effort: "auto", tools: [{ type: "function", function: { name: "write" } }], tool_choice: "none" },
+    });
+    expect(result.transformedBody.parameters).not.toHaveProperty("reasoning_effort");
+    expect(result.transformedBody.tools).toEqual([]);
+    await result.response.body.cancel();
+  });
+
+  it("stops before a billable POST when the admission window expires during catalog resolution", async () => {
+    let expired = false;
+    getQoderModelConfig.mockImplementationOnce(async () => { expired = true; return { key: "ultimate" }; });
+    await expect(execute(upstream([]), undefined, { attemptBudget: { expired: () => expired } }))
+      .rejects.toThrow("Account attempt budget exhausted");
+    expect(fetchUpstream).not.toHaveBeenCalled();
+  });
+});
+
 describe("Qoder SSE preheader inspection", () => {
   it("advances comments and blank lines, assembles multiline frames, and preserves split UTF-8", async () => {
     const envelope = JSON.stringify({ statusCodeValue: 200, body: JSON.stringify(answer) });
@@ -115,7 +206,7 @@ describe("Qoder SSE preheader inspection", () => {
     const pending = execute(upstream([": heartbeat\n\n"], { keepOpen: true, capture: (value) => { controller = value; } }));
     await vi.advanceTimersByTimeAsync(QODER_SSE_PEEK_TIMEOUT_MS + 1);
     const result = await pending;
-    controller.enqueue(encoder.encode(frame(answer)));
+    controller.enqueue(encoder.encode(frame(answer) + frame("[DONE]")));
     controller.close();
     expect(await result.response.text()).toBe(`data: ${JSON.stringify(answer)}\n\ndata: [DONE]\n\n`);
   });
@@ -124,7 +215,7 @@ describe("Qoder SSE preheader inspection", () => {
     let controller;
     const prefix = `:${"h".repeat(QODER_SSE_PEEK_MAX_BYTES)}`;
     const result = await execute(upstream([prefix], { keepOpen: true, capture: (value) => { controller = value; } }));
-    controller.enqueue(encoder.encode(`\n\n${frame(answer)}`));
+    controller.enqueue(encoder.encode(`\n\n${frame(answer)}${frame("[DONE]")}`));
     controller.close();
     expect(await result.response.text()).toBe(`data: ${JSON.stringify(answer)}\n\ndata: [DONE]\n\n`);
   });
@@ -139,11 +230,17 @@ describe("Qoder SSE preheader inspection", () => {
     expect(cancel).toHaveBeenCalledTimes(1);
   });
 
-  it("bypasses successful JSON responses without reading or rewriting their body", async () => {
-    const json = upstream([JSON.stringify(answer)], { contentType: "application/json" });
-    const result = await execute(json);
-    expect(result.response).toBe(json);
-    expect(await result.response.json()).toEqual(answer);
+  it("reframes a complete JSON response for a streaming client without fabricating a finish on a bare delta", async () => {
+    const json = body => upstream([JSON.stringify(body)], { contentType: "application/json" });
+    const usage = { prompt_tokens: 5, completion_tokens: 1 };
+    const complete = await execute(json({ choices: [{ message: { content: "ok" }, finish_reason: "length" }], usage }));
+    expect(complete.response.headers.get("content-type")).toContain("text/event-stream");
+    expect(JSON.parse((await complete.response.text()).split("\n")[0].slice(6))).toMatchObject({
+      choices: [{ delta: { content: "ok" }, finish_reason: "length" }], usage,
+    });
+    const truncated = await execute(json(answer));
+    expect(truncated.response.status).toBe(502);
+    expect(truncated.response.headers.get("x-should-retry")).toBe("false");
   });
 });
 
@@ -355,7 +452,9 @@ describe("Qoder SSE stream ownership", () => {
     const { response } = await execute(original);
     expect(response.status).toBe(200);
     expect(response.headers.get("x-should-retry")).toBe("false");
-    expect(await response.text()).toBe(data({ error, usage }) + done);
+    const [failed, end] = (await response.text()).split("\n\n");
+    expect(JSON.parse(failed.slice(6))).toEqual({ error: { ...error, status: 403 }, usage });
+    expect(end).toBe("data: [DONE]");
     expect(original.body.locked).toBe(false);
     expect(fetchUpstream).toHaveBeenCalledOnce();
   });
@@ -364,9 +463,25 @@ describe("Qoder SSE stream ownership", () => {
     const error = { message: "Upstream generation failed" };
     const original = upstream([frame(answer) + "event: error\n" + data(error) + frame(trailer) + done]);
     const { response } = await execute(original);
-    expect(await response.text()).toBe(data(answer) + data({ error }) + done);
+    expect(await response.text()).toBe(data(answer) + data({ error: { ...error, status: 502 } }) + done);
     expect(original.body.locked).toBe(false);
     expect(fetchUpstream).toHaveBeenCalledOnce();
+  });
+
+  it("preserves terminal envelope usage even if the last body contains only the sentinel", async () => {
+    const { response } = await execute(upstream([frame(answer) + data({ statusCodeValue: 200, body: "[DONE]", usage })]));
+    expect(await response.text()).toBe(data(answer) + data({ choices: [], usage }) + done);
+  });
+
+  it("does not synthesize a successful stream after a partial generation or an empty response", async () => {
+    const { response } = await execute(upstream([frame(answer)]));
+    const [delta, failure] = (await response.text()).split("\n\n");
+    expect(JSON.parse(delta.slice(6))).toEqual(answer);
+    expect(JSON.parse(failure.slice(6))).toMatchObject({ error: { status: 502, code: "stream_disconnected" } });
+    const empty = await execute(upstream([": heartbeat\n\n"]));
+    expect(empty.response.status).toBe(502);
+    expect(empty.response.headers.get("x-should-retry")).toBe("false");
+    expect(fetchUpstream).toHaveBeenCalledTimes(2);
   });
 
   it("does not replace a truncated error envelope with a successful terminal", async () => {

@@ -2,7 +2,10 @@ import { setTimeout as delay, setImmediate as yieldToIO } from "node:timers/prom
 import { BaseExecutor } from "./base.js";
 import { PROVIDERS } from "../config/providers.js";
 import { buildCommandCodeHeaders, COMMAND_CODE_WORKING_DIR, createCommandCodeSessionId } from "../shared/commandCodeHeaders.js";
-import { commandCodeToOpenAIResponse } from "../translator/response/commandcode-to-openai.js";
+import { commandCodeToOpenAIResponse, interruptedCommandCodeResponse, parseCommandCodeFrame } from "../translator/response/commandcode-to-openai.js";
+import { hasExplicitVeto, retryVetoed, retryVetoResponses } from "../config/accountTransport.js";
+import { discardAccountResponse } from "../utils/accountTransport.js";
+import { hasResponseWork } from "../utils/incurredUsage.js";
 import { FORMATS } from "../translator/formats.js";
 import { createSSEParser } from "../utils/sse.js";
 import { SSE_DONE } from "../utils/sseConstants.js";
@@ -67,36 +70,46 @@ export class CommandCodeExecutor extends BaseExecutor {
       ...(input.params && typeof input.params === "object" && !Array.isArray(input.params)
         ? { params: { ...input.params } } : {}),
     };
+    // Restoration metadata belongs to the client-facing translator only.
+    delete body._customToolNames;
+    delete body._toolNameMap;
     const request = { ...opts, body };
     const maxRetries = 2;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       opts.signal?.throwIfAborted();
       const result = await super.execute(request);
-      if (!result?.response?.ok || !result.response.body) return result;
+      if (!result.response.ok) {
+        // Keep the unconsumed body and its private transport provenance for
+        // the shared access classifier and native HTTP error accounting.
+        if ([400, 401, 402, 403, 429].includes(result.response.status)) {
+          retryVetoResponses.add(result.response);
+          result.skipAccountRetry = true;
+        }
+        return result;
+      }
 
       const wrappedResponse = await inspectAndWrapCommandCodeResponse(result.response, opts.model, opts.signal);
       opts.signal?.throwIfAborted();
-      if (!wrappedResponse.ok && wrappedResponse.headers.get("x-should-retry") !== "false" && attempt < maxRetries) {
-        const isRetryableStatus = wrappedResponse.status === 502 || wrappedResponse.status === 503 || wrappedResponse.status === 504;
+      if (!wrappedResponse.ok && !retryVetoed(wrappedResponse) && attempt < maxRetries) {
         const waitMs = 1000 * (attempt + 1);
         const budget = opts.attemptBudget;
-        if (isRetryableStatus && (!budget || (budget.canRetry(wrappedResponse.status) && !budget.expired(waitMs)))) {
+        if (!budget || (budget.canRetry(wrappedResponse.status) && !budget.expired(waitMs))) {
           opts.log?.debug?.("RETRY", `CommandCode upstream returned status ${wrappedResponse.status}, retrying ${attempt + 1}/${maxRetries}...`);
-          const discard = () => wrappedResponse.body?.cancel().catch(() => {});
           try {
             await delay(waitMs, undefined, { signal: opts.signal });
+            opts.signal?.throwIfAborted();
           } catch (error) {
-            await discard();
+            discardAccountResponse(wrappedResponse);
             opts.signal?.throwIfAborted();
             throw error;
           }
           if (budget?.expired()) return { ...result, response: wrappedResponse, skipAccountRetry: true };
-          await discard();
+          discardAccountResponse(wrappedResponse);
           continue;
         }
       }
 
-      if ([502, 503, 504].includes(wrappedResponse.status)) result.skipAccountRetry = true;
+      if (!wrappedResponse.ok) result.skipAccountRetry = true;
       result.response = wrappedResponse;
       // inspectAndWrapCommandCodeResponse() has ALREADY decoded the upstream
       // NDJSON into OpenAI chat.completion.chunk SSE and appended the
@@ -109,22 +122,6 @@ export class CommandCodeExecutor extends BaseExecutor {
       return result;
     }
   }
-
-  parseError(response, bodyText) {
-    let parsed = null;
-    try {
-      parsed = JSON.parse(bodyText || "{}");
-    } catch {
-      parsed = null;
-    }
-    const errObj = parsed?.error || parsed;
-    const msg = errObj?.message || parsed?.message || bodyText || response.statusText;
-    const status = Number(errObj?.code || errObj?.statusCode || response.status) || response.status;
-    return {
-      status,
-      message: msg || `CommandCode upstream error: ${response.status}`,
-    };
-  }
 }
 
 export const __test__ = {
@@ -136,71 +133,66 @@ export const __test__ = {
 };
 
 export function parseCommandCodeError(event) {
-  if (!event || typeof event !== "object") {
-    return {
-      statusCode: 503,
-      message: "CommandCode upstream error",
-      type: "server_error",
-    };
-  }
-
-  const errVal = event.error ?? event.message ?? "unknown";
-  let message = "";
-  let statusCode = null;
-  let type = "server_error";
-
-  if (typeof errVal === "object" && errVal !== null) {
-    message = errVal.message || errVal.error || JSON.stringify(errVal);
-    if (errVal.statusCode && Number.isInteger(Number(errVal.statusCode))) {
-      statusCode = Number(errVal.statusCode);
-    } else if (errVal.status && Number.isInteger(Number(errVal.status))) {
-      statusCode = Number(errVal.status);
-    }
-    if (errVal.type) type = errVal.type;
-  } else if (typeof errVal === "string") {
-    message = errVal;
-  } else {
-    message = JSON.stringify(errVal);
-  }
-
-  if (event.statusCode && Number.isInteger(Number(event.statusCode))) {
-    statusCode = Number(event.statusCode);
-  }
-
-  if (!statusCode || statusCode < 400 || statusCode > 599) {
-    const lower = message.toLowerCase();
-    if (lower.includes("rate limit") || lower.includes("too many requests")) {
+  const error = event?.error && typeof event.error === "object" ? event.error : event;
+  const status = error?.statusCode ?? error?.status ?? event?.statusCode;
+  let statusCode = (typeof status === "number" || typeof status === "string") && /^[45]\d{2}$/.test(status) ? Number(status) : null;
+  let type = typeof error?.type === "string" && error.type !== "error" ? error.type : "server_error";
+  const message = typeof error?.message === "string" ? error.message :
+    typeof event?.error === "string" ? event.error : "The upstream service failed to complete the request.";
+  // Do not harvest status hints from a quoted rejected request or tool input.
+  if (!statusCode) {
+    if (/^(?:rate limit exceeded|too many requests)\b/i.test(message) || type === "rate_limit_error") {
       statusCode = 429;
       type = "rate_limit_error";
-    } else if (lower.includes("unauthorized") || lower.includes("invalid api key") || lower.includes("authentication")) {
+    } else if (/^(?:unauthorized|invalid api key)\b/i.test(message) || type === "authentication_error") {
       statusCode = 401;
       type = "authentication_error";
-    } else if (lower.includes("payment required") || lower.includes("billing")) {
+    } else if (/^payment required\b/i.test(message) || type === "billing_error") {
       statusCode = 402;
       type = "billing_error";
-    } else if (lower.includes("quota") || lower.includes("forbidden") || lower.includes("permission")) {
+    } else if (/^forbidden\b/i.test(message) || type === "permission_error") {
       statusCode = 403;
       type = "permission_error";
-    } else if (lower.includes("not found")) {
-      statusCode = 404;
-      type = "invalid_request_error";
-    } else if (lower.includes("unavailable") || lower.includes("overloaded") || lower.includes("server error")) {
-      statusCode = 503;
-      type = "server_error";
-    } else {
-      statusCode = 503;
-    }
+    } else if (type === "invalid_request_error") statusCode = 400;
+    else statusCode = 503;
   }
-
   return { statusCode, message, type };
 }
 
-const ACCEPTED_EVENTS = new Set(["text-delta", "reasoning-delta", "tool-input-start", "tool-call", "finish", "finish-step"]);
+function failureResponse(failure, upstream, mayRetry = false) {
+  const { statusCode, message, type } = parseCommandCodeError(failure);
+  const headers = new Headers();
+  for (const field of ["retry-after", "retry-after-ms", "x-request-id"]) {
+    const value = upstream.headers.get(field);
+    if (value) headers.set(field, value);
+  }
+  if (!mayRetry || retryVetoed(upstream) || failure.usage || headers.has("retry-after") || headers.has("retry-after-ms")) {
+    headers.set("x-should-retry", "false");
+  }
+  return Response.json({
+    error: { ...failure.error, message, type, code: failure.error.code ?? statusCode },
+    ...(failure.usage && { usage: failure.usage }),
+  }, { status: statusCode, headers });
+}
 
 function cancelReader(reader, reason) {
   // The local read settles on cancellation even if transport cleanup hangs.
   void reader.cancel(reason).catch(() => {});
   reader.releaseLock();
+}
+
+// Forward observed step usage before another read can stall or get cancelled.
+// Consumers merge snapshots, so the eventual native total is not double-counted.
+function translateFrame(event, state) {
+  const previous = state.commandCode?.usage;
+  const chunks = commandCodeToOpenAIResponse(event, state);
+  const current = state.commandCode;
+  if (!current?.usage || current.usage === previous || state.responseErrorSent || current.finished) return chunks;
+  if (chunks) {
+    if (Array.isArray(chunks)) chunks[0].usage = current.usage;
+    return chunks;
+  }
+  return [{ id: current.id, object: "chat.completion.chunk", created: current.created, model: current.model, choices: [], usage: current.usage }];
 }
 
 async function inspectPreamble(reader, cursor, signal) {
@@ -238,16 +230,26 @@ async function inspectPreamble(reader, cursor, signal) {
       while (performance.now() < until) {
         const frame = cursor.frames.next();
         if (frame.done) { cursor.frames = null; break; }
-        const line = frame.value.data.trim();
-        const data = line.startsWith("data:") ? line.slice(5).trim() : line;
-        if (!data || data === "[DONE]") return;
-        let event;
-        try { event = JSON.parse(data); } catch { continue; }
-        if (event?.type === "error") return event;
-        if (ACCEPTED_EVENTS.has(event?.type)) {
-          cursor.first = event;
+        const event = parseCommandCodeFrame(frame.value.data);
+        if (!event) continue;
+        const chunks = translateFrame(event, cursor.state);
+        if (cursor.state.responseErrorSent) {
+          // HTTP success alone is ambiguous. Only a native, affirmative,
+          // pre-generation rejection can authorize a second submission.
+          const rejection = event.error;
+          const mayRetry = event.type === "error" && chunks[0].error.statusCode === 503 &&
+            (rejection?.code === "service_unavailable" || (rejection?.code == null && rejection?.type === "overloaded_error")) &&
+            (rejection?.isRetryable === true || event.isRetryable === true || rejection?.retryable === true) &&
+            !cursor.veto && !hasExplicitVeto(event) && !hasResponseWork(event) &&
+            !event.totalUsage && !event.usage && !rejection?.usage && !rejection?.totalUsage;
+          return { failure: chunks[0], mayRetry };
+        }
+        if (chunks) {
+          cursor.first = chunks;
           return;
         }
+        if (hasExplicitVeto(event) || event.usage || event.totalUsage || hasResponseWork(event) ||
+            !["start", "start-step", "provider-metadata", "message-metadata", "ping"].includes(event.type)) cursor.veto = true;
       }
       if (cursor.eof || cursor.frames) return;
     }
@@ -258,8 +260,14 @@ async function inspectPreamble(reader, cursor, signal) {
 }
 
 export async function inspectAndWrapCommandCodeResponse(originalResponse, model, signal) {
+  const state = { model };
+  if (!originalResponse.body || originalResponse.status === 206 || originalResponse.headers.has("content-range")) {
+    discardAccountResponse(originalResponse);
+    signal?.throwIfAborted();
+    return failureResponse(interruptedCommandCodeResponse(state)[0], originalResponse);
+  }
   const reader = originalResponse.body.getReader();
-  const cursor = { parser: createSSEParser({ mode: "ndjson" }), frames: null, first: null, tail: null, pendingRead: null, eof: false };
+  const cursor = { state, parser: createSSEParser({ mode: "ndjson" }), frames: null, first: null, tail: null, pendingRead: null, eof: false };
   let detectedError;
   try {
     detectedError = await inspectPreamble(reader, cursor, signal);
@@ -267,38 +275,12 @@ export async function inspectAndWrapCommandCodeResponse(originalResponse, model,
   } catch (error) {
     cancelReader(reader, signal?.reason ?? error);
     signal?.throwIfAborted();
-    // An interrupted successful HTTP response is not an explicit rejection.
-    return Response.json({ error: { type: "server_error", message: "CommandCode stream interrupted" } },
-      { status: 502, headers: { "x-should-retry": "false" } });
+    return failureResponse(interruptedCommandCodeResponse(state)[0], originalResponse);
   }
 
-  if (detectedError) {
+  if (detectedError || (cursor.eof && !cursor.first && !cursor.frames)) {
     cancelReader(reader);
-    const { statusCode, message, type } = parseCommandCodeError(detectedError);
-    // The first error frame can itself report a billable generation. Use
-    // the same measured-counter normalization as a late stream failure.
-    const usage = detectedError.usage || detectedError.totalUsage
-      ? commandCodeToOpenAIResponse(detectedError, { model })?.[0]?.usage : null;
-    const terminal = usage || originalResponse.headers.get("x-should-retry") === "false";
-    return new Response(
-      JSON.stringify({
-        error: {
-          message: `[CommandCode error: ${message}]`,
-          type,
-          code: statusCode,
-        },
-        ...(usage ? { usage } : {}),
-      }),
-      {
-        status: statusCode,
-        statusText: statusCode === 503 ? "Service Unavailable" : (statusCode === 429 ? "Too Many Requests" : "Bad Gateway"),
-        headers: {
-          "Content-Type": "application/json",
-          "Access-Control-Allow-Origin": "*",
-          ...(terminal ? { "x-should-retry": "false" } : {}),
-        },
-      }
-    );
+    return failureResponse(detectedError?.failure ?? interruptedCommandCodeResponse(state)[0], originalResponse, detectedError?.mayRetry);
   }
 
   const headers = new Headers(originalResponse.headers);
@@ -307,15 +289,15 @@ export async function inspectAndWrapCommandCodeResponse(originalResponse, model,
   headers.set("content-type", "text/event-stream");
   headers.set("cache-control", "no-cache");
   // A peek limit is neither EOF nor permission to replay a paid generation.
-  if (cursor.first || cursor.frames || !cursor.eof) headers.set("x-should-retry", "false");
-  return new Response(commandCodeStream(reader, cursor, model, signal), {
+  headers.set("x-should-retry", "false");
+  return new Response(commandCodeStream(reader, cursor, signal), {
     status: originalResponse.status, statusText: originalResponse.statusText, headers,
   });
 }
 
-function commandCodeStream(reader, cursor, model, signal) {
+function commandCodeStream(reader, cursor, signal) {
   const encoder = new TextEncoder();
-  const state = { model };
+  const { state } = cursor;
   let closed = false;
   let onAbort;
   const close = reason => {
@@ -328,6 +310,16 @@ function commandCodeStream(reader, cursor, model, signal) {
     else cancelReader(reader, reason);
   };
 
+  const emit = (controller, chunks) => {
+    for (const chunk of Array.isArray(chunks) ? chunks : [chunks]) {
+      controller.enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
+    }
+    if (state.commandCode?.finished || state.responseErrorSent) {
+      close();
+      controller.enqueue(encoder.encode(SSE_DONE));
+      controller.close();
+    }
+  };
   return new ReadableStream({
     start(controller) {
       onAbort = () => {
@@ -348,27 +340,17 @@ function commandCodeStream(reader, cursor, model, signal) {
             await yieldToIO();
             continue;
           }
-          let event = cursor.first;
+          let chunks = cursor.first;
           cursor.first = null;
-          if (!event && cursor.frames) {
+          if (!chunks && cursor.frames) {
             const frame = cursor.frames.next();
-            if (!frame.done) event = frame.value.data;
-            else cursor.frames = null;
+            if (!frame.done) {
+              chunks = translateFrame(frame.value.data, state);
+              if (!chunks) continue;
+            } else cursor.frames = null;
           }
-          if (event) {
-            const chunks = commandCodeToOpenAIResponse(event, state);
-            if (!chunks) continue;
-            for (const chunk of Array.isArray(chunks) ? chunks : [chunks]) {
-              controller.enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
-            }
-            return;
-          }
-          if (cursor.eof) {
-            close();
-            controller.enqueue(encoder.encode(SSE_DONE));
-            controller.close();
-            return;
-          }
+          if (chunks) return emit(controller, chunks);
+          if (cursor.eof) return emit(controller, interruptedCommandCodeResponse(state));
           if (cursor.tail) {
             cursor.frames = cursor.parser.feed(cursor.tail);
             cursor.tail = null;
@@ -381,10 +363,8 @@ function commandCodeStream(reader, cursor, model, signal) {
           cursor.eof = packet.done;
           cursor.frames = packet.done ? cursor.parser.end() : cursor.parser.feed(packet.value);
         }
-      } catch (error) {
-        if (closed) return;
-        close(error);
-        controller.error(error);
+      } catch {
+        if (!closed) emit(controller, interruptedCommandCodeResponse(state));
       }
     },
     cancel: close,

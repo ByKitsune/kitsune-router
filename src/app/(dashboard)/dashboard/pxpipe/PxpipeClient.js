@@ -2,7 +2,7 @@
 
 import "../profile/operations.css";
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect } from "react";
 import Link from "next/link";
 import {
   AreaChart,
@@ -33,7 +33,7 @@ const WINDOW_TABS = [
   { id: "yesterday", label: "Yesterday" },
   { id: "last7d", label: "7 days" },
   { id: "last30d", label: "30 days" },
-  { id: "all", label: "All time" },
+  { id: "all", label: "Retained" },
 ];
 
 const REASON_LABELS = {
@@ -63,48 +63,50 @@ function SummaryCard({ label, value, sub, tone }) {
 
 export default function PxpipeClient() {
   const [status, setStatus] = useState(null);
-  const [health, setHealth] = useState(null);
+  const [revision, setRevision] = useState(0);
+  const [missing, setMissing] = useState(false);
+  const [logsRestricted, setLogsRestricted] = useState(false);
   const [stats, setStats] = useState(null);
   const [logs, setLogs] = useState(null);
   const [windowId, setWindowId] = useState("last7d");
   const [loading, setLoading] = useState(true);
 
-  const refresh = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [statusRes, statsRes, logsRes] = await Promise.all([
-        fetch("/api/pxpipe/status", { headers: { "Cache-Control": "no-store" } }),
-        fetch("/api/pxpipe/stats"),
-        fetch("/api/pxpipe/logs?limit=50"),
-      ]);
-      setStatus(await statusRes.json());
-      setStats(await statsRes.json());
-      setLogs(await logsRes.json());
-      const healthRes = await fetch("/api/pxpipe/health", { method: "POST" });
-      setHealth(await healthRes.json());
-    } catch {
-      /* sections render placeholders */
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
   useEffect(() => {
-    queueMicrotask(() => {
-      refresh();
-    });
-  }, [refresh]);
+    const controller = new AbortController();
+    const { signal } = controller;
+    // Start all passive reads together. One failed endpoint must not hide
+    // results from the others or start the optional module via a health test.
+    const query = (path, update) => fetch(path, { cache: "no-store", signal })
+      .then(response => {
+        if (signal.aborted) return;
+        if (update === setLogs) {
+          const restricted = response.status === 403;
+          setLogsRestricted(restricted);
+          if (restricted) return null;
+        }
+        if (!response.ok) throw new Error();
+        return response.json();
+      })
+      .then(value => { if (!signal.aborted) update(value); })
+      .catch(() => {
+        if (signal.aborted) return;
+        update(null);
+        setMissing(true);
+      });
+    Promise.all([
+      query("/api/pxpipe/status", setStatus),
+      query("/api/pxpipe/stats", setStats),
+      query("/api/pxpipe/logs?limit=50", setLogs),
+    ]).then(() => { if (!signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [revision]);
 
   const w = stats?.windows?.[windowId];
   const statusLabel = !status
     ? "—"
     : !status.installed
       ? "Not installed"
-      : health?.healthy
-        ? "Healthy"
-        : status.running
-          ? "Running"
-          : "Stopped";
+      : status.running ? "Running" : "Stopped";
 
   return (
     <div className="operations-page">
@@ -117,18 +119,23 @@ export default function PxpipeClient() {
           <Link href="/dashboard/token-saver" className="text-xs text-primary underline hover:opacity-80">
             Token Saver settings
           </Link>
-          <Button size="sm" variant="ghost" onClick={refresh} disabled={loading}>
+          <Button size="sm" variant="ghost" onClick={() => {
+            setLoading(true);
+            setMissing(false);
+            setRevision(value => value + 1);
+          }} disabled={loading}>
             {loading ? "Refreshing…" : "Refresh"}
           </Button>
         </div>
       </div>
 
+      {missing && <p role="alert" className="text-sm text-warning">Some PXPIPE data could not be loaded. Refresh to try again.</p>}
       <div className="grid min-w-0 grid-cols-2 gap-3 sm:grid-cols-3 2xl:grid-cols-6">
         <SummaryCard
           label="Status"
           value={statusLabel}
-          tone={health?.healthy ? "text-success" : status?.installed ? "text-warning" : "text-text-muted"}
-          sub={status?.enabled ? "Enabled in pipeline" : "Disabled in pipeline"}
+          tone={status?.running ? "text-success" : status?.installed ? "text-warning" : "text-text-muted"}
+          sub={status ? (status.enabled ? "Enabled in pipeline" : "Disabled in pipeline") : null}
         />
         <SummaryCard label="Version" value={status?.version ? `v${status.version}` : "—"} sub="pxpipe-proxy" />
         <SummaryCard label="Uptime" value={fmtUptime(status?.uptimeMs)} sub="module loaded" />
@@ -176,8 +183,7 @@ export default function PxpipeClient() {
           </div>
         </div>
         <p className="text-xs text-text-muted mt-3">
-          Estimates from body size before/after imaging; billed usage per request
-          (recorded on the Usage page) remains the ground truth. Images generated:{" "}
+          Estimates use retained activity and are not provider invoices. Images generated:{" "}
           {w ? w.imagesGenerated.toLocaleString() : "—"} · avg compression time:{" "}
           {w ? `${w.avgCompressionMs}ms` : "—"} · errors: {w ? w.errors : "—"}
         </p>
@@ -216,7 +222,6 @@ export default function PxpipeClient() {
             <thead>
               <tr className="text-left text-xs text-text-muted border-b border-border">
                 <th className="py-2 pr-3">Time</th>
-                <th className="py-2 pr-3">Model</th>
                 <th className="py-2 pr-3 text-right">Original</th>
                 <th className="py-2 pr-3 text-right">Compressed</th>
                 <th className="py-2 pr-3 text-right">Saved</th>
@@ -231,7 +236,6 @@ export default function PxpipeClient() {
                   <td className="py-1.5 pr-3 whitespace-nowrap text-text-muted">
                     {new Date(ev.ts).toLocaleString()}
                   </td>
-                  <td className="py-1.5 pr-3 font-mono text-xs">{ev.provider ? `${ev.provider}/${ev.model}` : ev.model || "—"}</td>
                   <td className="py-1.5 pr-3 text-right font-mono text-xs">
                     {ev.applied ? fmtTokens(ev.tokensBeforeEst) : "—"}
                   </td>
@@ -265,7 +269,7 @@ export default function PxpipeClient() {
               ))}
               {(!stats?.recent || stats.recent.length === 0) && (
                 <tr>
-                  <td colSpan={8} className="py-6 text-center text-text-muted text-sm">
+                  <td colSpan={7} className="py-6 text-center text-text-muted text-sm">
                     No PXPIPE activity yet
                   </td>
                 </tr>
@@ -277,7 +281,9 @@ export default function PxpipeClient() {
 
       <Card className="min-w-0" id="logs">
         <h3 className="font-medium mb-3">PXPIPE Logs</h3>
-        {logs?.installLog ? (
+        {logsRestricted ? (
+          <p className="text-sm text-text-muted">Installation logs are available only on the router host.</p>
+        ) : logs?.installLog ? (
           <pre className="rounded bg-black/5 dark:bg-white/5 p-3 text-xs font-mono overflow-x-auto max-h-64 overflow-y-auto whitespace-pre-wrap">
             {logs.installLog}
           </pre>

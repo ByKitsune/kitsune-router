@@ -45,6 +45,13 @@ describe("media catalog mapping", () => {
     expect(AI_MODELS.some((m) => m.model === "grok-4.7")).toBe(true);
   });
 
+  it("does not replace an explicit service kind with a same-ID chat declaration", () => {
+    const row = { providerAlias: "gemini", id: "gemini-2.5-flash-lite" };
+    expect(getModelKind({ ...row, type: "stt" })).toBe("stt");
+    expect(getModelKind({ ...row, type: "llm" })).toBe("llm");
+    expect(getModelKind({ providerAlias: "cx", id: "gpt-5.4-mini", type: "embedding" })).toBe("embedding");
+  });
+
   it("classifies new image outputs while keeping image-input chat models as LLM", () => {
     expect(normalizeLiveModel("openrouter", { id: "new-generator", architecture: { output_modalities: ["text", "image"] } }).kind).toBe("image");
     expect(modelKind(normalizeLiveModel("openrouter", { id: "vision-chat", architecture: { input_modalities: ["image", "text"], output_modalities: ["text"] } }))).toBe("llm");

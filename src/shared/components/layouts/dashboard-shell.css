@@ -1,5 +1,29 @@
-/* The shell stays still while route content changes. These rules are limited to
-   navigation chrome; page surfaces and controls use the shared design tokens. */
+/* Chrome never scrolls with an anchor or keyboard focus. The main viewport,
+   navigation lists and menus each reveal their own content. */
+.dashboard-stage > .dashboard-context-header { flex-shrink: 0; }
+.dashboard-main:focus-visible { outline: 2px solid var(--color-primary); outline-offset: -2px; }
+/* Chat normally scrolls its message list. In a short landscape window keep
+   enough room for the picker and composer and let main reveal the rest. */
+.dashboard-chat { min-height: 22rem; }
+/* Reserve a visible destination row even when the footer has extra actions.
+   On shorter screens split the available space between the two lists. */
+.dashboard-shell .dashboard-sidebar-footer {
+  max-height: max(50%, 100% - 4rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.dashboard-header-actions [role="menu"] {
+  max-height: calc(100dvh - max(10px, env(safe-area-inset-top)) - 64px - var(--dashboard-dock-clearance, 0px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+@media (max-width: 1023px) {
+  /* Dock: 62px target, top border + padding and the bottom safe area. */
+  .dashboard-stage { --dashboard-dock-clearance: calc(68px + max(5px, env(safe-area-inset-bottom))); }
+}
+@media (max-height: 400px) {
+  .dashboard-shell .navigation-search-results { min-height: 0; }
+}
 .dashboard-sidebar-rail { width: 264px; transition: width 180ms cubic-bezier(.22, 1, .36, 1); }
 .dashboard-sidebar-rail[data-collapsed="true"] { width: 80px; }
 .dashboard-navigation-drawer { width: min(360px, calc(100vw - 16px)); max-width: calc(100vw - 16px); }
@@ -18,6 +42,25 @@
 @keyframes dashboard-nav-pending-reveal { to { opacity: .65; } }
 @keyframes dashboard-nav-pending-spin { to { transform: rotate(360deg); } }
 .dashboard-update-dialog button { border-radius: 8px; }
+@media (prefers-reduced-transparency: reduce) {
+  .dashboard-stage { background: var(--color-bg); }
+  .dashboard-shell .dashboard-context-header,
+  .dashboard-shell .dashboard-sidebar { box-shadow: none; }
+  .dashboard-header-actions [role="menu"] {
+    background: var(--color-surface);
+    backdrop-filter: none;
+    box-shadow: none;
+  }
+  .dashboard-shell dialog::backdrop { backdrop-filter: none; }
+  /* Use zero-depth tokens rather than resetting all box-shadows: controls
+     still need their focus rings and some shadows are compound values. */
+  .dashboard-main {
+    --shadow-soft: 0 0 transparent;
+    --shadow-elev: 0 0 transparent;
+    --shadow-elevated: 0 0 transparent;
+    --shadow-warm: 0 0 transparent;
+  }
+}
 @media (prefers-reduced-motion: reduce) {
   .dashboard-sidebar-rail { transition: none; }
   .dashboard-nav-pending[data-navigation-pending="true"] { animation: none; opacity: .65; }

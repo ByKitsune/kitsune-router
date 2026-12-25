@@ -1,32 +1,20 @@
-import { googleAuthorizationUrl, consumeGoogleSignIn } from "../utils/googlePkce.js";
+import { googleAuthorizationUrl, consumeGoogleSignIn, googleLoginSignal, readGoogleLoginResponse } from "../utils/googlePkce.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { CLOUD_CODE_API } from "open-sse/config/appConstants.js";
-import { FETCH_CONNECT_TIMEOUT_MS } from "open-sse/config/runtimeConfig.js";
 import { googleLoadedProject, googleOnboardingTier } from "open-sse/services/googleEligibility.js";
 import { GEMINI_CONFIG, getGeminiOAuthClientMetadata } from "../constants/oauth.js";
 import { GEMINI_AUTH_USER_AGENT, GEMINI_CLI_API_CLIENT } from "open-sse/config/clientVersions.js";
-
-async function readOAuthJson(response, operation) {
-  if (!response.ok) {
-    await response.body?.cancel().catch(() => {});
-    throw new Error(`${operation} failed (HTTP ${response.status})`);
-  }
-  const data = await response.json().catch(() => null);
-  if (!data || typeof data !== "object" || Array.isArray(data) || data.error || data.response?.error) {
-    throw new Error(`${operation} returned an invalid response`);
-  }
-  return data;
-}
 
 const geminiCli = {
   config: GEMINI_CONFIG,
   flowType: "authorization_code_pkce",
   buildAuthUrl: googleAuthorizationUrl,
-  exchangeToken: async (config, code, redirectUri, codeVerifier, state) => {
+  exchangeToken: async (config, code, redirectUri, codeVerifier, state, meta, context) => {
+    const signal = googleLoginSignal(context?.signal);
     consumeGoogleSignIn(config, code, redirectUri, codeVerifier, state);
     const response = await fetch(config.tokenUrl, {
       method: "POST",
-      signal: AbortSignal.timeout(FETCH_CONNECT_TIMEOUT_MS),
+      signal,
       headers: {
         "Content-Type": "application/x-www-form-urlencoded",
         Accept: "application/json",
@@ -42,21 +30,14 @@ const geminiCli = {
       redirect: "error",
     });
 
-    const tokens = await readOAuthJson(response, "Token exchange");
-    if (typeof tokens.access_token !== "string" || !tokens.access_token || /\s/.test(tokens.access_token)
-        || (tokens.token_type !== undefined && String(tokens.token_type).toLowerCase() !== "bearer")
-        || (tokens.refresh_token != null && (typeof tokens.refresh_token !== "string" || !tokens.refresh_token || /\s/.test(tokens.refresh_token)))
-        || (tokens.expires_in !== undefined && (!Number.isFinite(tokens.expires_in) || tokens.expires_in <= 0))) {
-      throw new Error("Token exchange returned an invalid token response");
-    }
-    return tokens;
+    return readGoogleLoginResponse(response, "Token exchange", signal);
   },
-  postExchange: async (tokens) => {
-    const signal = AbortSignal.timeout(FETCH_CONNECT_TIMEOUT_MS);
+  postExchange: async (tokens, context) => {
+    const signal = googleLoginSignal(context?.signal);
     const authorization = `Bearer ${tokens.access_token}`;
-    const userInfo = await readOAuthJson(await fetch(`${GEMINI_CONFIG.userInfoUrl}?alt=json`, {
+    const userInfo = await readGoogleLoginResponse(await fetch(`${GEMINI_CONFIG.userInfoUrl}?alt=json`, {
       headers: { Authorization: authorization }, redirect: "error", signal,
-    }), "User information request");
+    }), "User information request", signal);
 
     const endpoints = CLOUD_CODE_API["gemini-cli"];
     const metadata = getGeminiOAuthClientMetadata();
@@ -72,7 +53,7 @@ const geminiCli = {
         },
         body: JSON.stringify(body), redirect: "error", signal,
       });
-      return readOAuthJson(response, operation);
+      return readGoogleLoginResponse(response, operation, signal);
     };
     const data = await send(endpoints.loadCodeAssist, { metadata, mode: 1 }, "Load Code Assist");
     const projectId = googleLoadedProject("gemini-cli", data);

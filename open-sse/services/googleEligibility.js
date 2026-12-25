@@ -1,7 +1,7 @@
 // Pure Code Assist eligibility checks. Inputs must come from an authenticated
 // server response for this exact credential or a trusted operator configuration.
 // Never call this on arbitrary user messages, model output or client headers.
-import { ANTIGRAVITY_TOS_DENIAL, GOOGLE_QUOTA_RESET_HINTS } from "../config/errorConfig.js";
+import { ANTIGRAVITY_TOS_DENIAL, GOOGLE_QUOTA_RESET_HINTS, GOOGLE_RPC_HTTP } from "../config/errorConfig.js";
 
 const providers = new Set(["antigravity", "gemini-cli"]);
 const codeAssistDomains = new Set([
@@ -10,6 +10,15 @@ const codeAssistDomains = new Set([
   "staging-cloudcode-pa.googleapis.com",
   "autopush-cloudcode-pa.googleapis.com",
 ]);
+const accountSuspensions = new Set(["ACCOUNT_SUSPENDED", "ACCOUNT_DISABLED", "USER_SUSPENDED", "USER_DISABLED"]);
+
+// Use only for a reason already derived from a trusted RPC. An enum string by
+// itself, even in an upstream error message, is not proof of account policy.
+export function isGoogleAccountPolicyReason(reason) {
+  return ANTIGRAVITY_TOS_DENIAL.reasons.has(reason) || accountSuspensions.has(reason)
+    || reason === "SECURITY_POLICY_VIOLATED" || reason === "VALIDATION_REQUIRED";
+}
+
 const knownReasons = new Set([
   "DASHER_USER", "INELIGIBLE_ACCOUNT", "NON_USER_ACCOUNT",
   "RESTRICTED_AGE", "RESTRICTED_NETWORK", "UNKNOWN_LOCATION",
@@ -19,14 +28,46 @@ const knownReasons = new Set([
 const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const identifier = value => typeof value === "string" && value.trim() && !/[\u0000-\u001f\u007f]/.test(value)
   ? value.trim() : null;
-const project = value => {
+export function normalizeCloudCodeProjectId(value) {
   const id = identifier(object(value) ? value.id : value);
-  return id && !/\s/.test(id) ? id : null;
-};
+  // A project ID or number, never a resource path, URL, JSON or a header.
+  return id && /^[a-z0-9](?:[a-z0-9-]{0,126}[a-z0-9])?$/.test(id) ? id : null;
+}
 const tier = value => {
   const id = identifier(value);
-  return id && !/\s/.test(id) && id.toLowerCase() !== "no_tier" ? id : null;
+  return id && /^[a-z0-9][a-z0-9_.:-]{0,127}$/i.test(id)
+    && !/^(?:no_tier|unknown|(?:tier_)?unspecified)$/i.test(id) ? id : null;
 };
+
+// ProtoJSON permits either spelling. Null may stand for an absent field,
+// but two different non-null values must never pick the more permissive one.
+const ambiguous = Symbol("ambiguous Google field");
+export function googleField(row, name, protoName) {
+  const value = row?.[name];
+  const alternate = row?.[protoName];
+  if (value != null && alternate != null && value !== alternate) return ambiguous;
+  return value ?? (alternate === undefined ? value : alternate);
+}
+
+// Shared by authenticated catalog admission and associated quota readings.
+// Ambiguous or non-boolean visibility evidence cannot make a model public.
+export function googleDescriptorVisible(row) {
+  if (!object(row)) return false;
+  const internal = googleField(row, "isInternal", "is_internal");
+  const disabled = googleField(row, "isDisabled", "is_disabled");
+  const available = googleField(row, "isAvailable", "is_available");
+  const enabled = googleField(row, "isEnabled", "is_enabled");
+  return (internal == null || internal === false) && (disabled == null || disabled === false)
+    && (row.disabled == null || row.disabled === false) && (available == null || available === true)
+    && (row.available == null || row.available === true) && (enabled == null || enabled === true)
+    && (row.enabled == null || row.enabled === true);
+}
+
+const acceptedTos = row => googleField(row, "hasAcceptedTos", "has_accepted_tos");
+const projectField = row => googleField(row, "cloudaicompanionProject", "cloudaicompanion_project");
+const ineligibleTiers = row => googleField(row, "ineligibleTiers", "ineligible_tiers");
+const currentTier = row => googleField(row, "currentTier", "current_tier");
+const paidTier = row => googleField(row, "paidTier", "paid_tier");
 
 function result(state, reason, tierId = null) {
   const eligible = state === "eligible";
@@ -43,35 +84,68 @@ function restricted(reason, tierId = null) {
   return result(reason === "VALIDATION_REQUIRED" ? "validation_required" : "restricted", reason, tierId);
 }
 
+// The HTTP body and a single streaming event can both be a batch of frames.
+// Only inspect protocol envelope positions, never candidates, tool output,
+// rejected values, arbitrary strings or the contents of error.details.
+function frameError(frame) {
+  if (!object(frame)) return null;
+  if (object(frame.error)) return frame.error;
+  if (frame.response?.status === "incomplete" || frame.type === "response.incomplete") return null;
+  if (object(frame.response?.error)) return frame.response.error;
+  if (object(frame.response?.data?.error)) return frame.response.data.error;
+  if (GOOGLE_RPC_HTTP.has(frame.status) && !frame.candidates && !frame.choices) return frame;
+  return null;
+}
+
+export function googleRpcError(body) {
+  const data = object(body?.data) || Array.isArray(body?.data) ? body.data : body;
+  if (!Array.isArray(data)) return frameError(data);
+  for (const frame of data) {
+    const error = frameError(frame);
+    if (error) return error;
+  }
+  return null;
+}
+
 /**
  * Inspect a complete Google HTTP error or a structured JSON/SSE error envelope.
  * Returns null for ordinary authentication, quota, transport or ambiguous errors.
  * A null result alone does not establish authority to rotate credentials.
  */
 export function googlePolicyDenial(provider, status, body) {
-  if (!providers.has(provider) || !object(body)) return null;
-  if (status != null && status !== 403 && status !== 200 && status !== 7) return null;
-  const data = object(body.data) ? body.data : body;
-  const candidates = [data.error, data.response?.error, data.response?.data?.error];
-  // Also accept the error object directly when supplied by a bounded parser.
-  if (Array.isArray(data.details)) candidates.push(data);
+  if (!providers.has(provider) || (status != null && status !== 403 && status !== 200 && status !== 7)) return null;
+  const frames = Array.isArray(body?.data) ? body.data : body;
+  if (!Array.isArray(frames)) return policyForError(status, googleRpcError(body) ?? body);
+  // Earlier non-policy errors must not hide a later explicit account refusal.
+  // Reject a malformed batch as evidence for persistent account state.
+  let denial = null;
+  for (const frame of frames) {
+    if (!object(frame) || (frame.error != null && !object(frame.error))
+      || (frame.response?.error != null && !object(frame.response.error))
+      || (frame.response?.data?.error != null && !object(frame.response.data.error))) return null;
+    const policy = policyForError(status, frameError(frame));
+    if (policy && (!denial || denial.state === "validation_required")) denial = policy;
+  }
+  return denial;
+}
+
+function policyForError(status, error) {
+  if (!object(error) || !Array.isArray(error.details)) return null;
+  if (error.code != null && error.code !== 403 && error.code !== 7) return null;
+  if (error.status != null && error.status !== "PERMISSION_DENIED") return null;
+  if (status !== 403 && status !== 7 && error.code == null && error.status == null) return null;
   let validation = false;
-  for (const error of candidates) {
-    if (!object(error) || !Array.isArray(error.details)) continue;
-    if (error.code != null && error.code !== 403 && error.code !== 7) continue;
-    if (error.status != null && error.status !== "PERMISSION_DENIED") continue;
-    if (status !== 403 && status !== 7 && error.code == null && error.status == null) continue;
-    for (const detail of error.details.slice(0, GOOGLE_QUOTA_RESET_HINTS.maxDetails)) {
-      if (detail?.["@type"] !== GOOGLE_QUOTA_RESET_HINTS.errorInfoType) continue;
-      const { domain, reason } = detail;
-      if (ANTIGRAVITY_TOS_DENIAL.domains.has(domain) && ANTIGRAVITY_TOS_DENIAL.reasons.has(reason)) {
-        return restricted(reason);
-      }
-      if (reason === "SECURITY_POLICY_VIOLATED" && (domain === "googleapis.com" || codeAssistDomains.has(domain))) {
-        return restricted(reason);
-      }
-      if (reason === "VALIDATION_REQUIRED" && codeAssistDomains.has(domain)) validation = true;
+  for (const detail of error.details.slice(0, GOOGLE_QUOTA_RESET_HINTS.maxDetails)) {
+    if (detail?.["@type"] !== GOOGLE_QUOTA_RESET_HINTS.errorInfoType) continue;
+    const { domain, reason } = detail;
+    if (ANTIGRAVITY_TOS_DENIAL.domains.has(domain) && ANTIGRAVITY_TOS_DENIAL.reasons.has(reason)) {
+      return restricted(reason);
     }
+    if (accountSuspensions.has(reason) && codeAssistDomains.has(domain)) return restricted(reason);
+    if (reason === "SECURITY_POLICY_VIOLATED" && (domain === "googleapis.com" || codeAssistDomains.has(domain))) {
+      return restricted(reason);
+    }
+    if (reason === "VALIDATION_REQUIRED" && codeAssistDomains.has(domain)) validation = true;
   }
   return validation ? restricted("VALIDATION_REQUIRED") : null;
 }
@@ -89,38 +163,47 @@ export function assessGoogleEligibility({
 } = {}) {
   if (!providers.has(provider)) return result("unavailable", "unsupported_provider");
   const info = object(subscriptionInfo) ? subscriptionInfo : null;
-  const policy = googlePolicyDenial(provider, status, error) || googlePolicyDenial(provider, status, info);
+  const policy = googlePolicyDenial(provider, status, error) || googlePolicyDenial(provider, status, subscriptionInfo);
   if (policy) return policy;
   if (suspended === true || info?.suspended === true) return restricted("account_suspended");
-  const paid = info?.paidTier;
-  const current = info?.currentTier;
+  const paid = paidTier(info);
+  const current = currentTier(info);
   const tierId = tier(paid?.id) || tier(current?.id);
   const required = identifier(requiredTierId);
 
   // The tier list describes specific ineligible offers. A denial for a
   // different offer does not revoke an existing, authorized subscription.
-  if (Array.isArray(info?.ineligibleTiers)) {
-    const denied = info.ineligibleTiers.filter(row => {
-      if (!object(row)) return false;
-      const id = identifier(row.tierId);
-      return !tierId || id === tierId || (required && id === required);
-    });
-    if (denied.length) {
-      const reason = denied.find(t => t.reasonCode === "VALIDATION_REQUIRED")?.reasonCode
-        || denied.find(t => knownReasons.has(t.reasonCode))?.reasonCode
-        || "ineligible_tier";
-      return restricted(reason, tierId);
+  const ineligible = ineligibleTiers(info);
+  if (ineligible != null && !Array.isArray(ineligible)) return result("unavailable", "invalid_response");
+  let denial;
+  for (const row of ineligible || []) {
+    const offered = googleField(row, "tierId", "tier_id");
+    const reason = googleField(row, "reasonCode", "reason_code");
+    if (!object(row) || (offered != null && !tier(offered)) || reason === ambiguous) {
+      return result("unavailable", "invalid_response");
+    }
+    const id = tier(offered);
+    if (tierId && id !== tierId && (!required || id !== required)) continue;
+    if (reason === "VALIDATION_REQUIRED") return restricted(reason, tierId);
+    if (!denial || denial === "ineligible_tier") denial = knownReasons.has(reason) ? reason : "ineligible_tier";
+  }
+  if (denial) return restricted(denial, tierId);
+  for (const row of [info, current, paid]) {
+    if (row == null) continue;
+    const accepted = acceptedTos(row);
+    if (accepted === false) return restricted("terms_not_accepted", tierId);
+    if (!object(row) || (accepted != null && typeof accepted !== "boolean")) {
+      return result("unavailable", "invalid_response");
     }
   }
-  if (info?.hasAcceptedTos === false || current?.hasAcceptedTos === false || paid?.hasAcceptedTos === false) {
-    return restricted("terms_not_accepted", tierId);
-  }
-  if ((info?.ineligibleTiers != null && (!Array.isArray(info.ineligibleTiers) || !info.ineligibleTiers.every(object)))
-      || [current, paid].some(value => value != null && (!object(value)
-        || (value.hasAcceptedTos != null && typeof value.hasAcceptedTos !== "boolean")))) {
+  const rawProject = projectField(info);
+  const bound = normalizeCloudCodeProjectId(rawProject);
+  const configured = normalizeCloudCodeProjectId(projectId);
+  if ((info?.suspended != null && typeof info.suspended !== "boolean")
+    || (rawProject != null && !bound) || (projectId != null && !configured)) {
     return result("unavailable", "invalid_response");
   }
-  if (unavailable || error || info?.error || info?.response?.error
+  if (unavailable || error || info?.error != null || info?.response?.error != null || googleRpcError(subscriptionInfo)
       || (status != null && status !== 200)) return result("unavailable", "lookup_unavailable");
   if (stale) return result("refresh_required", "tier_stale", tierId);
   if ((paid?.id != null && !tier(paid.id)) || (current?.id != null && !tier(current.id))) {
@@ -130,8 +213,6 @@ export function assessGoogleEligibility({
   if (requiredTierId != null && (!required || tierId !== required)) {
     return result("tier_mismatch", "tier_mismatch", tierId);
   }
-  const bound = project(info?.cloudaicompanionProject);
-  const configured = project(projectId);
   if (!bound && !configured) return result("missing", "project_missing", tierId);
   if (bound && configured && bound !== configured) return result("unavailable", "project_mismatch", tierId);
   return result("eligible", null, tierId);
@@ -139,11 +220,14 @@ export function assessGoogleEligibility({
 
 function usableLoad(provider, data) {
   if (!providers.has(provider) || !object(data) || data.error != null || data.response?.error != null
-      || data.suspended === true || data.hasAcceptedTos === false || googlePolicyDenial(provider, 200, data)) return false;
-  if (data.ineligibleTiers != null && !Array.isArray(data.ineligibleTiers)) return false;
-  for (const current of [data.currentTier, data.paidTier]) {
+      || (data.suspended != null && data.suspended !== false)
+      || (acceptedTos(data) != null && acceptedTos(data) !== true)
+      || googleRpcError(data) || googlePolicyDenial(provider, 200, data)) return false;
+  const ineligible = ineligibleTiers(data);
+  if (ineligible != null && !Array.isArray(ineligible)) return false;
+  for (const current of [currentTier(data), paidTier(data)]) {
     if (current != null && (!object(current) || (current.id != null && !tier(current.id))
-        || (current.hasAcceptedTos != null && current.hasAcceptedTos !== true))) return false;
+        || (acceptedTos(current) != null && acceptedTos(current) !== true))) return false;
   }
   return true;
 }
@@ -152,7 +236,7 @@ function usableLoad(provider, data) {
  * The binding alone must never satisfy an explicit tier requirement. */
 export function googleLoadedProject(provider, data) {
   if (!usableLoad(provider, data)) return null;
-  const id = project(data.cloudaicompanionProject);
+  const id = normalizeCloudCodeProjectId(projectField(data));
   if (!id) return null;
   const decision = assessGoogleEligibility({ provider, subscriptionInfo: data });
   return decision.eligible || decision.reason === "tier_missing" ? id : null;
@@ -160,21 +244,24 @@ export function googleLoadedProject(provider, data) {
 
 /** Returns a server-offered onboarding ID, never a locally chosen substitute. */
 export function googleOnboardingTier(provider, data) {
-  if (!usableLoad(provider, data) || data.currentTier != null || data.paidTier != null
-      || (data.cloudaicompanionProject != null && data.cloudaicompanionProject !== "")
-      || data.ineligibleTiers?.length || !Array.isArray(data.allowedTiers)) return null;
+  const allowed = googleField(data, "allowedTiers", "allowed_tiers");
+  if (!usableLoad(provider, data) || currentTier(data) != null || paidTier(data) != null
+      || (projectField(data) != null && projectField(data) !== "")
+      || ineligibleTiers(data)?.length || !Array.isArray(allowed)) return null;
   const seen = new Set();
   let selected = null;
-  for (const option of data.allowedTiers) {
-    if (!object(option) || (option.isDefault !== undefined && typeof option.isDefault !== "boolean")) return null;
+  for (const option of allowed) {
+    const isDefault = googleField(option, "isDefault", "is_default");
+    if (!object(option) || (isDefault !== undefined && typeof isDefault !== "boolean")) return null;
     const id = tier(option.id);
     if (!id || seen.has(id)) return null;
     seen.add(id);
-    if (option.isDefault === true) {
+    if (isDefault === true) {
       // The gateway does not supply a user-selected Cloud project or accept
       // terms on the user's behalf. Those steps require provider-side setup.
-      if (selected || (option.hasAcceptedTos !== undefined && option.hasAcceptedTos !== true)
-          || (option.userDefinedCloudaicompanionProject != null && option.userDefinedCloudaicompanionProject !== false)) return null;
+      const customProject = googleField(option, "userDefinedCloudaicompanionProject", "user_defined_cloudaicompanion_project");
+      if (selected || (acceptedTos(option) !== undefined && acceptedTos(option) !== true)
+          || (customProject != null && customProject !== false)) return null;
       selected = id;
     }
   }

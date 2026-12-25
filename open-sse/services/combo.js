@@ -2,17 +2,22 @@
  * Shared combo (model combo) handling with fallback support
  */
 
-import { checkFallbackError, classifyAvailabilityError, extractResetsAtMs, formatRetryAfter } from "./accountFallback.js";
-import { FALLBACK_SCOPE, NON_RETRYABLE_ROUTER_CODES } from "../config/errorConfig.js";
-import { createErrorResult, errorResponse, modelRetiredResponse } from "../utils/error.js";
+import { checkFallbackError, classifyAvailabilityError, extractResetsAtMs, retryAfterDateMs } from "./accountFallback.js";
+import { FALLBACK_SCOPE, MIXED_COOLDOWN_MESSAGE, NON_RETRYABLE_ROUTER_CODES, NONFINAL_CHAT_FINISH_REASONS, UPSTREAM_ERROR_BODY_TIMEOUT_MS } from "../config/errorConfig.js";
+import { RETRY_INSPECTION, retryVetoed, hasExplicitVeto, UPSTREAM_DELIVERY_UNCONFIRMED } from "../config/accountTransport.js";
+import { createErrorResult, errorResponse, MAX_UPSTREAM_ACCOUNTING_BYTES, modelRetiredResponse, parseErrorJson, unavailableResponse } from "../utils/error.js";
+import { publicMessage } from "../utils/clientErrors.js";
+import { hasIncurredUsage, hasResponseWork } from "../utils/incurredUsage.js";
 import { HTTP_STATUS } from "../config/runtimeConfig.js";
 import { getCapabilitiesForModel } from "../providers/capabilities.js";
 import { extractTextContent } from "../translator/formats/gemini.js";
-import { isOpenAIResponsesTerminalEvent } from "../utils/responsesStreamHelpers.js";
+import { getOpenAIResponsesEventName, isOpenAIResponsesTerminalEvent } from "../utils/responsesStreamHelpers.js";
 import { extractReasoningText } from "../translator/concerns/reasoning.js";
-import { CLAUDE_BLOCK, RESPONSES_ITEM } from "../translator/schema/index.js";
+import { hasInvalidUsageCounters } from "../translator/concerns/usage.js";
+import { isExplicitToolMediaPart, isGoogleInlineTextPart } from "../translator/concerns/multimodal.js";
+import { CLAUDE_BLOCK, CLAUDE_STOP, GEMINI_FINISH, GEMINI_ROLE, OPENAI_FINISH, RESPONSES_ITEM, ROLE } from "../translator/schema/index.js";
 import { cloneRequestBody } from "../utils/requestBody.js";
-import { createSSEParser } from "../utils/sse.js";
+import { createSSEParser, SSE_LIMITS } from "../utils/sse.js";
 import { CACHE_LIMITS, setBounded } from "../utils/boundedCache.js";
 
 // Hard capabilities = input modalities; missing one drops request data (e.g. image
@@ -114,6 +119,7 @@ export function detectRequiredCapabilities(body) {
 
   const addByMime = (mime) => {
     if (typeof mime !== "string") return;
+    mime = mime.split(";", 1)[0].trim().toLowerCase();
     if (mime.startsWith("image/")) required.add("vision");
     else if (mime === "application/pdf") required.add("pdf");
     else if (mime.startsWith("audio/")) required.add("audioInput");
@@ -140,7 +146,7 @@ export function detectRequiredCapabilities(body) {
       // Infer modality from embedded mime when available; fall back to pdf for generic files.
       let fmime = null;
       if (b.input_audio?.format) fmime = `audio/${b.input_audio.format}`;
-      else if (b.file?.file_data) fmime = String(b.file.file_data).match(/^data:([^;,]+)/)?.[1];
+      else if (typeof (b.file || b).file_data === "string") fmime = (b.file || b).file_data.match(/^data:([^;,]+)/i)?.[1];
       else if (b.source?.media_type) fmime = b.source.media_type;
       else if (b.source?.data) fmime = String(b.source.data).match(/^data:([^;,]+)/)?.[1];
       if (fmime) addByMime(fmime);
@@ -156,12 +162,9 @@ export function detectRequiredCapabilities(body) {
       if (typeof resp === "string") {
         scanDataUris(resp);
       } else if (Array.isArray(resp)) {
-        scanContent(resp);
+        scanContent(resp, true);
       } else if (typeof resp === "object") {
-        addByMime(resp.inlineData?.mimeType || resp.fileData?.mimeType);
-        if (Array.isArray(resp.parts)) scanContent(resp.parts);
-        if (Array.isArray(resp.content)) scanContent(resp.content);
-        if (Array.isArray(resp.result)) scanContent(resp.result);
+        for (const key of ["parts", "content", "result", "output"]) scanContent(resp[key], true);
       }
     }
     // gemini parts: inlineData/fileData carry a mime
@@ -170,8 +173,10 @@ export function detectRequiredCapabilities(body) {
     addByMime(inline?.mimeType || inline?.mime_type || file?.mimeType || file?.mime_type);
   };
 
-  const scanContent = (content) => {
-    if (Array.isArray(content)) for (const b of content) scanBlock(b);
+  const scanContent = (content, struct = false) => {
+    if (Array.isArray(content)) for (const b of content) {
+      if (!struct || isExplicitToolMediaPart(b)) scanBlock(b);
+    }
   };
 
   const scanMessage = (m) => {
@@ -252,7 +257,8 @@ export function detectRequiredCapabilities(body) {
   // search: a declared web-search tool on the request means this turn needs
   // server-side grounding — prefer combo entries that declare search support.
   // Matches OpenAI-style {type:"web_search"} and Gemini googleSearch shapes.
-  const declaredTools = Array.isArray(body.tools) ? body.tools : [];
+  const tools = body.tools ?? body.request?.tools;
+  const declaredTools = Array.isArray(tools) ? tools : [];
   if (declaredTools.some((tool) => (
     tool?.type === "function" || tool?.function || tool?.functionDeclarations
   ))) {
@@ -262,7 +268,7 @@ export function detectRequiredCapabilities(body) {
     const name = typeof tool === "string"
       ? tool
       : tool?.type || tool?.function?.name || tool?.name || "";
-    if (/^(web_search|webSearch|googleSearch|google_search)$/.test(String(name))) {
+    if (tool?.googleSearch || tool?.google_search || /^(web_search|webSearch|googleSearch|google_search)$/.test(String(name))) {
       required.add("search");
       break;
     }
@@ -355,6 +361,9 @@ const PEEK_MAX_CHUNKS = 1024;
 const PEEK_TIMEOUT_MS = 150;
 const PEEK_CANCEL_GRACE_MS = 150;
 const CALLER_ABORTED = Symbol("combo caller aborted");
+// Wrapping a response at an outer combo boundary preserves its body. Inspect
+// each stream once, even when a chain of nested names selects the same leaf.
+const selectedStreams = new WeakMap();
 
 function cancelledResponse() {
   return errorResponse(499, "Client Closed Request", { code: "client_aborted" });
@@ -386,7 +395,10 @@ function discardResponse(response, reason) {
 function terminalResponse(response, { removeRetryAfter = false } = {}) {
   const headers = new Headers(response.headers);
   headers.set("x-should-retry", "false");
-  if (removeRetryAfter) headers.delete("retry-after");
+  if (removeRetryAfter) {
+    headers.delete("retry-after");
+    headers.delete("retry-after-ms");
+  }
   const exposed = headers.get("access-control-expose-headers");
   // Fetch treats "*" as a literal name on credentialed CORS requests, so the
   // terminal header must be listed explicitly even alongside a wildcard.
@@ -394,6 +406,167 @@ function terminalResponse(response, { removeRetryAfter = false } = {}) {
     headers.set("access-control-expose-headers", exposed ? `${exposed}, x-should-retry` : "x-should-retry");
   }
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
+
+// A Fusion parent already has a bounded settlement barrier. Returning early
+// from its nested attempt would hide a late accounting failure. Other callers
+// can leave immediately, even when a transport ignores cancellation.
+async function runAttempt(run, signal, panelSeat) {
+  const attempt = Promise.resolve().then(() => signal?.aborted ? CALLER_ABORTED : run());
+  const result = await (panelSeat ? attempt : waitForCaller(attempt, signal));
+  if (result === CALLER_ABORTED) {
+    void attempt.then(response => discardResponse(response, signal.reason)).catch(reportCancellationError);
+    return CALLER_ABORTED;
+  }
+  if (!signal?.aborted || (panelSeat && !result.ok && retryVetoed(result))) return result;
+  discardResponse(result, signal.reason);
+  return CALLER_ABORTED;
+}
+
+function terminalException(error) {
+  const code = error?.code;
+  if (code === "client_aborted" || Number(error?.status) === 499) return cancelledResponse();
+  if (typeof code === "string" && NON_RETRYABLE_ROUTER_CODES.has(code)) {
+    return errorResponse(503, publicMessage("upstream_failed"), { code });
+  }
+  if (code === UPSTREAM_DELIVERY_UNCONFIRMED || hasExplicitVeto(error) || hasResponseWork(error) || hasScopedUsage(error?.message)) {
+    return terminalResponse(errorResponse(503, publicMessage("upstream_failed")));
+  }
+  return null;
+}
+
+// Error bodies are normally small, locally generated JSON. Read one bounded
+// copy instead of teeing the upstream: cancelling just one tee branch leaves
+// the source and the clone's JSON reader alive after a caller disconnect.
+async function readMemberBody(response, signal, panel = false) {
+  if (!response.body) return "";
+  const maxBytes = response.ok ? SSE_LIMITS.eventChars : MAX_UPSTREAM_ACCOUNTING_BYTES;
+  const maxChunks = response.ok ? SSE_LIMITS.outputItems : RETRY_INSPECTION.maxChunks;
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const parts = [];
+  let bytes = 0;
+  let complete = false;
+  let cancellation;
+  const cancel = () => {
+    cancellation ??= reader.cancel(signal?.reason);
+    // Settlement of a panel seat is observed by the bounded panel barrier.
+    // A disconnected direct caller must never wait for transport cleanup.
+    if (!panel) void cancellation.catch(reportCancellationError);
+  };
+  const timer = panel ? null : setTimeout(cancel, UPSTREAM_ERROR_BODY_TIMEOUT_MS);
+  signal?.addEventListener("abort", cancel, { once: true });
+  try {
+    signal?.throwIfAborted();
+    for (;;) {
+      const { done, value } = await reader.read();
+      signal?.throwIfAborted();
+      if (cancellation) throw new Error("Combo error body timed out");
+      if (done) {
+        complete = true;
+        parts.push(decoder.decode());
+        return parts.join("");
+      }
+      bytes += value.byteLength;
+      if (bytes > maxBytes || parts.length >= maxChunks) throw new RangeError("Combo response exceeds limit");
+      parts.push(decoder.decode(value, { stream: true }));
+    }
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", cancel);
+    if (!complete && !cancellation) cancel();
+    reader.releaseLock();
+    if (panel && cancellation) await cancellation;
+  }
+}
+
+async function inspectFailure(response, signal, panel = false) {
+  const noRetry = retryVetoed(response);
+  let wire;
+  try {
+    wire = await readMemberBody(response, signal, panel);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    // Incomplete error evidence cannot prove that the first attempt was free.
+    return { terminal: terminalException(error) || terminalResponse(errorResponse(response.status, publicMessage("upstream_failed"))) };
+  }
+  const body = wire ? parseErrorJson(wire) : null;
+  const error = body?.error;
+  const rawCode = error?.code ?? body?.code;
+  const code = typeof rawCode === "string" ? rawCode.trim().toLowerCase() : "";
+  const type = error?.type ?? (body?.type !== "error" ? body?.type : null);
+  const value = error?.message ?? body?.message ?? error;
+  const message = typeof value === "string" ? value : response.statusText || "";
+  const evidence = { message, code, type };
+  const uncertain = body === undefined && wire.trim() && (/json|event-stream/i.test(response.headers.get("content-type"))
+    || /^\s*(?:[\[{]|upstream error:|data:|event:)/i.test(wire));
+  const forbidden = NON_RETRYABLE_ROUTER_CODES.has(code) || hasExplicitVeto(body) || hasResponseWork(body)
+    || hasScopedUsage(body?.message) || hasResponseWork(body?.data?.response) || uncertain || Array.isArray(body);
+  const original = () => new Response(wire || null, response);
+  if (forbidden || noRetry) return { terminal: terminalResponse(original(), { removeRetryAfter: forbidden }) };
+  const availability = classifyAvailabilityError(response.status, message, evidence);
+  const status = availability.statusCode;
+  const locked = (status === 503 && code !== "attempt_budget_exhausted") || availability.kind;
+  const reset = locked && (extractResetsAtMs(response, message)
+    || (typeof body?.retryAfter === "string" && /^\d{4}-\d{2}-\d{2}T/.test(body.retryAfter) && retryAfterDateMs(body.retryAfter)));
+  const result = status === response.status ? original() : createErrorResult(response.status, message, reset, evidence).response;
+  const { shouldFallback, cooldownMs, resetsAtMs } = checkFallbackError(status, evidence, 0, result, FALLBACK_SCOPE.COMBO);
+  if (!shouldFallback) return { terminal: result };
+
+  let kind = availability.kind;
+  if (status === 503 && !kind) {
+    // Do not infer a mixed cooldown from an upstream sentence mentioning
+    // quotas. Accept only the exact locally generated unavailable envelope.
+    const suffix = message.slice(MIXED_COOLDOWN_MESSAGE.length);
+    if (code === "service_unavailable" && error?.request_id && error.request_id === response.headers.get("x-request-id")
+        && message.startsWith(MIXED_COOLDOWN_MESSAGE) && (!suffix || /^ \(retry after \d+s\)$/.test(suffix))) kind = "mixed";
+    else if (code === "server_is_overloaded" || code === "model_capacity_exhausted" || type === "overloaded_error") kind = "capacity";
+  }
+  const disabled = status === 403 && (code === "model_disabled" || message === publicMessage("model_disabled"));
+  const neutral = code === "service_unavailable" && message.startsWith(publicMessage("all_accounts_unavailable"))
+    && /^ \(retry after \d+s\)$/.test(message.slice(publicMessage("all_accounts_unavailable").length));
+  return { response: result, kind, code, disabled, neutral, reset: reset || null, cooldownMs: kind || reset || resetsAtMs ? 0 : cooldownMs };
+}
+
+// Keep only the earliest useful response plus the last failure, never the
+// entire panel. A reset belongs to its own reason, not to a disabled route or
+// to an unrelated validation error. An ordinary transport 503 is not quota.
+function cooldownSummary() {
+  let quota = false;
+  let capacity = false;
+  let earliest = null;
+  let deadline = null;
+  return {
+    add(failure) {
+      const { kind, reset } = failure;
+      quota ||= kind === "quota" || kind === "mixed";
+      capacity ||= kind === "capacity" || kind === "mixed";
+      if (reset && (!deadline || reset < deadline)) {
+        deadline = reset;
+        earliest = failure;
+      }
+    },
+    response(last) {
+      const status = last.response.status;
+      if (last.code === "attempt_budget_exhausted") return last.response;
+      if (quota && capacity && (status === 429 || status === 503)) {
+        return unavailableResponse(503, MIXED_COOLDOWN_MESSAGE, deadline ? new Date(deadline).toISOString() : null, true);
+      }
+      if (status !== 429 && status !== 503) return last.response;
+      const opening = earliest && earliest.kind === last.kind && earliest.response.status === status ? earliest : last;
+      if (opening.neutral && opening.reset !== deadline) {
+        return unavailableResponse(status, publicMessage("all_accounts_unavailable"), new Date(deadline).toISOString(), true);
+      }
+      const selected = opening.response;
+      if (!deadline && !selected.headers.has("retry-after") && !selected.headers.has("retry-after-ms")) return selected;
+      const headers = new Headers(selected.headers);
+      headers.delete("retry-after-ms");
+      const seconds = Math.ceil((deadline - Date.now()) / 1000);
+      if (seconds > 0) headers.set("retry-after", String(seconds));
+      else headers.delete("retry-after");
+      return new Response(selected.body, { status, statusText: selected.statusText, headers });
+    },
+  };
 }
 
 function waitForComboDelay(ms, signal) {
@@ -424,21 +597,17 @@ function classifyPeekFrame(event) {
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return "content";
 
-  const type = event.event || parsed.type;
-  if (parsed.error || isOpenAIResponsesTerminalEvent(type, parsed)) return "content";
-  if (hasIncurredUsage(parsed.usage) || hasIncurredUsage(parsed.response?.usage) ||
-      hasIncurredUsage(parsed.message?.usage) || hasIncurredUsage(parsed.usageMetadata) ||
-      hasIncurredUsage(parsed.response?.usageMetadata)) return "content";
+  const type = getOpenAIResponsesEventName(event.event, parsed);
+  if (isOpenAIResponsesTerminalEvent(type, parsed) || hasFailureOrRefusal(parsed) || hasMemberUsage(parsed)) return "content";
 
-  let emptyTerminal = event.event === "message_stop" || parsed.type === "message_stop";
+  let emptyTerminal = type === "message_stop";
   for (const choice of Array.isArray(parsed.choices) ? parsed.choices : []) {
-    if (choice?.finish_reason === "stop") emptyTerminal = true;
-    const delta = choice?.delta;
-    if (nonEmptyString(delta?.content) || extractReasoningText(delta) || nonEmptyString(delta?.refusal)) return "content";
-    if (delta?.reasoning_details?.length || delta?.provider_specific_fields?.reasoning_details?.length) return "content";
-    if (delta?.tool_calls?.length || delta?.function_call || delta?.images?.length || delta?.audio) return "content";
-    if (["network_error", "error", "server_error", "timeout"].includes(choice?.native_finish_reason || choice?.finish_reason)) return "content";
+    if (choice?.finish_reason === OPENAI_FINISH.STOP) emptyTerminal = true;
+    if (hasChatOutput(choice?.delta) || hasChatOutput(choice?.message) || nonEmptyString(choice?.text)) return "content";
+    if (!NONFINAL_CHAT_FINISH_REASONS.has(choice?.finish_reason) && choice.finish_reason !== OPENAI_FINISH.STOP) return "content";
+    if (!NONFINAL_CHAT_FINISH_REASONS.has(choice?.native_finish_reason) && choice.native_finish_reason !== OPENAI_FINISH.STOP) return "content";
   }
+  if (parsed.delta?.stop_reason && parsed.delta.stop_reason !== CLAUDE_STOP.END_TURN) return "content";
 
   if (type === "content_block_delta") {
     const d = parsed.delta;
@@ -446,21 +615,22 @@ function classifyPeekFrame(event) {
   }
   if (type === "content_block_start") {
     const block = parsed.content_block;
-    if (block?.type === CLAUDE_BLOCK.TOOL_USE || block?.type === CLAUDE_BLOCK.SERVER_TOOL_USE) return "content";
+    if (nonEmptyString(block?.text) || block?.type === CLAUDE_BLOCK.TOOL_USE || block?.type === CLAUDE_BLOCK.SERVER_TOOL_USE) return "content";
     if (block?.type === CLAUDE_BLOCK.REDACTED_THINKING && nonEmptyString(block.data)) return "content";
     if (block?.type === CLAUDE_BLOCK.THINKING && (nonEmptyString(block.thinking) || nonEmptyString(block.signature))) return "content";
   }
 
-  if (type === "response.output_item.added" && [RESPONSES_ITEM.FUNCTION_CALL, RESPONSES_ITEM.CUSTOM_TOOL_CALL].includes(parsed.item?.type)) return "content";
-  if (type === "response.output_item.added" && parsed.item?.type === RESPONSES_ITEM.REASONING && nonEmptyString(parsed.item.encrypted_content)) return "content";
+  if (type === "response.output_item.done" || type === "response.content_part.done" || type === "response.output_text.done") return "content";
+  if (type === "response.output_item.added" && parsed.item?.type !== RESPONSES_ITEM.MESSAGE) return "content";
+  if (parsed.item?.content?.length || parsed.response?.output?.length || parsed.output?.length) return "content";
   if (typeof type === "string" && type.endsWith(".delta") && nonEmptyString(parsed.delta)) return "content";
 
   const candidates = parsed.candidates || parsed.response?.candidates;
   if (Array.isArray(candidates) && candidates.some(candidate =>
-    Array.isArray(candidate?.content?.parts) && candidate.content.parts.some(part => nonEmptyString(part?.text) || part?.functionCall || part?.inlineData))) return "content";
+    candidate?.finishReason || candidate?.finish_reason || candidate?.content?.parts?.length)) return "content";
 
-  if (nonEmptyString(parsed.message?.content) || nonEmptyString(parsed.response)) return "content";
-  if (parsed.message?.tool_calls?.length) return "content";
+  if (hasChatOutput(parsed.message) || parsed.content?.length || nonEmptyString(parsed.response) || nonEmptyString(parsed.text)) return "content";
+  if (hasExplicitVeto(parsed) || (typeof parsed.message === "string" && parsed.message)) return "content";
 
   return emptyTerminal ? "empty-terminal" : null;
 }
@@ -469,11 +639,43 @@ function nonEmptyString(v) {
   return typeof v === "string" && v.length > 0;
 }
 
-function hasIncurredUsage(usage) {
-  if (!usage || typeof usage !== "object") return false;
-  return ["prompt_tokens", "input_tokens", "completion_tokens", "output_tokens", "total_tokens",
-    "promptTokenCount", "candidatesTokenCount", "thoughtsTokenCount", "totalTokenCount"]
-    .some(key => Number.isFinite(Number(usage[key])) && Number(usage[key]) > 0);
+function hasChatOutput(message) {
+  return message && (message.content?.length || extractReasoningText(message) || nonEmptyString(message.refusal)
+    || message.reasoning_details?.length || message.provider_specific_fields?.reasoning_details?.length
+    || message.tool_calls?.length || message.function_call || message.images?.length || message.audio);
+}
+
+function hasFailureOrRefusal(frame) {
+  const candidates = frame?.response?.candidates ?? frame?.candidates;
+  return frame?.error || frame?.response?.error || frame?.data?.error || frame?.type === "error"
+    || frame?.status === "failed" || frame?.status === "cancelled" || frame?.response?.status === "failed" || frame?.type === "response.failed"
+    || (Array.isArray(frame?.output) && frame.output.some(item => Array.isArray(item?.content)
+      && item.content.some(part => part?.type === RESPONSES_ITEM.REFUSAL)))
+    || frame?.stop_reason === CLAUDE_STOP.REFUSAL || frame?.delta?.stop_reason === CLAUDE_STOP.REFUSAL
+    || frame?.promptFeedback?.blockReason || frame?.response?.promptFeedback?.blockReason
+    || (Array.isArray(candidates) && candidates.some(c => {
+      const reason = c?.finishReason ?? c?.finish_reason;
+      return reason && reason !== GEMINI_FINISH.STOP && reason !== GEMINI_FINISH.MAX_TOKENS;
+    }))
+    || (Array.isArray(frame?.choices) && frame.choices.some(c => c?.error || c?.delta?.error || c?.message?.error
+      || c?.message?.refusal || c?.delta?.refusal || c?.finish_reason === OPENAI_FINISH.CONTENT_FILTER
+      || c?.native_finish_reason === OPENAI_FINISH.CONTENT_FILTER));
+}
+
+// Inspect only known accounting containers: echoed request/token limits and
+// numbers in tool arguments or provider diagnostics are not usage evidence.
+function hasScopedUsage(source) {
+  if (!source || typeof source !== "object") return false;
+  const usage = source.usage;
+  return hasIncurredUsage(usage) || hasInvalidUsageCounters(usage)
+    || hasIncurredUsage(source.usageMetadata) || hasIncurredUsage(source.usage_metadata)
+    || hasIncurredUsage(source.cpaUsageMetadata) || hasIncurredUsage(source.cpa_usage_metadata)
+    || hasIncurredUsage(source.x_groq?.usage);
+}
+
+function hasMemberUsage(frame) {
+  return hasScopedUsage(frame) || hasScopedUsage(frame?.response) || hasScopedUsage(frame?.message)
+    || hasScopedUsage(frame?.error) || hasScopedUsage(frame?.data) || hasScopedUsage(frame?.data?.response);
 }
 
 export async function peekStreamForContent(response, timeoutMs = PEEK_TIMEOUT_MS, { signal } = {}) {
@@ -482,10 +684,15 @@ export async function peekStreamForContent(response, timeoutMs = PEEK_TIMEOUT_MS
     return { hasContent: true, body: response?.body };
   }
 
+  if (selectedStreams.has(response.body)) {
+    if (selectedStreams.get(response.body) === signal || !signal) return { hasContent: true, body: response.body };
+    timeoutMs = 0; // A new cancellation owner still needs a wrapper, not another peek.
+  }
   const reader = response.body.getReader();
   const parser = createSSEParser({ maxEventChars: PEEK_MAX_BYTES });
   const bufferedChunks = [];
   let bufferedBytes = 0;
+  let lookingForPrefix = true;
   let hasContent = false;
   let emptyTerminal = false;
   let ended = false;
@@ -516,6 +723,7 @@ export async function peekStreamForContent(response, timeoutMs = PEEK_TIMEOUT_MS
   };
   let timerId;
   const expired = Symbol("combo peek deadline");
+  const until = Date.now() + timeoutMs;
   const deadline = new Promise(resolve => { timerId = setTimeout(() => resolve(expired), timeoutMs); });
   const inspect = events => {
     for (const event of events) {
@@ -527,7 +735,7 @@ export async function peekStreamForContent(response, timeoutMs = PEEK_TIMEOUT_MS
 
   try {
     while (bufferedBytes < PEEK_MAX_BYTES && bufferedChunks.length < PEEK_MAX_CHUNKS) {
-      if (signal?.aborted) break;
+      if (signal?.aborted || Date.now() >= until) break;
       pendingRead = reader.read();
       const result = await waitForCaller(Promise.race([pendingRead, deadline]), signal);
       if (result === expired || result === CALLER_ABORTED || signal?.aborted) break;
@@ -540,7 +748,20 @@ export async function peekStreamForContent(response, timeoutMs = PEEK_TIMEOUT_MS
       bufferedChunks.push(result.value);
       const remaining = PEEK_MAX_BYTES - bufferedBytes;
       bufferedBytes += result.value.byteLength;
-      inspect(parser.feed(result.value.subarray(0, remaining)));
+      const chunk = result.value.subarray(0, remaining);
+      // Some compatible relays label a bare JSON document as SSE and append
+      // a separate [DONE] field. The SSE parser ignores the JSON line; that
+      // must not turn the only visible field into proof of an empty answer.
+      if (lookingForPrefix) {
+        for (const byte of chunk) {
+          if (byte === 32 || byte === 9 || byte === 10 || byte === 13) continue;
+          lookingForPrefix = false;
+          hasContent = byte === 123 || byte === 91; // '{' or '['
+          break;
+        }
+        if (hasContent) break;
+      }
+      inspect(parser.feed(chunk));
       if (hasContent) break;
     }
   } catch (error) {
@@ -614,7 +835,9 @@ export async function peekStreamForContent(response, timeoutMs = PEEK_TIMEOUT_MS
 
   // An unmarked EOF may be a client disconnect; do not retry paid work on a
   // guess. A completed empty stream remains eligible for normal fallback.
-  return { hasContent: hasContent || !ended || !emptyTerminal || !!readError, body: replayedStream };
+  const selected = hasContent || !ended || !emptyTerminal || !!readError;
+  if (selected) selectedStreams.set(replayedStream, signal);
+  return { hasContent: selected, body: replayedStream };
 }
 
 export async function handleComboChat({
@@ -637,10 +860,8 @@ export async function handleComboChat({
     groups[first] = getRotatedModels(groups[first], comboName, comboStrategy, comboStickyLimit, profile);
   }
   const ordered = groups[first]?.length === models.length ? groups[first] : groups.flat();
-  let lastError = null;
-  let earliestRetryAfter = null;
-  let lastStatus = null;
-  let lastResponse = null;
+  let lastFailure = null;
+  const cooldowns = cooldownSummary();
 
   // While compatible models run, nested combos may append their remaining
   // branches. Try them in arrival order before this combo's own last choices.
@@ -657,25 +878,15 @@ export async function handleComboChat({
       // Clone body so in-place mutations in downstream handlers/translators
       // don't corrupt the request for subsequent fallback models (#3619).
       const modelBody = cloneRequestBody(body);
-      const attempt = Promise.resolve().then(() => signal?.aborted ? CALLER_ABORTED : run(modelBody, modelStr));
-      // A Fusion parent already owns a bounded cancellation barrier. Returning
-      // 499 early here would hide a nested attempt's late accounting failure.
-      let result = await (panelSeat ? attempt : waitForCaller(attempt, signal));
-      if (result === CALLER_ABORTED || signal?.aborted) {
-        if (panelSeat && result?.headers?.get("x-should-retry") === "false") return result;
-        if (result !== CALLER_ABORTED) discardResponse(result, signal?.reason);
-        else void attempt.then(response => discardResponse(response, signal.reason)).catch(() => {});
-        return cancelledResponse();
-      }
+      let result = await runAttempt(() => run(modelBody, modelStr), signal, panelSeat);
+      if (result === CALLER_ABORTED) return cancelledResponse();
+      if (panelSeat && signal?.aborted && !result.ok && retryVetoed(result)) return result;
 
-      // Preserve the attempt's terminal decision even if later error
-      // classification would otherwise replace its response.
-      const noRetry = result.headers?.get("x-should-retry") === "false";
-      
-      // Success (2xx) - return response
+      // A successful but explicitly terminal stream is not a replay candidate.
       if (result.ok) {
+        const noRetry = retryVetoed(result);
         // Empty-stream guard (#3463): verify the stream actually carries content before returning success
-        const peek = await peekStreamForContent(result, PEEK_TIMEOUT_MS, { signal });
+        const peek = await peekStreamForContent(result, noRetry ? 0 : PEEK_TIMEOUT_MS, { signal });
         if (peek.aborted || signal?.aborted) {
           discardResponse(peek.body ? { body: peek.body } : null, signal?.reason);
           return cancelledResponse();
@@ -704,103 +915,32 @@ export async function handleComboChat({
         result = errorResponse(503, "Upstream returned an empty stream", { code: "empty_stream" });
       }
 
-      // Extract error info from response
-      let errorText = result.statusText || "";
-      let errorCode = null;
-      let errorType = null;
-      let retryAfter = null;
-      try {
-        const errorBody = await waitForCaller(result.clone().json(), signal);
-        if (errorBody === CALLER_ABORTED || signal?.aborted) {
-          discardResponse(result, signal?.reason);
-          return cancelledResponse();
-        }
-        errorText = errorBody?.error?.message || errorBody?.error || errorBody?.message || errorText;
-        const code = errorBody?.error?.code ?? errorBody?.code;
-        if (typeof code === "string") errorCode = code;
-        if (typeof errorBody?.error?.type === "string") errorType = errorBody.error.type;
-        // Validate before use: provider payloads carry values like "soon",
-        // "1 minute", "" or "30". A non-parseable value used to flow into the
-        // `Retry-After` response header as the literal string "NaN".
-        const candidate = errorBody?.retryAfter ?? null;
-        retryAfter = typeof candidate === "string" && /^\d{4}-\d{2}-\d{2}T/.test(candidate) && Date.parse(candidate) > Date.now() ? candidate : null;
-      } catch {
-        // Ignore JSON parse errors
-      }
-      if (signal?.aborted) {
-        discardResponse(result, signal.reason);
-        return cancelledResponse();
-      }
-
-
-      // Normalize error text to string (Worker-safe)
-      if (typeof errorText !== "string") {
-        try { errorText = JSON.stringify(errorText); } catch { errorText = String(errorText); }
-      }
-
-      // Preserve structured diagnostics for model-dependent request failures,
-      // without reclassifying them as account faults or changing the response.
-      const errorEvidence = { message: errorText, code: errorCode, type: errorType };
-      // Older/internal producers may omit the terminal header or include a
-      // conflicting retry time. Preserve their code, publish the terminal
-      // decision to clients and do not synthesize a retry time.
-      if (errorCode && NON_RETRYABLE_ROUTER_CODES.has(errorCode.trim().toLowerCase())) return terminalResponse(result, { removeRetryAfter: true });
-      if (noRetry) return terminalResponse(result);
-      const availability = classifyAvailabilityError(result.status, errorText, errorEvidence);
-      if ((availability.kind || result.status === 503) && retryAfter && (!earliestRetryAfter || Date.parse(retryAfter) < Date.parse(earliestRetryAfter))) earliestRetryAfter = retryAfter;
-      const reset = availability.kind || result.status === 503 ? extractResetsAtMs(result, errorText) : null;
-      if (reset && (!earliestRetryAfter || reset < Date.parse(earliestRetryAfter))) earliestRetryAfter = new Date(reset).toISOString();
-      if (availability.statusCode !== result.status) {
-        result = createErrorResult(result.status, errorText, reset, errorEvidence).response;
-      }
-      const { shouldFallback, cooldownMs } = checkFallbackError(result.status, errorEvidence, 0, result, FALLBACK_SCOPE.COMBO);
-
-      if (!shouldFallback) {
-        log.warn("COMBO", `Model ${modelStr} failed (no fallback)`, { status: result.status });
-        return result;
-      }
-
-      // For transient errors (503/502/504), wait for cooldown before falling through
-      // so a briefly-overloaded provider gets a chance to recover rather than being
-      // skipped immediately (fixes: combo falls through on transient 503)
-      if (i + 1 < attemptCount() && !availability.kind && !reset && !retryAfter && cooldownMs && cooldownMs > 0 && cooldownMs <= 5000 &&
-          (result.status === 503 || result.status === 502 || result.status === 504)) {
-        log.info("COMBO", `Model ${modelStr} transient ${result.status}, waiting ${cooldownMs}ms before next`);
+      const failure = await inspectFailure(result, signal, panelSeat);
+      if (signal?.aborted) return cancelledResponse();
+      if (failure.terminal) return failure.terminal;
+      const { status } = failure.response;
+      const { cooldownMs } = failure;
+      if (i + 1 < attemptCount() && cooldownMs > 0 && cooldownMs <= 5000 && [502, 503, 504].includes(status)) {
+        log.info("COMBO", `Model ${modelStr} transient ${status}, waiting ${cooldownMs}ms before next`);
         if (!await waitForComboDelay(cooldownMs, signal)) return cancelledResponse();
       }
-
-      // Fallback to next model
-      lastError = errorText || String(result.status);
-      lastStatus = result.status;
-      lastResponse = result;
-      log.warn("COMBO", `Model ${modelStr} failed, trying next`, { status: result.status });
+      cooldowns.add(failure);
+      // An operator-disabled member cannot replace an eligible member's
+      // result or its reset. If all are disabled keep the real refusal.
+      if (!failure.disabled || !lastFailure) lastFailure = failure;
+      log.warn("COMBO", `Model ${modelStr} failed`, { status, reason: failure.kind || "unavailable" });
     } catch (error) {
+      const terminal = terminalException(error);
+      if (terminal && panelSeat) return terminal;
       if (signal?.aborted) return cancelledResponse();
-      // Catch unexpected exceptions to ensure fallback continues
-      lastError = error.message || String(error);
-      lastStatus = 503;
-      lastResponse = null;
-      log.warn("COMBO", `Model ${modelStr} threw error, trying next`, { error: lastError });
+      if (terminal) return terminal;
+      lastFailure = null;
+      log.warn("COMBO", `Model ${modelStr} failed before a response`);
     }
   }
 
-  // All models failed
-  // Use 503 (Service Unavailable) rather than 406 (Not Acceptable) — 406 implies
-  // the request itself is invalid, but here the providers are simply unavailable
-  // or have no active credentials. 503 is more accurate and retryable by clients.
-  const allDisabled = lastError && lastError.toLowerCase().includes("no credentials");
-  const status = allDisabled ? 503 : (lastStatus || 503);
-  const msg = lastError || "All combo models unavailable";
-  log.warn("COMBO", `All models failed | ${msg}${earliestRetryAfter ? ` (${formatRetryAfter(earliestRetryAfter)})` : ""}`);
-  if (lastResponse && lastResponse.status === status) {
-    if (earliestRetryAfter && (status === 429 || status === 503)) {
-      const headers = new Headers(lastResponse.headers);
-      headers.set("Retry-After", String(Math.max(1, Math.ceil((Date.parse(earliestRetryAfter) - Date.now()) / 1000))));
-      return new Response(lastResponse.body, { status, headers });
-    }
-    return lastResponse;
-  }
-  return errorResponse(status, "The requested model is temporarily unavailable. Please try again shortly.");
+  if (signal?.aborted) return cancelledResponse();
+  return lastFailure ? cooldowns.response(lastFailure) : errorResponse(503, publicMessage("all_accounts_unavailable"));
 }
 
 /**
@@ -826,16 +966,16 @@ function extractPanelText(json) {
   if (claudeText.trim()) return claudeText;
 
   // Gemini (parts carry .text without a type discriminator)
-  const parts = json.candidates?.[0]?.content?.parts;
+  const parts = (json.response ?? json).candidates?.[0]?.content?.parts;
   if (Array.isArray(parts)) {
-    const t = parts.map((p) => p?.text || "").join("");
+    const t = parts.map(p => p?.thought === true ? "" : p?.text || "").join("");
     if (t.trim()) return t;
   }
 
   // OpenAI Responses API
   if (Array.isArray(json.output)) {
     const t = json.output
-      .flatMap((o) => (Array.isArray(o.content) ? o.content.map((c) => c?.text || "") : []))
+      .flatMap(o => o?.type !== RESPONSES_ITEM.REASONING && Array.isArray(o?.content) ? o.content.map(c => c?.text || "") : [])
       .join("");
     if (t.trim()) return t;
   }
@@ -850,13 +990,16 @@ function extractPanelText(json) {
 function appendUserTurn(body, text) {
   const next = { ...body };
   if (Array.isArray(body.messages)) {
-    next.messages = [...body.messages, { role: "user", content: text }];
-  } else if (Array.isArray(body.input)) {
-    next.input = [...body.input, { role: "user", content: text }];
+    next.messages = [...body.messages, { role: ROLE.USER, content: text }];
+  } else if (Array.isArray(body.input) || typeof body.input === "string") {
+    const input = Array.isArray(body.input) ? body.input : [{ role: ROLE.USER, content: body.input }];
+    next.input = [...input, { role: ROLE.USER, content: text }];
   } else if (Array.isArray(body.contents)) {
-    next.contents = [...body.contents, { role: "user", parts: [{ text }] }];
+    next.contents = [...body.contents, { role: GEMINI_ROLE.USER, parts: [{ text }] }];
+  } else if (Array.isArray(body.request?.contents)) {
+    next.request = { ...body.request, contents: [...body.request.contents, { role: GEMINI_ROLE.USER, parts: [{ text }] }] };
   } else {
-    next.messages = [{ role: "user", content: text }];
+    next.messages = [{ role: ROLE.USER, content: text }];
   }
   return next;
 }
@@ -902,12 +1045,27 @@ const FUSION_DEFAULTS = {
 // combo. A worker passes its share down rather than waiting on its own slot.
 const FUSION_PANEL_SLOTS = 4;
 
+function fusionTuning(tuning, size) {
+  const cfg = { ...FUSION_DEFAULTS };
+  for (const key of Object.keys(cfg)) {
+    const value = tuning?.[key];
+    const number = typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
+    if (Number.isSafeInteger(number) && number >= 0 && number <= 2_147_483_647) cfg[key] = number;
+  }
+  cfg.minPanel = Math.min(Math.max(2, cfg.minPanel), size);
+  return cfg;
+}
+
 function collectPanel(panel, panelBody, handleSingleModel, {
   minPanel, stragglerGraceMs, panelHardTimeoutMs, panelSettlementMs,
 }, signal, slots, canReuse) {
   return new Promise(resolve => {
-    const settled = new Array(panel.length);
+    const settled = new Array(panel.length).fill(null);
     const active = new Set();
+    const cooldowns = cooldownSummary();
+    let lastFailure;
+    let failureIndex = -1;
+    let incurred = false;
     let next = 0;
     let answers = 0;
     let survivor = null;
@@ -919,7 +1077,7 @@ function collectPanel(panel, panelBody, handleSingleModel, {
     const finish = terminal => {
       finished = true;
       clearTimeout(settlementTimer);
-      resolve({ settled, survivor, terminal });
+      resolve({ settled, survivor, terminal, incurred, cooldowns, lastFailure });
     };
     const onStop = () => stop();
     const stop = terminal => {
@@ -951,33 +1109,72 @@ function collectPanel(panel, panelBody, handleSingleModel, {
         active.add(controller);
         let result;
         let candidate;
+        let response;
         try {
           const body = cloneRequestBody(panelBody);
           if (!closed && Date.now() < deadline) {
-            const response = await handleSingleModel(body, panel[index], true, controller.signal, childSlots);
-            if (response?.headers?.get("x-should-retry") === "false" && (!response.ok || closed)) {
+            response = await handleSingleModel(body, panel[index], true, controller.signal, childSlots);
+            const veto = retryVetoed(response);
+            if (veto && !response.ok && response.status !== 499) {
               active.delete(controller);
               return stop(response);
             }
             if (closed || Date.now() >= deadline) {
               discardResponse(response, controller.signal.reason);
-            } else if (!response?.ok) {
-              let modelRetired = false;
-              if (response?.status === HTTP_STATUS.GONE) {
-                modelRetired = (await response.json())?.error?.code === "model_retired";
-              } else discardResponse(response);
-              result = { ok: false, status: response?.status, modelRetired };
+            } else if (veto) {
+              active.delete(controller);
+              return stop(terminalResponse(response));
+            } else if (!response.ok) {
+              const failure = await inspectFailure(response, controller.signal, true);
+              if (failure.terminal && !closed) {
+                active.delete(controller);
+                return stop(failure.terminal);
+              }
+              if (!closed) {
+                const status = failure.response.status;
+                const modelRetired = status === HTTP_STATUS.GONE && failure.code === "model_retired";
+                result = { ok: false, status, modelRetired, disabled: failure.disabled };
+                cooldowns.add(failure);
+                if (!failure.disabled && !modelRetired && index > failureIndex) {
+                  failureIndex = index;
+                  lastFailure = failure;
+                }
+              }
             } else {
-              // Keep at most one complete answer, only when the panel and
-              // final request are equivalent. Never re-bill that generation.
-              const wire = canReuse && !answers && response.body ? await response.text() : null;
-              const text = extractPanelText(wire === null ? await response.json() : JSON.parse(wire));
+              // Do not keep a tee or a second complete response for each seat.
+              // A rejected, charged or refused answer cannot become judge prose.
+              const wire = response.body ? await readMemberBody(response, controller.signal, true) : null;
+              const payload = wire === null ? await response.json() : parseErrorJson(wire);
+              if (closed || Date.now() >= deadline) {
+                active.delete(controller);
+                return stop();
+              }
+              if (payload === undefined && wire?.trim()) {
+                active.delete(controller);
+                return stop(terminalResponse(errorResponse(502, "The upstream service returned an unreadable panel response.")));
+              }
+              const charged = hasMemberUsage(payload);
+              incurred ||= charged;
+              const text = extractPanelText(payload);
+              if (hasExplicitVeto(payload) || hasFailureOrRefusal(payload) || (charged && !text)) {
+                active.delete(controller);
+                const original = wire === null ? response : new Response(wire, response);
+                return stop(terminalResponse(original, { removeRetryAfter: charged }));
+              }
               result = { ok: !!text, status: response.status, text };
-              if (text && !answers && wire !== null) candidate = { wire, response };
+              if (canReuse && text && !answers && wire !== null) candidate = { wire, response };
             }
           }
         } catch (error) {
-          result = { __error: error };
+          // Losing an accepted body (read failure, malformed UTF-8 or size
+          // limit) is not a definitive, uncharged model rejection.
+          const terminal = terminalException(error) || (!closed && response?.ok && response.body
+            ? terminalResponse(errorResponse(502, "The upstream panel response was interrupted.")) : null);
+          if (terminal && (!closed || error?.code === "usage_acceptance_failed")) {
+            active.delete(controller);
+            return stop(terminal);
+          }
+          result = { ok: false };
         }
         active.delete(controller);
         if (closed || Date.now() >= deadline) return stop();
@@ -1019,7 +1216,7 @@ export function stripMultimodalContent(body) {
     if (t === "input_audio" || t === "audio_url" || t === "audio") return true;
     if (t === "input_video" || t === "video_url" || t === "video") return true;
     if (t === "file" || t === "document" || t === "input_file") return true;
-    if (b.inlineData || b.inline_data || b.fileData || b.file_data) return true;
+    if (b.inlineData || b.inline_data || b.fileData || b.file_data) return !isGoogleInlineTextPart(b);
     return false;
   };
 
@@ -1052,11 +1249,14 @@ export function stripMultimodalContent(body) {
       const result = { ...b.functionResponse };
       const cleanParts = (parts) => parts.filter((part) => !isMediaBlock(part)).map(cleanBlock);
       if (Array.isArray(result.parts)) result.parts = cleanParts(result.parts);
-      if (Array.isArray(result.response)) result.response = cleanParts(result.response);
+      // A Gemini Struct may contain application records or nested examples;
+      // only explicit media in these arrays belongs to the transport.
+      const cleanStruct = parts => parts.filter(part => !isExplicitToolMediaPart(part) || !isMediaBlock(part));
+      if (Array.isArray(result.response)) result.response = cleanStruct(result.response);
       else if (result.response && typeof result.response === "object") {
         result.response = { ...result.response };
-        for (const key of ["parts", "content", "result"]) {
-          if (Array.isArray(result.response[key])) result.response[key] = cleanParts(result.response[key]);
+        for (const key of ["parts", "content", "result", "output"]) {
+          if (Array.isArray(result.response[key])) result.response[key] = cleanStruct(result.response[key]);
         }
       }
       return { ...b, functionResponse: result };
@@ -1175,10 +1375,31 @@ export function stripMultimodalContent(body) {
  */
 export async function handleFusionChat({
   body, models, handleSingleModel, log, comboName, judgeModel, tuning,
-  modelCapabilities = null, signal = null, requiredCapabilities = null, panelSlots = FUSION_PANEL_SLOTS,
+  modelCapabilities = null, signal = null, requiredCapabilities = null, panelSlots,
 }) {
-  const cancelled = () => errorResponse(499, "Client closed request", { code: "client_aborted" });
-  if (signal?.aborted) return cancelled();
+  if (signal?.aborted) return cancelledResponse();
+  const slots = Number.isSafeInteger(panelSlots) ? Math.max(1, Math.min(panelSlots, FUSION_PANEL_SLOTS)) : FUSION_PANEL_SLOTS;
+  // Direct, survivor and judge turns bypass collectPanel. They still need
+  // cancellation ownership, including disposal of a late transport response.
+  const finalTurn = async (request, model, incurred = false) => {
+    if (signal?.aborted) return cancelledResponse();
+    try {
+      const result = await runAttempt(() => handleSingleModel(request, model, undefined, signal), signal, panelSlots !== undefined);
+      if (result === CALLER_ABORTED) return cancelledResponse();
+      // The panel was already billed. An enclosing fallback must not replay
+      // it because its judge failed or returned an empty live stream.
+      if (incurred && (!result.ok || result.headers?.get("content-type")?.includes(SSE_CONTENT_TYPE))) {
+        return terminalResponse(result, { removeRetryAfter: true });
+      }
+      return result;
+    } catch (error) {
+      if (signal?.aborted && panelSlots === undefined) return cancelledResponse();
+      const terminal = terminalException(error);
+      if (terminal) return terminal;
+      if (incurred) return terminalResponse(errorResponse(503, publicMessage("upstream_failed")));
+      throw error;
+    }
+  };
   let panel = Array.isArray(models) ? models.filter(Boolean) : [];
   if (panel.length === 0) {
     return errorResponse(400, "Fusion combo has no models");
@@ -1200,20 +1421,26 @@ export async function handleFusionChat({
 
   // A single-model fusion has nothing to fuse — just answer directly.
   if (panel.length === 1) {
-    return handleSingleModel(body, panel[0], undefined, signal);
+    return finalTurn(cloneRequestBody(body), panel[0]);
   }
 
-  const cfg = { ...FUSION_DEFAULTS, ...(tuning || {}) };
-  const minPanel = Math.min(Math.max(2, cfg.minPanel), panel.length);
+  const cfg = fusionTuning(tuning, panel.length);
+  const { minPanel } = cfg;
   const configuredJudge = judgeModel?.trim();
   log.info("FUSION", `Combo "${comboName}" | panel=${panel.length} [${panel.join(", ")}] | judge=${configuredJudge || panel[0]} | quorum=${minPanel}`);
 
   // 1. Fan out to the panel in parallel: non-streaming, tools stripped (we want prose).
-  const { tools, tool_choice, stream_options, ...rest } = body;
+  const { tools, tool_choice, stream_options, toolConfig, tool_config, ...rest } = body;
   // Fusion runs panel models non-streaming; drop stream_options too, or providers
   // like DeepSeek reject it with "stream_options should be set along with stream = true".
   // See issue #3024.
   const panelBody = { ...rest, stream: false };
+  if (Array.isArray(body.request?.contents) && (body.request.tools || body.request.toolConfig || body.request.tool_config)) {
+    panelBody.request = { ...body.request };
+    delete panelBody.request.tools;
+    delete panelBody.request.toolConfig;
+    delete panelBody.request.tool_config;
+  }
 
   // Flatten tool turns to prose so panel models keep context without emitting tool_calls.
   if (Array.isArray(panelBody.messages)) {
@@ -1225,11 +1452,12 @@ export async function handleFusionChat({
   const t0 = Date.now();
   const nonStreaming = body.stream === false || (body.stream == null && (Array.isArray(body.messages) || body.input != null));
   const canReuse = nonStreaming && tools === undefined && tool_choice === undefined && stream_options === undefined
-    && panelBody.messages === body.messages && panelBody.input === body.input;
-  const { settled, survivor, terminal } = await collectPanel(panel, panelBody, handleSingleModel,
-    { ...cfg, minPanel }, signal, panelSlots, canReuse);
+    && panelBody.messages === body.messages && panelBody.input === body.input
+    && toolConfig === undefined && tool_config === undefined && panelBody.request === body.request;
+  const { settled, survivor, terminal, incurred, cooldowns, lastFailure } = await collectPanel(
+    panel, panelBody, handleSingleModel, cfg, signal, slots, canReuse);
   if (terminal) return terminal;
-  if (signal?.aborted) return cancelled();
+  if (signal?.aborted) return cancelledResponse();
   log.info("FUSION", `fan-out collected in ${Date.now() - t0}ms`);
 
   // 2. Collect successful answers.
@@ -1238,33 +1466,41 @@ export async function handleFusionChat({
     const res = settled[i];
     const model = panel[i];
     if (!res) { log.warn("FUSION", `Panel ${model} dropped (straggler/timeout)`); continue; }
-    if (res.__error) { log.warn("FUSION", `Panel ${model} threw`, { error: res.__error?.message || String(res.__error) }); continue; }
     if (!res.ok) { log.warn("FUSION", `Panel ${model} failed`, { status: res.status }); continue; }
     answers.push({ model, text: res.text });
     log.info("FUSION", `Panel ${model} ok (${res.text.length} chars)`);
   }
 
   // 3. Degrade gracefully when the panel is too thin to fuse.
+  if (signal?.aborted) return cancelledResponse();
   if (answers.length === 0) {
-    if (settled.filter(result => result?.modelRetired).length === panel.length) return modelRetiredResponse();
+    if (settled.every(result => result?.modelRetired)) return modelRetiredResponse();
+    if (settled.every(result => result?.disabled)) {
+      return errorResponse(403, publicMessage("model_disabled"));
+    }
     log.warn("FUSION", "All panel models failed");
-    return errorResponse(503, "All fusion panel models failed");
+    if (lastFailure?.response.status === 503 || (lastFailure?.response.status === 429
+        && settled.every(result => result?.disabled || result?.modelRetired || result?.status === 429))) {
+      return cooldowns.response(lastFailure);
+    }
+    return cooldowns.response({ response: errorResponse(503, "All fusion panel models failed") });
   }
   if (answers.length === 1) {
     log.info("FUSION", `Only ${answers[0].model} succeeded — answering directly (no fusion)`);
+    if (signal?.aborted) return cancelledResponse();
     if (survivor) return new Response(survivor.wire, survivor.response);
     // Streaming, tool declarations and flattened history need a distinct
     // final turn with the caller's original output contract and conversation.
-    if (signal?.aborted) return cancelled();
-    return handleSingleModel(body, answers[0].model, undefined, signal);
+    return finalTurn(cloneRequestBody(body), answers[0].model, incurred);
   }
 
   // 4. Judge analyzes + writes one final answer (streams to client if requested).
   // Strip multimodal content from judgeBody so text-only judge models (like deepseek, qwen-coder)
   // do not crash with HTTP 400 'this model does not support image input' (Issue #3375).
   const judgeBody = stripMultimodalContent(appendUserTurn(body, buildJudgePrompt(answers)));
-  const judge = configuredJudge || (settled[0]?.modelRetired ? answers[0].model : panel[0]);
+  // Use panel order, not completion order. A failed or timed-out first member
+  // must not be asked again unless the operator explicitly chose it as judge.
+  const judge = configuredJudge || answers[0].model;
   log.info("FUSION", `Judging ${answers.length} answers with ${judge}`);
-  if (signal?.aborted) return cancelled();
-  return handleSingleModel(judgeBody, judge, undefined, signal);
+  return finalTurn(judgeBody, judge, incurred);
 }

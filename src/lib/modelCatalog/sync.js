@@ -8,6 +8,9 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { CATALOG_FILE, CATALOG_RAW_FILE, CATALOG_VERSION, invalidateCatalog, installCatalogSource } from "open-sse/providers/catalogOverride.js";
 import { getModelsDevProviderId } from "open-sse/providers/catalogProviders.js";
+import { proxyAwareFetch } from "open-sse/utils/proxyFetch.js";
+import { retryAfterDateMs } from "open-sse/services/accountFallback.js";
+import { waitForCatalogHeaders } from "@/shared/utils/catalogRequest.js";
 import { installSqlitePricingObservationStore } from "../db/repos/catalogPricingRepo.js";
 import { parseModelsDevCatalog, readModelsDevResponse } from "./pricingObservations.js";
 
@@ -18,7 +21,9 @@ const FETCH_TIMEOUT_MS = 60000;
 // old capture's timestamp or using a 304 as evidence for unvalidated rows.
 export const SYNC_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const STARTUP_DELAY_MS = 60 * 1000;   // let the server boot and serve first requests
-const RETRY_DELAY_MS = 30 * 60 * 1000;
+const INITIAL_RETRY_MS = 30_000;
+const MAX_RETRY_MS = 30 * 60 * 1000;
+const MAX_PENDING_DIALS = 2; // Allow recovery after one dial ignores cancellation without accumulating stuck requests.
 
 const MODALITY_BY_INPUT = { image: "vision", pdf: "pdf", audio: "audioInput", video: "videoInput" };
 const MODALITY_BY_OUTPUT = { image: "imageOutput", audio: "audioOutput" };
@@ -31,6 +36,10 @@ if (!catalogRuntimes.has(CATALOG_FILE)) {
   catalogRuntimes.set(CATALOG_FILE, {
     state: { running: false, lastSync: null, lastError: null, lastResult: null, etag: null, fileVersion: null, startupPricingRecovery: null },
     timer: null,
+    enabled: false,
+    retryMs: INITIAL_RETRY_MS,
+    retryAfter: null,
+    pendingDials: 0,
     activeSync: null,
     syncController: null,
     startupRecovery: null,
@@ -65,9 +74,9 @@ function writeAtomic(file, contents) {
 // Trimmed copy of the upstream catalog, kept for the add-models skill: same
 // models, ~470KB instead of 4.3MB.
 function slim(catalog) {
-  const out = {};
+  const out = Object.create(null);
   for (const [providerId, provider] of Object.entries(catalog)) {
-    const models = {};
+    const models = Object.create(null);
     for (const [modelId, model] of Object.entries(provider?.models || {})) {
       models[modelId] = {
         i: (model?.modalities?.input || []).filter((x) => x !== "text"),
@@ -94,9 +103,6 @@ export function build(catalog, entries) {
     if (!locals.includes(provider)) locals.push(provider);
   }
 
-  // Index once: the raw upstream record per provider+model for limits, and the
-  // modalities each gateway declares for it.
-  const byProvider = {};
   // Modalities are recorded per gateway upstream and gateways disagree about the
   // same weights — some do not proxy images at all — so the key is provider +
   // model. Keying by model id alone let short ids collide across vendors: "auto",
@@ -106,8 +112,7 @@ export function build(catalog, entries) {
   for (const [providerId, provider] of Object.entries(catalog)) {
     const locals = [...new Set([...(localIds.get(providerId) || []), providerId])]
       .filter(local => getModelsDevProviderId(local) === providerId);
-    const modelsById = new Map(Object.entries(provider?.models || {}));
-    for (const [id, model] of modelsById) {
+    for (const [id, model] of Object.entries(provider?.models || {})) {
       const declared = {};
       for (const [field, key] of [["context", "contextWindow"], ["input", "maxInput"], ["output", "maxOutput"]]) {
         const value = model?.limit?.[field];
@@ -123,7 +128,6 @@ export function build(catalog, entries) {
       }
       for (const local of locals) models[`${local}:${id}`] = declared;
     }
-    byProvider[providerId] = modelsById;
   }
 
   // Limits belong to the gateway — each truncates differently — so only the
@@ -132,8 +136,9 @@ export function build(catalog, entries) {
   for (const { provider, model, upstreamModelId = model, contextLength } of entries) {
     const upstream = getModelsDevProviderId(provider);
     if (!upstream) continue;
-    const entry = byProvider[upstream]?.get(upstreamModelId);
-    if (!entry) continue;
+    const rows = Object.hasOwn(catalog, upstream) && catalog[upstream]?.models;
+    if (!rows || !Object.hasOwn(rows, upstreamModelId)) continue;
+    const entry = rows[upstreamModelId];
     if (upstreamModelId !== model && models[`${upstream}:${upstreamModelId}`]) {
       models[`${provider}:${model}`] = models[`${upstream}:${upstreamModelId}`];
     }
@@ -170,21 +175,38 @@ async function collectEntries() {
   return entries;
 }
 
+function schedule(delay) {
+  if (!runtime.enabled || runtime.stopped) return;
+  runtime.timer = setTimeout(syncModelCatalog, delay);
+  runtime.timer.unref?.();
+}
+
 // Run one sync. Returns a summary, or null when it could not complete.
 export function syncModelCatalog() {
   if (runtime.stopped) return Promise.resolve(null);
   if (runtime.activeSync) return runtime.activeSync;
+  // Manual and scheduled attempts have one owner. A manual success during
+  // backoff also resets the clock; it must not be followed by a redundant GET.
+  clearTimeout(runtime.timer);
+  runtime.timer = null;
+  runtime.retryAfter = null;
   state.running = true;
   const controller = new AbortController();
   runtime.syncController = controller;
-  const task = Promise.resolve().then(() => runSync(controller.signal));
-  runtime.activeSync = task;
-  task.finally(() => {
+  runtime.activeSync = Promise.resolve().then(() => runSync(controller.signal)).finally(() => {
     runtime.activeSync = null;
     runtime.syncController = null;
     state.running = false;
-  }).catch(() => {});
-  return task;
+    if (!state.lastError) {
+      runtime.retryMs = INITIAL_RETRY_MS;
+      schedule(SYNC_INTERVAL_MS);
+    } else {
+      const delay = Math.max(runtime.retryMs, (runtime.retryAfter || 0) - Date.now());
+      schedule(Math.min(delay, SYNC_INTERVAL_MS));
+      runtime.retryMs = Math.min(MAX_RETRY_MS, runtime.retryMs * 2);
+    }
+  });
+  return runtime.activeSync;
 }
 
 async function recoverCatalogPricing(signal) {
@@ -200,58 +222,68 @@ async function recoverCatalogPricing(signal) {
   }
 }
 
+async function fetchCatalog(signal) {
+  signal.throwIfAborted();
+  if (runtime.pendingDials >= MAX_PENDING_DIALS) throw new Error("Previous catalog connections have not settled");
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(new DOMException("Catalog request timed out", "TimeoutError")), FETCH_TIMEOUT_MS);
+  const requestSignal = AbortSignal.any([signal, deadline.signal]);
+  try {
+    const request = proxyAwareFetch(CATALOG_URL, {
+      headers: { accept: "application/json" }, signal: requestSignal, redirect: "error", cache: "no-store",
+    });
+    runtime.pendingDials++;
+    const response = await waitForCatalogHeaders(request.finally(() => { runtime.pendingDials--; }), requestSignal);
+    if (response.status !== 200) {
+      void response.body?.cancel().catch(() => {});
+      if (response.status === 304) throw new Error("Pricing refresh requires a complete catalog response");
+      if (response.status === 429 || response.status === 503) runtime.retryAfter = retryAfterDateMs(response.headers.get("retry-after"));
+      throw new Error(`HTTP ${response.status}`);
+    }
+    const bytes = await readModelsDevResponse(response, requestSignal);
+    requestSignal.throwIfAborted();
+    return { bytes, etag: response.headers.get("etag"), syncedAt: Date.now() };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function runSync(signal) {
   try {
+    const { bytes, etag, syncedAt } = await fetchCatalog(signal);
     signal.throwIfAborted();
-    const headers = { accept: "application/json" };
-    const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(FETCH_TIMEOUT_MS)]);
-    const response = await fetch(CATALOG_URL, { headers, signal: requestSignal, redirect: "error" });
+    const catalog = parseModelsDevCatalog(bytes);
+    const entries = await collectEntries();
+    signal.throwIfAborted();
+    const { models, providers } = build(catalog, entries);
+    const serialized = JSON.stringify({ v: CATALOG_VERSION, etag, syncedAt, models, providers });
 
-    let result;
-    if (response.status === 304) {
-      throw new Error("Pricing refresh requires a complete catalog response");
-    } else if (!response.ok) {
-      await response.body?.cancel().catch(() => {});
-      throw new Error(`HTTP ${response.status}`);
-    } else {
-      // ~23ms to parse, once a day, on a server that is otherwise idle at this
-      // point — not worth a worker thread.
-      const bytes = await readModelsDevResponse(response, requestSignal);
-      const catalog = parseModelsDevCatalog(bytes);
-      const etag = response.headers.get("etag") || null;
-      const entries = await collectEntries();
-      signal.throwIfAborted();
-      const { models, providers } = build(catalog, entries);
-      const syncedAt = Date.now();
-      const serialized = JSON.stringify({ v: CATALOG_VERSION, etag, syncedAt, models, providers });
+    const pricing = await getPricingStore().publish(catalog, {
+      url: CATALOG_URL, verifiedAtUtc: new Date(syncedAt).toISOString(),
+      sha256: createHash("sha256").update(bytes).digest("hex"),
+      retrieval: "validated-https-response",
+    }, signal);
 
-      const pricing = await getPricingStore().publish(catalog, {
-        url: CATALOG_URL, verifiedAtUtc: new Date(syncedAt).toISOString(),
-        sha256: createHash("sha256").update(bytes).digest("hex"),
-        retrieval: "validated-https-response",
-      }, signal);
+    writeAtomic(CATALOG_FILE, serialized);
+    writeAtomic(CATALOG_RAW_FILE, JSON.stringify(slim(catalog)));
 
-      writeAtomic(CATALOG_FILE, serialized);
-      writeAtomic(CATALOG_RAW_FILE, JSON.stringify(slim(catalog)));
+    state.etag = etag;
+    state.fileVersion = CATALOG_VERSION;
+    invalidateCatalog();
+    await installCatalogSource();
+    const pricingRecovery = await recoverCatalogPricing(signal);
+    const result = {
+      status: "updated",
+      etag,
+      bytes: Buffer.byteLength(serialized),
+      models: Object.keys(models).length,
+      providers: Object.keys(providers).length,
+      pricingReferences: Object.values(pricing.references).reduce((count, rows) => count + Object.keys(rows).length, 0),
+      pricingRecovery,
+    };
+    console.log(`[modelCatalog] ${result.models} models, ${result.providers} providers, ${(result.bytes / 1024).toFixed(1)}KB`);
 
-      state.etag = etag;
-      state.fileVersion = CATALOG_VERSION;
-      invalidateCatalog();
-      await installCatalogSource();
-      const pricingRecovery = await recoverCatalogPricing(signal);
-      result = {
-        status: "updated",
-        etag,
-        bytes: Buffer.byteLength(serialized),
-        models: Object.keys(models).length,
-        providers: Object.keys(providers).length,
-        pricingReferences: Object.values(pricing.references).reduce((count, rows) => count + Object.keys(rows).length, 0),
-        pricingRecovery,
-      };
-      console.log(`[modelCatalog] ${result.models} models, ${result.providers} providers, ${(result.bytes / 1024).toFixed(1)}KB`);
-    }
-
-    state.lastSync = Date.now();
+    state.lastSync = syncedAt;
     state.lastError = null;
     state.lastResult = result;
     return result;
@@ -270,7 +302,8 @@ function restoreEtag() {
     const parsed = JSON.parse(fs.readFileSync(CATALOG_FILE, "utf8"));
     state.etag = parsed.etag || null;
     state.fileVersion = parsed.v || 1;
-    state.lastSync = fs.statSync(CATALOG_FILE).mtimeMs;
+    state.lastSync = parsed.v === CATALOG_VERSION && Number.isSafeInteger(parsed.syncedAt)
+      && parsed.syncedAt > 0 && parsed.syncedAt <= Date.now() ? parsed.syncedAt : null;
   } catch {
     state.etag = null;
     state.fileVersion = null;
@@ -280,7 +313,7 @@ function restoreEtag() {
 // Restore local pricing and recover eligible usage even when network sync is off.
 export function startModelCatalogSync() {
   getPricingStore();
-  if (runtime.startupRecovery || runtime.stopped || process.env.NEXT_PHASE === "phase-production-build") return;
+  if (runtime.startupRecovery || runtime.stopped || ["phase-production-build", "phase-export", "phase-static"].includes(process.env.NEXT_PHASE)) return;
   runtime.startupRecoveryController = new AbortController();
   runtime.startupRecovery = recoverCatalogPricing(runtime.startupRecoveryController.signal).then(result => {
     state.startupPricingRecovery = result;
@@ -288,16 +321,8 @@ export function startModelCatalogSync() {
   if (String(process.env.MODEL_CATALOG_SYNC || "").toLowerCase() === "off") return;
   restoreEtag();
 
-  const schedule = (delay) => {
-    if (runtime.stopped) return;
-    runtime.timer = setTimeout(async () => {
-      runtime.timer = null;
-      const result = await syncModelCatalog();
-      schedule(result ? SYNC_INTERVAL_MS : RETRY_DELAY_MS);
-    }, delay);
-    runtime.timer.unref?.();
-  };
-  schedule(STARTUP_DELAY_MS);
+  runtime.enabled = true;
+  if (!runtime.activeSync) schedule(STARTUP_DELAY_MS);
 }
 
 export async function stopModelCatalogSync() {

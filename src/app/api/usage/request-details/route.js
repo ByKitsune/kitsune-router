@@ -1,10 +1,10 @@
 import { NextResponse } from "next/server";
 import { getRequestDetails } from "@/lib/usageDb";
-import { normalizeRequestDetailFilter } from "@/lib/db/repos/requestDetailsRepo.js";
+import { normalizeRequestDetailFilter, publicRequestDetail } from "@/lib/db/repos/requestDetailsRepo.js";
 
 /**
  * GET /api/usage/request-details
- * Query parameters: page, pageSize (1-100), provider, model, connectionId, status, startDate, endDate, nonZero (1 = only rows with any non-zero token count)
+ * Query parameters: page, pageSize (1-100), requestId, provider, model, connectionId, status, startDate, endDate, nonZero (1 = only rows with any non-zero token count)
  */
 export async function GET(request) {
   try {
@@ -24,6 +24,7 @@ export async function GET(request) {
       pageSize
     };
     
+    if (searchParams.has("requestId")) filter.requestId = searchParams.get("requestId");
     if (provider) filter.provider = provider;
     if (model) filter.model = model;
     if (connectionId) filter.connectionId = connectionId;
@@ -34,22 +35,7 @@ export async function GET(request) {
     
     const result = await getRequestDetails(normalizeRequestDetailFilter(filter));
 
-    // Redact conversation payloads: the stored details include full request
-    // bodies (user prompts, tool calls) and provider responses. Returning them
-    // wholesale lets any dashboard-authenticated user (or, if requireLogin is
-    // disabled, anyone) read every user's conversation history. Keep the
-    // metadata (model, tokens, latency, status) but drop message content.
-    const redactedDetails = (result.details || []).map((d) => {
-      const redacted = { ...d };
-      for (const key of ["request", "providerRequest", "providerResponse", "response"]) {
-        if (redacted[key] !== undefined) {
-          redacted[key] = { redacted: true };
-        }
-      }
-      return redacted;
-    });
-
-    return NextResponse.json({ ...result, details: redactedDetails });
+    return NextResponse.json({ ...result, details: (result.details || []).map(publicRequestDetail) });
   } catch (error) {
     if (error?.code === "INVALID_REQUEST_DETAIL_FILTER") {
       return NextResponse.json({ error: error.message }, { status: 400 });

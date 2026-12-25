@@ -3,7 +3,7 @@
 import withRuntimeI18nPage from "@/i18n/withRuntimeI18nPage";
 import RuntimeI18nBoundary from "@/i18n/RuntimeI18nBoundary";
 
-import { Suspense, useState } from "react";
+import { Suspense } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
 import { motion, useReducedMotion } from "motion/react";
 import { UsageStats, RequestLogger, CardSkeleton } from "@/shared/components";
@@ -31,13 +31,23 @@ function UsageContent() {
   const searchParams = useSearchParams();
   const router = useRouter();
   const reduceMotion = useReducedMotion();
-  const [period, setPeriod] = useState("today");
+  const periodFromUrl = searchParams.get("period");
+  const period = PERIODS.some(option => option.value === periodFromUrl) ? periodFromUrl : "today";
+  const setPeriod = (value) => {
+    if (value === period) return;
+    // Keep refresh, bookmarks and back navigation on the same reporting
+    // window. The client owns period fetches; no server navigation is needed.
+    const url = new URL(window.location.href);
+    url.searchParams.set("period", value);
+    window.history.replaceState(null, "", url);
+  };
   const tabFromUrl = searchParams.get("tab");
   const activeTab = tabFromUrl && TABS.some((tab) => tab.value === tabFromUrl) ? tabFromUrl : "overview";
   const handleTabChange = (value) => {
     if (value === activeTab) return;
-    const params = new URLSearchParams(searchParams);
+    const params = new URLSearchParams(window.location.search);
     params.set("tab", value);
+    if (value !== "details") params.delete("requestId");
     router.push(`/dashboard/usage?${params.toString()}`, { scroll: false });
   };
   return (
@@ -48,14 +58,14 @@ function UsageContent() {
           <p className="page-description">Understand your traffic, follow your routes, and keep an eye on consumption.</p>
         </div>
         {activeTab === "overview" && (
-          <div className="usage-period-control inline-grid w-full grid-cols-5 gap-1 rounded-xl border border-border-subtle bg-surface p-1 min-[440px]:w-auto" aria-label="Usage period">
+          <div className="usage-period-control inline-grid w-full grid-cols-5 gap-1 rounded-xl border border-border-subtle bg-surface p-1 min-[440px]:w-auto" role="group" aria-label="Usage period">
             {PERIODS.map((option) => (
               <button key={option.value} type="button" aria-pressed={period === option.value} onClick={() => setPeriod(option.value)} className={`min-h-10 rounded-lg px-2 text-xs font-semibold transition-colors sm:px-4 ${period === option.value ? "bg-primary/10 text-primary" : "text-text-muted hover:bg-surface-2 hover:text-text-main"}`}>{option.label}</button>
             ))}
           </div>
         )}
       </div>
-      <div className="usage-view-tabs flex min-w-0 gap-2 overflow-x-auto border-b border-border-subtle" aria-label="Usage views">
+      <div className="usage-view-tabs flex min-w-0 gap-2 overflow-x-auto border-b border-border-subtle" role="group" aria-label="Usage views">
         {TABS.map((tab) => (
           <button key={tab.value} type="button" aria-pressed={activeTab === tab.value} onClick={() => handleTabChange(tab.value)} className={`relative flex min-h-11 shrink-0 items-center gap-2 px-3 pb-3 text-xs font-semibold transition-colors sm:px-4 sm:text-sm ${activeTab === tab.value ? "text-primary" : "text-text-muted hover:text-text-main"}`}>
             <span aria-hidden="true" className="material-symbols-outlined text-[18px]">{tab.icon}</span>

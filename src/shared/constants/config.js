@@ -20,16 +20,8 @@ export const UPDATER_CONFIG = {
   installCmd: `bun add -g ${NPM_PACKAGE_NAME}`,
   installCmdLatest: `bun add -g ${NPM_PACKAGE_NAME}@latest`,
   shutdownCountdownSec: 3,
-  exitDelayMs: 500,
   statusPort: 20129,
-  statusPollIntervalMs: 1000,
-  statusLogTailLines: 8,
-  installRetries: 3,
-  installRetryDelayMs: 5000,
   lingerAfterDoneMs: 30000,
-  waitForExitMinMs: 5000,
-  waitForExitMaxMs: 20000,
-  waitForExitCheckMs: 500,
   appPort: 20128,
 };
 

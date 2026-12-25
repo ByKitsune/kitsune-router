@@ -41,8 +41,9 @@ export const LEVEL_TO_BUDGET = {
 // Returns budget_tokens for an effort level, or undefined if unknown.
 // 0 means "no thinking"; undefined means "effort not recognized".
 export function effortToBudget(effort) {
-  if (!effort) return undefined;
-  return LEVEL_TO_BUDGET[String(effort).toLowerCase()];
+  if (typeof effort !== "string") return undefined;
+  const level = effort.trim().toLowerCase();
+  return Object.hasOwn(LEVEL_TO_BUDGET, level) ? LEVEL_TO_BUDGET[level] : undefined;
 }
 
 // OpenAI reasoning_effort → Gemini thinkingLevel (gemini-3 enum: minimal|low|medium|high).

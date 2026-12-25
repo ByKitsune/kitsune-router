@@ -1,5 +1,5 @@
 // NanoBanana API — async submit + poll record-info
-import { nowSec, parseMediaError, sizeToAspectRatio, fetchImageProvider, POLL_INTERVAL_MS, POLL_TIMEOUT_MS } from "./_base.js";
+import { nowSec, parseMediaError, readImageProviderJson, sizeToAspectRatio, fetchImageProvider, POLL_INTERVAL_MS, POLL_TIMEOUT_MS } from "./_base.js";
 import { PROVIDER_MEDIA } from "../../providers/index.js";
 import { createAccountTransport } from "../../utils/accountTransport.js";
 
@@ -18,7 +18,7 @@ export default {
   },
   buildBody: (_model, body) => {
     const ratio = sizeToAspectRatio(body.size);
-    const isEdit = !!(body.image || (Array.isArray(body.images) && body.images.length));
+    const isEdit = !!body.images?.length;
     const req = {
       prompt: body.prompt,
       type: isEdit ? "IMAGETOIAMGE" : "TEXTTOIAMGE",
@@ -27,16 +27,12 @@ export default {
       // API requires callBackUrl; we poll instead so a dummy URL is fine.
       callBackUrl: "https://localhost/callback",
     };
-    if (isEdit) {
-      const urls = Array.isArray(body.images) ? body.images.filter(Boolean) : [];
-      if (body.image) urls.push(body.image);
-      req.imageUrls = urls;
-    }
+    if (isEdit) req.imageUrls = body.images;
     return req;
   },
   // Async: parse submit → poll until SUCCESS, return raw poll data
   async parseResponse(response, { headers, clientSignal, observeUsage, transport = createAccountTransport(null, { signal: clientSignal }) }) {
-    const submitData = await response.json();
+    const submitData = await readImageProviderJson(response, clientSignal);
     observeUsage?.(submitData);
     if (submitData.code !== 200) throw new Error(submitData.msg || "NanoBanana submit failed");
     const taskId = submitData.data?.taskId;
@@ -50,7 +46,7 @@ export default {
         const diagnostics = await parseMediaError(r, observeUsage, clientSignal);
         throw Object.assign(new Error(diagnostics.message || `NanoBanana status ${r.status}`), { upstreamStatus: r.status });
       }
-      const s = await r.json();
+      const s = await readImageProviderJson(r, clientSignal);
       observeUsage?.(s);
       observeUsage?.(s.data);
       clientSignal?.throwIfAborted();

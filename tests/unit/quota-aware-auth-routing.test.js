@@ -59,6 +59,25 @@ beforeEach(() => {
   });
 });
 
+describe("operator pauses in account selection", () => {
+  it("skips even a preferred account without probing it and resumes at the exact deadline", async () => {
+    const now = Date.now();
+    const pausedUntil = new Date(now + 2000).toISOString();
+    const first = { id: "paused", provider: "claude", accessToken: "paused-key", isActive: true, priority: 1, pausedUntil };
+    const peer = { ...first, id: "peer", priority: 2, accessToken: "peer-key", pausedUntil: null };
+    mocks.getProviderConnections.mockResolvedValue([first, peer]);
+    mocks.getClaudeUsage.mockResolvedValue({ quotas: { "session (5h)": { remainingPercentage: 90 } } });
+    expect((await getProviderCredentials("claude", null, "m", { preferredConnectionId: first.id })).connectionId).toBe(peer.id);
+    expect(mocks.getClaudeUsage.mock.calls.map(([token]) => token)).toEqual(["peer-key"]);
+    mocks.getProviderConnections.mockResolvedValue([first]);
+    expect(await getProviderCredentials("claude", null, "m")).toMatchObject({ allRateLimited: true, retryAfter: pausedUntil });
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now + 2000);
+    try {
+      expect((await getProviderCredentials("claude", null, "m")).connectionId).toBe(first.id);
+    } finally { clock.mockRestore(); }
+  });
+});
+
 describe("Claude remaining-first routing", () => {
   it.each([
     ["default selector", undefined, null],
@@ -80,7 +99,7 @@ describe("Claude remaining-first routing", () => {
     expect(mocks.updateProviderConnection).toHaveBeenCalledOnce();
     expect(mocks.updateProviderConnection).toHaveBeenCalledWith(restricted.id, expect.objectContaining({
       isActive: false, claudeAccessFailure: "claude_account_on_hold",
-    }), expect.objectContaining({ expected }));
+    }), expect.objectContaining({ expected: expect.objectContaining({ ...expected, signal: expect.any(AbortSignal) }) }));
   });
 
   it("does not disable a replacement Claude account using an earlier transport's denial", async () => {

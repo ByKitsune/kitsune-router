@@ -82,12 +82,15 @@ describe("public Ollama embeddings route", () => {
       for await (const chunk of req) chunks.push(chunk);
       received = { path: req.url, auth: req.headers.authorization, body: JSON.parse(Buffer.concat(chunks).toString()) };
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ object: "list", data: [{ object: "embedding", index: 0, embedding: [0.1, 0.2] }], model: "nomic-embed-text", usage: { prompt_tokens: 2, total_tokens: 2 } }));
+      res.end(JSON.stringify({ object: "list", data: [
+        { object: "embedding", index: 0, embedding: [0.1, 0.2] },
+        { object: "embedding", index: 1, embedding: [0.3, 0.4] },
+      ], model: "nomic-embed-text", usage: { prompt_tokens: 2, total_tokens: 2 } }));
     });
     connect(`${base}/v1`);
     const response = await POST(request({ input: ["one", "two"], dimensions: 512, encoding_format: "float" }));
     expect(response.status).toBe(200);
-    expect((await response.json()).data[0].embedding).toEqual([0.1, 0.2]);
+    expect((await response.json()).data.map(row => row.embedding)).toEqual([[0.1, 0.2], [0.3, 0.4]]);
     expect(received).toEqual({ path: "/v1/embeddings", auth: "Bearer synthetic-key", body: {
       model: "nomic-embed-text", input: ["one", "two"], dimensions: 512, encoding_format: "float",
     } });

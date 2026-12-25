@@ -48,7 +48,6 @@ import {
  */
 function convertClaudeMessagesToKiro(messages, model) {
   const history = [];
-  let currentMessage = null;
 
   let pendingUserContent = [];
   let pendingAssistantContent = [];
@@ -71,7 +70,6 @@ function convertClaudeMessagesToKiro(messages, model) {
         };
       }
       history.push(userMsg);
-      currentMessage = userMsg;
       pendingUserContent = [];
       pendingToolResults = [];
       pendingImages = [];
@@ -108,7 +106,7 @@ function convertClaudeMessagesToKiro(messages, model) {
             }
             pendingToolResults.push({
               toolUseId: block.tool_use_id,
-              status: block.is_error ? "error" : "success",
+              status: block.is_error || block.status === "error" ? "error" : "success",
               content: [{ text: resultContent }],
             });
           }
@@ -127,7 +125,7 @@ function convertClaudeMessagesToKiro(messages, model) {
             toolUses.push({
               toolUseId: block.id,
               name: block.name,
-              input: block.input || {},
+              input: block.input ?? {},
             });
           }
         }
@@ -147,59 +145,12 @@ function convertClaudeMessagesToKiro(messages, model) {
 
   if (currentRole !== null) flushPending();
 
-  // Pop the last user turn as currentMessage (skip trailing assistant turns).
-  for (let i = history.length - 1; i >= 0; i--) {
-    if (history[i].userInputMessage) {
-      currentMessage = history.splice(i, 1)[0];
-      break;
-    }
-  }
-
-  history.forEach((item) => {
-    if (
-      item.userInputMessage?.userInputMessageContext &&
-      Object.keys(item.userInputMessage.userInputMessageContext).length === 0
-    ) {
-      delete item.userInputMessage.userInputMessageContext;
-    }
-    if (item.userInputMessage && !item.userInputMessage.modelId) {
-      item.userInputMessage.modelId = model;
-    }
-  });
-
-  // Merge consecutive user turns (Kiro requires alternating roles).
-  const mergedHistory = [];
-  for (const current of history) {
-    const prev = mergedHistory[mergedHistory.length - 1];
-    if (current.userInputMessage && prev?.userInputMessage) {
-      prev.userInputMessage.content += "\n\n" + current.userInputMessage.content;
-      const prevCtx = prev.userInputMessage.userInputMessageContext;
-      const curCtx = current.userInputMessage.userInputMessageContext;
-      if (curCtx) {
-        if (!prevCtx) {
-          prev.userInputMessage.userInputMessageContext = curCtx;
-        } else {
-          if (curCtx.toolResults?.length > 0) {
-            prevCtx.toolResults = [
-              ...(prevCtx.toolResults || []),
-              ...curCtx.toolResults,
-            ];
-          }
-          if (curCtx.tools?.length > 0) {
-            prevCtx.tools = [...(prevCtx.tools || []), ...curCtx.tools];
-          }
-        }
-      }
-    } else {
-      mergedHistory.push(current);
-    }
-  }
-
-  if (!currentMessage) {
-    currentMessage = { userInputMessage: { content: "", modelId: model } };
-  }
-
-  return { history: mergedHistory, currentMessage };
+  // The final turn can be an assistant prefill. Keep the preceding user
+  // message (and any tool results) in its original position in history.
+  const currentMessage = history.at(-1)?.userInputMessage
+    ? history.pop()
+    : { userInputMessage: { content: kiroEmptyUserContent(false), modelId: model } };
+  return { history, currentMessage };
 }
 
 function extractClaudeSystemText(system) {
@@ -229,7 +180,7 @@ export function claudeToKiroRequest(model, body, stream, credentials) {
   const { upstream: upstreamModel, agentic } = modelIntent;
   const thinkingBody = applyKiroThinkingOverride(body, modelIntent.thinkingOverride);
   const thinkingBudget = resolveKiroThinkingBudget(thinkingBody, credentials?.rawHeaders, modelIntent.model);
-  const additionalModelRequestFields = buildKiroAdditionalModelRequestFieldsForModel(thinkingBody, upstreamModel);
+  const additionalModelRequestFields = buildKiroAdditionalModelRequestFieldsForModel(thinkingBody, upstreamModel, thinkingBudget);
   const usesNativeGptEffort = usesKiroNativeGptEffort(thinkingBody, upstreamModel);
 
   const { specs: toolSpecs, nameMap } = normalizeKiroToolSpecs(tools);
@@ -277,7 +228,7 @@ export function claudeToKiroRequest(model, body, stream, credentials) {
     ephemeral: sessionIdentity.ephemeral,
   });
   const replay = applyKiroSessionReplay({
-    conversationId,
+    conversationId: sessionIdentity.ephemeral ? null : conversationId,
     connectionId: credentials?.connectionId,
     modelId: upstreamModel,
     systemPrompt,

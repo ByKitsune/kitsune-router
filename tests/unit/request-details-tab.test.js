@@ -184,14 +184,21 @@ describe("request details — tab crash-risk cases", () => {
     insert("nz-zero", { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0 });
     insert("nz-missing", {});
     insert("nz-cached", { prompt_tokens: 0, cache_read_input_tokens: 12 });
+    insert("nz-reasoning", { reasoning_tokens: 7 });
+    insert("nz-tool", { tool_use_prompt_token_count: 5 });
     insert("nz-output", { candidatesTokenCount: 3 });
+    insert("nz-total", { total_tokens: " 52 ", token_counts_partial: true });
+    insert("nz-stale", { prompt_tokens: "2e2", input_tokens: 4 });
+    insert("nz-conflict", { total_tokens: 0, totalTokenCount: 99 });
 
     const filtered = await db.getRequestDetails({ provider: "nonzero-probe", nonZero: true });
-    expect(filtered.details.map((d) => d.id).sort()).toEqual(["nz-cached", "nz-output"]);
-    expect(filtered.pagination.totalItems).toBe(2);
+    expect(filtered.details.map((d) => d.id).sort()).toEqual(["nz-cached", "nz-output", "nz-reasoning", "nz-tool", "nz-total"]);
+    expect(filtered.pagination).toMatchObject({ totalItems: 5, beforeTokens: 9 });
+    expect(getTokenCount({ prompt_tokens: "2e2", input_tokens: 99 }, "input")).toBeNull();
+    expect(getTokenCount({ total_tokens: " 52 " }, "total")).toBe(52);
 
     const unfiltered = await db.getRequestDetails({ provider: "nonzero-probe" });
-    expect(unfiltered.pagination.totalItems).toBe(4);
+    expect(unfiltered.pagination.totalItems).toBe(9);
   });
 });
 

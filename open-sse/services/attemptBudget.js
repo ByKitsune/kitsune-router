@@ -1,3 +1,5 @@
+import { getDeclaredUpstreamModelId } from "../providers/identity.js";
+
 // Admission limits only. A response already being generated is never aborted.
 export class AttemptWindowExpired extends Error {
   constructor() {
@@ -31,9 +33,13 @@ export function getAttemptBudget(context, provider, model, ancestors = []) {
   const { providerAttemptBudget, comboAttemptBudget } = context.settings;
   if (!providerAttemptBudget && !comboAttemptBudget) return null;
   const policies = [];
+  let target;
   const add = (map, id, combo) => {
     if (!map || !Object.hasOwn(map, id) || !isRecord(map[id])) return;
-    const key = JSON.stringify([provider, model, combo]);
+    // A registry synonym must not buy a fresh window or another credential
+    // attempt. Match declared aliases only; never guess at custom wire IDs.
+    target ??= getDeclaredUpstreamModelId(provider, model);
+    const key = JSON.stringify([provider, target, combo]);
     const counters = context.attemptCounters ??= new Map();
     if (!counters.has(key)) {
       const { maxAttempts = Infinity, maxWindowMs = Infinity, retry } = map[id];
@@ -51,7 +57,7 @@ export function getAttemptBudget(context, provider, model, ancestors = []) {
   return {
     deferRetry() { deferred = true; },
     expired: (delay = 0) => Date.now() + delay >= deadline,
-    canRetry: status => !deferred && policies.every(({ retry }) => retry !== false && retry?.[status]?.attempts !== 0),
+    canRetry: status => !deferred && Date.now() < deadline && policies.every(({ retry }) => retry !== false && retry?.[status]?.attempts !== 0),
     atLimit: () => policies.some(rule => rule.attempts >= rule.maxAttempts),
     admit() {
       deferred = false;

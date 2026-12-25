@@ -45,6 +45,7 @@ function fixture() {
       if (id === "react/jsx-runtime") return { jsx, jsxs: jsx };
       if (id === "motion/react") return { motion: { div: "motion.div" }, AnimatePresence: "AnimatePresence", useReducedMotion: () => true };
       if (id === "@/shared/hooks/useTheme") return { useTheme: () => ({ isDark: false, toggleTheme: vi.fn() }) };
+      if (id === "@/shared/hooks/useGatewayShutdown.js") return { useGatewayShutdown: () => ({ pending: false }) };
       if (id === "./Modal") return { ConfirmModal: "ConfirmModal" };
       return require(id);
     },

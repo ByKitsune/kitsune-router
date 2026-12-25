@@ -2,11 +2,12 @@
 
 import { useState, useEffect, useMemo } from "react";
 import Image from "next/image";
+import { OPENAI_BLOCK, ROLE } from "open-sse/translator/schema/index.js";
 import { Card } from "@/shared/components";
-import { MEDIA_PROVIDER_KINDS, getProviderAlias, resolveProviderId } from "@/shared/constants/providers";
-import { getModelsByProviderId, getModelKind, filterAdvertisedModels } from "@/shared/constants/models";
+import { AI_PROVIDERS, MEDIA_PROVIDER_KINDS, getProviderAlias, resolveProviderId } from "@/shared/constants/providers";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
-import { Row, KIND_EXAMPLE_CONFIG } from "./exampleShared";
+import { ExampleKeyRow, Row, KIND_EXAMPLE_CONFIG, useExampleModel } from "./exampleShared";
+import { jsonExampleCurl, useExampleRequest } from "../../../exampleRequest";
 
 const CLOUDFLARE_TEST_IMAGE_URL = "https://pub-1fb693cb11cc46b2b2f656f51e015a2c.r2.dev/dog.png";
 const CLOUDFLARE_TEST_MASK_URL = "https://pub-1fb693cb11cc46b2b2f656f51e015a2c.r2.dev/dog-mask.png";
@@ -37,25 +38,28 @@ function normalizeExampleFields(values, model) {
   return normalized;
 }
 
-export function GenericExampleCard({ providerId, kind }) {
+export function GenericExampleCard({ providerId, kind, catalog }) {
   const providerAlias = getProviderAlias(providerId);
   const resolvedId = resolveProviderId(providerAlias);
   const safeProviderAlias = resolvedId === providerId ? providerAlias : providerId;
   const kindConfig = MEDIA_PROVIDER_KINDS.find((k) => k.id === kind);
   const exConfig = KIND_EXAMPLE_CONFIG[kind];
   const safeExConfig = exConfig || {};
+  const webField = kind === "webSearch" ? "search_type" : kind === "webFetch" ? "format" : null;
+  const webOptions = webField && ((kind === "webSearch"
+    ? AI_PROVIDERS[providerId]?.searchConfig?.searchTypes
+    : AI_PROVIDERS[providerId]?.fetchConfig?.formats) ??
+    exConfig.extraFields.find(field => field.key === webField).options);
 
-  // Get models for this kind (e.g., type="image")
-  const kindModels = filterAdvertisedModels(providerId, getModelsByProviderId(providerId))
-    .filter((m) => getModelKind(m) === kind);
+  const kindModels = catalog?.rows || [];
   // Kinds that need a model identifier in the request (image/video/music)
   const KIND_NEEDS_MODEL = new Set(["image", "video", "music", "imageToText"]);
   const needsModel = KIND_NEEDS_MODEL.has(kind);
-  const allowManualModel = needsModel && kindModels.length === 0;
-  const [selectedModel, setSelectedModel] = useState(kindModels[0]?.id ?? "");
+  const allowManualModel = needsModel && kind !== "imageToText" && kindModels.length === 0;
+  const { selectedModel, setSelectedModel, modelFull: modelRoute } = useExampleModel(catalog, allowManualModel);
   const selectedModelObj = kindModels.find((m) => m.id === selectedModel);
-  const supportsEdit = !!selectedModelObj?.capabilities?.includes("edit");
-  const supportsMask = !!selectedModelObj?.capabilities?.includes("mask");
+  const supportsEdit = Array.isArray(selectedModelObj?.capabilities) && selectedModelObj.capabilities.includes("edit");
+  const supportsMask = Array.isArray(selectedModelObj?.capabilities) && selectedModelObj.capabilities.includes("mask");
 
   const [input, setInput] = useState(safeExConfig.defaultInput || "");
   const [refImage, setRefImage] = useState("");
@@ -63,7 +67,7 @@ export function GenericExampleCard({ providerId, kind }) {
   const [extraValues, setExtraValues] = useState(() =>
     (safeExConfig.extraFields || []).reduce((acc, f) => { acc[f.key] = f.default ?? ""; return acc; }, {})
   );
-  const [apiKey, setApiKey] = useState("");
+  const runExample = useExampleRequest();
   const [useTunnel, setUseTunnel] = useState(false);
   const [localEndpoint, setLocalEndpoint] = useState("");
   const [tunnelEndpoint, setTunnelEndpoint] = useState("");
@@ -85,10 +89,6 @@ export function GenericExampleCard({ providerId, kind }) {
     (async () => {
       if (!cancelled) setLocalEndpoint(nextEndpoint);
     })();
-    fetch("/api/keys")
-      .then((r) => r.json())
-      .then((d) => { setApiKey((d.keys || []).find((k) => k.isActive !== false)?.key || ""); })
-      .catch(() => {});
     fetch("/api/tunnel/status")
       .then((r) => r.json())
       .then((d) => { if (d.publicUrl) setTunnelEndpoint(d.publicUrl); })
@@ -97,7 +97,8 @@ export function GenericExampleCard({ providerId, kind }) {
     fetch("/api/providers/client")
       .then((r) => r.json())
       .then((d) => {
-        const conns = (d.connections || []).filter((c) => c.provider === providerId && c.isActive !== false);
+        const conns = (d.connections || []).filter((c) => c.provider === providerId && c.isActive !== false
+          && typeof c.id === "string" && c.id.trim() && !/\p{Cc}/u.test(c.id));
         setConnections(conns);
       })
       .catch(() => {});
@@ -106,6 +107,10 @@ export function GenericExampleCard({ providerId, kind }) {
 
   const { effectiveExtraValues, extraBodyFromFields } = useMemo(() => {
     const effectiveExtraValues = normalizeExampleFields(extraValues, selectedModelObj);
+    // Never show or send a stale format/type after switching providers.
+    if (webOptions?.length && !webOptions.includes(effectiveExtraValues[webField])) {
+      effectiveExtraValues[webField] = webOptions[0];
+    }
     const extraBodyFromFields = Object.entries(effectiveExtraValues).reduce((acc, [k, v]) => {
       if (kindModels.length > 0 && !(Array.isArray(selectedModelObj?.params) && selectedModelObj.params.includes(k))) return acc;
       if (v === "" || v === null || v === undefined) return acc;
@@ -114,7 +119,7 @@ export function GenericExampleCard({ providerId, kind }) {
       return acc;
     }, {});
     return { effectiveExtraValues, extraBodyFromFields };
-  }, [extraValues, selectedModelObj, kindModels.length]);
+  }, [extraValues, selectedModelObj, kindModels.length, webField, webOptions]);
 
   // Safe to early-return now that all hooks are declared
   if (!kindConfig || !exConfig) return null;
@@ -122,9 +127,7 @@ export function GenericExampleCard({ providerId, kind }) {
   const endpoint = useTunnel ? tunnelEndpoint : localEndpoint;
   const apiPath = kindConfig.endpoint.path;
   // webSearch/webFetch: use safeProviderAlias only. Other kinds: append model when present.
-  const modelFull = !needsModel
-    ? safeProviderAlias
-    : (selectedModel ? `${safeProviderAlias}/${selectedModel}` : (allowManualModel ? "" : safeProviderAlias));
+  const modelFull = needsModel ? modelRoute : safeProviderAlias;
   const imageEditDefaults = getImageEditDefaults(providerId, selectedModel);
   const effectiveRefImage = refImage.trim() || imageEditDefaults.image || "";
   const effectiveMaskImage = maskImage.trim() || imageEditDefaults.mask_image || "";
@@ -132,10 +135,16 @@ export function GenericExampleCard({ providerId, kind }) {
   const maskImagePreviewSrc = toImagePreviewSrc(effectiveMaskImage);
 
   // Include only the controls supported by the selected model.
-  const requestBody = {
+  const requestBody = kind === "imageToText" ? {
+    model: modelFull,
+    stream: false,
+    messages: [{ role: ROLE.USER, content: [
+      { type: OPENAI_BLOCK.TEXT, text: exConfig.prompt },
+      { type: OPENAI_BLOCK.IMAGE_URL, image_url: { url: input.trim() } },
+    ] }],
+  } : {
     model: modelFull,
     [exConfig.bodyKey]: input,
-    ...exConfig.extraBody,
     ...extraBodyFromFields,
     ...(supportsEdit && effectiveRefImage ? { image: effectiveRefImage } : {}),
     ...(supportsMask && effectiveMaskImage ? { mask_image: effectiveMaskImage } : {}),
@@ -145,10 +154,9 @@ export function GenericExampleCard({ providerId, kind }) {
   const wantBinary = kind === "image" && imageOutputFormat === "binary";
   const useStreaming = kind === "image" && providerId === "codex" && !wantBinary;
   const apiPathWithQuery = `${apiPath}${wantBinary ? "?response_format=binary" : ""}`;
-  const headersPreview = `-H "Content-Type: application/json" \\\n  -H "Authorization: Bearer ${apiKey || "YOUR_KEY"}"${pinnedConnectionId ? ` \\\n  -H "x-connection-id: ${pinnedConnectionId}"` : ""}${useStreaming ? ` \\\n  -H "Accept: text/event-stream"` : ""}`;
-  const curlSnippet = `curl -X ${kindConfig.endpoint.method} ${endpoint}${apiPathWithQuery} \\
-  ${headersPreview.replace(/\\\n  /g, "\\\n  ")} \\
-  -d '${JSON.stringify(requestBody)}'${wantBinary ? " \\\n  --output image.png" : ""}`;
+  const curlSnippet = jsonExampleCurl(`${endpoint}${apiPathWithQuery}`, requestBody, {
+    connectionId: pinnedConnectionId, stream: useStreaming, output: wantBinary ? "image.png" : null,
+  });
 
   const handleRun = async () => {
     if (!input.trim() || !modelFull) return;
@@ -161,15 +169,9 @@ export function GenericExampleCard({ providerId, kind }) {
     const start = Date.now();
     try {
       const headers = { "Content-Type": "application/json" };
-      if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
       if (pinnedConnectionId) headers["x-connection-id"] = pinnedConnectionId;
       if (useStreaming) headers["Accept"] = "text/event-stream";
-      const body = { ...requestBody, model: modelFull };
-      const res = await fetch(`/api${apiPathWithQuery}`, {
-        method: kindConfig.endpoint.method,
-        headers,
-        body: JSON.stringify(body),
-      });
+      const res = await runExample(`/api${apiPathWithQuery}`, { headers, body: JSON.stringify(requestBody) });
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
         setError(data?.error?.message || data?.error || `HTTP ${res.status}`);
@@ -251,11 +253,12 @@ export function GenericExampleCard({ providerId, kind }) {
         {/* Model selector — dropdown if presets exist, else manual input for media kinds */}
         {kindModels.length > 0 ? (
           <Row label="Model">
-            <select
+            <select aria-label="Model"
               value={selectedModel}
               onChange={(e) => setSelectedModel(e.target.value)}
               className="w-full px-3 py-1.5 text-sm border border-border rounded-lg bg-background focus:outline-none focus:border-primary"
             >
+              {!selectedModel && <option value="" disabled>Select Model</option>}
               {kindModels.map((m) => (
                 <option key={m.id} value={m.id}>{m.name || m.id}</option>
               ))}
@@ -263,14 +266,14 @@ export function GenericExampleCard({ providerId, kind }) {
           </Row>
         ) : allowManualModel ? (
           <Row label="Model">
-            <input
+            <input aria-label="Model"
               value={selectedModel}
               onChange={(e) => setSelectedModel(e.target.value)}
               placeholder="Enter model id (provider-specific)"
               className="w-full px-3 py-1.5 text-sm border border-border rounded-lg bg-background focus:outline-none focus:border-primary font-mono"
             />
           </Row>
-        ) : null}
+        ) : needsModel ? <p role="status" className="text-sm text-text-muted">No models found</p> : null}
 
         {/* Endpoint */}
         <Row label="Endpoint">
@@ -293,17 +296,12 @@ export function GenericExampleCard({ providerId, kind }) {
           </div>
         </Row>
 
-        {/* API Key */}
-        <Row label="API Key">
-          <span className="px-3 py-1.5 text-sm font-mono text-text-main bg-sidebar rounded-lg truncate block">
-            {apiKey ? `${apiKey.slice(0, 8)}${"\u2022".repeat(Math.min(20, Math.max(0, apiKey.length - 8)))}` : <span className="text-text-muted italic">No key configured</span>}
-          </span>
-        </Row>
+        <ExampleKeyRow />
 
         {/* Connection picker - only show when 2+ connections (or any with email) */}
         {connections.length > 0 && (
           <Row label="Connection">
-            <select
+            <select aria-label="Connection"
               value={pinnedConnectionId}
               onChange={(e) => setPinnedConnectionId(e.target.value)}
               className="w-full px-3 py-1.5 text-sm border border-border rounded-lg bg-background focus:outline-none focus:border-primary"
@@ -427,7 +425,7 @@ export function GenericExampleCard({ providerId, kind }) {
                 onChange={(e) => setExtraValues((s) => ({ ...s, [f.key]: e.target.value }))}
                 className="w-full px-3 py-1.5 text-sm border border-border rounded-lg bg-background focus:outline-none focus:border-primary"
               >
-                {(f.options || []).filter(opt => !Array.isArray(selectedModelObj?.paramOptions?.[f.key]) || selectedModelObj.paramOptions[f.key].includes(opt)).map((opt) => (
+                {(f.key === webField && webOptions?.length ? webOptions : f.options || []).filter(opt => !Array.isArray(selectedModelObj?.paramOptions?.[f.key]) || selectedModelObj.paramOptions[f.key].includes(opt)).map((opt) => (
                   <option key={opt} value={opt}>{opt === "" ? "(default)" : opt}</option>
                 ))}
               </select>
@@ -475,7 +473,7 @@ export function GenericExampleCard({ providerId, kind }) {
                 onClick={() => copyCurl(curlSnippet)}
                 className="inline-flex items-center gap-1 text-xs text-text-muted hover:text-primary transition-colors"
               >
-                <span className="material-symbols-outlined text-[14px]">{copiedCurl ? "check" : "content_copy"}</span>
+                <span aria-hidden="true" className="material-symbols-outlined text-[14px]">{copiedCurl ? "check" : "content_copy"}</span>
                 {copiedCurl ? "Copied" : "Copy"}
               </button>
             <button
@@ -483,7 +481,7 @@ export function GenericExampleCard({ providerId, kind }) {
               disabled={running || !input.trim() || !modelFull}
               className="flex w-full sm:w-auto items-center justify-center gap-1.5 px-3 py-1 rounded-lg bg-primary text-white text-xs font-medium hover:bg-primary/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
             >
-                <span className="material-symbols-outlined text-[14px]" style={running ? { animation: "spin 1s linear infinite" } : undefined}>
+                <span aria-hidden="true" className="material-symbols-outlined text-[14px]" style={running ? { animation: "spin 1s linear infinite" } : undefined}>
                   play_arrow
                 </span>
                 {running ? "Running..." : "Run"}
@@ -535,7 +533,7 @@ export function GenericExampleCard({ providerId, kind }) {
                 onClick={() => copyRes(resultJson)}
                 className="inline-flex items-center gap-1 text-xs text-text-muted hover:text-primary transition-colors"
               >
-                <span className="material-symbols-outlined text-[14px]">{copiedRes ? "check" : "content_copy"}</span>
+                <span aria-hidden="true" className="material-symbols-outlined text-[14px]">{copiedRes ? "check" : "content_copy"}</span>
                 {copiedRes ? "Copied" : "Copy"}
               </button>
             )}

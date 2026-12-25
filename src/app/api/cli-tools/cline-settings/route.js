@@ -1,135 +1,124 @@
-"use server";
-
 import { NextResponse } from "next/server";
-import { exec } from "child_process";
-import { promisify } from "util";
-import fs from "fs/promises";
-import path from "path";
-import os from "os";
+import os from "node:os";
+import path from "node:path";
+import { CliConfigError, configError, hasCliBinary, readConfigFile, serializeConfig, writeConfigFiles } from "@/lib/cliTools/configFiles.js";
+import { checkEditorAuth, editorCredential, ownedEditorEndpoint, readEditorSelection, savedEditorUrl, validEditorModel } from "@/lib/cliTools/editorSettings.js";
+import { usableKey } from "@/lib/cliTools/gatewayKey.js";
+import { editJsonConfig, parseJsonConfig } from "@/lib/cliTools/jsonConfig.js";
 
-const execAsync = promisify(exec);
-
-const getDataDir = () => path.join(os.homedir(), ".cline", "data");
-const getGlobalStatePath = () => path.join(getDataDir(), "globalState.json");
-const getSecretsPath = () => path.join(getDataDir(), "secrets.json");
-
-const checkInstalled = async () => {
-  try {
-    const isWindows = os.platform() === "win32";
-    const command = isWindows ? "where cline" : "which cline";
-    const env = isWindows
-      ? { ...process.env, PATH: `${process.env.APPDATA}\\npm;${process.env.PATH}` }
-      : process.env;
-    await execAsync(command, { windowsHide: true, env });
-    return true;
-  } catch {
-    try {
-      await fs.access(getGlobalStatePath());
-      return true;
-    } catch {
-      return false;
+// Cline reads the base and key from separate files. Serialize the pair, and
+// parse both documents before publishing any part of a change.
+function withProfile(callback) {
+  const dir = path.join(os.homedir(), ".cline", "data");
+  const file = path.join(dir, "globalState.json");
+  return serializeConfig(file, async () => {
+    const [globalFile, secretFile] = await Promise.all([readConfigFile(file), readConfigFile(path.join(dir, "secrets.json"))]);
+    const globalDoc = parseJsonConfig(globalFile);
+    const secretDoc = parseJsonConfig(secretFile);
+    const state = globalDoc.config ?? {};
+    const secrets = secretDoc.config ?? {};
+    if ([state.actModeApiProvider, state.planModeApiProvider, state.openAiBaseUrl, state.openAiModelId,
+      state.planModeOpenAiModelId, secrets.openAiApiKey].some(value => value != null && typeof value !== "string")) {
+      throw new CliConfigError("Invalid Cline OpenAI settings; refusing to overwrite them.", 409);
     }
-  }
-};
-
-const readJson = async (filePath) => {
-  try {
-    const content = await fs.readFile(filePath, "utf-8");
-    // Tolerate JSONC (trailing commas) and treat unparseable files as "no config"
-    // rather than throwing a 500 that the UI misreads as "tool not installed".
-    const stripped = content.replace(/,(\s*[}\]])/g, "$1");
-    return JSON.parse(stripped);
-  } catch (error) {
-    return null;
-  }
-};
-
-const hasKitsuneRouterConfig = (globalState) => {
-  if (!globalState) return false;
-  const isOpenAi =
-    globalState.actModeApiProvider === "openai" || globalState.planModeApiProvider === "openai";
-  const baseUrl = globalState.openAiBaseUrl || "";
-  return isOpenAi && (baseUrl.includes("localhost") || baseUrl.includes("127.0.0.1") || baseUrl.includes("kitsunerouter"));
-};
+    checkEditorAuth(secrets.openAiApiKey, state.openAiHeaders);
+    if (state.openAiCustomHeaders) checkEditorAuth(null, state.openAiCustomHeaders);
+    if (state.openAiApiKey) throw new CliConfigError("Cline has an additional OpenAI key in globalState.json. Resolve it before editing.", 409);
+    const customHeaders = [state.openAiHeaders, state.openAiCustomHeaders].some(headers => headers && Object.keys(headers).length);
+    const base = savedEditorUrl(state.openAiBaseUrl);
+    const currentUrl = base && `${base}/v1`;
+    const active = state.actModeApiProvider === "openai" || state.planModeApiProvider === "openai";
+    const owned = ownedEditorEndpoint(state, currentUrl) && active;
+    const installed = globalDoc.config !== null || secretDoc.config !== null;
+    const save = (nextState, nextSecrets, reset = false) => {
+      const settings = [globalFile, editJsonConfig(globalDoc, nextState)];
+      const credentials = [secretFile, reset && !secretDoc.config ? undefined : editJsonConfig(secretDoc, nextSecrets)];
+      // Reset removes the credential before detaching the configured URL.
+      return writeConfigFiles(reset ? [credentials, settings] : [settings, credentials]);
+    };
+    return callback({ state, secrets, currentUrl, active, owned, installed, customHeaders, save });
+  });
+}
 
 export async function GET() {
   try {
-    const installed = await checkInstalled();
-    if (!installed) {
-      return NextResponse.json({ installed: false, settings: null, message: "Cline CLI is not installed" });
-    }
-    const globalState = await readJson(getGlobalStatePath());
-    return NextResponse.json({
-      installed: true,
-      settings: {
-        actModeApiProvider: globalState?.actModeApiProvider,
-        planModeApiProvider: globalState?.planModeApiProvider,
-        openAiBaseUrl: globalState?.openAiBaseUrl,
-        openAiModelId: globalState?.openAiModelId,
-      },
-      hasKitsuneRouter: hasKitsuneRouterConfig(globalState),
-      globalStatePath: getGlobalStatePath(),
+    const status = await withProfile(({ state, secrets, currentUrl, owned, installed }) => {
+      const model = state.planModeApiProvider === "openai" && state.actModeApiProvider !== "openai"
+        ? state.planModeOpenAiModelId : state.openAiModelId;
+      const currentModel = validEditorModel(model) ? model : null;
+      const hasSavedCredential = Boolean(currentUrl && usableKey(secrets.openAiApiKey));
+      return {
+        installed: installed || hasCliBinary("cline"), currentUrl, currentModel, hasSavedCredential,
+        hasKitsuneRouter: Boolean(owned && currentModel && hasSavedCredential), canReset: owned,
+      };
     });
+    return NextResponse.json(status, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
-    console.log("Error checking cline settings:", error);
-    return NextResponse.json({ error: "Failed to check cline settings" }, { status: 500 });
+    return configError(error, "Failed to check Cline settings");
   }
 }
 
+const available = (provider, active) => provider === "openai" || (!active && (!provider || provider === "cline"));
+
 export async function POST(request) {
   try {
-    const { baseUrl, apiKey, model } = await request.json();
-    if (!baseUrl || !apiKey || !model) {
-      return NextResponse.json({ error: "baseUrl, apiKey and model are required" }, { status: 400 });
-    }
-
-    await fs.mkdir(getDataDir(), { recursive: true });
-
-    // Cline expects base WITHOUT /v1
-    const normalizedBaseUrl = baseUrl.endsWith("/v1") ? baseUrl.slice(0, -3) : baseUrl;
-
-    const globalState = (await readJson(getGlobalStatePath())) || {};
-    globalState.actModeApiProvider = "openai";
-    globalState.planModeApiProvider = "openai";
-    globalState.openAiBaseUrl = normalizedBaseUrl;
-    globalState.openAiModelId = model;
-    globalState.planModeOpenAiModelId = model;
-    await fs.writeFile(getGlobalStatePath(), JSON.stringify(globalState, null, 2));
-
-    const secrets = (await readJson(getSecretsPath())) || {};
-    secrets.openAiApiKey = apiKey;
-    await fs.writeFile(getSecretsPath(), JSON.stringify(secrets, null, 2));
-
-    return NextResponse.json({ success: true, message: "Cline settings applied successfully!", globalStatePath: getGlobalStatePath() });
+    const selection = await readEditorSelection(request);
+    await withProfile(async ({ state, secrets, currentUrl, active, customHeaders, save }) => {
+      // Changing the URL and key via separate renames would briefly expose one
+      // destination's key to the other, even with rollback on I/O failure.
+      if ((state.openAiBaseUrl && currentUrl !== selection.endpoint)
+        || (!currentUrl && (usableKey(secrets.openAiApiKey) || customHeaders))) {
+        throw new CliConfigError("Cline already has OpenAI credentials or settings for another endpoint. Stop Cline and reset that profile before switching.", 409);
+      }
+      const act = available(state.actModeApiProvider, active);
+      const plan = available(state.planModeApiProvider, active);
+      if (!act && !plan) throw new CliConfigError("Cline uses other providers in both modes. Select OpenAI in a mode first.", 409);
+      const apiKey = await editorCredential(selection, currentUrl, secrets.openAiApiKey);
+      const [model] = selection.models;
+      const next = { ...state, openAiBaseUrl: selection.endpoint.slice(0, -3) };
+      if (selection.key) next.kitsuneRouterEndpoint = selection.endpoint;
+      if (act) {
+        next.actModeApiProvider = "openai";
+        next.openAiModelId = model;
+      }
+      if (plan) {
+        next.planModeApiProvider = "openai";
+        if (!act || !state.planModeOpenAiModelId || state.planModeOpenAiModelId === state.openAiModelId) {
+          next.planModeOpenAiModelId = model;
+        }
+      }
+      await save(next, { ...secrets, openAiApiKey: apiKey });
+    });
+    return NextResponse.json({ success: true, message: "Cline settings applied." });
   } catch (error) {
-    console.log("Error updating cline settings:", error);
-    return NextResponse.json({ error: "Failed to update cline settings" }, { status: 500 });
+    return configError(error, "Failed to update Cline settings");
   }
 }
 
 export async function DELETE() {
   try {
-    const globalState = await readJson(getGlobalStatePath());
-    if (!globalState) {
-      return NextResponse.json({ success: true, message: "No settings file to reset" });
-    }
-
-    if (globalState.actModeApiProvider === "openai") {
-      delete globalState.openAiBaseUrl;
-      delete globalState.openAiModelId;
-      delete globalState.planModeOpenAiModelId;
-      globalState.actModeApiProvider = "cline";
-      globalState.planModeApiProvider = "cline";
-    }
-    await fs.writeFile(getGlobalStatePath(), JSON.stringify(globalState, null, 2));
-
-    const secrets = (await readJson(getSecretsPath())) || {};
-    delete secrets.openAiApiKey;
-    await fs.writeFile(getSecretsPath(), JSON.stringify(secrets, null, 2));
-
-    return NextResponse.json({ success: true, message: "Kitsune Router settings removed from Cline" });
+    await withProfile(async ({ state, secrets, owned, customHeaders, save }) => {
+      if (!owned) return;
+      if (customHeaders) {
+        throw new CliConfigError("Cline has additional OpenAI authentication settings. Remove them before resetting the endpoint.", 409);
+      }
+      const next = { ...state };
+      delete next.openAiBaseUrl;
+      delete next.kitsuneRouterEndpoint;
+      if (state.actModeApiProvider === "openai") {
+        next.actModeApiProvider = "cline";
+        delete next.openAiModelId;
+      }
+      if (state.planModeApiProvider === "openai") {
+        next.planModeApiProvider = "cline";
+        delete next.planModeOpenAiModelId;
+      }
+      const nextSecrets = { ...secrets };
+      delete nextSecrets.openAiApiKey;
+      await save(next, nextSecrets, true);
+    });
+    return NextResponse.json({ success: true, message: "Kitsune Router settings removed from Cline." });
   } catch (error) {
-    console.log("Error resetting cline settings:", error);
-    return NextResponse.json({ error: "Failed to reset cline settings" }, { status: 500 });
+    return configError(error, "Failed to reset Cline settings");
   }
 }

@@ -1,4 +1,5 @@
 import { withGatewayChatModels } from "../models/gatewayChatModels.js";
+import { WEB_FETCH_FORMATS } from "../../config/webFetchFormats.js";
 
 export default {
   id: "ollama",
@@ -65,7 +66,7 @@ export default {
     method: "POST",
     authType: "apikey",
     authHeader: "bearer",
-    formats: ["markdown"],
+    formats: [...WEB_FETCH_FORMATS.ollama],
     maxCharacters: 200000,
     timeoutMs: 30000,
   },

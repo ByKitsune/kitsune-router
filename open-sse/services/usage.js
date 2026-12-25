@@ -4,6 +4,7 @@
 
 import { getGitHubUsage } from "./usage/github.js";
 import { getGeminiUsage, getAntigravityUsage } from "./usage/google.js";
+import { googleField } from "./googleEligibility.js";
 import { getClaudeUsage } from "./usage/claude.js";
 import { getCodexUsage } from "./usage/codex.js";
 
@@ -35,11 +36,11 @@ import {
  */
 // provider → usage handler (ctx carries every arg each handler needs)
 const USAGE_HANDLERS = {
-  github: (c) => getGitHubUsage(c.accessToken, c.providerSpecificData, c.proxyOptions),
-  "gemini-cli": (c) => getGeminiUsage(c.accessToken, c.providerDataWithProjectId, c.proxyOptions),
-  antigravity: (c) => getAntigravityUsage(c.accessToken, c.providerSpecificData, c.proxyOptions),
-  claude: (c) => getClaudeUsage(c.accessToken, c.proxyOptions, { force: c.force }),
-  codex: (c) => getCodexUsage(c.accessToken, c.proxyOptions),
+  github: (c) => getGitHubUsage(c.accessToken, c.providerSpecificData, c.proxyOptions, c.signal),
+  "gemini-cli": (c) => getGeminiUsage(c.accessToken, c.providerSpecificData, c.proxyOptions, c),
+  antigravity: (c) => getAntigravityUsage(c.accessToken, c.providerSpecificData, c.proxyOptions, c),
+  claude: (c) => getClaudeUsage(c.accessToken, c.proxyOptions, { force: c.force, signal: c.signal }),
+  codex: (c) => getCodexUsage(c.accessToken, c.proxyOptions, { force: c.force, signal: c.signal, providerSpecificData: c.providerSpecificData, dashboard: true }),
   kiro: (c) => getKiroUsage(c.accessToken, c.providerSpecificData, c.proxyOptions),
   qoder: async (c) => {
     // PAT (pt-...) connections must be exchanged to a job token before the
@@ -48,14 +49,14 @@ const USAGE_HANDLERS = {
     return getQoderUsage(resolved?.accessToken || c.accessToken, c.proxyOptions);
   },
   iflow: (c) => getIflowUsage(c.accessToken),
-  ollama: (c) => getOllamaUsage(c.apiKey, c.providerSpecificData, c.proxyOptions),
+  ollama: (c) => getOllamaUsage(c.apiKey, c.providerSpecificData, c.proxyOptions, { includeActivity: true }),
   glm: (c) => getGlmUsage(c.apiKey, c.provider, c.proxyOptions),
   "glm-cn": (c) => getGlmUsage(c.apiKey, c.provider, c.proxyOptions),
   minimax: (c) => getMiniMaxUsage(c.apiKey, c.provider, c.proxyOptions),
   "minimax-cn": (c) => getMiniMaxUsage(c.apiKey, c.provider, c.proxyOptions),
   "vercel-ai-gateway": (c) => getVercelAiGatewayUsage(c.apiKey, c.proxyOptions),
-  "codebuddy-cn": (c) => getCodeBuddyCnUsage(c.accessToken, c.apiKey, c.providerSpecificData, c.proxyOptions),
-  "codebuddy-intl": (c) => getCodeBuddyIntlUsage(c.accessToken, c.apiKey, c.providerSpecificData, c.proxyOptions),
+  "codebuddy-cn": (c) => getCodeBuddyCnUsage(c.accessToken, c.apiKey, c.providerSpecificData, c.proxyOptions, c),
+  "codebuddy-intl": (c) => getCodeBuddyIntlUsage(c.accessToken, c.apiKey, c.providerSpecificData, c.proxyOptions, c),
   "grok-cli": (c) => getGrokCliUsage(c.accessToken, c.providerSpecificData, c.proxyOptions),
   kimi: (c) => getKimiUsage(c.accessToken, c.apiKey, c.proxyOptions, c.providerSpecificData),
   openrouter: (c) => getOpenRouterUsage(c.apiKey, c.proxyOptions),
@@ -65,12 +66,7 @@ const USAGE_HANDLERS = {
 };
 
 export async function getUsageForProvider(connection, proxyOptions = null, options = {}) {
-  const { provider, accessToken, apiKey, providerSpecificData, projectId } = connection;
-  const providerDataWithProjectId = {
-    ...(providerSpecificData || {}),
-    ...(projectId ? { projectId } : {}),
-  };
-
+  const { provider, accessToken, apiKey, providerSpecificData } = connection;
   const handler = USAGE_HANDLERS[provider];
   if (!handler) return { message: `Usage API not implemented for ${provider}` };
   return await handler({
@@ -78,8 +74,10 @@ export async function getUsageForProvider(connection, proxyOptions = null, optio
     accessToken,
     apiKey,
     providerSpecificData,
-    providerDataWithProjectId,
+    projectId: googleField(connection, "projectId", "project_id"),
     proxyOptions,
+    connectionId: connection.id,
+    signal: options.signal,
     force: options.force === true,
   });
 }

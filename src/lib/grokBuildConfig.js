@@ -1,247 +1,131 @@
+import { CliConfigError } from "./cliTools/configFiles.js";
+import { editTerminalToml, parseTerminalToml, requireTables } from "./cliTools/terminalToml.js";
+import { normalizeProviderNodeBaseUrl } from "open-sse/utils/providerNodeUrl.js";
+
 export const GROK_MAIN_MODEL_SLOT = "kitsunerouter";
 export const GROK_BUILTIN_DEFAULT = "grok-build";
 export const GROK_SUBAGENT_TYPES = ["general-purpose", "explore", "plan"];
 
 const UNSET_SENTINEL = "__kitsunerouter_unset__";
-const MODELS_SECTION = "models";
-const SUBAGENT_MODELS_SECTION = "subagents.models";
+const DESCRIPTION = "Routed via Kitsune Router gateway";
+const ordinaryFields = new Set(["model", "base_url", "name", "description", "api_backend", "api_key", "context_window"]);
+const invalid = () => new CliConfigError("Invalid Grok Build model settings. Check config.toml before trying again.", 409);
 
-const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-const tomlString = (value) => JSON.stringify(String(value));
-
-const sectionRegExp = (section) =>
-  new RegExp(
-    `^\\[${escapeRegExp(section)}\\][ \\t]*\\r?\\n((?:(?!\\[)[^\\r\\n]*\\r?\\n?)*)`,
-    "m",
-  );
-
-const modelSlot = (type) => `${GROK_MAIN_MODEL_SLOT}-${type}`;
-
-const previousDefaultRegExp = /^# kitsunerouter-prev-default = "([^"]*)"[ \t]*\r?\n?/m;
-const previousSubagentRegExp = (type) =>
-  new RegExp(
-    `^# kitsunerouter-prev-subagent-${escapeRegExp(type)} = "([^"]*)"[ \\t]*\\r?\\n?`,
-    "m",
-  );
-
-function getSectionField(toml, section, key) {
-  const match = toml.match(sectionRegExp(section));
-  if (!match) return null;
-  const field = match[1].match(
-    new RegExp(`^[ \\t]*${escapeRegExp(key)}[ \\t]*=[ \\t]*"([^"]*)"`, "m"),
-  );
-  return field ? field[1] : null;
+export function getGrokSubagentSlot(type) {
+  return GROK_SUBAGENT_TYPES.includes(type) ? `${GROK_MAIN_MODEL_SLOT}-${type}` : null;
 }
 
-function getSectionNumber(toml, section, key) {
-  const match = toml.match(sectionRegExp(section));
-  if (!match) return null;
-  const field = match[1].match(
-    new RegExp(`^[ \\t]*${escapeRegExp(key)}[ \\t]*=[ \\t]*([0-9]+(?:\\.[0-9]+)?)`, "m"),
-  );
-  if (!field) return null;
-  const value = Number(field[1]);
-  return Number.isFinite(value) ? value : null;
-}
-
-function setSectionField(toml, section, key, value) {
-  const match = toml.match(sectionRegExp(section));
-  const line = `${key} = ${tomlString(value)}`;
-  if (!match) {
-    const prefix = toml.length > 0 && !toml.endsWith("\n") ? `${toml}\n` : toml;
-    return `${prefix}\n[${section}]\n${line}\n`;
+export function readGrokBuildToml(toml) {
+  const config = parseTerminalToml(toml);
+  requireTables(config.models, config.model, config.subagents, config.subagents?.models);
+  for (const type of [null, ...GROK_SUBAGENT_TYPES]) {
+    const mapping = type ? config.subagents?.models?.[type] : config.models?.default;
+    if (mapping !== undefined && typeof mapping !== "string") throw invalid();
+    const slot = config.model?.[type ? getGrokSubagentSlot(type) : GROK_MAIN_MODEL_SLOT];
+    requireTables(slot);
+    if (!slot) continue;
+    for (const key of ordinaryFields) {
+      if (slot[key] === undefined) continue;
+      if (key === "context_window" ? !Number.isSafeInteger(slot[key]) || slot[key] <= 0 : typeof slot[key] !== "string") throw invalid();
+    }
   }
-
-  const body = match[1] || "";
-  const fieldRegExp = new RegExp(
-    `^[ \\t]*${escapeRegExp(key)}[ \\t]*=[ \\t]*"[^"]*"`,
-    "m",
-  );
-  const nextBody = fieldRegExp.test(body)
-    ? body.replace(fieldRegExp, line)
-    : `${line}\n${body}`;
-  return toml.replace(match[0], `[${section}]\n${nextBody}`);
-}
-
-function deleteSectionField(toml, section, key) {
-  const match = toml.match(sectionRegExp(section));
-  if (!match) return toml;
-  const fieldRegExp = new RegExp(
-    `^[ \\t]*${escapeRegExp(key)}[ \\t]*=[^\\r\\n]*\\r?\\n?`,
-    "m",
-  );
-  const nextBody = (match[1] || "").replace(fieldRegExp, "");
-  if (!nextBody.trim()) return toml.replace(match[0], "").replace(/\n{3,}/g, "\n\n");
-  return toml.replace(match[0], `[${section}]\n${nextBody}`);
-}
-
-function parseModelSection(toml, slot) {
-  const match = toml.match(sectionRegExp(`model.${slot}`));
-  if (!match) return null;
-  const body = match[1] || "";
-  const contextWindow = getSectionNumber(toml, `model.${slot}`, "context_window");
-  return {
-    model: getSectionField(toml, `model.${slot}`, "model"),
-    base_url: getSectionField(toml, `model.${slot}`, "base_url"),
-    name: getSectionField(toml, `model.${slot}`, "name"),
-    api_key: getSectionField(toml, `model.${slot}`, "api_key"),
-    api_backend: getSectionField(toml, `model.${slot}`, "api_backend"),
-    context_window: Number.isFinite(contextWindow) && contextWindow > 0 ? contextWindow : null,
-    raw: body,
-  };
-}
-
-function buildModelSection({ slot, model, baseUrl, apiKey, contextWindow, name }) {
-  const lines = [
-    `[model.${slot}]`,
-    `model = ${tomlString(model)}`,
-    `base_url = ${tomlString(baseUrl)}`,
-    `name = ${tomlString(name)}`,
-    `description = ${tomlString("Routed via Kitsune Router gateway")}`,
-    `api_backend = "chat_completions"`,
-  ];
-  if (apiKey) lines.push(`api_key = ${tomlString(apiKey)}`);
-  if (Number.isFinite(contextWindow) && contextWindow > 0) {
-    lines.push(`context_window = ${Math.floor(contextWindow)}`);
-  }
-  return `${lines.join("\n")}\n`;
-}
-
-function upsertModelSection(toml, config) {
-  const regexp = sectionRegExp(`model.${config.slot}`);
-  const section = buildModelSection(config);
-  if (regexp.test(toml)) return toml.replace(regexp, section);
-  const prefix = toml.length > 0 && !toml.endsWith("\n") ? `${toml}\n` : toml;
-  return `${prefix}\n${section}`;
-}
-
-function removeModelSection(toml, slot) {
-  return toml.replace(sectionRegExp(`model.${slot}`), "").replace(/\n{3,}/g, "\n\n");
-}
-
-function insertMarker(toml, marker) {
-  const mainSection = sectionRegExp(`model.${GROK_MAIN_MODEL_SLOT}`);
-  if (mainSection.test(toml)) {
-    return toml.replace(mainSection, (section) => `${marker}${section}`);
-  }
-  const prefix = toml.length > 0 && !toml.endsWith("\n") ? `${toml}\n` : toml;
-  return `${prefix}${marker}`;
-}
-
-function rememberPreviousDefault(toml) {
-  if (previousDefaultRegExp.test(toml)) return toml;
-  const current = getSectionField(toml, MODELS_SECTION, "default");
-  if (!current || current === GROK_MAIN_MODEL_SLOT) return toml;
-  return insertMarker(toml, `# kitsunerouter-prev-default = ${tomlString(current)}\n`);
-}
-
-function restorePreviousDefault(toml) {
-  const previous = toml.match(previousDefaultRegExp)?.[1] || GROK_BUILTIN_DEFAULT;
-  let next = toml.replace(previousDefaultRegExp, "");
-  if (getSectionField(next, MODELS_SECTION, "default") === GROK_MAIN_MODEL_SLOT) {
-    next = setSectionField(next, MODELS_SECTION, "default", previous);
-  }
-  return next;
-}
-
-function rememberPreviousSubagent(toml, type) {
-  const regexp = previousSubagentRegExp(type);
-  if (regexp.test(toml)) return toml;
-  const current = getSectionField(toml, SUBAGENT_MODELS_SECTION, type);
-  const previous = current == null ? UNSET_SENTINEL : current;
-  return insertMarker(
-    toml,
-    `# kitsunerouter-prev-subagent-${type} = ${tomlString(previous)}\n`,
-  );
-}
-
-function restorePreviousSubagent(toml, type) {
-  const regexp = previousSubagentRegExp(type);
-  const previous = toml.match(regexp)?.[1] || UNSET_SENTINEL;
-  let next = toml.replace(regexp, "");
-  if (getSectionField(next, SUBAGENT_MODELS_SECTION, type) !== modelSlot(type)) {
-    return next;
-  }
-  if (previous === UNSET_SENTINEL) {
-    return deleteSectionField(next, SUBAGENT_MODELS_SECTION, type);
-  }
-  return setSectionField(next, SUBAGENT_MODELS_SECTION, type, previous);
+  return config;
 }
 
 export function parseGrokBuildConfig(toml) {
+  const config = readGrokBuildToml(toml);
   const subagentModels = {};
   const subagentMappings = {};
   for (const type of GROK_SUBAGENT_TYPES) {
-    const mapping = getSectionField(toml, SUBAGENT_MODELS_SECTION, type);
+    const mapping = config.subagents?.models?.[type] ?? null;
     subagentMappings[type] = mapping;
-    subagentModels[type] = mapping === modelSlot(type)
-      ? parseModelSection(toml, mapping)
-      : null;
+    subagentModels[type] = mapping === getGrokSubagentSlot(type) ? config.model?.[mapping] ?? null : null;
   }
-
   return {
-    model: parseModelSection(toml, GROK_MAIN_MODEL_SLOT),
-    default: getSectionField(toml, MODELS_SECTION, "default"),
+    model: config.model?.[GROK_MAIN_MODEL_SLOT] ?? null,
+    default: config.models?.default ?? null,
     subagentModels,
     subagentMappings,
   };
 }
 
-/**
- * Apply main model and optional per-type subagent overrides while preserving all unrelated TOML.
- * `subagentModels === undefined` leaves existing subagent config untouched for API compatibility.
- */
-export function applyGrokBuildConfig(
-  toml,
-  { baseUrl, apiKey, model, contextWindow, subagentModels },
-) {
-  let next = rememberPreviousDefault(toml);
-  next = upsertModelSection(next, {
-    slot: GROK_MAIN_MODEL_SLOT,
-    model,
-    baseUrl,
-    apiKey,
-    contextWindow,
-    name: "Kitsune Router",
-  });
-  next = setSectionField(next, MODELS_SECTION, "default", GROK_MAIN_MODEL_SLOT);
+// Existing installations remember the displaced model in a JSON-quoted TOML
+// comment. Never guess which value to restore from duplicate/broken markers.
+function readMarker(text, label) {
+  const pattern = new RegExp(`^# kitsunerouter-prev-${label}[ \\t]*=[ \\t]*([^\\r\\n]*)\\r?\\n?`, "gm");
+  const match = pattern.exec(text);
+  if (!match) return null;
+  if (pattern.test(text)) throw invalid();
+  try {
+    const value = JSON.parse(match[1]);
+    if (typeof value !== "string") throw invalid();
+    return { text: match[0], value };
+  } catch { throw invalid(); }
+}
 
-  if (subagentModels && typeof subagentModels === "object") {
-    for (const type of GROK_SUBAGENT_TYPES) {
-      const selected = subagentModels[type];
-      const slot = modelSlot(type);
-      if (selected?.model) {
-        next = rememberPreviousSubagent(next, type);
-        next = upsertModelSection(next, {
-          slot,
-          model: selected.model,
-          baseUrl,
-          apiKey,
-          contextWindow: selected.contextWindow,
-          name: `Kitsune Router ${type}`,
-        });
-        next = setSectionField(next, SUBAGENT_MODELS_SECTION, type, slot);
-      } else {
-        next = restorePreviousSubagent(next, type);
-        next = removeModelSection(next, slot);
+function editSlots(text, config, selection) {
+  const original = text;
+  const edits = {};
+  const newline = text.includes("\r\n") ? "\r\n" : "\n";
+  function update(type, selected) {
+    const slot = type ? getGrokSubagentSlot(type) : GROK_MAIN_MODEL_SLOT;
+    const table = type ? "subagents.models" : "models";
+    const key = type || "default";
+    const current = type ? config.subagents?.models?.[type] : config.models?.default;
+    const label = type ? `subagent-${type}` : "default";
+    const marker = readMarker(text, label);
+    const previous = config.model?.[slot];
+    const name = type ? `Kitsune Router ${type}` : "Kitsune Router";
+    if (!selected) {
+      if (marker) text = text.replace(marker.text, "");
+      if (current === slot) {
+        const restored = marker?.value ?? (type ? UNSET_SENTINEL : GROK_BUILTIN_DEFAULT);
+        (edits[table] ??= {})[key] = restored === UNSET_SENTINEL ? undefined : restored;
       }
+      // Do not remove an inactive, independently configured model slot.
+      if (!previous || (current !== slot && !marker && previous.name !== name)) return;
+      const fields = { model: undefined, base_url: undefined, api_key: undefined, context_window: undefined };
+      if (previous.api_backend === "chat_completions") fields.api_backend = undefined;
+      if (previous.name === name) fields.name = undefined;
+      if (previous.description === DESCRIPTION) fields.description = undefined;
+      edits[`model.${slot}`] = fields;
+      return;
     }
-  }
 
-  return next;
+    if (previous && normalizeProviderNodeBaseUrl(previous.base_url) !== selection.baseUrl
+        && ((current !== slot && !marker && previous.name !== name)
+          || Object.keys(previous).some(field => !ordinaryFields.has(field)))) {
+      throw new CliConfigError("This Grok Build slot has custom settings for another endpoint. Use Manual Config to merge your changes.", 409);
+    }
+    if (current !== slot) {
+      if (marker) text = text.replace(marker.text, "");
+      if (!text.endsWith("\n") && text) text += newline;
+      text += `# kitsunerouter-prev-${label} = ${JSON.stringify(current ?? UNSET_SENTINEL)}${newline}`;
+    }
+    (edits[table] ??= {})[key] = slot;
+    edits[`model.${slot}`] = {
+      model: selected.model,
+      base_url: selection.baseUrl,
+      name: previous?.name ?? name,
+      description: previous?.description ?? DESCRIPTION,
+      api_backend: "chat_completions",
+      api_key: selected.apiKey ?? selection.apiKey,
+      context_window: selected.contextWindow ?? undefined,
+    };
+  }
+  update(null, selection);
+  // Legacy callers omitting subagentModels leave their existing slots alone.
+  if (!selection || selection.subagentModels !== undefined) {
+    for (const type of GROK_SUBAGENT_TYPES) update(type, selection?.subagentModels?.[type]);
+  }
+  if (text === original && !Object.keys(edits).length) return text;
+  return editTerminalToml(text, config, edits);
+}
+
+export function applyGrokBuildConfig(toml, selection, config = readGrokBuildToml(toml)) {
+  return editSlots(toml, config, selection);
 }
 
 export function resetGrokBuildConfig(toml) {
-  let next = toml;
-  for (const type of GROK_SUBAGENT_TYPES) {
-    next = restorePreviousSubagent(next, type);
-    next = removeModelSection(next, modelSlot(type));
-  }
-  next = removeModelSection(next, GROK_MAIN_MODEL_SLOT);
-  next = restorePreviousDefault(next);
-  return next.replace(/\n{3,}/g, "\n\n");
-}
-
-export function getGrokSubagentSlot(type) {
-  return GROK_SUBAGENT_TYPES.includes(type) ? modelSlot(type) : null;
+  return editSlots(toml, readGrokBuildToml(toml), null);
 }

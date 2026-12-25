@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import http from "node:http";
 import { createHash } from "node:crypto";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
+import vm from "node:vm";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 
@@ -139,6 +140,41 @@ async function runHooks(fixture, registry, order, seedPackages = []) {
 }
 
 describe("managed runtime dependencies survive Bun sibling installs (pure Bun)", () => {
+  it("lets a launching gateway cancel its own optional setup without waiting for the installer timeout", async () => {
+    const { area, runtime } = createArea();
+    const controller = new AbortController();
+    const mod = { exports: {} };
+    let child;
+    vm.runInNewContext(fs.readFileSync(path.join(root, "cli/hooks/trayRuntime.js"), "utf8"), {
+      module: mod, __dirname: path.join(area, "hooks"), setTimeout, clearTimeout,
+      process: { platform: "linux", env: { WAYLAND_DISPLAY: "fixture" } },
+      require(name) {
+        if (name === "fs") return fs;
+        if (name === "path") return path;
+        if (name === "./sqliteRuntime") return {
+          getRuntimeDir: () => runtime,
+          getRuntimeNodeModules: () => path.join(runtime, "node_modules"),
+          retainRuntimeDependency() {},
+        };
+        if (name === "child_process") return {
+          spawn(_command, _args, options) {
+            // Use the real child handle, never the installed package manager.
+            child = spawn(process.execPath, ["--no-env-file", "-e", "setInterval(() => {}, 1000)"], {
+              ...options, env: { HOME: area, DATA_DIR: area }, timeout: 2000,
+            });
+            return child;
+          },
+        };
+        throw new Error("Unexpected dependency");
+      },
+    });
+    const pending = mod.exports.ensureTrayRuntime({ silent: true, signal: controller.signal, runtime: { command: process.execPath } });
+    controller.abort();
+    expect(await pending).toEqual({ systray: false });
+    expect(child.signalCode).toBe("SIGKILL");
+    expect(await mod.exports.ensureTrayRuntime({ signal: controller.signal })).toEqual({ systray: false, skipped: true });
+  });
+
   // SQLite provisioning never installs anything; tray provisioning installs
   // systray2 from the runtime manifest and retains it across runs/orders.
   it.skipIf(process.platform === "win32").each([

@@ -4,8 +4,8 @@
 // dispatcher resolves baseUrl from the static registry entry
 // (`synthesizeViaConfig` reads `cfg.baseUrl`) and never looks at the connection,
 // which is exactly the limitation this provider exists to lift.
-import { Buffer } from "node:buffer";
-import { getTtsTransport, readTtsBuffer, readTtsJson, streamingTtsAudio } from "./_base.js";
+import { audioRejection } from "../audioTransport.js";
+import { getTtsTransport, responseToBase64 } from "./_base.js";
 
 const DEFAULT_BASE_URL = "http://localhost:8880";
 const DEFAULT_MODEL = "kokoro";
@@ -14,7 +14,7 @@ const DEFAULT_VOICE = "af_heart";
 export default {
   async synthesize(text, model, credentials, responseFormat, options = {}) {
     const { fetch, signal } = getTtsTransport(credentials, options);
-    const outputFormat = responseFormat ?? "mp3";
+    const outputFormat = responseFormat === "json" ? "mp3" : responseFormat ?? "mp3";
     // Accept either providerSpecificData.baseUrl (how the custom embedding and
     // STT providers carry it) or a bare credentials.baseUrl (how the OpenAI TTS
     // adapter does), so a connection configured either way works.
@@ -38,7 +38,7 @@ export default {
     // address this provider — was the one form that did not work (verified
     // against a live Kokoro through kitsunerouter, 2026-08-03).
     let ttsModel = DEFAULT_MODEL;
-    let voice = DEFAULT_VOICE;
+    let voice = options.voice?.trim() || DEFAULT_VOICE;
     if (model) {
       const parts = String(model).split("/").filter(Boolean);
       if (parts.length >= 2) {
@@ -48,6 +48,7 @@ export default {
         ttsModel = parts[0];
       }
     }
+    if (options.audio) options.audio.model = ttsModel;
     const res = await fetch(`${base}/v1/audio/speech`, {
       signal,
       method: "POST",
@@ -60,17 +61,11 @@ export default {
         voice,
         input: text,
         response_format: outputFormat,
+        speed: options.speed,
+        instructions: options.instructions,
       }),
     });
-    if (!res.ok) {
-      const err = await readTtsJson(res, signal).catch(() => { signal?.throwIfAborted(); return {}; });
-      throw new Error(err?.error?.message || `Self-hosted TTS failed: ${res.status}`);
-    }
-    if (responseFormat && responseFormat !== "json") {
-      const streaming = await streamingTtsAudio(res, outputFormat, signal);
-      if (streaming) return streaming;
-    }
-    const buf = await readTtsBuffer(res, signal);
-    return { base64: Buffer.from(buf).toString("base64"), format: outputFormat };
+    if (!res.ok) return audioRejection(res, "Self-hosted speech", options);
+    return responseToBase64(res, outputFormat, signal, responseFormat, 1, options.audio);
   },
 };

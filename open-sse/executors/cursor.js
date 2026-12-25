@@ -1,7 +1,14 @@
 import { BaseExecutor } from "./base.js";
 import { PROVIDERS, PROVIDER_OAUTH } from "../config/providers.js";
-import { HTTP_STATUS } from "../config/runtimeConfig.js";
-import { CURSOR_CONNECT_ERROR_STATUS } from "../config/cursorConstants.js";
+import {
+  HTTP_STATUS, STREAM_HEADERS_TIMEOUT_MS, STREAM_FIRST_CHUNK_TIMEOUT_MS,
+  STREAM_STALL_TIMEOUT_MS, UPSTREAM_JSON_TIMEOUT_MS, UPSTREAM_JSON_MAX_BYTES,
+} from "../config/runtimeConfig.js";
+import { CURSOR_CONNECT_ERROR_STATUS, CURSOR_CONNECT_LIMITS } from "../config/cursorConstants.js";
+import { UPSTREAM_DELIVERY_UNCONFIRMED } from "../config/accountTransport.js";
+import { IMAGE_PREFETCH_FAILURE, UPSTREAM_ERROR_BODY_TIMEOUT_MS } from "../config/errorConfig.js";
+import { AttemptWindowExpired, checkAttemptWindow } from "../services/attemptBudget.js";
+import { redactClientDiagnostic } from "../utils/clientErrors.js";
 import {
   encodeField,
   encodeMcpTools,
@@ -12,19 +19,24 @@ import {
   AGENT_TOOL_PROVIDER,
   validateAgentRequestControls,
   decodeMessage,
-  extractTextFromResponse
+  cursorField,
+  cursorString,
+  cursorProtocolError,
+  CursorFrameReader,
+  extractTextFromResponse,
 } from "../utils/cursorProtobuf.js";
 import { buildCursorHeaders } from "../utils/cursorChecksum.js";
 import { estimateUsage } from "../utils/usageTracking.js";
 import { SSE_DONE, SSE_HEADERS } from "../utils/sseConstants.js";
-import { chatChunkSse, sseChunk } from "../utils/sse.js";
+import { chatChunkSse, sseChunk, SSE_COMPLETION_GRACE_MS } from "../utils/sse.js";
 import { FORMATS } from "../translator/formats.js";
-import { ROLE, OPENAI_BLOCK, CLAUDE_BLOCK } from "../translator/schema/index.js";
+import { ROLE, OPENAI_BLOCK, OPENAI_FINISH, CLAUDE_BLOCK } from "../translator/schema/index.js";
 import { normalizeMediaPart } from "../translator/concerns/multimodal.js";
-import { fetchImageAsBase64, parseDataUri } from "../translator/concerns/image.js";
+import { parseDataUri } from "../translator/concerns/image.js";
+import { inlineRemoteImages } from "../translator/concerns/prefetch.js";
 import { cloneRequestBody } from "../utils/requestBody.js";
 import { getEnvProxyUrl, isLoopbackTarget } from "../utils/proxyFetch.js";
-import zlib from "zlib";
+import { getAccountRoutingPolicy } from "../utils/accountTransport.js";
 import crypto from "crypto";
 
 // Detect cloud environment
@@ -44,12 +56,8 @@ if (!isCloudEnv()) {
   }
 }
 
-const COMPRESS_FLAG = {
-  NONE: 0x00,
-  GZIP: 0x01,
-  TRAILER: 0x02,
-  GZIP_TRAILER: 0x03
-};
+const decoder = new TextDecoder("utf-8", { fatal: true });
+const encoder = new TextEncoder();
 
 const AGENT_RUN_PATH = "/agent.v1.AgentService/Run";
 const PROTOBUF_LEN = 2;
@@ -110,6 +118,10 @@ export function isAgentCapableRequest(body) {
   return body.messages.every((message) => {
     const role = message?.role;
     if (![ROLE.SYSTEM, ROLE.DEVELOPER, ROLE.USER, ROLE.ASSISTANT, ROLE.TOOL].includes(role)) return false;
+    if (role === ROLE.TOOL && !validId(message.tool_call_id)) return false;
+    if (message.tool_calls != null && (role !== ROLE.ASSISTANT || !Array.isArray(message.tool_calls)
+      || message.tool_calls.some(call => !validId(call?.id) || !validId(call.function?.name)
+        || call.type != null && call.type !== OPENAI_BLOCK.FUNCTION))) return false;
     const content = message.content;
     if (typeof content === "string") return true;
     if (content == null) return Boolean(message.tool_calls?.length || role === ROLE.TOOL);
@@ -117,31 +129,38 @@ export function isAgentCapableRequest(body) {
     return content.every((part) => {
       if (part?.type === OPENAI_BLOCK.TEXT && typeof part.text === "string") return true;
       if (role === ROLE.ASSISTANT && [CLAUDE_BLOCK.THINKING, CLAUDE_BLOCK.REDACTED_THINKING].includes(part?.type)) return true;
+      if (role === ROLE.ASSISTANT && part?.type === CLAUDE_BLOCK.TOOL_USE) return validId(part.id) && validId(part.name);
       return (role === ROLE.USER || role === ROLE.TOOL) && normalizeMediaPart(part)?.type === OPENAI_BLOCK.IMAGE_URL;
     });
   });
 }
 
+function validId(value) {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
 async function resolveAgentImages(body, signal) {
-  let resolved = body;
-  let fetched = null;
-  for (let i = 0; i < body.messages.length; i++) {
-    const content = body.messages[i].content;
-    if (!Array.isArray(content)) continue;
-    for (let j = 0; j < content.length; j++) {
-      const media = normalizeMediaPart(content[j]);
-      if (media?.type !== OPENAI_BLOCK.IMAGE_URL || parseDataUri(media.image_url.url)) continue;
+  let remote = false;
+  for (const [i, message] of body.messages.entries()) {
+    if (!Array.isArray(message.content)) continue;
+    for (const [j, part] of message.content.entries()) {
+      const media = normalizeMediaPart(part);
+      if (media?.type !== OPENAI_BLOCK.IMAGE_URL) continue;
       const url = media.image_url.url;
-      fetched ||= new Map();
-      if (!fetched.has(url)) fetched.set(url, await fetchImageAsBase64(url, { signal }));
-      if (signal?.aborted) throw new DOMException("Request aborted", "AbortError");
-      const image = fetched.get(url);
-      if (!image) throw new Error("Unable to fetch Cursor image as safe inline image data");
-      if (resolved === body) resolved = cloneRequestBody(body);
-      resolved.messages[i].content[j] = { ...media, image_url: { ...media.image_url, url: image.url } };
+      if (parseDataUri(url)?.mimeType.toLowerCase().startsWith("image/")) continue;
+      if (!/^\s*https?:\/\//i.test(url)) {
+        throw Object.assign(new Error(IMAGE_PREFETCH_FAILURE.message), {
+          code: IMAGE_PREFETCH_FAILURE.code, param: `messages.${i}.content.${j}.image_url`,
+        });
+      }
+      remote = true;
     }
   }
-  return resolved;
+  if (!remote) return body.messages;
+  const snapshot = { messages: cloneRequestBody(body.messages) };
+  await inlineRemoteImages(snapshot, FORMATS.OPENAI, FORMATS.CURSOR, { signal, required: true });
+  signal?.throwIfAborted();
+  return snapshot.messages;
 }
 
 export function buildAgentRunFrame(messages, model, tools = []) {
@@ -150,15 +169,27 @@ export function buildAgentRunFrame(messages, model, tools = []) {
   const chatMessages = messages.filter((message) => !isSystem(message));
   const currentIndex = chatMessages.findLastIndex((message) => message?.role === ROLE.USER);
   const current = currentIndex >= 0 ? chatMessages[currentIndex] : null;
+  // An ID may recur in a later round. Only earlier calls can supply the name
+  // of a result; a full-history lookup would relabel the first occurrence.
   const toolNames = new Map();
-  for (const message of chatMessages) {
-    for (const call of message.tool_calls || []) toolNames.set(call.id, call.function?.name);
-  }
-  const encodeHistory = (entries) => entries.length
-    ? concatBuffers(...entries.map((message) => agentMessage(1, encodeAgentHistoryMessage(message, toolNames))))
-    : null;
-  const history = encodeHistory(currentIndex >= 0 ? chatMessages.slice(0, currentIndex) : chatMessages);
-  const trailing = currentIndex >= 0 ? encodeHistory(chatMessages.slice(currentIndex + 1)) : null;
+  const encodeHistory = (start, end) => {
+    if (start >= end) return null;
+    const entries = [];
+    for (let i = start; i < end; i++) {
+      const message = chatMessages[i];
+      if (message.role === ROLE.ASSISTANT) {
+        if (Array.isArray(message.content)) for (const part of message.content) {
+          if (part.type === CLAUDE_BLOCK.TOOL_USE) toolNames.set(part.id, part.name);
+        }
+        for (const call of message.tool_calls || []) toolNames.set(call.id, call.function?.name);
+      }
+      entries.push(agentMessage(1, encodeAgentHistoryMessage(message, toolNames)));
+      if (message.role === ROLE.TOOL) toolNames.delete(message.tool_call_id);
+    }
+    return Buffer.concat(entries);
+  };
+  const history = encodeHistory(0, currentIndex >= 0 ? currentIndex : chatMessages.length);
+  const trailing = currentIndex >= 0 ? encodeHistory(currentIndex + 1, chatMessages.length) : null;
   const userText = textFromContent(current?.content);
   const selectedContext = encodeAgentSelectedContext(current?.content);
   // agent.v1.UserMessageAction.user_message and its optional history.
@@ -192,47 +223,12 @@ export function buildAgentRunFrame(messages, model, tools = []) {
   return wrapConnectRPCFrame(agentMessage(1, runRequest));
 }
 
-function extractAgentString(message, field) {
-  const value = message?.get(field)?.[0]?.value;
-  return value ? Buffer.from(value).toString("utf8") : "";
-}
-
-function decodeAgentFrames(buffer, onFrame, onEnd) {
-  let pending = Buffer.from(buffer || []);
-  while (pending.length >= 5) {
-    const flags = pending[0];
-    const length = pending.readUInt32BE(1);
-    if (pending.length < 5 + length) break;
-    let payload = pending.subarray(5, 5 + length);
-    pending = pending.subarray(5 + length);
-    if (flags & COMPRESS_FLAG.GZIP) {
-      payload = zlib.gunzipSync(payload);
-    }
-    if (flags & COMPRESS_FLAG.TRAILER) {
-      // Connect EndStreamResponse is JSON even for application/connect+proto.
-      // The pinned official SDK treats a missing envelope as LostConnection.
-      // https://connectrpc.com/docs/protocol/#error-end-stream
-      let terminal;
-      try {
-        terminal = JSON.parse(payload.toString("utf8"));
-      } catch {
-        throw Object.assign(new Error("Cursor protocol error: invalid EndStreamResponse JSON"), { code: "protocol_error" });
-      }
-      if (!terminal || typeof terminal !== "object" || Array.isArray(terminal)) {
-        throw Object.assign(new Error("Cursor protocol error: invalid EndStreamResponse"), { code: "protocol_error" });
-      }
-      onEnd(terminal);
-    } else {
-      onFrame(payload);
-    }
-  }
-  return pending;
-}
-
 function createAgentExecResponse(execRequest, field, payload) {
+  const id = cursorField(execRequest, 1, PROTOBUF_VARINT);
+  if (id !== undefined && (!Number.isInteger(id) || id > 0xffffffff)) throw cursorProtocolError("invalid execution ID");
   const message = concatBuffers(
-    ...(execRequest?.has(1) ? [encodeField(1, PROTOBUF_VARINT, execRequest.get(1)[0].value >>> 0)] : []),
-    ...(execRequest?.has(15) ? [agentString(15, extractAgentString(execRequest, 15))] : []),
+    ...(id !== undefined ? [encodeField(1, PROTOBUF_VARINT, id)] : []),
+    ...(execRequest.has(15) ? [agentString(15, cursorString(execRequest, 15))] : []),
     agentMessage(field, payload),
   );
   return wrapConnectRPCFrame(agentMessage(2, message));
@@ -245,11 +241,6 @@ function createRequestContextResponse(execRequest) {
   const requestContextResult = agentMessage(1, requestContextSuccess);
   return createAgentExecResponse(execRequest, 10, requestContextResult);
 }
-
-const CURSOR_STREAM_DEBUG = process.env.CURSOR_STREAM_DEBUG === "1";
-const debugLog = (...args) => {
-  if (CURSOR_STREAM_DEBUG) console.log(...args);
-};
 
 function isComposerModel(model) {
   const modelId = String(model || "").split("/").pop();
@@ -264,94 +255,406 @@ function visibleComposerContentFromThinking(thinking) {
   return thinking.slice(endIdx + endTag.length).trimStart();
 }
 
-function decompressPayload(payload, flags) {
-  // Check if payload is JSON error (starts with {"error")
-  if (payload.length > 10 && payload[0] === 0x7b && payload[1] === 0x22) {
-    try {
-      const text = payload.toString("utf-8");
-      if (text.startsWith('{"error"')) {
-        debugLog(`[DECOMPRESS] Detected JSON error, skipping decompression`);
-        return payload;
-      }
-    } catch {}
+class AgentFailure extends Error {
+  constructor(code, message, status = HTTP_STATUS.BAD_GATEWAY, retryAfter) {
+    super(message);
+    this.code = code;
+    this.status = status;
+    this.retryAfter = retryAfter;
   }
+}
 
-  if (
-    flags === COMPRESS_FLAG.GZIP ||
-    flags === COMPRESS_FLAG.TRAILER ||
-    flags === COMPRESS_FLAG.GZIP_TRAILER
-  ) {
-    // Primary: try gzip decompression (standard gzip header 0x1f 0x8b)
+function errorBody(error) {
+  if (error instanceof AgentFailure || error?.code === "protocol_error") {
+    const status = error instanceof AgentFailure ? error.status : HTTP_STATUS.BAD_GATEWAY;
+    const type = status === HTTP_STATUS.RATE_LIMITED ? "rate_limit_error" : "api_error";
+    return { code: error.code, type, message: error.message, status };
+  }
+  return { code: "connection_error", type: "api_error", message: "Cursor AgentService connection interrupted", status: HTTP_STATUS.BAD_GATEWAY };
+}
+
+function errorResponse(error, retryAfter) {
+  const body = errorBody(error);
+  // A Run was already dispatched. Missing output is not proof that repeating
+  // it on this or another account is safe.
+  const headers = { "x-should-retry": "false" };
+  const retry = error instanceof AgentFailure && error.retryAfter != null ? error.retryAfter : retryAfter;
+  if (typeof retry === "string" && (/^\d{1,10}$/.test(retry) ||
+    /^[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(retry) && Number.isFinite(Date.parse(retry)))) {
+    headers["Retry-After"] = retry;
+  }
+  return Response.json({ error: body }, { status: body.status, headers });
+}
+
+function parseTerminal(payload) {
+  // EndStreamResponse is JSON even on application/connect+proto.
+  // https://connectrpc.com/docs/protocol/#error-end-stream
+  let terminal;
+  try {
+    terminal = JSON.parse(decoder.decode(payload));
+  } catch {
+    throw cursorProtocolError("invalid EndStreamResponse JSON");
+  }
+  if (!terminal || typeof terminal !== "object" || Array.isArray(terminal)) {
+    throw cursorProtocolError("invalid EndStreamResponse");
+  }
+  if (!Object.hasOwn(terminal, "error")) return;
+  const { error, metadata } = terminal;
+  if (!error || typeof error.code !== "string" || !Object.hasOwn(CURSOR_CONNECT_ERROR_STATUS, error.code)
+    || error.message !== undefined && typeof error.message !== "string") {
+    throw cursorProtocolError("invalid EndStreamResponse error");
+  }
+  const retry = metadata && typeof metadata === "object" && !Array.isArray(metadata)
+    ? Object.entries(metadata).find(([key]) => key.toLowerCase() === "retry-after")?.[1] : undefined;
+  throw new AgentFailure(error.code, redactClientDiagnostic(error.message) || `Cursor AgentService returned ${error.code}`,
+    CURSOR_CONNECT_ERROR_STATUS[error.code], Array.isArray(retry) ? retry[0] : undefined);
+}
+
+async function readHttpError(run, status, contentType) {
+  const fallback = new AgentFailure("upstream_error", `Cursor AgentService returned HTTP ${status}`, status);
+  if (contentType && !/^application\/(?:[\w.-]+\+)?json(?:\s*;|$)/i.test(contentType)) return fallback;
+  const chunks = [];
+  let length = 0;
+  try {
+    for (;;) {
+      const { done, value } = await run.read();
+      if (done) break;
+      length += value.byteLength;
+      if (length > CURSOR_CONNECT_LIMITS.terminalBytes) return fallback;
+      if (value.byteLength) chunks.push(value);
+      else await new Promise(resolve => setImmediate(resolve));
+    }
+    const body = JSON.parse(decoder.decode(Buffer.concat(chunks, length)));
+    const error = body?.error ?? body;
+    const code = typeof error?.code === "string" && Object.hasOwn(CURSOR_CONNECT_ERROR_STATUS, error.code)
+      ? error.code : fallback.code;
+    return new AgentFailure(code, redactClientDiagnostic(error?.message) || fallback.message, status);
+  } catch {
+    // An unreadable error body cannot override a definitive HTTP status.
+    return fallback;
+  }
+}
+
+// One outstanding read/write at a time. Deadlines apply even if a peer sends
+// heartbeats or never ends an error body. Only visible progress renews them.
+function openRun(executor, url, headers, signal) {
+  const controller = new AbortController();
+  const requestSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+  const session = executor.openAgentHttp2Stream(url, headers, requestSignal);
+  let timer;
+  let timeoutMs;
+  let rejectPending;
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    clearTimeout(timer);
+    requestSignal.removeEventListener("abort", onAbort);
+    session.close();
+  };
+  const onAbort = () => {
+    rejectPending?.(requestSignal.reason);
+    close();
+  };
+  requestSignal.addEventListener("abort", onAbort, { once: true });
+  const wait = async pending => {
     try {
-      return zlib.gunzipSync(payload);
-    } catch (gzipErr) {
-      // Fallback: TRAILER and GZIP_TRAILER frames sometimes use raw zlib deflate format
+      const value = await new Promise((resolve, reject) => {
+        rejectPending = reject;
+        pending.then(resolve, reject);
+        if (requestSignal.aborted) onAbort();
+      });
+      requestSignal.throwIfAborted();
+      return value;
+    } finally {
+      rejectPending = null;
+    }
+  };
+  return {
+    signal: requestSignal,
+    close,
+    cancel: reason => controller.abort(reason),
+    deadline(ms) {
+      if (closed) return;
+      if (timeoutMs === ms && timer?.refresh) {
+        timer.refresh();
+        return;
+      }
+      timeoutMs = ms;
+      clearTimeout(timer);
+      timer = setTimeout(() => controller.abort(new AgentFailure("deadline_exceeded",
+        "Cursor AgentService response timed out", HTTP_STATUS.GATEWAY_TIMEOUT)), ms);
+      timer.unref?.();
+    },
+    start(frame) {
+      const response = wait(session.responseHeaders);
       try {
-        return zlib.inflateSync(payload);
-      } catch (deflateErr) {
-        // Last resort: try raw deflate (no zlib header)
-        try {
-          return zlib.inflateRawSync(payload);
-        } catch (rawErr) {
-          debugLog(
-            `[DECOMPRESS ERROR] flags=${flags}, payloadSize=${payload.length}, gzip=${gzipErr.message}, deflate=${deflateErr.message}, raw=${rawErr.message}`
-          );
-          debugLog(
-            `[DECOMPRESS ERROR] First 50 bytes (hex):`,
-            payload.slice(0, 50).toString("hex")
-          );
-          return payload;
+        session.write(frame);
+      } catch (error) {
+        controller.abort(error);
+      }
+      return response;
+    },
+    read() {
+      requestSignal.throwIfAborted();
+      return wait(session.read());
+    },
+    write(frame) {
+      requestSignal.throwIfAborted();
+      const pending = session.write(frame);
+      if (pending?.then) return wait(pending);
+    },
+    end: () => session.end(),
+  };
+}
+
+function mcpCall(data, declared) {
+  const call = decodeMcpArgs(data);
+  const name = call.toolName || call.name;
+  if (!validId(call.toolCallId) || !declared.has(name)
+    || call.name && call.name !== name
+    || call.providerIdentifier && call.providerIdentifier !== AGENT_TOOL_PROVIDER) {
+    throw new AgentFailure("unsupported_mcp_tool", "Cursor AgentService requested an unsupported IDE tool or malformed MCP call", HTTP_STATUS.BAD_REQUEST);
+  }
+  return { id: call.toolCallId, type: OPENAI_BLOCK.FUNCTION, function: { name, arguments: JSON.stringify(call.args) } };
+}
+
+async function* agentDeltas(run, declared, stream, gzip) {
+  const frames = new CursorFrameReader(gzip);
+  const calls = new Map();
+  const batch = [];
+  let expected = null;
+  let batchBytes = 0;
+  let total = 0;
+  let visible = false;
+  let ended = false;
+  let terminal = false;
+  try {
+    for (;;) {
+      const { done, value } = await run.read();
+      if (done) break;
+      if (!value.byteLength) {
+        await new Promise(resolve => setImmediate(resolve));
+        continue;
+      }
+      if (terminal) throw cursorProtocolError("data after EndStreamResponse");
+      for (const { flags, payload } of frames.feed(value)) {
+        run.signal.throwIfAborted();
+        if (terminal) throw cursorProtocolError("data after EndStreamResponse");
+        total += payload.byteLength + 5;
+        if (!stream && total > UPSTREAM_JSON_MAX_BYTES) throw cursorProtocolError("response exceeds size limit");
+        if (flags & 2) {
+          parseTerminal(payload);
+          terminal = true;
+          continue;
+        }
+        const message = decodeMessage(payload);
+        if (message.has(1) && message.has(2)) throw cursorProtocolError("ambiguous agent message");
+        if (message.has(1)) {
+          const update = decodeMessage(cursorField(message, 1));
+          if (update.has(1)) {
+            if (ended) throw cursorProtocolError("text after turn end");
+            const content = cursorString(decodeMessage(cursorField(update, 1)), 1);
+            if (content) {
+              if (/\S/.test(content)) visible = true;
+              if (calls.size) {
+                batchBytes += Buffer.byteLength(content);
+                if (batchBytes > CURSOR_CONNECT_LIMITS.toolBytes || batch.length >= CURSOR_CONNECT_LIMITS.batchItems) {
+                  throw cursorProtocolError("MCP batch exceeds size limit");
+                }
+                batch.push({ content });
+              } else {
+                if (stream && visible) run.deadline(STREAM_STALL_TIMEOUT_MS);
+                yield { content };
+              }
+            }
+          }
+          if (update.has(27)) {
+            const listed = decodeMessage(cursorField(update, 27));
+            const count = cursorField(listed, 1, PROTOBUF_VARINT) ?? 0;
+            if (!Number.isInteger(count) || count > CURSOR_CONNECT_LIMITS.toolCalls || count < calls.size
+              || expected !== null && expected !== count) throw cursorProtocolError("invalid MCP batch count");
+            expected = count;
+          }
+          // AgentService private reasoning and other bytes fields are not
+          // assistant text. Do not try to guess an answer from their contents.
+          if (update.has(14)) {
+            cursorField(update, 14);
+            ended = true;
+          }
+        } else if (message.has(2)) {
+          if (ended) throw cursorProtocolError("execution after turn end");
+          const exec = decodeMessage(cursorField(message, 2));
+          if (Number(exec.has(10)) + Number(exec.has(11)) + Number(exec.has(42)) > 1) {
+            throw cursorProtocolError("ambiguous execution request");
+          }
+          if (exec.has(10)) {
+            cursorField(exec, 10);
+            await run.write(createRequestContextResponse(exec));
+          } else if (exec.has(42)) {
+            const args = decodeMessage(cursorField(exec, 42));
+            const allowed = cursorString(args, 1) === AGENT_TOOL_PROVIDER && declared.has(cursorString(args, 2));
+            await run.write(createAgentExecResponse(exec, 42, agentBool(1, allowed)));
+          } else if (exec.has(11)) {
+            const call = mcpCall(cursorField(exec, 11), declared);
+            const previous = calls.get(call.id);
+            if (previous) {
+              if (previous.function.name !== call.function.name || previous.function.arguments !== call.function.arguments) {
+                throw cursorProtocolError("conflicting MCP tool-call ID");
+              }
+              continue;
+            }
+            batchBytes += Buffer.byteLength(call.id) + Buffer.byteLength(call.function.name) + Buffer.byteLength(call.function.arguments);
+            if (batchBytes > CURSOR_CONNECT_LIMITS.toolBytes || calls.size >= (expected ?? CURSOR_CONNECT_LIMITS.toolCalls)) {
+              throw cursorProtocolError("MCP batch exceeds limit");
+            }
+            batch.push({ tool_calls: [{ index: calls.size, ...call }] });
+            calls.set(call.id, call);
+          } else {
+            throw new AgentFailure("unsupported_ide_tool", "Cursor AgentService requested an unsupported IDE tool", HTTP_STATUS.BAD_REQUEST);
+          }
         }
       }
+      if (terminal) {
+        if (frames.pending) throw cursorProtocolError("data after EndStreamResponse");
+        // Half-close before checking EOF. A second envelope is invalid even
+        // when HTTP/2 delivered it in a separate read.
+        run.end();
+        run.deadline(SSE_COMPLETION_GRACE_MS);
+      } else if (!ended && !frames.pending && calls.size && (expected === null || calls.size === expected)) {
+        // The server is awaiting the actual client results. Only a complete
+        // handoff may terminate deliberately without an EndStreamResponse.
+        break;
+      }
     }
+    if (frames.pending) throw cursorProtocolError("truncated protobuf frame");
+    if (expected !== null && calls.size !== expected) throw cursorProtocolError("incomplete MCP tool-call batch");
+    if (!terminal && (!calls.size || ended)) throw cursorProtocolError("missing EndStreamResponse (unexpected EOF)");
+    if (!visible && !calls.size) throw new AgentFailure("empty_response", "Cursor AgentService returned no visible output or tool calls");
+  } finally {
+    run.close();
   }
-  return payload;
+  // Publish nothing executable until every announced call has validated.
+  yield* batch;
 }
 
-// Read one cursor protobuf frame: header + bounds + decompress. Returns status + payload + new offset.
-function readCursorFrame(buffer, offset, frameNum, tag) {
-  if (offset + 5 > buffer.length) {
-    debugLog(`[CURSOR BUFFER${tag}] Reached end, offset=${offset}, remaining=${buffer.length - offset}`);
-    return { status: "done" };
-  }
-
-  const flags = buffer[offset];
-  const length = buffer.readUInt32BE(offset + 1);
-  debugLog(`[CURSOR BUFFER${tag}] Frame ${frameNum + 1}: flags=0x${flags.toString(16).padStart(2, "0")}, length=${length}`);
-
-  if (offset + 5 + length > buffer.length) {
-    debugLog(`[CURSOR BUFFER${tag}] Incomplete frame, offset=${offset}, length=${length}, buffer.length=${buffer.length}`);
-    return { status: "done" };
-  }
-
-  let payload = buffer.slice(offset + 5, offset + 5 + length);
-  const newOffset = offset + 5 + length;
-  payload = decompressPayload(payload, flags);
-  if (!payload) {
-    debugLog(`[CURSOR BUFFER${tag}] Frame ${frameNum + 1}: decompression failed, skipping`);
-    return { status: "skip", offset: newOffset };
-  }
-  return { status: "ok", payload, offset: newOffset };
-}
-
-function createErrorResponse(jsonError) {
-  const errorMsg = jsonError?.error?.details?.[0]?.debug?.details?.title
-    || jsonError?.error?.details?.[0]?.debug?.details?.detail
-    || jsonError?.error?.message
-    || "API Error";
-  
-  const isRateLimit = jsonError?.error?.code === "resource_exhausted";
-  
-  return new Response(JSON.stringify({
-    error: {
-      message: errorMsg,
-      type: isRateLimit ? "rate_limit_error" : "api_error",
-      code: jsonError?.error?.details?.[0]?.debug?.error || "unknown"
-    }
-  }), {
-    status: isRateLimit ? HTTP_STATUS.RATE_LIMITED : HTTP_STATUS.BAD_REQUEST,
-    headers: { "Content-Type": "application/json" }
+function agentStream(run, deltas, identity, signal) {
+  let first = true;
+  let tools = false;
+  let cancelled = false;
+  let onAbort;
+  const release = () => signal?.removeEventListener("abort", onAbort);
+  const cancel = reason => {
+    cancelled = true;
+    release();
+    run.cancel(reason);
+    return deltas.return();
+  };
+  return new ReadableStream({
+    start(controller) {
+      if (!signal) return;
+      onAbort = () => {
+        controller.error(signal.reason);
+        void cancel(signal.reason);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      if (signal.aborted) onAbort();
+    },
+    async pull(controller) {
+      let item;
+      try {
+        item = await deltas.next();
+      } catch (error) {
+        if (cancelled) return;
+        release();
+        controller.enqueue(encoder.encode(sseChunk({ error: errorBody(error) }) + SSE_DONE));
+        controller.close();
+        return;
+      }
+      if (cancelled) return;
+      if (item.done) {
+        release();
+        const finishReason = tools ? OPENAI_FINISH.TOOL_CALLS : OPENAI_FINISH.STOP;
+        controller.enqueue(encoder.encode(chatChunkSse({ ...identity, delta: {}, finishReason }) + SSE_DONE));
+        controller.close();
+        return;
+      }
+      const delta = item.value;
+      if (delta.tool_calls) tools = true;
+      if (first) delta.role = ROLE.ASSISTANT;
+      first = false;
+      controller.enqueue(encoder.encode(chatChunkSse({ ...identity, delta })));
+    },
+    cancel,
   });
+}
+
+// Buffered ChatService compatibility decoding only. Native AgentService never
+// sends these messages and must not inspect its unrelated opaque fields.
+function bufferedResponse(buffer, model, body, stream) {
+  const identity = { id: `chatcmpl-cursor-${crypto.randomUUID()}`, created: Math.floor(Date.now() / 1000), model };
+  const reader = new CursorFrameReader();
+  const text = [];
+  const thinking = isComposerModel(model) ? [] : null;
+  const calls = new Map();
+  let terminal = false;
+  let bytes = 0;
+  try {
+    for (const { flags, payload } of reader.feed(buffer)) {
+      if (terminal) throw cursorProtocolError("data after EndStreamResponse");
+      bytes += payload.byteLength + 5;
+      if (bytes > UPSTREAM_JSON_MAX_BYTES) throw cursorProtocolError("response exceeds size limit");
+      if (flags & 2) {
+        parseTerminal(payload);
+        terminal = true;
+        continue;
+      }
+      const result = extractTextFromResponse(payload);
+      if (result.text) text.push(result.text);
+      if (thinking && result.thinking) thinking.push(result.thinking);
+      const call = result.toolCall;
+      if (!call) continue;
+      let pending = calls.get(call.id);
+      if (!pending) {
+        if (calls.size >= CURSOR_CONNECT_LIMITS.toolCalls) throw cursorProtocolError("tool-call limit exceeded");
+        pending = { name: call.function.name, args: [], complete: false };
+        calls.set(call.id, pending);
+      }
+      if (pending.complete || (pending.name && call.function.name && pending.name !== call.function.name)) {
+        throw cursorProtocolError("conflicting tool-call ID");
+      }
+      pending.name ||= call.function.name;
+      pending.args.push(call.function.arguments);
+      pending.complete = call.isLast;
+    }
+    if (reader.pending) throw cursorProtocolError("truncated protobuf frame");
+    const toolCalls = [];
+    let argumentLength = 0;
+    for (const [id, call] of calls) {
+      if (!call.name) throw cursorProtocolError("missing tool name");
+      const args = call.args.join("") || "{}";
+      let data;
+      try { data = JSON.parse(args); }
+      catch { throw cursorProtocolError("incomplete tool arguments"); }
+      if (!data || typeof data !== "object" || Array.isArray(data)) throw cursorProtocolError("invalid tool arguments");
+      argumentLength += args.length;
+      toolCalls.push({ id, type: OPENAI_BLOCK.FUNCTION, function: { name: call.name, arguments: args } });
+    }
+    const content = text.join("") || (thinking ? visibleComposerContentFromThinking(thinking.join("")) : "");
+    if (!/\S/.test(content) && !toolCalls.length) throw new AgentFailure("empty_response", "No visible output or tool calls");
+    const usage = estimateUsage(body, content.length + argumentLength, FORMATS.OPENAI);
+    const finish = toolCalls.length ? OPENAI_FINISH.TOOL_CALLS : OPENAI_FINISH.STOP;
+    const message = { role: ROLE.ASSISTANT, content: content || null };
+    if (!stream) {
+      if (toolCalls.length) message.tool_calls = toolCalls;
+      return Response.json({ ...identity, object: "chat.completion", choices: [{ index: 0, message, finish_reason: finish }], usage });
+    }
+    if (toolCalls.length) message.tool_calls = toolCalls.map((call, index) => ({ index, ...call }));
+    const last = { ...identity, object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: finish }], usage };
+    return new Response(chatChunkSse({ ...identity, delta: message }) + sseChunk(last) + SSE_DONE, { headers: SSE_HEADERS });
+  } catch (error) {
+    return errorResponse(error);
+  }
 }
 
 export class CursorExecutor extends BaseExecutor {
@@ -382,15 +685,15 @@ export class CursorExecutor extends BaseExecutor {
    * HTTP/1.1 and fails with HTTPParserError on the h2 preface — use http2 duplex.
    */
   openAgentHttp2Stream(url, headers, signal) {
-    if (signal?.aborted) throw new DOMException("Request aborted", "AbortError");
+    signal?.throwIfAborted();
     if (!http2) {
       throw new Error("HTTP/2 is required for Cursor AgentService (endpoint is h2-only)");
     }
 
     const urlObj = new URL(url);
     const client = http2.connect(urlObj.origin);
-    const chunkQueue = [];
     let waiting = null;
+    let waitingWrite = null;
     let ended = false;
     let closed = false;
     let streamError = null;
@@ -409,6 +712,10 @@ export class CursorExecutor extends BaseExecutor {
       closed = true;
       signal?.removeEventListener("abort", onAbort);
       req?.off("response", onResponse);
+      req?.off("readable", onReadable);
+      req?.off("drain", onDrain);
+      waitingWrite?.reject(streamError || new Error("Cursor AgentService stream closed during write"));
+      waitingWrite = null;
       settleHeaders?.(new Error("Cursor AgentService connection closed before response headers"));
       ended = true;
       wake({ value: undefined, done: true });
@@ -422,7 +729,16 @@ export class CursorExecutor extends BaseExecutor {
       settleHeaders?.(error);
       close();
     };
-    const onAbort = () => fail(new DOMException("Request aborted", "AbortError"));
+    const onAbort = () => fail(signal.reason);
+    const onReadable = () => {
+      if (!waiting || closed) return;
+      const chunk = req.read();
+      if (chunk !== null) wake({ value: chunk, done: false });
+    };
+    const onDrain = () => {
+      waitingWrite?.resolve();
+      waitingWrite = null;
+    };
     const onResponse = (hdrs) => settleHeaders?.(null, hdrs);
     const onClose = () => {
       if (!ended) fail(new Error("Cursor AgentService stream closed unexpectedly"));
@@ -457,10 +773,11 @@ export class CursorExecutor extends BaseExecutor {
 
     req.on("error", fail);
     req.once("close", onClose);
-    req.on("data", (chunk) => {
-      if (waiting) wake({ value: chunk, done: false });
-      else chunkQueue.push(chunk);
-    });
+    // Stay in paused mode: the socket's own readable high-water mark now
+    // governs prefetch instead of an unbounded per-request JS chunk queue.
+    req.on("readable", onReadable);
+    req.on("drain", onDrain);
+    req.once("aborted", onClose);
     req.once("end", () => {
       if (settleHeaders) {
         fail(new Error("Cursor AgentService stream ended before response headers"));
@@ -478,302 +795,132 @@ export class CursorExecutor extends BaseExecutor {
     return {
       responseHeaders,
       write(frame) {
-        if (req && !req.destroyed) req.write(frame);
+        if (closed || req.destroyed) throw streamError || new Error("Cursor AgentService stream closed before write");
+        // Don't block the header read on a large upload; an upstream can
+        // reject it immediately. Wait for drain before any subsequent write.
+        if (req.writableNeedDrain) {
+          return new Promise((resolve, reject) => { waitingWrite = { resolve, reject }; })
+            .then(() => {
+              if (closed || req.destroyed) throw streamError || new Error("Cursor AgentService stream closed during write");
+              req.write(frame);
+            });
+        }
+        req.write(frame);
       },
       end() {
         try { if (req && !req.destroyed) req.end(); } catch {}
       },
       close,
       async read() {
-        if (chunkQueue.length) return { value: chunkQueue.shift(), done: false };
-        if (ended) {
-          if (streamError) throw streamError;
-          return { value: undefined, done: true };
-        }
-        const result = await new Promise((resolve) => { waiting = resolve; });
         if (streamError) throw streamError;
-        return result || { value: undefined, done: true };
+        if (ended) return { value: undefined, done: true };
+        const result = await new Promise(resolve => {
+          waiting = resolve;
+          onReadable();
+        });
+        if (streamError) throw streamError;
+        return result;
       },
     };
   }
 
-  async executeAgent({ model, body, stream, credentials, signal, proxyOptions = null }) {
-    if (signal?.aborted) throw new DOMException("Request aborted", "AbortError");
-    validateAgentRequestControls(body);
+  async executeAgent({ model, body, stream = true, credentials, signal, proxyOptions = null, attemptBudget }) {
+    checkAttemptWindow(attemptBudget, signal);
+    validateAgentRequestControls(body, model);
     const tools = body.tool_choice === "none" ? [] : body.tools || [];
     const url = this.buildUrl();
-    if (requiresNativeProxy(url, proxyOptions)) {
+    if (requiresNativeProxy(url, getAccountRoutingPolicy(credentials, proxyOptions))) {
       throw new Error("Cursor native HTTP/2 cannot honor the required proxy or relay policy; no direct connection was opened");
     }
     const headers = this.buildHeaders(credentials);
-    const preparedBody = await resolveAgentImages(body, signal);
-    if (signal?.aborted) throw new DOMException("Request aborted", "AbortError");
-    const runFrame = buildAgentRunFrame(preparedBody.messages || [], model, tools);
-    const requestController = new AbortController();
-    const requestSignal = signal ? AbortSignal.any([signal, requestController.signal]) : requestController.signal;
-
-    let session;
-    try {
-      session = this.openAgentHttp2Stream(url, headers, requestSignal);
-      session.write(runFrame);
-    } catch (error) {
-      session?.close();
-      if (error.name === "AbortError") throw error;
-      throw new Error(`Cursor AgentService request failed: ${error.message}`);
-    }
-
+    const messages = await resolveAgentImages(body, signal);
+    signal?.throwIfAborted();
+    const declared = new Set(tools.map(tool => (tool.function ?? tool).name));
+    const runFrame = buildAgentRunFrame(messages, model, tools);
+    checkAttemptWindow(attemptBudget, signal);
+    const run = openRun(this, url, headers, signal);
+    run.deadline(STREAM_HEADERS_TIMEOUT_MS);
     let responseHeaders;
     try {
-      responseHeaders = await session.responseHeaders;
+      responseHeaders = await run.start(runFrame);
+    } catch {
+      run.close();
+      signal?.throwIfAborted();
+      throw Object.assign(new Error("Cursor AgentService connection closed or timed out before response headers"),
+        { code: UPSTREAM_DELIVERY_UNCONFIRMED });
+    }
+
+    const result = response => ({ response, url, headers, transformedBody: body, responseFormat: FORMATS.OPENAI });
+    const retry = responseHeaders["retry-after"];
+    const contentType = responseHeaders["content-type"];
+    const status = Number(responseHeaders[":status"]);
+    let streaming = false;
+    try {
+      if (status !== 200) {
+        if (!Number.isInteger(status) || status < 400 || status > 599) throw cursorProtocolError("unexpected HTTP status");
+        run.deadline(UPSTREAM_ERROR_BODY_TIMEOUT_MS);
+        const failure = await readHttpError(run, status, contentType);
+        signal?.throwIfAborted();
+        return result(errorResponse(failure, retry));
+      }
+      if (contentType && !/^application\/connect\+proto(?:\s*;|$)/i.test(contentType)) {
+        throw cursorProtocolError("unexpected Connect content type");
+      }
+      const encoding = responseHeaders["connect-content-encoding"];
+      if (encoding && !/^(?:gzip|identity)$/i.test(encoding)) throw cursorProtocolError("unsupported Connect encoding");
+      // The Claude translator strips chatcmpl- and requires a msg_ ID.
+      const identity = { id: `chatcmpl-msg_${crypto.randomUUID()}`, created: Math.floor(Date.now() / 1000), model };
+      run.deadline(stream ? STREAM_FIRST_CHUNK_TIMEOUT_MS : UPSTREAM_JSON_TIMEOUT_MS);
+      const deltas = agentDeltas(run, declared, stream, encoding?.toLowerCase() === "gzip");
+      if (stream) {
+        const response = new Response(agentStream(run, deltas, identity, signal), { headers: SSE_HEADERS });
+        streaming = true;
+        return result(response);
+      }
+      const content = [];
+      const calls = [];
+      let argumentLength = 0;
+      for await (const delta of deltas) {
+        if (delta.content) content.push(delta.content);
+        if (delta.tool_calls) for (const { id, type, function: fn } of delta.tool_calls) {
+          calls.push({ id, type, function: fn });
+          argumentLength += fn.arguments.length;
+        }
+      }
+      signal?.throwIfAborted();
+      const text = content.join("");
+      const message = { role: ROLE.ASSISTANT, content: text || null, ...(calls.length ? { tool_calls: calls } : {}) };
+      return result(Response.json({
+        ...identity, object: "chat.completion",
+        choices: [{ index: 0, message, finish_reason: calls.length ? OPENAI_FINISH.TOOL_CALLS : OPENAI_FINISH.STOP }],
+        usage: estimateUsage(body, text.length + argumentLength, FORMATS.OPENAI),
+      }));
     } catch (error) {
-      session.close();
-      if (error.name === "AbortError") throw error;
-      throw new Error(`Cursor AgentService request failed: ${error.message}`);
+      signal?.throwIfAborted();
+      return result(errorResponse(error, retry));
+    } finally {
+      if (!streaming) run.close();
     }
-
-    const status = Number(responseHeaders[":status"] || 0);
-    if (status !== 200) {
-      let errorText = "";
-      try {
-        while (true) {
-          const { done, value } = await session.read();
-          if (done) break;
-          errorText += Buffer.from(value).toString("utf8");
-        }
-      } catch {}
-      session.close();
-      return {
-        response: new Response(JSON.stringify({
-          error: { message: `Cursor AgentService ${status}: ${errorText || "request failed"}`, type: "api_error" },
-        }), { status: status || HTTP_STATUS.SERVER_ERROR, headers: { "Content-Type": "application/json" } }),
-        url,
-        headers,
-        transformedBody: body,
-        responseFormat: FORMATS.OPENAI,
-      };
-    }
-
-    // The Claude SSE translator derives Anthropic's message ID by stripping
-    // `chatcmpl-`. Keep the remaining ID in Anthropic's required `msg_` form
-    // so strict clients such as Claude Code accept the completed stream.
-    const responseId = `chatcmpl-msg_${Date.now()}`;
-    const created = Math.floor(Date.now() / 1000);
-    let pending = Buffer.alloc(0);
-    let finished = false;
-    let endStreamReceived = false;
-    const toolCalls = [];
-    const toolCallIds = new Map();
-    const declaredToolNames = new Set(tools.map((tool) => tool.function?.name || tool.name));
-    let expectedToolCalls = null;
-    const finishTools = (onEvent) => {
-      if (finished || !toolCalls.length) return;
-      finished = true;
-      onEvent({ type: "done", finishReason: "tool_calls" });
-    };
-
-    const consume = async (onEvent) => {
-      try {
-        while (!finished) {
-          const { done, value } = await session.read();
-          if (done) break;
-          pending = Buffer.concat([pending, Buffer.from(value)]);
-          pending = decodeAgentFrames(pending, (payload) => {
-            // A single read can carry several frames; once the turn is over the
-            // rest of the batch must not reach the already-closed controller.
-            if (finished) return;
-            if (endStreamReceived) throw Object.assign(new Error("Cursor protocol error: data after EndStreamResponse"), { code: "protocol_error" });
-            const serverMessage = decodeMessage(payload);
-
-            // agent.v1.AgentServerMessage.interaction_update
-            if (serverMessage.has(1)) {
-              const update = decodeMessage(serverMessage.get(1)[0].value);
-              if (update.has(1)) {
-                const textDelta = extractAgentString(decodeMessage(update.get(1)[0].value), 1);
-                if (textDelta) onEvent({ type: "text", value: textDelta });
-              }
-              if (update.has(27)) {
-                const listed = decodeMessage(update.get(27)[0].value);
-                expectedToolCalls = listed.get(1)?.[0]?.value ?? null;
-              }
-              // Cursor's AgentService emits internal reasoning without the
-              // cryptographic signature required by Anthropic thinking blocks.
-              // Forwarding it makes strict Anthropic clients (Claude Code)
-              // discard or wait on an otherwise complete response. Keep the
-              // reasoning upstream-only and emit the normal answer text.
-              if (update.has(14)) {
-                if (expectedToolCalls != null && toolCalls.length && toolCalls.length < expectedToolCalls) {
-                  throw new Error("Cursor ended an incomplete MCP tool-call batch");
-                }
-              }
-            }
-
-            // AgentService requests IDE context before producing a response.
-            // Return an empty context; kitsunerouter is not coupled to an editor.
-            if (serverMessage.has(2)) {
-              const execRequest = decodeMessage(serverMessage.get(2)[0].value);
-              if (execRequest.has(10)) {
-                session.write(createRequestContextResponse(execRequest));
-              } else if (execRequest.has(42)) {
-                const args = decodeMessage(execRequest.get(42)[0].value);
-                const provider = extractAgentString(args, 1);
-                const name = extractAgentString(args, 2);
-                const allowlisted = provider === AGENT_TOOL_PROVIDER && declaredToolNames.has(name);
-                session.write(createAgentExecResponse(execRequest, 42, agentBool(1, allowlisted)));
-              } else if (execRequest.has(11)) {
-                const call = decodeMcpArgs(execRequest.get(11)[0].value);
-                const name = declaredToolNames.has(call.toolName) ? call.toolName : call.name;
-                if (!call.toolCallId || !declaredToolNames.has(name) || call.providerIdentifier && call.providerIdentifier !== AGENT_TOOL_PROVIDER) {
-                  finished = true;
-                  onEvent({ type: "error", value: "Cursor AgentService requested an unsupported IDE tool or malformed MCP call" });
-                } else {
-                  const toolCall = { id: call.toolCallId, type: OPENAI_BLOCK.FUNCTION, function: { name, arguments: JSON.stringify(call.args) } };
-                  const previous = toolCallIds.get(call.toolCallId);
-                  if (previous && (previous.function.name !== name || previous.function.arguments !== toolCall.function.arguments)) {
-                    throw new Error("Cursor reused a tool-call ID with conflicting arguments");
-                  }
-                  if (!previous) {
-                    toolCallIds.set(call.toolCallId, toolCall);
-                    toolCalls.push(toolCall);
-                    onEvent({ type: "tool_call", value: toolCall, index: toolCalls.length - 1 });
-                  }
-                }
-              } else {
-                // Every other ExecServerMessage variant is an editor-backed tool
-                // (shell, read, write, …) that kitsunerouter cannot service. Fail the
-                // turn rather than narrating protocol state as assistant text.
-                debugLog(`[CURSOR AGENT] Unsupported exec request fields: ${[...execRequest.keys()].join(",")}`);
-                finished = true;
-                onEvent({ type: "error", value: "Cursor AgentService requested an unsupported IDE tool" });
-              }
-            }
-          }, (terminal) => {
-            if (finished) return;
-            if (endStreamReceived) throw Object.assign(new Error("Cursor protocol error: duplicate EndStreamResponse"), { code: "protocol_error" });
-            endStreamReceived = true;
-            if (Object.hasOwn(terminal, "error")) {
-              const error = terminal.error;
-              if (!error || typeof error !== "object" || typeof error.code !== "string" || !error.code || error.message !== undefined && typeof error.message !== "string") {
-                throw Object.assign(new Error("Cursor protocol error: invalid EndStreamResponse error"), { code: "protocol_error" });
-              }
-              throw Object.assign(new Error(error.message || `Cursor AgentService returned ${error.code}`), {
-                code: error.code,
-                status: Object.hasOwn(CURSOR_CONNECT_ERROR_STATUS, error.code) ? CURSOR_CONNECT_ERROR_STATUS[error.code] : HTTP_STATUS.BAD_GATEWAY,
-              });
-            }
-          });
-          if (endStreamReceived && !finished) {
-            if (pending.length) throw Object.assign(new Error("Cursor protocol error: data after EndStreamResponse"), { code: "protocol_error" });
-            if (expectedToolCalls != null && toolCalls.length && toolCalls.length < expectedToolCalls) throw new Error("Cursor ended an incomplete MCP tool-call batch");
-            finished = true;
-            onEvent({ type: "done", finishReason: toolCalls.length ? "tool_calls" : "stop" });
-          } else if (toolCalls.length && (expectedToolCalls == null || toolCalls.length >= expectedToolCalls)) {
-            // Deliberate client-tool handoff cancels the run while the server
-            // awaits real client results; no EndStreamResponse is expected.
-            finishTools(onEvent);
-          }
-        }
-        if (!finished) {
-          const message = pending.length ? "Cursor protocol error: truncated protobuf frame" : "Cursor protocol error: missing EndStreamResponse (unexpected EOF)";
-          throw Object.assign(new Error(message), { code: "protocol_error" });
-        }
-      } catch (error) {
-        if (!finished) {
-          finished = true;
-          onEvent({ type: "error", value: error.message, code: error.code || "connection_error", status: error.status || HTTP_STATUS.BAD_GATEWAY });
-        }
-      } finally {
-        try { session.end(); } catch {}
-        try { session.close(); } catch {}
-      }
-    };
-
-    if (stream === false) {
-      const contentChunks = [];
-      const reasoningChunks = [];
-      let agentError = null;
-      await consume((event) => {
-        if (event.type === "text") contentChunks.push(event.value);
-        else if (event.type === "thinking") reasoningChunks.push(event.value);
-        else if (event.type === "error") agentError = event;
-      });
-      const content = contentChunks.join("");
-      const reasoning = reasoningChunks.join("");
-      if (agentError) {
-        return {
-          response: new Response(JSON.stringify({ error: { message: agentError.value, type: "api_error", ...(agentError.code ? { code: agentError.code } : {}) } }), {
-            status: agentError.status || HTTP_STATUS.BAD_REQUEST,
-            headers: { "Content-Type": "application/json" },
-          }),
-          url,
-          headers,
-          transformedBody: body,
-          responseFormat: FORMATS.OPENAI,
-        };
-      }
-      return {
-        response: new Response(JSON.stringify({
-          id: responseId,
-          object: "chat.completion",
-          created,
-          model,
-          choices: [{ index: 0, message: { role: ROLE.ASSISTANT, content: content || null, ...(reasoning ? { reasoning_content: reasoning } : {}), ...(toolCalls.length ? { tool_calls: toolCalls } : {}) }, finish_reason: toolCalls.length ? "tool_calls" : "stop" }],
-          usage: estimateUsage(body, content.length + toolCalls.reduce((total, call) => total + call.function.arguments.length, 0), FORMATS.OPENAI),
-        }), { headers: { "Content-Type": "application/json" } }),
-        url,
-        headers,
-        transformedBody: body,
-        responseFormat: FORMATS.OPENAI,
-      };
-    }
-
-    const encoder = new TextEncoder();
-    const responseStream = new ReadableStream({
-      start(controller) {
-        consume((event) => {
-          if (event.type === "text") {
-            controller.enqueue(encoder.encode(chatChunkSse({ id: responseId, created, model, delta: { content: event.value } })));
-          } else if (event.type === "thinking") {
-            controller.enqueue(encoder.encode(chatChunkSse({ id: responseId, created, model, delta: { reasoning_content: event.value } })));
-          } else if (event.type === "tool_call") {
-            controller.enqueue(encoder.encode(chatChunkSse({ id: responseId, created, model, delta: { tool_calls: [{ index: event.index, ...event.value }] } })));
-          } else if (event.type === "error") {
-            // An SSE error frame, not a content delta: a protocol failure must not
-            // be rendered to the user as the assistant's reply, and downstream
-            // usage tracking must not record the turn as a success.
-            controller.enqueue(encoder.encode(sseChunk({ error: { message: event.value, type: "api_error", ...(event.code ? { code: event.code } : {}) } })));
-            controller.enqueue(encoder.encode(SSE_DONE));
-            controller.close();
-          } else if (event.type === "done") {
-            controller.enqueue(encoder.encode(chatChunkSse({ id: responseId, created, model, delta: {}, finishReason: event.finishReason || "stop" })));
-            controller.enqueue(encoder.encode(SSE_DONE));
-            controller.close();
-          }
-        }).catch((error) => controller.error(error));
-      },
-      cancel() {
-        requestController.abort();
-      },
-    });
-
-    return {
-      response: new Response(responseStream, { headers: SSE_HEADERS }),
-      url,
-      headers,
-      transformedBody: body,
-      responseFormat: FORMATS.OPENAI,
-    };
   }
 
-  async execute({ model, body, stream, credentials, signal, log, proxyOptions = null }) {
+  async execute({ model, body, stream, credentials, signal, proxyOptions = null, attemptBudget }) {
+    signal?.throwIfAborted();
     if (isAgentCapableRequest(body)) {
       try {
-        return await this.executeAgent({ model, body, stream, credentials, signal, proxyOptions });
+        return await this.executeAgent({ model, body, stream, credentials, signal, proxyOptions, attemptBudget });
       } catch (error) {
-        if (error.name === "AbortError") throw error;
+        signal?.throwIfAborted();
+        if (error.name === "AbortError" || error instanceof AttemptWindowExpired || error.code === UPSTREAM_DELIVERY_UNCONFIRMED) throw error;
+        const invalid = error.code === "unsupported_parameter" || error.code === IMAGE_PREFETCH_FAILURE.code;
         return {
-          response: new Response(JSON.stringify({
-            error: { message: error.message, type: error.code === "unsupported_parameter" ? "invalid_request_error" : "connection_error", code: error.code || "", ...(error.param ? { param: error.param } : {}) },
-          }), { status: error.code === "unsupported_parameter" ? HTTP_STATUS.BAD_REQUEST : HTTP_STATUS.SERVER_ERROR, headers: { "Content-Type": "application/json" } }),
+          response: Response.json({
+            error: {
+              message: invalid ? error.message : redactClientDiagnostic(error.message),
+              type: invalid ? "invalid_request_error" : "connection_error",
+              code: invalid ? error.code : "connection_error",
+              ...(invalid && error.param ? { param: error.param } : {}),
+            },
+          }, { status: invalid ? HTTP_STATUS.BAD_REQUEST : HTTP_STATUS.SERVER_ERROR }),
           url: `${PROVIDER_OAUTH.cursor?.agentEndpoint || ""}${AGENT_RUN_PATH}`,
           headers: {},
           transformedBody: body,
@@ -782,7 +929,7 @@ export class CursorExecutor extends BaseExecutor {
     }
 
     return {
-      response: Response.json({ error: { message: "Cursor AgentService cannot represent this request's roles or content blocks", type: "invalid_request_error" } }, { status: HTTP_STATUS.BAD_REQUEST }),
+      response: Response.json({ error: { message: "This destination cannot represent the supplied message roles, content blocks or tool identities", type: "invalid_request_error", code: "unsupported_parameter", param: "messages" } }, { status: HTTP_STATUS.BAD_REQUEST }),
       url: `${PROVIDER_OAUTH.cursor?.agentEndpoint || ""}${AGENT_RUN_PATH}`,
       headers: {},
       transformedBody: body,
@@ -790,384 +937,11 @@ export class CursorExecutor extends BaseExecutor {
   }
 
   transformProtobufToJSON(buffer, model, body) {
-    const responseId = `chatcmpl-cursor-${Date.now()}`;
-    const created = Math.floor(Date.now() / 1000);
-
-    let offset = 0;
-    let totalContent = "";
-    let totalThinking = "";
-    const toolCalls = [];
-    const toolCallsMap = new Map(); // Track streaming tool calls by ID
-    const finalizedIds = new Set();
-    let frameCount = 0;
-
-    debugLog(`[CURSOR BUFFER] Total length: ${buffer.length} bytes`);
-
-    while (offset < buffer.length) {
-      const frame = readCursorFrame(buffer, offset, frameCount, "");
-      if (frame.status === "done") break;
-      offset = frame.offset;
-      frameCount++;
-      if (frame.status === "skip") continue;
-      const payload = frame.payload;
-
-      // Check for JSON error frames (byte guard: skip toString on non-JSON frames)
-      if (payload.length > 0 && payload[0] === 0x7b) {
-        try {
-          const text = payload.toString("utf-8");
-          if (text.includes('"error"')) {
-            const hasContent = totalContent || toolCallsMap.size > 0;
-            debugLog(
-              `[CURSOR BUFFER] Error frame (hasContent=${hasContent}): ${text.slice(0, 500)}`
-            );
-            if (hasContent) {
-              break;
-            }
-            return createErrorResponse(JSON.parse(text));
-          }
-        } catch {}
-      }
-
-      const result = extractTextFromResponse(new Uint8Array(payload));
-      debugLog(`[CURSOR DECODED] Frame ${frameCount}:`, result);
-
-      if (result.error) {
-        const hasContent = totalContent || toolCallsMap.size > 0;
-        debugLog(`[CURSOR BUFFER] Decoded error (hasContent=${hasContent}): ${result.error}`);
-        if (hasContent) {
-          break;
-        }
-        return new Response(
-          JSON.stringify({
-            error: {
-              message: result.error,
-              type: "rate_limit_error",
-              code: "rate_limited"
-            }
-          }),
-          {
-            status: HTTP_STATUS.RATE_LIMITED,
-            headers: { "Content-Type": "application/json" }
-          }
-        );
-      }
-
-      if (result.toolCall) {
-        const tc = result.toolCall;
-
-        if (toolCallsMap.has(tc.id)) {
-          // Accumulate arguments for existing tool call
-          const existing = toolCallsMap.get(tc.id);
-          existing.function.arguments += tc.function.arguments;
-          existing.isLast = tc.isLast;
-        } else {
-          // New tool call
-          toolCallsMap.set(tc.id, { ...tc });
-        }
-
-        // Push to final array when isLast is true
-        if (tc.isLast) {
-          const finalToolCall = toolCallsMap.get(tc.id);
-          finalizedIds.add(tc.id);
-          toolCalls.push({
-            id: finalToolCall.id,
-            type: finalToolCall.type,
-            function: {
-              name: finalToolCall.function.name,
-              arguments: finalToolCall.function.arguments
-            }
-          });
-        }
-      }
-
-      if (result.text) totalContent += result.text;
-      if (result.thinking) totalThinking += result.thinking;
-    }
-
-    const visibleComposerContent = isComposerModel(model)
-      ? visibleComposerContentFromThinking(totalThinking)
-      : "";
-    const finalContent = totalContent || visibleComposerContent;
-
-    debugLog(
-      `[CURSOR BUFFER] Parsed ${frameCount} frames, toolCallsMap size: ${toolCallsMap.size}, finalized toolCalls: ${toolCalls.length}`
-    );
-
-    // Finalize all remaining tool calls in map (in case stream ended without isLast=true)
-    for (const [id, tc] of toolCallsMap.entries()) {
-      // Check if already in final array
-      if (!finalizedIds.has(id)) {
-        debugLog(`[CURSOR BUFFER] Finalizing incomplete tool call: ${id}, isLast=${tc.isLast}`);
-        toolCalls.push({
-          id: tc.id,
-          type: tc.type,
-          function: {
-            name: tc.function.name,
-            arguments: tc.function.arguments
-          }
-        });
-      }
-    }
-
-    debugLog(`[CURSOR BUFFER] Final toolCalls count: ${toolCalls.length}`);
-
-
-    const message = {
-      role: "assistant",
-      content: finalContent || null
-    };
-
-    if (toolCalls.length > 0) {
-      message.tool_calls = toolCalls;
-    }
-
-    const usage = estimateUsage(body, finalContent.length, FORMATS.OPENAI);
-
-    const completion = {
-      id: responseId,
-      object: "chat.completion",
-      created,
-      model,
-      choices: [{
-        index: 0,
-        message,
-        finish_reason: toolCalls.length > 0 ? "tool_calls" : "stop"
-      }],
-      usage
-    };
-
-    return new Response(JSON.stringify(completion), {
-      status: 200,
-      headers: { "Content-Type": "application/json" }
-    });
+    return bufferedResponse(buffer, model, body, false);
   }
 
   transformProtobufToSSE(buffer, model, body) {
-    const responseId = `chatcmpl-cursor-${Date.now()}`;
-    const created = Math.floor(Date.now() / 1000);
-
-    const chunks = [];
-    let offset = 0;
-    let totalContent = "";
-    let totalThinking = "";
-    let emittedComposerThinkingContentLength = 0;
-    const toolCalls = [];
-    const toolCallsMap = new Map(); // Track streaming tool calls by ID
-    const finalizedIds = new Set();
-    const emittedToolCallIds = new Set();
-    let frameCount = 0;
-
-    debugLog(`[CURSOR BUFFER SSE] Total length: ${buffer.length} bytes`);
-
-    while (offset < buffer.length) {
-      const frame = readCursorFrame(buffer, offset, frameCount, " SSE");
-      if (frame.status === "done") break;
-      offset = frame.offset;
-      frameCount++;
-      if (frame.status === "skip") continue;
-      const payload = frame.payload;
-
-      // Check for JSON error frames (byte-guard: only decode if starts with '{')
-      if (payload[0] === 0x7b) {
-        try {
-          const text = payload.toString("utf-8");
-          if (text.includes('"error"')) {
-            const hasContent = chunks.length > 0 || totalContent || toolCallsMap.size > 0;
-            debugLog(
-              `[CURSOR BUFFER SSE] Error frame (hasContent=${hasContent}): ${text.slice(0, 500)}`
-            );
-            if (hasContent) {
-              break;
-            }
-            return createErrorResponse(JSON.parse(text));
-          }
-        } catch {}
-      }
-
-      const result = extractTextFromResponse(new Uint8Array(payload));
-      debugLog(`[CURSOR DECODED SSE] Frame ${frameCount}:`, result);
-
-      if (result.error) {
-        const hasContent = chunks.length > 0 || totalContent || toolCallsMap.size > 0;
-        debugLog(`[CURSOR BUFFER SSE] Decoded error (hasContent=${hasContent}): ${result.error}`);
-        if (hasContent) {
-          break;
-        }
-        return new Response(
-          JSON.stringify({
-            error: {
-              message: result.error,
-              type: "rate_limit_error",
-              code: "rate_limited"
-            }
-          }),
-          {
-            status: HTTP_STATUS.RATE_LIMITED,
-            headers: { "Content-Type": "application/json" }
-          }
-        );
-      }
-
-      if (result.toolCall) {
-        const tc = result.toolCall;
-
-        if (chunks.length === 0) {
-          chunks.push(chatChunkSse({ id: responseId, created, model, delta: { role: "assistant", content: "" } }));
-        }
-
-        if (toolCallsMap.has(tc.id)) {
-          // Accumulate arguments for existing tool call
-          const existing = toolCallsMap.get(tc.id);
-          const oldArgsLen = existing.function.arguments.length;
-          existing.function.arguments += tc.function.arguments;
-          existing.isLast = tc.isLast;
-
-          // Stream the delta arguments
-          if (tc.function.arguments) {
-            emittedToolCallIds.add(tc.id);
-            chunks.push(chatChunkSse({
-              id: responseId, created, model,
-              delta: {
-                tool_calls: [
-                  {
-                    index: existing.index,
-                    id: tc.id,
-                    type: "function",
-                    function: {
-                      name: tc.function.name,
-                      arguments: tc.function.arguments
-                    }
-                  }
-                ]
-              }
-            }));
-          }
-        } else {
-          // New tool call - assign index and add to map
-          const toolCallIndex = toolCalls.length;
-          finalizedIds.add(tc.id);
-          toolCalls.push({ ...tc, index: toolCallIndex });
-          toolCallsMap.set(tc.id, { ...tc, index: toolCallIndex });
-
-          // Stream initial tool call with name
-          emittedToolCallIds.add(tc.id);
-          chunks.push(chatChunkSse({
-            id: responseId, created, model,
-            delta: {
-              tool_calls: [
-                {
-                  index: toolCallIndex,
-                  id: tc.id,
-                  type: "function",
-                  function: {
-                    name: tc.function.name,
-                    arguments: tc.function.arguments
-                  }
-                }
-              ]
-            }
-          }));
-        }
-      }
-
-      if (result.text) {
-        totalContent += result.text;
-        chunks.push(chatChunkSse({
-          id: responseId, created, model,
-          delta:
-            chunks.length === 0 && toolCalls.length === 0
-              ? { role: "assistant", content: result.text }
-              : { content: result.text }
-        }));
-      }
-
-      if (isComposerModel(model) && result.thinking) {
-        totalThinking += result.thinking;
-        const visibleContent = visibleComposerContentFromThinking(totalThinking);
-        if (visibleContent.length > emittedComposerThinkingContentLength) {
-          const deltaContent = visibleContent.slice(emittedComposerThinkingContentLength);
-          emittedComposerThinkingContentLength = visibleContent.length;
-          totalContent += deltaContent;
-          chunks.push(chatChunkSse({
-            id: responseId, created, model,
-            delta:
-              chunks.length === 0 && toolCalls.length === 0
-                ? { role: "assistant", content: deltaContent }
-                : { content: deltaContent }
-          }));
-        }
-      }
-    }
-
-    debugLog(
-      `[CURSOR BUFFER SSE] Parsed ${frameCount} frames, toolCallsMap size: ${toolCallsMap.size}, toolCalls array: ${toolCalls.length}`
-    );
-
-    // Finalize all remaining tool calls in map (stream may have ended without isLast=true)
-    for (const [id, tc] of toolCallsMap.entries()) {
-      if (!finalizedIds.has(id)) {
-        debugLog(`[CURSOR BUFFER SSE] Finalizing incomplete tool call: ${id}, isLast=${tc.isLast}`);
-        const toolCallIndex = toolCalls.length;
-        toolCalls.push({
-          id: tc.id,
-          type: tc.type,
-          index: toolCallIndex,
-          function: {
-            name: tc.function.name,
-            arguments: tc.function.arguments
-          }
-        });
-
-        // Emit SSE chunk for the finalized tool call if not already emitted
-        if (!emittedToolCallIds.has(tc.id)) {
-          chunks.push(chatChunkSse({
-            id: responseId, created, model,
-            delta: {
-              tool_calls: [
-                {
-                  index: toolCallIndex,
-                  id: tc.id,
-                  type: "function",
-                  function: {
-                    name: tc.function.name,
-                    arguments: tc.function.arguments
-                  }
-                }
-              ]
-            }
-          }));
-        }
-      }
-    }
-
-    if (chunks.length === 0 && toolCalls.length === 0) {
-      chunks.push(chatChunkSse({ id: responseId, created, model, delta: { role: "assistant", content: "" } }));
-    }
-
-    const usage = estimateUsage(body, totalContent.length, FORMATS.OPENAI);
-
-    chunks.push(
-      `data: ${JSON.stringify({
-        id: responseId,
-        object: "chat.completion.chunk",
-        created,
-        model,
-        choices: [
-          {
-            index: 0,
-            delta: {},
-            finish_reason: toolCalls.length > 0 ? "tool_calls" : "stop"
-          }
-        ],
-        usage
-      })}\n\n`
-    );
-    chunks.push(SSE_DONE);
-
-    return new Response(chunks.join(""), {
-      status: 200,
-      headers: { ...SSE_HEADERS }
-    });
+    return bufferedResponse(buffer, model, body, true);
   }
 
   canRefreshCredentials() {

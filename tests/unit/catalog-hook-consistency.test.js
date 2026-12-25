@@ -1,4 +1,4 @@
-import { beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 const state = vi.hoisted(() => ({ values: [], cursor: 0 }));
 vi.mock("react", () => ({
   useState: initial => { const index = state.cursor++; if (!(index in state.values)) state.values[index] = typeof initial === "function" ? initial() : initial; return [state.values[index], value => { state.values[index] = value; }]; },
@@ -14,6 +14,25 @@ beforeEach(() => {
     { provider: "openai", model: "gpt-5.6-sol", fullModel: "openai/gpt-5.6-sol", caps: { contextWindow: 999999, vision: true } },
   ] }) }));
 });
+afterEach(() => vi.unstubAllGlobals());
+
+it("rejects a stale capability response after saving a provider-scoped audio declaration", async () => {
+  const route = "openai-compatible-chat-a/opaque";
+  const reply = audioInput => ({ ok: true, json: async () => ({ models: [{ fullModel: route, model: "opaque", caps: { audioInput } }] }) });
+  let resolveOld;
+  fetch.mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve; })).mockResolvedValueOnce(reply(true));
+  const { useModelCaps } = await import("@/shared/hooks/useModelCaps.js");
+  useModelCaps();
+  window.addEventListener.mock.calls.find(([event]) => event === "customModelChanged")[1]();
+  await vi.waitFor(() => expect(state.values[0][route]?.audioInput).toBe(true));
+  resolveOld(reply(false));
+  await new Promise(setImmediate);
+  state.cursor = 0;
+  const { getCaps } = useModelCaps();
+  expect(getCaps(route).audioInput).toBe(true);
+  expect(getCaps("openai-compatible-chat-b/opaque").audioInput).toBe(false);
+});
+
 it("resolves qualified aliases within the provider instead of another provider's bare ID", async () => {
   const { useModelCaps } = await import("@/shared/hooks/useModelCaps.js");
   useModelCaps();

@@ -1,6 +1,9 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { proxyAwareFetch } from "./proxyFetch.js";
-import { ACCOUNT_REDIRECT_STATUSES } from "../config/accountTransport.js";
+import {
+  ACCOUNT_REDIRECT_STATUSES, UPSTREAM_CAPACITY_ERRORS, UPSTREAM_DELIVERY_UNCONFIRMED,
+  UpstreamHeadersTimeout, unconfirmedDelivery,
+} from "../config/accountTransport.js";
 
 export function discardAccountResponse(response) {
   try { void Promise.resolve(response?.body?.cancel?.()).catch(() => {}); } catch { /* Already owned or closed. */ }
@@ -15,6 +18,9 @@ export function fetchWithAccountPolicy(url, init = {}, policy = null) {
   return proxyAwareFetch(url, { ...init, redirect: "manual" }, policy).then(response => {
     if (signal?.aborted) {
       discardAccountResponse(response);
+      // Even a transport that ignores its signal cannot make an observed
+      // late POST response safe to repeat as a failed connection.
+      if (signal.reason instanceof UpstreamHeadersTimeout && init.method === "POST") throw unconfirmedDelivery();
       signal.throwIfAborted();
     }
     if (ACCOUNT_REDIRECT_STATUSES.includes(response.status)) {
@@ -46,7 +52,9 @@ export function hasAccountProxyPolicy(policy) {
 }
 
 export function isAccountRoutingFailure(error) {
-  return typeof error?.message === "string" && error.message.startsWith("[ProxyFetch]");
+  return error?.code === UPSTREAM_DELIVERY_UNCONFIRMED || error?.code === "ACCOUNT_REDIRECT_REFUSED"
+    || UPSTREAM_CAPACITY_ERRORS.has(error?.code) || UPSTREAM_CAPACITY_ERRORS.has(error?.cause?.code)
+    || (typeof error?.message === "string" && error.message.startsWith("[ProxyFetch]"));
 }
 
 export function createAccountTransport(credentials, { signal = null, proxyOptions = null } = {}) {

@@ -12,9 +12,54 @@ const subscribeLocation = () => () => {};
 const getLocationSnapshot = () => window.location.origin;
 const getServerLocationSnapshot = () => "";
 
-// Providers using the dynamic-port local callback proxy.
+// Providers using fixed or dynamic loopback callback listeners.
 // Browser OAuth: popup → auto callback → auto exchange → poll-status.
-const PROXY_OAUTH_PROVIDERS = new Set(["trae", "windsurf", "zed"]);
+const PROXY_OAUTH_PROVIDERS = new Set(["trae", "windsurf", "zed", "codex", "xai"]);
+const DEVICE_PROVIDERS = new Set(["github", "kiro", "kimi", "kimi-coding", "kilocode", "codebuddy-cn", "codebuddy-intl", "qoder", "grok-cli"]);
+
+function post(provider, action, data, signal) {
+  return fetch(`/api/oauth/${provider}/${action}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(data),
+    signal,
+    keepalive: action === "stop-proxy",
+  });
+}
+
+function stopLogin(flow) {
+  if (!flow) return;
+  flow.controller.abort();
+  clearTimeout(flow.timer);
+  try { if (flow.popup && !flow.popup.closed) flow.popup.close(); } catch { /* Detached or isolated popup. */ }
+  const auth = flow.auth;
+  if (!auth || flow.stopSent) return;
+  flow.stopSent = true;
+  const data = { state: auth.state };
+  if (googleOAuthProfile(flow.provider)) {
+    data.redirectUri = auth.redirectUri;
+    data.codeVerifier = auth.codeVerifier;
+  }
+  void post(flow.provider, "stop-proxy", data).catch(() => {});
+}
+
+function deviceDetails(provider, data) {
+  if (provider === "kiro") return {
+    _clientId: data._clientId, _clientSecret: data._clientSecret, _region: data._region,
+    _authMethod: data._authMethod, _startUrl: data._startUrl,
+  };
+  if (provider === "qoder") return {
+    _qoderNonce: data._qoderNonce, _qoderMachineId: data._qoderMachineId, _qoderVerifier: data.codeVerifier,
+  };
+  if (provider === "kimi" || provider === "kimi-coding") return { _kimiDeviceId: data._kimiDeviceId };
+  return null;
+}
+
+function browserUrl(value) {
+  if (typeof value !== "string" || !URL.canParse(value)) return false;
+  const url = new URL(value);
+  return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password;
+}
 
 // Providers offering a paste-token fallback (import-token flow).
 // UX warns if the IDE (which issues the token) is not installed.
@@ -54,688 +99,238 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
   const [authMode, setAuthMode] = useState("browser"); // "browser" | "paste-token"
   const [pasteToken, setPasteToken] = useState("");
   const [ideStatus, setIdeStatus] = useState(null);
-  const popupRef = useRef(null);
-  const pollingAbortRef = useRef(false);
-  const openedRef = useRef(false);
-  // Proxy-flow session ledger: which provider's proxy THIS modal session
-  // started, and whether its stop was already sent. Every stop-proxy call is
-  // gated on this — parent re-renders can never spam it, and a close stops
-  // the owned proxy exactly once.
-  const flowRef = useRef({ proxyStarted: false, proxyProvider: null, stopSent: false });
-  // Parent callbacks are stored in refs so effect/callback identities stay
-  // stable across parent re-renders (the page passes fresh inline closures).
-  // Synced by the ref-sync effect below (placed after all callbacks are
-  // defined); the open effect then depends only on stable primitives.
+  const [busy, setBusy] = useState(false);
+  const flowRef = useRef(null);
   const onSuccessRef = useRef(onSuccess);
-  const onCloseRef = useRef(onClose);
-  const isOpenRef = useRef(isOpen);
-  const startOAuthFlowRef = useRef(null);
+  const startRef = useRef(null);
   const { copied, copy } = useCopyToClipboard();
-
   const locationOrigin = useSyncExternalStore(subscribeLocation, getLocationSnapshot, getServerLocationSnapshot);
-  const isLocalhost = locationOrigin ? ["localhost", "127.0.0.1"].includes(new URL(locationOrigin).hostname) : false;
-  const placeholderUrl = `${locationOrigin}/callback?code=...`;
-  const callbackProcessedRef = useRef(false);
+  const placeholderUrl = `${authData?.redirectUri || `${locationOrigin}/callback`}?code=...`;
 
-  // Define all useCallback hooks BEFORE the useEffects that reference them
-
-  // Exchange tokens
-  const exchangeTokens = useCallback(async (code, state) => {
-    if (!authData) return;
-    try {
-      const res = await fetch(`/api/oauth/${provider}/exchange`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          code,
-          redirectUri: authData.redirectUri,
-          codeVerifier: authData.codeVerifier,
-          state,
-          // Zed: thread the login attempt's system_id so the stored
-          // connection keeps the id sent to zed.dev (see register-session).
-          ...(authData.systemId ? { systemId: authData.systemId } : {}),
-          ...(oauthMeta ? { meta: oauthMeta } : {}),
-        }),
-      });
-
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error?.message || data.error);
-
-      setStep("success");
-      onSuccessRef.current?.();
-    } catch (err) {
-      setError(err.message);
-      setStep("error");
-    }
-  }, [authData, provider, oauthMeta]);
-
-  const completeXaiManualCode = useCallback(async (code) => {
-    if (!authData?.state) return;
-    try {
-      const res = await fetch("/api/oauth/xai/manual-code", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ code, state: authData.state }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error);
-
-      setStep("success");
-      onSuccessRef.current?.();
-    } catch (err) {
-      setError(err.message);
-      setStep("error");
-    }
-  }, [authData]);
-
-  // Poll for device code token
-  const startPolling = useCallback(async (deviceCode, codeVerifier, interval, extraData, deadlineMs) => {
-    pollingAbortRef.current = false;
-    setPolling(true);
-    // Honor the upstream's expires_in when supplied (qoder sets 300s) so we
-    // don't time out earlier than the device code itself. Default 120s
-    // matches the prior behavior for providers that don't surface a value.
-    const startedAt = Date.now();
-    const deadline = startedAt + (Number.isFinite(deadlineMs) && deadlineMs > 0 ? deadlineMs : 120_000);
-
-    while (Date.now() < deadline) {
-      // Check if polling should be aborted
-      if (pollingAbortRef.current) {
-        console.log("[OAuthModal] Polling aborted");
-        setPolling(false);
-        return;
-      }
-
-      await new Promise((r) => setTimeout(r, interval * 1000));
-
-      // Check again after sleep
-      if (pollingAbortRef.current) {
-        console.log("[OAuthModal] Polling aborted after sleep");
-        setPolling(false);
-        return;
-      }
-
-      try {
-        const res = await fetch(`/api/oauth/${provider}/poll`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ deviceCode, codeVerifier, extraData }),
-        });
-
-        const data = await res.json();
-
-        if (data.success) {
-          pollingAbortRef.current = true; // Stop polling immediately
-          setStep("success");
-          setPolling(false);
-          onSuccessRef.current?.();
-          return;
-        }
-
-        if (data.error === "expired_token" || data.error === "access_denied") {
-          throw new Error(data.errorDescription || data.error);
-        }
-
-        if (data.error === "slow_down") {
-          interval = Math.min(interval + 5, 30);
-        }
-      } catch (err) {
-        setError(err.message);
-        setStep("error");
-        setPolling(false);
-        return;
-      }
-    }
-
-    setError("Authorization timeout");
-    setStep("error");
+  const complete = useCallback((flow, failure) => {
+    if (flow.controller.signal.aborted || flowRef.current !== flow) return;
+    stopLogin(flow);
     setPolling(false);
-  }, [provider]);
-
-  // Stop the proxy owned by THIS modal session, at most once. Re-renders,
-  // repeated closes, and post-completion calls are all no-ops by construction.
-  const stopOwnedProxy = useCallback(() => {
-    const flow = flowRef.current;
-    if (flow.proxyStarted && !flow.stopSent && flow.proxyProvider) {
-      flow.stopSent = true;
-      fetch(`/api/oauth/${flow.proxyProvider}/stop-proxy`).catch(() => {});
-    }
+    setBusy(false);
+    setCallbackUrl("");
+    setPasteToken("");
+    setAuthData(null);
+    setDeviceData(null);
+    setError(failure || null);
+    setStep(failure ? "error" : "success");
+    if (!failure) onSuccessRef.current?.();
   }, []);
 
-  // Trae/Windsurf/Zed proxy OAuth flow: dynamic-port local callback → auto exchange.
-  const startProxyFlow = useCallback(async (providerId) => {
-    // 1. Start the local callback server (returns a dynamic port + callback URL).
-    const startRes = await fetch(`/api/oauth/${providerId}/start-proxy`);
-    const startData = await startRes.json();
-    if (!startRes.ok || !startData.success || !startData.callbackUrl) {
-      throw new Error(startData.reason || startData.error || `Failed to start ${providerId} callback server`);
-    }
-    // Take ownership immediately so a close during the remaining flight still
-    // cleans this proxy up (via the close effect or the abort below).
-    flowRef.current.proxyStarted = true;
-    flowRef.current.proxyProvider = providerId;
-    flowRef.current.stopSent = false;
-    if (!isOpenRef.current) {
-      stopOwnedProxy();
-      return;
-    }
-    // 2. Build the authorize URL with redirect_uri = proxy callback URL.
-    const authorizeUrl = new URL(`/api/oauth/${providerId}/authorize`, window.location.origin);
-    authorizeUrl.searchParams.set("redirect_uri", startData.callbackUrl);
-    const authRes = await fetch(authorizeUrl);
-    const authData = await authRes.json();
-    if (!authRes.ok) {
-      stopOwnedProxy();
-      throw new Error(authData.error);
-    }
-    if (!isOpenRef.current) {
-      stopOwnedProxy();
-      return;
-    }
-    // 3. Register the session so the proxy can match the incoming callback.
-    //    Zed also passes code_verifier (encodes the RSA private key for decrypt)
-    //    + systemId; sent via POST body so secrets never land in URL/query logs.
-    const regBody = { state: authData.state };
-    if (authData.codeVerifier) regBody.codeVerifier = authData.codeVerifier;
-    if (authData.systemId) regBody.systemId = authData.systemId;
-    const regRes = await fetch(`/api/oauth/${providerId}/register-session`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(regBody),
-    });
-    let regData = null;
-    try {
-      regData = await regRes.json();
-    } catch {
-      regData = null;
-    }
-    if (!regRes.ok || regData?.success === false) {
-      stopOwnedProxy();
-      throw new Error(regData?.error || "Failed to register login session; please retry");
-    }
-    if (!isOpenRef.current) return; // closed mid-flight: close effect owns cleanup now
-    // 4. Open popup; proxy auto-exchanges on callback, modal polls poll-status.
-    setAuthData({ ...authData, proxyProvider: providerId });
-    setStep("waiting");
-    popupRef.current = window.open(authData.authUrl, "oauth_popup", "width=600,height=700");
-    if (!popupRef.current) setStep("input"); // popup blocked → fall back to manual paste
-  }, [stopOwnedProxy]);
-
-  // Start OAuth flow (plain function by design: it is only invoked from the
-  // open effect via ref and from user actions, so memoization would only add
-  // an identity that re-triggers effects on every parent re-render).
-  const startOAuthFlow = async () => {
-    if (!provider) return;
-    try {
-      setError(null);
-
-      // Trae/Windsurf: proxy OAuth (browser mode) — handled by dedicated flow.
-      // Paste-token mode is handled by handleManualSubmit (no /authorize call).
-      if (PROXY_OAUTH_PROVIDERS.has(provider) && authMode === "browser") {
-        await startProxyFlow(provider);
-        return;
-      }
-
-      // Device code flow providers (must match oauth providers with flowType: "device_code")
-      const deviceCodeProviders = [
-        "github",
-        "kiro",
-        "kimi",
-        "kimi-coding",
-        "kilocode",
-        "codebuddy-cn",
-        "codebuddy-intl",
-        "qoder",
-        "grok-cli",
-      ];
-      if (deviceCodeProviders.includes(provider)) {
-        setIsDeviceCode(true);
-        setStep("waiting");
-
-        const deviceCodeUrl = new URL(`/api/oauth/${provider}/device-code`, window.location.origin);
-        if (provider === "kiro" && idcConfig?.startUrl) {
-          deviceCodeUrl.searchParams.set("start_url", idcConfig.startUrl);
-          if (idcConfig.region) {
-            deviceCodeUrl.searchParams.set("region", idcConfig.region);
-          }
-          deviceCodeUrl.searchParams.set("auth_method", "idc");
-        }
-        const res = await fetch(deviceCodeUrl.toString());
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error);
-
-        setDeviceData(data);
-
-        // Auto-open verification URL in new tab
-        const verifyUrl = data.verification_uri_complete || data.verification_uri;
-        if (verifyUrl) window.open(verifyUrl, "_blank", "noopener,noreferrer");
-
-        // Pass extraData for Kiro (contains _clientId, _clientSecret) and
-        // Qoder (contains _qoderMachineId / _qoderNonce — needed so mapTokens
-        // can persist the machine id alongside the token).
-        const extraData = provider === "kiro"
-          ? {
-              _clientId: data._clientId,
-              _clientSecret: data._clientSecret,
-              _region: data._region,
-              _authMethod: data._authMethod,
-              _startUrl: data._startUrl,
-            }
-          : provider === "qoder"
-          ? {
-              _qoderNonce: data._qoderNonce,
-              _qoderMachineId: data._qoderMachineId,
-              _qoderVerifier: data.codeVerifier,
-            }
-          : (provider === "kimi" || provider === "kimi-coding")
-          ? { _kimiDeviceId: data._kimiDeviceId }
-          : null;
-        startPolling(
-          data.device_code,
-          data.codeVerifier,
-          data.interval || 5,
-          extraData,
-          // Use the upstream's expires_in if present so we don't time out
-          // before the device code itself (qoder gives 300s).
-          Number.isFinite(data.expires_in) && data.expires_in > 0
-            ? data.expires_in * 1000
-            : undefined,
-        );
-        return;
-      }
-
-      // Authorization code flow - build redirect URI (some providers require fixed ports)
-      const appPort = window.location.port || (window.location.protocol === "https:" ? "443" : "80");
-      let redirectUri;
-      if (provider === "codex") {
-        redirectUri = "http://localhost:1455/auth/callback";
-      } else if (provider === "xai") {
-        redirectUri = "http://127.0.0.1:56121/callback";
-      } else {
-        redirectUri = `http://localhost:${appPort}/callback`;
-      }
-
-      // Build authorize URL first to get codeVerifier/state for codex server-side mode
-      const authorizeUrl = new URL(`/api/oauth/${provider}/authorize`, window.location.origin);
-      authorizeUrl.searchParams.set("redirect_uri", redirectUri);
-      if (oauthMeta) {
-        Object.entries(oauthMeta).forEach(([k, v]) => { if (v) authorizeUrl.searchParams.set(k, v); });
-      }
-      const res = await fetch(authorizeUrl.toString(), { cache: "no-store" });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error?.message || data.error);
-
-      // Codex: start proxy with server-side session (auto-exchange) + fallback to channels
-      let codexProxyActive = false;
-      let codexServerSide = false;
-      if (provider === "codex") {
-        try {
-          const proxyUrl = new URL(`/api/oauth/codex/start-proxy`, window.location.origin);
-          proxyUrl.searchParams.set("app_port", appPort);
-          proxyUrl.searchParams.set("state", data.state);
-          proxyUrl.searchParams.set("code_verifier", data.codeVerifier);
-          proxyUrl.searchParams.set("redirect_uri", redirectUri);
-          const proxyRes = await fetch(proxyUrl.toString());
-          const proxyData = await proxyRes.json();
-          codexProxyActive = proxyData.success;
-          codexServerSide = !!proxyData.serverSide;
-        } catch {
-          codexProxyActive = false;
-        }
-      }
-
-      // xAI: same fixed-port server-side proxy pattern as codex (port 56121)
-      let xaiProxyActive = false;
-      let xaiServerSide = false;
-      if (provider === "xai") {
-        try {
-          const proxyUrl = new URL(`/api/oauth/xai/start-proxy`, window.location.origin);
-          proxyUrl.searchParams.set("app_port", appPort);
-          proxyUrl.searchParams.set("state", data.state);
-          proxyUrl.searchParams.set("code_verifier", data.codeVerifier);
-          proxyUrl.searchParams.set("redirect_uri", redirectUri);
-          const proxyRes = await fetch(proxyUrl.toString());
-          const proxyData = await proxyRes.json();
-          xaiProxyActive = proxyData.success;
-          xaiServerSide = !!proxyData.serverSide;
-          if (!xaiProxyActive && proxyData.reason === "port_busy") {
-            throw new Error("Port 56121 in use; close the conflicting process and retry");
-          }
-        } catch (e) {
-          if (e?.message) throw e;
-          xaiProxyActive = false;
-        }
-      }
-
-      setAuthData({ ...data, redirectUri, codexServerSide, xaiServerSide });
-
-      // Take ownership of server-side proxies so close stops them exactly once
-      // (replaces the per-provider stop branches; same behavior, one ledger).
-      if ((provider === "codex" && codexProxyActive) || (provider === "xai" && xaiProxyActive)) {
-        flowRef.current.proxyStarted = true;
-        flowRef.current.proxyProvider = provider;
-        flowRef.current.stopSent = false;
-      }
-
-      // Guard: device_code providers return authUrl:null from /authorize. Never window.open(null)
-      // (browsers coerce it to the relative path ".../null").
-      if (!data.authUrl) {
-        if (data.flowType === "device_code") {
-          throw new Error(
-            `Provider ${provider} uses device-code login but is not wired in the OAuth modal device-code list`
-          );
-        }
-        throw new Error("No authorization URL returned from OAuth provider");
-      }
-
-      if (provider === "codex" && codexProxyActive) {
-        // Proxy active: callback will be handled server-side (auto-exchange) or via channels (fallback)
-        setStep("waiting");
-        popupRef.current = window.open(data.authUrl, "oauth_popup", "width=600,height=700");
-        if (!popupRef.current) {
-          setStep("input");
-        }
-      } else if (provider === "xai" && xaiProxyActive) {
-        setStep("waiting");
-        popupRef.current = window.open(data.authUrl, "oauth_popup", "width=600,height=700");
-        if (!popupRef.current) {
-          setStep("input");
-        }
-      } else if (!isLocalhost || provider === "codex" || provider === "xai") {
-        // Non-localhost or proxy failed: manual input mode
-        setStep("input");
-        window.open(data.authUrl, "_blank");
-      } else {
-        // Localhost (non-Codex/xAI): Open popup and wait for message
-        setStep("waiting");
-        popupRef.current = window.open(data.authUrl, "oauth_popup", "width=600,height=700");
-        if (!popupRef.current) {
-          setStep("input");
-        }
-      }
-    } catch (err) {
-      setError(err.message);
-      setStep("error");
-    }
-  };
-
-  // Sync latest props/flow into refs after every render (no dep array).
-  // The open effect below then depends only on stable primitives.
-  useEffect(() => {
-    onSuccessRef.current = onSuccess;
-    onCloseRef.current = onClose;
-    isOpenRef.current = isOpen;
-    startOAuthFlowRef.current = startOAuthFlow;
-  });
-
-  // Reset state and start OAuth when modal opens — exactly once per open.
-  // Guarded by openedRef so StrictMode/effect re-runs never open extra tabs.
-  useEffect(() => {
-    if (!isOpen || !provider) return;
-    if (openedRef.current) return;
-    openedRef.current = true;
-    setAuthData(null);
-    setCallbackUrl("");
+  const submit = useCallback(async (flow, body, action = "exchange") => {
+    if (!flow || flow !== flowRef.current || flow.busy || flow.controller.signal.aborted) return;
+    flow.busy = true;
+    setBusy(true);
     setError(null);
-    setIsDeviceCode(false);
-    setDeviceData(null);
-    setPolling(false);
-    setAuthMode("browser");
-    setPasteToken("");
-    setIdeStatus(null);
-    pollingAbortRef.current = false;
-    flowRef.current = { proxyStarted: false, proxyProvider: null, stopSent: false };
-    // Best-effort IDE detection for paste-token providers (Trae/Windsurf)
-    if (PASTE_TOKEN_PROVIDERS[provider]) {
-      fetch(`/api/oauth/${provider}/ide-status`)
-        .then((r) => r.json())
-        .then((data) => setIdeStatus(data))
-        .catch(() => setIdeStatus({ installed: false, path: null }));
+    const { signal } = flow.controller;
+    try {
+      const res = await post(flow.provider, action, body, signal);
+      const data = await res.json();
+      if (signal.aborted) return;
+      if (res.ok && data.success === true) return complete(flow);
+      if (data.code === "callback_claimed" && flow.auth?.serverSide) {
+        // The loopback request won; let its poll report the authoritative result.
+        return;
+      }
+      if (data.code === "invalid_callback") {
+        flow.busy = false;
+        setBusy(false);
+        setError(data.error);
+        return;
+      }
+      complete(flow, data.error?.message || data.error || "Authentication failed");
+    } catch {
+      complete(flow, "Could not complete sign-in. Check the connection and try again.");
     }
-    startOAuthFlowRef.current();
-  }, [isOpen, provider]);
+  }, [complete]);
 
-  // Cleanup when the modal closes: abort polling and stop the proxy THIS
-  // session started, exactly once. Deps are stable primitives, so unrelated
-  // parent re-renders cannot reach the stop call (previously every parent
-  // render re-fired stop-proxy while the modal was closed).
-  useEffect(() => {
-    if (isOpen) return;
-    pollingAbortRef.current = true;
-    openedRef.current = false;
-    stopOwnedProxy();
-    flowRef.current = { proxyStarted: false, proxyProvider: null, stopSent: false };
-  }, [isOpen, provider, stopOwnedProxy]);
-
-  // Server-side proxy mode (codex/xai fixed-port + trae/windsurf dynamic-port):
-  // poll status until the proxy auto-exchanges and saves the connection.
-  useEffect(() => {
-    const pollProvider = authData?.codexServerSide
-      ? "codex"
-      : authData?.xaiServerSide
-        ? "xai"
-        : authData?.proxyProvider
-          ? authData.proxyProvider
-          : null;
-    if (!pollProvider || !authData?.state) return;
-    if (callbackProcessedRef.current) return;
-    let cancelled = false;
-    const POLL_INTERVAL_MS = 1500;
-    const MAX_ATTEMPTS = 200; // ~5 minutes
-    let attempts = 0;
-
+  const poll = useCallback((flow, device) => {
+    const { signal } = flow.controller;
+    const data = flow.auth;
+    let interval = device && Number.isFinite(device.interval) && device.interval > 0 ? device.interval * 1000 : device ? 5000 : 1500;
+    const lifetime = device ? (Number.isFinite(device.expires_in) && device.expires_in > 0 ? device.expires_in * 1000 : 120000) : 300000;
+    const deadline = Date.now() + lifetime;
+    const body = device ? {
+      deviceCode: device.device_code, codeVerifier: device.codeVerifier, extraData: deviceDetails(flow.provider, device),
+    } : { state: data.state };
     const tick = async () => {
-      if (cancelled || callbackProcessedRef.current) return;
-      attempts += 1;
+      if (signal.aborted) return;
+      if (Date.now() >= deadline) return complete(flow, "Authorization timeout");
       try {
-          const res = await fetch(`/api/oauth/${pollProvider}/poll-status?state=${encodeURIComponent(authData.state)}`);
-        const data = await res.json();
-        if (cancelled || callbackProcessedRef.current) return;
-        if (data.status === "done") {
-          callbackProcessedRef.current = true;
-          setStep("success");
-          onSuccessRef.current?.();
-          return;
-        }
-        if (data.status === "error") {
-          callbackProcessedRef.current = true;
-          setError(data.error || "Authentication failed");
-          setStep("error");
-          return;
+        const res = await post(flow.provider, device ? "poll" : "poll-status", body, signal);
+        const reply = await res.json();
+        if (signal.aborted) return;
+        if (!res.ok) return complete(flow, reply.error?.message || reply.error || "Authentication failed");
+        if (device) {
+          if (reply.success === true) return complete(flow);
+          if (!reply.pending) return complete(flow, reply.error === "expired_token" ? "Authorization expired" : "Authorization failed or was declined");
+          if (reply.error === "slow_down") interval += 5000;
+        } else {
+          if (reply.status === "done") return complete(flow);
+          if (reply.status === "error") return complete(flow, reply.error || "Authentication failed");
+          if (reply.status === "unknown" && !flow.busy) return complete(flow, "This login has expired. Start a new login.");
         }
       } catch {
-        // Network error, keep polling
+        if (signal.aborted) return;
+        if (device) return complete(flow, "Unable to check device authorization");
       }
-      if (attempts >= MAX_ATTEMPTS) {
-        callbackProcessedRef.current = true;
-        setError("Authentication timeout");
-        setStep("error");
-        return;
-      }
-      setTimeout(tick, POLL_INTERVAL_MS);
+      flow.timer = setTimeout(tick, Math.min(interval, deadline - Date.now()));
     };
-    setTimeout(tick, POLL_INTERVAL_MS);
-    return () => { cancelled = true; };
-  }, [authData]);
+    flow.timer = setTimeout(tick, Math.min(interval, lifetime));
+  }, [complete]);
 
-  // Listen for OAuth callback via multiple methods
-  useEffect(() => {
-    if (!authData) return;
-    callbackProcessedRef.current = false; // Reset when authData changes
-
-    // Handler for callback data - only process once
-    const handleCallback = async (data) => {
-      if (callbackProcessedRef.current) return; // Already processed
-
-      if (googleOAuthProfile(provider) && (!authData.state || data?.state !== authData.state)) return;
-      const { code, token, state, error: callbackError, errorDescription } = data;
-
-      if (callbackError) {
-        callbackProcessedRef.current = true;
-        setError(errorDescription || callbackError);
-        setStep("error");
-        return;
-      }
-
-      if (token || code) {
-        callbackProcessedRef.current = true;
-        await exchangeTokens(token || code, state);
-      }
-    };
-
-    // Method 1: postMessage from popup
-    const handleMessage = (event) => {
-      // Allow messages from same origin or localhost (any port)
-      const isLocalhost = event.origin.includes("localhost") || event.origin.includes("127.0.0.1");
-      const isSameOrigin = event.origin === window.location.origin;
-      if (!isLocalhost && !isSameOrigin) return;
-      if (googleOAuthProfile(provider) && event.origin !== new URL(authData.redirectUri).origin) return;
-      
-      if (event.data?.type === "oauth_callback") {
-        handleCallback(event.data.data);
-      }
-    };
-    window.addEventListener("message", handleMessage);
-
-    // Method 2: BroadcastChannel
-    let channel;
-    try {
-      channel = new BroadcastChannel("oauth_callback");
-      channel.onmessage = (event) => handleCallback(event.data);
-    } catch (e) {
-      console.log("BroadcastChannel not supported");
+  const startOAuthFlow = async (mode = "browser") => {
+    stopLogin(flowRef.current);
+    const flow = { provider, controller: new AbortController() };
+    flowRef.current = flow;
+    const { signal } = flow.controller;
+    const device = DEVICE_PROVIDERS.has(provider);
+    setStep(mode === "browser" ? "waiting" : "input");
+    setAuthMode(mode);
+    setAuthData(null);
+    setDeviceData(null);
+    setIsDeviceCode(device);
+    setPolling(false);
+    setBusy(false);
+    setError(null);
+    setCallbackUrl("");
+    setPasteToken("");
+    setIdeStatus(null);
+    if (mode === "paste-token") {
+      try {
+        const res = await fetch(`/api/oauth/${provider}/ide-status`, { signal });
+        const status = await res.json();
+        if (!signal.aborted && res.ok) setIdeStatus(status);
+      } catch { /* Detection is optional. */ }
+      return;
     }
-
-    // Method 3: localStorage event
-    const handleStorage = (event) => {
-      if (event.key === "oauth_callback" && event.newValue) {
-        try {
-          const data = JSON.parse(event.newValue);
-          handleCallback(data);
-          localStorage.removeItem("oauth_callback");
-        } catch (e) {
-          console.log("Failed to parse localStorage data");
-        }
-      }
-    };
-    window.addEventListener("storage", handleStorage);
-
-    // Also check localStorage on mount (in case callback already happened)
     try {
-      const stored = localStorage.getItem("oauth_callback");
-      if (stored) {
-        const data = JSON.parse(stored);
-        if (data.timestamp && Date.now() - data.timestamp < 30000) {
-          handleCallback(data);
+      const proxy = PROXY_OAUTH_PROVIDERS.has(provider);
+      const url = new URL(`/api/oauth/${provider}/${device ? "device-code" : "authorize"}`, window.location.origin);
+      if (device) {
+        if (provider === "kiro" && idcConfig?.startUrl) {
+          url.searchParams.set("start_url", idcConfig.startUrl);
+          if (idcConfig.region) url.searchParams.set("region", idcConfig.region);
+          url.searchParams.set("auth_method", "idc");
         }
-        localStorage.removeItem("oauth_callback");
+      } else if (!proxy) {
+        const appPort = window.location.port || (window.location.protocol === "https:" ? "443" : "80");
+        url.searchParams.set("redirect_uri", `http://localhost:${appPort}/callback`);
+        // The client secret belongs only in the exchange POST.
+        if (oauthMeta?.baseUrl) url.searchParams.set("baseUrl", oauthMeta.baseUrl);
+        if (oauthMeta?.clientId) url.searchParams.set("clientId", oauthMeta.clientId);
       }
+      const res = proxy ? await post(provider, "start-proxy", {}, signal) : await fetch(url, { cache: "no-store", signal });
+      const data = await res.json();
+      if (!res.ok) return complete(flow, data.error?.message || data.error || "Unable to start sign-in");
+      if (device) {
+        if (signal.aborted) return;
+        const verifyUrl = data.verification_uri_complete || data.verification_uri;
+        if (!browserUrl(verifyUrl) || !data.device_code) return complete(flow, "Missing device verification URL or code");
+        setDeviceData(data);
+        setPolling(true);
+        window.open(verifyUrl, "_blank", "noopener,noreferrer");
+        poll(flow, data);
+        return;
+      }
+      flow.auth = data;
+      if (signal.aborted) return stopLogin(flow);
+      if (!data.state || !data.codeVerifier || !browserUrl(data.authUrl) || !browserUrl(data.redirectUri)) {
+        return complete(flow, "Invalid sign-in information. Please try again.");
+      }
+      setAuthData(data);
+      if (data.serverSide) poll(flow, null);
+      const local = ["localhost", "127.0.0.1"].includes(window.location.hostname);
+      if (proxy || local) flow.popup = window.open(data.authUrl, "_blank", "width=600,height=700");
+      else window.open(data.authUrl, "_blank", "noopener,noreferrer");
+      if (!flow.popup || (proxy && !data.serverSide)) setStep("input");
     } catch {
-      // localStorage may be unavailable or data may be malformed - ignore silently
-    }
-
-    return () => {
-      window.removeEventListener("message", handleMessage);
-      window.removeEventListener("storage", handleStorage);
-      if (channel) channel.close();
-    };
-  }, [authData, exchangeTokens, provider]);
-
-  // Handle manual URL input
-  const handleManualSubmit = async () => {
-    try {
-      setError(null);
-
-      // Paste-token mode (Trae/Windsurf): token goes straight to /exchange
-      if (authMode === "paste-token" && PASTE_TOKEN_PROVIDERS[provider]) {
-        const token = pasteToken.trim();
-        if (!token) throw new Error("Missing token");
-        const res = await fetch(`/api/oauth/${provider}/exchange`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ code: token }),
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error);
-        setStep("success");
-        onSuccessRef.current?.();
-        return;
-      }
-
-      const input = callbackUrl.trim();
-
-      // Trae/Windsurf/Zed proxy flow fallback (popup blocked): paste the full callback URL
-      if (PROXY_OAUTH_PROVIDERS.has(provider) && input) {
-        const res = await fetch(`/api/oauth/${provider}/exchange`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            code: input,
-            state: authData?.state,
-            // Zed manual fallback needs the same attempt material as the
-            // automatic path (redirectUri + RSA verifier + system_id).
-            ...(authData?.redirectUri ? { redirectUri: authData.redirectUri } : {}),
-            ...(authData?.codeVerifier ? { codeVerifier: authData.codeVerifier } : {}),
-            ...(authData?.systemId ? { systemId: authData.systemId } : {}),
-          }),
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error);
-        setStep("success");
-        onSuccessRef.current?.();
-        return;
-      }
-
-      // Detect raw JWT access token (starts with eyJ) — skip URL parsing
-      if (input.startsWith("eyJ") && input.includes(".")) {
-        await exchangeTokens(input, null);
-        return;
-      }
-
-      if (provider === "xai" && input && !input.includes("://") && !input.includes("?") && !input.includes("code=")) {
-        await completeXaiManualCode(input);
-        return;
-      }
-
-      if (provider === "kimchi" && input && !input.includes("://") && !input.includes("?")) {
-        await exchangeTokens(input, null);
-        return;
-      }
-
-      const url = new URL(input);
-      const code = url.searchParams.get("code");
-      const token = url.searchParams.get("token");
-      const state = url.searchParams.get("state");
-      const errorParam = url.searchParams.get("error");
-
-      if (errorParam) {
-        throw new Error(url.searchParams.get("error_description") || errorParam);
-      }
-
-      if (!code && !token) {
-        throw new Error(
-          provider === "xai"
-            ? "Paste the callback URL or copied xAI code"
-            : provider === "kimchi"
-              ? "No Kimchi token found in URL"
-              : "No authorization code found in URL"
-        );
-      }
-
-      await exchangeTokens(token || code, state);
-    } catch (err) {
-      setError(err.message);
-      setStep("error");
+      complete(flow, "Could not start sign-in. Check the connection and try again.");
     }
   };
 
-  // Clear session on modal close + cleanup proxy (idempotent: the owned
-  // proxy is stopped at most once across effect-close, button-close, and
-  // Escape/backdrop-close — all funnel through here or the close effect).
-  const handleClose = useCallback(() => {
-    stopOwnedProxy();
-    onCloseRef.current();
-  }, [stopOwnedProxy]);
+  useEffect(() => {
+    onSuccessRef.current = onSuccess;
+    startRef.current = startOAuthFlow;
+  });
+
+  useEffect(() => {
+    if (!isOpen || !provider) return;
+    let cancelled = false;
+    // The StrictMode probe unmounts before this task starts. Never open two
+    // windows, or let a late opener claim another modal's listener.
+    queueMicrotask(() => { if (!cancelled) void startRef.current(); });
+    return () => {
+      cancelled = true;
+      stopLogin(flowRef.current);
+      flowRef.current = null;
+    };
+  }, [isOpen, provider]);
+
+  useEffect(() => {
+    if (!isOpen || !authData || PROXY_OAUTH_PROVIDERS.has(provider)) return;
+    const flow = flowRef.current;
+    if (!flow || flow.auth !== authData) return;
+    const redirect = new URL(authData.redirectUri);
+    const stateless = provider === "cline" || provider === "clinepass";
+    const handleCallback = (data, acknowledge) => {
+      if (!data || typeof data.fullUrl !== "string" || flow.controller.signal.aborted) return;
+      if (data.state !== authData.state && !(stateless && data.state == null)) return;
+      if (!URL.canParse(data.fullUrl)) return;
+      const url = new URL(data.fullUrl);
+      if (url.origin !== redirect.origin || url.pathname !== redirect.pathname || url.username || url.password || url.hash) return;
+      if (!["code", "token", "error"].some(key => url.searchParams.has(key))) return;
+      if (url.searchParams.get("state") !== data.state) return;
+      acknowledge({ type: "oauth_callback_received", state: data.state });
+      void submit(flow, { callbackUrl: data.fullUrl, state: authData.state, codeVerifier: authData.codeVerifier,
+        redirectUri: authData.redirectUri, ...(oauthMeta ? { meta: oauthMeta } : {}) });
+    };
+    const handleMessage = event => {
+      if (event.origin !== redirect.origin || !flow.popup || event.source !== flow.popup || event.data?.type !== "oauth_callback") return;
+      handleCallback(event.data.data, message => event.source.postMessage(message, redirect.origin));
+    };
+    window.addEventListener("message", handleMessage);
+    // Only the actual popup can authenticate a provider that omits state.
+    let channel;
+    if (!stateless && typeof BroadcastChannel !== "undefined") {
+      try {
+        channel = new BroadcastChannel(`oauth_callback:${authData.state}`);
+        channel.onmessage = event => handleCallback(event.data, message => channel.postMessage(message));
+      } catch { /* Storage restrictions can disable BroadcastChannel. */ }
+    }
+    return () => {
+      window.removeEventListener("message", handleMessage);
+      channel?.close();
+    };
+  }, [isOpen, provider, authData, oauthMeta, submit]);
+
+  const handleManualSubmit = () => {
+    const flow = flowRef.current;
+    if (authMode === "paste-token") return submit(flow, { code: pasteToken.trim() });
+    if (!flow || flow.auth !== authData || !authData) return;
+    const input = callbackUrl.trim();
+    if (provider === "codex" && /^eyJ[\w-]+\.[\w-]+\.[\w-]+$/.test(input)) return submit(flow, { code: input });
+    const raw = !input.includes("://") && !/[?&#]/.test(input) && !/^[\w.-]+=/.test(input);
+    if (provider === "xai" && raw) return submit(flow, { code: input, state: authData.state }, "manual-code");
+    return submit(flow, {
+      ...(provider === "kimchi" && raw ? { code: input } : { callbackUrl: input }),
+      state: authData.state, codeVerifier: authData.codeVerifier, redirectUri: authData.redirectUri,
+      ...(oauthMeta ? { meta: oauthMeta } : {}),
+    });
+  };
+
+  const handleClose = () => {
+    stopLogin(flowRef.current);
+    setCallbackUrl("");
+    setPasteToken("");
+    setAuthData(null);
+    setDeviceData(null);
+    onClose();
+  };
 
   if (!provider || !providerInfo) return null;
   const isXaiProvider = provider === "xai";
@@ -746,62 +341,35 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
     ? "http://127.0.0.1:56121/callback?code=... or copied code"
     : isKimchiProvider
       ? `${placeholderUrl.replace("code=...", "token=...")} or copied token`
-      : placeholderUrl;
+      : provider === "zed"
+        ? `${authData?.redirectUri || ""}?user_id=...&access_token=...`
+        : placeholderUrl;
 
   return (
     <Modal isOpen={isOpen} title={modalTitle} onClose={handleClose} size="lg">
       <div className="flex flex-col gap-4">
-        {/* Proxy OAuth (trae/windsurf/zed): browser flow; paste-token only when configured */}
-        {PROXY_OAUTH_PROVIDERS.has(provider) && (step === "waiting" || step === "input" || step === "error") && (
+        {PASTE_TOKEN_PROVIDERS[provider] && (step === "waiting" || step === "input") && (
           <>
-            {PASTE_TOKEN_PROVIDERS[provider] && (
               <div className="flex gap-2">
                 <button
                   type="button"
-                  onClick={() => { setAuthMode("browser"); setError(null); setStep("waiting"); startOAuthFlow(); }}
+                  disabled={busy || authMode === "browser"}
+                  onClick={() => startOAuthFlow()}
                   className={`flex-1 rounded-lg border px-3 py-2 text-sm transition-colors ${authMode === "browser" ? "border-primary bg-primary/10 text-primary" : "border-border text-text-muted hover:text-primary"}`}
                 >
                   🌐 Sign in with browser
                 </button>
                 <button
                   type="button"
-                  onClick={() => { setAuthMode("paste-token"); setError(null); setStep("input"); }}
+                  disabled={busy || authMode === "paste-token"}
+                  onClick={() => startOAuthFlow("paste-token")}
                   className={`flex-1 rounded-lg border px-3 py-2 text-sm transition-colors ${authMode === "paste-token" ? "border-primary bg-primary/10 text-primary" : "border-border text-text-muted hover:text-primary"}`}
                 >
                   🔑 Paste token
                 </button>
               </div>
-            )}
 
-            {authMode === "browser" && (
-              <>
-                {step === "waiting" && (
-                  <div className="flex items-center gap-2 px-3 py-2 border border-border rounded-lg bg-sidebar/50">
-                    <span className="material-symbols-outlined text-base text-primary animate-spin">progress_activity</span>
-                    <span className="text-sm">Waiting for browser authorization…</span>
-                  </div>
-                )}
-                {step === "input" && (
-                  <div className="space-y-3">
-                    <p className="text-sm text-text-muted">
-                      Popup was blocked. After authorizing in the browser, paste the full callback URL here:
-                    </p>
-                    <Input
-                      value={callbackUrl}
-                      onChange={(e) => setCallbackUrl(e.target.value)}
-                      placeholder="http://127.0.0.1:.../callback?..."
-                      className="font-mono text-xs"
-                    />
-                    <div className="flex gap-2">
-                      <Button onClick={handleManualSubmit} fullWidth disabled={!callbackUrl}>Connect</Button>
-                      <Button onClick={handleClose} variant="ghost" fullWidth>Cancel</Button>
-                    </div>
-                  </div>
-                )}
-              </>
-            )}
-
-            {authMode === "paste-token" && PASTE_TOKEN_PROVIDERS[provider] && (
+            {authMode === "paste-token" && (
               <div className="space-y-3">
                 {ideStatus && !ideStatus.installed && (
                   <div className={`px-3 py-2 rounded-lg text-sm ${PASTE_TOKEN_PROVIDERS[provider].ideOptional ? "bg-blue-500/10 text-blue-700 dark:text-blue-300" : "bg-yellow-500/10 text-yellow-700 dark:text-yellow-300"}`}>
@@ -814,12 +382,15 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
                 <p className="text-sm text-text-muted">{PASTE_TOKEN_PROVIDERS[provider].instructions}</p>
                 <Input
                   value={pasteToken}
+                  type="password"
+                  autoComplete="off"
+                  aria-label={PASTE_TOKEN_PROVIDERS[provider].label}
                   onChange={(e) => setPasteToken(e.target.value)}
                   placeholder={PASTE_TOKEN_PROVIDERS[provider].placeholder}
                   className="font-mono text-xs"
                 />
                 <div className="flex gap-2">
-                  <Button onClick={handleManualSubmit} fullWidth disabled={!pasteToken}>Connect</Button>
+                  <Button onClick={handleManualSubmit} fullWidth disabled={busy || !pasteToken.trim()}>{busy ? "Connecting…" : "Connect"}</Button>
                   <Button onClick={handleClose} variant="ghost" fullWidth>Cancel</Button>
                 </div>
               </div>
@@ -827,8 +398,9 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
           </>
         )}
 
-        {/* Waiting + Manual Input combined (non-device-code, non-proxy) */}
-        {(step === "waiting" || step === "input") && !isDeviceCode && !PROXY_OAUTH_PROVIDERS.has(provider) && (
+        {/* Never hide the manual path just because a server-side listener bound:
+            the browser may be on a different machine or outside the container. */}
+        {(step === "waiting" || step === "input") && !isDeviceCode && authMode === "browser" && (
           <>
             {/* Option A: Auto via popup */}
             <div className="flex items-center gap-2 px-3 py-2 border border-border rounded-lg bg-sidebar/50">
@@ -836,7 +408,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
                 progress_activity
               </span>
               <span className="text-sm">
-                {isXaiProvider ? "Waiting for Grok Build OAuth…" : "Waiting for popup authorization…"}
+                {busy ? "Connecting…" : step === "input" ? "Complete sign-in in your browser" : isXaiProvider ? "Waiting for Grok Build OAuth…" : "Waiting for popup authorization…"}
               </span>
             </div>
 
@@ -854,7 +426,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
                   Step 1: Open this {isXaiProvider ? "Grok Build OAuth URL" : "URL"} in your browser
                 </p>
                 <div className="flex gap-2">
-                  <Input value={authData?.authUrl || ""} readOnly className="flex-1 font-mono text-xs" />
+                  <Input aria-label="Authorization URL" value={authData?.authUrl || ""} readOnly className="flex-1 font-mono text-xs" />
                   <Button variant="secondary" icon={copied === "auth_url" ? "check" : "content_copy"} onClick={() => copy(authData?.authUrl, "auth_url")} disabled={!authData?.authUrl}>
                     Copy
                   </Button>
@@ -870,11 +442,16 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
                     ? "If xAI shows a code instead of redirecting, paste that code here."
                     : isKimchiProvider
                       ? "After authorization, copy the full callback URL or token from your browser."
-                    : "After authorization, copy the full URL from your browser."}
+                      : "If the local page won’t open, paste the full callback URL or its query string from the address bar."}
                 </p>
                 <Input
                   value={callbackUrl}
-                  onChange={(e) => setCallbackUrl(e.target.value)}
+                  aria-label="Callback URL"
+                  autoComplete="off"
+                  spellCheck={false}
+                  disabled={busy}
+                  error={error}
+                  onChange={(e) => { setCallbackUrl(e.target.value); setError(null); }}
                   placeholder={manualPlaceholder}
                   className="font-mono text-xs"
                 />
@@ -882,8 +459,8 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
             </div>
 
             <div className="flex gap-2">
-              <Button onClick={handleManualSubmit} fullWidth disabled={!callbackUrl}>
-                Connect
+              <Button onClick={handleManualSubmit} fullWidth disabled={busy || !authData || !callbackUrl.trim()}>
+                {busy ? "Connecting…" : "Connect"}
               </Button>
               <Button onClick={handleClose} variant="ghost" fullWidth>
                 Cancel
@@ -970,7 +547,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
             <h3 className="text-lg font-semibold mb-2">Connection Failed</h3>
             <p className="text-sm text-red-600 mb-4">{error}</p>
             <div className="flex gap-2">
-              <Button onClick={startOAuthFlow} variant="secondary" fullWidth>
+              <Button onClick={() => startOAuthFlow()} variant="secondary" fullWidth>
                 Try Again
               </Button>
               <Button onClick={handleClose} variant="ghost" fullWidth>

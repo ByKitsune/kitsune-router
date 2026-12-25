@@ -462,8 +462,8 @@ describe("wrapQoderSSE", () => {
     return buf;
   }
 
-  it("forwards an OpenAI envelope chunk and emits [DONE] in flush", async () => {
-    const inner = JSON.stringify({ choices: [{ delta: { content: "hi" } }] });
+  it("forwards the last OpenAI envelope and closes once on a real finish", async () => {
+    const inner = JSON.stringify({ choices: [{ delta: { content: "hi" }, finish_reason: "stop" }] });
     const upstream = `data: ${JSON.stringify({ statusCodeValue: 200, body: inner })}\n\n`;
     const wrapped = await wrapQoderSSE(makeResponse([upstream]), "qoder/auto");
     const out = await drain(wrapped);

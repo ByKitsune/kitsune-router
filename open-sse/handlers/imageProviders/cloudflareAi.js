@@ -1,14 +1,14 @@
 import { invalidImageReference, nowSec, readImageProviderBytes, readImageProviderJson, resolveImageReferences } from "./_base.js";
-import { IMAGE_RESPONSE_BODY_TIMEOUT_MS, MAX_IMAGE_BYTES, MAX_IMAGE_RESPONSE_BYTES } from "../../config/mediaConfig.js";
+import {
+  CLOUDFLARE_FIXED_IMAGE_MODEL, CLOUDFLARE_MULTIPART_IMAGE_MODELS,
+  IMAGE_RESPONSE_BODY_TIMEOUT_MS, MAX_IMAGE_BYTES, MAX_IMAGE_RESPONSE_BYTES,
+} from "../../config/mediaConfig.js";
 import { PROVIDER_MEDIA } from "../../providers/index.js";
+import { rasterReference } from "./references.js";
+import { detectImageMime } from "../../translator/concerns/image.js";
+import { getProviderModels } from "../../config/providerModels.js";
 
 const BASE_URL = PROVIDER_MEDIA["cloudflare-ai"]?.imageConfig?.baseUrl;
-
-const MULTIPART_MODELS = new Set([
-  "@cf/black-forest-labs/flux-2-dev",
-  "@cf/black-forest-labs/flux-2-klein-4b",
-  "@cf/black-forest-labs/flux-2-klein-9b",
-]);
 
 const OPTIONAL_FIELDS = [
   "negative_prompt",
@@ -43,12 +43,10 @@ function imageReference(value) {
     if (!value.length || value.some(byte => !Number.isInteger(byte) || byte < 0 || byte > 255)) {
       throw invalidImageReference("Expected an image byte array");
     }
+    if (!detectImageMime(value)) throw invalidImageReference();
     return { bytes: value, base64: Buffer.from(value).toString("base64") };
   }
-  if (typeof value !== "string") throw invalidImageReference();
-  const trimmed = value.trim();
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  return { base64: trimmed.replace(/^data:image\/[^;]+;base64,/i, "") };
+  return rasterReference(value);
 }
 
 function addOptionalFields(target, body, append) {
@@ -59,15 +57,26 @@ function addOptionalFields(target, body, append) {
   }
 }
 
-async function buildJsonBody(body, signal, transport) {
-  const req = { prompt: body.prompt, ...getDimensions(body) };
+async function buildJsonBody(model, body, signal, transport) {
+  const req = { prompt: body.prompt };
+  if (model === CLOUDFLARE_FIXED_IMAGE_MODEL) {
+    // The model's fixed-size schema rejects width and height, even for 1024².
+    if ((body.size != null && !["auto", "1024x1024"].includes(body.size)) ||
+        [body.width, body.height].some(value => value != null && Number(value) !== 1024)) {
+      throw new Error("This image model supports only 1024x1024");
+    }
+  } else Object.assign(req, getDimensions(body));
 
   addOptionalFields(req, body, (target, key, value) => {
     target[key] = value;
   });
 
-  const mask = body.mask_image || body.maskImage || body.mask;
+  const mask = body.mask_image ?? body.maskImage ?? body.mask;
   if (body.image == null && mask == null) return req;
+  const row = getProviderModels("cloudflare-ai").find(entry => entry.id === model);
+  if (row && (!row.capabilities?.includes("edit") || (mask != null && !row.capabilities.includes("mask")))) {
+    throw invalidImageReference("This image model does not support the requested edit");
+  }
   const [imageData, maskData] = await resolveImageReferences(
     [imageReference(body.image), imageReference(mask)], signal, transport,
   );
@@ -155,9 +164,9 @@ export default {
   },
 
   buildBody: async (model, body, { clientSignal, transport } = {}) => (
-    MULTIPART_MODELS.has(model)
+    CLOUDFLARE_MULTIPART_IMAGE_MODELS.has(model)
       ? buildMultipartBody(body)
-      : await buildJsonBody(body, clientSignal, transport)
+      : await buildJsonBody(model, body, clientSignal, transport)
   ),
 
   async parseResponse(response, { observeUsage, clientSignal } = {}) {
@@ -177,9 +186,8 @@ export default {
       response, clientSignal, MAX_IMAGE_RESPONSE_BYTES, IMAGE_RESPONSE_BODY_TIMEOUT_MS, { allowString: true },
     );
     observeUsage?.(json);
-    observeUsage?.(json.result);
     clientSignal?.throwIfAborted();
-    return normalizeCloudflareResponse(json);
+    return json;
   },
 
   normalize: normalizeCloudflareResponse,

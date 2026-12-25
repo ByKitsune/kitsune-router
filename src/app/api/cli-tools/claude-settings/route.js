@@ -1,294 +1,169 @@
-"use server";
-
 import { NextResponse } from "next/server";
-import { exec } from "child_process";
-import { promisify } from "util";
-import fs from "fs/promises";
-import path from "path";
-import os from "os";
+import path from "node:path";
+import os from "node:os";
+import { isDeepStrictEqual } from "node:util";
 import { normalizeClaudeCodeBaseUrl, normalizeProviderNodeBaseUrl, PROVIDER_NODE_URL_ERROR } from "open-sse/utils/providerNodeUrl.js";
+import { CliConfigError, configDirectory, configError, hasCliBinary, isRecord, readConfigFile, readSettingsRequest, serializeConfig, writeConfigFiles } from "@/lib/cliTools/configFiles.js";
+import { editJsonConfig, parseJsonConfig } from "@/lib/cliTools/jsonConfig.js";
+import { defaultGatewayKey, selectedKey, usableKey } from "@/lib/cliTools/gatewayKey.js";
 import { isTrustedGatewayEndpoint } from "@/lib/cliTools/trustedGatewayEndpoint.js";
 import { CLI_TOOLS } from "@/shared/constants/cliTools.js";
 import { DEFAULT_PLUGINS } from "@/shared/constants/coworkPlugins";
 
-const execAsync = promisify(exec);
 const STATUS_MODEL_KEYS = [
   ...CLI_TOOLS.claude.defaultModels.map(({ envKey }) => envKey),
   CLI_TOOLS.claude.envVars.model,
   "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
 ];
-
-// Exa MCP def — reuse from coworkPlugins (DRY).
+const MANAGED_KEYS = new Set([...STATUS_MODEL_KEYS, "API_TIMEOUT_MS", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"]);
+// Remember an explicitly applied custom gateway without marking every foreign
+// Claude endpoint as ours, or exposing the token outside the Claude profile.
+const ENDPOINT_MARKER = "KITSUNE_ROUTER_CLAUDE_ENDPOINT";
 const EXA_PLUGIN = DEFAULT_PLUGINS.find((p) => p.name === "exa");
-const buildExaMcpEntry = () => ({
-  type: EXA_PLUGIN.transport,
-  url: EXA_PLUGIN.url,
-});
+const EXA_CONFIG = EXA_PLUGIN && { type: EXA_PLUGIN.transport, url: EXA_PLUGIN.url };
 
 function getClaudeConfigPaths() {
-  const homeDir = os.homedir();
-  const configuredDir = process.env.CLAUDE_CONFIG_DIR;
-  const profileDir = configuredDir ? path.resolve(configuredDir) : path.join(homeDir, ".claude");
+  const home = os.homedir();
+  const dir = configDirectory("CLAUDE_CONFIG_DIR", path.join(home, ".claude"));
   return {
-    settingsPath: path.join(profileDir, "settings.json"),
-    // Personal MCP servers live in .claude.json alongside a custom profile.
-    configPath: path.join(configuredDir ? profileDir : homeDir, ".claude.json"),
+    settingsPath: path.join(dir, "settings.json"),
+    configPath: path.join(process.env.CLAUDE_CONFIG_DIR ? dir : home, ".claude.json"),
   };
 }
 
-const readClaudeJson = async (configPath) => {
-  try {
-    const content = await fs.readFile(configPath, "utf-8");
-    return JSON.parse(content.replace(/,(\s*[}\]])/g, "$1"));
-  } catch {
-    return null;
+async function readDocument(file, section) {
+  const snapshot = await readConfigFile(file);
+  const document = parseJsonConfig(snapshot);
+  if (document.config && Object.hasOwn(document.config, section) && !isRecord(document.config[section])) {
+    throw new CliConfigError(`Invalid ${section} in ${path.basename(file)}; refusing to overwrite it.`);
   }
-};
+  return { snapshot, document };
+}
 
-const writeClaudeJsonMcp = async (configPath, mcpServers) => {
-  let data = {};
-  try {
-    data = JSON.parse(await fs.readFile(configPath, "utf-8"));
-  } catch (error) {
-    if (error.code !== "ENOENT") throw error;
-  }
-  if (mcpServers) {
-    data.mcpServers = { ...(data.mcpServers || {}), ...mcpServers };
+function ownedEndpoint(env) {
+  const base = normalizeProviderNodeBaseUrl(env?.ANTHROPIC_BASE_URL);
+  return Boolean(base && (isTrustedGatewayEndpoint(base) || env[ENDPOINT_MARKER] === base));
+}
+
+async function prepareExaUpdate(file, enabled) {
+  const { snapshot, document } = await readDocument(file, "mcpServers");
+  const existing = document.config?.mcpServers;
+  const servers = { ...existing };
+  if (enabled) {
+    // A custom Exa command, headers or transport belong to the user.
+    if (Object.hasOwn(servers, "exa")) return [snapshot];
+    servers.exa = EXA_CONFIG;
   } else {
-    if (!Object.hasOwn(data.mcpServers || {}, "exa")) return;
-    delete data.mcpServers.exa;
-    if (Object.keys(data.mcpServers).length === 0) delete data.mcpServers;
+    if (!isDeepStrictEqual(servers.exa, EXA_CONFIG)) return [snapshot];
+    delete servers.exa;
   }
-  await fs.writeFile(configPath, JSON.stringify(data, null, 2), { mode: 0o600 });
-};
+  const config = { ...document.config, mcpServers: servers };
+  if (!Object.keys(servers).length) delete config.mcpServers;
+  return [snapshot, editJsonConfig(document, config)];
+}
 
-
-// Check if claude CLI is installed (via which/where or config file exists)
-const checkClaudeInstalled = async (settingsPath) => {
-  try {
-    const isWindows = os.platform() === "win32";
-    const command = isWindows ? "where claude" : "which claude";
-    const env = isWindows
-      ? { ...process.env, PATH: `${process.env.APPDATA}\\npm;${process.env.PATH}` }
-      : process.env;
-    await execAsync(command, { windowsHide: true, env });
-    return true;
-  } catch {
-    try {
-      await fs.access(settingsPath);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-};
-
-// Read current settings
-const readSettings = async (settingsPath) => {
-  try {
-    const content = await fs.readFile(settingsPath, "utf-8");
-    // Tolerate JSONC (trailing commas) and treat unparseable files as "no config"
-    // rather than throwing a 500 that the UI misreads as "tool not installed".
-    const stripped = content.replace(/,(\s*[}\]])/g, "$1");
-    return JSON.parse(stripped);
-  } catch (error) {
-    return null;
-  }
-};
-
-// GET - Check claude CLI and read current settings
 export async function GET() {
   try {
     const { settingsPath, configPath } = getClaudeConfigPaths();
-    const isInstalled = await checkClaudeInstalled(settingsPath);
-    
-    if (!isInstalled) {
-      return NextResponse.json({
-        installed: false,
-        settings: null,
-        message: "Claude CLI is not installed",
-      });
+    const { document: { config: settings } } = await readDocument(settingsPath, "env");
+    const headers = { "Cache-Control": "no-store" };
+    if (!settings && !hasCliBinary("claude")) {
+      return NextResponse.json({ installed: false, settings: null, message: "Claude CLI is not installed" }, { headers });
     }
-
-    const settings = await readSettings(settingsPath);
     const env = settings?.env || {};
     const safeBaseUrl = normalizeProviderNodeBaseUrl(env.ANTHROPIC_BASE_URL);
     const publicEnv = Object.fromEntries(STATUS_MODEL_KEYS
-      .filter((key) => typeof env[key] === "string").map((key) => [key, env[key]]));
+      .filter(key => typeof env[key] === "string").map(key => [key, env[key]]));
     if (safeBaseUrl) publicEnv.ANTHROPIC_BASE_URL = safeBaseUrl;
-    const claudeJson = await readClaudeJson(configPath);
-
+    const { document: { config } } = await readDocument(configPath, "mcpServers");
     return NextResponse.json({
       installed: true,
       settings: settings ? { env: publicEnv } : null,
-      // Any ANTHROPIC_BASE_URL is not necessarily this gateway: trusting mere
-      // presence made disconnect/reconnect act on a foreign provider's keys
-      // (cheaper-inference/OmniRoute#22815). Match the trusted-endpoint rule
-      // the POST handler already uses.
-      hasKitsuneRouter: isTrustedGatewayEndpoint(safeBaseUrl),
-      hasAuthToken: Boolean(env.ANTHROPIC_AUTH_TOKEN),
-      exaMcpEnabled: !!claudeJson?.mcpServers?.exa,
+      hasKitsuneRouter: ownedEndpoint(env),
+      hasAuthToken: usableKey(env.ANTHROPIC_AUTH_TOKEN),
+      exaMcpEnabled: Boolean(config?.mcpServers?.exa),
       settingsPath,
-    }, { headers: { "Cache-Control": "no-store" } });
+    }, { headers });
   } catch (error) {
-    console.log("Error checking claude settings:", error.code || error.name);
-    return NextResponse.json(
-      { error: "Failed to check claude settings" },
-      { status: 500 }
-    );
+    return configError(error, "Failed to check Claude settings");
   }
 }
 
-// POST - Backup old fields and write new settings
+async function mergeEnv(saved, changes, autoCompactWindow) {
+  const env = { ...saved, ...changes };
+  if (Object.hasOwn(changes, "ANTHROPIC_BASE_URL")) {
+    const endpoint = normalizeClaudeCodeBaseUrl(changes.ANTHROPIC_BASE_URL);
+    if (!endpoint) throw new CliConfigError(PROVIDER_NODE_URL_ERROR, 400);
+    const previous = saved.ANTHROPIC_BASE_URL || "https://api.anthropic.com";
+    const sameEndpoint = normalizeProviderNodeBaseUrl(previous) === endpoint || normalizeClaudeCodeBaseUrl(previous) === endpoint;
+    if (!sameEndpoint && (saved.ANTHROPIC_API_KEY || saved.ANTHROPIC_CUSTOM_HEADERS)) {
+      throw new CliConfigError("Claude settings contain an API key or custom headers for the previous endpoint. Use a separate Claude profile for this gateway.", 409);
+    }
+    const explicit = selectedKey(changes.ANTHROPIC_AUTH_TOKEN);
+    env.ANTHROPIC_BASE_URL = endpoint;
+    env.ANTHROPIC_AUTH_TOKEN = explicit || (sameEndpoint && usableKey(saved.ANTHROPIC_AUTH_TOKEN)
+      ? saved.ANTHROPIC_AUTH_TOKEN : await defaultGatewayKey(endpoint));
+    if (isTrustedGatewayEndpoint(endpoint)) delete env[ENDPOINT_MARKER];
+    else if (explicit) env[ENDPOINT_MARKER] = endpoint;
+  } else if (Object.hasOwn(changes, "ANTHROPIC_AUTH_TOKEN")) {
+    throw new CliConfigError("Choose a Claude endpoint when setting an API key.", 400);
+  }
+  if (autoCompactWindow != null && autoCompactWindow !== "") {
+    if (!["number", "string"].includes(typeof autoCompactWindow) || !/^[1-9]\d*$/.test(String(autoCompactWindow))) {
+      throw new CliConfigError("Invalid auto-compact window.", 400);
+    }
+    env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(autoCompactWindow);
+  } else if (autoCompactWindow !== undefined) {
+    delete env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
+  }
+  return env;
+}
+
 export async function POST(request) {
   try {
-    const { env, exaMcpEnabled, autoCompactWindow } = await request.json();
-    
-    if (!env || typeof env !== "object" || Array.isArray(env)) {
-      return NextResponse.json(
-        { error: "Invalid settings format" },
-        { status: 400 }
-      );
+    const { env, exaMcpEnabled, autoCompactWindow } = await readSettingsRequest(request);
+    // The CLI can edit a model independently, but this endpoint must not set
+    // arbitrary executable, loader, shell or authentication environment values.
+    if (!isRecord(env) || Object.entries(env).some(([key, value]) => {
+      if (key === "ANTHROPIC_AUTH_TOKEN" && value === null) return false;
+      return !MANAGED_KEYS.has(key) || typeof value !== "string" || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(value);
+    })) {
+      throw new CliConfigError("Invalid Claude environment settings.", 400);
     }
-
-    const hasEndpoint = Object.hasOwn(env, "ANTHROPIC_BASE_URL");
-    if (hasEndpoint) {
-      const endpoint = normalizeClaudeCodeBaseUrl(env.ANTHROPIC_BASE_URL);
-      if (!endpoint) return NextResponse.json({ error: PROVIDER_NODE_URL_ERROR }, { status: 400 });
-      env.ANTHROPIC_BASE_URL = endpoint;
-    }
-
     const { settingsPath, configPath } = getClaudeConfigPaths();
-    await fs.mkdir(path.dirname(settingsPath), { recursive: true, mode: 0o700 });
-
-    // Read current settings
-    let currentSettings = {};
-    try {
-      const content = await fs.readFile(settingsPath, "utf-8");
-      currentSettings = JSON.parse(content);
-    } catch (error) {
-      if (error.code !== "ENOENT") {
-        throw error;
-      }
-    }
-
-    if (hasEndpoint) {
-      const saved = currentSettings.env || {};
-      const previous = saved.ANTHROPIC_BASE_URL || "https://api.anthropic.com";
-      const sameEndpoint = normalizeProviderNodeBaseUrl(previous) === env.ANTHROPIC_BASE_URL ||
-        normalizeClaudeCodeBaseUrl(previous) === env.ANTHROPIC_BASE_URL;
-      if (!sameEndpoint && (saved.ANTHROPIC_API_KEY || saved.ANTHROPIC_CUSTOM_HEADERS)) {
-        return NextResponse.json({ error: "Claude settings contain an API key or custom headers for the previous endpoint. Use a separate Claude profile for this gateway." }, { status: 409 });
-      }
-      const token = typeof env.ANTHROPIC_AUTH_TOKEN === "string" ? env.ANTHROPIC_AUTH_TOKEN.trim() : "";
-      if (token && token !== "sk_kitsunerouter" && token !== "sk_9router") {
-        env.ANTHROPIC_AUTH_TOKEN = token;
-      } else if (sameEndpoint && saved.ANTHROPIC_AUTH_TOKEN) {
-        delete env.ANTHROPIC_AUTH_TOKEN;
-      } else if (isTrustedGatewayEndpoint(env.ANTHROPIC_BASE_URL)) {
-        const { getApiKeys } = await import("@/lib/db/repos/apiKeysRepo.js");
-        env.ANTHROPIC_AUTH_TOKEN = (await getApiKeys()).find((key) => key.isActive)?.key || "sk_kitsunerouter";
-      } else {
-        return NextResponse.json({ error: "Select a gateway token for this Claude endpoint." }, { status: 400 });
-      }
-    }
-
-    // Merge new env with existing settings
-    const newSettings = {
-      ...currentSettings,
-      hasCompletedOnboarding: true,
-      env: {
-        ...(currentSettings.env || {}),
-        ...env,
-      },
-    };
-
-    // CLAUDE_CODE_AUTO_COMPACT_WINDOW — the token threshold that triggers
-    // auto-compact. Only set when a concrete value is chosen; "Default" removes
-    // the key so Claude Code derives the window from the model.
-    if (autoCompactWindow) {
-      newSettings.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(autoCompactWindow);
-    } else if (autoCompactWindow !== undefined) {
-      delete newSettings.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
-    }
-
-    // Write new settings
-    await fs.writeFile(settingsPath, JSON.stringify(newSettings, null, 2), { mode: 0o600 });
-
-    // Keep the MCP entry in the same Claude profile as the edited settings.
-    if (EXA_PLUGIN && typeof exaMcpEnabled === "boolean") {
-      await writeClaudeJsonMcp(configPath, exaMcpEnabled ? { exa: buildExaMcpEntry() } : null);
-    }
-
-    return NextResponse.json({
-      success: true,
-      message: "Settings updated successfully",
+    await serializeConfig(settingsPath, async () => {
+      const { snapshot, document } = await readDocument(settingsPath, "env");
+      const settings = {
+        ...document.config,
+        hasCompletedOnboarding: true,
+        env: await mergeEnv(document.config?.env || {}, env, autoCompactWindow),
+      };
+      const entries = [[snapshot, editJsonConfig(document, settings)]];
+      if (EXA_CONFIG && typeof exaMcpEnabled === "boolean") entries.push(await prepareExaUpdate(configPath, exaMcpEnabled));
+      await writeConfigFiles(entries);
     });
+    return NextResponse.json({ success: true, message: "Settings updated successfully" });
   } catch (error) {
-    console.log("Error updating claude settings:", error.code || error.name);
-    return NextResponse.json(
-      { error: "Failed to update claude settings" },
-      { status: 500 }
-    );
+    return configError(error, "Failed to update Claude settings");
   }
 }
 
-// Fields to remove when resetting
-const RESET_ENV_KEYS = [
-  "ANTHROPIC_BASE_URL",
-  "ANTHROPIC_AUTH_TOKEN",
-  ...CLI_TOOLS.claude.defaultModels.map(({ envKey }) => envKey),
-  "API_TIMEOUT_MS",
-  "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
-];
-
-// DELETE - Reset settings (remove env fields)
 export async function DELETE() {
   try {
     const { settingsPath, configPath } = getClaudeConfigPaths();
-
-    // Read current settings
-    let currentSettings = {};
-    try {
-      const content = await fs.readFile(settingsPath, "utf-8");
-      currentSettings = JSON.parse(content);
-    } catch (error) {
-      if (error.code === "ENOENT") {
-        return NextResponse.json({
-          success: true,
-          message: "No settings file to reset",
-        });
-      }
-      throw error;
-    }
-
-    // Remove specified env fields
-    if (currentSettings.env) {
-      RESET_ENV_KEYS.forEach((key) => {
-        delete currentSettings.env[key];
-      });
-      
-      // Clean up empty env object
-      if (Object.keys(currentSettings.env).length === 0) {
-        delete currentSettings.env;
-      }
-    }
-
-    // Remove the injected MCP entry from the current profile only.
-    await writeClaudeJsonMcp(configPath, null);
-
-    // Write updated settings
-    await fs.writeFile(settingsPath, JSON.stringify(currentSettings, null, 2));
-
-    return NextResponse.json({
-      success: true,
-      message: "Settings reset successfully",
+    await serializeConfig(settingsPath, async () => {
+      const { snapshot, document } = await readDocument(settingsPath, "env");
+      if (!ownedEndpoint(document.config?.env)) return;
+      const settings = { ...document.config, env: { ...document.config.env } };
+      for (const key of MANAGED_KEYS) delete settings.env[key];
+      delete settings.env[ENDPOINT_MARKER];
+      if (Object.keys(settings.env).length === 0) delete settings.env;
+      const entries = [[snapshot, editJsonConfig(document, settings)]];
+      if (EXA_CONFIG) entries.push(await prepareExaUpdate(configPath, false));
+      await writeConfigFiles(entries);
     });
+    return NextResponse.json({ success: true, message: "Settings reset successfully" });
   } catch (error) {
-    console.log("Error resetting claude settings:", error.code || error.name);
-    return NextResponse.json(
-      { error: "Failed to reset claude settings" },
-      { status: 500 }
-    );
+    return configError(error, "Failed to reset Claude settings");
   }
 }

@@ -502,6 +502,52 @@ describe("OpenCode settings preserve existing JSONC", () => {
     expect(await fs.readdir(configDir)).toEqual(["opencode.jsonc"]);
   });
 
+  it("does not remove the entire provider for empty, repeated or stale single-model selections", async () => {
+    const file = await seed();
+    for (const query of ["?model=", "?model=update&model=keep"]) {
+      expect((await DELETE(request("DELETE", undefined, query))).status).toBe(400);
+    }
+    expect((await DELETE(request("DELETE", undefined, "?model=stale"))).status).toBe(200);
+    expect(await fs.readFile(file, "utf8")).toBe(source);
+  });
+
+  it("uses owner-only replacement permissions and preserves native environment credentials at the same gateway", async () => {
+    const file = await seed(JSON.stringify({ providers: { kitsunerouter: {
+      env: ["KITSUNE_ROUTER_API_KEY"], settings: { baseURL: "http://localhost:20128/v1" },
+    } } }));
+    await fs.chmod(file, 0o644);
+    const result = await POST(request("POST", { ...applyBody, apiKey: undefined }));
+    expect(result.status).toBe(200);
+    expect(getApiKeys).not.toHaveBeenCalled();
+    const provider = (await readConfig(file)).providers.kitsunerouter;
+    expect(provider.env).toEqual(["KITSUNE_ROUTER_API_KEY"]);
+    expect(provider.settings).toEqual({ baseURL: "http://localhost:20128/v1" });
+    expect((await fs.stat(file)).mode & 0o777).toBe(0o600);
+  });
+
+  it("refuses live file symlinks and ambiguous provider namespaces without editing the target", async () => {
+    const other = path.join(dir, "unrelated.json");
+    const file = await seed();
+    await fs.rename(file, other);
+    await fs.symlink(other, file);
+    for (const action of Object.values(operations)) expect((await action()).status).toBe(409);
+    expect(await fs.readFile(other, "utf8")).toBe(source);
+    await fs.unlink(file);
+    const ambiguous = '{"provider":{"kitsunerouter":{}},"providers":{"kitsunerouter":{}}}';
+    await seed(ambiguous);
+    for (const action of Object.values(operations)) expect((await action()).status).toBe(409);
+    expect(await fs.readFile(file, "utf8")).toBe(ambiguous);
+  });
+
+  it.each([
+    '{"provider":{"kitsunerouter":{},"kitsunerouter":{"models":{"old":{}}}}}',
+    '{"providers":{"kitsunerouter":{"models":[]}}}',
+  ])("preserves malformed provider shapes rather than replacing them", async content => {
+    const file = await seed(content);
+    expect((await operations.POST()).status).toBeGreaterThanOrEqual(400);
+    expect(await fs.readFile(file, "utf8")).toBe(content);
+  });
+
   it("concurrent POST requests retain both added models", async () => {
     const file = await seed('{"theme":"keep"}');
     const responses = await Promise.all(["first", "second"].map((model) => POST(request("POST", {

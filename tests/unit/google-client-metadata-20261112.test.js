@@ -30,7 +30,7 @@ describe("provider-scoped Google client metadata", () => {
     } else proxyAwareFetch.mockResolvedValueOnce(json({ cloudaicompanionProject: "account-project" }));
     const id = `gemini-terminal-${onboarding}`;
     connectionIds.push(id);
-    expect(await getProjectIdForConnection(id, "synthetic-token", "gemini-cli")).toBe("account-project");
+    expect(await getProjectIdForConnection(id, "synthetic-token", "gemini-cli", null, null, onboarding)).toBe("account-project");
     for (const [, request] of proxyAwareFetch.mock.calls) {
       expect(JSON.parse(request.body).metadata).toEqual(geminiMetadata);
       const headers = new Headers(request.headers);
@@ -48,7 +48,7 @@ describe("provider-scoped Google client metadata", () => {
     } else proxyAwareFetch.mockResolvedValueOnce(json({ cloudaicompanionProject: "account-project" }));
     const id = `antigravity-independent-${onboarding}`;
     connectionIds.push(id);
-    expect(await getProjectIdForConnection(id, "synthetic-token", "antigravity")).toBe("account-project");
+    expect(await getProjectIdForConnection(id, "synthetic-token", "antigravity", null, null, onboarding)).toBe("account-project");
     for (const [, request] of proxyAwareFetch.mock.calls) {
       expect(JSON.parse(request.body).metadata).toMatchObject({ ideType: 9, pluginType: 2 });
       expect(typeof JSON.parse(request.body).metadata.platform).toBe("number");

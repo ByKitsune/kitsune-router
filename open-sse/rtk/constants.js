@@ -2,6 +2,9 @@
 export const RAW_CAP = 10 * 1024 * 1024;      // 10 MiB
 export const MIN_COMPRESS_SIZE = 500;          // bytes; skip tiny blobs
 export const DETECT_WINDOW = 1024;             // autodetect peeks first N chars
+export const TOOL_OUTPUT_MAX_DEPTH = 8;
+export const MAX_HEADROOM_BYTES = 16 * 1024 * 1024;
+export const COMMANDCODE_BLOCK = { TOOL_RESULT: "tool-result", TOOL_CALL: "tool-call" };
 export const GIT_DIFF_HUNK_MAX_LINES = 100;    // per-hunk line cap
 export const GIT_DIFF_CONTEXT_KEEP = 3;        // context lines around changes
 export const GIT_LOG_MAX_LINES = 200;          // gitLog line cap

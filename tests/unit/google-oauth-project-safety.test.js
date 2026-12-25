@@ -58,7 +58,7 @@ describe("Google OAuth validated grants", () => {
 });
 
 describe("Google real project provisioning", () => {
-  const lookup = () => getProjectIdForConnection(connection, "synthetic-access", "antigravity", proxy);
+  const lookup = () => getProjectIdForConnection(connection, "synthetic-access", "antigravity", proxy, null, true);
 
   it("preserves provider-issued project and proxy without another onboarding request", async () => {
     io.fetch.mockResolvedValue(Response.json({ cloudaicompanionProject: { id: "actual-account-project" } }));

@@ -1,3 +1,6 @@
+import { discardAccountResponse } from "open-sse/utils/accountTransport.js";
+import { readOAuthGrantBody } from "open-sse/utils/oauthDiagnostics.js";
+
 // Kiro uses camelCase token fields for both AWS OIDC and social grants.
 export function isKiroToken(value) {
   return typeof value === "string" && value.length > 0 && !/\s/.test(value);
@@ -24,12 +27,17 @@ export async function readKiroJson(response, operation) {
 
 export async function readKiroGrant(response, operation) {
   if (!response.ok) {
-    await response.body?.cancel().catch(() => {});
+    discardAccountResponse(response);
     throw new Error(`${operation} failed (HTTP ${response.status})`);
   }
-  const data = await readKiroJson(response, operation);
-  if (!isKiroTokenResponse(data)) throw new Error(`${operation} returned an invalid token response`);
-  return data;
+  try {
+    const data = await readOAuthGrantBody(response);
+    if (isKiroTokenResponse(data)) return data;
+  } catch (error) {
+    if (error instanceof SyntaxError) throw new Error(`${operation} returned an invalid JSON response`);
+    if (!(error instanceof TypeError)) throw error;
+  }
+  throw new Error(`${operation} returned an invalid token response`);
 }
 
 const DEVICE_ERRORS = new Set([

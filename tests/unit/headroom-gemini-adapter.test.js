@@ -1,12 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
 import { compressWithHeadroom, formatHeadroomLog } from "../../open-sse/rtk/headroom.js";
 
+const mockFetch = vi.hoisted(() => vi.fn());
+vi.mock("@/shared/utils/ssrfGuard.js", async importOriginal => ({
+  ...await importOriginal(), fetchTrustedLocal: mockFetch,
+}));
+
 describe("compressWithHeadroom Gemini & Antigravity format (#4070)", () => {
   it("compresses plain text and functionResponse outputs in Gemini request envelope", async () => {
-    const mockFetch = vi.fn(async () => ({
-      ok: true,
-      status: 200,
-      json: async () => ({
+    mockFetch.mockResolvedValue(Response.json({
         messages: [
           { role: "user", content: "Inspect this" },
           { role: "tool", content: "compacted log line 1\ncompacted log line 2", tool_call_id: "read_log" },
@@ -14,10 +16,7 @@ describe("compressWithHeadroom Gemini & Antigravity format (#4070)", () => {
         tokens_before: 500,
         tokens_after: 100,
         tokens_saved: 400,
-      }),
     }));
-
-    globalThis.fetch = mockFetch;
 
     const body = {
       request: {
@@ -46,6 +45,7 @@ describe("compressWithHeadroom Gemini & Antigravity format (#4070)", () => {
     const diagnostics = {};
     const result = await compressWithHeadroom(body, {
       enabled: true,
+      trustedLocal: true,
       url: "http://localhost:8787",
       model: "gemini-3.8-flash",
       format: "antigravity",

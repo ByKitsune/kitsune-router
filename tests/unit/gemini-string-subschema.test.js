@@ -48,10 +48,10 @@ describe("string subschema expansion", () => {
     expect(out.properties.rows.items.properties.cell).toEqual({ type: "string" });
   });
 
-  it("gives an expanded bare object the placeholder property Gemini requires", () => {
+  it("keeps the compatibility property optional for a bare nested object", () => {
     const out = clean({ type: "object", properties: { value: "object" } });
     expect(out.properties.value.properties).toHaveProperty("reason");
-    expect(out.properties.value.required).toEqual(["reason"]);
+    expect(out.properties.value).not.toHaveProperty("required");
   });
 
   it("expands a string schema under $defs", () => {

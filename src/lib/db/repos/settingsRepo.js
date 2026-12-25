@@ -4,6 +4,7 @@ import { getScopedCache } from "../helpers/scopedCache.js";
 import { bumpScopeRevisions } from "../helpers/cacheRevisions.js";
 import { invalidateObservabilityConfigCache } from "./requestDetailsRepo.js";
 import { rotateDashboardSessionEpoch } from "./dashboardSessionsRepo.js";
+import { validComboSaverRules } from "@/shared/utils/comboTokenSavers.js";
 
 const DASHBOARD_AUTH_SETTINGS = new Set([
   "password", "authMode", "ssoType", "oidcIssuerUrl", "oidcClientId", "oidcClientSecret", "oidcScopes",
@@ -30,6 +31,7 @@ const ALLOWED_SETTINGS_KEYS = new Set([
   "providerStrategies",
   "providerAttemptBudget",
   "comboAttemptBudget",
+  "comboTokenSaverRules",
   "providerThinking",
   "providerServiceTier",
   "quotaAwareSelection",
@@ -68,6 +70,8 @@ const ALLOWED_SETTINGS_KEYS = new Set([
   "dnsToolEnabled",
   "rtkEnabled",
   "headroomEnabled",
+  "headroomCodeAware",
+  "headroomKompress",
   "headroomUrl",
   "headroomCompressUserMessages",
   "headroomTimeoutMs",
@@ -210,6 +214,21 @@ export function isApiKeyRequired(settings) {
   return process.env.REQUIRE_API_KEY === "true";
 }
 
+// Used by both normal writes and whole-configuration import, inside the
+// transaction that owns the candidate combo IDs.
+export function checkComboSaverRules(db, rules) {
+  if (rules === undefined) return;
+  if (!validComboSaverRules(rules)) throw new Error("Invalid combo token saver rules");
+  if (!rules.length) return;
+  const ids = new Set(rules.flatMap(rule => rule.comboIds));
+  const matched = db.get(`SELECT COUNT(*) AS count FROM combos
+    WHERE (kind IS NULL OR kind = '' OR kind = 'llm') AND id IN (SELECT value FROM json_each(?))`,
+    [stringifyJson([...ids])]);
+  if (matched.count !== ids.size) {
+    throw Object.assign(new Error("Combo selection changed"), { code: "COMBO_RULES_CHANGED" });
+  }
+}
+
 // Atomic read-merge-write inside transaction (prevents losing concurrent updates)
 export async function updateSettings(updates, { revokeDashboardSessions = false } = {}) {
   const db = await getAdapter();
@@ -225,6 +244,7 @@ export async function updateSettings(updates, { revokeDashboardSessions = false 
       if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
       filtered[key] = value;
     }
+    checkComboSaverRules(db, filtered.comboTokenSaverRules);
     next = { ...current, ...filtered };
     db.run(
       `INSERT INTO settings(id, data) VALUES(1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data`,

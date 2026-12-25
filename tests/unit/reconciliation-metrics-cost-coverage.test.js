@@ -183,6 +183,20 @@ describe("recorded cost coverage without repricing historical usage", () => {
     }
   });
 
+  it("does not show the known row's component as the full estimate when a legacy component was never recorded", async () => {
+    await record({ input: 2, output: 8 });
+    db.run("UPDATE usageHistory SET meta = ?", ["{}"]);
+    db.run("DELETE FROM usageDaily");
+    legacyDay("2026-10-21", 0.006);
+    await record({ input: 2, output: 8 });
+    for (const period of ["today", "all"]) {
+      const stats = await usage.getUsageStats(period);
+      expect(stats).toMatchObject({ totalCost: 0.012, inputCost: null, outputCost: null,
+        costCoverage: { totalCost: { knownCost: 0.012, unknownRequests: 0 }, inputCost: indeterminate } });
+      expect(Object.values(stats.byApiKey)).toMatchObject([{ requests: 2, cost: 0.012, inputCost: null, outputCost: null }]);
+    }
+  });
+
   it("marks absent legacy row component coverage indeterminate without changing its recorded total", async () => {
     await record({ input: 2, output: 8 });
     db.run("UPDATE usageHistory SET meta = ?", ["{}"]);

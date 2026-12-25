@@ -5,11 +5,13 @@ import { dirname, join } from "node:path";
 import { spawn } from "child_process";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const fixture = vi.hoisted(() => ({ directory: "", command: "" }));
+const fixture = vi.hoisted(() => ({ directory: "", command: "", probe: vi.fn() }));
 vi.mock("@/lib/dataDir.mjs", () => ({ get DATA_DIR() { return fixture.directory; } }));
 vi.mock("../../src/lib/headroom/detect.js", () => ({
   findHeadroomBinary: () => fixture.command,
   findHeadroomPython: () => fixture.command,
+  isLoopbackHeadroomUrl: url => ["localhost", "127.0.0.1", "[::1]"].includes(new URL(url).hostname),
+  probeProxyRunning: fixture.probe,
 }));
 vi.mock("child_process", async importOriginal => {
   const original = await importOriginal();
@@ -48,6 +50,7 @@ function mockProfileSetup({ failInstall = false } = {}) {
 beforeEach(async () => {
   fixture.directory = fs.mkdtempSync(join(tmpdir(), "kitsune-headroom-process-"));
   fixture.command = process.execPath;
+  fixture.probe.mockReset().mockResolvedValue(false);
   children = [];
   vi.resetModules();
   spawn.mockReset().mockImplementation(spawnForFixture);
@@ -57,6 +60,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   vi.useRealTimers();
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
   for (const child of children) {
     if (child.pid && child.exitCode === null && child.signalCode === null) {
@@ -76,26 +80,100 @@ describe("Headroom child stdio ownership", () => {
     const pidFile = join(fixture.directory, "headroom", "proxy.pid");
     vi.useFakeTimers();
     const starting = helper.startHeadroomProxy();
+    const duplicate = helper.startHeadroomProxy();
+    await vi.advanceTimersByTimeAsync(0);
     const child = children[0];
     child.ref();
     const logFd = spawn.mock.calls[0][2].stdio[1];
     expect(() => fs.fstatSync(logFd)).toThrow(expect.objectContaining({ code: "EBADF" }));
+    expect(close.mock.calls.filter(([fd]) => fd === logFd)).toHaveLength(1);
     for (let attempt = 0; attempt < 200 && !helper.getHeadroomLogTail().includes("synthetic stderr"); attempt++) {
       await new Promise(resolve => realDelay(resolve, 10));
     }
     expect(helper.getHeadroomLogTail()).toContain("synthetic stdout");
     expect(helper.getHeadroomLogTail()).toContain("synthetic stderr");
     await vi.advanceTimersByTimeAsync(8000);
-    expect(await starting).toEqual({ pid: child.pid, alreadyRunning: false });
+    expect(await starting).toEqual({ pid: child.pid, alreadyRunning: false, managed: true });
+    expect(await duplicate).toMatchObject({ pid: child.pid, managed: true });
+    expect(spawn).toHaveBeenCalledOnce();
+    expect(helper.getManagedPid("http://localhost:8787")).toBe(child.pid);
+    expect(helper.getManagedPid("http://localhost:8788")).toBeNull();
     expect(fs.readFileSync(pidFile, "utf8")).toBe(String(child.pid));
 
     // Simulate a replacement writing its own PID before the old exit event.
     fs.writeFileSync(pidFile, String(process.pid));
+    expect(helper.getManagedPid()).toBeNull();
+    close.mockClear();
     const exited = once(child, "exit");
     child.kill();
     await exited;
     expect(fs.readFileSync(pidFile, "utf8")).toBe(String(process.pid));
-    expect(close.mock.calls.filter(([fd]) => fd === logFd)).toHaveLength(1);
+    expect(close.mock.calls.filter(([fd]) => fd === logFd)).toHaveLength(0);
+  });
+
+  it("reuses an externally supervised healthy proxy without CLI discovery or PID ownership", async () => {
+    fixture.command = null;
+    fixture.probe.mockResolvedValue(true);
+    const url = "http://localhost:9090";
+    await expect(helper.startHeadroomProxy({ url })).resolves.toEqual({ pid: null, alreadyRunning: true, managed: false });
+    await expect(helper.restartHeadroomProxy({ url })).resolves.toMatchObject({ managed: false, alreadyRunning: true });
+    await expect(helper.stopHeadroomProxy({ url })).resolves.toEqual({ stopped: false, reason: "not_running" });
+    expect(fixture.probe).toHaveBeenCalledWith("http://127.0.0.1:9090/", { trustedLocal: true });
+    expect(spawn).not.toHaveBeenCalled();
+    expect(fs.existsSync(join(fixture.directory, "headroom", "proxy.pid"))).toBe(false);
+  });
+
+  it("ignores an unowned PID file without probing or signalling that process", async () => {
+    fs.mkdirSync(join(fixture.directory, "headroom"));
+    const pidFile = join(fixture.directory, "headroom", "proxy.pid");
+    const kill = vi.spyOn(process, "kill").mockImplementation(() => true);
+    for (const saved of ["-1", "0", String(process.pid), "1234 unrelated"]) {
+      fs.writeFileSync(pidFile, saved);
+      expect(helper.getManagedPid()).toBeNull();
+      await expect(helper.stopHeadroomProxy()).resolves.toMatchObject({ stopped: false });
+      expect(fs.readFileSync(pidFile, "utf8")).toBe(saved);
+    }
+    expect(kill).not.toHaveBeenCalled();
+  });
+
+  it("keeps ownership until an isolated child exits and never leaks server secrets", async () => {
+    vi.stubEnv("JWT_SECRET", "synthetic-gateway-secret");
+    vi.stubEnv("HEADROOM_API_KEY", "synthetic-client-secret");
+    const url = "http://[::1]:9191";
+    mockSyntheticChild("setInterval(() => {}, 1000)");
+    vi.useFakeTimers();
+    const starting = helper.startHeadroomProxy({ url });
+    await vi.advanceTimersByTimeAsync(8000);
+    const { pid } = await starting;
+    vi.useRealTimers();
+    const [, args, options] = spawn.mock.calls[0];
+    expect(args).toEqual(["proxy", "--host", "::1", "--port", "9191"]);
+    expect(options.env).not.toHaveProperty("JWT_SECRET");
+    expect(options.env).not.toHaveProperty("HEADROOM_API_KEY");
+    await expect(helper.stopHeadroomProxy({ url: "http://localhost:8080" })).resolves.toMatchObject({ stopped: false });
+    expect(helper.getManagedPid(url)).toBe(pid);
+    await expect(helper.stopHeadroomProxy({ url })).resolves.toEqual({ stopped: true, pid });
+    expect(children[0].signalCode).toBe("SIGTERM");
+    expect(fs.existsSync(join(fixture.directory, "headroom", "proxy.pid"))).toBe(false);
+  });
+
+  it.each([true, false])("rechecks health when a child loses the port race (healthy=%s)", async healthy => {
+    fixture.probe.mockResolvedValueOnce(false).mockResolvedValueOnce(healthy);
+    mockSyntheticChild("process.exit(3)");
+    const starting = helper.startHeadroomProxy();
+    if (healthy) await expect(starting).resolves.toEqual({ pid: null, alreadyRunning: true, managed: false });
+    else await expect(starting).rejects.toMatchObject({ code: "EARLY_EXIT" });
+    expect(helper.getManagedPid()).toBeNull();
+    expect(fs.existsSync(join(fixture.directory, "headroom", "proxy.pid"))).toBe(false);
+  });
+
+  it("returns bounded, redacted installation diagnostics", () => {
+    fs.mkdirSync(join(fixture.directory, "headroom"));
+    fs.writeFileSync(join(fixture.directory, "headroom", "install.log"),
+      `old records ${"x".repeat(80_000)}\nDownloading https://user:private@example.test/path?key=secret\nAuthorization: Bearer test-key\nInstallation failed`);
+    const tail = helper.getInstallLogTail();
+    expect(tail).toContain("Installation failed");
+    expect(tail).not.toMatch(/old records|private|secret|test-key/);
   });
 
   it("handles the missing executable error without a PID or an unhandled event", async () => {

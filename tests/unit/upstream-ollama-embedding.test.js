@@ -101,7 +101,7 @@ describe("embedding core adapter safety", () => {
     core.adapter = adapter;
     core.executor = { noAuth: false, refreshCredentials: async () => ({ apiKey: "new-synthetic-key" }) };
     vi.stubGlobal("fetch", vi.fn()
-      .mockResolvedValueOnce(Response.json({ error: "unauthorized" }, { status: 401 }))
+      .mockResolvedValueOnce(Response.json({ error: { code: "token_expired" } }, { status: 401 }))
       .mockResolvedValueOnce(new Response(null, { status: 308, headers: { location: "http://127.0.0.1:1/" } })));
     const result = await handleEmbeddingsCore(options());
     expect(result.status).toBe(502);
@@ -128,13 +128,13 @@ describe("embedding core adapter safety", () => {
     expect(fetch).toHaveBeenCalledOnce();
   });
 
-  it("does not change request options or normalize behavior for an existing adapter", async () => {
+  it("refuses redirects even when an adapter supplies no request options", async () => {
     core.adapter = { ...adapter, requestOptions: undefined, normalize: (value) => value };
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ embeddings: [[0.1]] })));
     const result = await handleEmbeddingsCore(options());
     expect(result.success).toBe(true);
     expect(await result.response.json()).toEqual({ embeddings: [[0.1]] });
-    expect(fetch.mock.calls[0][1]).not.toHaveProperty("redirect");
+    expect(fetch.mock.calls[0][1].redirect).toBe("error");
   });
 
   it("does not clear account health if cancellation occurs during normalization", async () => {

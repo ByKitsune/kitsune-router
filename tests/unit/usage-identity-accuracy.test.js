@@ -150,6 +150,125 @@ describe("usage identity survives live and durable daily aggregation", () => {
       .toEqual(day.byAccount["shared-connection"]);
   });
 
+  it("keeps a reported total, unknown split and genuine zeroes across key windows, endpoint moves and reopening", async () => {
+    const db = global._dbAdapter.instance;
+    const apiKey = "fixture-shared-alpha";
+    db.run("INSERT INTO apiKeys(id, key, name, createdAt) VALUES('alpha', ?, 'Team', '1'), ('beta', ?, 'Team', '2')",
+      [apiKey, "fixture-shared-beta"]);
+    const base = { provider, model, connectionId: "conn", apiKey };
+    const partial = { ...base, eventId: "total-only", tokens: { token_counts_partial: true, total_tokens: 72, cost: 0.5 } };
+    await usage.saveRequestUsage(partial);
+    await usage.saveRequestUsage({ ...base, tokens: { prompt_tokens: 0, input_tokens: 901, completion_tokens: 0,
+      output_tokens: 33, cached_tokens: 0, prompt_tokens_details: { cached_tokens: 19 } } });
+    await usage.saveRequestUsage({ ...base, apiKey: "fixture-shared-beta", tokens: { prompt_tokens: "100", completion_tokens: "10",
+      prompt_tokens_details: { cached_tokens: "80" } } });
+    partial.endpoint = "/v1/chat/completions";
+    await usage.saveRequestUsage(partial);
+    const check = async () => {
+      const recent = (await usage.getActiveRequests()).recentRequests;
+      expect(recent).toMatchObject([
+        { keyId: "beta", promptTokens: 100, completionTokens: 10, cachedTokens: 80, totalTokens: 110 },
+        { keyId: "alpha", promptTokens: 0, completionTokens: 0, cachedTokens: 0, totalTokens: 0, cost: 0 },
+        { keyId: "alpha", keyName: "Team", promptTokens: null, completionTokens: null, cachedTokens: null,
+          totalTokens: 72, cost: null, reportedCost: 0.5, endpoint: partial.endpoint },
+      ]);
+      const measured = { requests: 2, promptTokens: null, completionTokens: null, totalTokens: 72, cost: null,
+        costCoverage: { totalCost: { knownCost: 0, unknownRequests: 1 } } };
+      for (const period of ["today", "24h", "7d", "30d", "60d", "all"]) {
+        const stats = await usage.getUsageStats(period);
+        expect(JSON.stringify(stats)).not.toContain(apiKey);
+        expect(stats.recentRequests).toEqual(recent);
+        expect(stats).toMatchObject({ totalRequests: 3, totalTokens: 182, totalPromptTokens: null,
+          totalCompletionTokens: null, totalCachedTokens: null, totalCost: null });
+        for (const axis of ["byAccount", "byModel", "byProvider"]) {
+          expect(Object.values(stats[axis])).toMatchObject([{ requests: 3, totalTokens: 182, promptTokens: null, completionTokens: null }]);
+        }
+        const byId = Object.values(stats.byApiKey);
+        expect(byId).toHaveLength(2);
+        expect(byId.find(row => row.keyId === "alpha")).toMatchObject(measured);
+        expect(byId.find(row => row.keyId === "beta")).toMatchObject({ requests: 1, totalTokens: 110 });
+        const endpoints = Object.values(stats.byEndpoint);
+        expect(endpoints.find(row => row.endpoint === "Unknown")).toMatchObject({ requests: 2, totalTokens: 110, promptTokens: 100, completionTokens: 10 });
+        expect(endpoints.find(row => row.endpoint === partial.endpoint)).toMatchObject({ requests: 1, totalTokens: 72, promptTokens: null });
+        expect(await usage.getKeyUsage(period, "alpha")).toMatchObject([measured]);
+        const scoped = await usage.getUsageStats(period, "alpha");
+        expect(scoped.last10Minutes.at(-1)).toEqual({ requests: 2, promptTokens: null, completionTokens: null, totalTokens: 72, cost: null });
+        expect(scoped.recentRequests).toEqual(recent.slice(1));
+        if (period !== "all") {
+          expect((await usage.getChartData(period)).at(-1)).toMatchObject({ requests: 3, tokens: 182, cost: null });
+          expect((await usage.getChartData(period, "alpha")).at(-1)).toMatchObject({ requests: 2, tokens: 72, cost: null });
+        }
+      }
+      expect(await usage.getKeyUsageSummary("alpha")).toMatchObject([{ today: measured, "30d": measured, all: measured }]);
+    };
+    await check();
+    await db.close();
+    delete global._dbAdapter;
+    vi.resetModules();
+    usage = await import("@/lib/db/repos/usageRepo.js");
+    await check();
+  });
+
+  it("uses the same primary JSON counters in recent requests, logs, keyed charts and minutes when old columns disagree", async () => {
+    const db = global._dbAdapter.instance;
+    db.run("INSERT INTO apiKeys(id, key, name, createdAt) VALUES('client', 'synthetic-legacy-key', 'Team', '1')");
+    const timestamp = new Date().toISOString();
+    const raw = { prompt_tokens: 151773, input_tokens: 4733301, completion_tokens: 390, output_tokens: 89,
+      cached_tokens: 151552, cache_read_input_tokens: 123, prompt_tokens_details: { cached_tokens: 999 } };
+    db.run(`INSERT INTO usageHistory(timestamp, provider, model, apiKeyId, promptTokens, completionTokens, tokens, cost)
+      VALUES(?, 'fixture', 'legacy', 'client', 4733301, 89, ?, 0.5)`, [timestamp, JSON.stringify(raw)]);
+    const expected = { promptTokens: 151773, completionTokens: 390, totalTokens: 152163 };
+    expect((await usage.getActiveRequests()).recentRequests).toMatchObject([{ ...expected, cachedTokens: 151552 }]);
+    expect((await usage.getRecentLogs())[0]).toContain(" | 151773 | 390 | ");
+    const stats = await usage.getUsageStats("today", "client");
+    expect(stats.last10Minutes.at(-1)).toMatchObject(expected);
+    expect(stats).toMatchObject({ totalPromptTokens: 151773, totalCompletionTokens: 390, totalCachedTokens: 151552, totalTokens: 152163 });
+    expect(await usage.getKeyUsage("today", "client")).toMatchObject([expected]);
+    expect(await usage.getKeyUsageSummary("client")).toMatchObject([{ today: expected, "30d": expected, all: expected }]);
+    for (const period of ["today", "24h", "7d"]) {
+      expect((await usage.getChartData(period, "client")).at(-1)).toMatchObject({ requests: 1, tokens: 152163, cost: 0.5 });
+    }
+    expect(db.get("SELECT promptTokens, tokens, cost FROM usageHistory")).toEqual({ promptTokens: 4733301, tokens: JSON.stringify(raw), cost: 0.5 });
+  });
+
+  it("preserves only the measured leg and never sums an output subtotal into an unreported total", async () => {
+    await usage.saveRequestUsage({ provider, model, tokens: { token_counts_partial: true, output_tokens: 4 } });
+    for (const period of ["today", "7d"]) {
+      const stats = await usage.getUsageStats(period);
+      expect(stats).toMatchObject({ totalTokens: null, totalCompletionTokens: 4, totalPromptTokens: null, totalCost: null });
+      expect(stats.last10Minutes.at(-1)).toMatchObject({ totalTokens: null, completionTokens: 4, promptTokens: null, cost: null });
+      expect((await usage.getChartData(period)).at(-1)).toMatchObject({ requests: 1, tokens: null, cost: null });
+    }
+    await usage.saveRequestUsage({ provider, model, tokens: { token_counts_missing: true } });
+    expect(await usage.getUsageStats("all")).toMatchObject({ totalRequests: 2, totalTokens: null, totalCompletionTokens: null });
+  });
+
+  it("does not charge the open day for future projected attempts or rewrite retained summaries", async () => {
+    vi.stubEnv("TZ", "Asia/Jakarta");
+    vi.setSystemTime(new Date("2026-10-21T00:00:00.000+07:00"));
+    const now = Date.now();
+    const db = global._dbAdapter.instance;
+    const before = await record();
+    const later = { provider, model, connectionId: "shared-connection", apiKey: before.apiKey, endpoint: before.endpoint };
+    await usage.saveRequestUsage({ ...later, timestamp: new Date(now + 1).toISOString(),
+      tokens: { token_counts_partial: true, total_tokens: 72 } });
+    await usage.saveRequestUsage({ ...later, timestamp: new Date(now + 86400000).toISOString(), tokens: { prompt_tokens: 20, completion_tokens: 5 } });
+    const saved = db.all("SELECT * FROM usageDaily ORDER BY dateKey");
+    for (const period of ["today", "24h", "7d", "30d", "60d", "all"]) {
+      const stats = await usage.getUsageStats(period);
+      expect(stats).toMatchObject({ totalRequests: 1, totalTokens: 1100, totalPromptTokens: 1000, totalCompletionTokens: 100,
+        totalCost: before.cost, costCoverage: { totalCost: { knownCost: before.cost, unknownRequests: 0 } } });
+      expect(stats.recentRequests).toHaveLength(1);
+      for (const axis of ["byProvider", "byAccount", "byModel", "byApiKey", "byEndpoint"]) {
+        expect(Object.values(stats[axis])).toMatchObject([{ requests: 1, promptTokens: 1000, totalTokens: 1100, cost: before.cost }]);
+      }
+      if (period !== "all") expect((await usage.getChartData(period)).at(-1)).toMatchObject({ requests: 1, tokens: 1100, cost: before.cost });
+    }
+    vi.setSystemTime(new Date(now + 1));
+    expect(await usage.getUsageStats("all")).toMatchObject({ totalRequests: 2, totalTokens: 1172, totalCost: null });
+    expect(db.all("SELECT * FROM usageDaily ORDER BY dateKey")).toEqual(saved);
+  });
+
   it("never merges separate account connections that happen to share a display name", async () => {
     const { createProviderConnection } = await import("@/lib/db/repos/connectionsRepo.js");
     const first = await createProviderConnection({ provider, name: "Same friendly name", authType: "access_token", apiKey: "synthetic-first-key" });

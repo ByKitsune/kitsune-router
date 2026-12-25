@@ -54,7 +54,7 @@ Enable-HighDpiAwareness
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 [Console]::InputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
 
@@ -64,7 +64,6 @@ $OutputEncoding = [System.Text.Encoding]::UTF8
 $script:notifyIcon = New-Object System.Windows.Forms.NotifyIcon
 $script:notifyIcon.Icon = New-Object System.Drawing.Icon($IconPath)
 $script:notifyIcon.Text = $Tooltip
-$script:notifyIcon.Visible = $true
 
 $script:menu = New-Object System.Windows.Forms.ContextMenuStrip
 $script:notifyIcon.ContextMenuStrip = $script:menu
@@ -99,32 +98,47 @@ function Set-Tooltip($text) {
   $script:notifyIcon.Text = $text
 }
 
-# Background reader thread polls stdin via timer on UI thread
+# Console.In.Peek() and its synchronized ReadLineAsync both block on a pipe.
+# Use a separate StreamReader and consume only completed reads on the UI thread.
+$script:reader = [System.IO.StreamReader]::new([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8)
+$script:pendingLine = $script:reader.ReadLineAsync()
 $script:timer = New-Object System.Windows.Forms.Timer
 $script:timer.Interval = 100
 $script:timer.Add_Tick({
   try {
-    while ([Console]::In.Peek() -ne -1) {
-      $line = [Console]::In.ReadLine()
+    while ($script:pendingLine.IsCompleted) {
+      $line = $script:pendingLine.GetAwaiter().GetResult()
+      if ($null -eq $line) {
+        # The launcher exited or its private pipe closed. Never orphan an icon.
+        [System.Windows.Forms.Application]::Exit()
+        return
+      }
+      $script:pendingLine = $script:reader.ReadLineAsync()
       if ([string]::IsNullOrWhiteSpace($line)) { continue }
       $cmd = $line | ConvertFrom-Json
       switch ($cmd.action) {
         "add-item"    { Add-MenuItem $cmd.index $cmd.title $cmd.enabled }
         "update-item" { Update-MenuItem $cmd.index $cmd.title $cmd.enabled }
         "set-tooltip" { Set-Tooltip $cmd.text }
-        "ready"       { Write-Event @{ type = "ready" } }
-        "kill"        {
-          $script:notifyIcon.Visible = $false
-          $script:notifyIcon.Dispose()
-          [System.Windows.Forms.Application]::Exit()
+        "ready"       {
+          $script:notifyIcon.Visible = $true
+          Write-Event @{ type = "ready" }
         }
+        "kill"        { [System.Windows.Forms.Application]::Exit(); return }
       }
     }
   } catch {
-    Write-Event @{ type = "error"; message = $_.Exception.Message }
+    try { Write-Event @{ type = "error"; message = $_.Exception.Message } }
+    finally { [System.Windows.Forms.Application]::Exit() }
   }
 })
 $script:timer.Start()
 
-Write-Event @{ type = "started" }
-[System.Windows.Forms.Application]::Run()
+try { [System.Windows.Forms.Application]::Run() }
+finally {
+  $script:timer.Dispose()
+  $script:notifyIcon.Visible = $false
+  $script:notifyIcon.Dispose()
+  $script:menu.Dispose()
+  $script:reader.Dispose()
+}

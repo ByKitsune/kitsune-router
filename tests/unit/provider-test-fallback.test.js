@@ -24,6 +24,8 @@ vi.mock("open-sse/config/providers.js", async (importOriginal) => {
   };
 });
 
+vi.mock("open-sse/utils/proxyFetch.js", () => ({ getEnvProxyUrl: () => null, proxyAwareFetch: vi.fn() }));
+vi.mock("@/shared/utils/ssrfGuard.js", () => ({ fetchPublic: (...args) => fetch(...args) }));
 const { testApiKeyConnection } = await import("../../src/app/api/providers/[id]/test/testUtils.js");
 
 beforeEach(() => {
@@ -34,7 +36,7 @@ describe("testApiKeyConnection: generic validateUrl fallback (real registry data
   it("Venice AI: valid key against the real registry validateUrl", async () => {
     global.fetch = vi.fn(async (url) => {
       expect(url).toBe("https://api.venice.ai/api/v1/models");
-      return new Response("{}", { status: 200 });
+      return Response.json({ data: [{ id: "fixture-model" }] });
     });
 
     const result = await testApiKeyConnection({ provider: "venice", apiKey: "test-key" }, null);
@@ -53,7 +55,7 @@ describe("testApiKeyConnection: generic validateUrl fallback (real registry data
   it("an unknown provider with no registry entry still reports 'not supported'", async () => {
     global.fetch = vi.fn();
     const result = await testApiKeyConnection({ provider: "totally-made-up-provider", apiKey: "x" }, null);
-    expect(result).toEqual({ valid: false, error: "Provider test not supported" });
+    expect(result).toMatchObject({ valid: false, inconclusive: true, error: expect.stringContaining("not supported") });
     expect(global.fetch).not.toHaveBeenCalled();
   });
 });
@@ -62,35 +64,33 @@ describe("testApiKeyConnection: generic fallback branches (mocked registry)", ()
   it("cfg.noAuth short-circuits to valid without a network call", async () => {
     global.fetch = vi.fn();
     const result = await testApiKeyConnection({ provider: "fallback-test-noauth", apiKey: "" }, null);
-    expect(result).toEqual({ valid: true, error: null });
+    expect(result).toEqual({ valid: true, error: null, skipped: true });
     expect(global.fetch).not.toHaveBeenCalled();
   });
 
   it("falls back to a /models probe for a config-driven openai-format provider with no validateUrl", async () => {
     global.fetch = vi.fn(async (url) => {
       expect(url).toBe("https://example.test/v1/models");
-      return new Response("{}", { status: 200 });
+      return Response.json({ data: [{ id: "fixture-model" }] });
     });
     const result = await testApiKeyConnection({ provider: "fallback-test-openai-models", apiKey: "k" }, null);
     expect(result).toEqual({ valid: true, error: null });
   });
 
-  it("falls back further to a chat probe when the /models probe is ambiguous (non-401/403, non-ok)", async () => {
-    global.fetch = vi.fn()
-      .mockResolvedValueOnce(new Response("not found", { status: 404 }))
-      .mockResolvedValueOnce(new Response("{}", { status: 200 }));
-
-    const result = await testApiKeyConnection({ provider: "fallback-test-openai-models", apiKey: "k" }, null);
-    expect(global.fetch).toHaveBeenCalledTimes(2);
-    expect(global.fetch.mock.calls[1][0]).toBe("https://example.test/v1/chat/completions");
-    expect(result).toEqual({ valid: true, error: null });
+  it.each([400, 404, 429, 503])("does not turn HTTP %s into an unsolicited paid generation or a credential rejection", async status => {
+    global.fetch = vi.fn().mockResolvedValueOnce(new Response("private diagnostic", { status }));
+    const result = await testApiKeyConnection({ provider: "fallback-test-openai-models", apiKey: "k" });
+    expect(global.fetch).toHaveBeenCalledOnce();
+    expect(global.fetch.mock.calls[0][1].method).toBe("GET");
+    expect(result).toMatchObject({ valid: false, inconclusive: true, statusCode: status });
+    expect(result.error).not.toContain("private");
   });
 
   it("uses x-api-key auth header when the provider config declares it", async () => {
     global.fetch = vi.fn(async (url, options) => {
       expect(options.headers["x-api-key"]).toBe("k");
       expect(options.headers["Authorization"]).toBeUndefined();
-      return new Response("{}", { status: 200 });
+      return Response.json({ data: [{ id: "fixture-model" }] });
     });
     await testApiKeyConnection({ provider: "fallback-test-xapikey", apiKey: "k" }, null);
     expect(global.fetch).toHaveBeenCalledTimes(1);

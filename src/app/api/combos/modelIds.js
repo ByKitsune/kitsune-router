@@ -1,3 +1,8 @@
+export function validComboName(name) {
+  return typeof name === "string" && /^[a-zA-Z0-9_.-]+$/.test(name)
+    && name !== "." && name !== ".." && name !== "prototype" && !Object.hasOwn(Object.prototype, name);
+}
+
 // Normalize combo model entries to stable "provider/model" strings.
 // Legacy clients (the old TUI) stored model objects ({provider, model} or
 // {fullModel}); storing those crashes the Combos dashboard (React renders

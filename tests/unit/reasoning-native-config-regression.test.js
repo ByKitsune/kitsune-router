@@ -72,7 +72,7 @@ describe('Claude valid manual thinking', () => {
   it('does not grant the interleaved exception to unsupported Haiku or Opus 4.6', () => {
     for (const model of ['claude-haiku-4.5', 'claude-opus-4.6']) {
       const body = { model, max_tokens: 4096, tools: [{ name: 'search', input_schema: { type: 'object' } }], thinking: { type: 'enabled', budget_tokens: 8192 } };
-      expect(() => prepareClaudeRequest(body, 'claude', null, null, { 'anthropic-beta': 'interleaved-thinking-2025-05-14' }))
+      expect(() => prepareClaudeRequest(body, 'claude', { 'anthropic-beta': 'interleaved-thinking-2025-05-14' }))
         .toThrow(expect.objectContaining({ code: 'invalid_thinking_budget', param: 'max_tokens' }));
       expect(body.thinking.budget_tokens).toBe(8192);
     }
@@ -121,7 +121,13 @@ describe('Gemini native model controls', () => {
 });
 
 describe('Gemini explicit output cap', () => {
-  it.each([0, 1000, null])('never raises explicit native maxOutputTokens=%s', (cap) => {
+  it('rejects an explicitly null native cap instead of selecting an automatic allowance', () => {
+    const body = { generationConfig: { maxOutputTokens: null, thinkingConfig: { thinkingBudget: 24576 } } };
+    expect(() => applyThinking('gemini', 'gemini-2.5-flash', body, 'gemini')).toThrow(expect.objectContaining({
+      code: 'invalid_output_budget', param: 'generationConfig.maxOutputTokens',
+    }));
+  });
+  it.each([0, 1000])('never raises explicit native maxOutputTokens=%s', (cap) => {
     const body = { generationConfig: { maxOutputTokens: cap, thinkingConfig: { thinkingBudget: 24576 } } };
     applyThinking('gemini', 'gemini-2.5-flash', body, 'gemini');
     expect(body.generationConfig.maxOutputTokens).toBe(cap);

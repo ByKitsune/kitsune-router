@@ -1,18 +1,6 @@
 import { describe, it, expect } from "vitest";
 
-// Mirror the redaction logic from src/app/api/usage/request-details/route.js
-// so we can test it in isolation.
-function redactDetails(details) {
-  return (details || []).map((d) => {
-    const redacted = { ...d };
-    for (const key of ["request", "providerRequest", "providerResponse", "response"]) {
-      if (redacted[key] !== undefined) {
-        redacted[key] = { redacted: true };
-      }
-    }
-    return redacted;
-  });
-}
+import { publicRequestDetail } from "@/lib/db/repos/requestDetailsRepo.js";
 
 describe("request-details redaction", () => {
   it("removes conversation payloads but keeps metadata", () => {
@@ -28,7 +16,7 @@ describe("request-details redaction", () => {
       providerResponse: { choices: [{ message: { content: "secret answer" } }] },
       response: { content: "secret answer" },
     }];
-    const out = redactDetails(details)[0];
+    const out = publicRequestDetail(details[0]);
     expect(out.id).toBe("abc");
     expect(out.provider).toBe("opencode");
     expect(out.model).toBe("deepseek-v4-flash-free");
@@ -39,14 +27,25 @@ describe("request-details redaction", () => {
     expect(out.response).toEqual({ redacted: true });
   });
 
-  it("handles empty details", () => {
-    expect(redactDetails([])).toEqual([]);
-    expect(redactDetails(null)).toEqual([]);
+  it("does not expose legacy nested payloads or guessed tokens from invalid primaries", () => {
+    const leaked = "sk-syntheticfixture12345";
+    const detail = publicRequestDetail({
+      model: leaked, requestId: leaked, connectionId: leaked, custom: leaked,
+      tokens: { prompt_tokens: leaked, input_tokens: 572, output_tokens: " 29 ", accessToken: 321,
+        [`${leaked}_tokens`]: 45, requestedServiceTier: leaked, token_counts_partial: true },
+      pxpipe: { applied: false, user: leaked, metadata: { auth: leaked } },
+      latency: { total: 7, credentials_ms: 1, requestPrepareMs: 0 },
+    });
+    expect(JSON.stringify(detail)).not.toContain(leaked);
+    expect(detail).not.toHaveProperty("requestId");
+    expect(detail.tokens).toEqual({ prompt_tokens: null, input_tokens: 572, output_tokens: 29, usage_invalid: true, token_counts_partial: true });
+    expect(detail.latency).toEqual({ total: 7, requestPrepareMs: 0 });
+    expect(publicRequestDetail(null)).toEqual({});
   });
 
   it("keeps non-sensitive fields untouched", () => {
     const details = [{ id: "x", status: "error", latency: { total: 100 } }];
-    const out = redactDetails(details)[0];
+    const out = publicRequestDetail(details[0]);
     expect(out.id).toBe("x");
     expect(out.status).toBe("error");
     expect(out.latency).toEqual({ total: 100 });

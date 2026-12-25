@@ -27,7 +27,7 @@ vi.mock("http2", async () => {
     }),
   } };
 });
-vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: vi.fn() }));
+vi.mock("../../open-sse/utils/proxyFetch.js", async original => ({ ...await original(), proxyAwareFetch: vi.fn() }));
 
 import { clearCursorModelCache, resolveCursorModels } from "../../open-sse/services/cursorModels.js";
 import { proxyAwareFetch } from "../../open-sse/utils/proxyFetch.js";
@@ -49,6 +49,7 @@ const flush = async () => { for (let i = 0; i < 8; i++) await Promise.resolve();
 
 beforeEach(() => {
   vi.clearAllMocks();
+  for (const key of ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"]) vi.stubEnv(key, "");
   clearCursorModelCache();
   fixture.sessions.length = 0;
   fixture.automatic = true;
@@ -60,6 +61,7 @@ afterEach(() => {
   clearCursorModelCache();
   vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
 describe("Cursor catalog resource and cache lifecycle", () => {
@@ -136,6 +138,73 @@ describe("Cursor catalog resource and cache lifecycle", () => {
     if (transport === "native") expect(fixture.sessions[0].session.destroy).toHaveBeenCalledTimes(1);
   });
 
+  it("shares only the matching account's in-flight request while cancellation detaches one reader", async () => {
+    fixture.automatic = false;
+    const caller = new AbortController();
+    const first = resolveCursorModels(credentials(), { signal: caller.signal });
+    const second = resolveCursorModels(credentials());
+    const third = resolveCursorModels(credentials());
+    const separate = resolveCursorModels(credentials("another-synthetic-token"));
+    await flush();
+    const reason = new Error("one consumer left");
+    caller.abort(reason);
+    await expect(first).rejects.toBe(reason);
+    expect(fixture.sessions).toHaveLength(2);
+    for (const [i, { request }] of fixture.sessions.entries()) {
+      expect(request.destroy).not.toHaveBeenCalled();
+      request.emit("response", { ":status": 200 });
+      request.emit("data", payload(`catalog-${i}`));
+      request.emit("end");
+    }
+    const response = await second;
+    response.models[0].id = "edited";
+    expect((await third).models[0].id).toBe("catalog-0");
+    expect((await separate).models[0].id).toBe("catalog-1");
+    expect((await resolveCursorModels(credentials())).models[0].id).toBe("catalog-0");
+    expect(fixture.sessions).toHaveLength(2);
+  });
+
+  it("keeps a proxy requirement on the credential instead of opening a direct socket", async () => {
+    const selected = credentials();
+    selected.providerSpecificData.connectionProxyEnabled = true;
+    selected.providerSpecificData.connectionProxyUrl = "https://synthetic.example";
+    expect((await resolveCursorModels(selected)).models[0].id).toBe("fixture-model");
+    expect(proxyAwareFetch).toHaveBeenCalledTimes(1);
+    expect(fixture.sessions).toHaveLength(0);
+  });
+
+  it("does not read a direct catalog or dial HTTP/2 when the environment now requires a proxy", async () => {
+    expect((await resolveCursorModels(credentials())).models[0].id).toBe("fixture-model");
+    vi.stubEnv("HTTPS_PROXY", "http://proxy.example.invalid:3128");
+    expect(await resolveCursorModels(credentials())).toBeNull();
+    expect(await resolveCursorModels(credentials(), { forceRefresh: true })).toBeNull();
+    expect(fixture.sessions).toHaveLength(1);
+    vi.stubEnv("NO_PROXY", "*");
+    expect((await resolveCursorModels(credentials())).models[0].id).toBe("fixture-model");
+  });
+
+  it.each([
+    ["truncated field", Buffer.from([10, 10, 10, 1, 65])],
+    ["truncated varint", Buffer.from([0x80])],
+    ["invalid UTF-8", field(1, field(1, [0xff]))],
+    ["invalid length", Buffer.from([10, 0xff, 0xff, 0xff, 0xff, 0x0f])],
+    ["unexpected wire type", Buffer.from([8, 1])],
+  ])("does not cache a valid prefix followed by a %s", async (_label, invalid) => {
+    fixture.payload = Buffer.concat([payload("stale"), invalid]);
+    expect(await resolveCursorModels(credentials())).toBeNull();
+    fixture.payload = payload("valid");
+    expect((await resolveCursorModels(credentials())).models[0].id).toBe("valid");
+    expect(fixture.sessions).toHaveLength(2);
+  });
+
+  it("does not send a raw catalog exception to operator logs", async () => {
+    const log = { warn: vi.fn() };
+    proxyAwareFetch.mockRejectedValueOnce(new Error("failed for synthetic-private-data"));
+    expect(await resolveCursorModels(credentials(), { proxyOptions: proxied, log })).toBeNull();
+    expect(log.warn).toHaveBeenCalled();
+    expect(JSON.stringify(log.warn.mock.calls)).not.toContain("synthetic-private-data");
+  });
+
   it("does not expose mutable cached model objects", async () => {
     const first = await resolveCursorModels(credentials());
     first.models[0].name = "tampered";
@@ -156,6 +225,18 @@ describe("Cursor catalog resource and cache lifecycle", () => {
     for (let i = 0; i < 3; i++) await resolveCursorModels(credentials(`large-${i}`));
     await resolveCursorModels(credentials("large-0"));
     expect(fixture.sessions).toHaveLength(4);
+  });
+
+  it("releases a stalled native catalog when an import invalidates its credential scope", async () => {
+    fixture.automatic = false;
+    const stale = resolveCursorModels(credentials());
+    await flush();
+    advanceDbImportGeneration();
+    fixture.automatic = true;
+    fixture.payload = payload("imported");
+    expect((await resolveCursorModels(credentials())).models[0].id).toBe("imported");
+    expect(await stale).toBeNull();
+    expect(fixture.sessions[0].session.destroy).toHaveBeenCalledTimes(1);
   });
 
   it("does not republish a response after its cache was cleared", async () => {

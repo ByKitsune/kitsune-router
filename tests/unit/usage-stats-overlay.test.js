@@ -321,11 +321,11 @@ describe("getUsageStats overlay aggregation", () => {
 
     const rolling = await getChartData("24h");
     expect(rolling).toHaveLength(24);
-    expect(rolling[0]).toEqual({ label: "12:34", tokens: 22, cost: null });
-    expect(rolling[1]).toEqual({ label: "13:34", tokens: 11, cost: 2 });
-    expect(rolling[2]).toEqual({ label: "14:34", tokens: 0, cost: 0 });
-    expect(rolling.at(-1)).toEqual({ label: "11:34", tokens: 9, cost: 3 });
-    expect((await getChartData("today")).filter(({ tokens }) => tokens > 0)).toEqual([{ label: "12:00", tokens: 9, cost: 3 }]);
+    expect(rolling[0]).toEqual({ label: "12:34", requests: 2, tokens: 22, cost: null });
+    expect(rolling[1]).toEqual({ label: "13:34", requests: 1, tokens: 11, cost: 2 });
+    expect(rolling[2]).toEqual({ label: "14:34", requests: 0, tokens: 0, cost: 0 });
+    expect(rolling.at(-1)).toEqual({ label: "11:34", requests: 1, tokens: 9, cost: 3 });
+    expect((await getChartData("today")).filter(({ tokens }) => tokens > 0)).toEqual([{ label: "12:00", requests: 1, tokens: 9, cost: 3 }]);
   });
 
   it("counts native input/output tokens consistently in live and daily views", async () => {

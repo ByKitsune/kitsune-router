@@ -1,13 +1,18 @@
 import { Buffer } from "node:buffer";
 import { FormData as MultipartFormData, Request as MultipartRequest } from "undici/index.js";
-import { createErrorResult, MAX_UPSTREAM_ERROR_BYTES } from "../utils/error.js";
+import { completeErrorFraming, createErrorResult } from "../utils/error.js";
 import { HTTP_STATUS } from "../config/runtimeConfig.js";
 import { getDeclaredUpstreamModelId } from "../providers/identity.js";
 import REGISTRY from "../providers/registry/index.js";
 import { KITSUNE_API_USER_AGENT, openAIKeyMediaHeaders } from "../config/clientVersions.js";
-import { createAccountTransport, discardAccountResponse, isAccountRoutingFailure } from "../utils/accountTransport.js";
-import { AUDIO_RESPONSE_BODY_TIMEOUT_MS, MAX_TRANSCRIPTION_RESPONSE_BYTES, MEDIA_ERROR_BODY_TIMEOUT_MS } from "../config/mediaConfig.js";
+import { discardAccountResponse, isAccountRoutingFailure } from "../utils/accountTransport.js";
+import { AUDIO_RESPONSE_BODY_TIMEOUT_MS, MAX_TRANSCRIPTION_RESPONSE_BYTES } from "../config/mediaConfig.js";
 import { MediaBodyError, readMediaBody } from "../utils/mediaBody.js";
+import { AudioProviderError, audioRejection, audioTerminal, createAudioTransport, observeAudioDocument } from "./audioTransport.js";
+import { createAudioUsage } from "./audioUsage.js";
+import { transcriptionParameters } from "./sttCore/parameters.js";
+import { deepgramTranscript, invalidTranscript, plainTranscript, scribeTranscript, transcriptResponse } from "./sttCore/transcripts.js";
+import { streamTranscript } from "./sttCore/stream.js";
 
 // Build auth headers from sttConfig + token
 function buildAuthHeaders(cfg, token) {
@@ -17,6 +22,7 @@ function buildAuthHeaders(cfg, token) {
     case "bearer":     return { "Authorization": `Bearer ${token}` };
     case "token":      return { "Authorization": `Token ${token}` };
     case "x-api-key":  return { "x-api-key": token };
+    case "xi-api-key": return { "xi-api-key": token };
     case "key":        return { "Authorization": `Key ${token}` };
     default:           return { "Authorization": `Bearer ${token}` };
   }
@@ -40,137 +46,122 @@ function resolveAudioContentType(file) {
   return map[ext] || "application/octet-stream";
 }
 
-async function upstreamError(res, signal) {
-  let txt = "";
-  try {
-    txt = (await readMediaBody(res, { signal, maxBytes: MAX_UPSTREAM_ERROR_BYTES, timeoutMs: MEDIA_ERROR_BODY_TIMEOUT_MS })).toString("utf8");
-  } catch { signal?.throwIfAborted(); }
-  let msg = txt || `Upstream error (${res.status})`;
-  try { const j = JSON.parse(txt); msg = j?.error?.message || j?.error || j?.message || msg; } catch {}
-  return createErrorResult(res.status, typeof msg === "string" ? msg : JSON.stringify(msg));
-}
-
 async function readTranscriptText(response, signal) {
   const body = await readMediaBody(response, {
     signal, maxBytes: MAX_TRANSCRIPTION_RESPONSE_BYTES, timeoutMs: AUDIO_RESPONSE_BODY_TIMEOUT_MS,
   });
-  return body.toString("utf8");
+  if (!completeErrorFraming(response, body.length)) throw invalidTranscript();
+  try { return new TextDecoder("utf-8", { fatal: true }).decode(body); }
+  catch { throw invalidTranscript(); }
 }
 
-async function readTranscriptJson(response, signal) {
-  const text = await readTranscriptText(response, signal);
-  try {
-    const value = JSON.parse(text);
-    if (value && typeof value === "object" && !Array.isArray(value)) return value;
-  } catch { /* Invalid provider data. */ }
-  throw new MediaBodyError("invalid_media_body", "Invalid transcription provider response");
+async function readTranscriptJson(response, transport, jobId) {
+  const text = await readTranscriptText(response, transport.signal);
+  let value;
+  try { value = JSON.parse(text); } catch { throw invalidTranscript(); }
+  if (!value || typeof value !== "object" || Array.isArray(value) || (jobId && value.id != null && value.id !== jobId)) {
+    throw invalidTranscript();
+  }
+  return observeAudioDocument(value, transport.audio);
 }
 
 // Deepgram: raw binary POST + model query param
-async function transcribeDeepgram(cfg, file, model, token, formData, transport) {
+async function transcribeDeepgram(cfg, model, token, params, transport) {
+  const { fields, file, format } = params;
   const url = new URL(cfg.baseUrl);
   url.searchParams.set("model", model);
   url.searchParams.set("smart_format", "true");
   url.searchParams.set("punctuate", "true");
-  const lang = formData.get("language");
-  if (typeof lang === "string" && lang.trim()) url.searchParams.set("language", lang.trim());
+  if (fields.language && fields.language !== "auto") url.searchParams.set("language", fields.language);
   else url.searchParams.set("detect_language", "true");
-
-  const buf = await file.arrayBuffer();
+  // A version selector enables diarization by itself. Deepgram rejects both
+  // parameters together and the legacy boolean selects v1, not latest.
+  for (const name of ["diarize", "diarize_model", "multichannel"]) {
+    if (fields[name] !== undefined) url.searchParams.set(name, fields[name]);
+  }
+  if (fields.diarize_model || fields.diarize === "true" || format === "verbose_json" || fields.timestamp_granularities?.includes("segment")) {
+    url.searchParams.set("utterances", "true");
+  }
   const res = await transport.fetch(url, {
     method: "POST",
     headers: { ...buildAuthHeaders(cfg, token), "Content-Type": resolveAudioContentType(file) },
-    body: buf,
+    body: file,
   });
-  if (!res.ok) return upstreamError(res, transport.signal);
-  const data = await readTranscriptJson(res, transport.signal);
-  const text = data.results?.channels?.[0]?.alternatives?.[0]?.transcript ?? "";
-  return jsonResponse({ text });
+  if (!res.ok) return audioRejection(res, "Deepgram", transport);
+  return deepgramTranscript(await readTranscriptJson(res, transport), params);
 }
 
-// Once submitted, a lost response or poll failure is not permission to start
-// a second paid transcription with another account.
-function uncertainTranscript(status, message) {
-  const failure = createErrorResult(status, message);
-  failure.localFailure = true;
-  failure.response.headers.set("x-should-retry", "false");
-  return failure;
+async function transcribeScribe(cfg, model, token, params, transport) {
+  const { file, fields } = params;
+  const fd = new MultipartFormData();
+  fd.append("file", file, file.name || "audio.wav");
+  fd.append("model_id", model);
+  if (fields.language && fields.language !== "auto") fd.append("language_code", fields.language);
+  for (const name of ["timestamps_granularity", "diarize", "num_speakers", "diarization_threshold", "tag_audio_events", "temperature", "seed"]) {
+    if (fields[name]) fd.append(name, fields[name]);
+  }
+  const res = await transport.fetch(cfg.baseUrl, multipartOptions(cfg.baseUrl, fd, buildAuthHeaders(cfg, token)));
+  if (!res.ok) return audioRejection(res, "ElevenLabs", transport);
+  return scribeTranscript(await readTranscriptJson(res, transport), params);
 }
 
-async function transcribeAssemblyAI(cfg, file, model, token, formData, transport) {
+async function transcribeAssemblyAI(cfg, model, token, { file, fields, format }, transport) {
   const auth = buildAuthHeaders(cfg, token);
-  const buf = await file.arrayBuffer();
   const up = await transport.fetch(cfg.uploadUrl, {
-    method: "POST", headers: { ...auth, "Content-Type": "application/octet-stream" }, body: buf,
+    method: "POST", headers: { ...auth, "Content-Type": "application/octet-stream" }, body: file,
   });
-  if (!up.ok) return upstreamError(up, transport.signal);
-  const { upload_url } = await readTranscriptJson(up, transport.signal);
+  if (!up.ok) return audioRejection(up, "AssemblyAI", transport);
+  const { upload_url } = await readTranscriptJson(up, transport);
   if (typeof upload_url !== "string" || !upload_url) {
     throw new MediaBodyError("invalid_media_body", "Transcription provider returned no audio upload URL");
   }
 
-  const language = formData.get("language");
-  const code = typeof language === "string" ? language.trim() : "";
-  const { signal } = transport;
-  try {
-    const sub = await transport.fetch(cfg.baseUrl, {
-      method: "POST",
-      headers: { ...auth, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        audio_url: upload_url, speech_models: [getDeclaredUpstreamModelId("assemblyai", model)],
-        ...(code && code !== "auto" ? { language_code: code } : { language_detection: true }),
-      }),
-    });
-    if (!sub.ok) {
-      if ([400, 401, 403, 422, 429].includes(sub.status)) return upstreamError(sub, signal);
-      discardAccountResponse(sub);
-      return uncertainTranscript(502, "Could not confirm transcription submission");
+  const code = fields.language;
+  const sub = await transport.fetch(cfg.baseUrl, {
+    method: "POST",
+    headers: { ...auth, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      audio_url: upload_url, speech_models: [getDeclaredUpstreamModelId("assemblyai", model)],
+      ...(code && code !== "auto" ? { language_code: code } : { language_detection: true }),
+    }),
+  });
+  const { signal, audio } = transport;
+  if (!sub.ok) return audioRejection(sub, "AssemblyAI", { signal, audio, submission: true });
+  const job = await readTranscriptJson(sub, transport);
+  const { id } = job;
+  if (typeof id !== "string" || !/^[A-Za-z0-9_-]{1,256}$/.test(id)) {
+    return audioTerminal(502, "Transcription provider returned an invalid job ID");
+  }
+  if (job.status === "completed") return plainTranscript(job.text, format);
+  // A transient poll rejection may retry the GET for this exact job. It
+  // cannot reopen the submission or account loop, even with a fresh 401.
+  let wait = 2000;
+  for (;;) {
+    await transport.sleep(wait);
+    const poll = await transport.fetch(`${cfg.baseUrl}/${id}`, { headers: auth });
+    if (!poll.ok) {
+      const failure = await audioRejection(poll, "AssemblyAI", { signal, audio, poll: true });
+      if (!failure.retryPoll) return failure;
+      wait = Math.min(AUDIO_RESPONSE_BODY_TIMEOUT_MS, Math.max(2000, (failure.resetsAtMs ?? 0) - Date.now()));
+      continue;
     }
-    const { id } = await readTranscriptJson(sub, signal);
-    if (typeof id !== "string" || !/^[A-Za-z0-9_-]{1,256}$/.test(id)) {
-      return uncertainTranscript(502, "Transcription provider returned an invalid job ID");
+    const result = await readTranscriptJson(poll, transport, id);
+    if (result.status === "completed") return plainTranscript(result.text, format);
+    if (result.status !== "queued" && result.status !== "processing") {
+      return audioTerminal(502, "Transcription did not complete successfully");
     }
-    for (;;) {
-      await transport.sleep(2000);
-      const poll = await transport.fetch(`${cfg.baseUrl}/${id}`, { headers: auth });
-      if (!poll.ok) {
-        discardAccountResponse(poll);
-        if (poll.status >= 500 || poll.status === 429) continue;
-        return uncertainTranscript(502, "Unable to read submitted transcription");
-      }
-      const result = await readTranscriptJson(poll, signal);
-      if (result.status === "completed" && typeof result.text === "string") return jsonResponse({ text: result.text });
-      if (result.status !== "queued" && result.status !== "processing") {
-        return uncertainTranscript(502, "Transcription did not complete successfully");
-      }
-    }
-  } catch (error) {
-    if (signal.reason?.name === "TimeoutError" || error?.code === "media_body_timeout" || error?.name === "TimeoutError") {
-      return uncertainTranscript(504, "Transcription provider response timed out");
-    }
-    signal.throwIfAborted();
-    return uncertainTranscript(502, "Could not confirm transcription outcome");
+    wait = 2000;
   }
 }
 
-// Nvidia NIM: multipart, normalize response
-async function transcribeNvidia(cfg, file, model, token, transport) {
-  const fd = new MultipartFormData();
-  fd.append("file", file, file.name || "audio.wav");
-  fd.append("model", model);
-  const res = await transport.fetch(cfg.baseUrl, multipartOptions(cfg.baseUrl, fd, buildAuthHeaders(cfg, token)));
-  if (!res.ok) return upstreamError(res, transport.signal);
-  const data = await readTranscriptJson(res, transport.signal);
-  return jsonResponse({ text: data.text || data.transcript || "" });
-}
-
 // Gemini: generateContent with inline_data audio + transcription prompt
-async function transcribeGemini(cfg, file, model, token, formData, transport) {
+async function transcribeGemini(cfg, model, token, { file, fields, format }, transport) {
   const buf = await file.arrayBuffer();
+  transport.signal?.throwIfAborted();
   const b64 = Buffer.from(buf).toString("base64");
   const mime = resolveAudioContentType(file);
-  const lang = formData.get("language");
-  const userPrompt = formData.get("prompt");
+  const lang = fields.language;
+  const userPrompt = fields.prompt;
   let promptText = userPrompt && typeof userPrompt === "string" && userPrompt.trim()
     ? userPrompt.trim()
     : "Generate a transcript of the speech. Return only the transcribed text, no commentary.";
@@ -184,72 +175,98 @@ async function transcribeGemini(cfg, file, model, token, formData, transport) {
       contents: [{ parts: [{ text: promptText }, { inline_data: { mime_type: mime, data: b64 } }] }],
     }),
   });
-  if (!res.ok) return upstreamError(res, transport.signal);
-  const data = await readTranscriptJson(res, transport.signal);
-  const text = data?.candidates?.[0]?.content?.parts?.map((p) => p.text).filter(Boolean).join("") || "";
-  return jsonResponse({ text });
+  if (!res.ok) return audioRejection(res, "Gemini", transport);
+  const data = await readTranscriptJson(res, transport);
+  const candidate = data.candidates?.[0];
+  const parts = candidate?.content?.parts;
+  if (!Array.isArray(parts) || (candidate.finishReason && candidate.finishReason !== "STOP")) throw invalidTranscript();
+  const visible = parts.filter(part => !part?.thought && typeof part?.text === "string");
+  if (!visible.length) throw invalidTranscript();
+  return plainTranscript(visible.map(part => part.text).join(""), format);
 }
 
 // HuggingFace: POST raw binary to {baseUrl}/{model_id}
-async function transcribeHuggingFace(cfg, file, model, token, transport) {
-  if (model.includes("..") || model.includes("//")) return createErrorResult(400, "Invalid model ID");
+async function transcribeHuggingFace(cfg, model, token, { file, format }, transport) {
+  if (!/^[\w-][\w.-]*(?:\/[\w-][\w.-]*)?$/.test(model)) {
+    return { ...createErrorResult(400, "Invalid model ID"), localFailure: true };
+  }
   const url = `${cfg.baseUrl.replace(/\/+$/, "")}/${model}`;
-  const buf = await file.arrayBuffer();
   const res = await transport.fetch(url, {
     method: "POST",
     headers: { ...buildAuthHeaders(cfg, token), "Content-Type": resolveAudioContentType(file) },
-    body: buf,
+    body: file,
   });
-  if (!res.ok) return upstreamError(res, transport.signal);
-  const data = await readTranscriptJson(res, transport.signal);
-  return jsonResponse({ text: data.text || "" });
+  if (!res.ok) return audioRejection(res, "Hugging Face", transport);
+  const data = await readTranscriptJson(res, transport);
+  return plainTranscript(data.text, format);
 }
 
-// Default: OpenAI/Groq/Whisper-compatible multipart
-async function transcribeOpenAICompatible(cfg, file, model, headers, formData, transport) {
+// https://developers.openai.com/api/docs/guides/speech-to-text
+// Rebuild the allowlisted multipart for every attempt. Repeated fields retain
+// their original order, including mixed bracketed and unbracketed spellings.
+async function transcribeOpenAICompatible(cfg, model, headers, { file, fields, format }, transport) {
   const fd = new MultipartFormData();
   fd.append("file", file, file.name || "audio.wav");
   fd.append("model", model);
-  for (const k of ["language", "prompt", "response_format", "temperature"]) {
-    const v = formData.get(k);
-    if (v !== null && v !== undefined && v !== "") fd.append(k, v);
+  for (const name of ["language", "prompt", "response_format", "temperature", "chunking_strategy"]) {
+    if (fields[name]) fd.append(name, fields[name]);
   }
-  // Preserve repeated array values; get() would silently retain only the first.
-  // Accept the common unbracketed spelling but use the provider's native name.
-  for (const [field, value] of formData.entries()) {
-    if (field === "timestamp_granularities[]" || field === "timestamp_granularities") {
-      fd.append("timestamp_granularities[]", value);
+  for (const name of ["timestamp_granularities", "keywords", "languages", "include", "known_speaker_names", "known_speaker_references"]) {
+    for (const value of fields[name] || []) fd.append(`${name}[]`, value);
+  }
+  const streaming = fields.stream === "true";
+  if (streaming) fd.append("stream", "true");
+  const res = await transport.fetch(cfg.baseUrl, multipartOptions(cfg.baseUrl, fd, headers));
+  if (!res.ok) return audioRejection(res, "Transcription", transport);
+  const type = res.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+  if (streaming || ["text", "srt", "vtt"].includes(format)) {
+    if (type === "application/json" || type?.endsWith("+json")) return audioRejection(res, "Transcription", transport);
+  }
+  if (streaming) {
+    if (type !== "text/event-stream") {
+      discardAccountResponse(res);
+      throw invalidTranscript("Expected a transcription event stream");
+    }
+    return streamTranscript(res, transport.signal, transport.audio);
+  }
+  if (["text", "srt", "vtt"].includes(format)) {
+    if (type === "text/event-stream" || type === "text/html") {
+      discardAccountResponse(res);
+      throw invalidTranscript("Unexpected transcription response format");
+    }
+    const text = await readTranscriptText(res, transport.signal);
+    if (format === "srt" && text && !text.includes("-->")) throw invalidTranscript();
+    if (format === "vtt" && !text.startsWith("WEBVTT")) throw invalidTranscript();
+    return transcriptResponse(text, format);
+  }
+  const data = await readTranscriptJson(res, transport);
+  if (cfg.format === "nvidia-asr") return plainTranscript(data.text ?? data.transcript, format);
+  if (typeof data.text !== "string") throw invalidTranscript();
+  if (format === "diarized_json" && (!Array.isArray(data.segments)
+    || (data.text && !data.segments.length) || data.segments.some(segment => typeof segment?.speaker !== "string"))) {
+    throw invalidTranscript("Missing transcription speaker segments");
+  }
+  for (const field of ["word", "segment"]) {
+    if (!fields.timestamp_granularities?.includes(field)) continue;
+    const entries = data[`${field}s`];
+    if (!Array.isArray(entries) || (data.text && !entries.length)
+      || entries.some(entry => !Number.isFinite(entry?.start) || !Number.isFinite(entry?.end))) {
+      throw invalidTranscript(`Provider omitted requested ${field} timings`);
     }
   }
-  const res = await transport.fetch(cfg.baseUrl, multipartOptions(cfg.baseUrl, fd, headers));
-  if (!res.ok) return upstreamError(res, transport.signal);
-  const ct = res.headers.get("content-type") || "application/json";
-  const txt = await readTranscriptText(res, transport.signal);
-  return { success: true, response: new Response(txt, { status: 200, headers: { "Content-Type": ct, "Access-Control-Allow-Origin": "*" } }) };
-}
-
-function jsonResponse(obj) {
-  return {
-    success: true,
-    response: new Response(JSON.stringify(obj), {
-      status: 200,
-      headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
-    }),
-  };
+  return transcriptResponse(data);
 }
 
 /**
  * STT core handler — dispatch by sttConfig.format.
  * @returns {Promise<{success, response, status?, error?}>}
  */
-export async function handleSttCore({ provider, model, formData, credentials, sttConfig, signal = null, proxyOptions = null }) {
-  const cancelled = () => createErrorResult(499, "Client closed request");
+export async function handleSttCore({ provider, model, formData, credentials, sttConfig, parameters, signal = null, proxyOptions = null, audio = createAudioUsage(provider, "STT") }) {
+  const cancelled = () => audioTerminal(499, "Client closed request");
   if (signal?.aborted) return cancelled();
-  const file = formData.get("file");
-  if (!file || typeof file.arrayBuffer !== "function") return createErrorResult(HTTP_STATUS.BAD_REQUEST, "Missing required field: file");
-
+  const params = parameters ?? transcriptionParameters(provider, model, formData, sttConfig);
+  if (params.success === false) return params;
   let cfg = sttConfig;
-  if (!cfg) return createErrorResult(HTTP_STATUS.BAD_REQUEST, `Provider '${provider}' does not support STT`);
 
   // Only self-hosted adapters expose a configurable endpoint. A stale or
   // imported baseUrl must never divert a cloud key to another host.
@@ -258,8 +275,8 @@ export async function handleSttCore({ provider, model, formData, credentials, st
     cfg = { ...cfg, baseUrl: String(overrideUrl).replace(/\/+$/, "") };
   }
 
-  const token = cfg.authType === "none" ? null : (credentials?.apiKey || credentials?.accessToken);
-  if (cfg.authType !== "none" && !token) {
+  const token = cfg.authType === "none" ? null : credentials?.apiKey;
+  if (cfg.authType !== "none" && (typeof token !== "string" || !token.trim() || /[\r\n]/.test(token))) {
     return createErrorResult(HTTP_STATUS.UNAUTHORIZED, `No credentials for STT provider: ${provider}`);
   }
 
@@ -270,31 +287,32 @@ export async function handleSttCore({ provider, model, formData, credentials, st
       const deadline = AbortSignal.timeout(AUDIO_RESPONSE_BODY_TIMEOUT_MS);
       operation = signal ? AbortSignal.any([signal, deadline]) : deadline;
     }
-    const transport = createAccountTransport(credentials, { signal: operation, proxyOptions });
+    const transport = createAudioTransport(credentials, { signal: operation, proxyOptions, audio }, "STT");
     let result;
     switch (cfg.format) {
-      case "deepgram":        result = await transcribeDeepgram(cfg, file, model, token, formData, transport); break;
-      case "assemblyai":      result = await transcribeAssemblyAI(cfg, file, model, token, formData, transport); break;
-      case "nvidia-asr":      result = await transcribeNvidia(cfg, file, model, token, transport); break;
-      case "huggingface-asr": result = await transcribeHuggingFace(cfg, file, model, token, transport); break;
-      case "gemini-stt":      result = await transcribeGemini(cfg, file, model, token, formData, transport); break;
-      default: {
+      case "deepgram":        result = await transcribeDeepgram(cfg, model, token, params, transport); break;
+      case "elevenlabs-stt":  result = await transcribeScribe(cfg, model, token, params, transport); break;
+      case "assemblyai":      result = await transcribeAssemblyAI(cfg, model, token, params, transport); break;
+      case "huggingface-asr": result = await transcribeHuggingFace(cfg, model, token, params, transport); break;
+      case "gemini-stt":      result = await transcribeGemini(cfg, model, token, params, transport); break;
+      case "nvidia-asr":
+      case "openai": {
         const headers = { ...buildAuthHeaders(cfg, token), ...openAIKeyMediaHeaders(provider, credentials, cfg.baseUrl) };
-        result = await transcribeOpenAICompatible(cfg, file, model, headers, formData, transport);
+        result = await transcribeOpenAICompatible(cfg, model, headers, params, transport);
+        break;
       }
+      default: return { ...createErrorResult(400, "Unsupported transcription transport"), localFailure: true };
     }
-    return signal?.aborted ? cancelled() : result;
+    if (signal?.aborted) { discardAccountResponse(result.response); return cancelled(); }
+    return result;
   } catch (err) {
     if (signal?.aborted) return cancelled();
-    if (err.name === "TimeoutError" || err.code === "media_body_timeout") {
-      return { ...createErrorResult(504, "Transcription provider response timed out"), localFailure: true };
+    if (err instanceof AudioProviderError) return err.result;
+    if (err?.name === "TimeoutError" || err?.code === "media_body_timeout" || err?.code === "STT_HEADER_TIMEOUT") {
+      return audioTerminal(504, "Transcription provider response timed out");
     }
-    if (err instanceof MediaBodyError) {
-      return { ...createErrorResult(HTTP_STATUS.BAD_GATEWAY, err.message), localFailure: true };
-    }
-    if (isAccountRoutingFailure(err)) return {
-      ...createErrorResult(HTTP_STATUS.BAD_GATEWAY, "STT upstream routing unavailable"), localFailure: true,
-    };
-    return createErrorResult(HTTP_STATUS.BAD_GATEWAY, err.message || "STT request failed");
+    if (err instanceof MediaBodyError) return audioTerminal(HTTP_STATUS.BAD_GATEWAY, err.message);
+    if (isAccountRoutingFailure(err)) return audioTerminal(HTTP_STATUS.BAD_GATEWAY, "STT upstream routing unavailable");
+    return audioTerminal(HTTP_STATUS.BAD_GATEWAY, "Could not confirm transcription outcome");
   }
 }

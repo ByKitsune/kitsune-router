@@ -1,4 +1,8 @@
+import { isDeepStrictEqual } from "node:util";
 import { validAttemptBudgets } from "open-sse/services/attemptBudget.js";
+import { validComboSaverRules } from "@/shared/utils/comboTokenSavers.js";
+import { canAccessLocalOnlyRoute } from "@/dashboardGuard";
+import { parseHeadroomUrl } from "open-sse/rtk/headroomUrl.js";
 import { NextResponse } from "next/server";
 import { usesDefaultPassword } from "@/lib/auth/dashboardSession";
 import { getSettings, isApiKeyRequired, updateSettings } from "@/lib/localDb";
@@ -12,6 +16,14 @@ export const revalidate = 0;
 
 const SETTINGS_RESPONSE_HEADERS = {
   "Cache-Control": "no-store"
+};
+
+const SNAPSHOTS = {
+  comboTokenSaverRules: "expectedComboTokenSaverRules",
+  comboStrategies: "expectedComboStrategies",
+  capacityAdapter: "expectedCapacityAdapter",
+  comboAttemptBudget: "expectedComboAttemptBudget",
+  providerAttemptBudget: "expectedProviderAttemptBudget",
 };
 
 // Whitelist of settings allowed via generic PATCH (CWE-915 mass-assignment protection)
@@ -28,6 +40,7 @@ const ALLOWED_SETTING_KEYS = new Set([
   "providerStrategies",
   "providerAttemptBudget",
   "comboAttemptBudget",
+  "comboTokenSaverRules",
   "providerThinking",
   "providerServiceTier",
   "quotaAwareSelection",
@@ -46,6 +59,8 @@ const ALLOWED_SETTING_KEYS = new Set([
   "dnsToolEnabled",
   "rtkEnabled",
   "headroomEnabled",
+  "headroomCodeAware",
+  "headroomKompress",
   "headroomUrl",
   "headroomCompressUserMessages",
   "headroomTimeoutMs",
@@ -123,14 +138,17 @@ export async function GET() {
       requireApiKeyEffective: isApiKeyRequired(settings),
     }, { headers: SETTINGS_RESPONSE_HEADERS });
   } catch (error) {
-    console.log("Error getting settings:", error);
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    console.error("Error getting settings:", error);
+    return NextResponse.json({ error: "Failed to read settings" }, { status: 500, headers: SETTINGS_RESPONSE_HEADERS });
   }
 }
 
 export async function PATCH(request) {
   try {
-    const rawBody = await request.json();
+    const rawBody = await request.json().catch(() => null);
+    if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+      return NextResponse.json({ error: "Expected a JSON settings object" }, { status: 400, headers: SETTINGS_RESPONSE_HEADERS });
+    }
 
     // Whitelist enforcement: only ALLOWED_SETTING_KEYS may be mass-assigned.
     // All other keys (including PROTECTED and arbitrary __proto__/constructor)
@@ -160,7 +178,45 @@ export async function PATCH(request) {
       return NextResponse.json({ error: "Invalid provider processing speed settings" }, { status: 400 });
     }
 
-    const settings = await updateSettings(body);
+    for (const key of ["headroomCodeAware", "headroomKompress", "headroomEnabled", "rtkEnabled", "pxpipeEnabled",
+      "headroomCompressUserMessages", "cavemanEnabled", "ponytailEnabled", "pxpipeAutoInstall"]) {
+      if (Object.hasOwn(body, key) && typeof body[key] !== "boolean") {
+        return NextResponse.json({ error: `${key} must be a boolean` }, { status: 400, headers: SETTINGS_RESPONSE_HEADERS });
+      }
+    }
+    if (Object.hasOwn(body, "pxpipeMinChars") && (!Number.isSafeInteger(body.pxpipeMinChars) || body.pxpipeMinChars < 1)) {
+      return NextResponse.json({ error: "PXPIPE minimum prompt size must be a positive integer" }, { status: 400, headers: SETTINGS_RESPONSE_HEADERS });
+    }
+    if (Object.hasOwn(body, "headroomTimeoutMs") && (!Number.isSafeInteger(body.headroomTimeoutMs) ||
+        body.headroomTimeoutMs < 1 || body.headroomTimeoutMs > 120000)) {
+      return NextResponse.json({ error: "Headroom timeout must be between 1 and 120000 ms" }, { status: 400, headers: SETTINGS_RESPONSE_HEADERS });
+    }
+    // A compression URL can receive private prompt data and may resolve to
+    // a sidecar. Only an operator on the host can authorize that destination.
+    if (Object.hasOwn(body, "headroomUrl") || body.headroomEnabled || body.headroomCompressUserMessages) {
+      if (!await canAccessLocalOnlyRoute(request)) {
+        return NextResponse.json({ error: "Configure Headroom from the router host" }, { status: 403, headers: SETTINGS_RESPONSE_HEADERS });
+      }
+      if (Object.hasOwn(body, "headroomUrl") && !parseHeadroomUrl(body.headroomUrl)) {
+        return NextResponse.json({ error: "Invalid Headroom URL" }, { status: 400, headers: SETTINGS_RESPONSE_HEADERS });
+      }
+    }
+    const changingRules = Object.hasOwn(body, "comboTokenSaverRules");
+    if (changingRules && !validComboSaverRules(body.comboTokenSaverRules)) {
+      return NextResponse.json({ error: "Invalid combo token saver rules" }, { status: 400, headers: SETTINGS_RESPONSE_HEADERS });
+    }
+    // Compare the editor's snapshot inside the same transaction as the write.
+    // Concurrent settings edits to unrelated fields are not a conflict.
+    const snapshots = Object.keys(SNAPSHOTS).filter(key => Object.hasOwn(body, key) && Object.hasOwn(rawBody, SNAPSHOTS[key]));
+    const settings = await updateSettings(snapshots.length ? current => {
+      for (const key of snapshots) {
+        const value = current[key] ?? (key === "comboTokenSaverRules" ? [] : {});
+        if (!isDeepStrictEqual(value, rawBody[SNAPSHOTS[key]])) {
+          throw Object.assign(new Error("Combo rules changed"), { code: "COMBO_RULES_CHANGED" });
+        }
+      }
+      return body;
+    } : body);
 
     // Invalidate combo rotation state when strategy settings change
     if (
@@ -192,7 +248,10 @@ export async function PATCH(request) {
       observabilitySource: observability.source,
     }, { headers: SETTINGS_RESPONSE_HEADERS });
   } catch (error) {
-    console.log("Error updating settings:", error);
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    if (error?.code === "COMBO_RULES_CHANGED") {
+      return NextResponse.json({ error: "Combo rules changed. Reload before saving.", code: error.code }, { status: 409, headers: SETTINGS_RESPONSE_HEADERS });
+    }
+    console.error("Error updating settings:", error);
+    return NextResponse.json({ error: "Failed to update settings" }, { status: 500, headers: SETTINGS_RESPONSE_HEADERS });
   }
 }

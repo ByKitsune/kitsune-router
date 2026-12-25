@@ -226,6 +226,34 @@ describe("metrics reconcile terminal events separately from usage/UI logs", () =
     expect(db.get("SELECT COUNT(*) AS n FROM usageHistory").n).toBe(1);
   });
 
+  it("publishes a complete rolling token total without inventing the missing split, cache reads or cost", async () => {
+    await record({ tokens: { token_counts_partial: true, total_tokens: 72 }, apiKey: secretMarkers[0] });
+    const text = await (await scrape()).text();
+    expect(text).toContain("# TYPE kitsunerouter_tokens_total gauge\n");
+    expect(text).toContain("kitsunerouter_tokens_total 72\n");
+    expect(text).not.toMatch(/^kitsunerouter_(?:prompt_tokens|completion_tokens|cached_tokens|cost_usd)_total /m);
+    expect(text).not.toContain(secretMarkers[0]);
+    await record({ tokens: { token_counts_missing: true } });
+    expect(await (await scrape()).text()).not.toMatch(/^kitsunerouter_tokens_total /m);
+  });
+
+  it("does not round a positive sub-microdollar charge to a free request", async () => {
+    db.run("INSERT INTO usageHistory(timestamp, promptTokens, completionTokens, cost) VALUES(?, 1, 0, ?)",
+      [new Date().toISOString(), 0.00000025]);
+    const text = await (await scrape()).text();
+    const sample = /^kitsunerouter_cost_usd_total (.+)$/m.exec(text);
+    expect(Number(sample?.[1])).toBe(0.00000025);
+  });
+
+  it("publishes a measured zero input but not a fabricated output, even for a partial report", async () => {
+    await record({ tokens: { token_counts_partial: true, prompt_tokens: 0, total_tokens: 12, cached_tokens: 0 } });
+    const text = await (await scrape()).text();
+    expect(text).toContain("kitsunerouter_prompt_tokens_total 0\n");
+    expect(text).toContain("kitsunerouter_cached_tokens_total 0\n");
+    expect(text).toContain("kitsunerouter_tokens_total 12\n");
+    expect(text).not.toMatch(/^kitsunerouter_completion_tokens_total /m);
+  });
+
   it("sums shared public model IDs into one series without publishing arbitrary private model labels", async () => {
     await record();
     await record({ provider: "synthetic-other-provider" });

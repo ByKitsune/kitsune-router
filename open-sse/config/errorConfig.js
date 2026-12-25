@@ -48,7 +48,16 @@ export const REQUEST_SAFETY_ERROR_MESSAGES = {
 };
 export const REQUEST_SAFETY_ERROR_CODES = new Set(Object.keys(REQUEST_SAFETY_ERROR_MESSAGES));
 export const UPSTREAM_ACCOUNT_POLICY_DENIED = "upstream_account_policy_denied";
-export const NON_RETRYABLE_ROUTER_CODES = new Set(["usage_acceptance_failed", "usage_accounting_uncertain", "upstream_incomplete_choices", UPSTREAM_ACCOUNT_POLICY_DENIED, ...REQUEST_SAFETY_ERROR_CODES]);
+export const MIXED_COOLDOWN_MESSAGE = "Temporary capacity and usage limits are both blocking requests. Please try again shortly.";
+export const UPSTREAM_REQUEST_BLOCKED = "upstream_request_blocked";
+export const IMAGE_PREFETCH_FAILURE = {
+  code: "image_prefetch_failed",
+  message: "A remote image could not be loaded. Supply a supported inline image.",
+};
+export const NON_RETRYABLE_ROUTER_CODES = new Set([
+  "usage_acceptance_failed", "usage_accounting_uncertain", "upstream_incomplete_choices",
+  UPSTREAM_ACCOUNT_POLICY_DENIED, UPSTREAM_REQUEST_BLOCKED, IMAGE_PREFETCH_FAILURE.code, ...REQUEST_SAFETY_ERROR_CODES,
+]);
 export const UPSTREAM_ERROR_BODY_TIMEOUT_MS = 10_000;
 // Bounds for validation-style `detail` lists and for the operator-only shape of
 // an error body without a readable message.
@@ -75,6 +84,23 @@ export const MAX_RATE_LIMIT_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 // (router-for-me/CLIProxyAPI#9104).
 export const GOOGLE_MONTHLY_ALLOWANCE_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 
+// An unclassified dispatch 403 is not evidence of a permanent account ban.
+// Escalate only repeated failures of this exact wire model and account.
+export const GOOGLE_MODEL_DENIAL_BACKOFF = {
+  initialMs: 30 * 60 * 1000,
+  windowMs: 24 * 60 * 60 * 1000,
+};
+
+// Numeric google.rpc.Code values (array index) are not HTTP status codes.
+// In-band responses may carry only the numeric or the symbolic form.
+export const GOOGLE_RPC_HTTP = new Map([
+  ["CANCELLED", 499], ["UNKNOWN", 500], ["INVALID_ARGUMENT", 400], ["DEADLINE_EXCEEDED", 504],
+  ["NOT_FOUND", 404], ["ALREADY_EXISTS", 409], ["PERMISSION_DENIED", 403], ["RESOURCE_EXHAUSTED", 429],
+  ["FAILED_PRECONDITION", 400], ["ABORTED", 409], ["OUT_OF_RANGE", 400], ["UNIMPLEMENTED", 501],
+  ["INTERNAL", 500], ["UNAVAILABLE", 503], ["DATA_LOSS", 500], ["UNAUTHENTICATED", 401],
+]);
+export const GOOGLE_RPC_STATUSES = ["OK", ...GOOGLE_RPC_HTTP.keys()];
+
 // New Google structured reset hints remain untrusted/bounded. This does not
 // change separately authenticated quota windows or provider-specific resets.
 export const GOOGLE_QUOTA_RESET_HINTS = {
@@ -85,11 +111,23 @@ export const GOOGLE_QUOTA_RESET_HINTS = {
   localizedMessageType: "type.googleapis.com/google.rpc.LocalizedMessage",
   retryMessageBudgetMs: 1000,
   domains: new Set(["cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com", "googleapis.com"]),
-  reasons: new Set(["QUOTA_EXHAUSTED", "QUOTA_EXCEEDED", "RATE_LIMIT_EXCEEDED"]),
+  reasons: new Set([
+    "QUOTA_EXHAUSTED", "QUOTA_ENDPOINT_EXHAUSTED", "QUOTA_PRODUCT_EXHAUSTED",
+    "QUOTA_RECIPE_EXHAUSTED", "QUOTA_EXCEEDED", "RATE_LIMIT_EXCEEDED",
+  ]),
   maxDetails: 32,
 };
 
 export const GROQ_REQUEST_TOKEN_BUDGET_CODE = "request_token_budget_exceeded";
+
+// Some endpoints report the destination's context ceiling as a generic
+// invalid_request_error. Only whole diagnostics are evidence, never substrings
+// inside rejected request values or user-supplied examples.
+export const CONTEXT_OVERFLOW = {
+  counted: /^(?:\[400\]:\s*)?prompt is too long:\s*(\d+) tokens\s*>\s*(\d+) maximum\.?$/i,
+  exceeded: /^(?:\[400\]:\s*)?the request exceeds the available context size\.?$/i,
+  inputLimit: /^(?:\[400\]:\s*)?input token exceed the limit\.?$/i,
+};
 
 // Claude subscription billing returns invalid_request_error, not HTTP 402.
 // Only the complete denial is evidence; extra-usage policy notices are not.
@@ -131,6 +169,13 @@ export const REVOKED_TOKEN_COOLDOWN_MS = COOLDOWN.revoked;
 export const CODEX_ENTITLEMENT_DENIAL_MS = 30 * 60 * 1000;
 export const CODEX_ENTITLEMENT_DENIAL_TEXT = "not supported when using codex with a chatgpt account";
 export const CODEX_SUBSCRIPTION_SHARING_QUOTA_CODE = "subscription_sharing_usage_limit_exceeded";
+
+// A runtime guardrail or official-client refusal concerns the submitted
+// request, regardless of any cooldown headers a proxy appends to the 403.
+export const CLIENT_REFUSAL_TEXTS = [
+  "request blocked:", "client_not_allowed", "仅支持最新版官方编程客户端",
+  "仅支持最新交互式官方编程客户端", "official clients only",
+];
 
 /**
  * Unified error classification rules.
@@ -231,11 +276,7 @@ export const ERROR_RULES = [
   // request/client, never the credential. Retrying sibling accounts
   // replays the same refusal; cooling down additionally breaks later
   // benign requests. Return the refusal untouched: no fallback, no lock.
-  { text: "request blocked:",           cooldownMs: 0, accountFault: false },
-  { text: "client_not_allowed",         cooldownMs: 0, accountFault: false },
-  { text: "仅支持最新版官方编程客户端",     cooldownMs: 0, accountFault: false },
-  { text: "仅支持最新交互式官方编程客户端",   cooldownMs: 0, accountFault: false },
-  { text: "official clients only",      cooldownMs: 0, accountFault: false },
+  ...CLIENT_REFUSAL_TEXTS.map(text => ({ text, cooldownMs: 0, accountFault: false })),
   // ChatGPT account model restriction on Codex (9router #4369). Cooldown 0
   // keeps the credential healthy; auth.js separately remembers the
   // account+model denial for CODEX_ENTITLEMENT_DENIAL_MS.

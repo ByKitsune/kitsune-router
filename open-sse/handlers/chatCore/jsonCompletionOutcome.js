@@ -2,7 +2,10 @@ import { responsesToolIdentity } from "../../translator/concerns/responsesNamesp
 import { FORMATS, isGoogleFormat } from "../../translator/formats.js";
 import { ROLE, GEMINI_ROLE, CLAUDE_BLOCK, RESPONSES_ITEM, OPENAI_FINISH } from "../../translator/schema/index.js";
 import { extractReasoningText } from "../../translator/concerns/reasoning.js";
-import { fromOpenAIFinish, geminiFinishReason, responsesSchemaError } from "../../translator/concerns/finishReason.js";
+import { CLAUDE_REFUSAL_ERROR, fromOpenAIFinish, geminiFinishReason, refusalDiagnostic, responsesIncompleteReason, responsesMessagePhase, responsesSchemaError } from "../../translator/concerns/finishReason.js";
+import { chatTextFields } from "../../translator/concerns/responsesText.js";
+import { toResponsesUsage } from "../../translator/concerns/responsesUsage.js";
+import { SSE_LIMITS } from "../../utils/sse.js";
 import { geminiFunctionCall } from "../../translator/concerns/geminiToolIds.js";
 import { filterUsageForFormat } from "../../utils/usageTracking.js";
 import { blocksChatToolFinish, isCompleteChatTool, parseChatToolInput } from "../../utils/chatToolCalls.js";
@@ -10,7 +13,10 @@ import { toGeminiUsage, toClaudeUsage } from "../../translator/concerns/usage.js
 import { createErrorResult } from "../../utils/error.js";
 import { HTTP_STATUS } from "../../config/runtimeConfig.js";
 import { NONFINAL_CHAT_FINISH_REASONS } from "../../config/errorConfig.js";
+import { hasIncurredUsage } from "../../utils/incurredUsage.js";
 import { openAIContentToGeminiParts, openAIToolCallToGeminiPart } from "../../translator/concerns/googleResponseParts.js";
+import { googleResponseEnvelope, googleTimestamp } from "../../translator/concerns/googleResponse.js";
+import { responsesAnnotations } from "../../translator/concerns/googleGrounding.js";
 
 // Reasoning alone is not a usable answer; genuine partial output must survive.
 export function isTruncatedEmptyCompletion(responseBody, orderedGoogleParts = null) {
@@ -24,10 +30,11 @@ export function isTruncatedEmptyCompletion(responseBody, orderedGoogleParts = nu
   if (choice) {
     if (choice.finish_reason === "length") truncated = true;
     const msg = choice.message || {};
-    if (typeof msg.content === "string" && msg.content.length > 0) usable = true;
+    const { content, refusal } = chatTextFields(msg);
+    if (typeof content === "string" && content.length > 0) usable = true;
     if (orderedGoogleParts?.some(part => !part.thought)) usable = true;
     if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) usable = true;
-    if (typeof msg.refusal === "string" && msg.refusal.length > 0) usable = true;
+    if (typeof refusal === "string" && refusal.length > 0) usable = true;
     if (Array.isArray(msg.images) && msg.images.length > 0) usable = true;
   }
 
@@ -60,8 +67,7 @@ export function isTruncatedEmptyCompletion(responseBody, orderedGoogleParts = nu
   if (candidate) {
     if (geminiFinishReason(candidate) === "MAX_TOKENS") truncated = true;
     for (const part of candidate.content?.parts || []) {
-      if (part.thought === true) continue;
-      if (part.text || geminiFunctionCall(part) || part.inlineData || part.inline_data) { usable = true; break; }
+      if ((part?.thought !== true && part?.text) || geminiFunctionCall(part) || part?.inlineData || part?.inline_data || part?.fileData || part?.file_data) { usable = true; break; }
     }
   }
   return truncated && !usable;
@@ -91,6 +97,65 @@ export function emptyNonfinalCompletionError(responseBody, usage) {
     undefined, { code: "empty_response" });
 }
 
+// A buffered reply can fail after generation. Preserve the real status and
+// quota deadline, but never repeat measured work on another account.
+export function bufferedFailureDiagnostics(failure, usage) {
+  const error = failure.error;
+  if (error.noReplay || !hasIncurredUsage(usage)) return error;
+  return { ...error, noReplay: true };
+}
+
+// Native Responses can carry a refusal explanation in error without being a
+// failed transport. Do not forward that untrusted object or trigger a retry.
+export function normalizeResponsesRefusal(response) {
+  if (response?.object !== "response" || response.status !== "incomplete" ||
+      response.incomplete_details?.reason !== OPENAI_FINISH.CONTENT_FILTER || !response.error) return false;
+  response.error = refusalDiagnostic(response.error.code, response.error.message);
+  return true;
+}
+
+// Chat splits an answer into independent strings and a list of calls. Retain
+// only the run lengths when projecting a stream into an ordered block format;
+// strings are joined once and tool names can still be restored afterwards.
+export const OUTPUT_ORDER = Symbol("outputOrder");
+
+export function recordOutputRun(order, field, length, phase) {
+  if (!order || !length) return;
+  const last = order.at(-1);
+  if (last?.field === field && field !== "tool_calls" && (!phase || !last.phase || phase === last.phase)) {
+    last.length += length;
+    last.phase ||= phase;
+    return;
+  }
+  if (order.length >= SSE_LIMITS.outputItems) throw new RangeError("Upstream output exceeds limit");
+  order.push({ field, length, phase });
+}
+
+function* messageSegments(message, finishReason) {
+  const order = message[OUTPUT_ORDER];
+  if (order) {
+    const offsets = { reasoning_content: 0, content: 0, refusal: 0, tool_calls: 0 };
+    for (const [index, { field, length, phase }] of order.entries()) {
+      const start = offsets[field];
+      offsets[field] += length;
+      const next = order[index + 1];
+      const reason = next?.field === "tool_calls" ? OPENAI_FINISH.TOOL_CALLS : next ? undefined : finishReason;
+      yield { field, start, value: field === "tool_calls" ? message.tool_calls[start] : message[field].slice(start, offsets[field]),
+        phase: field === "content" ? responsesMessagePhase(phase, reason) : undefined };
+    }
+    return;
+  }
+  const reasoning = extractReasoningText(message);
+  const { content, refusal } = chatTextFields(message);
+  if (reasoning) yield { field: "reasoning_content", value: reasoning };
+  if (typeof content === "string" && content) {
+    const reason = message.tool_calls?.length ? OPENAI_FINISH.TOOL_CALLS : finishReason;
+    yield { field: "content", value: content, phase: responsesMessagePhase(message.phase, reason) };
+  }
+  if (typeof refusal === "string" && refusal) yield { field: "refusal", value: refusal };
+  for (const value of message.tool_calls || []) yield { field: "tool_calls", value };
+}
+
 function mayRepairToolFinish(choice) {
   return [OPENAI_FINISH.STOP, "other", "", null, undefined].includes(choice.finish_reason) &&
     !blocksChatToolFinish(choice);
@@ -103,15 +168,16 @@ export function openAICompletionToClaudeMessage(responseBody) {
   const content = [];
   let repairFinish = message.tool_calls?.length && mayRepairToolFinish(choice);
 
-  const reasoning = extractReasoningText(message);
-  if (reasoning) {
-    content.push({ type: CLAUDE_BLOCK.THINKING, thinking: reasoning });
-  }
-  if (typeof message.content === "string" && message.content.length > 0) {
-    content.push({ type: CLAUDE_BLOCK.TEXT, text: message.content });
-  }
-  if (typeof message.refusal === "string" && message.refusal) content.push({ type: CLAUDE_BLOCK.TEXT, text: message.refusal });
-  for (const toolCall of message.tool_calls || []) {
+  for (const { field, value } of messageSegments(message, choice.finish_reason)) {
+    if (field === "reasoning_content") {
+      content.push({ type: CLAUDE_BLOCK.THINKING, thinking: value });
+      continue;
+    }
+    if (field !== "tool_calls") {
+      content.push({ type: CLAUDE_BLOCK.TEXT, text: value });
+      continue;
+    }
+    const toolCall = value;
     if (!toolCall) { repairFinish = false; continue; }
     const fn = toolCall.function || {};
     const input = parseChatToolInput(fn.arguments ?? toolCall.arguments);
@@ -140,12 +206,7 @@ export function openAICompletionToClaudeMessage(responseBody) {
 }
 
 export function nativeGeminiResponseToClient(responseBody, sourceFormat = FORMATS.GEMINI) {
-  const response = responseBody.response || responseBody;
-  if (sourceFormat === FORMATS.ANTIGRAVITY || sourceFormat === FORMATS.GEMINI_CLI) {
-    return responseBody.response ? responseBody : { response };
-  }
-  return !response.usageMetadata && responseBody.usageMetadata
-    ? { ...response, usageMetadata: responseBody.usageMetadata } : response;
+  return googleResponseEnvelope(responseBody, sourceFormat);
 }
 
 export function openAICompletionToGemini(responseBody, sourceFormat = FORMATS.GEMINI, orderedParts = null) {
@@ -156,9 +217,11 @@ export function openAICompletionToGemini(responseBody, sourceFormat = FORMATS.GE
   for (const toolCall of message.tool_calls || []) parts.push(openAIToolCallToGeminiPart(toolCall));
   if (parts.length === 0) parts.push({ text: "" });
   const response = {
-    candidates: [{ content: { role: GEMINI_ROLE.MODEL, parts }, finishReason: fromOpenAIFinish(choice.finish_reason, FORMATS.GEMINI), index: 0 }],
+    candidates: [{ content: { role: GEMINI_ROLE.MODEL, parts }, index: 0,
+      ...(choice.finish_reason ? { finishReason: fromOpenAIFinish(choice.finish_reason, FORMATS.GEMINI) } : {}) }],
     modelVersion: responseBody.model || "unknown",
     responseId: responseBody.id || `resp_${Date.now()}`,
+    createTime: googleTimestamp(responseBody.created),
     ...(responseBody.usage ? { usageMetadata: toGeminiUsage(responseBody.usage) } : {}),
   };
   return nativeGeminiResponseToClient(response, sourceFormat);
@@ -207,52 +270,38 @@ export function openAICompletionToResponses(responseBody, customToolNames = null
   const message = choice.message || {};
   const output = [];
 
-  // Reasoning → a reasoning item (summary text), mirroring the streaming path.
-  const reasoning = extractReasoningText(message);
-  if (typeof reasoning === "string" && reasoning.length > 0) {
-    output.push({
-      type: RESPONSES_ITEM.REASONING,
-      status: "completed",
-      summary: [{ type: RESPONSES_ITEM.SUMMARY_TEXT, text: reasoning }],
-    });
+  const incomplete = responsesIncompleteReason(choice.finish_reason);
+  const failure = responsesSchemaError(choice.finish_reason);
+  const status = failure ? "failed" : incomplete ? "incomplete" : "completed";
+  for (const { field, value, phase, start = 0 } of messageSegments(message, choice.finish_reason)) {
+    if (field === "reasoning_content") {
+      output.push({
+        type: RESPONSES_ITEM.REASONING, status: "completed",
+        summary: [{ type: RESPONSES_ITEM.SUMMARY_TEXT, text: value }],
+      });
+    } else if (field === "tool_calls") {
+      const fn = value.function || {};
+      const custom = customNames.has(fn.name);
+      output.push({
+        type: custom ? RESPONSES_ITEM.CUSTOM_TOOL_CALL : RESPONSES_ITEM.FUNCTION_CALL,
+        status: incomplete ? "incomplete" : "completed",
+        id: `${custom ? "ctc" : "fc"}_${value.id || ""}`,
+        call_id: value.id || "",
+        ...responsesToolIdentity(customToolNames, fn.name),
+        ...(custom
+          ? { input: extractCustomToolInput(fn.arguments) }
+          : { arguments: typeof fn.arguments === "string" ? fn.arguments : JSON.stringify(fn.arguments || {}) }),
+      });
+    } else {
+      output.push({
+        type: RESPONSES_ITEM.MESSAGE, status: "completed", role: ROLE.ASSISTANT,
+        ...(phase ? { phase } : {}),
+        content: [field === "refusal" ? { type: RESPONSES_ITEM.REFUSAL, refusal: value }
+          : { type: RESPONSES_ITEM.OUTPUT_TEXT, text: value, annotations: responsesAnnotations(message.annotations, start, value.length) }],
+      });
+    }
   }
-
-  // Assistant text → a message item with output_text content.
-  const text = typeof message.content === "string" ? message.content : "";
-  if (text.length > 0) {
-    output.push({
-      type: RESPONSES_ITEM.MESSAGE,
-      status: "completed",
-      role: ROLE.ASSISTANT,
-      content: [{ type: RESPONSES_ITEM.OUTPUT_TEXT, text, annotations: [] }],
-    });
-  }
-
-  if (typeof message.refusal === "string" && message.refusal.length > 0) {
-    output.push({ type: RESPONSES_ITEM.MESSAGE, status: "completed", role: ROLE.ASSISTANT,
-      content: [{ type: RESPONSES_ITEM.REFUSAL, refusal: message.refusal }] });
-  }
-
-  // tool_calls → function_call/custom_tool_call items (Responses-native tool shape).
-  for (const tc of message.tool_calls || []) {
-    const fn = tc.function || {};
-    const custom = customNames.has(fn.name);
-    output.push({
-      type: custom ? RESPONSES_ITEM.CUSTOM_TOOL_CALL : RESPONSES_ITEM.FUNCTION_CALL,
-      status: "completed",
-      id: `${custom ? "ctc" : "fc"}_${tc.id || ""}`,
-      call_id: tc.id || "",
-      ...responsesToolIdentity(customToolNames, fn.name),
-      ...(custom
-        ? { input: extractCustomToolInput(fn.arguments) }
-        : { arguments: typeof fn.arguments === "string" ? fn.arguments : JSON.stringify(fn.arguments || {}) }),
-    });
-  }
-
-  const usage = responseBody.usage || {};
-  const truncated = ["length", "max_tokens"].includes(choice.finish_reason);
-  const error = responsesSchemaError(choice.finish_reason);
-  const status = error ? "failed" : truncated ? "incomplete" : "completed";
+  const usage = toResponsesUsage(responseBody.usage, true);
 
   return {
     id: `resp_${responseBody.id || ""}`.replace(/^resp_chatcmpl-/, "resp_"),
@@ -261,18 +310,11 @@ export function openAICompletionToResponses(responseBody, customToolNames = null
     model: responseBody.model || "unknown",
     status,
     ...(typeof responseBody.service_tier === "string" ? { service_tier: responseBody.service_tier } : {}),
-    ...(truncated ? { incomplete_details: { reason: "max_output_tokens" } } : {}),
+    ...(incomplete ? { incomplete_details: { reason: incomplete } } : {}),
     background: false,
-    error,
-    output: error ? [] : output,
-    usage: {
-      input_tokens: usage.prompt_tokens || usage.input_tokens || 0,
-      output_tokens: usage.completion_tokens || usage.output_tokens || 0,
-      total_tokens: usage.total_tokens ?? (usage.prompt_tokens ?? usage.input_tokens ?? 0) + (usage.completion_tokens ?? usage.output_tokens ?? 0),
-      ...(usage.prompt_tokens_details ? { input_tokens_details: usage.prompt_tokens_details } : {}),
-      ...(usage.completion_tokens_details ? { output_tokens_details: usage.completion_tokens_details } : {}),
-      ...(usage.estimated ? { estimated: true } : {}),
-    },
+    error: incomplete === OPENAI_FINISH.CONTENT_FILTER ? responseBody[CLAUDE_REFUSAL_ERROR] ?? null : failure,
+    output: failure ? [] : output,
+    ...(usage ? { usage } : {}),
   };
 }
 
@@ -286,5 +328,7 @@ export function outputBudgetError(responseBody, sourceFormat, body = {}, ordered
       : body.max_completion_tokens !== undefined ? "max_completion_tokens" : "max_tokens";
   return createErrorResult(HTTP_STATUS.BAD_REQUEST,
     `Output budget exhausted before any text or tool calls; increase ${param} or reduce reasoning effort`,
-    undefined, { type: "invalid_request_error", code: "output_budget_exhausted", param });
+    // A generation reached its output cap, even if the provider omitted
+    // the receipt. Another account cannot restore the spent budget.
+    undefined, { type: "invalid_request_error", code: "output_budget_exhausted", param, noReplay: true });
 }

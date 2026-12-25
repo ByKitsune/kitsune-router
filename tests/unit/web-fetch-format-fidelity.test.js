@@ -139,6 +139,7 @@ describe("unsupported web fetch output surfaces are local request errors", () =>
   it.each([
     ["jina-reader", "json"], ["jina-reader", "screenshot"], ["jina-reader", "pageshot"], ["jina-reader", "frontmatter"],
     ["tavily", "html"], ["tavily", "json"], ["tavily", "text\r\nAuthorization: private-format-value"],
+    ["exa", "html"], ["ollama", "text"], ["ollama", "html"],
   ])("rejects %s/%s before selecting, refreshing or cooling down an account", async (provider, format) => {
     const response = await handleFetch(request(provider, format));
     expect(response.status).toBe(400);
@@ -192,6 +193,77 @@ describe("unsupported web fetch output surfaces are local request errors", () =>
     expect(pinnedFetch).not.toHaveBeenCalled();
   });
 
+  it("does not send target credentials or malformed character limits to an extractor", async () => {
+    for (const input of [{ url: "https://name:private-value@example.com/path" }, { max_characters: "50" }]) {
+      const response = await handleFetch(request("tavily", "text", input));
+      expect(response.status).toBe(400);
+      expect(await response.text()).not.toContain("private-value");
+    }
+    expect(io.assertPublicUrlAsync).not.toHaveBeenCalled();
+    expect(io.getProviderCredentials).not.toHaveBeenCalled();
+    expect(pinnedFetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["tavily", { results: [], failed_results: [{ url: TARGET, error: "private target detail" }] }, 422],
+    ["exa", { results: [{ text: "partial" }], statuses: [{ id: TARGET, status: "error" }] }, 422],
+    ["tavily", { results: [{ raw_content: {} }] }, 502],
+    ["exa", { results: [] }, 502],
+    ["jina-reader", { error: "private target detail" }, 502],
+  ])("does not replay a failed or malformed successful %s extraction across accounts or combos %#", async (provider, body, status) => {
+    io.getCombos.mockResolvedValue([{ name: "extraction", models: [provider, "firecrawl"] }]);
+    pinnedFetch.mockResolvedValueOnce(Response.json(body));
+    const response = await handleFetch(request("extraction", "markdown"));
+    expect(response.status).toBe(status);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(await response.text()).not.toContain("private target detail");
+    expect(pinnedFetch).toHaveBeenCalledOnce();
+    expect(io.markAccountUnavailable).not.toHaveBeenCalled();
+    expect(io.clearAccountError).not.toHaveBeenCalled();
+  });
+
+  it("uses the Exa URL endpoint contract and truncates without returning half of a UTF-16 pair", async () => {
+    pinnedFetch.mockResolvedValueOnce(Response.json({ statuses: [{ id: TARGET, status: "success" }],
+      results: [{ title: "Example", text: "abc\u{1d11e}def" }] }));
+    const response = await handleFetch(request("exa", "markdown", { max_characters: 4 }));
+    expect(response.status).toBe(200);
+    expect((await response.json()).content).toEqual({ format: "markdown", length: 3, text: "abc" });
+    const [url, init] = pinnedFetch.mock.calls[0];
+    expect(url.href).toBe("https://api.exa.ai/contents");
+    expect(JSON.parse(init.body)).toEqual({ urls: [TARGET], text: { linkStyle: "full", maxCharacters: 4 } });
+  });
+
+  it("does not mistake a partial Jina document for a complete extraction", async () => {
+    pinnedFetch.mockResolvedValueOnce(new Response("Incomplete", { headers: { "Content-Length": "100" } }));
+    const response = await handleFetch(request("jina-reader", "text"));
+    expect(response.status).toBe(502);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(io.markAccountUnavailable).not.toHaveBeenCalled();
+    expect(io.clearAccountError).not.toHaveBeenCalled();
+  });
+
+  it("bounds extraction body reads and cancels a stalled reader without rotating the account", async () => {
+    vi.useFakeTimers();
+    const cancel = vi.fn();
+    pinnedFetch.mockResolvedValueOnce(new Response(new ReadableStream({ cancel })));
+    const pending = handleFetch(request("tavily", "text"));
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect((await pending).status).toBe(504);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(io.markAccountUnavailable).not.toHaveBeenCalled();
+    expect(io.clearAccountError).not.toHaveBeenCalled();
+  });
+
+  it("bounds target DNS resolution before calling any provider", async () => {
+    vi.useFakeTimers();
+    io.assertPublicUrlAsync.mockImplementationOnce(() => new Promise(() => {}));
+    const pending = handleFetch(request("jina-reader", "text"));
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect((await pending).status).toBe(504);
+    expect(io.getProviderCredentials).not.toHaveBeenCalled();
+    expect(pinnedFetch).not.toHaveBeenCalled();
+  });
+
   it.each(["jina-reader", "tavily"])("retains %s's configured upstream timeout signal and 504 classification", async provider => {
     vi.useFakeTimers();
     pinnedFetch.mockImplementation((_url, { signal }) => new Promise((_resolve, reject) => {
@@ -201,7 +273,7 @@ describe("unsupported web fetch output surfaces are local request errors", () =>
     }));
     const pending = handleFetchCore({ provider, url: TARGET, format: "text", credentials: account, providerConfig: { timeoutMs: 25 } });
     await vi.advanceTimersByTimeAsync(25);
-    expect(await pending).toEqual({ success: false, status: 504, error: "Synthetic extraction timeout" });
+    expect(await pending).toMatchObject({ success: false, status: 504, error: "Upstream timeout", localFailure: true });
     expect(pinnedFetch.mock.calls[0][1].signal.aborted).toBe(true);
   });
 });

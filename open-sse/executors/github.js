@@ -1,40 +1,78 @@
 import { BaseExecutor } from "./base.js";
 import { PROVIDERS } from "../config/providers.js";
 import { OAUTH_ENDPOINTS, GITHUB_COPILOT } from "../config/appConstants.js";
-import { FETCH_CONNECT_TIMEOUT_MS, HTTP_STATUS } from "../config/runtimeConfig.js";
+import { FETCH_CONNECT_TIMEOUT_MS, HTTP_STATUS, STREAM_HEADERS_TIMEOUT_MS } from "../config/runtimeConfig.js";
+import { RETRY_INSPECTION, UpstreamHeadersTimeout, hasExplicitVeto, retryVetoed } from "../config/accountTransport.js";
 import { openaiToOpenAIResponsesRequest } from "../translator/request/openai-responses.js";
-import { openaiResponsesToOpenAIResponse } from "../translator/response/openai-responses.js";
-import { initState, translateRequest, translateResponse } from "../translator/index.js";
+import { translateRequest } from "../translator/index.js";
 import { FORMATS } from "../translator/formats.js";
 import { readOutputTokenCap, requiresMaxCompletionTokens } from "../translator/formats/maxTokens.js";
-import { parseSSELine, formatSSE } from "../utils/streamHelpers.js";
-import { discardAccountResponse, fetchWithAccountPolicy, isAccountRoutingFailure } from "../utils/accountTransport.js";
+import { discardAccountResponse, fetchWithAccountPolicy, getAccountRoutingPolicy, isAccountRoutingFailure } from "../utils/accountTransport.js";
 import { safeRefreshErrorType } from "../utils/oauthDiagnostics.js";
-import { MAX_UPSTREAM_ERROR_BYTES } from "../utils/error.js";
+import { completeErrorFraming, MAX_UPSTREAM_ERROR_BYTES } from "../utils/error.js";
+import { hasResponseWork } from "../utils/incurredUsage.js";
 import { readMediaBody } from "../utils/mediaBody.js";
-import { SSE_DONE } from "../utils/sseConstants.js";
 import { ANTHROPIC_API_VERSION } from "../providers/shared.js";
-import { reconcileClaudeThinkingBudget } from "../translator/concerns/thinking.js";
+import { checkAttemptWindow } from "../services/attemptBudget.js";
+import { parseExpiresIn, parseTimeMs, permitsRefresh, refreshPolicy, validToken } from "../services/tokenRefresh/grant.js";
+import { dedupRefresh } from "../services/tokenRefresh/dedup.js";
+import { getCapabilitiesForModel } from "../providers/capabilities.js";
+import {
+  confirmCopilotResponses, copilotToken, copilotWireModel, resolveCopilotWire,
+  supportsCopilotResponses, validateCopilotRequest,
+} from "../services/copilotWire.js";
+import { getThinkingContext, reconcileClaudeThinkingBudget, setThinkingContext } from "../translator/concerns/thinking.js";
 import { applyThinking, captureThinking } from "../translator/concerns/thinkingUnified.js";
 import { stripUnsupportedParams } from "../translator/concerns/paramSupport.js";
 import { normalizeMediaPart, splitToolResultContent } from "../translator/concerns/multimodal.js";
-import { OPENAI_BLOCK, CLAUDE_BLOCK } from "../translator/schema/index.js";
+import { OPENAI_BLOCK, CLAUDE_BLOCK, RESPONSES_ITEM, ROLE } from "../translator/schema/index.js";
 import crypto from "crypto";
+
+// Only a complete, unmetered rejection of this endpoint is evidence that
+// switching the same model to its Responses wire is safe. A model/policy
+// denial or quoted validation error is not an invitation to retry.
+async function responsesRejection(response, model, signal) {
+  if (retryVetoed(response)) return null;
+  let data;
+  try {
+    const bytes = await readMediaBody(response.clone(), {
+      signal, maxBytes: MAX_UPSTREAM_ERROR_BYTES, timeoutMs: RETRY_INSPECTION.timeoutMs,
+    });
+    if (!completeErrorFraming(response, bytes.length)) return null;
+    data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  } catch {
+    if (signal?.aborted) discardAccountResponse(response);
+    signal?.throwIfAborted();
+    return null;
+  }
+  const error = data?.error;
+  if (!error || hasExplicitVeto(data) || hasResponseWork(data) || (error.param != null && error.param !== "model") ||
+    (error.type && error.type !== "invalid_request_error")) return null;
+  if (error.code === "unsupported_api_for_model") return "model";
+  if (typeof error.message !== "string") return null;
+  if (error.code && error.code !== "model_not_supported" && error.code !== "invalid_request_body") return null;
+  const message = error.message.trim();
+  const endpoint = /^(?:(?:the (?:requested )?)?model(?: ['"]?([\w.-]+)['"]?)? is )?not accessible via the \/(?:v1\/)?chat\/completions endpoint\.?$/i.exec(message);
+  if (endpoint && (!endpoint[1] || endpoint[1] === model)) return "model";
+  const tools = /^Function tools with reasoning_effort are not supported for ([\w.-]+) in \/v1\/chat\/completions\. To use function tools, use \/v1\/responses or set reasoning_effort to ['"]none['"]\.?$/i.exec(message);
+  return tools?.[1] === model ? "tools" : null;
+}
+
+async function readGrant(response, signal) {
+  const bytes = await readMediaBody(response, { signal, maxBytes: 128 * 1024, timeoutMs: FETCH_CONNECT_TIMEOUT_MS });
+  signal?.throwIfAborted();
+  if (!completeErrorFraming(response, bytes.length)) return null;
+  const grant = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  return grant?.error ? null : grant;
+}
+
+function plainAssistantText(part) {
+  return part?.type === OPENAI_BLOCK.TEXT && typeof part.text === "string" && Object.keys(part).length === 2;
+}
 
 export class GithubExecutor extends BaseExecutor {
   constructor() {
     super("github", PROVIDERS.github);
-    this.knownCodexModels = new Set();
-  }
-
-  // Claude models get routed to Copilot's Anthropic-native /v1/messages shim (see
-  // executeWithMessagesEndpoint below) — the only Copilot endpoint that surfaces
-  // prompt-cache token counts. gpt/gemini/grok models stay on /chat/completions
-  // (or /responses). Name-pattern check, not a registry field: Copilot's live model
-  // catalog (services/copilotModels.js) regularly exposes claude-* variants ahead
-  // of the static registry (registry/github.js).
-  isClaudeModel(model) {
-    return /claude/i.test(model || "");
   }
 
   buildUrl(model, stream, urlIndex = 0) {
@@ -42,7 +80,7 @@ export class GithubExecutor extends BaseExecutor {
   }
 
   buildHeaders(credentials, stream = true) {
-    const token = credentials.copilotToken || credentials.accessToken;
+    const token = copilotToken(credentials) || credentials.accessToken;
     return {
       "Authorization": `Bearer ${token}`,
       "Content-Type": "application/json",
@@ -66,7 +104,7 @@ export class GithubExecutor extends BaseExecutor {
   // The endpoint only accepts 'text' and 'image_url' content part types.
   // Preserve typed images when flattening non-native tool content.
   sanitizeMessagesForChatCompletions(body) {
-    if (!body?.messages) return body;
+    if (!Array.isArray(body?.messages) || !body.messages.some(message => Array.isArray(message?.content))) return body;
 
     const sanitized = { ...body };
     sanitized.messages = body.messages.map(msg => {
@@ -78,6 +116,11 @@ export class GithubExecutor extends BaseExecutor {
 
       // Array content: filter/convert unsupported part types
       if (Array.isArray(msg.content)) {
+        // Copilot Chat may ignore assistant history encoded as text blocks.
+        // Never flatten annotated text, tool calls, or mixed-media history.
+        if (msg.role === ROLE.ASSISTANT && msg.content.length && msg.content.every(plainAssistantText)) {
+          return { ...msg, content: msg.content.map(part => part.text).join("") };
+        }
         const cleanContent = msg.content
           .flatMap(part => {
             const media = normalizeMediaPart(part);
@@ -93,11 +136,10 @@ export class GithubExecutor extends BaseExecutor {
                 })),
               ];
             }
-            if (part.type === "text") return part;
-            if (part.type === "image_url") return part;
+            if (part.type === OPENAI_BLOCK.TEXT || part.type === OPENAI_BLOCK.IMAGE_URL) return part;
             // Serialize tool_use, tool_result, thinking, etc. as text
             const text = part.text || part.content || JSON.stringify(part);
-            return { type: "text", text: typeof text === "string" ? text : JSON.stringify(text) };
+            return { type: OPENAI_BLOCK.TEXT, text: typeof text === "string" ? text : JSON.stringify(text) };
           })
           .filter(part => part.text !== ""); // remove empty text parts
 
@@ -117,7 +159,7 @@ export class GithubExecutor extends BaseExecutor {
   }
 
   transformRequest(model, body, stream, credentials) {
-    const transformed = { ...body };
+    const transformed = { ...body, model };
     const outputCap = readOutputTokenCap(body);
     if (outputCap !== undefined && (this.requiresMaxCompletionTokens(model) || body.max_completion_tokens !== undefined)) {
       transformed.max_completion_tokens = outputCap;
@@ -126,256 +168,118 @@ export class GithubExecutor extends BaseExecutor {
     return transformed;
   }
 
-  // GitHub Copilot's /responses endpoint only serves OpenAI (gpt/codex) models.
-  // Gemini and Claude models are not available there and reject with a 400
-  // "does not support Responses API" (unsupported_api_for_model). They must
-  // therefore never be escalated to /responses, even if /chat/completions
-  // returned a "not supported" error for an unrelated reason. Fixes #1062.
   supportsResponsesEndpoint(model) {
-    const m = (model || "").toLowerCase();
-    return !(m.includes("gemini") || m.includes("claude"));
+    return supportsCopilotResponses(model);
   }
 
   async execute(options) {
-    const { model, log, signal } = options;
-
-    // Claude models: route to Copilot's Anthropic-native /v1/messages shim — the only
-    // Copilot endpoint that surfaces prompt-cache token counts for Claude. Detected by
-    // model NAME (not a registry field): Copilot's live model catalog regularly exposes
-    // claude-* variants the static registry hasn't caught up with yet (see registry/github.js).
-    if (this.isClaudeModel(model)) {
-      log?.debug("GITHUB", `Using /v1/messages route for ${model}`);
-      return this.executeWithMessagesEndpoint(options);
+    const { model, body, credentials, signal, attemptBudget, proxyOptions, log } = options;
+    checkAttemptWindow(attemptBudget, signal);
+    const source = options.sourceFormat ?? (Object.hasOwn(body, "input") ? FORMATS.OPENAI_RESPONSES : FORMATS.OPENAI);
+    const copilot = options.copilot ?? resolveCopilotWire(model, source, credentials, proxyOptions);
+    if (!options.copilot) {
+      validateCopilotRequest(copilot, body, options.stream);
+      options = { ...options, copilot };
     }
-
-    // Only use /responses for models that are explicitly known to need it (e.g. gpt codex models)
-    // and that the /responses endpoint actually serves (excludes Gemini/Claude, see #1062).
-    if (this.knownCodexModels.has(model) && this.supportsResponsesEndpoint(model)) {
-      log?.debug("GITHUB", `Using cached /responses route for ${model}`);
+    const format = options.targetFormat || copilot.format;
+    if (format === FORMATS.CLAUDE) return this.executeWithMessagesEndpoint(options);
+    if (format === FORMATS.OPENAI_RESPONSES && this.supportsResponsesEndpoint(model)) {
       return this.executeWithResponsesEndpoint(options);
     }
 
-    // Sanitize messages before sending to /chat/completions (gpt/gemini/grok — the
-    // endpoint rejects non-text/image_url content parts).
-    const sanitizedOptions = {
-      ...options,
-      body: this.sanitizeMessagesForChatCompletions(options.body)
-    };
+    const result = await super.execute({ ...options, model: copilot.id, body: this.sanitizeMessagesForChatCompletions(body) });
+    if (result.response.status !== HTTP_STATUS.BAD_REQUEST || !this.supportsResponsesEndpoint(model) ||
+      (copilot.formats && !copilot.formats.includes(FORMATS.OPENAI_RESPONSES)) ||
+      result.skipAccountRetry || (attemptBudget && !attemptBudget.canRetry(HTTP_STATUS.BAD_REQUEST))) return result;
 
-    const result = await super.execute({ ...sanitizedOptions, proxyOptions: options.proxyOptions || null });
-
-    // Only escalate to /responses for models that endpoint can actually serve.
-    // Gemini/Claude would otherwise loop into a misleading "does not support
-    // Responses API" 400 instead of surfacing the real /chat/completions error (#1062).
-    if (result.response.status === HTTP_STATUS.BAD_REQUEST && this.supportsResponsesEndpoint(model)) {
-      let errorBody;
-      try {
-        errorBody = (await readMediaBody(result.response.clone(), {
-          signal, maxBytes: MAX_UPSTREAM_ERROR_BYTES, timeoutMs: FETCH_CONNECT_TIMEOUT_MS,
-        })).toString("utf8");
-      } catch {
-        if (signal?.aborted) discardAccountResponse(result.response);
-        signal?.throwIfAborted();
-        return result;
-      }
-
-      if (errorBody.includes("not accessible via the /chat/completions endpoint") || errorBody.includes("The requested model is not supported")) {
-        log?.warn("GITHUB", `Model ${model} requires /responses. Switching...`);
-        this.knownCodexModels.add(model);
-        discardAccountResponse(result.response);
-        return this.executeWithResponsesEndpoint(options);
-      }
-    }
-
-    return result;
+    const rejection = await responsesRejection(result.response, copilot.id, signal);
+    if (!rejection || attemptBudget?.expired()) return result;
+    const routeKey = rejection === "model" && copilot.confirmationKey;
+    discardAccountResponse(result.response);
+    log?.debug?.("GITHUB", "Chat endpoint rejected this request; using Responses for the same model");
+    const retry = await this.executeWithResponsesEndpoint(options);
+    if (routeKey && retry.response.ok && retry.response.body && !retryVetoed(retry.response)) confirmCopilotResponses(routeKey);
+    return retry;
   }
 
-  async executeWithResponsesEndpoint({ model, body, stream, credentials, signal, log, proxyOptions = null }) {
-    const url = this.config.responsesUrl;
-    const headers = this.buildHeaders(credentials, stream);
-
-    const thinkingIntent = captureThinking(body);
-    const transformedBody = openaiToOpenAIResponsesRequest(model, body, stream, credentials);
-    applyThinking(FORMATS.OPENAI_RESPONSES, model, transformedBody, "github", thinkingIntent);
-    // The Responses route bypassed the chat-path param filter, letting
-    // unsupported temperature through for gpt-5.4+/gpt-6.x (9router #4706).
-    stripUnsupportedParams("github", model, transformedBody);
-
-    log?.debug("GITHUB", "Sending translated request to /responses");
-
-    const response = await fetchWithAccountPolicy(url, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(transformedBody),
-      signal
-    }, proxyOptions);
-
-    if (!response.ok) {
-      return { response, url, headers, transformedBody };
+  // Let Core's native JSON and SSE readers own conversion, terminal errors,
+  // tool restoration, cancellation and accounting. An SSE-only shim drops
+  // JSON responses and can turn a native response.failed into an empty answer.
+  async dispatchNative(options, url, transformedBody, responseFormat) {
+    const { credentials, signal, proxyOptions, attemptBudget } = options;
+    const headers = this.buildHeaders(credentials, transformedBody.stream);
+    const policy = proxyOptions ?? (credentials.providerSpecificData ? getAccountRoutingPolicy(credentials) : null);
+    const body = JSON.stringify(transformedBody);
+    checkAttemptWindow(attemptBudget, signal);
+    const timeoutMs = transformedBody.stream ? STREAM_HEADERS_TIMEOUT_MS : FETCH_CONNECT_TIMEOUT_MS;
+    const deadline = new AbortController();
+    const timer = setTimeout(() => deadline.abort(new UpstreamHeadersTimeout(timeoutMs)), timeoutMs);
+    try {
+      const response = await fetchWithAccountPolicy(url, {
+        method: "POST", headers, body, upstreamHeadersTimeoutMs: timeoutMs,
+        signal: signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal,
+      }, policy);
+      return { response, url, headers, transformedBody, responseFormat };
+    } finally {
+      clearTimeout(timer);
     }
-
-    const state = initState("openai-responses");
-    state.model = model;
-
-    const decoder = new TextDecoder();
-    let buffer = "";
-
-    const transformStream = new TransformStream({
-      async transform(chunk, controller) {
-        buffer += decoder.decode(chunk, { stream: true });
-        const lines = buffer.split("\n");
-
-        buffer = lines.pop() || "";
-
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed) continue;
-
-          const parsed = parseSSELine(trimmed);
-          if (!parsed) continue;
-
-          if (parsed.done && stream === true) {
-            controller.enqueue(new TextEncoder().encode(SSE_DONE));
-            continue;
-          }
-
-          const converted = openaiResponsesToOpenAIResponse(parsed, state);
-          for (const item of Array.isArray(converted) ? converted : [converted]) {
-            if (!item) continue;
-            const sseString = formatSSE(item, "openai");
-            controller.enqueue(new TextEncoder().encode(sseString));
-          }
-        }
-      },
-      flush(controller) {
-        if (buffer.trim()) {
-          const parsed = parseSSELine(buffer.trim());
-          if (parsed && !parsed.done) {
-            const converted = openaiResponsesToOpenAIResponse(parsed, state);
-            for (const item of Array.isArray(converted) ? converted : [converted]) {
-              if (item) controller.enqueue(new TextEncoder().encode(formatSSE(item, "openai")));
-            }
-          }
-        }
-      }
-    });
-
-    if (!response.body) {
-      return { response: new Response("", { status: response.status, headers: response.headers }), url, headers, transformedBody };
-    }
-    const convertedStream = response.body.pipeThrough(transformStream);
-
-    return {
-      response: new Response(convertedStream, {
-        status: response.status,
-        statusText: response.statusText,
-        headers: response.headers
-      }),
-      url,
-      headers,
-      transformedBody
-    };
   }
 
-  // Claude models arrive here OpenAI-shape (chatCore.js targets "openai" for github —
-  // see the note in execute() above), so we translate to Anthropic-native ourselves.
-  // This is what makes prepareClaudeRequest() (translator/formats/claude.js) inject
-  // cache_control — /chat/completions never gets there, so it never sees cache tokens.
-  async executeWithMessagesEndpoint({ model, body, stream, credentials, signal, log, proxyOptions = null }) {
-    const url = this.config.messagesUrl;
-    const headers = this.buildHeaders(credentials, stream);
+  async executeWithResponsesEndpoint(options) {
+    const { model, body, stream, credentials } = options;
+    const wireModel = options.copilot?.id ?? copilotWireModel(model);
+    let transformedBody;
+    if (options.targetFormat === FORMATS.OPENAI_RESPONSES) {
+      // A native continuation may have previous_response_id and no new input.
+      // Running a second Chat conversion would silently replace the request.
+      transformedBody = { ...body, model: wireModel };
+      const cap = readOutputTokenCap(body, ["max_output_tokens", "max_completion_tokens", "max_tokens"]);
+      if (cap !== undefined) transformedBody.max_output_tokens = cap;
+      delete transformedBody.max_completion_tokens;
+      delete transformedBody.max_tokens;
+    } else {
+      transformedBody = openaiToOpenAIResponsesRequest(wireModel, body, stream, credentials, this.provider);
+      const capabilities = options.copilot?.capabilities;
+      applyThinking(FORMATS.OPENAI_RESPONSES, model, transformedBody, this.provider, captureThinking(body),
+        capabilities && { ...getCapabilitiesForModel(this.provider, wireModel), ...capabilities });
+    }
+    transformedBody.stream = stream === true;
+    stripUnsupportedParams(this.provider, wireModel, transformedBody);
 
-    // Force stream:true upstream regardless of client preference, same as
-    // executeWithResponsesEndpoint below — chatCore.js's non-streaming handler already
-    // knows how to buffer an SSE response into a single JSON reply when the client
-    // asked for stream:false.
-    const transformedBody = translateRequest(FORMATS.OPENAI, FORMATS.CLAUDE, model, body, true, credentials, "github");
-    // _toolNameMap is internal bookkeeping (see openai-to-claude.js) — chatCore.js
-    // normally strips it before dispatch and threads it into the response state to
-    // restore original tool names; we must do the same here, or Anthropic's strict
-    // schema rejects the extra field with a 400.
-    // Copilot does not forward the interleaved-thinking beta.
+    // Grok rejects a nullable reasoning replay field. It is not safe to
+    // rewrite tool parameters or JSON literals with a similarly named key.
+    if (/^grok-4\.[67]$/i.test(wireModel) && Array.isArray(transformedBody.input)) {
+      let input;
+      for (const [index, item] of transformedBody.input.entries()) {
+        if (item?.type !== RESPONSES_ITEM.REASONING || item.content !== null) continue;
+        input ??= transformedBody.input.slice();
+        input[index] = { ...item };
+        delete input[index].content;
+      }
+      if (input) transformedBody.input = input;
+    }
+    return this.dispatchNative(options, this.config.responsesUrl, transformedBody, FORMATS.OPENAI_RESPONSES);
+  }
+
+  async executeWithMessagesEndpoint(options) {
+    const { model, body, stream, credentials } = options;
+    const prepared = options.targetFormat === FORMATS.CLAUDE;
+    const transformedBody = prepared ? { ...body } : translateRequest(
+      options.sourceFormat || FORMATS.OPENAI, FORMATS.CLAUDE, model, body, stream, credentials, this.provider,
+    );
+    if (prepared && getThinkingContext(body)) setThinkingContext(transformedBody, getThinkingContext(body));
+    transformedBody.model = options.copilot?.id ?? copilotWireModel(model);
+    transformedBody.stream = stream === true;
+    // The Copilot transport does not forward the interleaved-thinking beta.
     reconcileClaudeThinkingBudget(transformedBody);
-    const toolNameMap = transformedBody._toolNameMap;
     delete transformedBody._toolNameMap;
-
-    log?.debug("GITHUB", "Sending translated request to /v1/messages");
-
-    const response = await fetchWithAccountPolicy(url, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(transformedBody),
-      signal
-    }, proxyOptions);
-
-    if (!response.ok) {
-      return { response, url, headers, transformedBody };
-    }
-
-    const state = initState(FORMATS.CLAUDE);
-    state.model = model;
-    if (toolNameMap) state.toolNameMap = toolNameMap;
-
-    const decoder = new TextDecoder();
-    let buffer = "";
-
-    const emitAll = (controller, chunks) => {
-      for (const c of chunks) {
-        controller.enqueue(new TextEncoder().encode(formatSSE(c, "openai")));
-      }
-    };
-
-    const transformStream = new TransformStream({
-      async transform(chunk, controller) {
-        buffer += decoder.decode(chunk, { stream: true });
-        const lines = buffer.split("\n");
-
-        buffer = lines.pop() || "";
-
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed) continue;
-
-          const parsed = parseSSELine(trimmed);
-          if (!parsed) continue;
-
-          if (parsed.done && stream === true) {
-            controller.enqueue(new TextEncoder().encode(SSE_DONE));
-            continue;
-          }
-
-          emitAll(controller, translateResponse(FORMATS.CLAUDE, FORMATS.OPENAI, parsed, state));
-        }
-      },
-      flush(controller) {
-        if (buffer.trim()) {
-          const parsed = parseSSELine(buffer.trim());
-          if (parsed && !parsed.done) {
-            emitAll(controller, translateResponse(FORMATS.CLAUDE, FORMATS.OPENAI, parsed, state));
-          }
-        }
-      }
-    });
-
-    if (!response.body) {
-      return { response: new Response("", { status: response.status, headers: response.headers }), url, headers, transformedBody };
-    }
-    const convertedStream = response.body.pipeThrough(transformStream);
-
-    return {
-      response: new Response(convertedStream, {
-        status: response.status,
-        statusText: response.statusText,
-        headers: response.headers
-      }),
-      url,
-      headers,
-      transformedBody
-    };
+    delete transformedBody._customToolNames;
+    return this.dispatchNative(options, this.config.messagesUrl, transformedBody, FORMATS.CLAUDE);
   }
 
   async refreshCopilotToken(githubAccessToken, log, proxyOptions = null, signal = null) {
     signal?.throwIfAborted();
+    if (!validToken(githubAccessToken)) return null;
     try {
       const response = await fetchWithAccountPolicy("https://api.github.com/copilot_internal/v2/token", {
         signal,
@@ -393,9 +297,11 @@ export class GithubExecutor extends BaseExecutor {
         log?.error?.("TOKEN", `Copilot token refresh failed: HTTP ${response.status}`);
         return null;
       }
-      const data = await response.json();
+      const data = await readGrant(response, signal);
+      if (!validToken(data?.token)) return null;
+      const expires = parseTimeMs(data.expires_at);
       log?.info?.("TOKEN", "Copilot token refreshed");
-      return { token: data.token, expiresAt: data.expires_at };
+      return { token: data.token, expiresAt: expires === null ? null : expires / 1000 };
     } catch (error) {
       signal?.throwIfAborted();
       if (isAccountRoutingFailure(error) || error?.code === "ACCOUNT_REDIRECT_REFUSED") throw error;
@@ -406,6 +312,7 @@ export class GithubExecutor extends BaseExecutor {
 
   async refreshGitHubToken(refreshToken, log, proxyOptions = null, signal = null) {
     signal?.throwIfAborted();
+    if (!validToken(refreshToken)) return null;
     try {
       const params = {
         grant_type: "refresh_token",
@@ -423,9 +330,10 @@ export class GithubExecutor extends BaseExecutor {
         body: new URLSearchParams(params)
       }, proxyOptions);
       if (!response.ok) { discardAccountResponse(response); return null; }
-      const tokens = await response.json();
+      const tokens = await readGrant(response, signal);
+      if (!validToken(tokens?.access_token) || (tokens.refresh_token != null && !validToken(tokens.refresh_token))) return null;
       log?.info?.("TOKEN", "GitHub token refreshed");
-      return { accessToken: tokens.access_token, refreshToken: tokens.refresh_token || refreshToken, expiresIn: tokens.expires_in };
+      return { accessToken: tokens.access_token, refreshToken: tokens.refresh_token || refreshToken, expiresIn: parseExpiresIn(tokens.expires_in) };
     } catch (error) {
       signal?.throwIfAborted();
       if (isAccountRoutingFailure(error) || error?.code === "ACCOUNT_REDIRECT_REFUSED") throw error;
@@ -435,17 +343,25 @@ export class GithubExecutor extends BaseExecutor {
   }
 
   canRefreshCredentials(credentials) {
-    return Boolean(credentials?.accessToken || credentials?.refreshToken);
+    return Boolean(permitsRefresh(credentials) && (validToken(credentials.accessToken) || validToken(credentials.refreshToken)));
   }
 
   async refreshCredentials(credentials, log, proxyOptions = null, signal = null) {
     signal?.throwIfAborted();
-    let copilotResult = await this.refreshCopilotToken(credentials.accessToken, log, proxyOptions, signal);
+    if (!this.canRefreshCredentials(credentials)) return null;
+    const policy = refreshPolicy(credentials, proxyOptions);
+    // The reactive path must join the scheduled path's grant, not rotate a
+    // single-use refresh token twice for concurrent inference requests.
+    const exchange = token => dedupRefresh("copilot", token,
+      shared => this.refreshCopilotToken(token, log, policy, shared), log, policy, signal);
+    let copilotResult = validToken(credentials.accessToken) ? await exchange(credentials.accessToken) : null;
 
-    if (!copilotResult && credentials.refreshToken) {
-      const githubTokens = await this.refreshGitHubToken(credentials.refreshToken, log, proxyOptions, signal);
+    if (!copilotResult && validToken(credentials.refreshToken)) {
+      const proof = credentials.refreshToken;
+      const githubTokens = await dedupRefresh("github", proof,
+        shared => this.refreshGitHubToken(proof, log, policy, shared), log, policy, signal);
       if (githubTokens?.accessToken) {
-        copilotResult = await this.refreshCopilotToken(githubTokens.accessToken, log, proxyOptions, signal);
+        copilotResult = await exchange(githubTokens.accessToken);
         if (copilotResult) {
           return { ...githubTokens, copilotToken: copilotResult.token, copilotTokenExpiresAt: copilotResult.expiresAt };
         }
@@ -461,19 +377,10 @@ export class GithubExecutor extends BaseExecutor {
   }
 
   needsRefresh(credentials) {
-    // Always refresh if no copilotToken
-    if (!credentials.copilotToken) return true;
-
-    if (credentials.copilotTokenExpiresAt) {
-      // Handle both Unix timestamp (seconds) and ISO string
-      let expiresAtMs = credentials.copilotTokenExpiresAt;
-      if (typeof expiresAtMs === "number" && expiresAtMs < 1e12) {
-        expiresAtMs = expiresAtMs * 1000; // Convert seconds to ms
-      } else if (typeof expiresAtMs === "string") {
-        expiresAtMs = new Date(expiresAtMs).getTime();
-      }
-      if (expiresAtMs - Date.now() < 5 * 60 * 1000) return true;
-    }
+    if (!permitsRefresh(credentials)) return false;
+    if (!copilotToken(credentials)) return true;
+    const expires = credentials.copilotTokenExpiresAt ?? credentials.providerSpecificData?.copilotTokenExpiresAt;
+    if (expires != null && (parseTimeMs(expires) ?? 0) - Date.now() < 5 * 60 * 1000) return true;
     return super.needsRefresh(credentials);
   }
 }

@@ -1,26 +1,33 @@
 import { translateResponse, initState } from "../translator/index.js";
+import { toResponsesUsage } from "../translator/concerns/responsesUsage.js";
 import { FORMATS, isGoogleFormat } from "../translator/formats.js";
 import { appendRequestLog } from "@/lib/usageDb.js";
-import { extractUsage, mergeUsage, mergeUsageSnapshot, hasValidUsage, estimateUsage, logUsage, COLORS } from "./usageTracking.js";
+import { extractUsage, mergeUsage, mergeUsageSnapshot, hasValidUsage, estimateInputTokens, estimateOutputTokens, formatUsage, logUsage, COLORS } from "./usageTracking.js";
 import { codexQuotaCode, codexQuotaResetAtMs } from "./codexQuota.js";
+import { ACCESS_DECISION } from "../services/providerAccess.js";
 import { hasValuableContent, hasSemanticContent, hasChatDeltaText, normalizeResponseIdentity, formatSSE } from "./streamHelpers.js";
-import { isOpenAIResponsesTerminalEvent } from "./responsesStreamHelpers.js";
+import { createResponsesStreamState, isOpenAIResponsesTerminalEvent } from "./responsesStreamHelpers.js";
 import { createSSEParser, parseSSEEvent, streamEventPayload, createEventTransform, SSE_COMPLETION_GRACE_MS, SSE_LIMITS } from "./sse.js";
+import { isCodeBuddy } from "../config/codebuddy.js";
+import { normalizeCodeBuddyFrame } from "./codebuddyStream.js";
 import { extractReasoningText, captureResponsesReasoning } from "../translator/concerns/reasoning.js";
 import { captureResponsesText } from "../translator/concerns/responsesText.js";
 import { normalizeTypedContent } from "../translator/concerns/typedContent.js";
+import { visitRequestMedia } from "../translator/concerns/requestMedia.js";
+import { isExplicitToolMediaPart } from "../translator/concerns/multimodal.js";
 import { openAIContentToGeminiParts } from "../translator/concerns/googleResponseParts.js";
+import { normalizeGeminiFrame, observeGeminiFinish } from "../translator/concerns/googleResponse.js";
 import { CLAUDE_BLOCK, OPENAI_FINISH } from "../translator/schema/index.js";
 import { decloakStreamChunk } from "./claudeCloaking.js";
-import { restoreOpenAIToolNameDeltas } from "./toolCompressor.js";
+import { decloakOpenAIChunk, restoreOpenAIToolNameDeltas } from "./toolCompressor.js";
 import { sanitizeClientError } from "./clientErrors.js";
 import { extractResponseError, geminiResponseError, responseErrorToClient } from "../translator/concerns/responseError.js";
-import { geminiFinishReason, responsesSchemaError } from "../translator/concerns/finishReason.js";
+import { geminiFinishReason, geminiGenerationFailure, malformedGeminiCallFailure, responsesSchemaError } from "../translator/concerns/finishReason.js";
 import { unsupportedResponseMedia } from "../translator/concerns/responseMedia.js";
 import { getResponseServiceTier } from "../providers/serviceTiers.js";
 import { normalizeChatDeltaFields, discardEmptyChatToolDeltas, createChatToolIdentityBuffer } from "./chatDelta.js";
 import { blocksChatToolFinish, chatToolSnapshot, createChatToolCollector, isCompleteChatTool } from "./chatToolCalls.js";
-import { geminiUsageMetadata, reportedUsageCost, toClaudeUsage } from "../translator/concerns/usage.js";
+import { geminiUsageMetadata, hasCompleteGeminiUsage, mergeGeminiUsageMetadata, reportedUsageCost, toClaudeUsage } from "../translator/concerns/usage.js";
 
 import { SSE_DONE, SSE_HEADERS, SSE_HEADERS_NO_BUFFER } from "./sseConstants.js";
 
@@ -33,10 +40,18 @@ const sharedEncoder = new TextEncoder();
 const responsesFormat = format => format === FORMATS.OPENAI_RESPONSES || format === FORMATS.CODEX;
 const failedReasons = new Set(["network_error", "error", "server_error", "timeout"]);
 
+const googleUsageOf = chunk => geminiUsageMetadata(chunk.response) || geminiUsageMetadata(chunk);
+
+function withGoogleUsage(chunk, usageMetadata) {
+  if (!usageMetadata || googleUsageOf(chunk) === usageMetadata) return chunk;
+  if (!chunk.response) return { ...chunk, usageMetadata };
+  return { ...chunk, response: { ...chunk.response, usageMetadata } };
+}
+
 function isTerminalPayload(chunk, format, event = null) {
   if (format === FORMATS.OPENAI) return chunk?.choices?.some(choice => Boolean(choice?.finish_reason));
   if (responsesFormat(format)) return isOpenAIResponsesTerminalEvent(event, chunk);
-  if (format === FORMATS.CLAUDE) return (event || chunk?.type) === "message_stop";
+  if (format === FORMATS.CLAUDE) return (chunk?.type || event) === "message_stop";
   if (isGoogleFormat(format)) return (chunk?.candidates || chunk?.response?.candidates)?.some(geminiFinishReason);
   return format === FORMATS.OLLAMA && chunk?.done === true;
 }
@@ -146,7 +161,26 @@ export function createSSEStream(options = {}) {
     model, targetFormat, sourceFormat, responseModel,
   } : null;
   if (state) state.declaredToolNames = new Set((body?.tools || []).flatMap(tool => tool.functionDeclarations?.map(fn => fn.name) || [tool.function?.name || tool.name]).filter(Boolean));
-  const parser = createSSEParser({ mode: targetFormat === FORMATS.OLLAMA ? "ndjson" : "sse" });
+  if (state && targetFormat === FORMATS.OPENAI && isGoogleFormat(sourceFormat)) state.deferGeminiTools = true;
+  const responses = responsesFormat(targetFormat) ? createResponsesStreamState({ collectOutput: passthrough }) : null;
+  const googleInput = isGoogleFormat(targetFormat);
+  const openGoogleCandidates = googleInput ? new Set() : null;
+  const parseOptions = googleInput ? { allowGoogleBatch: true } : undefined;
+  const codeBuddy = targetFormat === FORMATS.OPENAI && isCodeBuddy(provider);
+  const parser = createSSEParser({ mode: targetFormat === FORMATS.OLLAMA || (codeBuddy && options.ndjson) ? "ndjson" : "sse",
+    allowIndentedData: googleInput, responses: Boolean(responses) });
+  // Codex histories can be large even with text-only tool results. Capture
+  // their scalar before yielding; other text streams can defer estimation.
+  let estimateBody = body;
+  let inputEstimate;
+  if (body) {
+    let snapshot = provider === "codex";
+    if (!snapshot) visitRequestMedia(body, part => { snapshot ||= isExplicitToolMediaPart(part); });
+    if (snapshot) {
+      inputEstimate = estimateInputTokens(body);
+      estimateBody = null;
+    }
+  }
   const responseIdentity = {};
   const toolNameDeltas = { names: new Map(), frames: [] };
   const chatToolIdentities = createChatToolIdentityBuffer();
@@ -176,7 +210,9 @@ export function createSSEStream(options = {}) {
   let streamErrorStatus = 502;
   let streamErrorCode = null;
   let streamErrorResetsAtMs = null;
+  let requestScopedFailure = false;
   let claudeAccessFailure = null;
+  let providerAccessFailure;
   let completionTimer = null;
   let completionDeadline = null;
   let processing = false;
@@ -188,28 +224,35 @@ export function createSSEStream(options = {}) {
   let trailerHasInput = false;
   let trailerHasOutput = false;
   let partialChatUsage = false;
+
   const finishedChoices = new Set();
   const upstreamFinishedChoices = new Set();
   const generatedChatChoices = new Map();
   const collectChatTool = targetFormat === FORMATS.OPENAI ? createChatToolCollector() : null;
   const chatToolDetails = targetFormat === FORMATS.OPENAI && (sourceFormat === FORMATS.OPENAI || sourceFormat === FORMATS.CLAUDE);
-  const requestedChoices = Number.isSafeInteger(body?.n) && body.n > 0 ? body.n : 1;
+  const n = options.forwardedChoices ?? body?.n;
+  const requestedChoices = Number.isSafeInteger(n) && n > 0 ? n : 1;
+  let openChoices;
   const recordChatFinish = index => {
+    openChoices?.delete(index);
     // A sparse extra choice must not stand in for a missing requested index.
     if (index < requestedChoices || (requestedChoices === 1 && sourceFormat !== FORMATS.CLAUDE)) upstreamFinishedChoices.add(index);
   };
-  const allChatChoicesFinished = () => upstreamFinishedChoices.size >= requestedChoices;
+  const allChatChoicesFinished = () => !openChoices?.size && upstreamFinishedChoices.size >= requestedChoices;
   const hasHeldFinish = () => deferredClientTerminals.size > 0 || chatToolIdentities.hasPending();
 
   const discardPendingTools = () => { toolNameDeltas.names.clear(); toolNameDeltas.frames = []; };
   const clearCompletionTimer = () => { clearTimeout(completionTimer); completionTimer = null; };
   const captureUsage = chunk => {
-    const geminiMeta = geminiUsageMetadata(chunk.response) || geminiUsageMetadata(chunk);
-    if (geminiMeta) lastGeminiUsageMetadata = geminiMeta;
+    const geminiMeta = googleInput && googleUsageOf(chunk);
+    // Preserve cumulative native counters separately from canonical usage.
+    // A bare terminal still needs the actual wire report, not an estimate.
+    if (geminiMeta) lastGeminiUsageMetadata = mergeGeminiUsageMetadata(lastGeminiUsageMetadata, geminiMeta);
     actualServiceTier = getResponseServiceTier(chunk, undefined, provider) ?? actualServiceTier;
-    const extracted = extractUsage(chunk);
-    if (!extracted) return false;
-    usage = mergeUsageSnapshot(usage, chunk, extracted);
+    const next = mergeUsageSnapshot(usage, chunk);
+    if (!next || next === usage) return false;
+    estimateBody = null;
+    usage = next;
     if (sourceFormat === FORMATS.CLAUDE && targetFormat === FORMATS.OPENAI && chunk.usage) {
       partialChatUsage = chunk.usage.prompt_tokens === undefined || chunk.usage.completion_tokens === undefined;
     }
@@ -234,7 +277,7 @@ export function createSSEStream(options = {}) {
     for (const part of (parsed.candidates || parsed.response?.candidates)?.[0]?.content?.parts || []) append(part.text, part.thought === true);
     append(parsed.message?.content);
     append(parsed.message?.thinking, true);
-    const type = eventName || parsed.type;
+    const type = parsed.type || eventName;
     if (type?.startsWith("response.")) {
       append(captureResponsesReasoning({ event: type, data: parsed }, responsesReasoningState ??= {}), true);
       for (const part of captureResponsesText({ event: type, data: parsed }, responsesTextState ??= {})) append(part.text);
@@ -247,14 +290,29 @@ export function createSSEStream(options = {}) {
     const error = failure?.error;
     streamErrorMessage = sanitizeClientError({ message: message || "Upstream stream failed" }, { providerIds: [provider] }).message;
     const quota = provider === "codex" && streamErrorStatus === 429 ? codexQuotaCode(error) : null;
-    streamErrorCode = quota || (failure?.antigravityPolicyDenied ? error.code : null);
+    providerAccessFailure = error?.[ACCESS_DECISION];
+    streamErrorCode = quota || (providerAccessFailure ? error.code : null);
+    requestScopedFailure = failure?.requestScoped === true;
     if (quota) streamErrorResetsAtMs = codexQuotaResetAtMs(error);
+    if (googleInput) {
+      if (Number.isFinite(failure?.resetsAtMs)) streamErrorResetsAtMs = failure.resetsAtMs;
+    }
     claudeAccessFailure = failure?.claudeAccessFailure ?? null;
   };
   const publicChunk = (chunk, eventName = null) => {
     const data = chunk?.data && typeof chunk.data === "object" ? chunk.data : chunk;
     const failure = extractResponseError(streamEventPayload({ event: eventName }, data), provider);
-    if (!failure) return chunk;
+    if (!failure) {
+      if (data?.response?.error) data.response.error = sanitizeClientError(data.response.error, { providerIds: [provider] });
+      return chunk;
+    }
+    // A rejected attempt may echo its entire request alongside the error.
+    // Rebuild that rejection from trusted status fields, not a shallow spread.
+    if (failure.error?.[ACCESS_DECISION] || failure.requestScoped || failure.claudeAccessFailure) {
+      const item = responseErrorToClient(sourceFormat, failure, responses ?? state ?? {});
+      if (item?.event && item.data) return data === chunk ? item.data : item;
+      return data === chunk ? item : { ...chunk, data: item };
+    }
     let safe;
     if (sourceFormat === FORMATS.GEMINI) {
       const { message } = sanitizeClientError(failure.error, { status: failure.status, providerIds: [provider] });
@@ -263,7 +321,8 @@ export function createSSEStream(options = {}) {
       safe = { ...sanitizeClientError(failure.error, { providerIds: [provider] }), type: "error",
         ...(Number.isSafeInteger(data.sequence_number) ? { sequence_number: data.sequence_number } : {}) };
     } else {
-      safe = { ...data };
+      safe = data.type === "error" ? { type: data.type,
+        ...(Number.isSafeInteger(data.sequence_number) ? { sequence_number: data.sequence_number } : {}) } : { ...data };
       if (data.error) safe.error = sanitizeClientError(data.error, { providerIds: [provider] });
       if (data.response?.error) safe.response = { ...data.response, error: sanitizeClientError(data.response.error, { providerIds: [provider] }) };
     }
@@ -274,18 +333,63 @@ export function createSSEStream(options = {}) {
     const safe = publicChunk(chunk, eventName);
     return formatSSE(eventName ? { event: eventName, data: safe } : safe, sourceFormat);
   };
+  const clientFailure = failure => {
+    const item = responseErrorToClient(sourceFormat, failure, responses || state);
+    if (responses && item?.data?.response) {
+      if (responses.usage) item.data.response.usage = responses.usage;
+      if (responses.nextSequence !== undefined) item.data.sequence_number = responses.nextSequence;
+    }
+    return item;
+  };
   let eventIterator = null;
   let pendingEvent = null;
+  let pendingGoogleBatch = null;
+  const parseEvent = event => {
+    const parsed = streamEventPayload(event, parseSSEEvent(event, parseOptions));
+    if (codeBuddy) return normalizeCodeBuddyFrame(parsed);
+    if (responses) return responses.observe(event.event, parsed, event.data.length);
+    return googleInput ? normalizeGeminiFrame(parsed) : parsed;
+  };
+  const upstreamFailure = parsed => extractResponseError(parsed, provider) ||
+    (googleInput && geminiGenerationFailure(parsed, provider));
+  const googleBatch = parsed => googleInput && (Array.isArray(parsed) ? parsed : Array.isArray(parsed.data) ? parsed.data : null);
+  const googleBatchFailure = (parsed, batch) => {
+    const envelopeFailure = upstreamFailure(parsed);
+    if (envelopeFailure) return envelopeFailure;
+    for (const frame of batch) {
+      const failure = upstreamFailure(frame);
+      if (failure) return failure;
+    }
+    return null;
+  };
+  const captureBatchUsage = (batch, failure) => {
+    if (failure?.usage) captureUsage({ usage: failure.usage });
+    else for (const frame of batch) captureUsage(normalizeGeminiFrame(frame));
+  };
   const captureEventUsage = event => {
-    if (event.data.trim() === "[DONE]") return false;
-    const parsed = streamEventPayload(event, parseSSEEvent(event));
+    const data = event.data.trim();
+    if (!data || data === "[DONE]") return !data;
+    const parsed = parseEvent(event);
+    if (!parsed) {
+      captureUsage(responses.terminal);
+      return !responses.hasFinalUsage;
+    }
+    const batch = googleBatch(parsed);
+    if (batch) {
+      const failure = googleBatchFailure(parsed, batch);
+      captureBatchUsage(batch, failure);
+      return !failure;
+    }
     captureUsage(!parsed.type && event.event && targetFormat !== FORMATS.OPENAI ? { ...parsed, type: event.event } : parsed);
-    return true;
+    if (upstreamFailure(parsed)) return false;
+    if (responses) return !responses.hasFinalUsage;
+    return targetFormat !== FORMATS.CLAUDE || !isTerminalPayload(parsed, targetFormat, event.event);
   };
   const getStreamSnapshot = ({ includeBufferedUsage = false } = {}) => {
-    if (includeBufferedUsage) {
+    if (includeBufferedUsage && !streamFailed && !responses?.hasFinalUsage && !(inputTerminalSeen && targetFormat === FORMATS.CLAUDE)) {
       try {
-        if ((!pendingEvent || captureEventUsage(pendingEvent)) && eventIterator) {
+        if (pendingGoogleBatch) captureBatchUsage(pendingGoogleBatch.batch, pendingGoogleBatch.failure);
+        if (!pendingGoogleBatch?.failure && (!pendingEvent || captureEventUsage(pendingEvent)) && eventIterator) {
           for (const event of eventIterator) if (!captureEventUsage(event)) break;
         }
       } catch {}
@@ -293,7 +397,8 @@ export function createSSEStream(options = {}) {
     }
     return {
       content: contentChunks.join(""), thinking: thinkingChunks.join(""),
-      usage: usage || state?.usage || (totalContentLength > 0 ? estimateUsage(body, totalContentLength, passthrough ? FORMATS.OPENAI : sourceFormat) : null),
+      usage: usage || state?.usage || (totalContentLength > 0 ? formatUsage(inputEstimate ??= estimateInputTokens(estimateBody),
+        estimateOutputTokens(totalContentLength), passthrough ? FORMATS.OPENAI : sourceFormat) : null),
       ...(actualServiceTier ? { actualServiceTier } : {}), ttftAt,
     };
   };
@@ -329,6 +434,8 @@ export function createSSEStream(options = {}) {
       ...(actualServiceTier ? { actualServiceTier } : {}), ...(streamFailed ? { status: streamErrorStatus } : {}),
       ...(streamErrorCode ? { errorCode: streamErrorCode } : {}), ...(streamErrorResetsAtMs ? { resetsAtMs: streamErrorResetsAtMs } : {}),
       ...(claudeAccessFailure ? { claudeAccessFailure } : {}),
+      ...(providerAccessFailure ? { providerAccessFailure } : {}),
+      ...(requestScopedFailure ? { requestScoped: true } : {}),
     }, firstTokenAt);
     return completionAcceptance;
   };
@@ -344,7 +451,7 @@ export function createSSEStream(options = {}) {
   const finish = async controller => {
     if (finished || disposed) return;
     await finalizeStream();
-    if (disposed) return;
+    if (finished || disposed) return;
     emitDone(controller);
     finished = true;
     clearCompletionTimer();
@@ -400,8 +507,14 @@ export function createSSEStream(options = {}) {
       armCompletion(controller);
       if (!hasValuableContent(data, sourceFormat)) return;
     }
-    const terminal = isTerminalPayload(data, sourceFormat, item.event || eventName);
+    const terminal = !openGoogleCandidates?.size && isTerminalPayload(data, sourceFormat, item.event || eventName);
     if (truncated && terminal && !extractResponseError(data)) return;
+    // A Messages stop_reason is provisional until message_stop. A translated
+    // finish must not commit success if the next native event is an error.
+    if (terminal && targetFormat === FORMATS.CLAUDE && !inputTerminalSeen && !releaseTerminal && !extractResponseError(data)) {
+      deferredClientTerminals.set("terminal", { item, eventName });
+      return;
+    }
     const deferredMessageDelta = chatInputSeen && sourceFormat === FORMATS.CLAUDE && data.type === "message_delta" && data.delta?.stop_reason;
     if ((terminal || deferredMessageDelta) && chatInputSeen && sourceFormat !== FORMATS.OPENAI && !releaseTerminal && !extractResponseError(data)) {
       deferredClientTerminals.set(deferredMessageDelta ? "message_delta" : "terminal", { item, eventName });
@@ -447,8 +560,12 @@ export function createSSEStream(options = {}) {
       await emitClientChunk(item, controller, null, truncated);
     }
   };
-  const restoreTools = parsed => restoreOpenAIToolNameDeltas(parsed, toolNameMap, toolNameDeltas, declaredWireNames)
-    .map(item => decloakStreamChunk(item, toolNameMap));
+  // Kiro's EventStream executor already emits validated, complete tool names.
+  // Waiting for a possible longer alias would reorder them behind later text.
+  const restoreTools = targetFormat === FORMATS.KIRO
+    ? parsed => parsed ? [decloakOpenAIChunk(parsed, toolNameMap)] : []
+    : parsed => restoreOpenAIToolNameDeltas(parsed, toolNameMap, toolNameDeltas, declaredWireNames)
+      .map(item => decloakStreamChunk(item, toolNameMap));
   const flushTranslation = async (controller, truncated = false) => {
     for (const parsed of restoreTools(null)) {
       await controller.ready();
@@ -473,10 +590,27 @@ export function createSSEStream(options = {}) {
       emit(controller, formatClientSSE(buildAbortedOpenAITerminal(model)));
     } else {
       const info = failure || { error: { type: "stream_error", code: "stream_disconnected", message }, status: 502 };
-      emit(controller, formatClientSSE(responseErrorToClient(sourceFormat, info, state)));
+      const terminal = clientFailure(info);
+      // A Google RPC failure has already been classified and sanitized by
+      // responseErrorToClient. Treating the new client envelope as another
+      // upstream RPC would discard the verified policy code and usage.
+      if (info.googleRpc) {
+        normalizeResponseIdentity(terminal, responseModel, responseIdentity);
+        emit(controller, formatSSE(terminal, sourceFormat));
+      } else {
+        emit(controller, formatClientSSE(terminal));
+      }
       clientTerminalSeen = true;
     }
     await finish(controller);
+  };
+  const invalidEvent = (error, controller) => {
+    if (error?.code === "usage_acceptance_failed") throw error;
+    if (error?.code === "malformed_function_call" && (googleInput || isGoogleFormat(sourceFormat))) {
+      const failure = malformedGeminiCallFailure();
+      return fail(failure.error.message, controller, failure);
+    }
+    return fail(error instanceof RangeError ? "Upstream stream event exceeds limit" : "Invalid upstream stream event", controller);
   };
   let completionWork = null;
   const flushDeferred = controller => {
@@ -495,27 +629,19 @@ export function createSSEStream(options = {}) {
         const { parsed, eventName, trailer } = deferredNative;
         deferredNative = null;
         let terminalChunk = !passthrough && !parsed.type && eventName ? { ...parsed, type: eventName } : parsed;
-        if (isGoogleFormat(targetFormat)) {
-          // Merge trailer usage, or — when no trailer ever arrived — the last
-          // usageMetadata seen on an earlier chunk, so a bare terminal chunk
-          // does not drop usage for Gemini clients either
-          // (router-for-me/CLIProxyAPI#9094). Passthrough with a trailer is
-          // excluded: the trailer is emitted separately below.
-          const usageMetadata = trailer && !passthrough
-            ? (geminiUsageMetadata(trailer.parsed.response) || geminiUsageMetadata(trailer.parsed))
-            : !trailer ? lastGeminiUsageMetadata : null;
-          if (usageMetadata) {
-            terminalChunk = parsed.response ? { ...terminalChunk, response: { ...terminalChunk.response, usageMetadata } } : { ...terminalChunk, usageMetadata };
-          }
+        // Native clients can receive a separate usage trailer. Do not turn
+        // a bare final candidate into a second copy of that trailer.
+        if (googleInput && (!passthrough || !trailer || googleUsageOf(parsed))) {
+          terminalChunk = withGoogleUsage(terminalChunk, lastGeminiUsageMetadata);
         }
         await controller.ready();
         if (disposed || finished) return;
-        await translate(terminalChunk, controller, eventName);
+        for (const restored of restoreTools(terminalChunk)) await translate(restored, controller, eventName);
         if (!clientTerminalSeen) await flushTranslation(controller);
         if (passthrough && trailer) {
           await controller.ready();
           if (disposed || finished) return;
-          await translate(trailer.parsed, controller, trailer.eventName);
+          await translate(withGoogleUsage(trailer.parsed, lastGeminiUsageMetadata), controller, trailer.eventName);
         }
       } else await flushTranslation(controller);
       if (disposed || finished) return;
@@ -537,15 +663,10 @@ export function createSSEStream(options = {}) {
       for (const { item, eventName } of terminals) {
         const data = item.data || item;
         const actualUsage = usage || state?.usage;
-        if (actualUsage && responsesFormat(sourceFormat) && data.response) {
-          data.response.usage = { input_tokens: actualUsage.prompt_tokens ?? actualUsage.input_tokens ?? 0,
-            output_tokens: actualUsage.completion_tokens ?? actualUsage.output_tokens ?? 0,
-            total_tokens: (actualUsage.prompt_tokens ?? actualUsage.input_tokens ?? 0) + (actualUsage.completion_tokens ?? actualUsage.output_tokens ?? 0),
-            ...(actualUsage.prompt_tokens_details ? { input_tokens_details: actualUsage.prompt_tokens_details } : {}),
-            ...(actualUsage.completion_tokens_details ? { output_tokens_details: actualUsage.completion_tokens_details } : {}),
-            ...(actualUsage.cache_write_invalid ? { cache_write_invalid: true } : {}),
-            ...(actualUsage.usage_invalid ? { usage_invalid: true } : {}),
-          };
+        if (chatInputSeen && responsesFormat(sourceFormat) && data.response) {
+          const finalUsage = toResponsesUsage(actualUsage, true);
+          if (finalUsage) data.response.usage = finalUsage;
+          else delete data.response.usage;
         } else if (actualUsage && sourceFormat === FORMATS.CLAUDE && data.type === "message_delta") {
           // Messages exposes one trailer. A partial final Chat frame on its
           // own would erase counters from the preceding frame.
@@ -563,7 +684,7 @@ export function createSSEStream(options = {}) {
       }
       deferredClientTrailers.length = 0;
       await finish(controller);
-    })();
+    })().catch(error => invalidEvent(error, controller));
     return completionWork;
   };
   const armCompletion = controller => {
@@ -577,10 +698,9 @@ export function createSSEStream(options = {}) {
   };
   const handleEvent = async (event, controller, resolvedChunk = null, identityResolved = false) => {
     if (finished || disposed) return;
-    let parsed;
-    try { parsed = resolvedChunk || streamEventPayload(event, parseSSEEvent(event)); }
-    catch { await fail("Invalid upstream stream event", controller); return; }
-    if (event.data.trim() === "[DONE]") {
+    const data = event.data.trim();
+    if (!data && !resolvedChunk) return;
+    if (data === "[DONE]") {
       // Cancellation during a backpressured terminal flush must not inspect
       // bytes beyond this attempt's sentinel.
       eventIterator?.return();
@@ -610,7 +730,7 @@ export function createSSEStream(options = {}) {
             }] };
             for (const restored of restoreTools(terminal)) await translate(restored, controller);
           }
-          inputTerminalSeen = true;
+          inputTerminalSeen = allChatChoicesFinished();
         }
       }
       if (!inputTerminalSeen) {
@@ -619,39 +739,90 @@ export function createSSEStream(options = {}) {
       } else await flushDeferred(controller);
       return;
     }
+    let parsed = resolvedChunk || parseEvent(event);
+    if (!parsed) {
+      // A pending Responses completion owns its usage trailer. Do not
+      // translate a second terminal or leak a bare usage object before it.
+      captureUsage(responses.terminal);
+      if (responses.hasFinalUsage) await flushDeferred(controller);
+      return;
+    }
+    const batch = !resolvedChunk && googleBatch(parsed);
+    if (batch) {
+      // A later RPC failure in the same HTTP-200 record wins over any
+      // apparent finish. Preserve earlier deltas, not an early success.
+      const failure = googleBatchFailure(parsed, batch);
+      pendingGoogleBatch = { batch, failure };
+      try {
+        const record = { event: null, data: "" };
+        for (const part of batch) {
+          if (failure && (upstreamFailure(part) || isTerminalPayload(part, targetFormat))) break;
+          await controller.ready();
+          if (disposed || finished) return;
+          await handleEvent(record, controller, normalizeGeminiFrame(part));
+          if (disposed || finished) return;
+        }
+        if (failure) {
+          captureBatchUsage(batch, failure);
+          await fail(failure.error.message, controller, failure);
+        }
+      } finally { pendingGoogleBatch = null; }
+      return;
+    }
     normalizeChatDeltaFields(parsed);
     discardEmptyChatToolDeltas(parsed);
+    if (Array.isArray(parsed.choices) && !parsed.error && parsed.type !== "error") {
+      for (const choice of parsed.choices) {
+        const error = choice?.error || choice?.delta?.error;
+        if (error) {
+          captureUsage(parsed);
+          const failure = extractResponseError({ error, usage: parsed.usage }, provider);
+          await fail(failure.error.message, controller, failure);
+          return;
+        }
+        if (!choice || typeof choice !== "object" || Array.isArray(choice) ||
+            failedReasons.has(choice.native_finish_reason) || failedReasons.has(choice.finish_reason) ||
+            (choice.finish_reason != null && choice.finish_reason !== "" && (typeof choice.finish_reason !== "string" || !choice.finish_reason.trim()))) {
+          captureUsage(parsed);
+          await fail("Upstream stream failed", controller);
+          return;
+        }
+      }
+    }
     if (!identityResolved && Array.isArray(parsed.choices) && (chatToolIdentities.hasPending() || parsed.choices.some(choice => choice.delta?.tool_calls?.length)) &&
-      !extractResponseError(parsed) && !parsed.choices.some(choice => failedReasons.has(choice?.native_finish_reason || choice?.finish_reason))) {
+      !extractResponseError(parsed)) {
       // Record the real upstream finish before holding its ID-less tools. This
       // keeps the existing usage/late-ID grace without releasing a client stop.
       for (const choice of parsed.choices) if (choice.finish_reason) recordChatFinish(choice.index ?? 0);
-      if (firstTokenAt === null && hasSemanticContent(parsed, event.event || parsed.type)) firstTokenAt = lastChunkAt;
+      if (firstTokenAt === null && hasSemanticContent(parsed, event.event)) firstTokenAt = lastChunkAt;
       for (const chunk of chatToolIdentities.process(parsed)) await handleEvent(event, controller, chunk, true);
       return;
     }
-    const eventName = event.event || parsed.type || null;
+    const eventName = parsed.type || event.event || null;
     const accountingChunk = !parsed.type && event.event && targetFormat !== FORMATS.OPENAI ? { ...parsed, type: event.event } : parsed;
     // Translator state can mutate its usage. Keep that copy separate from accounting.
     if (captureUsage(accountingChunk) && state) {
       state.usage = mergeUsage(state.usage, extractUsage(accountingChunk));
     }
-    const failure = extractResponseError(parsed, provider) || unsupportedResponseMedia(targetFormat, sourceFormat, parsed);
+    const failure = upstreamFailure(parsed) || unsupportedResponseMedia(targetFormat, sourceFormat, parsed);
     if (failure) {
-      if (responsesFormat(sourceFormat) && responsesFormat(targetFormat)) {
+      if (responses && responsesFormat(sourceFormat) && (parsed.type === "response.failed" || parsed.type === "error")) {
         markFailed(failure.error.message, failure);
         await finalizeStream();
         if (disposed) return;
-        emit(controller, formatClientSSE(parsed, event.event));
+        emit(controller, formatClientSSE(parsed, eventName));
         clientTerminalSeen = true;
         await finish(controller);
       } else await fail(failure.error.message || "Upstream stream failed", controller, failure);
       return;
     }
-    if (parsed.choices?.some(choice => failedReasons.has(choice?.native_finish_reason || choice?.finish_reason))) { await fail("Upstream stream failed", controller); return; }
+    if (responses && parsed.choices?.length) {
+      await fail("Unexpected Chat payload in Responses stream", controller);
+      return;
+    }
     if (firstTokenAt === null && hasSemanticContent(accountingChunk, eventName)) firstTokenAt = lastChunkAt;
     accumulateContent(accountingChunk, eventName);
-    const chatInput = Array.isArray(parsed.choices);
+    const chatInput = !responses && Array.isArray(parsed.choices);
     chatInputSeen ||= chatInput;
     for (const choice of parsed.choices || []) {
       const index = choice.index ?? 0;
@@ -686,13 +857,14 @@ export function createSSEStream(options = {}) {
             for (const call of calls) collectChatTool(evidence.tools, call);
           }
         }
-        // A mislabeled stop is repairable only if *every* call in this
-        // choice is executable. Preserve the upstream deltas verbatim.
-        if (choice.finish_reason === OPENAI_FINISH.STOP && hasCompleteChatTools(evidence, sourceFormat)) {
+        // Only Chat and Messages need this repair. Responses uses the real
+        // stop to distinguish a final answer after a tool from a preamble.
+        if (chatToolDetails && choice.finish_reason === OPENAI_FINISH.STOP && hasCompleteChatTools(evidence, sourceFormat)) {
           choice.finish_reason = OPENAI_FINISH.TOOL_CALLS;
         }
       }
       if (choice.finish_reason) recordChatFinish(index);
+      else if (sourceFormat === FORMATS.OPENAI && !upstreamFinishedChoices.has(index)) (openChoices ??= new Set()).add(index);
     }
     const chatTrailer = chatInput && !parsed.choices.length && parsed.usage;
     if (chatTrailer && sourceFormat === FORMATS.OPENAI && hasHeldFinish()) {
@@ -704,27 +876,38 @@ export function createSSEStream(options = {}) {
         return;
       }
     }
-    const nativeTerminal = chatInput ? allChatChoicesFinished() : isTerminalPayload(parsed, targetFormat, eventName);
+    const nativeTerminal = chatInput ? allChatChoicesFinished()
+      : googleInput ? observeGeminiFinish(openGoogleCandidates, (parsed.response || parsed).candidates)
+        : isTerminalPayload(parsed, targetFormat, eventName);
+    if (googleInput && state) state.googleStreamPending = openGoogleCandidates.size > 0;
     if (chatInput || nativeTerminal) inputTerminalSeen = Boolean(nativeTerminal);
     if (chatInput && !nativeTerminal) completionDeadline = null;
-    const googleUsage = isGoogleFormat(targetFormat) && (geminiUsageMetadata(parsed.response) || geminiUsageMetadata(parsed));
-    if (nativeTerminal && !chatInput && ((responsesFormat(targetFormat) && !parsed.response?.usage) || (isGoogleFormat(targetFormat) && !googleUsage))) {
-      deferredNative = { parsed, eventName: event.event }; armCompletion(controller); return;
-    }
-    if (deferredNative && isGoogleFormat(targetFormat) && googleUsage && !(parsed.candidates || parsed.response?.candidates)?.length) {
-      deferredNative.trailer = { parsed, eventName: event.event };
-      await flushDeferred(controller);
+    const googleUsage = googleInput && googleUsageOf(parsed);
+    if (nativeTerminal && !chatInput && ((responses && !responses.hasFinalUsage) || (googleInput && !hasCompleteGeminiUsage(googleUsage)))) {
+      deferredNative = { parsed, eventName: event.event ? eventName : null, googleUsage };
+      armCompletion(controller);
       return;
     }
-    const translatorChunk = !passthrough && !parsed.type && event.event ? { ...parsed, type: event.event } : parsed;
+    if (deferredNative && googleInput && googleUsage && !(parsed.candidates || parsed.response?.candidates)?.length) {
+      deferredNative.trailer = { parsed, eventName: event.event };
+      deferredNative.googleUsage = mergeGeminiUsageMetadata(deferredNative.googleUsage, googleUsage);
+      if (hasCompleteGeminiUsage(deferredNative.googleUsage)) await flushDeferred(controller);
+      return;
+    }
+    if (googleUsage && nativeTerminal) parsed = withGoogleUsage(parsed, lastGeminiUsageMetadata);
+    const translatorChunk = targetFormat === FORMATS.CLAUDE ? accountingChunk
+      : !passthrough && !parsed.type && event.event ? { ...parsed, type: event.event } : parsed;
     for (const restored of restoreTools(translatorChunk)) {
       await controller.ready();
       if (disposed || finished) return;
-      await translate(restored, controller, passthrough ? event.event : null);
+      await translate(restored, controller, passthrough && event.event ? eventName : null);
     }
+    if (streamFailed && clientTerminalSeen) return finish(controller);
     if (deferredNative && (parsed.usage || parsed.response?.usage)) { await flushDeferred(controller); return; }
     if (nativeTerminal && !chatInput) {
+      if (deferredClientTerminals.size) return flushDeferred(controller);
       if (!clientTerminalSeen) await flushTranslation(controller);
+      if (!clientTerminalSeen) return fail("Upstream stream closed without a finish reason", controller);
       await finish(controller);
     } else if (inputTerminalSeen) {
       // Partial reports (including a charge or just one counter) can precede
@@ -754,7 +937,11 @@ export function createSSEStream(options = {}) {
   const sseStream = createEventTransform({
     async transform(chunk, controller) {
       if (finished || disposed) return;
+      if (completionWork) return completionWork;
       lastChunkAt = Date.now();
+      // Synchronously readable heartbeat traffic must not clear the timer
+      // forever once the bounded usage-trailer window has already elapsed.
+      if (inputTerminalSeen && completionDeadline !== null && lastChunkAt >= completionDeadline) return flushDeferred(controller);
       ttftAt ??= lastChunkAt;
       reqLogger?.appendProviderChunk?.(chunk);
       processing = true;
@@ -770,8 +957,7 @@ export function createSSEStream(options = {}) {
           if (finished || disposed) break;
         }
       } catch (error) {
-        if (error?.code === "usage_acceptance_failed") throw error;
-        await fail(error instanceof RangeError ? "Upstream stream event exceeds limit" : "Invalid upstream stream event", controller);
+        await invalidEvent(error, controller);
       } finally {
         eventIterator = null;
         pendingEvent = null;
@@ -781,6 +967,7 @@ export function createSSEStream(options = {}) {
     },
     async flush(controller) {
       if (finished || disposed) return;
+      if (completionWork) return completionWork;
       processing = true;
       atEOFTail = true;
       clearCompletionTimer();
@@ -794,6 +981,8 @@ export function createSSEStream(options = {}) {
         if (finished || disposed) return;
         if (!inputTerminalSeen) { await flushTranslation(controller, true); await fail("Upstream stream closed without a terminal event", controller); }
         else await flushDeferred(controller);
+      } catch (error) {
+        await invalidEvent(error, controller);
       } finally { processing = false; }
     },
     cancel: dispose,
@@ -812,7 +1001,7 @@ export function createSSEStream(options = {}) {
     finalizeStream();
     clientTerminalSeen = true;
     const item = sourceFormat === FORMATS.OPENAI ? buildAbortedOpenAITerminal(model)
-      : responseErrorToClient(sourceFormat, { error: { type: "stream_error", code: "stream_disconnected", message: message || "stream closed before response.completed" } }, state);
+      : clientFailure({ error: { type: "stream_error", code: "stream_disconnected", message: message || "stream closed before response.completed" } });
     const needsDone = sourceFormat === FORMATS.OPENAI || responsesFormat(sourceFormat);
     streamDoneSent = needsDone;
     return deliver(sharedEncoder.encode(formatClientSSE(item) + (needsDone ? SSE_DONE : "")));
@@ -820,9 +1009,10 @@ export function createSSEStream(options = {}) {
   return sseStream;
 }
 
-export function createSSETransformStreamWithLogger(targetFormat, sourceFormat, provider = null, reqLogger = null, toolNameMap = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, customToolNames = null, responseModel = null, wireToolNames = null) {
+export function createSSETransformStreamWithLogger(targetFormat, sourceFormat, provider = null, reqLogger = null, toolNameMap = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, customToolNames = null, responseModel = null, wireToolNames = null, ndjson = false) {
   return createSSEStream({
     mode: STREAM_MODE.TRANSLATE,
+    ndjson,
     targetFormat,
     sourceFormat,
     provider,
@@ -839,10 +1029,12 @@ export function createSSETransformStreamWithLogger(targetFormat, sourceFormat, p
   });
 }
 
-export function createPassthroughStreamWithLogger(provider = null, reqLogger = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, toolNameMap = null, format = FORMATS.OPENAI, wireToolNames = null, responseModel = null, privateUsageTrailer = false) {
+export function createPassthroughStreamWithLogger(provider = null, reqLogger = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, toolNameMap = null, format = FORMATS.OPENAI, wireToolNames = null, responseModel = null, privateUsageTrailer = false, forwardedChoices = null, ndjson = false) {
   return createSSEStream({
     mode: STREAM_MODE.PASSTHROUGH,
+    ndjson,
     privateUsageTrailer,
+    forwardedChoices,
     sourceFormat: format,
     targetFormat: format,
     toolNameMap,

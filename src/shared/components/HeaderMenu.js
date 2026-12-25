@@ -5,6 +5,7 @@ import PropTypes from "prop-types";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { Ellipsis, LogOut, Moon, Power, Sun } from "lucide-react";
 import { useTheme } from "@/shared/hooks/useTheme";
+import { useGatewayShutdown } from "@/shared/hooks/useGatewayShutdown.js";
 import { ConfirmModal } from "./Modal";
 
 function MenuItem({ icon: Icon, label, description, onClick, danger }) {
@@ -19,7 +20,7 @@ function MenuItem({ icon: Icon, label, description, onClick, danger }) {
 export default function HeaderMenu({ onLogout }) {
   const [isOpen, setIsOpen] = useState(false);
   const [shutdownOpen, setShutdownOpen] = useState(false);
-  const [isShuttingDown, setIsShuttingDown] = useState(false);
+  const shutdown = useGatewayShutdown();
   const { toggleTheme, isDark } = useTheme();
   const reduceMotion = useReducedMotion();
   const menuRef = useRef(null);
@@ -27,17 +28,6 @@ export default function HeaderMenu({ onLogout }) {
   const panelRef = useRef(null);
   const focusEdge = useRef("first");
   const menuId = useId();
-
-  const handleShutdown = async () => {
-    setIsShuttingDown(true);
-    try {
-      await fetch("/api/version/shutdown", { method: "POST" });
-    } catch {
-      // A successful shutdown can close the connection before its response.
-    }
-    setIsShuttingDown(false);
-    setShutdownOpen(false);
-  };
 
   useEffect(() => {
     if (!isOpen) return;
@@ -83,12 +73,24 @@ export default function HeaderMenu({ onLogout }) {
               <MenuItem icon={isDark ? Sun : Moon} label="Appearance" description={`Switch to ${isDark ? "light" : "dark"} mode`} onClick={() => { toggleTheme(); close(); }} />
               <div role="separator" className="mx-3 my-2 border-t border-border-subtle" />
               <MenuItem icon={LogOut} label="Sign out" description="End this dashboard session" onClick={() => { close(); onLogout(); }} />
-              <MenuItem icon={Power} label="Shut down gateway" description="Stop this local server" danger onClick={() => { close(); setShutdownOpen(true); }} />
+              <MenuItem icon={Power} label="Shut down gateway" description="Stop this local server" danger onClick={() => { close(); shutdown.reset(); setShutdownOpen(true); }} />
             </motion.div>
           )}
         </AnimatePresence>
       </div>
-      <ConfirmModal isOpen={shutdownOpen} onClose={() => setShutdownOpen(false)} onConfirm={handleShutdown} title="Shut down gateway?" message="Active requests may be interrupted. You can start the gateway again from your terminal." confirmText="Shut down" cancelText="Cancel" variant="danger" loading={isShuttingDown} />
+      <ConfirmModal
+        isOpen={shutdownOpen}
+        onClose={() => setShutdownOpen(false)}
+        onConfirm={async () => { if (await shutdown.request()) setShutdownOpen(false); }}
+        title="Shut down gateway?"
+        message={<>Active requests may be interrupted. You can start the gateway again from your terminal.
+          {shutdown.error && <span className="mt-2 block text-red-500" role="alert">{shutdown.error}</span>}
+        </>}
+        confirmText="Shut down"
+        cancelText="Cancel"
+        variant="danger"
+        loading={shutdown.pending}
+      />
     </>
   );
 }

@@ -1,20 +1,13 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState } from "react";
 import { Card, Button, ManualConfigModal, ComboFormModal, McpMarketplaceModal, ModelSelectModal } from "@/shared/components";
 import Image from "next/image";
 import BaseUrlSelect from "./BaseUrlSelect";
-import { rememberEndpoint } from "./cliEndpointPresets";
+import { useLocalClientSettings } from "./useLocalClientSettings.js";
 import ApiKeySelect from "./ApiKeySelect";
 
 const ENDPOINT = "/api/cli-tools/cowork-settings";
-
-const stripV1 = (url) => (url || "").replace(/\/v1\/?$/, "");
-const ensureV1 = (url) => {
-  const trimmed = (url || "").replace(/\/+$/, "");
-  if (!trimmed) return "";
-  return /\/v1$/.test(trimmed) ? trimmed : `${trimmed}/v1`;
-};
 
 export default function CoworkToolCard({
   tool,
@@ -32,185 +25,46 @@ export default function CoworkToolCard({
   tailscaleUrl,
   initialStatus,
 }) {
-  const [status, setStatus] = useState(initialStatus || null);
-  const [checking, setChecking] = useState(false);
-  const [applying, setApplying] = useState(false);
-  const [restoring, setRestoring] = useState(false);
-  const [message, setMessage] = useState(null);
-  const [selectedApiKey, setSelectedApiKey] = useState("");
+  const {
+    status, checking, checkStatus, modelAliases, applying, restoring, message, setMessage,
+    applySettings, resetSettings, currentBaseUrl, effectiveBaseUrl, changeEndpoint, selectedApiKey, selectApiKey,
+  } = useLocalClientSettings({
+    endpoint: ENDPOINT, isExpanded, initialStatus, baseUrl, tunnelPublicUrl, tailscaleUrl, cloudUrl,
+    getCurrentUrl: data => data?.cowork?.baseUrl,
+  });
   const [selectedModels, setSelectedModels] = useState([]);
+  const [modelInput, setModelInput] = useState("");
   const [showManualConfigModal, setShowManualConfigModal] = useState(false);
-  const [customBaseUrl, setCustomBaseUrl] = useState("");
   const [plugins, setPlugins] = useState([]);
   const [localPlugins, setLocalPlugins] = useState([]);
   const [customPlugins, setCustomPlugins] = useState([]);
-  const [modelAliases, setModelAliases] = useState({});
   const [comboModalOpen, setComboModalOpen] = useState(false);
   const [modelSelectOpen, setModelSelectOpen] = useState(false);
   const [marketplaceOpen, setMarketplaceOpen] = useState(false);
   const [addMcpOpen, setAddMcpOpen] = useState(false);
   const [addMcpForm, setAddMcpForm] = useState({ name: "", url: "" });
 
-  const checkStatus = async () => {
-    setChecking(true);
-    try {
-      const res = await fetch(ENDPOINT);
-      const data = await res.json();
-      setStatus(data);
-    } catch (error) {
-      setStatus({ installed: false, error: error.message });
-    } finally {
-      setChecking(false);
-    }
-  };
-
-  useEffect(() => {
-    let cancelled = false;
-    if (apiKeys?.length > 0 && !selectedApiKey) {
-      const nextApiKey = apiKeys[0].key;
-      (async () => {
-        if (!cancelled) setSelectedApiKey(nextApiKey);
-      })();
-    }
-    return () => { cancelled = true; };
-  }, [apiKeys, selectedApiKey]);
-
-  useEffect(() => {
-    let cancelled = false;
-    if (initialStatus) {
-      const nextStatus = initialStatus;
-      (async () => {
-        if (!cancelled) setStatus(nextStatus);
-      })();
-    }
-    return () => { cancelled = true; };
-  }, [initialStatus]);
-
-  useEffect(() => {
-    if (!isExpanded) return;
-    let cancelled = false;
-    if (!status) {
-      (async () => {
-        setChecking(true);
-        try {
-          const res = await fetch(ENDPOINT);
-          const data = await res.json();
-          if (!cancelled) setStatus(data);
-        } catch (error) {
-          if (!cancelled) setStatus({ installed: false, error: error.message });
-        } finally {
-          if (!cancelled) setChecking(false);
-        }
-      })();
-    }
-    return () => { cancelled = true; };
-  }, [isExpanded, status]);
-
-  useEffect(() => {
-    if (!isExpanded) return;
-    fetch("/api/models/alias")
-      .then((r) => r.ok ? r.json() : null)
-      .then((data) => {
-        if (data) setModelAliases(data.aliases || {});
-      })
-      .catch(() => {});
-  }, [isExpanded]);
-
-  useEffect(() => {
-    let cancelled = false;
-    if (status?.cowork?.models?.length) {
-      const nextModels = status.cowork.models;
-      (async () => {
-        if (!cancelled) setSelectedModels(nextModels);
-      })();
-    }
-    if (status?.cowork?.baseUrl && !customBaseUrl) {
-      const nextBaseUrl = stripV1(status.cowork.baseUrl);
-      (async () => {
-        if (!cancelled) setCustomBaseUrl(nextBaseUrl);
-      })();
-    }
-    // Initialize plugins: from current config, fallback to defaultPlugins
-    if (Array.isArray(status?.cowork?.plugins) && status.cowork.plugins.length > 0) {
-      const nextPlugins = status.cowork.plugins;
-      (async () => {
-        if (!cancelled) setPlugins(nextPlugins);
-      })();
-    } else if (plugins.length === 0 && Array.isArray(status?.defaultPlugins)) {
-      const nextPlugins = status.defaultPlugins;
-      (async () => {
-        if (!cancelled) setPlugins(nextPlugins);
-      })();
-    }
-    if (Array.isArray(status?.cowork?.localPlugins)) {
-      const nextLocalPlugins = status.cowork.localPlugins;
-      (async () => {
-        if (!cancelled) setLocalPlugins(nextLocalPlugins);
-      })();
-    }
-    if (Array.isArray(status?.cowork?.customPlugins) && status.cowork.customPlugins.length > 0) {
-      const nextCustomPlugins = status.cowork.customPlugins;
-      (async () => {
-        if (!cancelled) setCustomPlugins(nextCustomPlugins);
-      })();
-    }
-    return () => { cancelled = true; };
-  }, [status, customBaseUrl, plugins.length]);
-
-  const getEffectiveBaseUrl = () => ensureV1(customBaseUrl);
-
-  const currentBaseUrl = status?.cowork?.baseUrl || "";
-
-  const getConfigStatus = () => {
-    if (!status?.installed) return null;
-    const url = status?.cowork?.baseUrl;
-    if (!url) return "not_configured";
-    return status.hasKitsuneRouter ? "configured" : "other";
-  };
-
-  const configStatus = getConfigStatus();
-
-  const handleApply = async () => {
-    setMessage(null);
-    const effectiveUrl = getEffectiveBaseUrl();
-
-    if (selectedModels.length === 0) {
-      setMessage({ type: "error", text: "Please select at least one model" });
-      return;
-    }
-
-    setApplying(true);
-    try {
-      const keyToUse = selectedApiKey?.trim()
-        || (apiKeys?.length > 0 ? apiKeys[0].key : null)
-        || (!cloudEnabled ? "sk_kitsunerouter" : null);
-
-      const res = await fetch(ENDPOINT, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          baseUrl: effectiveUrl,
-          apiKey: keyToUse,
-          models: selectedModels,
-          plugins,
-          localPlugins,
-          customPlugins,
-        }),
-      });
-      const data = await res.json();
-      if (res.ok) {
-        // Remember the endpoint so it stays selectable next time
-        rememberEndpoint(getEffectiveBaseUrl(), { tunnelPublicUrl, tailscaleUrl });
-        setMessage({ type: "success", text: "Settings applied. Quit & reopen Claude Desktop to load." });
-        checkStatus();
-      } else {
-        setMessage({ type: "error", text: data.error || "Failed to apply settings" });
-      }
-    } catch (error) {
-      setMessage({ type: "error", text: error.message });
-    } finally {
-      setApplying(false);
-    }
+  const [loadedStatus, setLoadedStatus] = useState(null);
+  if (status?.installed && status !== loadedStatus) {
+    setLoadedStatus(status);
+    setSelectedModels(status.cowork?.models || []);
+    setPlugins(status.cowork?.plugins || []);
+    setLocalPlugins(status.cowork?.localPlugins || []);
+    setCustomPlugins(status.cowork?.customPlugins || []);
+  }
+  const configStatus = !status?.installed ? null
+    : status.cowork?.provider === "other" ? "other"
+      : !currentBaseUrl || !status.hasSavedCredential ? "not_configured"
+        : status.hasKitsuneRouter ? "configured" : "other";
+  const keepKey = Boolean(!selectedApiKey && status?.hasSavedCredential && currentBaseUrl === effectiveBaseUrl);
+  const handleApply = () => {
+    const selected = new Set([...plugins.map(p => p.name), ...localPlugins, ...customPlugins.map(p => p.name)]);
+    const saved = status.cowork || {};
+    const original = [...(saved.plugins || []).map(p => p.name), ...(saved.localPlugins || []), ...(saved.customPlugins || []).map(p => p.name)];
+    return applySettings({
+      models: selectedModels, plugins, localPlugins, customPlugins, preserveCredential: keepKey,
+      removedPlugins: original.filter(name => !selected.has(name)),
+    });
   };
 
   const handleCreateCombo = async ({ name, models }) => {
@@ -230,8 +84,8 @@ export default function CoworkToolCard({
       }
       setComboModalOpen(false);
       setMessage({ type: "success", text: `Combo "${name}" created and added.` });
-    } catch (error) {
-      setMessage({ type: "error", text: error.message });
+    } catch {
+      setMessage({ type: "error", text: "Could not confirm combo creation." });
     }
   };
 
@@ -246,27 +100,9 @@ export default function CoworkToolCard({
     setSelectedModels((prev) => prev.filter((item) => item !== value));
   };
 
-  const handleReset = async () => {
-    setRestoring(true);
-    setMessage(null);
-    try {
-      const res = await fetch(ENDPOINT, { method: "DELETE" });
-      const data = await res.json();
-      if (res.ok) {
-        setMessage({ type: "success", text: "Settings reset successfully" });
-        setSelectedModels([]);
-        setPlugins(status?.defaultPlugins || []);
-        setLocalPlugins([]);
-        setCustomPlugins([]);
-        checkStatus();
-      } else {
-        setMessage({ type: "error", text: data.error || "Failed to reset" });
-      }
-    } catch (error) {
-      setMessage({ type: "error", text: error.message });
-    } finally {
-      setRestoring(false);
-    }
+  const addTypedModel = () => {
+    handleAddModel(modelInput.trim());
+    setModelInput("");
   };
 
   const addPlugin = (p) => {
@@ -279,15 +115,11 @@ export default function CoworkToolCard({
   };
 
   const getManualConfigs = () => {
-    const keyToUse = (selectedApiKey && selectedApiKey.trim())
-      ? selectedApiKey
-      : (!cloudEnabled ? "sk_kitsunerouter" : "<API_KEY_FROM_DASHBOARD>");
-
     const modelsToShow = selectedModels.length > 0 ? selectedModels : ["provider/model-id"];
     const cfg = {
       inferenceProvider: "gateway",
-      inferenceGatewayBaseUrl: getEffectiveBaseUrl() || "https://your-public-host/v1",
-      inferenceGatewayApiKey: keyToUse,
+      inferenceGatewayBaseUrl: effectiveBaseUrl || "",
+      inferenceGatewayApiKey: "",
       inferenceModels: modelsToShow.map((name) => ({ name })),
     };
 
@@ -326,7 +158,13 @@ export default function CoworkToolCard({
             </div>
           )}
 
-          {!checking && status && !status.installed && (
+          {status?.error && (
+            <div role="alert" className="flex items-center gap-2 text-sm text-red-600">
+              <span>{status.error}</span>
+              <Button variant="outline" size="sm" onClick={checkStatus}>Retry</Button>
+            </div>
+          )}
+          {!checking && status?.installed === false && !status.error && (
             <div className="flex flex-col gap-3 p-4 bg-yellow-500/10 border border-yellow-500/30 rounded-lg">
               <div className="flex items-start gap-3">
                 <span className="material-symbols-outlined text-yellow-500">warning</span>
@@ -346,13 +184,13 @@ export default function CoworkToolCard({
 
           {!checking && status?.installed && (
             <>
-              <div className="flex flex-col gap-2">
+              <fieldset disabled={applying || restoring} className="flex min-w-0 flex-col gap-2">
                 <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-[8rem_auto_1fr] sm:items-center sm:gap-2">
                   <span className="text-xs font-semibold text-text-main sm:text-right sm:text-sm">Select Endpoint</span>
                   <span className="material-symbols-outlined hidden text-text-muted text-[14px] sm:inline">arrow_forward</span>
                   <BaseUrlSelect
-                    value={getEffectiveBaseUrl()}
-                    onChange={(url) => setCustomBaseUrl(stripV1(url))}
+                    value={effectiveBaseUrl || ""}
+                    onChange={changeEndpoint}
                     tunnelEnabled={tunnelEnabled}
                     tunnelPublicUrl={tunnelPublicUrl}
                     tailscaleEnabled={tailscaleEnabled}
@@ -376,7 +214,8 @@ export default function CoworkToolCard({
                 <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-[8rem_auto_1fr_auto] sm:items-center sm:gap-2">
                   <span className="text-xs font-semibold text-text-main sm:text-right sm:text-sm">API Key</span>
                   <span className="material-symbols-outlined hidden text-text-muted text-[14px] sm:inline">arrow_forward</span>
-                  <ApiKeySelect value={selectedApiKey} onChange={setSelectedApiKey} apiKeys={apiKeys} cloudEnabled={cloudEnabled} />
+                  <ApiKeySelect key={effectiveBaseUrl} autoSelectFirst={false} value={selectedApiKey} onChange={selectApiKey} apiKeys={apiKeys} />
+                  {keepKey && <span className="text-xs text-text-muted">Leave blank to keep the key for this gateway.</span>}
                 </div>
 
                 <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-[8rem_auto_1fr] sm:items-center sm:gap-2">
@@ -398,6 +237,19 @@ export default function CoworkToolCard({
                       )}
                     </div>
                     <button onClick={() => setComboModalOpen(true)} disabled={!hasActiveProviders} className={`shrink-0 px-2 py-1.5 rounded border text-xs whitespace-nowrap transition-colors ${hasActiveProviders ? "bg-primary/10 border-primary/40 text-primary hover:bg-primary/20 cursor-pointer" : "opacity-50 cursor-not-allowed border-border"}`}>+ Combo</button>
+                  </div>
+                  <div className="flex min-w-0 gap-2 sm:col-start-3">
+                    <input
+                      type="text"
+                      aria-label="Cowork model"
+                      placeholder="provider/model-id"
+                      className="min-w-0 flex-1 rounded border border-border bg-surface px-2 py-1.5 text-xs"
+                      value={modelInput}
+                      onChange={event => setModelInput(event.target.value)}
+                      onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); addTypedModel(); } }}
+                    />
+                    <Button size="sm" variant="outline" disabled={!modelInput.trim()} onClick={addTypedModel}>Add</Button>
+                    <Button size="sm" variant="outline" disabled={!hasActiveProviders} onClick={() => setModelSelectOpen(true)}>Select</Button>
                   </div>
                 </div>
 
@@ -428,7 +280,7 @@ export default function CoworkToolCard({
                       <div key={p.name} className="flex items-center gap-2 px-2 py-1 bg-surface rounded border border-border">
                         <span className="text-xs font-medium min-w-0 truncate flex-shrink-0">{p.name}</span>
                         <span className="text-[8px] px-1 py-0.5 rounded bg-blue-500/10 text-blue-500 shrink-0">custom</span>
-                        <span className="flex-1 text-[9px] text-text-muted truncate">{p.url}</span>
+                        <span className="flex-1 text-[9px] text-text-muted truncate">{p.saved ? "Saved on this device" : "New endpoint"}</span>
                         <button onClick={() => setCustomPlugins(customPlugins.filter((x) => x.name !== p.name))} className="shrink-0 hover:text-red-500 ml-auto">
                           <span className="material-symbols-outlined text-[12px]">close</span>
                         </button>
@@ -536,20 +388,20 @@ export default function CoworkToolCard({
                     </div>
                   </div>
                 )}
-              </div>
+              </fieldset>
 
               {message && (
-                <div className={`flex items-center gap-2 px-2 py-1.5 rounded text-xs ${message.type === "success" ? "bg-green-500/10 text-green-600" : "bg-red-500/10 text-red-600"}`}>
+                <div role={message.type === "success" ? "status" : "alert"} className={`flex items-center gap-2 px-2 py-1.5 rounded text-xs ${message.type === "success" ? "bg-green-500/10 text-green-600" : "bg-red-500/10 text-red-600"}`}>
                   <span className="material-symbols-outlined text-[14px]">{message.type === "success" ? "check_circle" : "error"}</span>
                   <span>{message.text}</span>
                 </div>
               )}
 
               <div className="flex flex-col sm:flex-row sm:items-center gap-2">
-                <Button variant="primary" size="sm" onClick={handleApply} disabled={selectedModels.length === 0} loading={applying} className="w-full sm:w-auto">
+                <Button variant="primary" size="sm" onClick={handleApply} disabled={restoring || selectedModels.length === 0} loading={applying} className="w-full sm:w-auto">
                   <span className="material-symbols-outlined text-[14px] mr-1">save</span>Apply
                 </Button>
-                <Button variant="outline" size="sm" onClick={handleReset} disabled={!status.hasKitsuneRouter} loading={restoring} className="w-full sm:w-auto">
+                <Button variant="outline" size="sm" onClick={() => resetSettings()} disabled={applying || !status.hasKitsuneRouter} loading={restoring} className="w-full sm:w-auto">
                   <span className="material-symbols-outlined text-[14px] mr-1">restore</span>Reset
                 </Button>
                 <Button variant="ghost" size="sm" onClick={() => setShowManualConfigModal(true)} className="w-full sm:w-auto">
@@ -564,8 +416,8 @@ export default function CoworkToolCard({
       <ManualConfigModal
         isOpen={showManualConfigModal}
         onClose={() => setShowManualConfigModal(false)}
-        title="Claude Cowork - Manual Configuration"
-        configs={getManualConfigs()}
+        title="Claude Cowork — fill in inferenceGatewayApiKey locally"
+        configs={showManualConfigModal ? getManualConfigs() : []}
       />
 
       {comboModalOpen && (

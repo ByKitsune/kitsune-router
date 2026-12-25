@@ -66,6 +66,8 @@ rl.on("line", (line) => {
 let directory;
 beforeEach(() => {
   directory = fs.mkdtempSync(path.join(os.tmpdir(), "kitsunerouter-acp-test-"));
+  vi.stubEnv("KITSUNE_ROUTER_DEVIN_WORKSPACE", directory);
+  vi.stubEnv("CLI_DEVIN_BIN", process.execPath);
   state.script = path.join(directory, "strict-agent.mjs");
   fs.writeFileSync(state.script, AGENT);
   state.mode = "reply";
@@ -78,6 +80,7 @@ afterEach(async () => {
     await closed;
   }
   fs.rmSync(directory, { recursive: true, force: true });
+  vi.unstubAllEnvs();
 });
 
 async function execute(signal) {
@@ -138,11 +141,9 @@ describe("Devin ACP initialization with a real strict peer", () => {
       text += decoder.decode(value, { stream: true });
     }
     expect(text).toContain("Waiting for cancellation");
-    abortController.abort();
-    while (true) {
-      const { done } = await reader.read();
-      if (done) break;
-    }
+    const reason = new Error("caller cancelled the active prompt");
+    abortController.abort(reason);
+    await expect(reader.read()).rejects.toBe(reason);
     await expectExited();
   });
 });

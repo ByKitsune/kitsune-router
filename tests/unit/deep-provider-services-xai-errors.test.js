@@ -52,10 +52,36 @@ describe("xAI refresh errors retain authoritative OAuth classification", () => {
     expect(await refreshTokenByProvider("xai", { refreshToken: "synthetic-refresh" }, log())).toBeNull();
   });
 
-  it.each(["invalid_grant", "invalid_request"])("retains explicit HTTP400 %s as an unrecoverable grant response", async code => {
-    await errorServer(400, { error: code });
+  it("distinguishes a rejected grant from a malformed request", async () => {
     const { refreshTokenByProvider } = await import("../../open-sse/services/tokenRefresh.js");
-    expect(await refreshTokenByProvider("xai", { refreshToken: "synthetic-refresh" }, log())).toEqual({ error: "invalid_grant" });
+    await errorServer(400, { error: "invalid_request" });
+    expect(await refreshTokenByProvider("xai", { refreshToken: "malformed-request" }, log())).toBeNull();
+    await errorServer(400, { error: "invalid_grant" });
+    expect(await refreshTokenByProvider("xai", { refreshToken: "rejected-proof" }, log())).toEqual({
+      error: "unrecoverable_refresh_error", code: "invalid_grant", providerAccessFailure: "credential_reauthentication",
+    });
+  });
+
+  it("does not retire an xAI proof from a transport exception carrying lookalike OAuth fields", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => { throw Object.assign(new Error("transport unavailable"), {
+      status: 400, oauthErrorCode: "invalid_grant",
+    }); }));
+    const { refreshTokenByProvider } = await import("../../open-sse/services/tokenRefresh.js");
+    expect(await refreshTokenByProvider("xai", { refreshToken: "transport-failure" }, log())).toBeNull();
+  });
+
+  it("does not acquire or retire a proof from a partial OAuth representation", async () => {
+    route.origin = await listen(async (req, res) => {
+      for await (const _chunk of req) { /* Synthetic proofs only. */ }
+      if (req.url === "/discovery") { res.writeHead(404); res.end(); return; }
+      res.writeHead(400, { "content-type": "application/json", "content-range": "bytes 0-24/100" });
+      res.end(JSON.stringify({ error: "invalid_grant" }));
+    });
+    const { refreshTokenByProvider } = await import("../../open-sse/services/tokenRefresh.js");
+    expect(await refreshTokenByProvider("xai", { refreshToken: "incomplete-grant" }, log())).toBeNull();
+    const { readXaiTokenResponse } = await import("../../src/lib/oauth/xaiEndpoints.js");
+    await expect(readXaiTokenResponse(Response.json({ access_token: "untrusted" }, { status: 206 }), new AbortController().signal))
+      .rejects.toThrow("Invalid xAI token endpoint response");
   });
 
   it("never exposes an echoed refresh proof in the service error message", async () => {

@@ -20,6 +20,14 @@ function getToastStyle(type) {
   return { border: "border-primary", icon: "info", color: "text-primary" };
 }
 
+// A route change or desktop resize can leave the native return target hidden
+// or on the previous page. Ordinary dismissal still returns to the opener.
+function closeDrawerToContent(dialog) {
+  if (!dialog?.open) return;
+  dialog.close();
+  document.getElementById("dashboard-content")?.focus({ preventScroll: true });
+}
+
 export default function DashboardLayout({ children }) {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [pageSearchOpen, setPageSearchOpen] = useState(false);
@@ -67,6 +75,7 @@ export default function DashboardLayout({ children }) {
   useEffect(() => {
     if (previousPathname.current !== pathname) {
       previousPathname.current = pathname;
+      closeDrawerToContent(drawer.current);
       setSidebarOpen(false);
       setPageSearchOpen(false);
     }
@@ -86,14 +95,18 @@ export default function DashboardLayout({ children }) {
 
   useEffect(() => {
     const desktop = window.matchMedia("(min-width: 1024px)");
-    const closeOnDesktop = (event) => { if (event.matches) setSidebarOpen(false); };
+    const closeOnDesktop = (event) => {
+      if (!event.matches) return;
+      closeDrawerToContent(drawer.current);
+      setSidebarOpen(false);
+    };
     desktop.addEventListener("change", closeOnDesktop);
     return () => desktop.removeEventListener("change", closeOnDesktop);
   }, []);
 
   return (
     <MotionConfig reducedMotion="user">
-    <div className="dashboard-shell flex h-dvh min-h-0 w-full overflow-hidden bg-bg text-text-main">
+    <div className="dashboard-shell flex h-dvh min-h-0 w-full overflow-clip bg-bg text-text-main">
       <a href="#dashboard-content" className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-[90] focus:bg-surface focus:px-5 focus:py-3 focus:font-semibold">Skip to content</a>
       <div aria-label="Notifications" className="pointer-events-none fixed right-3 top-3 z-[80] flex w-[min(calc(100vw-24px),380px)] flex-col gap-3 sm:right-5 sm:top-5">
         <AnimatePresence initial={false}>
@@ -126,8 +139,8 @@ export default function DashboardLayout({ children }) {
         ref={drawer}
         id={drawerId}
         aria-label="Dashboard navigation"
-        className="dashboard-navigation-drawer m-0 h-dvh max-h-none overflow-hidden overscroll-contain border-0 border-r border-border-subtle bg-sidebar p-0 text-text-main shadow-elevated backdrop:bg-black/35 backdrop:overflow-hidden backdrop:overscroll-contain"
-        onClose={() => setSidebarOpen(false)}
+        className="dashboard-navigation-drawer m-0 h-dvh max-h-none overflow-clip overscroll-contain border-0 border-r border-border-subtle bg-sidebar p-0 text-text-main shadow-elevated backdrop:bg-black/35 backdrop:overflow-hidden backdrop:overscroll-contain"
+        onClose={event => { if (!event.currentTarget.open) setSidebarOpen(false); }}
         onKeyDown={event => {
           if (event.key !== "Tab" || event.target.closest("dialog") !== event.currentTarget) return;
           const controls = Array.from(event.currentTarget.querySelectorAll("a[href], button, input, select, textarea, [tabindex]"))
@@ -146,9 +159,9 @@ export default function DashboardLayout({ children }) {
         {sidebarOpen && <motion.div initial={{ x: reduceMotion ? 0 : -16, opacity: 0 }} animate={{ x: 0, opacity: 1 }} transition={{ duration: reduceMotion ? 0 : 0.18, ease: [0.22, 1, 0.36, 1] }} className="h-full"><Sidebar onClose={() => setSidebarOpen(false)} onOpenSearch={openPageSearch} enableTranslator={enableTranslator} /></motion.div>}
       </dialog>
 
-      <div className="dashboard-stage relative flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+      <div className="dashboard-stage relative flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-clip">
           <Header onMenuClick={() => setSidebarOpen(true)} menuControls={drawerId} menuExpanded={sidebarOpen} onOpenSearch={openPageSearch} sidebarCollapsed={sidebarCollapsed} onToggleSidebar={() => setSidebarCollapsed(!sidebarCollapsed)} />
-          <main id="dashboard-content" tabIndex={-1} className={`dashboard-main min-h-0 min-w-0 flex-1 overscroll-contain custom-scrollbar ${isChat ? "flex flex-col overflow-hidden" : "overflow-y-auto overflow-x-hidden p-4 sm:p-6 xl:p-8"}`}>
+          <main id="dashboard-content" tabIndex={-1} className={`dashboard-main min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain bg-bg custom-scrollbar ${isChat ? "flex flex-col" : "p-4 sm:p-6 xl:p-8"}`}>
             <DashboardPageTransition pathname={pathname} isChat={isChat}>{children}</DashboardPageTransition>
           </main>
           <MobileNavigation pathname={pathname} menuOpen={sidebarOpen} menuControls={drawerId} onOpenMenu={() => setSidebarOpen(true)} />

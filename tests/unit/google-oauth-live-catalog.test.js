@@ -78,12 +78,35 @@ describe("Google OAuth account catalogs use their own metadata transport", () =>
     ]);
   });
 
+  it("keeps explicit account denials out of metadata without treating an incomplete result as an empty catalog", async () => {
+    const selected = connection({ provider: "antigravity" });
+    proxyAwareFetch.mockResolvedValueOnce(json({ models: {
+      hidden: { disabled: true }, excluded: { isDisabled: true }, notEnabled: { enabled: false },
+      notAvailable: { available: false }, denied: { isEnabled: false }, blocked: { isAvailable: false },
+    } }));
+    expect(await resolveGoogleOAuthModels("antigravity", selected)).toEqual({ complete: true, models: [] });
+    for (const partial of [{ partial: true }, { complete: false }, { hasMore: true }, { error: { code: 503 } }]) {
+      proxyAwareFetch.mockResolvedValueOnce(json({ models: {}, ...partial }));
+      expect(await resolveGoogleOAuthModels("antigravity", selected, { forceRefresh: true })).toBeNull();
+    }
+    proxyAwareFetch.mockResolvedValueOnce(json({ models: [{ id: "duplicate" }, { id: "duplicate", disabled: true }] }));
+    expect(await resolveGoogleOAuthModels("antigravity", selected, { forceRefresh: true })).toBeNull();
+  });
+
   it("rejects malformed model descriptors and does not reinterpret ambiguous maxTokens as context", () => {
     expect(parseGoogleOAuthModels("gemini-cli", { models: { malformed: [], invalid: "text", unknown: null } })).toEqual([]);
     expect(parseGoogleOAuthModels("gemini-cli", { models: { literal: { maxTokens: 900000, maxOutputTokens: 100 } } })).toEqual([
       { id: "literal", name: "literal", kind: "llm", capabilities: { maxOutput: 100 } },
     ]);
     expect(parseGoogleOAuthModels("gemini-cli", { models: "not a catalog" })).toEqual([]);
+  });
+
+  it("accepts the account's own short alias but never sends its proof to a different Google product", async () => {
+    const bound = connection({ provider: "ag" });
+    expect(await resolveGoogleOAuthModels("gemini-cli", bound)).toBeNull();
+    expect((await resolveGoogleOAuthModels("antigravity", bound)).models[0].id).toBe("synthetic-new-model");
+    expect(proxyAwareFetch).toHaveBeenCalledOnce();
+    expect(proxyAwareFetch.mock.calls[0][0]).toBe(PROVIDERS.antigravity.usage.quotaApiUrl);
   });
 
   it("does not refresh credentials on public metadata failures or try another provider's endpoint", async () => {
@@ -114,14 +137,24 @@ describe("Google OAuth account catalogs use their own metadata transport", () =>
 });
 
 describe("Google metadata cache is scoped, invalidated and bounded", () => {
-  it("binds the proof/project/proxy before a caller can mutate its connection objects", async () => {
+  it("stops a queued dispatch if the selected proof or project has changed", async () => {
+    const selected = connection();
+    const pending = resolveGoogleOAuthModels("gemini-cli", selected);
+    selected.accessToken = "mutated-token";
+    selected.projectId = "mutated-project";
+    expect(await pending).toBeNull();
+    expect(proxyAwareFetch).not.toHaveBeenCalled();
+  });
+
+  it("binds egress before deferred dispatch and discards metadata after the caller changes credentials", async () => {
     const selected = connection();
     const proxyOptions = { connectionProxyEnabled: true, connectionProxyUrl: "http://first-policy.invalid:8080" };
     const pending = resolveGoogleOAuthModels("gemini-cli", selected, { proxyOptions });
+    proxyOptions.connectionProxyUrl = "http://mutated-policy.invalid:8080";
+    await Promise.resolve();
     selected.accessToken = "mutated-token";
     selected.projectId = "mutated-project";
-    proxyOptions.connectionProxyUrl = "http://mutated-policy.invalid:8080";
-    await pending;
+    expect(await pending).toBeNull();
     const [, options, actualPolicy] = proxyAwareFetch.mock.calls[0];
     expect(new Headers(options.headers).get("authorization")).toBe("Bearer synthetic-oauth-token");
     expect(JSON.parse(options.body)).toEqual({ project: "synthetic-project" });

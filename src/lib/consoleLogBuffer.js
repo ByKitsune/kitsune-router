@@ -3,6 +3,7 @@ import { CONSOLE_LOG_CONFIG } from "@/shared/constants/config.js";
 import { hardenEmitter } from "@/lib/schedulerLifecycle.mjs";
 import { CONSOLE_CAPTURE_LIMITS } from "open-sse/config/logging.js";
 import { formatLogArguments, truncateLogText } from "open-sse/utils/logSanitizer.js";
+import { requestLogContext, requestLogPrefix } from "open-sse/utils/requestLogContext.js";
 
 const consoleLevels = ["log", "info", "warn", "error", "debug"];
 
@@ -81,20 +82,27 @@ function appendLine(line) {
 }
 
 export function initConsoleLogCapture() {
-  if (state.patched && state.captureVersion === 2) return;
+  if (state.patched && state.captureVersion === 4) return;
+  // Add ANSI only after capture. Files, pipes and the dashboard receive
+  // plain, sanitized lines even when the terminal is interactive.
+  const colors = process.stderr.isTTY && process.env.NO_COLOR === undefined && process.env.TERM !== "dumb"
+    ? { warn: "\x1b[33m", error: "\x1b[31m" } : null;
 
   for (const level of consoleLevels) {
     state.originals[level] ||= console[level];
+    const color = colors?.[level];
     console[level] = (...args) => {
       let line = "[Unformattable diagnostic]";
       try { line = formatLogArguments(args); } catch { /* Never fall back to raw arguments. */ }
+      const context = requestLogContext.getStore();
+      if (context) line = truncateLogText(`${requestLogPrefix(context)} ${line}`);
       try { appendLine(truncateLogText(`[${level.toUpperCase()}] ${line}`)); } catch { /* Capture cannot break the caller. */ }
-      state.originals[level](line);
+      state.originals[level](color ? `${color}${line}\x1b[0m` : line);
     };
   }
 
   state.patched = true;
-  state.captureVersion = 2;
+  state.captureVersion = 4;
 }
 
 export function getConsoleLogs() {

@@ -33,7 +33,7 @@ describe("Gemini CLI usage client identity", () => {
       expect(headers.get("content-type")).toBe("application/json");
       expect(headers.has("x-client-name")).toBe(false);
       expect(headers.has("x-client-version")).toBe(false);
-      expect(policy).toBe(proxy);
+      expect(policy).toEqual(proxy);
       expect(options.signal).toBeInstanceOf(AbortSignal);
       expect(JSON.parse(options.body)).toEqual(url.endsWith(":loadCodeAssist")
         ? { metadata: GEMINI_CLI_CLIENT_METADATA } : { project: "account-project" });

@@ -82,6 +82,31 @@ describe("bounded private request-log output", () => {
     }
   });
 
+  it("omits private header names only in opted-in logs and retains the creating attempt across late callbacks", async () => {
+    vi.stubEnv("KITSUNE_ROUTER_LOG_OMIT_SENSITIVE_HEADERS", "1");
+    const logs = await import("open-sse/utils/requestLogger.js");
+    const { requestLogContext } = await import("open-sse/utils/requestLogContext.js");
+    const logger = await requestLogContext.run({ requestId: "server-id", attempt: 2 }, () =>
+      logs.createRequestLogger("openai", "claude", "model"));
+    const entries = [["content-type", "application/json"], ["x-cpa-private", "control-canary"],
+      ["authorization", "Bearer auth-canary"], ["x-kitsune-router-token-saver", "off"], ["x-api_key", "key-canary"],
+      ["x-forwarded-for", "ip-canary"], ["x-session-id", "session-canary"], ["cookie", "session=cookie-canary"], ["accept", "*/*"]];
+    const headers = new Headers(entries);
+    logger.logClientRawRequest("/v1/responses", {}, entries);
+    logger.logTargetRequest("https://example.invalid/chat?plt=token-canary", headers, {});
+    logger.logProviderResponse(401, "ya29.reason-canary", Object.fromEntries(entries), null);
+    expect((await logs.flushRequestLogs()).errors).toBe(0);
+    for (const name of ["1_req_client.json", "4_req_target.json", "5_res_provider.json"]) {
+      const raw = await readFile(join(logger.sessionPath, name), "utf8");
+      expect(raw).not.toContain("canary");
+      const record = JSON.parse(raw);
+      expect(record).toMatchObject({ requestId: "server-id", attempt: 2 });
+      expect(Object.keys(record.headers)).toEqual(["accept", "content-type"]);
+    }
+    expect(headers.get("authorization")).toBe("Bearer auth-canary");
+    expect(entries[3][1]).toBe("off");
+  });
+
   it("records UTF-8 byte sizes accurately without retaining content", async () => {
     const logs = await import("open-sse/utils/requestLogger.js");
     expect(logs.safePayloadMetadata("界😀")).toEqual({ present: true, type: "bytes", size: 7 });

@@ -73,18 +73,18 @@ describe("request-scoped output budget exhaustion", () => {
     expect(checkFallbackError(result.status, result.error)).toMatchObject({ shouldFallback: true, cooldownMs: 0 });
   });
 
-  it("lets a combo try another model without a quota cooldown", async () => {
+  it("stops the combo after metered reasoning instead of starting another model", async () => {
     const exhausted = await completion();
-    const answer = Response.json({ ...message, content: [{ type: "text", text: "The answer." }], stop_reason: "end_turn" });
-    const handleSingleModel = vi.fn().mockResolvedValueOnce(exhausted.response).mockResolvedValueOnce(answer);
+    const handleSingleModel = vi.fn().mockResolvedValueOnce(exhausted.response);
     const result = await handleComboChat({
       body: { messages: [{ role: "user", content: "Calculate." }] },
       models: ["cc/claude-sonnet-5-5", "cc/claude-opus-5-5"], handleSingleModel,
       log, comboName: "budget-combo", comboStrategy: "fallback",
     });
-    expect(result.status).toBe(200);
-    expect((await result.json()).content).toEqual([{ type: "text", text: "The answer." }]);
-    expect(handleSingleModel).toHaveBeenCalledTimes(2);
+    expect(result.status).toBe(400);
+    expect(result.headers.get("x-should-retry")).toBe("false");
+    expect((await result.json()).error.code).toBe("output_budget_exhausted");
+    expect(handleSingleModel).toHaveBeenCalledOnce();
   });
 
   it("returns partial text with the original max_tokens stop reason", async () => {

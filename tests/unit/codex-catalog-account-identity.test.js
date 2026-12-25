@@ -68,9 +68,10 @@ describe("Codex catalog identity belongs to the destination connection", () => {
   it("retains the selected account and proxy boundary when refreshing a rejected token", async () => {
     const proxyOptions = { strictProxy: true, connectionProxyUrl: "http://fixture-proxy.invalid" };
     resolveConnectionProxyConfig.mockResolvedValue(proxyOptions);
-    getProviderConnectionById.mockResolvedValue(connection({
-      refreshToken: "fixture-refresh", providerSpecificData: { chatgptAccountId: "bound-account" },
-    }));
+    const selected = connection({ refreshToken: "fixture-refresh", providerSpecificData: { chatgptAccountId: "bound-account" } });
+    let saved = selected;
+    getProviderConnectionById.mockImplementation(async () => ({ ...saved, _writeFence: { connection: saved, importRevision: "1" } }));
+    updateProviderCredentials.mockImplementationOnce(async (_id, patch) => { saved = { ...saved, ...patch }; return true; });
     proxyAwareFetch.mockResolvedValueOnce(new Response("expired", { status: 401 }));
     proxyAwareFetch.mockResolvedValueOnce(response("refreshed-model"));
     refreshCodexToken.mockResolvedValue({ accessToken: "fixture-new-token", refreshToken: "fixture-new-refresh", expiresIn: 3600 });
@@ -78,7 +79,7 @@ describe("Codex catalog identity belongs to the destination connection", () => {
     expect(refreshCodexToken).toHaveBeenCalledWith("fixture-refresh", proxyOptions, expect.any(AbortSignal));
     expect(updateProviderCredentials).toHaveBeenCalledWith("fixture-connection", {
       accessToken: "fixture-new-token", refreshToken: "fixture-new-refresh", expiresIn: 3600,
-    });
+    }, { expected: { connection: selected, importRevision: "1" } });
     expect(proxyAwareFetch).toHaveBeenCalledTimes(2);
     for (const [, options, proxy] of proxyAwareFetch.mock.calls) {
       expect(proxy).toBe(proxyOptions);

@@ -107,10 +107,22 @@ describe("legacy opt-in auto-start migration", () => {
     expect(f.commands()).toBe(0);
   });
 
+  it.each(["darwin", "linux", "win32"])("updates the next-login preference without replacing a running %s launcher", platform => {
+    const f = fixture(platform);
+    f.options.env.WAYLAND_DISPLAY = "wayland-fixture";
+    expect(f.api.enableAutoStart(f.cli)).toBe(true);
+    expect(f.api.isAutoStartEnabled()).toBe(true);
+    expect(fs.existsSync(f.target)).toBe(true);
+    expect(f.api.disableAutoStart()).toBe(true);
+    expect(f.api.isAutoStartEnabled()).toBe(false);
+    expect(fs.existsSync(f.target)).toBe(false);
+    expect(f.commands()).toBe(0);
+  });
+
   it("migrates recognized launchd records without loading or unloading an agent and XML-escapes paths", () => {
     const f = fixture("darwin");
     // Use the actual generator once to construct its historical exact format.
-    // Stubbed launchctl always throws; only explicit enable is invoked here.
+    // Neither changing the next-login preference nor migration may launch a job.
     expect(f.api.enableAutoStart(f.cli)).toBe(true);
     const generated = fs.readFileSync(f.target, "utf8");
     expect(generated).toContain("new &amp; installation");

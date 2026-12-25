@@ -2,6 +2,7 @@
 import { ROLE, OPENAI_BLOCK, CLAUDE_BLOCK, TOOL_ERROR_PREFIX, VALID_OPENAI_CONTENT_TYPES, VALID_OPENAI_MESSAGE_TYPES } from "../schema/index.js";
 import { extractReasoningText } from "../concerns/reasoning.js";
 import { normalizeMediaPart, splitToolResultContent } from "../concerns/multimodal.js";
+import { safeParseJSON } from "../concerns/json.js";
 import { expandToolResultMessages } from "../concerns/toolCall.js";
 import { normalizeChatReasoningAliases } from "../concerns/reasoningAliases.js";
 
@@ -73,7 +74,10 @@ export function filterToOpenAIFormat(body, opts = {}) {
     append({ role: ROLE.USER, content: toolImages });
     toolImages = [];
   };
-  for (let msg of expandToolResultMessages(body.messages)) {
+  // Zed chooses the actual wire from its live catalog after this pivot.
+  // Keep typed errors and media attached until that serializer is known.
+  const intermediate = opts.preserveToolResultErrors === true;
+  for (let msg of expandToolResultMessages(body.messages, intermediate)) {
     if (msg.role === ROLE.ASSISTANT && Array.isArray(msg.content)) {
       const content = [];
       const media = [];
@@ -90,10 +94,10 @@ export function filterToOpenAIFormat(body, opts = {}) {
       }
     }
     if (msg.role !== ROLE.TOOL) flushToolImages();
-    else {
-      const isError = msg.is_error === true;
-      if (Object.hasOwn(msg, "is_error")) {
-        const { is_error, ...rest } = msg;
+    else if (!intermediate) {
+      const isError = msg.is_error === true || msg.status === "error";
+      if (Object.hasOwn(msg, "is_error") || Object.hasOwn(msg, "status")) {
+        const { is_error, status, ...rest } = msg;
         msg = rest;
       }
       if (Array.isArray(msg.content)) {
@@ -101,7 +105,14 @@ export function filterToOpenAIFormat(body, opts = {}) {
         toolImages.push(...media.map(stripBlock));
         msg = { ...msg, content: text };
       }
-      if (isError && typeof msg.content === "string" && !msg.content.startsWith(TOOL_ERROR_PREFIX)) msg = { ...msg, content: `${TOOL_ERROR_PREFIX}${msg.content}` };
+      if (isError && typeof msg.content === "string" && !msg.content.startsWith(TOOL_ERROR_PREFIX)) {
+        // A Gemini FunctionResponse already describes its failure in the Struct.
+        // Prefixing that JSON would turn it into literal text on a Chat replay.
+        const result = opts.preserveGoogleErrorStruct && safeParseJSON(msg.content, null);
+        if (!result || !Object.hasOwn(result, "error") || result.error == null || result.error === false) {
+          msg = { ...msg, content: `${TOOL_ERROR_PREFIX}${msg.content}` };
+        }
+      }
     }
     append(msg);
   }

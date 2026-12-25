@@ -1,309 +1,175 @@
 "use client";
 
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
-import { formatResetTime, getRemainingPercentage } from "./utils";
+import { useMemo, useState, useSyncExternalStore } from "react";
+import { formatResetTime, getQuotaVisibilityKey, getRemainingPercentage } from "./utils";
 import { onLocaleChange, translate } from "@/i18n/runtime";
 import { readDisplayLocale } from "@/shared/constants/locales";
 
 const serverLocale = () => "en";
-const formatAmount = (value, unit, locale) => new Intl.NumberFormat(locale, unit === "USD" ? { style: "currency", currency: "USD" } : {}).format(value);
-
 const PAGE_SIZE = 10;
+const percentageProviders = new Set(["claude", "codex", "antigravity", "gemini-cli", "glm", "glm-cn", "ollama"]);
 
-/**
- * Format reset time display (Today, 12:00 PM)
- */
-function formatResetTimeDisplay(resetTime, locale) {
-  if (!resetTime) return null;
-
-  try {
-    const date = new Date(resetTime);
-    const now = new Date();
-    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const tomorrow = new Date(today);
-    tomorrow.setDate(tomorrow.getDate() + 1);
-
-    let dayStr = "";
-    if (date >= today && date < tomorrow) {
-      dayStr = translate("Today");
-    } else if (date >= tomorrow && date < new Date(tomorrow.getTime() + 24 * 60 * 60 * 1000)) {
-      dayStr = translate("Tomorrow");
-    } else {
-      dayStr = date.toLocaleDateString(locale, { month: "short", day: "numeric" });
-    }
-
-    const timeStr = date.toLocaleTimeString(locale, {
-      hour: "numeric",
-      minute: "2-digit",
-    });
-
-    return `${dayStr}, ${timeStr}`;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Get color classes based on remaining percentage
- */
-function getColorClasses(remainingPercentage) {
-  if (remainingPercentage > 70) {
-    return {
-      text: "text-green-600 dark:text-green-400",
-      bg: "bg-green-500",
-      bgLight: "bg-green-500/10",
-      emoji: "🟢",
-    };
-  }
-
-  if (remainingPercentage >= 30) {
-    return {
-      text: "text-yellow-600 dark:text-yellow-400",
-      bg: "bg-yellow-500",
-      bgLight: "bg-yellow-500/10",
-      emoji: "🟡",
-    };
-  }
-
+function formatters(locale) {
+  const number = new Intl.NumberFormat(locale, { maximumFractionDigits: 6 });
+  const percent = new Intl.NumberFormat(locale, { maximumFractionDigits: 2 });
+  const currencies = new Map();
+  const date = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" });
   return {
-    text: "text-red-600 dark:text-red-400",
-    bg: "bg-red-500",
-    bgLight: "bg-red-500/10",
-    emoji: "🔴",
+    date,
+    amount(value, unit) {
+      if (!Number.isFinite(value)) return "—";
+      if (!/^[A-Z]{3}$/.test(unit)) return number.format(value);
+      if (!currencies.has(unit)) currencies.set(unit, new Intl.NumberFormat(locale, {
+        style: "currency", currency: unit, maximumFractionDigits: 8,
+      }));
+      const currency = currencies.get(unit);
+      if (value > 0 && value < 1e-8) return `<${currency.format(1e-8)}`;
+      return currency.format(value);
+    },
+    percentage(value) {
+      if (value > 0 && value < 0.01) return `<${percent.format(0.01)}%`;
+      if (value < 100 && value > 99.99) return `>${percent.format(99.99)}%`;
+      return `${percent.format(value)}%`;
+    },
   };
 }
 
-function sortQuotas(quotas, sortMode) {
-  if (sortMode === "remaining-asc") {
-    return [...quotas].sort((a, b) => a.remaining - b.remaining || a.name.localeCompare(b.name));
+function quotaValues(row, remaining, provider, format) {
+  if (row.isCreditBalance) return [translate("Remaining balance"), format.amount(row.balance, row.unit)];
+  if (row.isSpend) return [translate("Reported spend"), format.amount(row.used, row.unit)];
+  const used = format.amount(row.used, row.unit);
+  if (row.unlimited) return [row.used == null ? "" : translate("{used} used", { used }), translate("Unlimited")];
+  if (remaining === null) {
+    const measured = `${used} / ${format.amount(row.total, row.unit)}`;
+    return [measured, row.total === 0 && provider === "openrouter" ? translate("Zero limit") : translate("Not reported")];
   }
-
-  if (sortMode === "remaining-desc") {
-    return [...quotas].sort((a, b) => b.remaining - a.remaining || a.name.localeCompare(b.name));
-  }
-
-  return quotas;
+  const amount = !row.unit && (percentageProviders.has(provider) || row.modelKey || row.total == null || row.used == null)
+    ? translate("{used} used", { used: format.percentage(100 - remaining) })
+    : `${used} / ${format.amount(row.total, row.unit)}`;
+  return [amount, format.percentage(remaining)];
 }
 
-/**
- * Quota Table Component - Table-based display for quota data
- */
-export default function QuotaTable({
-  quotas = [],
-  compact = false,
-  sortMode = "default",
-  showSortLabel = false,
-  onHideQuota = null,
-}) {
-  const [page, setPage] = useState(1);
+function color(remaining) {
+  if (remaining === null) return { text: "text-text-main" };
+  if (remaining > 70) return { text: "text-emerald-700 dark:text-emerald-300", fill: "bg-emerald-500" };
+  if (remaining >= 30) return { text: "text-amber-800 dark:text-amber-300", fill: "bg-amber-500" };
+  return { text: "text-red-700 dark:text-red-300", fill: "bg-red-500" };
+}
+
+function Activity({ activity, format }) {
+  const { requests, usageUsd, models } = activity;
+  const hasModels = Array.isArray(models) && models.length > 0;
+  const summary = (
+    <span className="inline-flex max-w-full flex-wrap items-baseline gap-x-2 gap-y-1">
+      <span>Usage (7d)</span>
+      {Number.isSafeInteger(requests) && <span>{translate("{count} requests", { count: format.amount(requests) })}</span>}
+      {Number.isFinite(usageUsd) && <strong className="text-text-main">{format.amount(usageUsd, "USD")}</strong>}
+    </span>
+  );
+  return (
+    <div className="mt-2 border-t border-border-subtle pt-2 text-xs text-text-muted">
+      {hasModels ? (
+        <details>
+          <summary className="cursor-pointer rounded py-1.5 focus-visible:outline-2 focus-visible:outline-primary">{summary}</summary>
+          <table className="w-full table-fixed text-right tabular-nums">
+            <thead><tr>
+              <th scope="col" className="w-2/5 py-1 text-left font-medium">Model</th>
+              <th scope="col" className="py-1 font-medium [overflow-wrap:anywhere]">Requests</th>
+              <th scope="col" className="py-1 font-medium [overflow-wrap:anywhere]">Usage (USD)</th>
+            </tr></thead>
+            <tbody>
+              {models.map(row => (
+                <tr key={row.model} className="border-t border-border-subtle [overflow-wrap:anywhere]">
+                  <th data-i18n-skip="" scope="row" className="py-1.5 pr-1 text-left font-medium text-text-main">{row.model}</th>
+                  <td>{format.amount(row.requests)}</td>
+                  <td>{format.amount(row.usageUsd, "USD")}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <p className="mt-2">Top models only. Totals include all models and may lag recent requests.</p>
+        </details>
+      ) : summary}
+    </div>
+  );
+}
+
+export default function QuotaTable({ quotas = [], provider, now, onHideQuota, saving, activity }) {
+  const [requestedPage, setPage] = useState(1);
   const locale = useSyncExternalStore(onLocaleChange, readDisplayLocale, serverLocale);
-
-  const normalizedQuotas = useMemo(
-    () => quotas.map((quota, index) => ({
-      ...quota,
-      index,
-      remaining: getRemainingPercentage(quota),
-    })),
-    [quotas],
-  );
-
-  const sortedQuotas = useMemo(
-    () => sortQuotas(normalizedQuotas, sortMode),
-    [normalizedQuotas, sortMode],
-  );
-
-  const totalPages = Math.max(1, Math.ceil(sortedQuotas.length / PAGE_SIZE));
-
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      if (!cancelled) setPage(1);
-    })();
-    return () => { cancelled = true; };
-  }, [sortMode, quotas]);
-
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      if (!cancelled) setPage((currentPage) => Math.min(currentPage, totalPages));
-    })();
-    return () => { cancelled = true; };
-  }, [totalPages]);
-
-  if (!quotas || quotas.length === 0) {
-    return null;
-  }
-
-  const currentPageRows = sortedQuotas.slice(
-    (page - 1) * PAGE_SIZE,
-    page * PAGE_SIZE,
-  );
-  const pageStart = sortedQuotas.length === 0 ? 0 : (page - 1) * PAGE_SIZE + 1;
-  const pageEnd = Math.min(page * PAGE_SIZE, sortedQuotas.length);
-
-  const cellPad = compact ? "py-1 px-1.5" : "py-2 px-3";
-  const nameText = compact ? "text-[11px]" : "text-sm";
-  const resetPrimary = compact ? "text-[11px]" : "text-sm";
-  const resetSecondary = compact ? "text-[10px] leading-tight" : "text-xs";
-  const sortLabel = "Sorted by account remaining";
-  const hasHideAction = typeof onHideQuota === "function";
+  const format = useMemo(() => formatters(locale), [locale]);
+  const totalPages = Math.max(1, Math.ceil(quotas.length / PAGE_SIZE));
+  const page = Math.min(requestedPage, totalPages);
+  const start = (page - 1) * PAGE_SIZE;
+  if (!quotas.length && !activity) return null;
 
   return (
-    <div className="space-y-2">
-      <div className="flex items-center justify-between gap-2">
-        <div className="text-[10px] text-text-muted">
-          {sortedQuotas.length} quota{sortedQuotas.length > 1 ? "s" : ""}
+    <div className="@container min-w-0 tabular-nums">
+      {quotas.length > 0 && (
+        <div className="flex items-center justify-between gap-2 px-1 text-[11px] font-medium text-text-muted">
+          <span>Quota</span>
+          <span className={onHideQuota ? "mr-12 sm:mr-9" : ""}>{quotas.some(row => row.isSpend) ? "Value" : "Remaining"}</span>
         </div>
-        {showSortLabel && (
-          <div className="rounded-md border border-black/10 bg-black/[0.02] px-2 py-1 text-[10px] text-text-muted dark:border-white/10 dark:bg-white/[0.03]">
-            {sortLabel}
-          </div>
-        )}
-      </div>
-
-      <div className="space-y-px">
-        {currentPageRows.map((quota) => {
-          const isUnlimited = quota.unlimited === true;
-          const isBalance = quota.isCreditBalance === true;
-          const used = formatAmount(quota.used, quota.unit, locale);
-          const total = quota.total > 0 || quota.unlimited === false
-            ? formatAmount(quota.total, quota.unit, locale) : "∞";
-          const colors = getColorClasses(isBalance ? (quota.balance > 0 ? 100 : 0) : quota.remaining);
-          const countdown = formatResetTime(quota.resetAt);
-          const resetDisplay = formatResetTimeDisplay(quota.resetAt, locale);
-          // recurring defaults true: a missing flag means the quota
-          // refreshes at resetAt. Bonus/one-shot packs set recurring:false
-          // and their resetAt is a hard expiry, so word it as "expires".
-          const recurring = quota.recurring !== false;
-          const countdownLabel = recurring ? `in ${countdown}` : `expires in ${countdown}`;
+      )}
+      <div className="divide-y divide-border-subtle">
+        {quotas.slice(start, start + PAGE_SIZE).map(row => {
+          const remaining = getRemainingPercentage(row);
+          const [amount, value] = quotaValues(row, remaining, provider, format);
+          const colors = color(remaining);
+          const countdown = formatResetTime(row.resetAt, now);
+          const reset = Date.parse(row.resetAt);
+          const deadline = Number.isFinite(reset) ? format.date.format(reset) : null;
+          const resetLabel = countdown === "-"
+            ? row.recurring === false ? translate("Expired") : translate("Reset time passed")
+            : row.recurring === false ? translate("Expires in {time}", { time: countdown }) : translate("Resets in {time}", { time: countdown });
 
           return (
-            <div
-              key={`${quota.name}-${quota.index}`}
-              className={`flex items-center gap-2 border-b border-black/5 dark:border-white/5 hover:bg-black/[0.02] dark:hover:bg-white/[0.02] transition-colors ${cellPad}`}
-            >
-              {/* Name */}
-              <div className="flex w-36 min-w-0 items-center gap-1.5">
-                <span className="text-[10px] shrink-0">{colors.emoji}</span>
-                <span className={`${nameText} font-medium text-text-primary truncate`}>
-                  {quota.name}
-                </span>
-              </div>
-
-              {/* Progress + used/total */}
-              <div className={`min-w-0 flex-1 ${compact ? "space-y-1" : "space-y-1.5"}`}>
-                {!isUnlimited && !isBalance && (
-                <div className={`${compact ? "h-1" : "h-1.5"} rounded-full overflow-hidden border ${colors.bgLight} ${
-                  quota.remaining === 0 ? "border-black/10 dark:border-white/10" : "border-transparent"
-                }`}>
-                  <div
-                    className={`h-full transition-all duration-300 ${colors.bg}`}
-                    style={{ width: `${Math.min(quota.remaining, 100)}%` }}
-                  />
-                </div>
-                )}
-
-                <div className={`flex items-center justify-between gap-1 min-w-0 ${compact ? "text-[10px]" : "text-xs"}`}>
-                  <span
-                    className="text-text-muted truncate"
-                    title={
-                      isBalance
-                        ? translate("Remaining balance")
-                        : isUnlimited
-                          ? translate("{used} used · Unlimited", { used })
-                          : `${used} / ${total}`
-                    }
-                  >
-                    {isBalance
-                      ? translate("Remaining balance")
-                      : isUnlimited
-                        ? translate("{used} used · Unlimited", { used })
-                        : `${used} / ${total}`}
-                  </span>
-                  <span className={`font-medium ${isUnlimited ? "text-green-600 dark:text-green-400" : colors.text} shrink-0`}>
-                    {isBalance ? formatAmount(quota.balance, quota.unit, locale) : isUnlimited ? translate("Unlimited") : `${quota.remaining}%`}
-                  </span>
-                </div>
-              </div>
-
-              {/* Reset time */}
-              <div className="min-w-0 shrink">
-                {isBalance ? <span aria-hidden="true" className="text-text-muted">—</span> : countdown !== "-" || resetDisplay ? (
-                  compact ? (
-                    <div
-                      className={`${resetPrimary} text-text-primary font-medium truncate`}
-                      title={resetDisplay || ""}
-                    >
-                      {countdown !== "-" ? countdownLabel : resetDisplay}
-                    </div>
-                  ) : (
-                    <div className="min-w-0 space-y-0.5">
-                      {countdown !== "-" && (
-                        <div className={`${resetPrimary} text-text-primary font-medium truncate`}>
-                          {countdownLabel}
-                        </div>
-                      )}
-                      {resetDisplay && (
-                        <div className={`${resetSecondary} text-text-muted truncate`}>
-                          {resetDisplay}
-                        </div>
-                      )}
-                    </div>
-                  )
-                ) : (
-                  <div className={`${resetPrimary} text-text-muted italic`}>N/A</div>
-                )}
-              </div>
-
-              {/* Hide action */}
-              {hasHideAction && (
+            <div key={getQuotaVisibilityKey(row)} className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-2 gap-y-1.5 px-1 py-2 text-xs @min-[26rem]:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)_auto_auto]">
+              <span className="col-start-1 row-start-1 min-w-0 font-medium text-text-main [overflow-wrap:anywhere] @min-[26rem]:row-span-2">{row.name}</span>
+              <span className={`col-start-2 row-start-1 max-w-36 text-right font-semibold [overflow-wrap:anywhere] @min-[26rem]:col-start-3 ${colors.text}`}>{value}</span>
+              {onHideQuota && (
                 <button
                   type="button"
-                  onClick={() => onHideQuota(quota)}
-                  className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-text-muted transition-colors hover:bg-black/5 hover:text-text-primary dark:hover:bg-white/5"
+                  disabled={saving}
+                  onClick={() => onHideQuota(row)}
+                  className="col-start-3 row-start-1 inline-flex size-10 items-center justify-center rounded-md text-text-muted hover:bg-surface-2 hover:text-text-main focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-50 sm:size-8 @min-[26rem]:col-start-4 @min-[26rem]:row-span-2"
                   title="Hide this quota row"
-                  aria-label={`Hide quota ${quota.name}`}
+                  aria-label={translate("Hide quota {name}", { name: row.name })}
                 >
-                  <span className="material-symbols-outlined text-[15px]">
-                    visibility_off
-                  </span>
+                  <span aria-hidden="true" className="material-symbols-outlined text-[17px]">visibility_off</span>
                 </button>
+              )}
+              {remaining !== null && (
+                <div
+                  role="meter" aria-label={translate("{name} remaining", { name: row.name })}
+                  aria-valuenow={remaining} aria-valuemin={0} aria-valuemax={100} aria-valuetext={value}
+                  className="col-span-full row-start-2 h-1.5 overflow-hidden rounded-full bg-surface-3 @min-[26rem]:col-span-1 @min-[26rem]:col-start-2 @min-[26rem]:row-start-1"
+                >
+                  <div className={`h-full rounded-full motion-safe:transition-[width] ${colors.fill}`} style={{ width: `${remaining}%` }} />
+                </div>
+              )}
+              {amount && (
+                <span className={`min-w-0 text-[11px] text-text-muted [overflow-wrap:anywhere] @min-[26rem]:col-start-2 ${remaining === null ? "col-start-1 row-start-2 @min-[26rem]:row-start-1" : "col-start-1 row-start-3 @min-[26rem]:row-start-2"}`}>{amount}</span>
+              )}
+              {deadline && (
+                <time dateTime={row.resetAt} title={deadline} className="col-span-2 col-start-2 row-start-3 text-right text-[11px] text-text-muted @min-[26rem]:col-span-1 @min-[26rem]:col-start-3 @min-[26rem]:row-start-2">
+                  {resetLabel}<span className="sr-only"> {deadline}</span>
+                </time>
               )}
             </div>
           );
         })}
       </div>
-
       {totalPages > 1 && (
-        <div className="rounded-md border border-black/10 bg-black/[0.02] px-2 py-1.5 dark:border-white/10 dark:bg-white/[0.03]">
-          <div className="flex items-center justify-between gap-2 text-[10px] text-text-muted">
-            <span>
-              Showing {pageStart}-{pageEnd} of {sortedQuotas.length}
-            </span>
-            <span>
-              Page {page} / {totalPages}
-            </span>
-          </div>
-          <div className="mt-1.5 flex items-center justify-end gap-1">
-            <button
-              type="button"
-              onClick={() => setPage((currentPage) => Math.max(1, currentPage - 1))}
-              disabled={page === 1}
-              className="flex h-6 items-center rounded-md border border-black/10 px-2 text-[10px] text-text-primary transition-colors hover:bg-black/5 disabled:cursor-not-allowed disabled:opacity-40 dark:border-white/10 dark:hover:bg-white/5"
-            >
-              Prev
-            </button>
-            <button
-              type="button"
-              onClick={() => setPage((currentPage) => Math.min(totalPages, currentPage + 1))}
-              disabled={page === totalPages}
-              className="flex h-6 items-center rounded-md border border-black/10 px-2 text-[10px] text-text-primary transition-colors hover:bg-black/5 disabled:cursor-not-allowed disabled:opacity-40 dark:border-white/10 dark:hover:bg-white/5"
-            >
-              Next
-            </button>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle pt-2 text-xs text-text-muted">
+          <span>Showing {start + 1}-{Math.min(start + PAGE_SIZE, quotas.length)} of {quotas.length}</span>
+          <div className="flex gap-1.5">
+            <button type="button" onClick={() => setPage(page - 1)} disabled={page === 1} className="min-h-9 rounded-lg border border-border-subtle px-2 hover:bg-surface-2 disabled:opacity-50">Prev</button>
+            <button type="button" onClick={() => setPage(page + 1)} disabled={page === totalPages} className="min-h-9 rounded-lg border border-border-subtle px-2 hover:bg-surface-2 disabled:opacity-50">Next</button>
           </div>
         </div>
       )}
+      {activity && <Activity activity={activity} format={format} />}
     </div>
   );
 }

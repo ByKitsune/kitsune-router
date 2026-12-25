@@ -6,7 +6,7 @@
  *  - params.messages[*].role ∈ {"user","assistant","tool"}
  *  - params.messages[*].content: Array of content blocks (NEVER a string)
  *  - tool_use blocks (assistant): {type:"tool-call", toolCallId, toolName, input}
- *  - tool_result blocks (role=user): {type:"tool-result", toolCallId, toolName, output}
+ *  - tool_result blocks (role=tool): {type:"tool-result", toolCallId, toolName, output}
  *  - tools[*]: Anthropic plain {name, description, input_schema}
  */
 import { register } from "../index.js";
@@ -17,7 +17,13 @@ import { DEFAULT_MAX_TOKENS, COMMANDCODE_MAX_OUTPUT_TOKENS } from "../../config/
 import { COMMAND_CODE_WORKING_DIR, createCommandCodeSessionId } from "../../shared/commandCodeHeaders.js";
 import { parseDataUri } from "../concerns/image.js";
 import { expandToolResultMessages } from "../concerns/toolCall.js";
-import { splitToolResultContent } from "../concerns/multimodal.js";
+import { isExplicitToolMediaPart, normalizeMediaPart, splitToolResultContent } from "../concerns/multimodal.js";
+import { normalizeChatReasoningAliases } from "../concerns/reasoningAliases.js";
+import { parseChatToolInput } from "../../utils/chatToolCalls.js";
+
+function unsupported(param, message) {
+  throw Object.assign(new Error(message), { code: "unsupported_parameter", param });
+}
 
 function flattenText(content) {
   if (content == null) return "";
@@ -35,22 +41,23 @@ function flattenText(content) {
 
 // OpenAI image block -> CommandCode (Anthropic-style) image block.
 // Accepts OpenAI `image_url` ({url}) and AI SDK `image` ({image}) shapes.
-// Returns null when the URL is neither an inline data URI nor a fetchable
-// http(s) URL, so callers can fall back to a placeholder.
 function toImageBlock(part) {
-  const raw = typeof part.image_url === "string" ? part.image_url : part.image_url?.url;
-  const url = raw || part.source?.url || (typeof part.image === "string" ? part.image : part.image?.url) || part.url || "";
+  const url = normalizeMediaPart(part)?.image_url?.url ||
+    (part.type === OPENAI_BLOCK.IMAGE && ((typeof part.image === "string" ? part.image : part.image?.url) || part.url));
   const parsed = parseDataUri(url);
-  if (parsed) {
+  if (parsed?.mimeType.toLowerCase().startsWith("image/")) {
     return {
       type: OPENAI_BLOCK.IMAGE,
       source: { type: "base64", media_type: parsed.mimeType, data: parsed.base64 },
     };
   }
-  if (typeof url === "string" && (url.startsWith("http://") || url.startsWith("https://"))) {
-    return { type: OPENAI_BLOCK.IMAGE, source: { type: "url", url } };
+  if (typeof url === "string" && /^https?:\/\//i.test(url)) {
+    const remote = URL.parse(url);
+    if (remote && !remote.username && !remote.password) {
+      return { type: OPENAI_BLOCK.IMAGE, source: { type: "url", url } };
+    }
   }
-  return null;
+  unsupported("messages", "This route requires an inline image or an HTTP(S) image URL without credentials.");
 }
 
 function toContentBlocks(content) {
@@ -64,10 +71,8 @@ function toContentBlocks(content) {
       } else if (part && typeof part === "object") {
         if (part.type === OPENAI_BLOCK.TEXT && typeof part.text === "string") {
           blocks.push({ type: OPENAI_BLOCK.TEXT, text: part.text });
-        } else if (part.type === OPENAI_BLOCK.IMAGE_URL || part.type === OPENAI_BLOCK.IMAGE) {
-          const img = toImageBlock(part);
-          if (img) blocks.push(img);
-          else blocks.push({ type: OPENAI_BLOCK.TEXT, text: "[image omitted]" });
+        } else if (isExplicitToolMediaPart(part)) {
+          blocks.push(toImageBlock(part));
         } else if (typeof part.text === "string") {
           blocks.push({ type: OPENAI_BLOCK.TEXT, text: part.text });
         }
@@ -78,22 +83,16 @@ function toContentBlocks(content) {
   return [{ type: OPENAI_BLOCK.TEXT, text: String(content) }];
 }
 
-function safeParseJson(s) {
-  if (s == null) return {};
-  if (typeof s !== "string") return s;
-  try {
-    return JSON.parse(s);
-  } catch {
-    // Fail open (a throw would fail the whole request) but NOT silently: a
-    // malformed arguments string means the tool will be called with no
-    // parameters, and hiding that makes the wrong call look correct.
-    console.warn(`[commandcode] discarding malformed tool arguments (len=${s.length})`);
-    return {};
-  }
+function toolArguments(input) {
+  if (input == null) return {};
+  const parsed = parseChatToolInput(input);
+  if (!parsed) unsupported("messages", "Tool arguments must be a complete JSON object. Resend the original tool call.");
+  return parsed;
 }
 
 function convertMessages(messages = []) {
   const out = [];
+  const toolNames = new Map();
   const systemTexts = [];
   let toolMedia = [];
   const flushToolMedia = () => {
@@ -101,12 +100,12 @@ function convertMessages(messages = []) {
     toolMedia = [];
   };
 
-  for (const m of expandToolResultMessages(messages)) {
+  for (const m of expandToolResultMessages(messages, true)) {
     if (!m) continue;
     const role = m.role;
     if (role !== ROLE.TOOL) flushToolMedia();
 
-    if (role === ROLE.SYSTEM) {
+    if (role === ROLE.SYSTEM || role === ROLE.DEVELOPER) {
       const t = flattenText(m.content);
       if (t) systemTexts.push(t);
       continue;
@@ -114,15 +113,18 @@ function convertMessages(messages = []) {
 
     if (role === ROLE.TOOL) {
       const split = splitToolResultContent(m.content);
-      const value = m.is_error && !split.text.startsWith(TOOL_ERROR_PREFIX)
+      const value = (m.is_error === true || m.status === "error") && !split.text.startsWith(TOOL_ERROR_PREFIX)
         ? TOOL_ERROR_PREFIX + split.text : split.text;
+      const declared = toolNames.get(m.tool_call_id);
+      if (declared && m.name && declared !== m.name) unsupported("messages", "Tool result name does not match its tool call.");
+      toolNames.delete(m.tool_call_id);
       toolMedia.push(...split.media);
       out.push({
         role: ROLE.TOOL,
         content: [{
           type: "tool-result",
           toolCallId: m.tool_call_id || "",
-          toolName: m.name || "",
+          toolName: declared || m.name || "",
           output: { type: "text", value },
         }],
       });
@@ -140,11 +142,15 @@ function convertMessages(messages = []) {
       if (Array.isArray(m.tool_calls)) {
         for (const tc of m.tool_calls) {
           const fn = tc.function || {};
+          if (tc.id && fn.name) {
+            if (toolNames.has(tc.id)) unsupported("messages", "Each pending tool call must have a distinct ID.");
+            toolNames.set(tc.id, fn.name);
+          }
           blocks.push({
             type: "tool-call",
             toolCallId: tc.id || "",
             toolName: fn.name || "",
-            input: safeParseJson(fn.arguments),
+            input: toolArguments(fn.arguments),
           });
         }
       }
@@ -182,7 +188,7 @@ function convertTools(tools) {
 }
 
 export function openaiToCommandCodeRequest(model, body, stream /* , credentials */) {
-  const { messages, system } = convertMessages(body.messages);
+  const { messages, system } = convertMessages(normalizeChatReasoningAliases(body).messages);
   // CommandCode's upstream schema rejects max_tokens above 200000 with a 400
   // (9router #4691). Clients send the advertised model ceiling (e.g. 384000
   // for deepseek-v4-pro), so clamp every output-cap spelling to the limit.
@@ -200,8 +206,14 @@ export function openaiToCommandCodeRequest(model, body, stream /* , credentials 
 
   if (system) params.system = system;
 
-  const tools = convertTools(body.tools);
-  if (tools) params.tools = tools;
+  const choice = body.tool_choice?.type ?? body.tool_choice;
+  if (choice != null && choice !== "auto" && choice !== "none") {
+    unsupported("tool_choice", "This route supports only automatic tool selection or no tools.");
+  }
+  if (choice !== "none") {
+    const tools = convertTools(body.tools);
+    if (tools) params.tools = tools;
+  }
   if (body.top_p != null) params.top_p = body.top_p;
 
   const today = new Date().toISOString().slice(0, 10);

@@ -2190,7 +2190,11 @@ for (const [id, rate] of [["assemblyai-stt-3-7", 0.21], ["universal-3-5-pro", 0.
   });
 }
 
-const deepgramSources = ["https://deepgram.com/pricing", "https://developers.deepgram.com/docs/models-languages-overview.md"];
+const deepgramSources = [
+  "https://deepgram.com/pricing", "https://developers.deepgram.com/docs/models-languages-overview.md",
+  "https://developers.deepgram.com/docs/diarization", "https://developers.deepgram.com/docs/utterances",
+  "https://developers.deepgram.com/docs/multichannel",
+];
 for (const [id, rates] of [["nova-3", { monolingual: 0.0043, multilingual: 0.0052 }], ["whisper-large", { rate: 0.0048 }], ["nova-2", {}], ["nova", {}]]) {
   mediaFact("deepgram", id, "stt", deepgramSources, {
     currency: "USD", unit: "audio_minute", kind: Object.keys(rates).length ? "api-pay-as-you-go" : "unverified-pricing", rates,
@@ -2201,8 +2205,15 @@ for (const [id, rates] of [["nova-3", { monolingual: 0.0043, multilingual: 0.005
     note: "REST pre-recorded rate, not the streaming promotion. The monolingual/multilingual selection and processed channels matter. Growth commitments/overages and free-credit balances are account-specific. Older-model streaming quotes do not establish REST prices.",
   }, {
     route: "POST https://api.deepgram.com/v1/listen?model={model}",
-    routeLimitations: ["Gateway sets language or detect_language, not arbitrary multilingual options; native metadata.duration/channels are discarded when normalizing to text. Do not select the monolingual rate solely from a transcript's language."],
+    routeLimitations: ["Pre-recorded audio. Multichannel is opt-in and bills processed duration across channels. Transcript language alone does not establish the monolingual rate. Diarization requires a compatible non-Whisper model."],
   });
+}
+
+for (const [id, rate] of [["aura-asteria-en", 0.015], ["aura-2-thalia-en", 0.030]]) {
+  mediaFact("deepgram", id, "tts", ["https://deepgram.com/pricing", "https://developers.deepgram.com/reference/text-to-speech/speak-request"], {
+    asOf: "2026-12-25", currency: "USD", unit: "thousand_characters", kind: "api-pay-as-you-go", rates: { rate },
+    note: "Aura REST input characters. Growth contracts and account credits are separate; no token or audio-duration rate inferred.",
+  }, { characters: 2000, route: "POST https://api.deepgram.com/v1/speak?model={voice}" });
 }
 
 const fishSources = ["https://docs.fish.audio/developer-guide/models-pricing/pricing-and-rate-limits.md", "https://docs.fish.audio/developer-guide/models-pricing/models-overview.md", "https://docs.fish.audio/api-reference/endpoint/openapi-v1/text-to-speech.md"];
@@ -2214,7 +2225,7 @@ for (const id of ["s2.1-pro-free", "s2.1-pro", "s2-pro", "s1"]) {
     note: "Native input UTF-8 bytes, not characters, UTF-16 code units or model tokens. The free development model is a specific fair-use tariff, not a free voice namespace; account entitlement was not verified.",
   }, {
     route: "POST https://api.fish.audio/v1/tts; model header and optional reference_id",
-    routeLimitations: ["Current binary-audio normalization does not retain native billing counters. Voice reference IDs are not priced model IDs. Generic parser requires an explicit model/voice pair until bare-model selection is verified."],
+    routeLimitations: ["Binary-audio normalization does not retain native billing counters. Voice reference IDs are not priced model IDs; use a registered model alone, with a voice field, or with a /voice suffix."],
     ...(id === "s1" ? { lifecycle: { status: "scheduled-retirement", retirementDate: "2026-12-31", replacement: "s2.1-pro", afterRetirement: "requests are served and billed as s2.1-pro" } } : {}),
   });
 }
@@ -2232,6 +2243,23 @@ for (const id of ["sonic-3.6", "sonic-3.6-2026-08-27", "sonic-3.5", "sonic-3", "
   });
 }
 
+const scribeSources = [
+  "https://elevenlabs.io/pricing/api", "https://elevenlabs.io/docs/overview/models",
+  "https://elevenlabs.io/docs/api-reference/speech-to-text/convert",
+];
+for (const id of ["scribe_v3", "scribe_v2", "scribe_v1"]) {
+  const legacy = id === "scribe_v1";
+  mediaFact("elevenlabs", id, "stt", scribeSources, {
+    asOf: "2026-12-25", currency: "USD", unit: "audio_hour", kind: legacy ? "unverified-pricing" : "api-reference",
+    rates: legacy ? {} : { rate: 0.20 },
+    note: "Recorded audio only. The published ElevenAPI quote is not a Realtime rate, subscription credit conversion or token tariff. No current price inferred for deprecated v1.",
+  }, {
+    route: "POST https://api.elevenlabs.io/v1/speech-to-text; multipart model_id and file",
+    routeLimitations: ["Synchronous file transcription only. No webhook, source URL, transcript editing, keyterm surcharges or realtime sessions."],
+    ...(legacy ? { lifecycle: { status: "deprecated", replacement: "scribe_v2" } } : {}),
+  });
+}
+
 const elevenSources = ["https://elevenlabs.io/pricing/api", "https://elevenlabs.io/docs/overview/models.md", "https://elevenlabs.io/docs/api-reference/text-to-speech/convert.md"];
 for (const [id, rate, characters] of [
   ["eleven_v4", 0.08, 10000], ["eleven_v4_turbo", 0.04, null], ["eleven_v3", 0.08, 5000],
@@ -2245,7 +2273,7 @@ for (const [id, rate, characters] of [
     ...(characters ? { characters } : {}),
     route: "POST https://api.elevenlabs.io/v1/text-to-speech/{voice_id}; body.model_id exact",
     routeLimitations: [
-      "Current adapter requires model/voice; a bare ID is treated as a voice. It returns only audio and drops character-cost headers.",
+      "Specify model/voice or a speech model and a separate voice. Legacy bare voice IDs use Eleven Flash v2.5. Audio responses do not retain character-cost headers.",
       ...(id.startsWith("eleven_v4") ? ["Model overview points v4 to Text to Dialogue and v4 Turbo to its WebSocket. Compatibility with this gateway's legacy TTS endpoint is unverified; no dialogue/WebSocket adapter was added."] : []),
     ],
   });

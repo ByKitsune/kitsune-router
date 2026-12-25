@@ -8,7 +8,9 @@ import {
 } from "../config/clientVersions.js";
 import { refreshProviderCredentials } from "./oauthCredentialManager.js";
 import { proxyAwareFetch } from "../utils/proxyFetch.js";
-import { readModelCatalogResponse } from "../utils/modelCatalog.js";
+import { catalogAllowed, catalogDenial, catalogIdentity, inspectCatalogResponse, readAccountCatalog, rejectCatalogAccess } from "./catalogAccess.js";
+import { refreshAccessDecision } from "./providerAccess.js";
+import { getDbImportGeneration } from "../../src/lib/db/helpers/importGeneration.js";
 import { MODEL_CATALOG_TIMEOUT_MS } from "../config/modelCatalog.js";
 import { safeRefreshErrorType } from "../utils/oauthDiagnostics.js";
 
@@ -82,6 +84,12 @@ export async function resolveGrokCliModels(credentials, options = {}) {
     proxyOptions = null,
     onCredentialsRefreshed,
   } = options;
+  const unavailable = { models: [], warning: "Grok CLI account unavailable." };
+  if (!catalogAllowed(credentials, "grok-cli")) return unavailable;
+  const scope = catalogIdentity(credentials, options.importRevision);
+  const imported = getDbImportGeneration();
+  const current = () => imported === getDbImportGeneration() && catalogAllowed(credentials, "grok-cli")
+    && scope === catalogIdentity(credentials, options.importRevision);
   let accessToken = credentials?.accessToken;
   if (!accessToken) return { models: [], warning: "Grok CLI access token is missing." };
   const policy = proxyOptions ? Object.freeze({ ...proxyOptions }) : null;
@@ -109,8 +117,10 @@ export async function resolveGrokCliModels(credentials, options = {}) {
       signal.removeEventListener("abort", onAbort);
     }
   };
-  const request = token => wait(Promise.resolve().then(() => {
+  const request = token => wait(Promise.resolve().then(async () => {
+    if (options.isCurrent && !await options.isCurrent(signal)) return null;
     signal.throwIfAborted();
+    if (!current()) return null;
     return fetchFn(MODELS_URL, {
       method: "GET", redirect: "error", signal,
       headers: buildHeaders(token, providerData),
@@ -119,8 +129,12 @@ export async function resolveGrokCliModels(credentials, options = {}) {
 
   try {
     let response = await request(accessToken);
+    if (!response) return unavailable;
+    await inspectCatalogResponse("grok-cli", response, signal);
     if ((response.status === 401 || response.status === 403) && credentials?.refreshToken && options.allowRefresh !== false) {
-      discard(response);
+      if (options.isCurrent && !await options.isCurrent(signal)) return unavailable;
+      signal.throwIfAborted();
+      if (!current()) return unavailable;
       const refreshed = await refreshProviderCredentials(
         "grok-cli",
         credentials,
@@ -128,25 +142,31 @@ export async function resolveGrokCliModels(credentials, options = {}) {
         policy,
         signal,
       );
+      if (!current()) return unavailable;
+      rejectCatalogAccess(refreshAccessDecision("grok-cli", refreshed));
       if (refreshed?.accessToken) {
         accessToken = refreshed.accessToken;
         // Persist acquired rotations even if the HTTP caller leaves during
         // the commit. Cancellation still prevents the subsequent catalog GET.
-        await onCredentialsRefreshed?.(refreshed);
+        if (await onCredentialsRefreshed?.(refreshed) === false) return unavailable;
         signal.throwIfAborted();
         response = await request(accessToken);
+        if (!response) return unavailable;
+        await inspectCatalogResponse("grok-cli", response, signal);
       }
     }
 
     if (!response.ok) {
-      discard(response);
       return {
         models: [],
         warning: `Grok CLI model discovery failed (${response.status}).`,
       };
     }
 
-    const data = await readModelCatalogResponse(response, signal);
+    const data = await readAccountCatalog("grok-cli", response, signal);
+    if (options.isCurrent && !await options.isCurrent(signal)) return unavailable;
+    signal.throwIfAborted();
+    if (!current()) return unavailable;
     const rows = modelEntries(data);
     if (!rows || !rows.every(([key, raw]) => {
       const item = typeof raw === "string" ? { id: raw } : raw;
@@ -161,7 +181,8 @@ export async function resolveGrokCliModels(credentials, options = {}) {
       : { models: [], complete: true, warning: "Grok CLI returned no selectable models." };
   } catch (error) {
     options.signal?.throwIfAborted();
-    if (policy?.strictProxy === true || error?.message?.startsWith("[ProxyFetch]")) throw error;
+    if (!current()) return unavailable;
+    if (catalogDenial(error) || policy?.strictProxy === true || error?.message?.startsWith("[ProxyFetch]")) throw error;
     if (deadline.signal.aborted) return { models: [], warning: "Grok CLI model discovery timed out." };
     log?.warn?.("Grok CLI model discovery failed", { error: safeRefreshErrorType(error) });
     return { models: [], warning: "Grok CLI model discovery failed." };

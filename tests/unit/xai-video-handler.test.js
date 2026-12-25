@@ -4,11 +4,11 @@
  * Covers:
  *  - `xai/` model prefix stripping before the body is forwarded upstream
  *  - byte-exact forwarding when no prefix rewrite is needed
- *  - multi-account selection (preferred connection id, rotation on 401)
+ *  - multi-account selection (preferred connection id, rotation on explicit quota)
  *  - NO rotation on 5xx creation errors (a job may already exist upstream)
  *  - connection id surfaced via x-kitsune-router-connection-id
  *  - GET polling pinned to x-connection-id, no rotation
- *  - refresh failure recorded via markAccountUnavailable (dashboard re-auth signal)
+ *  - no speculative account health writes on a generic access refusal
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
@@ -134,12 +134,12 @@ describe("handleVideoCreate", () => {
     );
   });
 
-  it("rotates to the next account on 401 (auth errors cannot have created a job)", async () => {
+  it("rotates to the next account on an explicit uncharged quota rejection", async () => {
     authMocks.getProviderCredentials
       .mockResolvedValueOnce(account({ connectionId: "conn-1", refreshToken: null }))
       .mockResolvedValueOnce(account({ connectionId: "conn-2", accessToken: "tok-2", refreshToken: null }));
     global.fetch
-      .mockResolvedValueOnce(jsonResponse({ error: "unauthorized" }, 401))
+      .mockResolvedValueOnce(jsonResponse({ error: { code: "quota_exceeded" } }, 429))
       .mockResolvedValueOnce(jsonResponse({ request_id: "r2" }));
 
     const res = await handleVideoCreate(makeRequest({ prompt: "x" }), "generations");
@@ -147,7 +147,7 @@ describe("handleVideoCreate", () => {
     expect(res.status).toBe(200);
     expect(res.headers.get("x-kitsune-router-connection-id")).toBe("conn-2");
     expect(authMocks.markAccountUnavailable).toHaveBeenCalledWith(
-      "conn-1", 401, expect.any(String), "xai", null
+      "conn-1", 429, expect.any(String), "xai", null
     );
   });
 
@@ -218,16 +218,28 @@ describe("handleVideoGet", () => {
     expect(global.fetch.mock.calls[0][0]).toBe("https://api.x.ai/v1/videos/req-1");
   });
 
-  it("records the failure when polling hits a terminal auth error with scoped __video__ model", async () => {
+  it("stops polling after an ambiguous authorization rejection without guessing account health", async () => {
     authMocks.getProviderCredentials.mockResolvedValueOnce(account({ refreshToken: null }));
     global.fetch.mockResolvedValueOnce(jsonResponse({ error: "unauthorized" }, 401));
 
     const res = await handleVideoGet(new Request("http://localhost/v1/videos/req-1"), "req-1");
 
     expect(res.status).toBe(401);
+    expect(res.headers.get("x-should-retry")).toBe("false");
+    expect(authMocks.markAccountUnavailable).not.toHaveBeenCalled();
+    expect(global.fetch).toHaveBeenCalledOnce();
+  });
+
+  it("scopes a confirmed polling quota lock to video and never rotates", async () => {
+    authMocks.getProviderCredentials.mockResolvedValueOnce(account());
+    global.fetch.mockResolvedValueOnce(jsonResponse({ error: "quota exhausted" }, 429));
+    const res = await handleVideoGet(new Request("http://localhost/v1/videos/req-1"), "req-1");
+    expect(res.status).toBe(429);
     expect(authMocks.markAccountUnavailable).toHaveBeenCalledWith(
-      "conn-1", 401, expect.any(String), "xai", "__video__"
+      "conn-1", 429, expect.any(String), "xai", "__video__"
     );
+    expect(authMocks.getProviderCredentials).toHaveBeenCalledOnce();
+    expect(global.fetch).toHaveBeenCalledOnce();
   });
 
   it("does not call markAccountUnavailable on 404 for unknown video id (#4009)", async () => {

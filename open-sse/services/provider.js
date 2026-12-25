@@ -1,4 +1,6 @@
 import { PROVIDERS } from "../config/providers.js";
+import { FORMATS } from "../translator/formats.js";
+import { CLAUDE_BLOCK, OPENAI_BLOCK } from "../translator/schema/blocks.js";
 import { stripThinkingSuffix } from "../translator/concerns/thinkingUnified.js";
 import { OPENAI_COMPAT_BASE, ANTHROPIC_COMPAT_BASE } from "../providers/shared.js";
 
@@ -35,7 +37,7 @@ export function resolveOpenAICompatibleApiType(provider, credentials = null) {
 export function detectFormat(body) {
   // OpenAI Responses API: has input (array or string) instead of messages[]
   // The Responses API accepts both input as array and input as a plain string
-  if (body.input && (Array.isArray(body.input) || typeof body.input === "string") && !body.messages) {
+  if (body.messages == null && (Array.isArray(body.input) || typeof body.input === "string")) {
     return "openai-responses";
   }
 
@@ -65,50 +67,31 @@ export function detectFormat(body) {
     return "openai";
   }
 
-  // Claude format: messages with content as array of objects with type
-  // Claude requires content to be array with specific structure
-  if (body.messages && Array.isArray(body.messages)) {
-    const firstMsg = body.messages[0];
-    
-    // If content is array, check if it follows Claude structure
-    if (firstMsg?.content && Array.isArray(firstMsg.content)) {
-      const firstContent = firstMsg.content[0];
-      
-      // Claude format has specific types: text, image, tool_use, tool_result
-      // OpenAI multimodal has: text, image_url (note the difference)
-      if (firstContent?.type === "text" && !body.model?.includes("/")) {
-        // Could be Claude or OpenAI multimodal
-        // Check for Claude-specific fields
-        if (body.system || body.anthropic_version) {
-          return "claude";
+  // This heuristic runs only when the endpoint has not fixed the dialect.
+  // Claude tools and thinking do not require a leading text block or system.
+  if (Array.isArray(body.messages)) {
+    if (body.system != null || body.anthropic_version) return FORMATS.CLAUDE;
+    if (typeof body.model !== "string" || !body.model.includes("/")) {
+      for (const message of body.messages) {
+        if (!Array.isArray(message?.content)) continue;
+        for (const block of message.content) {
+          switch (block?.type) {
+            case CLAUDE_BLOCK.IMAGE:
+              if (block.source?.type) return FORMATS.CLAUDE;
+              break;
+            case CLAUDE_BLOCK.TOOL_USE:
+            case CLAUDE_BLOCK.TOOL_RESULT:
+            case CLAUDE_BLOCK.THINKING:
+            case CLAUDE_BLOCK.REDACTED_THINKING:
+              return FORMATS.CLAUDE;
+            case OPENAI_BLOCK.IMAGE_URL:
+              return FORMATS.OPENAI;
+          }
         }
-        // Check if image format is Claude (source.type) vs OpenAI (image_url.url)
-        const hasClaudeImage = firstMsg.content.some(c => 
-          c.type === "image" && c.source?.type === "base64"
-        );
-        const hasOpenAIImage = firstMsg.content.some(c => 
-          c.type === "image_url" && c.image_url?.url
-        );
-        if (hasClaudeImage) return "claude";
-        if (hasOpenAIImage) return "openai";
-        
-        // If still unclear, check for tool format
-        const hasClaudeTool = firstMsg.content.some(c => 
-          c.type === "tool_use" || c.type === "tool_result"
-        );
-        if (hasClaudeTool) return "claude";
       }
     }
-    
-    // If content is string, it's likely OpenAI (Claude also supports this)
-    // Check for other Claude-specific indicators
-    if (body.system !== undefined || body.anthropic_version) {
-      return "claude";
-    }
   }
-
-  // Default to OpenAI format
-  return "openai";
+  return FORMATS.OPENAI;
 }
 
 // Get provider config (internal — no external runtime consumer)

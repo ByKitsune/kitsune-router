@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { fmtCompact, fmtCost } from "@/shared/utils/format.js";
+import { fmtCompact } from "@/shared/utils/format.js";
+import UsageCost from "@/shared/components/UsageCost";
 
 const periods = [["today", "Today"], ["30d", "30 days"], ["all", "All time"]];
 
@@ -61,14 +62,17 @@ export default function KeyUsageSummary({ row }) {
         </thead>
         <tbody className="text-text-main">
           {periods.map(([period, label]) => {
-            const { requests, promptTokens, completionTokens, cost } = row[period];
-            const tokens = promptTokens + completionTokens;
+            const { requests, promptTokens, completionTokens, totalTokens, cost } = row[period];
+            const tokens = totalTokens === undefined && Number.isSafeInteger(promptTokens) && Number.isSafeInteger(completionTokens)
+              ? promptTokens + completionTokens : totalTokens;
             return (
               <tr key={period}>
                 <th className="py-1 text-left font-normal" scope="row">{label}</th>
                 <td title={String(requests)}>{fmtCompact(requests)}</td>
-                <td title={String(tokens)}>{fmtCompact(tokens)}</td>
-                <td>{fmtCost(cost)}</td>
+                {Number.isSafeInteger(tokens) && tokens >= 0
+                  ? <td title={String(tokens)}>{fmtCompact(tokens)}</td>
+                  : <td>Not specified</td>}
+                <td><UsageCost value={cost} coverage={row[period].costCoverage?.totalCost} /></td>
               </tr>
             );
           })}

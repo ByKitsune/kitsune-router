@@ -27,12 +27,7 @@ describe("pingModelByKind reasoning models (#3010)", () => {
   });
 
   function jsonResponse(obj) {
-    return {
-      ok: true,
-      status: 200,
-      text: async () => JSON.stringify(obj),
-      json: async () => obj,
-    };
+    return Response.json(obj);
   }
 
   it("uses a 1024-token budget for the chat completions probe", async () => {

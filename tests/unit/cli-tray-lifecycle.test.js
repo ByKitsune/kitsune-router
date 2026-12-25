@@ -83,6 +83,7 @@ async function runLauncher({ tray, crash, shutdown = false }) {
     try { cp.execSync = () => ''; } catch {}
     try { cp.exec = (_command, _options, callback) => { if (callback) callback(null, ''); }; } catch {}
     Object.defineProperty(process.stdin, 'isTTY', { value: true });
+    Object.defineProperty(process.stdout, 'isTTY', { value: true });
     mock.module('./hooks/dataDirectory', () => ({ resolveDataDirectory: () => process.env.DATA_DIR }));
     mock.module('./hooks/sqliteRuntime', () => ({ ensureSqliteRuntime() {}, buildEnvWithRuntime: env => env }));
     mock.module('./hooks/runtimeSecrets', () => ({ buildSecretsEnv: () => ({}), getSecretsPath: () => '' }));
@@ -107,13 +108,15 @@ async function runLauncher({ tray, crash, shutdown = false }) {
         },
       };
     });
+    mock.module('./src/cli/api/client', () => ({ configure() {} }));
     mock.module('./src/cli/utils/input', () => ({ selectMenu: () => new Promise(() => {}) }));
     mock.module('./src/cli/utils/display', () => ({ clearScreen() {} }));
     mock.module('./src/cli/utils/endpoint', () => ({ getEndpoint: async () => ({ tunnelEnabled: false }) }));
   `);
   // The fixture isolates system calls through Bun plugin module stubs.
   const node = process.execPath;
-  const child = spawn(node, ["--preload", preload, path.join(dir, "cli.cjs"), "--skip-update", "--no-browser", "--host", "127.0.0.1", "--port", String(port), ...(tray ? ["--tray"] : [])], {
+  const child = spawn(node, ["--no-env-file", "--preload", preload, path.join(dir, "cli.cjs"), "--skip-update", "--no-browser", "--host", "127.0.0.1", "--port", String(port), ...(tray ? ["--tray"] : [])], {
+    cwd: dir,
     env: {
       PATH: process.env.PATH, HOME: dir, APPDATA: dir, DATA_DIR: dir, SystemRoot: dir,
       NODE_ENV: "test", RUN_REAL: "0", RUN_E2E: "0", RUN_LIVE_TESTS: "0", AG_CACHE_TEST: "0",

@@ -20,17 +20,17 @@ const DEFAULT_FALLBACK_MODEL = "oc/mimo-v2.5-free";
 // Normalize a capability entry to { enabled, roundRobin, models }. Backward-compat:
 // accept the legacy array form [{model, enabled}] (treated as enabled, fallback).
 function normalizeCapEntry(entry) {
-  if (Array.isArray(entry)) {
-    return { enabled: true, roundRobin: false, models: entry.map((e) => e?.model || e).filter(Boolean) };
+  if (!entry || typeof entry !== "object") return { enabled: false, roundRobin: false, models: [] };
+  const rows = Array.isArray(entry) ? entry : entry.models;
+  const models = [];
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const model = typeof row === "string" ? row : row?.model;
+    if (row?.enabled !== false && typeof model === "string" && model.trim()) models.push(model.trim());
   }
-  if (entry && typeof entry === "object") {
-    return {
-      enabled: entry.enabled !== false,
-      roundRobin: !!entry.roundRobin,
-      models: Array.isArray(entry.models) ? entry.models.filter(Boolean) : [],
-    };
-  }
-  return { enabled: false, roundRobin: false, models: [] };
+  // An explicitly populated but disabled pool is NOT a request to route to
+  // the default model. Keep the historical default for an empty toggle only.
+  const enabled = entry.enabled !== false && (!rows?.length || models.length > 0);
+  return { enabled, roundRobin: !!entry.roundRobin, models };
 }
 
 // Resolve one capability's full config. Enabled pools with no models fall back
@@ -131,14 +131,18 @@ function exchanges(items) {
     if (item?.type === RESPONSES_ITEM.FUNCTION_CALL || item?.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL) call(item.call_id);
     if (item?.type === RESPONSES_ITEM.FUNCTION_CALL_OUTPUT || item?.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL_OUTPUT) reply(item.call_id);
     if (item?.role === ROLE.TOOL) reply(item.tool_call_id);
+    if (item?.role === ROLE.ASSISTANT && item.function_call) call();
+    if (item?.role === "function") reply();
     for (const tc of Array.isArray(item?.tool_calls) ? item.tool_calls : []) call(tc?.id);
     for (const block of Array.isArray(item?.content) ? item.content : []) {
       if (block?.type === CLAUDE_BLOCK.TOOL_USE) call(block.id);
       if (block?.type === CLAUDE_BLOCK.TOOL_RESULT) reply(block.tool_use_id);
     }
     for (const part of Array.isArray(item?.parts) ? item.parts : []) {
-      if (part?.functionCall) call(part.functionCall.id);
-      if (part?.functionResponse) reply(part.functionResponse.id);
+      const invocation = part?.functionCall || part?.function_call;
+      const result = part?.functionResponse || part?.function_response;
+      if (invocation) call(invocation.id);
+      if (result) reply(result.id);
     }
   }
   const ranges = [];
@@ -154,12 +158,14 @@ function exchanges(items) {
 // Apply the existing 80% input budget only to capacity-adapter attempts.
 // Keep instructions in their original positions, not moved ahead of history.
 export function stripHistoryForContext(body, contextWindow) {
-  const key = ["messages", "input", "contents"].find(field => Array.isArray(body[field]));
-  if (!key || !body[key].length) return body;
-  const budget = (contextWindow || 200000) * 0.8;
+  const source = Array.isArray(body.request?.contents) ? body.request : body;
+  const key = ["messages", "input", "contents"].find(field => Array.isArray(source[field]));
+  if (!key || !source[key].length || !Number.isFinite(contextWindow) || contextWindow <= 0) return body;
+  const budget = contextWindow * 0.8;
   if (estimateInputTokens(body) <= budget) return body;
 
-  const items = body[key];
+  const replace = items => source === body ? { ...body, [key]: items } : { ...body, request: { ...source, [key]: items } };
+  const items = source[key];
   let tail = items.length - 1;
   while (tail > 0) {
     const previous = items[tail - 1];
@@ -169,7 +175,7 @@ export function stripHistoryForContext(body, contextWindow) {
   }
   const retained = new Set();
   const candidates = [];
-  let remaining = budget - estimateInputTokens({ ...body, [key]: [] });
+  let remaining = budget - estimateInputTokens(replace([]));
   for (const { start, end } of exchanges(items)) {
     const group = items.slice(start, end + 1);
     if (end >= tail || group.some(item => item?.role === ROLE.SYSTEM || item?.role === ROLE.DEVELOPER)) {
@@ -185,7 +191,7 @@ export function stripHistoryForContext(body, contextWindow) {
     for (let i = start; i <= end; i++) retained.add(i);
   }
   if (retained.size === items.length) return body;
-  return { ...body, [key]: items.filter((_, index) => retained.has(index)) };
+  return replace(items.filter((_, index) => retained.has(index)));
 }
 
 // Wrap a handleSingleModel callback so calls to a capacity-adapter model strip

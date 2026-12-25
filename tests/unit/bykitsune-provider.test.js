@@ -4,7 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // replace only the network boundary so no account or paid request is needed.
 vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
   proxyAwareFetch: (...args) => globalThis.fetch(...args),
+  getEnvProxyUrl: () => null,
 }));
+vi.mock("@/shared/utils/ssrfGuard.js", () => ({ fetchPublic: (...args) => fetch(...args) }));
 vi.mock("next/server", () => ({
   NextResponse: { json: (body, init) => Response.json(body, init) },
 }));

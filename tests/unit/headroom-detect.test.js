@@ -1,108 +1,159 @@
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import path from "node:path";
 
-const mocks = vi.hoisted(() => ({
-  execFileSync: vi.fn(() => Buffer.from(JSON.stringify([
-    { name: "headroom-ai", version: "0.45.0" },
-    { name: "tree-sitter", version: "0.26.0" },
-    { name: "tree-sitter-language-pack", version: "0.10.0" },
-    { name: "transformers", version: "5.5.0" },
-    { name: "huggingface-hub", version: "1.5.0" },
-  ]))),
-}));
-
-vi.mock("child_process", () => ({ execFileSync: mocks.execFileSync }));
+const execFile = vi.hoisted(() => vi.fn());
+vi.mock("child_process", () => ({ execFile }));
 vi.mock("@/lib/dataDir.mjs", () => ({ DATA_DIR: "/kitsune-headroom-detect-test" }));
 
-import { findHeadroomPython, getHeadroomStatus, getInstalledHeadroomExtras, isLoopbackHeadroomUrl } from "../../src/lib/headroom/detect.js";
+import { findHeadroomPython, getHeadroomStatus, getInstalledHeadroomExtras, isLoopbackHeadroomUrl, probeProxyRunning } from "../../src/lib/headroom/detect.js";
+import { parseHeadroomUrl } from "../../open-sse/rtk/headroomUrl.js";
+import { compressWithHeadroom } from "../../open-sse/rtk/headroom.js";
 
-afterEach(() => {
-  vi.clearAllMocks();
+const packages = ["Headroom.AI", "tree_sitter", "tree-sitter-language-pack", "transformers", "huggingface_hub"];
+const pipList = names => JSON.stringify(names.map(name => ({ name, version: "0.45.0" })));
+let directory, server;
+beforeEach(() => {
+  directory = mkdtempSync(path.join(tmpdir(), "kitsune headroom detection "));
+  execFile.mockReset().mockImplementation((_py, _args, _options, done) => done(new Error("not installed")));
 });
 
-describe("headroom detect", () => {
-  it("detects installed Headroom without mistaking proxy dependencies for the ML extra", () => {
-    const result = getInstalledHeadroomExtras("python3");
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  if (server) {
+    await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
+    server = null;
+  }
+  rmSync(directory, { recursive: true, force: true });
+});
 
-    expect(mocks.execFileSync).toHaveBeenCalledWith(
-      "python3",
-      ["-m", "pip", "list", "--format=json", "--disable-pip-version-check"],
-      expect.objectContaining({ windowsHide: true, timeout: 8000 }),
-    );
-    expect(result).toEqual({
-      installed: true,
-      version: "0.45.0",
-      managedProfile: false,
-      extras: { code: true, ml: false },
+async function serve(handler) {
+  server = createServer(handler);
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  return `http://127.0.0.1:${server.address().port}`;
+}
+
+describe("Headroom installation discovery", () => {
+  it("normalizes PEP 503 distribution names and requires all extra markers", async () => {
+    execFile.mockImplementation((_file, _args, _options, done) => done(null, pipList(packages)));
+    expect(await getInstalledHeadroomExtras("python3")).toEqual({
+      installed: true, managedProfile: false, version: "0.45.0", extras: { code: true, ml: false },
     });
+    execFile.mockImplementation((_file, _args, _options, done) => done(null, pipList([...packages, "torch"])));
+    expect((await getInstalledHeadroomExtras("python3")).extras).toEqual({ code: true, ml: true });
   });
 
-  it("prefers the interpreter that actually has headroom-ai installed", () => {
-    // headroom binary lives in a bin dir; the python next to it has headroom-ai.
-    const isWin = process.platform === "win32";
-    const binPython = isWin ? "\\opt\\hr\\bin\\python.exe" : "/opt/hr/bin/python3";
-    mocks.execFileSync.mockImplementation((py, args) => {
-      if (py === "where" || py === "which") return Buffer.from("/opt/hr/bin/headroom\n");
-      if (args[0] === "--version") return Buffer.from("Python 3.13.0\n");
-      if (args.join(" ") === "-m pip show headroom-ai") {
-        if (py === binPython) return Buffer.from("Name: headroom-ai\nVersion: 0.26.0\n");
-        throw new Error(`not installed in ${py}`);
+  it("uses the pipx CLI's adjacent Python, sharing concurrent detection without passing gateway secrets", async () => {
+    vi.stubEnv("JWT_SECRET", "synthetic-dashboard-secret");
+    vi.stubEnv("HEADROOM_PROXY_TOKEN", "synthetic-compressor-secret");
+    const windows = process.platform === "win32";
+    const bin = path.join(directory, "pipx venv", windows ? "Scripts" : "bin");
+    const python = path.join(bin, windows ? "python.exe" : "python");
+    const entry = path.join(bin, windows ? "headroom.exe" : "headroom");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(entry, "");
+    const link = path.join(directory, "headroom");
+    symlinkSync(entry, link);
+    const pip = vi.fn();
+    execFile.mockImplementation((file, args, options, done) => {
+      if (file === "which" || file === "where") return done(null, `${link}\n`);
+      if (file !== python) return done(new Error("wrong interpreter"));
+      if (args[0] === "--version") return done(null, "Python 3.14.0");
+      if (args.includes("list")) {
+        pip(file, args, options);
+        return done(null, pipList(packages));
       }
-      throw new Error(`unexpected execFileSync: ${py} ${args.join(" ")}`);
+      done(new Error("unexpected command"));
     });
-
-    expect(findHeadroomPython()).toBe(binPython);
+    const [status, extras, interpreter] = await Promise.all([
+      getHeadroomStatus(null), getInstalledHeadroomExtras(), findHeadroomPython(),
+    ]);
+    expect(interpreter).toBe(python);
+    expect(status).toMatchObject({ path: link, python, installed: true, version: "0.45.0", extras: { code: true, ml: false } });
+    expect(extras).toMatchObject({ installed: true, managedProfile: false, version: "0.45.0", extras: status.extras });
+    expect(pip).toHaveBeenCalledOnce();
+    const [, args, options] = pip.mock.calls[0];
+    expect(args).toContain("--no-index");
+    expect(options.env).not.toHaveProperty("JWT_SECRET");
+    expect(options.env).not.toHaveProperty("HEADROOM_PROXY_TOKEN");
+    expect(options.maxBuffer).toBeGreaterThan(0);
+    expect(options.timeout).toBeGreaterThan(0);
   });
 
-  it("requires Python 3.11 for a managed profile and checks executables without a shell", () => {
-    mocks.execFileSync.mockImplementation((_py, args) => {
-      if (args[0] === "--version") return Buffer.from("Python 3.10.18\n");
-      throw new Error("Unexpected executable probe");
+  it("requires Python 3.11 or newer for a managed profile", async () => {
+    execFile.mockImplementation((_py, args, _options, done) => {
+      if (args[0] === "--version") return done(null, "Python 3.10.18");
+      done(new Error("unexpected executable probe"));
     });
-    expect(findHeadroomPython({ preferHeadroom: false })).toBeNull();
-    expect(mocks.execFileSync).toHaveBeenCalledWith(
-      expect.any(String), ["--version"], expect.objectContaining({ timeout: 2000 }),
-    );
+    expect(await findHeadroomPython({ preferHeadroom: false })).toBeNull();
+  });
+});
+
+describe("Headroom status probes", () => {
+  it("shares one pinned local probe and keeps caller cancellation and public-only trust separate", async () => {
+    let respond;
+    const received = new Promise(resolve => { respond = resolve; });
+    const paths = [];
+    const url = await serve((req, res) => { paths.push(req.url); respond(res); });
+    const endpoint = `${url}/prefix/?secret=not-for-health`;
+    const abort = new AbortController();
+    const waiter = getHeadroomStatus(endpoint, { trustedLocal: true, signal: abort.signal });
+    const remaining = getHeadroomStatus(endpoint, { trustedLocal: true });
+    const response = await received;
+    abort.abort(new Error("left the dashboard"));
+    await expect(waiter).rejects.toThrow("left the dashboard");
+    expect(await probeProxyRunning(endpoint)).toBe(false);
+    response.end('{"status":"healthy","ready":true}');
+    await expect(remaining).resolves.toMatchObject({ installed: false, running: true, localUrl: true, canStart: false });
+    expect(paths).toEqual(["/prefix/health"]);
   });
 
-  it("keeps top-level installed flag true when extras are readable", async () => {
-    global.fetch = vi.fn(async () => new Response("ok", { status: 200 }));
-    mocks.execFileSync.mockImplementation((py, args) => {
-      if (py === "where" || py === "which") return Buffer.from("C:/Python/Scripts/headroom.exe\n");
-      if (["python3", "python"].includes(py) && args[0] === "--version") return Buffer.from("Python 3.13.0\n");
-      if (py === "python3" && args.join(" ") === "-m pip show headroom-ai") throw new Error("not installed in python3");
-      if (py === "python" && args.join(" ") === "-m pip show headroom-ai") return Buffer.from("Name: headroom-ai\nVersion: 0.26.0\n");
-      if (py === "python" && args.join(" ").startsWith("-m pip list ")) return Buffer.from(JSON.stringify([
-        { name: "headroom-ai", version: "0.26.0" },
-        { name: "tree-sitter", version: "0.25.0" },
-        { name: "tree-sitter-language-pack", version: "0.10.0" },
-      ]));
-      throw new Error(`unexpected execFileSync: ${py} ${args.join(" ")}`);
+  it("does not accept redirects, stale readiness, unrelated HTML, or oversized health bodies", async () => {
+    const paths = [];
+    const url = await serve((req, res) => {
+      paths.push(req.url);
+      if (req.url === "/redirect/health") res.writeHead(302, { location: "/health" });
+      else if (req.url === "/large/health") return res.end(' '.repeat(70_000) + 'ok');
+      else if (req.url === "/stale/health") return res.end('{"status":"healthy","ready":false}');
+      else if (req.url === "/html/health") return res.end("<html>login</html>");
+      res.end("ok");
     });
-
-    const status = await getHeadroomStatus("http://localhost:8787");
-
-    expect(status.installed).toBe(true);
-    expect(status.version).toBe("0.26.0");
-    expect(status.extras).toEqual({ code: true, ml: false });
+    for (const path of ["redirect", "large", "stale", "html"]) {
+      expect(await probeProxyRunning(`${url}/${path}`, { trustedLocal: true })).toBe(false);
+    }
+    expect(paths).not.toContain("/health");
+    expect(await probeProxyRunning(url, { trustedLocal: true })).toBe(true);
   });
 
-  it("treats a reachable external proxy as running without local CLI", async () => {
-    global.fetch = vi.fn(async () => new Response("ok", { status: 200 }));
-    mocks.execFileSync.mockImplementation(() => { throw new Error("pip unavailable"); });
+  it.each(["file:///tmp/headroom", "http://user:pass@localhost:8787", "http://localhost:0", "http://0.0.0.0",
+    "http://169.254.169.254", "http://[::ffff:a9fe:a9fe]", "http://metadata.google.internal", "http://localhost/#bad"])(
+    "rejects unsafe target %s even under local policy", async url => {
+      expect(parseHeadroomUrl(url)).toBeNull();
+      expect(isLoopbackHeadroomUrl(url)).toBe(false);
+      expect(await probeProxyRunning(url, { trustedLocal: true })).toBe(false);
+    },
+  );
 
-    const status = await getHeadroomStatus("http://headroom:8787");
-
-    expect(status.installed).toBe(false);
-    expect(status.running).toBe(true);
-    expect(status.localUrl).toBe(false);
-    expect(status.canStart).toBe(false);
-    expect(global.fetch).toHaveBeenCalledWith("http://headroom:8787/health", expect.any(Object));
+  it("never sends a prompt to an untrusted local destination or follows a compression redirect", async () => {
+    const paths = [];
+    const url = await serve((req, res) => {
+      paths.push(req.url);
+      res.writeHead(307, { location: "/redirected" });
+      res.end();
+    });
+    const body = { messages: [{ role: "assistant", content: "private context" }] };
+    expect(await compressWithHeadroom(body, { enabled: true, url })).toBeNull();
+    expect(paths).toEqual([]);
+    expect(await compressWithHeadroom(body, { enabled: true, url, trustedLocal: true })).toBeNull();
+    expect(paths).toEqual(["/v1/compress"]);
+    expect(body.messages[0].content).toBe("private context");
   });
 
-  it("recognizes loopback URLs for managed local mode", () => {
+  it("distinguishes loopback from an external container", () => {
     expect(isLoopbackHeadroomUrl("http://localhost:8787")).toBe(true);
-    expect(isLoopbackHeadroomUrl("http://127.0.0.1:8787")).toBe(true);
+    expect(isLoopbackHeadroomUrl("http://[::1]:8787")).toBe(true);
     expect(isLoopbackHeadroomUrl("http://headroom:8787")).toBe(false);
-    expect(isLoopbackHeadroomUrl("not-a-url")).toBe(false);
   });
 });

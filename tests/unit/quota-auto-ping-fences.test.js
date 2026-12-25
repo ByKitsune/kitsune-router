@@ -8,7 +8,7 @@ import { runQuotaAutoPingTick } from "@/shared/services/quotaAutoPing.js";
 import { refreshAndUpdateCredentials } from "@/app/api/usage/[connectionId]/route.js";
 
 const io = vi.hoisted(() => ({
-  db: null, settings: vi.fn(), proxy: vi.fn(), refresh: vi.fn(), usage: vi.fn(), send: vi.fn(),
+  db: null, settings: vi.fn(), proxy: vi.fn(), refresh: vi.fn(), needsRefresh: vi.fn(), usage: vi.fn(), send: vi.fn(),
 }));
 vi.mock("@/lib/db/driver.js", () => ({ getAdapter: async () => io.db, getAdapterSync: () => io.db }));
 vi.mock("@/lib/localDb", async () => ({
@@ -20,15 +20,22 @@ vi.mock("open-sse/services/usage.js", () => ({ getUsageForProvider: io.usage }))
 vi.mock("open-sse/services/usage/claude.js", () => ({ getClaudeUsage: io.usage }));
 vi.mock("open-sse/services/usage/codex.js", () => ({ getCodexUsage: io.usage }));
 vi.mock("open-sse/executors/index.js", () => ({
-  getExecutor: () => ({ needsRefresh: () => true, refreshCredentials: io.refresh }),
+  getExecutor: () => ({ needsRefresh: io.needsRefresh, refreshCredentials: io.refresh }),
 }));
 vi.mock("open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: io.send }));
 
 const grant = { accessToken: "rotated-access", refreshToken: "rotated-refresh" };
 let id, state;
+const now = Date.parse("2026-12-01T00:00:00.000Z");
+const resetAt = new Date(now).toISOString();
+const usage = active => ({ quotas: { "session (5h)": {
+  resetAt: active ? new Date(now + 18_000_000).toISOString() : resetAt, isActive: active, used: 1, total: 100,
+} } });
+const acceptedMessage = () => Response.json({ type: "message", stop_reason: "max_tokens", content: [{ type: "text", text: "OK" }] });
 
 beforeEach(async () => {
   vi.resetAllMocks();
+  vi.useFakeTimers({ toFake: ["Date"] }).setSystemTime(now);
   io.db = await createBunSqliteAdapter(":memory:");
   for (const table of ["_meta", "providerConnections", "connectionRuntime"]) {
     io.db.exec(buildCreateTableSql(table, TABLES[table]));
@@ -38,27 +45,99 @@ beforeEach(async () => {
   }));
   io.settings.mockResolvedValue({ claudeAutoPing: { connections: { [id]: true } } });
   io.proxy.mockResolvedValue({});
+  io.needsRefresh.mockReturnValue(true);
   io.refresh.mockResolvedValue(grant);
-  io.usage.mockResolvedValue({ quotas: { "session (5h)": { resetAt: "2020-01-01T00:00:00Z" } } });
-  io.send.mockResolvedValue(new Response("{}"));
+  io.usage.mockImplementation(async () => usage(io.send.mock.calls.length > 0));
+  io.send.mockImplementation(async () => acceptedMessage());
   state = { running: false, resetCache: {}, failureCache: {} };
 });
 
 afterEach(() => {
   io.db?.close();
   io.db = null;
+  vi.useRealTimers();
 });
 
 describe("auto-ping credential and reset commits", () => {
   it("uses a committed rotating grant and records the accepted reset only once", async () => {
     await runQuotaAutoPingTick(undefined, state);
     expect(await getProviderConnectionById(id)).toMatchObject({
-      ...grant, lastPingedResetKey: "2020-01-01T00:00:00.000Z",
+      ...grant, lastPingedResetKey: resetAt, quotaPingAttempt: { status: "active" },
     });
     await runQuotaAutoPingTick(undefined, state);
     expect(io.usage.mock.calls.map(([token]) => token)).toEqual([grant.accessToken, grant.accessToken]);
     expect(io.send).toHaveBeenCalledOnce();
     expect(io.send.mock.calls[0][1].headers.Authorization).toBe(`Bearer ${grant.accessToken}`);
+  });
+
+  it("admits only one POST when independent schedulers observe the same due window", async () => {
+    io.needsRefresh.mockReturnValue(false);
+    const both = Promise.withResolvers();
+    const arrived = Promise.withResolvers();
+    const observe = async () => {
+      if (io.usage.mock.calls.length === 2) arrived.resolve();
+      await both.promise;
+      return usage(false);
+    };
+    io.usage.mockImplementationOnce(observe).mockImplementationOnce(observe);
+    const first = runQuotaAutoPingTick(undefined, state);
+    const second = runQuotaAutoPingTick(undefined, { running: false, resetCache: {}, failureCache: {} });
+    await arrived.promise;
+    both.resolve();
+    await Promise.all([first, second]);
+    expect(io.send).toHaveBeenCalledOnce();
+    expect(await getProviderConnectionById(id)).toMatchObject({ lastPingedResetAt: resetAt, quotaPingAttempt: { status: "active" } });
+  });
+
+  it.each(["inactive", "receipt lost", "incomplete message"])("never claims activation or replays a charged Claude POST after %s", async mode => {
+    io.needsRefresh.mockReturnValue(false);
+    io.usage.mockResolvedValue(usage(false));
+    if (mode === "receipt lost") io.send.mockRejectedValueOnce(new Error("private-token"));
+    if (mode === "incomplete message") io.send.mockResolvedValueOnce(Response.json({ type: "message", content: [] }));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await runQuotaAutoPingTick(undefined, state);
+      const record = await getProviderConnectionById(id);
+      expect(record.quotaPingAttempt).toMatchObject({ resetAt, status: mode === "inactive" ? "inactive" : "unconfirmed" });
+      expect(record.lastPingedResetAt).toBeUndefined();
+      expect(record.lastPingAt).toBeUndefined();
+      expect(warn).toHaveBeenCalled();
+      expect(JSON.stringify(warn.mock.calls)).not.toContain("private-token");
+      vi.setSystemTime(now + 16 * 60_000);
+      await runQuotaAutoPingTick(undefined, { running: false, resetCache: {}, failureCache: {} });
+      expect(io.send).toHaveBeenCalledOnce();
+      const headers = new Headers(io.send.mock.calls[0][1].headers);
+      expect(headers.has("x-app")).toBe(false);
+      expect(headers.has("user-agent")).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("does not repeat a restricted Claude usage check with a live bearer", async () => {
+    io.needsRefresh.mockReturnValue(false);
+    io.usage.mockResolvedValue({ claudeAccessFailure: "claude_account_on_hold" });
+    await runQuotaAutoPingTick(undefined, state);
+    expect(await getProviderConnectionById(id)).toMatchObject({ isActive: false, testStatus: "restricted" });
+    await runQuotaAutoPingTick(undefined, { running: false, resetCache: {}, failureCache: {} });
+    expect(io.usage).toHaveBeenCalledOnce();
+    expect(io.send).not.toHaveBeenCalled();
+  });
+
+  it("refuses a ping when the proxy pool changed independently of the connection", async () => {
+    const data = { proxyPoolId: "new-egress" };
+    await updateProviderConnection(id, { providerSpecificData: data });
+    const proxy = { ...data, strictProxy: true, connectionProxyEnabled: true, connectionProxyUrl: "http://before.invalid" };
+    io.proxy.mockResolvedValue(proxy);
+    io.usage.mockImplementationOnce(async () => {
+      io.proxy.mockResolvedValue({ ...proxy, connectionProxyUrl: "http://after.invalid" });
+      return usage(false);
+    });
+    await runQuotaAutoPingTick(undefined, state);
+    expect(io.refresh.mock.calls[0][2]).toMatchObject(proxy);
+    expect(io.usage.mock.calls[0][1]).toMatchObject(proxy);
+    expect(io.send).not.toHaveBeenCalled();
+    expect((await getProviderConnectionById(id)).quotaPingAttempt).toBeUndefined();
   });
 
   it("keeps ordinary usage refresh on the newest persisted grant", async () => {
@@ -73,6 +152,8 @@ describe("auto-ping credential and reset commits", () => {
   it.each([
     ["replacement", { refreshToken: "replacement" }],
     ["new cap", { quotaCaps: { session: 25 } }],
+    ["pause", { pausedUntil: "2026-12-01T00:00:30Z" }],
+    ["restriction", { testStatus: "restricted" }],
     ["proxy change", { providerSpecificData: { strictProxy: true } }],
   ])("does not refresh after a %s during proxy resolution", async (_edit, patch) => {
     const started = Promise.withResolvers();
@@ -117,7 +198,7 @@ describe("auto-ping credential and reset commits", () => {
     const tick = runQuotaAutoPingTick(undefined, state);
     await started.promise;
     const changed = await updateProviderConnection(id, patch);
-    accepted.resolve(new Response("{}"));
+    accepted.resolve(acceptedMessage());
     await tick;
     expect(await getProviderConnectionById(id)).toEqual(changed);
     expect(io.send).toHaveBeenCalledOnce();

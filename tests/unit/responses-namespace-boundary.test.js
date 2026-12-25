@@ -60,7 +60,7 @@ describe("Responses namespace tools stay on a supported protocol boundary", () =
 
   it.each(["custom", "function"])("returns a local 400 for an ambiguous %s namespace before Chat dispatch or account writes", async type => {
     const body = source(type);
-    body.tools[1].tools.push({ ...body.tools[1].tools[0], description: "conflicting declaration" });
+    body.tools[1].tools.push({ type: type === "function" ? "custom" : "function", name: "exec" });
     const response = await handleChat(request({ ...body, model: "openrouter/openai/gpt-4o" }));
     expect(response.status).toBe(400);
     expect((await response.json()).error).toMatchObject({ code: "unsupported_parameter", param: "tools.1" });

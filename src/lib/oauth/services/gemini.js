@@ -2,15 +2,14 @@ import googleProfile from "../providers/gemini-cli.js";
 import { generatePKCE } from "../utils/pkce.js";
 import { googleOAuthRiskAccepted } from "open-sse/services/antigravityAccess.js";
 import { GEMINI_AUTH_USER_AGENT, GEMINI_CLI_API_CLIENT } from "open-sse/config/clientVersions.js";
-import open from "open";
 import { GEMINI_CONFIG, getGeminiOAuthClientMetadata } from "../constants/oauth.js";
 import { getServerCredentials } from "../config/index.js";
-import { startLocalServer, waitForCallbackParams } from "../utils/server.js";
-import { spinner as createSpinner } from "../utils/ui.js";
+import { spinner as createSpinner, browserLogin, loginFailure } from "../utils/ui.js";
+import { cancelGoogleSignIn } from "../utils/googlePkce.js";
 
 /**
  * Gemini CLI (Google Cloud Code Assist) OAuth Service
- * Uses standard OAuth2 Authorization Code flow (no PKCE)
+ * Uses the same PKCE-bound authorization as the dashboard.
  */
 export class GeminiCLIService {
   constructor() {
@@ -136,47 +135,22 @@ export class GeminiCLIService {
     try {
       spinner.text = "Starting local server...";
 
-      // Start local server for callback
-      let callbackParams = null;
-      const { port, close } = await startLocalServer((params) => {
-        callbackParams = params;
-      });
-
-      const redirectUri = `http://localhost:${port}/callback`;
-      spinner.succeed(`Local server started on port ${port}`);
-
-      // Generate state
       const { state, codeChallenge, codeVerifier } = generatePKCE();
-
-      // Build authorization URL
-      const authUrl = this.buildAuthUrl(redirectUri, state, codeChallenge);
-
-      console.log("\nOpening browser for Google authentication...");
-      console.log(`If browser doesn't open, visit:\n${authUrl}\n`);
-
-      // Open browser
-      await open(authUrl);
-
-      // Wait for callback
-      spinner.start("Waiting for Google authorization...");
+      let redirectUri;
+      let tokens;
       try {
-        await waitForCallbackParams(() => callbackParams);
+        const { code } = await browserLogin(spinner, {
+          provider: "gemini-cli", state,
+          buildAuthUrl: uri => {
+            redirectUri = uri;
+            return this.buildAuthUrl(uri, state, codeChallenge);
+          },
+        });
+        spinner.start("Exchanging code for tokens...");
+        tokens = await this.exchangeCode(code, redirectUri, codeVerifier, state);
       } finally {
-        close();
+        cancelGoogleSignIn(this.config, redirectUri, codeVerifier, state);
       }
-
-      if (callbackParams.error) {
-        throw new Error(callbackParams.error_description || callbackParams.error);
-      }
-
-      if (!callbackParams.code) {
-        throw new Error("No authorization code received");
-      }
-
-      spinner.start("Exchanging code for tokens...");
-
-      // Exchange code for tokens
-      const tokens = await this.exchangeCode(callbackParams.code, redirectUri, codeVerifier, callbackParams.state);
 
       spinner.text = "Fetching user info...";
 
@@ -196,8 +170,7 @@ export class GeminiCLIService {
       spinner.succeed(`Gemini CLI connected successfully! (${userInfo.email}, Project: ${projectId})`);
       return true;
     } catch (error) {
-      spinner.fail(`Failed: ${error.message}`);
-      throw error;
+      throw loginFailure(spinner, error);
     }
   }
 }

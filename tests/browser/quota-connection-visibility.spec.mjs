@@ -7,7 +7,7 @@ const accounts = [
   { id: "quota-reserve", provider: "codex", name: "Reserve", isActive: false },
 ].map((account) => ({ ...account, authType: "oauth" }));
 
-async function openTracker(page, connections = accounts, quotaDetails) {
+async function openTracker(page, connections = accounts, quotaDetails, path = "/dashboard/quota") {
   const login = await page.request.post("/api/auth/login", { data: { password: UI_TEST_PASSWORD } });
   expect(login.status()).toBe(200);
   const reads = [];
@@ -43,7 +43,7 @@ async function openTracker(page, connections = accounts, quotaDetails) {
       ...quotaDetails?.(url),
     } });
   });
-  await page.goto("/dashboard/quota");
+  await page.goto(path);
   return {
     reads, mutations,
     hide: (name) => page.getByRole("button", { name: new RegExp(`Hide connection.*${name}`) }),
@@ -178,6 +178,138 @@ test("phone users can hide and restore in memory when browser storage is blocked
   expect(errors).toEqual([]);
 });
 
+test("a bookmarked provider filters the first read and changes in place without losing the query or hash", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("quotaAutoRefresh", "false"));
+  const ui = await openTracker(page, accounts, null, "/dashboard/quota?view=compact&provider=codex#accounts");
+  const filter = page.getByRole("combobox", { name: "Filter quota providers" });
+  await expect(filter).toHaveValue("codex");
+  await expect(ui.quotas).toHaveCount(1);
+  expect(ui.reads).toEqual(["quota-reserve"]);
+  await expect(page.getByTitle("Enable auto-refresh")).toHaveAttribute("aria-pressed", "false");
+  const historyLength = await page.evaluate(() => history.length);
+  await filter.selectOption("github");
+  await expect(page).toHaveURL(/\/dashboard\/quota\?view=compact&provider=github#accounts$/);
+  await expect(ui.quotas).toHaveCount(2);
+  await expect(ui.hide("Reserve")).toHaveCount(0);
+  await page.reload();
+  await expect(filter).toHaveValue("github");
+  await expect(ui.quotas).toHaveCount(2);
+  await filter.selectOption("all");
+  await expect(page).toHaveURL(/\/dashboard\/quota\?view=compact#accounts$/);
+  await expect(ui.quotas).toHaveCount(3);
+  expect(await page.evaluate(() => history.length)).toBe(historyLength);
+  expect(ui.mutations).toEqual([]);
+});
+
+test("an access hold prevents automatic quota reads, activation, credit lookup and ping", async ({ page }) => {
+  const protectedRows = ["restricted", "needs_reauth"].map((testStatus, i) => ({
+    ...accounts[2], id: `quota-hold-${i}`, name: `Hold ${i}`, testStatus, lastError: "private-account-note",
+  }));
+  const ui = await openTracker(page, [...protectedRows, accounts[0]]);
+  await expect(ui.quotas).toHaveCount(1);
+  for (const row of protectedRows) {
+    const card = page.locator(".quota-account-card").filter({ hasText: row.name });
+    await expect(card.getByRole("alert")).toContainText(row.testStatus === "restricted" ? "Access restricted." : "Reconnect");
+    await expect(card.getByRole("switch", { name: "Enable connection" })).toBeDisabled();
+    for (const name of ["Refresh quota", "View Codex reset credit expiry", "Toggle auto-ping"]) {
+      await expect(card.getByRole("button", { name, exact: true })).toBeDisabled();
+    }
+    await expect(card).not.toContainText("private-account-note");
+  }
+  expect(ui.reads).toEqual(["quota-primary"]);
+  expect(ui.mutations).toEqual([]);
+});
+
+test("on phones a billing note leaves the Zed plan, measured quota and expiry visible", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const connections = [
+    { id: "quota-unreported", name: "No reading", provider: "ollama", authType: "apikey", isActive: false },
+    { id: "quota-zed", name: "Zed account", provider: "zed", authType: "oauth", isActive: true },
+  ];
+  const notice = "Ollama Cloud connected. No usage limits reported.";
+  await openTracker(page, connections, url => url.pathname.endsWith("unreported")
+    ? { quotas: {}, message: notice, activity: { range: "7d", requests: 11, usageUsd: 0.0012, models: [
+      { model: "model:example", requests: 11, usageUsd: 0.0012 },
+    ] } }
+    : {
+      plan: "Zed Pro",
+      message: "This Zed account has overdue invoices. Usage may be blocked until billing is resolved.",
+      quotas: { "Edit Predictions": { used: 7, total: 40, resetAt: "2099-01-01T00:00:00Z" } },
+    });
+  await expect(page.getByText(notice, { exact: true })).toHaveCount(1);
+  await expect(page.getByRole("button", { name: /Turn on Available/ })).toBeDisabled();
+  await expect(page.getByText("Zed Pro", { exact: true })).toBeVisible();
+  await expect(page.getByText(/overdue invoices/)).toHaveCount(1);
+  await expect(page.getByText("7 / 40", { exact: true })).toBeVisible();
+  await expect(page.getByText("82.5%", { exact: true })).toBeVisible();
+  await expect(page.getByText(/Resets in/)).toBeVisible();
+  const meter = page.getByRole("meter", { name: "Edit Predictions remaining" });
+  expect((await meter.boundingBox()).width).toBeGreaterThan(200);
+  await page.getByText("Usage (7d)", { exact: true }).click();
+  await expect(page.getByRole("row", { name: /model:example/ })).toContainText("$0.0012");
+  expect(await page.locator(".quota-account-card").evaluateAll(cards => cards.every(card => card.scrollWidth <= card.clientWidth))).toBe(true);
+});
+
+test("provider ordering is browser-local and paused accounts are not bulk targets", async ({ page }) => {
+  const ui = await openTracker(page, [
+    { ...accounts[0], pausedUntil: "2099-01-01T00:00:00Z" }, accounts[2],
+  ], () => ({ quotas: { session: { used: 100, total: 100, remaining: 0 } } }));
+  await expect(page.getByText("Paused until")).toBeVisible();
+  await expect(page.getByRole("button", { name: /Turn off Empty/ })).toBeDisabled();
+  await page.getByText("Providers on this page").click();
+  await expect(page.getByText("1 paused")).toBeVisible();
+  const cards = page.locator(".quota-account-card");
+  await expect(cards.first()).toContainText("Primary");
+  await page.getByRole("button", { name: /Move .*Codex up/ }).click();
+  await expect(cards.first()).toContainText("Reserve");
+  await page.reload();
+  await expect(cards.first()).toContainText("Reserve");
+  expect(ui.mutations).toEqual([]);
+});
+
+test("rejected auto-ping edits do not show an opt-in or erase a sibling setting", async ({ page }) => {
+  const original = { claudeAutoPing: { connections: { other: true } } };
+  let patch;
+  await page.route("**/api/settings", route => {
+    if (route.request().method() !== "PATCH") return route.fulfill({ json: original });
+    patch = route.request().postDataJSON();
+    return route.fulfill({ status: 403, json: { error: "private-settings-detail" } });
+  });
+  await openTracker(page, [{ ...accounts[0], provider: "claude" }]);
+  const toggle = page.getByRole("button", { name: "Toggle auto-ping" });
+  await expect(toggle).toBeEnabled();
+  await toggle.focus();
+  await expect(page.getByRole("tooltip")).toContainText("does not guarantee a new session");
+  await toggle.press("Enter");
+  await expect(page.getByText(/Could not confirm the change/)).toBeVisible();
+  await expect(toggle).toHaveAttribute("aria-pressed", "false");
+  await expect(page.getByText("private-settings-detail")).toHaveCount(0);
+  expect(patch).toEqual({ claudeAutoPing: { connections: { other: true, "quota-primary": true } } });
+  await page.getByRole("button", { name: "Reload quota settings" }).click();
+  await expect(toggle).toBeEnabled();
+  await expect(toggle).toHaveAttribute("aria-pressed", "false");
+});
+
+test("a saved row preference belongs to one account, never its provider siblings", async ({ page }) => {
+  let settings = { quotaVisibility: {}, claudeAutoPing: { connections: {} } };
+  await page.route("**/api/settings", route => {
+    if (route.request().method() === "PATCH") settings = { ...settings, ...route.request().postDataJSON() };
+    return route.fulfill({ json: settings });
+  });
+  const ui = await openTracker(page, accounts.slice(0, 2));
+  await expect(ui.quotas).toHaveCount(2);
+  const card = name => page.locator(".quota-account-card").filter({ has: page.getByText(name, { exact: true }) });
+  await card("Primary").getByRole("button", { name: "Hide quota requests" }).click();
+  await expect(card("Secondary").getByText("83%", { exact: true })).toBeVisible();
+  await expect(card("Primary").getByTitle("Show this quota row")).toBeVisible();
+  await page.reload();
+  await expect(card("Primary").getByTitle("Show this quota row")).toBeVisible();
+  await expect(ui.quotas).toHaveCount(1);
+  await card("Primary").getByTitle("Show this quota row").click();
+  await expect(ui.quotas).toHaveCount(2);
+  expect(ui.mutations).toEqual(["PATCH /api/settings", "PATCH /api/settings"]);
+});
+
 async function openCodexTracker(page, names, reply) {
   const requests = [];
   const forced = [];
@@ -239,6 +371,17 @@ test("Codex confirmation explains the spend and coalesces rapid clicks into one 
   expect(ui.forced).toEqual(["/api/usage/quota-codex-0"]);
 });
 
+test("a restricted credit listing gives account guidance, not a request-origin error", async ({ page }) => {
+  const ui = await openCodexTracker(page, ["Restricted account"], route => route.fulfill({
+    status: 403, json: { code: "upstream_account_restricted", message: "private-account-identifier" },
+  }));
+  await ui.expiry("Restricted account").click();
+  await expect(ui.details.getByRole("alert")).toHaveText("Access restricted. Check account access with the provider.");
+  await expect(ui.details).not.toContainText("private-account-identifier");
+  expect(ui.requests).toEqual([{ index: 0, method: "GET", body: "" }]);
+  expect(ui.forced).toEqual([]);
+});
+
 test("a stale selection refreshes the listing and quota on mobile without spending a replacement", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   const ui = await openCodexTracker(page, ["Daily"], (route, method) => method === "POST"
@@ -267,6 +410,7 @@ test("failed or ambiguous Codex receipts never show success, leak diagnostics or
     ["Busy", 409, { code: "reset_in_progress" }, "A Codex reset is already in progress"],
     ["Changed", 409, { code: "connection_changed" }, "The Codex connection changed."],
     ["Expired", 401, { code: "codex_auth_required" }, "Re-authorize the Codex connection."],
+    ["Held", 403, { code: "upstream_account_restricted", error: "private-reset-diagnostic" }, "Access restricted."],
     ["Denied", 403, { error: "private-reset-diagnostic" }, "Request denied."],
   ];
   const ui = await openCodexTracker(page, cases.map(([name]) => name), (route, _method, index) => {

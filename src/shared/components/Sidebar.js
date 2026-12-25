@@ -10,6 +10,7 @@ import * as Tooltip from "@radix-ui/react-tooltip";
 import { ArrowUpCircle, ArrowUpRight, ChevronDown, PanelLeftClose, PanelLeftOpen, Search, X } from "lucide-react";
 import { cn } from "@/shared/utils/cn";
 import { APP_CONFIG, BRAND, UPDATER_CONFIG } from "@/shared/constants/config";
+import { useGatewayShutdown } from "@/shared/hooks/useGatewayShutdown.js";
 import NavigationPending from "./navigation/NavigationPending";
 import NavigationIcon from "./navigation/NavigationIcon";
 import { findNavigationRoute, getNavigationGroups, isNavigationRoute } from "./navigation/dashboardNavigation";
@@ -27,7 +28,7 @@ export default function Sidebar({ onClose, collapsed = false, onToggleCollapsed,
   const [mediaDisclosure, setMediaDisclosure] = useState(null);
   const mediaOpen = mediaDisclosure?.pathname === pathname
     ? mediaDisclosure.open : mediaActive;
-  const [isDisconnected, setIsDisconnected] = useState(false);
+  const shutdown = useGatewayShutdown();
   const [updateInfo, setUpdateInfo] = useState(null);
   const [showUpdateModal, setShowUpdateModal] = useState(false);
   const [isUpdating, setIsUpdating] = useState(false);
@@ -41,11 +42,14 @@ export default function Sidebar({ onClose, collapsed = false, onToggleCollapsed,
   const updateTitleId = useId();
   const updateDialog = useRef(null);
   const shutdownTimer = useRef(null);
-  const copyingCommand = useRef(false);
+  const copyingCommand = useRef(null);
 
   const INSTALL_CMD = UPDATER_CONFIG.installCmdLatest;
 
-  useEffect(() => () => clearInterval(shutdownTimer.current), []);
+  useEffect(() => () => {
+    copyingCommand.current = null;
+    clearInterval(shutdownTimer.current);
+  }, []);
 
   useEffect(() => {
     let frame;
@@ -77,10 +81,10 @@ export default function Sidebar({ onClose, collapsed = false, onToggleCollapsed,
   useEffect(() => {
     const dialog = updateDialog.current;
     if (!dialog) return;
-    if ((showUpdateModal || isUpdating || isDisconnected) && !dialog.open) dialog.showModal();
-    if (!showUpdateModal && !isUpdating && !isDisconnected && dialog.open) dialog.close();
+    if ((showUpdateModal || isUpdating) && !dialog.open) dialog.showModal();
+    if (!showUpdateModal && !isUpdating && dialog.open) dialog.close();
     if (isUpdating && !showUpdateModal) dialog.querySelector("h2")?.focus();
-  }, [showUpdateModal, isUpdating, isDisconnected]);
+  }, [showUpdateModal, isUpdating, shutdown.accepted]);
 
   useEffect(() => { mediaDialog.current?.close(); }, [compact, pathname]);
 
@@ -119,10 +123,14 @@ export default function Sidebar({ onClose, collapsed = false, onToggleCollapsed,
 
   // Do not stop the server if the command could not actually be copied.
   const handleCopyAndShutdown = async () => {
-    if (shutdownTimer.current || copyingCommand.current) return;
-    copyingCommand.current = true;
+    if (shutdownTimer.current || copyingCommand.current || shutdown.pending || shutdown.accepted) return;
+    shutdown.reset();
+    const operation = {};
+    copyingCommand.current = operation;
     const didCopy = await copyCommand();
-    copyingCommand.current = false;
+    // A delayed clipboard permission prompt can outlive the dialog.
+    if (copyingCommand.current !== operation) return;
+    copyingCommand.current = null;
     if (!didCopy) return;
     let remaining = UPDATER_CONFIG.shutdownCountdownSec;
     setShutdownCountdown(remaining);
@@ -132,14 +140,15 @@ export default function Sidebar({ onClose, collapsed = false, onToggleCollapsed,
       if (remaining <= 0) {
         clearInterval(shutdownTimer.current);
         shutdownTimer.current = null;
-        fetch("/api/version/shutdown", { method: "POST" }).catch(() => {});
-        setIsDisconnected(true);
+        void shutdown.request();
       }
     }, 1000);
   };
 
   const handleCancelUpdate = () => {
-    if (shutdownCountdown > 0) return;
+    if (shutdownCountdown > 0 || shutdown.pending) return;
+    copyingCommand.current = null;
+    if (!shutdown.accepted) shutdown.reset();
     setShowUpdateModal(false);
     setIsUpdating(false);
     setShutdownCountdown(0);
@@ -234,8 +243,11 @@ export default function Sidebar({ onClose, collapsed = false, onToggleCollapsed,
         ref={updateDialog}
         aria-labelledby={updateTitleId}
         className="dashboard-update-dialog m-auto rounded-2xl border border-border-subtle shadow-elevated max-h-[calc(100dvh-32px)] w-[calc(100vw-32px)] max-w-lg overflow-y-auto overscroll-contain bg-surface p-6 text-text-main backdrop:bg-black/50 backdrop:overflow-hidden backdrop:overscroll-contain sm:p-8"
-        onCancel={(event) => { if (shutdownCountdown > 0) event.preventDefault(); }}
-        onClose={() => { setShowUpdateModal(false); setIsUpdating(false); }}
+        onCancel={(event) => {
+          if (shutdownCountdown > 0 || shutdown.pending) event.preventDefault();
+          else handleCancelUpdate();
+        }}
+        onClose={handleCancelUpdate}
       >
         {showUpdateModal ? (
           <div>
@@ -256,7 +268,7 @@ export default function Sidebar({ onClose, collapsed = false, onToggleCollapsed,
             onCopyAndShutdown={handleCopyAndShutdown}
             onCancel={handleCancelUpdate}
             countdown={shutdownCountdown}
-            isDisconnected={isDisconnected}
+            shutdown={shutdown}
           />
         )}
       </dialog>
@@ -287,17 +299,15 @@ function containDialogFocus(event) {
   if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
 }
 
-function ManualUpdatePanel({ titleId, latestVersion, installCmd, copyFeedback, onCopyAndShutdown, onCancel, countdown, isDisconnected }) {
-  const isCountingDown = countdown > 0;
+function ManualUpdatePanel({ titleId, latestVersion, installCmd, copyFeedback, onCopyAndShutdown, onCancel, countdown, shutdown }) {
+  const busy = countdown > 0 || shutdown.pending;
   return (
     <div className="w-full">
       <h2 id={titleId} tabIndex={-1} className="text-2xl font-semibold tracking-tight">Update {BRAND.name}{latestVersion ? ` to v${latestVersion}` : ""}</h2>
-      <p className="mt-4 text-sm leading-6 text-text-muted" role="status">
-        {isDisconnected
+      <p className={cn("mt-4 text-sm leading-6", shutdown.error ? "text-red-500" : "text-text-muted")} role={shutdown.error ? "alert" : "status"}>
+        {shutdown.error || (shutdown.accepted
           ? "Shutdown requested. If the gateway is still running, stop it before installing."
-          : isCountingDown
-            ? `Command copied. Server will stop in ${countdown}s...`
-            : "Copy the install command before stopping the server."}
+          : busy ? "Requesting shutdown..." : "Copy the install command before stopping the server.")}
       </p>
 
       <p className="mb-3 mt-6 text-sm font-semibold">Install command</p>
@@ -308,19 +318,19 @@ function ManualUpdatePanel({ titleId, latestVersion, installCmd, copyFeedback, o
 
       <ol className="mb-6 list-decimal space-y-2 pl-5 text-sm leading-6">
         <li>Choose <strong>Copy &amp; shut down</strong> below.</li>
-        <li>Paste the command into your terminal and press Enter.</li>
+        <li>Wait for the gateway to stop before running the command in your terminal.</li>
         <li>Run <code className="font-mono">{BRAND.binary}</code> again after installation.</li>
       </ol>
 
-      {isDisconnected ? (
+      {shutdown.accepted ? (
         <button type="button" className="min-h-11 w-full bg-surface-2 px-5 text-sm font-semibold" onClick={() => globalThis.location.reload()}>Reload page</button>
       ) : (
         <div className="flex gap-2">
-          <button type="button" className="min-h-11 bg-surface-2 px-5 text-sm font-semibold disabled:opacity-60" onClick={onCancel} disabled={isCountingDown}>
+          <button type="button" className="min-h-11 bg-surface-2 px-5 text-sm font-semibold disabled:opacity-60" onClick={onCancel} disabled={busy}>
             Cancel
           </button>
-          <button type="button" className="min-h-11 flex-1 bg-brand-500 px-5 text-sm font-semibold text-white dark:text-bg disabled:opacity-60" onClick={onCopyAndShutdown} disabled={isCountingDown}>
-            {isCountingDown ? `Stopping in ${countdown}s` : "Copy & shut down"}
+          <button type="button" className="min-h-11 flex-1 bg-brand-500 px-5 text-sm font-semibold text-white dark:text-bg disabled:opacity-60" onClick={onCopyAndShutdown} disabled={busy}>
+            {countdown > 0 ? `Stopping in ${countdown}s` : shutdown.pending ? "Requesting shutdown..." : "Copy & shut down"}
           </button>
         </div>
       )}
@@ -336,5 +346,5 @@ ManualUpdatePanel.propTypes = {
   onCopyAndShutdown: PropTypes.func.isRequired,
   onCancel: PropTypes.func.isRequired,
   countdown: PropTypes.number,
-  isDisconnected: PropTypes.bool,
+  shutdown: PropTypes.shape({ pending: PropTypes.bool, accepted: PropTypes.bool, error: PropTypes.string }).isRequired,
 };

@@ -382,11 +382,16 @@ describe("delegated project discovery and onboarding", () => {
       paths.push(url);
       if (paths.length > 1) return Response.json({ done: true, response: { cloudaicompanionProject: "must-not-dispatch" } });
       const response = Response.json({ allowedTiers: [{ id: "fixture-tier", isDefault: true }] });
-      const json = response.json.bind(response);
-      response.json = async () => { const value = await json(); caller.abort(reason); return value; };
-      return response;
+      const reader = response.body.getReader();
+      return new Response(new ReadableStream({
+        async pull(controller) {
+          const { value, done } = await reader.read();
+          if (done) { caller.abort(reason); controller.close(); }
+          else controller.enqueue(value);
+        },
+      }));
     };
-    expect(await outcome(projects.getProjectIdForConnection(connection, "synthetic-access", "gemini-cli", { strictProxy: true }, caller.signal))).toBe(reason);
+    expect(await outcome(projects.getProjectIdForConnection(connection, "synthetic-access", "gemini-cli", { strictProxy: true }, caller.signal, true))).toBe(reason);
     expect(paths).toHaveLength(1);
   });
 
@@ -403,11 +408,11 @@ describe("delegated project discovery and onboarding", () => {
       const pending = projects.getProjectIdForConnection(connection, "synthetic-access", "gemini-cli", policy);
       expect(await promptly(pending, 1500)).toBeNull();
       expect(await promptly(closed.promise.then(() => true))).toBe(true);
-      expect(warnings.mock.calls).toEqual([["[ProjectId] Project lookup failed (TimeoutError)"]]);
+      expect(warnings).not.toHaveBeenCalled();
     } finally { warnings.mockRestore(); }
   });
 
-  it("bounds each onboard response body and stops after the existing retry cap", async () => {
+  it("closes a stalled onboard body without replaying an ambiguous enrollment", async () => {
     const connection = `delegated-${++identity}`;
     const warnings = vi.spyOn(console, "warn").mockImplementation(() => {});
     let requests = 0;
@@ -422,13 +427,10 @@ describe("delegated project discovery and onboarding", () => {
           res.write('{"done":');
         }
       });
-      expect(await promptly(projects.getProjectIdForConnection(connection, "synthetic-access", "gemini-cli", policy), 3800)).toBeNull();
-      expect(requests).toBe(6);
-      await vi.waitFor(() => expect(closedBodies).toBe(5), { timeout: 1000 });
-      expect(warnings.mock.calls).toEqual([
-        ...Array.from({ length: 5 }, (_, i) => [`[ProjectId] onboardUser attempt ${i + 1} aborted (timeout or connection removed)`]),
-        ["[ProjectId] could not fetch projectId for connection", connection.slice(0, 8)],
-      ]);
+      expect(await promptly(projects.getProjectIdForConnection(connection, "synthetic-access", "gemini-cli", policy, null, true), 1500)).toBeNull();
+      expect(requests).toBe(2);
+      await vi.waitFor(() => expect(closedBodies).toBe(1), { timeout: 1000 });
+      expect(warnings).not.toHaveBeenCalled();
     } finally { warnings.mockRestore(); }
   });
 
@@ -446,11 +448,11 @@ describe("delegated project discovery and onboarding", () => {
           res.end('{"done":true,"response":{"cloudaicompanionProject":"must-not-trust-denied-project"}}');
         }
       });
-      expect(await projects.getProjectIdForConnection(connection, "synthetic-access", "gemini-cli", policy)).toBeNull();
+      expect(await projects.getProjectIdForConnection(connection, "synthetic-access", "gemini-cli", policy, null, true)).toBeNull();
       expect(paths).toHaveLength(2);
       expect(paths[0]).toContain("loadCodeAssist");
       expect(paths[1]).toContain("onboardUser");
-      expect(warnings.mock.calls).toEqual([["[ProjectId] could not fetch projectId for connection", connection.slice(0, 8)]]);
+      expect(warnings).not.toHaveBeenCalled();
     } finally { warnings.mockRestore(); }
   });
 
@@ -464,7 +466,7 @@ describe("delegated project discovery and onboarding", () => {
       else { res.end('{"done":false}'); setTimeout(entered.resolve, 20); }
     });
     const caller = new AbortController();
-    const pending = outcome(projects.getProjectIdForConnection(connection, "synthetic-access", "gemini-cli", policy, caller.signal));
+    const pending = outcome(projects.getProjectIdForConnection(connection, "synthetic-access", "gemini-cli", policy, caller.signal, true));
     await entered.promise;
     const reason = new Error("left during project backoff");
     caller.abort(reason);

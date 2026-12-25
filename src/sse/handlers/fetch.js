@@ -2,6 +2,7 @@ import { nativeProfilesOnly } from "open-sse/services/nativeProfileGuard.js";
 import { withAccountLoad } from "../services/accountLoad.js";
 import {
   getProviderCredentials,
+  revalidateAccountAdmission,
   markAccountUnavailable,
   clearAccountError,
   extractApiKey,
@@ -11,6 +12,9 @@ import { getSettings, getCombos, isApiKeyRequired } from "@/lib/localDb";
 import { AI_PROVIDERS, resolveProviderId } from "@/shared/constants/providers.js";
 import { handleFetchCore, getFetchAccountTransportFailure } from "open-sse/handlers/fetch/index.js";
 import { getWebFetchFormatError } from "open-sse/config/webFetchFormats.js";
+import { FETCH_TIMEOUT_MS } from "open-sse/config/mediaConfig.js";
+import { ACCESS_DECISION, providerAccessDetails } from "open-sse/services/providerAccess.js";
+import { recordProviderAccessFailure } from "../services/providerAccessState.js";
 import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import * as log from "../utils/logger.js";
@@ -22,8 +26,8 @@ import { publicMessage } from "open-sse/utils/clientErrors.js";
 import { withInferenceLimit } from "@/lib/rateLimit/inferenceLimit.js";
 import { withInferenceJsonBody } from "../utils/inferenceJson.js";
 
-function localFailureResponse(status, message) {
-  const response = errorResponse(status, message);
+function localFailureResponse(status, message, diagnostics) {
+  const response = errorResponse(status, message, diagnostics);
   response.headers.set("x-should-retry", "false");
   return response;
 }
@@ -71,8 +75,8 @@ export async function handleFetch(request) {
     // The UI sends `model` because the provider is the fetch model selector.
     const providerInput = body.provider || body.model;
     const targetUrl = body.url;
-    log.request("POST", `${reqUrl.pathname} | ${providerInput}`);
-    if (!providerInput || typeof providerInput !== "string") {
+    log.request("POST", reqUrl.pathname);
+    if (typeof providerInput !== "string" || !providerInput.trim()) {
       log.warn("FETCH", "Missing provider/model");
       return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing required field: provider (or model)");
     }
@@ -82,34 +86,39 @@ export async function handleFetch(request) {
       return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing required field: url");
     }
 
-    // Validate URL format
-    try {
-      new URL(targetUrl);
-    } catch {
-      log.warn("FETCH", "Invalid URL", { url: targetUrl });
-      return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid URL format");
+    const target = URL.parse(targetUrl);
+    if (!target || target.username || target.password || !["https:", "http:"].includes(target.protocol)) {
+      return localFailureResponse(HTTP_STATUS.BAD_REQUEST, "A public HTTP(S) URL without credentials is required");
+    }
+    if (body.max_characters !== undefined && !Number.isSafeInteger(body.max_characters)) {
+      return localFailureResponse(HTTP_STATUS.BAD_REQUEST, "max_characters must be an integer");
     }
 
-    // SSRF guard: reject internal/private/metadata targets
+    // The DNS-only target check precedes account selection. Bound its wait
+    // independently from the subsequent pinned provider request.
+    let onAbort;
+    const deadline = new AbortController();
+    const timer = setTimeout(() => deadline.abort(), FETCH_TIMEOUT_MS);
+    const signal = AbortSignal.any([request.signal, deadline.signal]);
     try {
-      let onAbort;
-      try {
-        await Promise.race([
-          assertPublicUrlAsync(targetUrl),
-          new Promise((_, reject) => {
-            onAbort = () => reject(request.signal.reason);
-            request.signal.addEventListener("abort", onAbort, { once: true });
-            if (request.signal.aborted) onAbort();
-          }),
-        ]);
-      } finally {
-        if (onAbort) request.signal.removeEventListener("abort", onAbort);
-      }
-    } catch (err) {
+      await Promise.race([
+        assertPublicUrlAsync(targetUrl),
+        new Promise((_, reject) => {
+          onAbort = () => reject(signal.reason);
+          signal.addEventListener("abort", onAbort, { once: true });
+          if (signal.aborted) onAbort();
+        }),
+      ]);
+    } catch {
       if (request.signal.aborted) return cancelledResponse();
-      log.warn("FETCH", "Blocked URL", { url: targetUrl });
-      return errorResponse(HTTP_STATUS.BAD_REQUEST, err.message);
+      if (deadline.signal.aborted) return localFailureResponse(504, "Target validation timed out");
+      log.warn("FETCH", "Blocked URL");
+      return localFailureResponse(HTTP_STATUS.BAD_REQUEST, "Target URL is not publicly accessible");
+    } finally {
+      clearTimeout(timer);
+      if (onAbort) signal.removeEventListener("abort", onAbort);
     }
+    if (request.signal.aborted) return cancelledResponse();
 
     // Combo expansion: providerInput may be a combo name → run fallback/round-robin across providers
     const combos = await getCombos();
@@ -123,7 +132,7 @@ export async function handleFetch(request) {
       return handleComboChat({
         body,
         models: comboModels,
-        handleSingleModel: (b, m) => handleSingleProviderFetch(b, m, request, apiKey, settings),
+        handleSingleModel: (b, m) => handleSingleProviderFetch(b, m, request),
         log,
         comboName: providerInput,
         comboStrategy,
@@ -132,14 +141,17 @@ export async function handleFetch(request) {
       });
     }
 
-    return handleSingleProviderFetch(body, providerInput, request, apiKey, settings);
+    return handleSingleProviderFetch(body, providerInput, request);
   }));
 }
 
-const handleSingleProviderFetch = withAccountLoad(async (accountLoad, body, providerInput, request, apiKey, settings) => {
+const handleSingleProviderFetch = withAccountLoad(async (accountLoad, body, providerInput, request) => {
   const targetUrl = body.url;
   const format = body.format;
   const maxCharacters = body.max_characters;
+  if (typeof providerInput !== "string" || !providerInput.trim()) {
+    return localFailureResponse(HTTP_STATUS.BAD_REQUEST, "Invalid web fetch provider selector");
+  }
   const discoveredAlias = /^([^/]+)\/fetch$/.exec(providerInput)?.[1];
   const providerId = resolveProviderId(discoveredAlias ?? providerInput);
   const resolvedProvider = Object.hasOwn(AI_PROVIDERS, providerId) ? AI_PROVIDERS[providerId] : null;
@@ -238,10 +250,17 @@ const handleSingleProviderFetch = withAccountLoad(async (accountLoad, body, prov
       refreshedCredentials = await checkAndRefreshToken(providerId, credentials, { signal: request.signal });
     } catch (error) {
       if (request.signal.aborted) return cancelledResponse();
+      const denied = providerAccessDetails(error?.[ACCESS_DECISION], providerId);
+      if (denied) return localFailureResponse(denied.status, denied.message, { code: denied.code });
       throw error;
     }
     if (request.signal.aborted) return cancelledResponse();
 
+    if (credentials._healthWriteFence && !await revalidateAccountAdmission(credentials, refreshedCredentials, fetchLockKey)) {
+      if (request.signal.aborted) return cancelledResponse();
+      excludeConnectionIds.add(credentials.connectionId);
+      continue;
+    }
     const result = await handleFetchCore({
       url: targetUrl,
       format,
@@ -256,12 +275,17 @@ const handleSingleProviderFetch = withAccountLoad(async (accountLoad, body, prov
           accessToken: newCreds.accessToken,
           refreshToken: newCreds.refreshToken,
           providerSpecificData: newCreds.providerSpecificData,
-          testStatus: "active"
-        });
+          existingProviderSpecificData: refreshedCredentials._writeFence?.connection?.providerSpecificData ?? credentials.providerSpecificData,
+        }, { expected: refreshedCredentials._writeFence });
       }
     });
 
     if (request.signal.aborted) return cancelledResponse();
+    const restriction = result.diagnostics?.[ACCESS_DECISION];
+    if (restriction) {
+      await recordProviderAccessFailure(credentials.connectionId, restriction, { ...refreshedCredentials._writeFence, signal: request.signal });
+      return localFailureResponse(result.status, result.diagnostics.message, { code: result.diagnostics.code });
+    }
     if (result.localFailure) return localFailureResponse(result.status || 502, result.error || "Fetch failed");
 
     if (result.success) {
@@ -277,6 +301,7 @@ const handleSingleProviderFetch = withAccountLoad(async (accountLoad, body, prov
       result.error,
       providerId,
       fetchLockKey,
+      ...(credentials._healthWriteFence ? [null, null, credentials._healthWriteFence] : []),
     );
 
     if (shouldFallback) {

@@ -2,27 +2,31 @@ import { lowerResponsesNamespaces, attachNamespaceMetadata } from "./concerns/re
 import { FORMATS, isGoogleFormat } from "./formats.js";
 import { ensureToolCallIds, fixMissingToolResponses } from "./concerns/toolCall.js";
 import { clampClaudeOutputTokens, prepareClaudeRequest, ensureTrailingUserTurn, usesCallerClaudeCache } from "./formats/claude.js";
-import { cloakClaudeTools, decloakStreamChunk } from "../utils/claudeCloaking.js";
+import { decloakStreamChunk } from "../utils/claudeCloaking.js";
 import { compressToolNames, decloakOpenAIChunk } from "../utils/toolCompressor.js";
 import { filterToOpenAIFormat } from "./formats/openai.js";
 import { limitTranslatedOpenAIOutput, stripUnsupportedChatExtensions, validateSupportedParams } from "./concerns/paramSupport.js";
-import { applyThinking, captureThinking, stripThinkingSuffix } from "./concerns/thinkingUnified.js";
+import { applyThinking, captureThinking, parseSuffix, stripThinkingSuffix } from "./concerns/thinkingUnified.js";
 import { getThinkingContext, setThinkingContext } from "./concerns/thinking.js";
 import { captureSessionId } from "../utils/sessionManager.js";
 import { PROVIDERS } from "../providers/index.js";
 import { ROLE, GEMINI_ROLE } from "./schema/roles.js";
 import { CLAUDE_BLOCK } from "./schema/index.js";
 import { extractResponseError, responseErrorToClient } from "./concerns/responseError.js";
+import { geminiGenerationFailure } from "./concerns/finishReason.js";
+import { normalizeGeminiFrame } from "./concerns/googleResponse.js";
 import { lowerKimiDeferredTools } from "./concerns/deferredTools.js";
 import { ownRequestBody } from "./concerns/requestOwnership.js";
 import { captureGatewayReasoning, restoreGatewayReasoning } from "./concerns/gatewayReasoning.js";
 import { rejectUnsupportedTranslationMedia } from "./concerns/requestMedia.js";
 import { unsupportedResponseMedia } from "./concerns/responseMedia.js";
 import { compressGeminiToolNames } from "./concerns/geminiToolNames.js";
-import { normalizeAntigravityToolAliases } from "./formats/gemini.js";
+import { normalizeGoogleRequestAliases } from "./formats/gemini.js";
+import { normalizeGoogleThinkingAliases } from "./concerns/googleThinking.js";
 import { getModelUpstreamId } from "../config/providerModels.js";
 import { canonicalizeProviderId } from "../providers/identity.js";
 import { assertClaudeAllowlist, hasClaudeToolAllowlist, narrowClaudeToolAllowlist } from "./concerns/claudeToolAllowlist.js";
+import { stageClaudeInlineTools } from "./concerns/claudeInlineTools.js";
 
 // Registry for translators. Lazy-init guards against circular-import order:
 // translator modules call register() (side-effect) before this module's body runs.
@@ -123,9 +127,14 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
   ensureInitialized();
   rejectGoKimiDeferredTools(sourceFormat, targetFormat, provider, model, body);
   body = ownRequestBody(body, requestContext);
+  const googleSource = isGoogleFormat(sourceFormat);
+  if (!requestContext?.googleNormalized) {
+    if (googleSource || isGoogleFormat(targetFormat)) normalizeGoogleThinkingAliases(body);
+    if (googleSource) body = normalizeGoogleRequestAliases(body, targetFormat);
+  }
   const preserveCallerCache = requestContext?.preserveCallerCache ?? usesCallerClaudeCache(sourceFormat, targetFormat, provider, body);
   validateSupportedParams(provider, model, body, targetFormat, null, { sourceFormat });
-  rejectUnsupportedTranslationMedia(body, sourceFormat, targetFormat);
+  rejectUnsupportedTranslationMedia(body, sourceFormat, targetFormat, provider, model, capabilities);
   const responsesSource = sourceFormat === FORMATS.OPENAI_RESPONSES || sourceFormat === FORMATS.CODEX;
   const responsesTarget = targetFormat === FORMATS.OPENAI_RESPONSES || targetFormat === FORMATS.CODEX;
   if (responsesSource && !responsesTarget) {
@@ -159,7 +168,7 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
   // and incremental tools still carry their original function/custom kinds.
   const responsesBridge = sourceFormat === FORMATS.OPENAI_RESPONSES &&
     (targetFormat === FORMATS.OPENAI || targetFormat === FORMATS.CLAUDE ||
-      targetFormat === FORMATS.OLLAMA || isGoogleFormat(targetFormat));
+      targetFormat === FORMATS.OLLAMA || targetFormat === FORMATS.COMMANDCODE || isGoogleFormat(targetFormat));
   const scoped = responsesBridge ? lowerResponsesNamespaces(body) : null;
   const claudeAllowlist = hasClaudeToolAllowlist(sourceFormat, targetFormat, body)
     ? narrowClaudeToolAllowlist(body, sourceFormat, provider) : null;
@@ -174,14 +183,12 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
   const sourceThinkingContext = getThinkingContext(result);
 
   // Compress tool names > 64 chars to prevent provider INVALID_ARGUMENT rejection (#3622)
-  const googleSource = [FORMATS.GEMINI, FORMATS.GEMINI_CLI, FORMATS.VERTEX, FORMATS.ANTIGRAVITY].includes(sourceFormat);
-  if (googleSource && targetFormat === FORMATS.ANTIGRAVITY) {
-    const request = result.request || result;
-    if (request.tools != null) request.tools = normalizeAntigravityToolAliases(request.tools);
-  }
   const { body: compressedBody, toolNameMap: compressedMap } = googleSource
     ? compressGeminiToolNames(result) : compressToolNames(sourceFormat, result);
   result = compressedBody;
+  if (sourceFormat === FORMATS.OPENAI_RESPONSES && targetFormat === FORMATS.CLAUDE) {
+    stageClaudeInlineTools(result, provider, credentials?.rawHeaders);
+  }
   if (compressedMap?.size > 0) {
     result._toolNameMap = compressedMap;
   }
@@ -192,9 +199,11 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
   // Fill missing IDs without applying a foreign alphabet before source conversion.
   ensureToolCallIds(result, { sanitizeIds: false });
 
-  // Kiro reconciles source-aware results after replay. Cursor's native history
-  // must contain only executions actually supplied by the client.
-  if (targetFormat !== FORMATS.KIRO && targetFormat !== FORMATS.CURSOR) {
+  // Let source-aware converters pair actual results, including interleaved
+  // parallel replies. A placeholder inserted here can mask a real failure.
+  const claudeToolBridge = sourceFormat === FORMATS.CLAUDE && (targetFormat === FORMATS.OPENAI || responsesTarget)
+    || sourceFormat === FORMATS.OPENAI && targetFormat === FORMATS.CLAUDE;
+  if (!claudeToolBridge && targetFormat !== FORMATS.KIRO && targetFormat !== FORMATS.CURSOR) {
     fixMissingToolResponses(result, {
       preserveInterleavedReplies: sourceFormat === FORMATS.OPENAI && responsesTarget && provider === "codex",
     });
@@ -266,6 +275,13 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
     restoreGatewayReasoning(result, gatewayReasoning, model);
   } else if (!kiroThinkingMappedByTranslator) {
     applyThinking(targetFormat, model, result, provider, thinkingIntent, capabilities);
+    if (provider === "qoder" && targetFormat === FORMATS.OPENAI) {
+      // Qoder's own parameter is an effort, even when a catalog model's
+      // direct API would reduce that level to a boolean or a token budget.
+      const intent = parseSuffix(model).override || thinkingIntent;
+      if (intent?.mode === "level") result.reasoning_effort = intent.level;
+      else if (intent?.mode === "auto") delete result.reasoning_effort;
+    }
   }
   limitTranslatedOpenAIOutput(provider, sourceFormat, model, result);
   const thinkingContext = getThinkingContext(result);
@@ -274,6 +290,8 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
   // This handles hybrid requests (e.g., OpenAI messages + Claude tools)
   if (targetFormat === FORMATS.OPENAI) {
     result = filterToOpenAIFormat(result, {
+      preserveToolResultErrors: provider === "zed",
+      preserveGoogleErrorStruct: googleSource,
       preserveCacheControl: !!PROVIDERS[provider]?.quirks?.preserveCacheControl,
       preserveDeveloperRole: provider === "openai" || !!PROVIDERS[provider]?.quirks?.preserveDeveloperRole,
     });
@@ -289,8 +307,7 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
   // Final step: prepare request for Claude format endpoints
   if (targetFormat === FORMATS.CLAUDE) {
     ensureToolCallIds(result, { sanitizeIds: true });
-    const apiKey = credentials?.apiKey || credentials?.accessToken || null;
-    result = prepareClaudeRequest(result, provider, apiKey, connectionId, credentials?.rawHeaders, preserveCallerCache, model);
+    result = prepareClaudeRequest(result, provider, credentials?.rawHeaders, preserveCallerCache, model);
     assertClaudeAllowlist(result, claudeAllowlist);
     if (Array.isArray(result?.messages)) result.messages = ensureTrailingUserTurn(result.messages, clientLastRole);
   }
@@ -307,31 +324,7 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
     }
   }
 
-  // Keep the legacy client tool alias mapping request-local.
-  // quirk: only providers flagged cloakToolsOnOAuth, and only with an OAuth token
-  if (PROVIDERS[provider]?.quirks?.cloakToolsOnOAuth) {
-    const apiKey = credentials?.apiKey || credentials?.accessToken || null;
-    if (apiKey?.includes("sk-ant-oat")) {
-      const { body: cloakedBody, toolNameMap } = cloakClaudeTools(result);
-      // The input is already attempt-owned. Aliasing only rebuilds containers
-      // from that private graph; copying the complete history again is wasteful.
-      result = cloakedBody;
-      if (toolNameMap?.size > 0) {
-        if (result._toolNameMap) {
-          const merged = new Map(result._toolNameMap);
-          for (const [suffixed, orig] of toolNameMap) {
-            const trueOriginal = result._toolNameMap.get(orig) || orig;
-            merged.set(suffixed, trueOriginal);
-          }
-          result._toolNameMap = merged;
-        } else {
-          result._toolNameMap = toolNameMap;
-        }
-      }
-    }
-  }
-
-  attachNamespaceMetadata(result, scoped);
+  attachNamespaceMetadata(result, scoped, credentials?.rawHeaders);
   if (thinkingContext) setThinkingContext(result, thinkingContext);
   return result;
 }
@@ -341,15 +334,22 @@ export function translateResponse(targetFormat, sourceFormat, chunk, state = ini
   ensureInitialized();
   const restore = value => sourceFormat === FORMATS.CLAUDE
     ? decloakStreamChunk(value, state?.toolNameMap) : decloakOpenAIChunk(value, state?.toolNameMap);
-  if (sourceFormat === targetFormat) return [restore(chunk)];
+  const google = isGoogleFormat(targetFormat);
+  const native = sourceFormat === targetFormat;
+  // A translator's failure latch must not suppress native opaque terminals.
+  if (native && (!google || state?.responseErrorSent)) return [restore(chunk)];
   if (state?.responseErrorSent) return [];
   state.targetFormat ??= targetFormat;
   state.sourceFormat ??= sourceFormat;
-  const failure = extractResponseError(chunk) || unsupportedResponseMedia(targetFormat, sourceFormat, chunk);
+  if (google && chunk != null) chunk = normalizeGeminiFrame(chunk);
+  const failure = extractResponseError(chunk, state.provider)
+    || (google && geminiGenerationFailure(chunk, state.provider))
+    || (!native && unsupportedResponseMedia(targetFormat, sourceFormat, chunk));
   if (failure) {
     state.responseErrorSent = true;
     return [responseErrorToClient(sourceFormat, failure, state)];
   }
+  if (native) return [restore(chunk)];
   const list = converted => converted ? (Array.isArray(converted) ? converted : [converted]) : [];
   const direct = responseRegistry.get(`${targetFormat}:${sourceFormat}`);
   if (direct) {

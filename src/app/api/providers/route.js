@@ -96,6 +96,9 @@ export async function POST(request) {
   }
   try {
     const body = await request.json();
+    if (!body || typeof body !== "object" || Array.isArray(body) || Object.hasOwn(body, "pausedUntil")) {
+      return NextResponse.json({ error: "Use an existing connection to schedule or clear a pause" }, { status: 400 });
+    }
     if (Object.hasOwn(body, "quotaCaps")) {
       return NextResponse.json({ error: "Set quota caps on an existing Claude or Codex OAuth account" }, { status: 400 });
     }

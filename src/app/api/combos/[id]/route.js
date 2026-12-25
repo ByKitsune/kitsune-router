@@ -1,10 +1,7 @@
 import { NextResponse } from "next/server";
 import { getComboById, updateCombo, deleteCombo, getComboByName } from "@/lib/localDb";
 import { resetComboRotation } from "open-sse/services/combo.js";
-import { normalizeComboModelIds } from "../modelIds.js";
-
-// Validate combo name: only a-z, A-Z, 0-9, -, _
-const VALID_NAME_REGEX = /^[a-zA-Z0-9_.\-]+$/;
+import { normalizeComboModelIds, validComboName } from "../modelIds.js";
 
 // GET /api/combos/[id] - Get combo by ID
 export async function GET(request, { params }) {
@@ -27,7 +24,10 @@ export async function GET(request, { params }) {
 export async function PUT(request, { params }) {
   try {
     const { id } = await params;
-    const body = await request.json();
+    const body = await request.json().catch(() => null);
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return NextResponse.json({ error: "Invalid combo update" }, { status: 400 });
+    }
 
     // Normalize legacy model objects to stable "provider/model" strings and
     // reject malformed entries before persistence (#4584).
@@ -39,14 +39,14 @@ export async function PUT(request, { params }) {
     }
 
     // Validate name format if provided
-    if (body.name) {
-      if (!VALID_NAME_REGEX.test(body.name)) {
+    if (Object.hasOwn(body, "name")) {
+      if (!validComboName(body.name)) {
         return NextResponse.json({ error: "Name can only contain letters, numbers, -, _ and ." }, { status: 400 });
       }
       
       // Check if name already exists (exclude current combo)
       const existing = await getComboByName(body.name);
-      if (existing && existing.id !== id) {
+      if (existing && String(existing.id) !== String(id)) {
         return NextResponse.json({ error: "Combo name already exists" }, { status: 400 });
       }
     }
@@ -65,6 +65,7 @@ export async function PUT(request, { params }) {
 
     return NextResponse.json(combo);
   } catch (error) {
+    if (error?.code === "COMBO_SETTINGS_CONFLICT") return NextResponse.json({ error: error.message, code: error.code }, { status: 409 });
     console.log("Error updating combo:", error);
     return NextResponse.json({ error: "Failed to update combo" }, { status: 500 });
   }
@@ -85,6 +86,7 @@ export async function DELETE(request, { params }) {
     
     return NextResponse.json({ success: true });
   } catch (error) {
+    if (error?.code === "COMBO_IN_USE") return NextResponse.json({ error: error.message, code: error.code }, { status: 409 });
     console.log("Error deleting combo:", error);
     return NextResponse.json({ error: "Failed to delete combo" }, { status: 500 });
   }

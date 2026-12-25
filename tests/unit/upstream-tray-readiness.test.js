@@ -22,7 +22,7 @@ function loadCommonJs(filename, require, process) {
   return fixtureModule.exports;
 }
 
-function trayFixture({ legacy = false, display = ":synthetic" } = {}) {
+function trayFixture({ legacy = false, display = ":synthetic", platform = "linux", onQuit } = {}) {
   let resolveReady, rejectReady, instance;
   const ready = new Promise((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
   class SysTray {
@@ -31,7 +31,7 @@ function trayFixture({ legacy = false, display = ":synthetic" } = {}) {
       this._process = new EventEmitter();
       this.kill = vi.fn();
     }
-    onClick() {}
+    onClick(callback) { this.click = callback; }
     ready() { return ready; }
     onReady(callback) { this.legacyReady = callback; }
     onError(callback) { this.legacyError = callback; }
@@ -45,9 +45,9 @@ function trayFixture({ legacy = false, display = ":synthetic" } = {}) {
     if (name.endsWith("systray2") && !legacy) return { default: SysTray };
     if (name === "systray" && legacy) return { default: SysTray };
     throw new Error("Synthetic optional module unavailable");
-  }, { platform: "linux", env: { DISPLAY: display }, stderr: { write: vi.fn() } });
+  }, { platform, env: { DISPLAY: display }, stderr: { write: vi.fn() }, exit: () => { throw new Error("The owner is still draining"); } });
   const onReady = vi.fn(), onError = vi.fn();
-  api.initTray({ port: 20128, onReady, onError });
+  api.initTray({ port: 20128, onReady, onError, onQuit });
   return { api, onReady, onError, resolveReady, rejectReady, get instance() { return instance; } };
 }
 
@@ -115,6 +115,40 @@ describe("native tray startup acknowledgement", () => {
     expect(fixture.instance.kill).toHaveBeenCalled();
   });
 
+  it("reports a lost icon after startup and ignores late clicks from its dead child", async () => {
+    const onQuit = vi.fn();
+    const fixture = trayFixture({ onQuit });
+    fixture.resolveReady();
+    await vi.advanceTimersByTimeAsync(0);
+    fixture.instance._process.emit("exit", 23, null);
+    fixture.instance.click({ seq_id: 3 });
+    expect(fixture.onError).toHaveBeenCalledOnce();
+    expect(fixture.onError.mock.calls[0][0].message).toMatch(/after startup.*23/);
+    expect(onQuit).not.toHaveBeenCalled();
+  });
+
+  it("leaves a long tray Quit drain and its final exit status to the owner", async () => {
+    let drained = false;
+    const onQuit = vi.fn(() => new Promise(resolve => setTimeout(() => { drained = true; resolve(); }, 900)));
+    const fixture = trayFixture({ onQuit });
+    fixture.resolveReady();
+    await vi.advanceTimersByTimeAsync(0);
+    fixture.instance.click({ seq_id: 3 });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(drained).toBe(true);
+    expect(onQuit).toHaveBeenCalledOnce();
+    await fixture.api.killTray();
+  });
+
+  it("identifies incompatible macOS tray code instead of claiming a working icon", async () => {
+    const fixture = trayFixture({ platform: "darwin" });
+    fixture.instance._process.emit("error", Object.assign(new Error("spawn Unknown system error -86"), { errno: -86 }));
+    fixture.resolveReady();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fixture.onError.mock.calls[0][0].message).toMatch(/Rosetta 2.*Apple Silicon/);
+    expect(fixture.onReady).not.toHaveBeenCalled();
+  });
+
   it("reports that a graphical session is unavailable", () => {
     const fixture = trayFixture({ display: "" });
     expect(fixture.onError).toHaveBeenCalledOnce();
@@ -128,29 +162,42 @@ describe("Windows tray native IPC", () => {
     child.stdout = new PassThrough();
     child.stderr = new PassThrough();
     child.stdin = new PassThrough();
+    const commands = [];
+    readline.createInterface({ input: child.stdin }).on("line", line => commands.push(JSON.parse(line).action));
     child.kill = vi.fn();
+    const onClick = vi.fn();
     const { initWinTray } = loadCommonJs(winPath, name => {
       if (name === "child_process") return { spawn: () => child };
       if (name === "path") return path;
       if (name === "readline") return readline;
       throw new Error("Unexpected dependency");
     }, process);
-    const controller = initWinTray({ iconPath: "fixture.ico", tooltip: "Synthetic", items: [] });
-    return { child, controller };
+    const controller = initWinTray({ iconPath: "fixture.ico", tooltip: "Synthetic", onClick,
+      items: [{ title: "Status", enabled: false }, { title: "Open", enabled: true }] });
+    return { child, controller, onClick, commands };
   }
 
-  it("acknowledges the existing PowerShell started event after NotifyIcon creation", async () => {
-    const { child, controller } = windowsFixture();
+  it("waits for menu acknowledgement and only accepts active clicks from the ready PowerShell child", async () => {
+    const { child, controller, onClick, commands } = windowsFixture();
     const settled = vi.fn();
     controller.ready().then(settled);
     await vi.advanceTimersByTimeAsync(0);
     expect(settled).not.toHaveBeenCalled();
-    child.stdout.write('{"type":"started"}\n');
+    expect(commands).toEqual(["add-item", "add-item", "ready"]);
+    child.stdout.write('{"type":"started"}\n{"type":"click","index":1}\n');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).not.toHaveBeenCalled();
+    child.stdout.write('\ufeff{"type":"ready"}\n{"type":"click","index":0}\n{"type":"click","index":1}\n');
     await vi.advanceTimersByTimeAsync(0);
     expect(settled).toHaveBeenCalledOnce();
-    controller.kill();
+    const shutdown = controller.kill();
+    expect(controller.kill()).toBe(shutdown);
+    child.stdout.write('{"type":"click","index":1}\n');
     await vi.advanceTimersByTimeAsync(301);
     expect(child.kill).toHaveBeenCalledOnce();
+    expect(onClick.mock.calls).toEqual([[1]]);
+    child.emit("exit", 0, null);
+    await shutdown;
   });
 
   it("rejects a process that exits before creating its native tray", async () => {
@@ -194,6 +241,7 @@ async function publicLauncherFixture({ handshake, hide = false, headless = false
     try { cp.execSync = () => ''; } catch {}
     try { cp.exec = (_command, _options, callback) => callback?.(null, ''); } catch {}
     Object.defineProperty(process.stdin, 'isTTY', { value: ${!headless} });
+    Object.defineProperty(process.stdout, 'isTTY', { value: ${!headless} });
     mock.module('./hooks/dataDirectory', () => ({ resolveDataDirectory: () => process.env.DATA_DIR }));
     mock.module('./hooks/sqliteRuntime', () => ({ ensureSqliteRuntime() {}, buildEnvWithRuntime: value => value }));
     mock.module('./hooks/runtimeSecrets', () => ({ buildSecretsEnv: () => ({}), getSecretsPath: () => '' }));
@@ -202,6 +250,7 @@ async function publicLauncherFixture({ handshake, hide = false, headless = false
       initTray(options) { setTimeout(() => { ${handshake === "ready" ? "options.onReady?.();" : "options.onError?.(new Error('synthetic native tray failed'));"} }, 30); },
       killTray: () => Promise.resolve(),
     }));
+    mock.module('./src/cli/api/client', () => ({ configure() {} }));
     mock.module('./src/cli/utils/input', () => {
       let selected = false;
       return {
@@ -214,7 +263,8 @@ async function publicLauncherFixture({ handshake, hide = false, headless = false
   `);
   // The fixture isolates system calls through Bun plugin module stubs.
   const node = process.execPath;
-  const child = spawn(node, ["--preload", preload, path.join(directory, "cli.cjs"), "--skip-update", "--no-browser", "--host", "127.0.0.1", "--port", String(port), ...(hide || headless ? [] : ["--tray"])], {
+  const child = spawn(node, ["--no-env-file", "--preload", preload, path.join(directory, "cli.cjs"), "--skip-update", "--no-browser", "--host", "127.0.0.1", "--port", String(port), ...(hide || headless ? [] : ["--tray"])], {
+    cwd: directory,
     env: { PATH: process.env.PATH, HOME: directory, DATA_DIR: directory, APPDATA: directory,
       KITSUNE_ROUTER_MIGRATION: "skip", KITSUNE_ROUTER_DISABLE_MITM: "1", KITSUNE_ROUTER_SHUTDOWN_DEADLINE_MS: "1000" },
     stdio: ["ignore", "pipe", "pipe"],

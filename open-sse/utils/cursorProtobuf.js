@@ -8,13 +8,12 @@ import zlib from "zlib";
 import { ROLE as MESSAGE_ROLE, OPENAI_BLOCK, CLAUDE_BLOCK } from "../translator/schema/index.js";
 import { normalizeMediaPart } from "../translator/concerns/multimodal.js";
 import { parseDataUri } from "../translator/concerns/image.js";
-import { CURSOR_UNSUPPORTED_GENERATION_PARAMS } from "../config/cursorConstants.js";
+import { parseSuffix } from "../translator/concerns/thinkingUnified.js";
+import { CURSOR_CONNECT_LIMITS, CURSOR_UNSUPPORTED_GENERATION_PARAMS } from "../config/cursorConstants.js";
 
 const DEBUG = process.env.CURSOR_PROTOBUF_DEBUG === "1";
 const log = (tag, ...args) => DEBUG && console.log(`[PROTOBUF:${tag}]`, ...args);
-const textDecoder = new TextDecoder();
-
-const PROTOBUF_SCHEMA_VERSION = "1.1.3";
+const textDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 // ==================== SCHEMAS ====================
 
@@ -176,19 +175,6 @@ const FIELD = {
   // Thinking
   THINKING_TEXT: 1
 };
-
-// Known response field numbers — used to detect unknown fields from protocol updates
-const KNOWN_RESPONSE_FIELDS = new Set([
-  FIELD.TOOL_CALL,
-  FIELD.RESPONSE,
-  FIELD.TOOL_ID,
-  FIELD.TOOL_NAME,
-  FIELD.TOOL_RAW_ARGS,
-  FIELD.TOOL_IS_LAST,
-  FIELD.TOOL_MCP_PARAMS,
-  FIELD.RESPONSE_TEXT,
-  FIELD.THINKING
-]);
 
 // ==================== PRIMITIVE ENCODING ====================
 
@@ -671,224 +657,195 @@ export function generateToolResultBody(toolResult) {
 
 // ==================== PRIMITIVE DECODING ====================
 
+export function cursorProtocolError(message) {
+  return Object.assign(new Error(`Cursor protocol error: ${message}`), { code: "protocol_error" });
+}
+
 export function decodeVarint(buffer, offset) {
-  let result = 0;
-  let shift = 0;
-  let pos = offset;
-
-  while (pos < buffer.length) {
-    const b = buffer[pos];
-    result |= (b & 0x7F) << shift;
-    pos++;
-    if (!(b & 0x80)) break;
-    shift += 7;
+  let value = 0;
+  let factor = 1;
+  for (let i = 0; i < 10; i++) {
+    const byte = buffer[offset + i];
+    if (byte === undefined) throw cursorProtocolError("truncated protobuf varint");
+    if (i === 9 && byte > 1) throw cursorProtocolError("invalid protobuf varint");
+    // Tags, lengths and ordinary counters take the Number fast path. Do not
+    // truncate an opaque uint64 to 32 bits or reinterpret it as a short length.
+    if (i < 7) value += (byte & 127) * factor;
+    else value = BigInt(value) | (BigInt(byte & 127) << BigInt(7 * i));
+    if (!(byte & 128)) {
+      if (typeof value === "bigint" && value <= Number.MAX_SAFE_INTEGER) value = Number(value);
+      return [value, offset + i + 1];
+    }
+    factor *= 128;
   }
-
-  return [result, pos];
+  throw cursorProtocolError("invalid protobuf varint");
 }
 
 export function decodeField(buffer, offset) {
   if (offset >= buffer.length) return [null, null, null, offset];
-
-  const [tag, pos1] = decodeVarint(buffer, offset);
-  const fieldNum = tag >> 3;
-  const wireType = tag & 0x07;
-
-  let value;
-  let pos = pos1;
-
-  if (wireType === WIRE_TYPE.VARINT) {
-    [value, pos] = decodeVarint(buffer, pos);
-  } else if (wireType === WIRE_TYPE.LEN) {
-    const [length, pos2] = decodeVarint(buffer, pos);
-    value = buffer.slice(pos2, pos2 + length);
-    pos = pos2 + length;
-  } else if (wireType === WIRE_TYPE.FIXED64) {
-    value = buffer.slice(pos, pos + 8);
-    pos += 8;
-  } else if (wireType === WIRE_TYPE.FIXED32) {
-    value = buffer.slice(pos, pos + 4);
-    pos += 4;
-  } else {
-    value = null;
+  const [tag, start] = decodeVarint(buffer, offset);
+  if (tag < 8 || tag > 0xffffffff) throw cursorProtocolError("invalid protobuf field number");
+  const field = tag >>> 3;
+  const wire = tag & 7;
+  if (wire === WIRE_TYPE.VARINT) {
+    const [value, end] = decodeVarint(buffer, start);
+    return [field, wire, value, end];
   }
-
-  return [fieldNum, wireType, value, pos];
+  let pos = start;
+  let size;
+  if (wire === WIRE_TYPE.LEN) [size, pos] = decodeVarint(buffer, start);
+  else if (wire === WIRE_TYPE.FIXED64) size = 8;
+  else if (wire === WIRE_TYPE.FIXED32) size = 4;
+  else throw cursorProtocolError("unsupported protobuf wire type");
+  if (typeof size !== "number" || size > buffer.length - pos) throw cursorProtocolError("truncated protobuf field");
+  return [field, wire, buffer.subarray(pos, pos + size), pos + size];
 }
 
 export function decodeMessage(data) {
   const fields = new Map();
   let pos = 0;
-
+  let count = 0;
   while (pos < data.length) {
+    if (++count > CURSOR_CONNECT_LIMITS.fieldsPerMessage) throw cursorProtocolError("protobuf field limit exceeded");
     const [fieldNum, wireType, value, newPos] = decodeField(data, pos);
-    if (fieldNum === null) break;
-
-    if (!fields.has(fieldNum)) fields.set(fieldNum, []);
-    fields.get(fieldNum).push({ wireType, value });
+    let entries = fields.get(fieldNum);
+    if (!entries) fields.set(fieldNum, entries = []);
+    entries.push({ wireType, value });
     pos = newPos;
   }
-
   return fields;
+}
+
+// Read a singular field only where its type is known. In particular, never
+// try to decode an arbitrary unknown bytes field as JSON, text, or a tool.
+export function cursorField(fields, number, wire = WIRE_TYPE.LEN) {
+  const values = fields.get(number);
+  if (!values) return undefined;
+  if (values.length !== 1 || values[0].wireType !== wire) throw cursorProtocolError("invalid protobuf field");
+  return values[0].value;
+}
+
+export function cursorString(fields, number) {
+  const value = cursorField(fields, number);
+  if (!value) return "";
+  try {
+    return textDecoder.decode(value);
+  } catch {
+    throw cursorProtocolError("invalid protobuf UTF-8");
+  }
 }
 
 // ==================== RESPONSE PARSING ====================
 
-export function parseConnectRPCFrame(buffer) {
-  if (buffer.length < 5) return null;
+// https://connectrpc.com/docs/protocol/#streaming-request
+const HEADER_BYTES = 5;
 
+function frameLength(buffer, gzip) {
   const flags = buffer[0];
-  const length = (buffer[1] << 24) | (buffer[2] << 16) | (buffer[3] << 8) | buffer[4];
-
-  if (buffer.length < 5 + length) return null;
-
-  let payload = buffer.slice(5, 5 + length);
-
-  // Decompress if gzip
-  if (flags === 0x01) {
-    try {
-      payload = new Uint8Array(zlib.gunzipSync(Buffer.from(payload)));
-    } catch (err) {
-      log("PARSE", `Decompression failed: ${err.message}`);
-    }
-  }
-
-  return { flags, length, payload, consumed: 5 + length };
+  if ((flags & 1) && !gzip) throw cursorProtocolError("unexpected compressed envelope");
+  if (flags & ~3) throw cursorProtocolError("unsupported envelope flags");
+  const length = new DataView(buffer.buffer, buffer.byteOffset, HEADER_BYTES).getUint32(1);
+  const limit = flags & 2 ? CURSOR_CONNECT_LIMITS.terminalBytes : CURSOR_CONNECT_LIMITS.frameBytes;
+  if (length > limit) throw cursorProtocolError("Connect frame exceeds size limit");
+  return length;
 }
 
-function extractToolCall(toolCallData) {
-  const toolCall = decodeMessage(toolCallData);
-  let toolCallId = "";
-  let toolName = "";
-  let rawArgs = "";
-  let isLast = false;
-
-  // Extract tool call ID
-  if (toolCall.has(FIELD.TOOL_ID)) {
-    const fullId = new TextDecoder().decode(toolCall.get(FIELD.TOOL_ID)[0].value);
-    toolCallId = fullId.split("\n")[0]; // Cursor returns multi-line ID, take first line
-  }
-
-  // Extract tool name
-  if (toolCall.has(FIELD.TOOL_NAME)) {
-    toolName = new TextDecoder().decode(toolCall.get(FIELD.TOOL_NAME)[0].value);
-  }
-
-  // Extract is_last flag
-  if (toolCall.has(FIELD.TOOL_IS_LAST)) {
-    isLast = toolCall.get(FIELD.TOOL_IS_LAST)[0].value !== 0;
-  }
-
-  // Extract MCP params - nested real tool info
-  if (toolCall.has(FIELD.TOOL_MCP_PARAMS)) {
+export function parseConnectRPCFrame(buffer, gzip = true) {
+  if (buffer.length < HEADER_BYTES) return null;
+  const flags = buffer[0];
+  const length = frameLength(buffer, gzip);
+  const consumed = HEADER_BYTES + length;
+  if (buffer.length < consumed) return null;
+  let payload = buffer.subarray(HEADER_BYTES, consumed);
+  if (flags & 1) {
+    const maxOutputLength = flags & 2 ? CURSOR_CONNECT_LIMITS.terminalBytes : CURSOR_CONNECT_LIMITS.frameBytes;
     try {
-      const mcpParams = decodeMessage(toolCall.get(FIELD.TOOL_MCP_PARAMS)[0].value);
-      
-      if (mcpParams.has(FIELD.MCP_TOOLS_LIST)) {
-        const tool = decodeMessage(mcpParams.get(FIELD.MCP_TOOLS_LIST)[0].value);
-        
-        if (tool.has(FIELD.MCP_NESTED_NAME)) {
-          toolName = new TextDecoder().decode(tool.get(FIELD.MCP_NESTED_NAME)[0].value);
-        }
-        
-        if (tool.has(FIELD.MCP_NESTED_PARAMS)) {
-          rawArgs = new TextDecoder().decode(tool.get(FIELD.MCP_NESTED_PARAMS)[0].value);
-        }
-      }
-    } catch (err) {
-      log("EXTRACT", `MCP parse error: ${err.message}`);
+      payload = zlib.gunzipSync(payload, { maxOutputLength });
+    } catch {
+      throw cursorProtocolError("invalid or oversized gzip frame");
     }
   }
-
-  // Fallback to raw_args
-  if (!rawArgs && toolCall.has(FIELD.TOOL_RAW_ARGS)) {
-    rawArgs = new TextDecoder().decode(toolCall.get(FIELD.TOOL_RAW_ARGS)[0].value);
-  }
-
-  if (toolCallId && toolName) {
-    return {
-      id: toolCallId,
-      type: "function",
-      function: {
-        name: toolName,
-        arguments: rawArgs || "{}"
-      },
-      isLast
-    };
-  }
-
-  return null;
+  return { flags, length, payload, consumed };
 }
 
-function extractTextAndThinking(responseData) {
-  const nested = decodeMessage(responseData);
-  let text = null;
-  let thinking = null;
+// Keep at most one incomplete envelope. Contiguous frames need no copy, and
+// even a byte-at-a-time payload is copied once rather than on every read.
+export class CursorFrameReader {
+  pending = null;
+  used = 0;
 
-  // Extract text
-  if (nested.has(FIELD.RESPONSE_TEXT)) {
-    text = new TextDecoder().decode(nested.get(FIELD.RESPONSE_TEXT)[0].value);
+  constructor(gzip = true) {
+    this.gzip = gzip;
   }
 
-  // Extract thinking
-  if (nested.has(FIELD.THINKING)) {
-    try {
-      const thinkingMsg = decodeMessage(nested.get(FIELD.THINKING)[0].value);
-      if (thinkingMsg.has(FIELD.THINKING_TEXT)) {
-        thinking = new TextDecoder().decode(thinkingMsg.get(FIELD.THINKING_TEXT)[0].value);
+  *feed(bytes) {
+    let offset = 0;
+    while (offset < bytes.length) {
+      if (!this.pending) {
+        const tail = bytes.subarray(offset);
+        const frame = parseConnectRPCFrame(tail, this.gzip);
+        if (frame) {
+          offset += frame.consumed;
+          yield frame;
+          continue;
+        }
+        this.pending = Buffer.allocUnsafe(HEADER_BYTES + (tail.length < HEADER_BYTES ? 0 : frameLength(tail, this.gzip)));
       }
-    } catch (err) {
-      log("EXTRACT", `Thinking parse error: ${err.message}`);
+      const count = Math.min(this.pending.length - this.used, bytes.length - offset);
+      this.pending.set(bytes.subarray(offset, offset + count), this.used);
+      this.used += count;
+      offset += count;
+      if (this.used !== this.pending.length) break;
+      if (this.used === HEADER_BYTES) {
+        const size = frameLength(this.pending, this.gzip);
+        if (size) {
+          const next = Buffer.allocUnsafe(HEADER_BYTES + size);
+          next.set(this.pending);
+          this.pending = next;
+          continue;
+        }
+      }
+      const frame = parseConnectRPCFrame(this.pending, this.gzip);
+      this.used = 0;
+      this.pending = null;
+      yield frame;
     }
   }
+}
 
-  return { text, thinking };
+function extractToolCall(data) {
+  const fields = decodeMessage(data);
+  const id = cursorString(fields, FIELD.TOOL_ID).split("\n", 1)[0];
+  let name = cursorString(fields, FIELD.TOOL_NAME);
+  let args = cursorString(fields, FIELD.TOOL_RAW_ARGS);
+  if (fields.has(FIELD.TOOL_MCP_PARAMS)) {
+    const params = decodeMessage(cursorField(fields, FIELD.TOOL_MCP_PARAMS));
+    if (params.has(FIELD.MCP_TOOLS_LIST)) {
+      const tool = decodeMessage(cursorField(params, FIELD.MCP_TOOLS_LIST));
+      name = cursorString(tool, FIELD.MCP_NESTED_NAME) || name;
+      args = cursorString(tool, FIELD.MCP_NESTED_PARAMS) || args;
+    }
+  }
+  if (!id) throw cursorProtocolError("missing tool-call ID");
+  return {
+    id, type: OPENAI_BLOCK.FUNCTION, function: { name, arguments: args },
+    isLast: cursorField(fields, FIELD.TOOL_IS_LAST, WIRE_TYPE.VARINT) === 1,
+  };
 }
 
 export function extractTextFromResponse(payload) {
-  try {
-    const fields = decodeMessage(payload);
-
-    // Warn about unknown field numbers — may indicate a Cursor protocol update
-    for (const fieldNum of fields.keys()) {
-      if (!KNOWN_RESPONSE_FIELDS.has(fieldNum)) {
-        log(
-          "SCHEMA",
-          `Unknown response field #${fieldNum} detected. Schema v${PROTOBUF_SCHEMA_VERSION} may be outdated.`
-        );
-      }
+  const fields = decodeMessage(payload);
+  const toolCall = fields.has(FIELD.TOOL_CALL) ? extractToolCall(cursorField(fields, FIELD.TOOL_CALL)) : null;
+  let text = null;
+  let thinking = null;
+  if (fields.has(FIELD.RESPONSE)) {
+    const response = decodeMessage(cursorField(fields, FIELD.RESPONSE));
+    text = cursorString(response, FIELD.RESPONSE_TEXT);
+    if (response.has(FIELD.THINKING)) {
+      thinking = cursorString(decodeMessage(cursorField(response, FIELD.THINKING)), FIELD.THINKING_TEXT);
     }
-
-    // Field 1: ClientSideToolV2Call
-    if (fields.has(FIELD.TOOL_CALL)) {
-      const toolCall = extractToolCall(fields.get(FIELD.TOOL_CALL)[0].value);
-      if (toolCall) {
-        log("EXTRACT", `Tool call: ${toolCall.function.name}`);
-        return { text: null, error: null, toolCall, thinking: null };
-      }
-    }
-
-    // Field 2: StreamUnifiedChatResponse
-    if (fields.has(FIELD.RESPONSE)) {
-      const { text, thinking } = extractTextAndThinking(fields.get(FIELD.RESPONSE)[0].value);
-
-      if (text || thinking) {
-        return { text, error: null, toolCall: null, thinking };
-      }
-    }
-
-    return { text: null, error: null, toolCall: null, thinking: null };
-  } catch (err) {
-    log("EXTRACT", `Decode failed (schema v${PROTOBUF_SCHEMA_VERSION}): ${err.message}`);
-    return {
-      text: null,
-      error: null,
-      toolCall: null,
-      thinking: null,
-      raw: Buffer.from(payload).toString("base64"),
-      decodeError: err.message
-    };
   }
+  return { text, thinking, toolCall, error: null };
 }
 
 // ==================== AGENT SERVICE (agent.v1) — MCP TOOL PROTOCOL ====================
@@ -898,14 +855,31 @@ export function extractTextFromResponse(payload) {
 
 export const AGENT_TOOL_PROVIDER = "kitsunerouter";
 
-export function validateAgentRequestControls(body) {
-  const unsupported = CURSOR_UNSUPPORTED_GENERATION_PARAMS.find((param) => body?.[param] !== undefined);
-  const param = unsupported || (body?.tool_choice != null && !["auto", "none"].includes(body.tool_choice) ? "tool_choice" : null);
-  if (!param) return;
-  const error = new Error(`This destination does not support ${param}; omit it or select a destination with a verified native mapping.`);
-  error.code = "unsupported_parameter";
-  error.param = param;
-  throw error;
+function unsupportedParameter(param) {
+  throw Object.assign(new Error(`This destination does not support ${param}; omit it or select a destination with a verified native mapping.`), {
+    code: "unsupported_parameter", param,
+  });
+}
+
+export function validateAgentRequestControls(body, model = body?.model) {
+  if (parseSuffix(model).override) unsupportedParameter("model");
+  if (body?.output_config?.effort != null) unsupportedParameter("output_config.effort");
+  const unsupported = CURSOR_UNSUPPORTED_GENERATION_PARAMS.find((param) => body?.[param] != null);
+  if (unsupported) unsupportedParameter(unsupported);
+  if (body?.tool_choice != null && !["auto", "none"].includes(body.tool_choice)) unsupportedParameter("tool_choice");
+  if (body?.response_format != null && body.response_format.type !== OPENAI_BLOCK.TEXT) unsupportedParameter("response_format");
+  if (body?.text?.format != null && body.text.format.type !== OPENAI_BLOCK.TEXT) unsupportedParameter("text.format");
+  if (body?.tool_choice === "none" || body?.tools == null) return;
+  if (!Array.isArray(body.tools)) unsupportedParameter("tools");
+  if (body.tools.length && body.parallel_tool_calls === false) unsupportedParameter("parallel_tool_calls");
+  const names = new Set();
+  for (const [index, tool] of body.tools.entries()) {
+    const fn = tool?.function ?? tool;
+    if (tool?.type != null && tool.type !== OPENAI_BLOCK.FUNCTION) unsupportedParameter(`tools.${index}.type`);
+    if (fn?.strict === true) unsupportedParameter(`tools.${index}.${tool.function ? "function." : ""}strict`);
+    if (typeof fn?.name !== "string" || !fn.name.trim() || names.has(fn.name)) unsupportedParameter(`tools.${index}`);
+    names.add(fn.name);
+  }
 }
 
 // Cursor CLI 2026.10.16-e3cb207, dist-package/index.js generated agent.v1
@@ -936,12 +910,24 @@ export function encodeAgentSelectedContext(content) {
   return images.length ? concatArrays(...images) : null;
 }
 
+function historyCall(id, name, args) {
+  return encodeField(4, WIRE_TYPE.LEN, concatArrays(
+    encodeField(1, WIRE_TYPE.LEN, id),
+    encodeField(2, WIRE_TYPE.LEN, name),
+    encodeField(3, WIRE_TYPE.LEN, typeof args === "string" ? args : JSON.stringify(args ?? {})),
+  ));
+}
+
 function encodeAgentHistoryContent(content, assistant) {
   const parts = typeof content === "string" ? [{ type: OPENAI_BLOCK.TEXT, text: content }] : Array.isArray(content) ? content : [];
   const encoded = [];
   for (const part of parts) {
     if (part?.type === OPENAI_BLOCK.TEXT && typeof part.text === "string") {
       encoded.push(encodeField(1, WIRE_TYPE.LEN, encodeField(1, WIRE_TYPE.LEN, part.text)));
+      continue;
+    }
+    if (assistant && part?.type === CLAUDE_BLOCK.TOOL_USE) {
+      encoded.push(historyCall(part.id, part.name, part.input));
       continue;
     }
     if (assistant && part?.type === CLAUDE_BLOCK.THINKING) {
@@ -975,11 +961,7 @@ export function encodeAgentHistoryMessage(message, toolNames = new Map()) {
       content.unshift(encodeField(2, WIRE_TYPE.LEN, encodeField(1, WIRE_TYPE.LEN, message.reasoning_content)));
     }
     for (const call of message.tool_calls || []) {
-      content.push(encodeField(4, WIRE_TYPE.LEN, concatArrays(
-        encodeField(1, WIRE_TYPE.LEN, call.id),
-        encodeField(2, WIRE_TYPE.LEN, call.function?.name),
-        encodeField(3, WIRE_TYPE.LEN, typeof call.function?.arguments === "string" ? call.function.arguments : JSON.stringify(call.function?.arguments || {})),
-      )));
+      content.push(historyCall(call.id, call.function?.name, call.function?.arguments));
     }
     return encodeField(2, WIRE_TYPE.LEN, concatArrays(...content.map((item) => encodeField(1, WIRE_TYPE.LEN, item))));
   }
@@ -988,7 +970,8 @@ export function encodeAgentHistoryMessage(message, toolNames = new Map()) {
       encodeField(1, WIRE_TYPE.LEN, message.tool_call_id),
       encodeField(2, WIRE_TYPE.LEN, message.name || toolNames.get(message.tool_call_id) || ""),
       ...content.map((item) => encodeField(3, WIRE_TYPE.LEN, item)),
-      ...(message.is_error !== undefined ? [encodeField(4, WIRE_TYPE.VARINT, message.is_error ? 1 : 0)] : []),
+      ...(message.is_error !== undefined || message.status === "error"
+        ? [encodeField(4, WIRE_TYPE.VARINT, message.is_error || message.status === "error" ? 1 : 0)] : []),
     ));
   }
   return encodeField(1, WIRE_TYPE.LEN, concatArrays(...content.map((item) => encodeField(1, WIRE_TYPE.LEN, item))));
@@ -1004,15 +987,12 @@ function decodeFixed64Double(bytes) {
   return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getFloat64(0, true);
 }
 
-function utf8(value) {
-  return Buffer.from(value).toString("utf8");
-}
-
 // google.protobuf.Value — oneof kind:
 //   null_value=1 (enum 0) | number_value=2 (double) | string_value=3 |
 //   bool_value=4 | struct_value=5 (Struct{map<string,Value> fields=1}) |
 //   list_value=6 (ListValue{repeated Value values=1})
-export function encodeAgentValue(value) {
+export function encodeAgentValue(value, depth = 0) {
+  if (depth > CURSOR_CONNECT_LIMITS.valueDepth) unsupportedParameter("tools");
   if (value === null || value === undefined) return encodeField(1, WIRE_TYPE.VARINT, 0);
   if (typeof value === "number") {
     return concatArrays(encodeVarint((2 << 3) | WIRE_TYPE.FIXED64), encodeFixed64Double(value));
@@ -1020,43 +1000,67 @@ export function encodeAgentValue(value) {
   if (typeof value === "boolean") return encodeField(4, WIRE_TYPE.VARINT, value ? 1 : 0);
   if (typeof value === "string") return encodeField(3, WIRE_TYPE.LEN, value);
   if (Array.isArray(value)) {
-    const items = value.map((item) => encodeField(1, WIRE_TYPE.LEN, encodeAgentValue(item)));
-    return encodeField(6, WIRE_TYPE.LEN, concatArrays(...items));
+    const items = value.map(item => encodeField(1, WIRE_TYPE.LEN, encodeAgentValue(item, depth + 1)));
+    return encodeField(6, WIRE_TYPE.LEN, Buffer.concat(items));
   }
   if (typeof value === "object") {
     const entries = Object.entries(value).map(([key, val]) =>
       encodeField(1, WIRE_TYPE.LEN, concatArrays(
         encodeField(1, WIRE_TYPE.LEN, key),
-        encodeField(2, WIRE_TYPE.LEN, encodeAgentValue(val)),
+        encodeField(2, WIRE_TYPE.LEN, encodeAgentValue(val, depth + 1)),
       )));
-    return encodeField(5, WIRE_TYPE.LEN, concatArrays(...entries));
+    return encodeField(5, WIRE_TYPE.LEN, Buffer.concat(entries));
   }
   return encodeField(1, WIRE_TYPE.VARINT, 0);
 }
 
-export function decodeAgentValue(data) {
-  if (!data || !data.length) return null;
+function decodeValueMap(entries, depth, budget) {
+  const out = Object.create(null);
+  for (const entry of entries || []) {
+    if (entry.wireType !== WIRE_TYPE.LEN) throw cursorProtocolError("invalid MCP map entry");
+    const fields = decodeMessage(entry.value);
+    const key = cursorString(fields, 1);
+    if (Object.hasOwn(out, key)) throw cursorProtocolError("duplicate MCP map key");
+    out[key] = decodeAgentValue(cursorField(fields, 2), depth, budget);
+  }
+  return out;
+}
+
+export function decodeAgentValue(data, depth = 0, budget = { remaining: CURSOR_CONNECT_LIMITS.valueNodes }) {
+  if (--budget.remaining < 0) throw cursorProtocolError("MCP value limit exceeded");
+  if (!data?.length || depth > CURSOR_CONNECT_LIMITS.valueDepth) throw cursorProtocolError("missing or too deeply nested MCP value");
   const msg = decodeMessage(data);
-  if (msg.has(2)) return decodeFixed64Double(msg.get(2)[0].value);
-  if (msg.has(3)) return utf8(msg.get(3)[0].value);
-  if (msg.has(4)) return msg.get(4)[0].value === 1;
-  if (msg.has(5)) {
-    const out = Object.create(null);
-    const structBytes = msg.get(5)[0].value;
-    const entries = structBytes.length ? decodeMessage(structBytes).get(1) || [] : [];
-    for (const entry of entries) {
-      const entryMsg = decodeMessage(entry.value);
-      const key = utf8(entryMsg.get(1)[0].value);
-      out[key] = decodeAgentValue(entryMsg.get(2)[0].value);
+  let kind;
+  for (const field of msg.keys()) {
+    if (field > 6) continue;
+    if (kind) throw cursorProtocolError("ambiguous MCP value");
+    kind = field;
+  }
+  switch (kind) {
+    case 1:
+      if (cursorField(msg, 1, WIRE_TYPE.VARINT) === 0) return null;
+      break;
+    case 2: {
+      const number = decodeFixed64Double(cursorField(msg, 2, WIRE_TYPE.FIXED64));
+      if (Number.isFinite(number)) return number;
+      break;
     }
-    return out;
+    case 3: return cursorString(msg, 3);
+    case 4: {
+      const value = cursorField(msg, 4, WIRE_TYPE.VARINT);
+      if (value === 0 || value === 1) return value === 1;
+      break;
+    }
+    case 5: return decodeValueMap(decodeMessage(cursorField(msg, 5)).get(1), depth + 1, budget);
+    case 6: {
+      const items = decodeMessage(cursorField(msg, 6)).get(1) || [];
+      return items.map((item) => {
+        if (item.wireType !== WIRE_TYPE.LEN) throw cursorProtocolError("invalid MCP list entry");
+        return decodeAgentValue(item.value, depth + 1, budget);
+      });
+    }
   }
-  if (msg.has(6)) {
-    const listBytes = msg.get(6)[0].value;
-    const values = listBytes.length ? decodeMessage(listBytes).get(1) || [] : [];
-    return values.map((value) => decodeAgentValue(value.value));
-  }
-  return null;
+  throw cursorProtocolError("invalid MCP value");
 }
 
 // McpToolDefinition: name=1, description=2, input_schema(Value)=3,
@@ -1068,7 +1072,7 @@ export function encodeMcpToolDefinition(tool) {
   const parts = [
     encodeField(1, WIRE_TYPE.LEN, name),
     ...(fn.description != null ? [encodeField(2, WIRE_TYPE.LEN, String(fn.description))] : []),
-    encodeField(3, WIRE_TYPE.LEN, encodeAgentValue(fn.parameters ?? fn.inputSchema ?? {})),
+    encodeField(3, WIRE_TYPE.LEN, encodeAgentValue(fn.parameters ?? fn.inputSchema ?? fn.input_schema ?? {})),
     encodeField(4, WIRE_TYPE.LEN, AGENT_TOOL_PROVIDER),
     encodeField(5, WIRE_TYPE.LEN, name),
   ];
@@ -1078,27 +1082,19 @@ export function encodeMcpToolDefinition(tool) {
 // RunRequest.mcp_tools carries repeated McpToolDefinition on field 1.
 export function encodeMcpTools(tools = []) {
   if (!Array.isArray(tools) || !tools.length) return new Uint8Array(0);
-  return concatArrays(...tools.map((tool) => encodeField(1, WIRE_TYPE.LEN, encodeMcpToolDefinition(tool))));
+  return Buffer.concat(tools.map(tool => encodeField(1, WIRE_TYPE.LEN, encodeMcpToolDefinition(tool))));
 }
 
 // McpArgs: name=1, args(map<string,Value>)=2, tool_call_id=3, tool_name=5.
 export function decodeMcpArgs(data) {
-  const out = { name: "", toolName: "", toolCallId: "", providerIdentifier: "", args: Object.create(null) };
-  const msg = decodeMessage(data);
-  for (const [fieldNum, occurrences] of msg.entries()) {
-    for (const { value } of occurrences) {
-      if (fieldNum === 1) out.name = utf8(value);
-      else if (fieldNum === 3) out.toolCallId = utf8(value);
-      else if (fieldNum === 4) out.providerIdentifier = utf8(value);
-      else if (fieldNum === 5) out.toolName = utf8(value);
-      else if (fieldNum === 2) {
-        const entry = decodeMessage(value);
-        const key = utf8(entry.get(1)[0].value);
-        out.args[key] = decodeAgentValue(entry.get(2)[0].value);
-      }
-    }
-  }
-  return out;
+  const fields = decodeMessage(data);
+  return {
+    name: cursorString(fields, 1),
+    toolName: cursorString(fields, 5),
+    toolCallId: cursorString(fields, 3),
+    providerIdentifier: cursorString(fields, 4),
+    args: decodeValueMap(fields.get(2), 0, { remaining: CURSOR_CONNECT_LIMITS.valueNodes }),
+  };
 }
 
 // ContentItem oneof: text=1 (TextContent.text=1) | image=2 (ImageContent.data=1, mime_type=2).

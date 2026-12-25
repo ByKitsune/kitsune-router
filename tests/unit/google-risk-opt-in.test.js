@@ -7,7 +7,6 @@ import { GET, POST } from "@/app/api/oauth/[provider]/[action]/route.js";
 const io = vi.hoisted(() => ({ save: vi.fn(), fetch: vi.fn() }));
 vi.mock("@/models", () => ({ createProviderConnection: io.save }));
 vi.mock("open-sse/index.js", () => ({}));
-vi.mock("@/lib/oauth/utils/server", () => ({}));
 
 const env = "KITSUNE_GOOGLE_OAUTH_RISK_ACCEPTED";
 const callback = "http://localhost:20128/callback";

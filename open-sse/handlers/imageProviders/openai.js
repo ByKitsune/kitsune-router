@@ -2,6 +2,7 @@
 import { PROVIDER_MEDIA } from "../../providers/index.js";
 import { openAIKeyMediaHeaders } from "../../config/clientVersions.js";
 import { MAX_OPENAI_IMAGE_COUNT } from "../../config/mediaConfig.js";
+import { nativeEditBody } from "./references.js";
 
 const imageCfg = (id) => PROVIDER_MEDIA[id]?.imageConfig || {};
 const imageUrl = (id) => imageCfg(id).baseUrl;
@@ -30,14 +31,15 @@ function applyGptImage26Options(request, body) {
 export default function createOpenAIAdapter(providerId) {
   const cfg = imageCfg(providerId);
   return {
-    buildUrl: () => imageUrl(providerId),
+    buildUrl: (_model, _credentials, body) => providerId === "openai" && (body?.image != null || body?.images != null)
+      ? imageUrl(providerId).replace(/\/generations$/, "/edits") : imageUrl(providerId),
     buildHeaders: (creds) => {
       const headers = { "Content-Type": "application/json", ...(cfg.headers || {}) };
       const key = creds?.apiKey || creds?.accessToken;
       if (key) headers["Authorization"] = `Bearer ${key}`;
       return { ...headers, ...openAIKeyMediaHeaders(providerId, creds, cfg.baseUrl) };
     },
-    buildBody: (model, body) => {
+    buildBody: (model, body, options) => {
       const gptImage = providerId === "openai" && model.startsWith("gpt-image-");
       if (gptImage && (body.stream === true || body.partial_images != null)) throw new Error("Progressive OpenAI image streaming is not supported on this route; request JSON output");
       const { prompt, quality, style, response_format } = body;
@@ -54,6 +56,10 @@ export default function createOpenAIAdapter(providerId) {
         }
       }
       if (gptImage && /^gpt-image-2\.6-(?:flare|sunburst)$/.test(model)) applyGptImage26Options(full, body);
+      if (gptImage && (body.image != null || body.images != null)) {
+        if (body.input_fidelity != null) full.input_fidelity = body.input_fidelity;
+        return nativeEditBody(full, body, options);
+      }
       // bodyFields whitelist (e.g. xAI accepts only model/prompt/n/response_format)
       const bodyFields = cfg.modelBodyFields?.[model] || cfg.bodyFields;
       if (Array.isArray(bodyFields)) {

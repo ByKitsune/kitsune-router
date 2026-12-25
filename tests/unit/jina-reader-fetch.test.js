@@ -89,7 +89,7 @@ describe("Jina Reader fetch", () => {
     const result = await handleFetchCore({
       url: "https://example.com/article", provider: "jina-reader", credentials: { apiKey: "jina-test-key" },
     });
-    expect(result).toEqual({ success: false, status: 502, error: "Blocked URL: private IP" });
+    expect(result).toMatchObject({ success: false, status: 502, error: "Blocked URL: private IP", localFailure: true });
     expect(pinnedFetch).not.toHaveBeenCalled();
   });
 });

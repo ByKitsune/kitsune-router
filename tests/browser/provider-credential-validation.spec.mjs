@@ -49,7 +49,7 @@ async function openCredentialEditor(page, validate, openEdit = true) {
     }
   });
   await page.goto("/dashboard/providers/selfhosted-stt");
-  const edit = page.getByRole("button", { name: /^edit\s+Edit$/ });
+  const edit = page.getByRole("group", { name: "Synthetic media account", exact: true }).getByRole("button", { name: "Edit", exact: true });
   await expect(edit).toBeVisible();
   if (openEdit) await edit.click();
   const dialog = page.getByRole("dialog", { name: "Edit Connection", exact: true });

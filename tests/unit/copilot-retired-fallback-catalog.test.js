@@ -22,7 +22,7 @@ const retired = [
 
 beforeEach(() => {
   vi.clearAllMocks();
-  db.getProviderConnections.mockResolvedValue([{ id: "copilot-fixture", provider: "github", isActive: true }]);
+  db.getProviderConnections.mockResolvedValue([{ id: "copilot-fixture", provider: "github", isActive: true, accessToken: "copilot-fixture" }]);
   db.getCombos.mockResolvedValue([]);
   db.getCustomModels.mockResolvedValue([]);
   db.getModelAliases.mockResolvedValue({});

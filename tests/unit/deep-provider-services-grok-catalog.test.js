@@ -95,14 +95,14 @@ describe("Grok account catalog request ownership", () => {
   });
 
   it("disposes the rejected body before refresh and persists a rotation before cancellation stops retry", async () => {
-    const rejected = new Response(new ReadableStream({ cancel: vi.fn() }), { status: 401 });
-    const dispose = vi.spyOn(rejected.body, "cancel");
+    const rejected = Response.json({ error: "expired" }, { status: 401 });
     const fetchFn = vi.fn().mockResolvedValueOnce(rejected).mockResolvedValue(json([{ id: "unexpected-retry" }]));
     refresh.run.mockResolvedValue({ accessToken: "rotated-access", refreshToken: "rotated-proof" });
     const caller = new AbortController();
     const reason = new Error("left after credential commit");
     const persist = vi.fn(async () => {
-      expect(dispose).toHaveBeenCalledTimes(1);
+      expect(rejected.bodyUsed).toBe(true);
+      expect(rejected.body.locked).toBe(false);
       caller.abort(reason);
     });
     await expect(resolveGrokCliModels(credentials(), { fetchFn, signal: caller.signal, onCredentialsRefreshed: persist })).rejects.toBe(reason);

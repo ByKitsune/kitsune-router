@@ -355,7 +355,7 @@ describe("proactive credential snapshot and persistence boundary", () => {
     }));
     const entered = deferred();
     const release = deferred();
-    const refreshError = new Error("Synthetic OAuth rejection");
+    const refreshError = new Error("[ProxyFetch] Synthetic OAuth rejection");
     io.proxyAwareFetch
       .mockImplementationOnce(async () => {
         entered.resolve();
@@ -388,23 +388,31 @@ describe("proactive credential snapshot and persistence boundary", () => {
     expect(io.deleteProviderConnection).not.toHaveBeenCalled();
   });
 
-  it("keeps Codex permanent refresh errors non-destructive and allows a later retry", async () => {
-    const caller = seed(connection("invalid-grant"));
+  it("stops a rejected Codex grant and allows a real operator replacement without deleting the account", async () => {
+    const caller = seed(connection("invalid-grant", { credentialEpoch: "original" }));
+    io.getProviderConnectionById.mockImplementation(async id => {
+      const active = structuredClone(db.rows.get(id));
+      Object.defineProperty(active, "_writeFence", { value: { connection: active, importRevision: 7 } });
+      return active;
+    });
     io.proxyAwareFetch
       .mockResolvedValueOnce(Response.json({ error: "invalid_grant", error_description: "Synthetic expired grant" }, { status: 400 }))
       .mockResolvedValueOnce(oauthResponse("reauthenticated-access", "reauthenticated-refresh"));
 
-    const result = await checkAndRefreshToken("codex", caller, { proxyOptions: DIRECT });
-
-    expect(result).toEqual(caller);
-    expect(db.rows.get(caller.id)).toEqual(caller);
-    expect(db.writes).toEqual([]);
-    expect(io.deleteProviderConnection).not.toHaveBeenCalled();
+    const denied = { status: 401, code: "upstream_reauthentication_required" };
+    await expect(checkAndRefreshToken("codex", caller, { proxyOptions: DIRECT })).rejects.toMatchObject(denied);
+    expect(db.rows.get(caller.id)).toMatchObject({ isActive: false, testStatus: "needs_reauth", refreshToken: caller.refreshToken });
     vi.setSystemTime(NOW + 11_001);
-    const retry = await checkAndRefreshToken("codex", caller, { proxyOptions: DIRECT });
+    await expect(checkAndRefreshToken("codex", caller, { proxyOptions: DIRECT })).rejects.toMatchObject(denied);
+    expect(io.proxyAwareFetch).toHaveBeenCalledOnce();
+    expect(db.commits).toEqual([caller.id]);
+
+    const replacement = seed(connection(caller.id, { refreshToken: "new-proof", credentialEpoch: "replaced" }));
+    const retry = await checkAndRefreshToken("codex", replacement, { proxyOptions: DIRECT });
     expect(retry).toMatchObject({ accessToken: "reauthenticated-access", isActive: true });
     expect(io.proxyAwareFetch).toHaveBeenCalledTimes(2);
-    expect(db.rows.get(caller.id).isActive).toBe(true);
+    expect(JSON.parse(io.proxyAwareFetch.mock.calls[1][1].body).refresh_token).toBe("new-proof");
+    expect(db.rows.get(caller.id)).toMatchObject({ isActive: true, refreshToken: "reauthenticated-refresh" });
     expect(io.deleteProviderConnection).not.toHaveBeenCalled();
   });
 });

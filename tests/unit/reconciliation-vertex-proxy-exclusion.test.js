@@ -18,7 +18,7 @@ const payload = { contents: [{ role: "user", parts: [{ text: "fixture" }] }], ge
 
 function exclusionPolicy(strictProxy = false) {
   return { connectionProxyEnabled: true, connectionProxyUrl: "http://127.0.0.1:9",
-    connectionNoProxy: "aiplatform.googleapis.com", strictProxy };
+    connectionNoProxy: "aiplatform.googleapis.com,aiplatform.eu.rep.googleapis.com", strictProxy };
 }
 
 async function directFixture() {
@@ -27,7 +27,7 @@ async function directFixture() {
   const server = createServer(async (request, response) => {
     let text = "";
     for await (const chunk of request) text += chunk;
-    requests.push({ path: request.url, body: text ? JSON.parse(text) : null });
+    requests.push({ path: request.url, key: request.headers["x-goog-api-key"], body: text ? JSON.parse(text) : null });
     response.setHeader("Content-Type", "application/json");
     if (request.url.includes("/__probe__:")) {
       response.statusCode = 404;
@@ -43,7 +43,7 @@ async function directFixture() {
   // select direct egress; using any proxy dispatcher fails the fixture.
   vi.stubGlobal("fetch", (url, options = {}) => {
     const target = new URL(url);
-    if (target.origin !== "https://aiplatform.googleapis.com" || options.dispatcher) {
+    if (!["https://aiplatform.googleapis.com", "https://aiplatform.eu.rep.googleapis.com"].includes(target.origin) || options.dispatcher) {
       throw new Error("fixture received an unexpected target or proxy dispatcher");
     }
     bottomRequests.push({ url: target.toString(), signal: options.signal });
@@ -88,12 +88,16 @@ describe("Vertex preserves the shared account noProxy decision", () => {
       expect(await result.response.json()).toEqual({ fixture: "intentional-direct-exclusion" });
       expect(fixture.requests).toEqual([
         { path: "/v1/control", body: {} },
-        { path: `/v1/projects/research-project/locations/eu/publishers/google/models/gemini-2.5-flash:${stream ? "streamGenerateContent?alt=sse&" : "generateContent?"}key=exclusion%2Bfixture%26key%3Dsecond`, body: payload },
+        { path: `/v1/projects/research-project/locations/eu/publishers/google/models/gemini-2.5-flash:${stream ? "streamGenerateContent?alt=sse" : "generateContent"}`, key: credentials.apiKey, body: payload },
       ]);
       expect(fixture.bottomRequests).toEqual([
         { url: "https://aiplatform.googleapis.com/v1/control", signal: undefined },
-        { url: result.url, signal: caller.signal },
+        { url: result.url, signal: expect.any(AbortSignal) },
       ]);
+      expect(new URL(result.url).origin).toBe("https://aiplatform.eu.rep.googleapis.com");
+      const stopped = new Error("caller disconnected");
+      caller.abort(stopped);
+      expect(fixture.bottomRequests[1].signal.reason).toBe(stopped);
       expect(policy).toEqual(before);
     });
   });
@@ -108,8 +112,9 @@ describe("Vertex preserves the shared account noProxy decision", () => {
     expect(await result.response.json()).toEqual({ fixture: "intentional-direct-exclusion" });
     expect(fixture.requests).toEqual([
       { path: "/v1/control", body: null },
-      { path: "/v1/publishers/google/models/__probe__:generateContent?key=exclusion-probe-fixture", body: {} },
-      { path: "/v1/projects/123456789012/locations/global/endpoints/openapi/chat/completions?key=exclusion-probe-fixture", body: { messages: [] } },
+      { path: "/v1/publishers/google/models/__probe__:generateContent", key: "exclusion-probe-fixture", body: {} },
+      { path: "/v1/projects/123456789012/locations/global/endpoints/openapi/chat/completions", key: "exclusion-probe-fixture",
+        body: { model: "qwen/fixture-model", stream: false, messages: [] } },
     ]);
     expect(fixture.bottomRequests).toHaveLength(3);
     expect(policy.strictProxy).toBe(false);
@@ -121,7 +126,7 @@ describe("Vertex preserves the shared account noProxy decision", () => {
     await expect(proxyAwareFetch("https://aiplatform.googleapis.com/v1/control", {}, policy)).rejects.toThrow(/strictProxy=true/);
     await expect(new VertexExecutor().execute({ model: "gemini-2.5-flash", body: payload, stream: false,
       credentials: { apiKey: "strict-exclusion-fixture", providerSpecificData: { projectId: "research-project" } },
-      proxyOptions: policy })).rejects.toThrow(/request failed/i);
+      proxyOptions: policy })).rejects.toThrow(/strictProxy=true/);
     expect(fixture.bottomRequests).toEqual([]);
     expect(fixture.requests).toEqual([]);
     expect(policy.strictProxy).toBe(true);

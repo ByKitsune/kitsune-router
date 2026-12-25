@@ -6,6 +6,10 @@ import vm from "node:vm";
 import * as providers from "../../src/shared/constants/providers.js";
 import * as models from "../../src/shared/constants/models.js";
 import * as filtering from "../../src/shared/utils/modelPickerFilter.js";
+import * as customPolicies from "../../src/shared/utils/providerCustomModels.js";
+import * as disabledPolicies from "../../src/shared/utils/disabledModels.js";
+import * as enabledPolicies from "../../src/shared/utils/enabledModels.js";
+import * as quotaPolicies from "../../src/shared/utils/quotaCaps.js";
 
 const require = createRequire(import.meta.url);
 const babel = require("next/dist/compiled/babel/core");
@@ -18,7 +22,7 @@ const code = babel.transformSync(readFileSync(filename, "utf8"), {
 
 // Exercise the real picker and its effects. Only host rendering/capability
 // fetching is replaced; provider identity, model kinds and filtering are real.
-function picker(connections, catalogs = {}, custom = []) {
+function picker(connections, catalogs = {}, custom = [], { disabled = {}, nodes = [], kilo = [], getCaps = () => null } = {}) {
   const slots = [], effects = [], cleanups = new Map();
   let cursor = 0, activeProviders = connections;
   const hooks = {
@@ -43,22 +47,25 @@ function picker(connections, catalogs = {}, custom = []) {
   };
   const fetch = vi.fn(async (url) => {
     const match = url.match(/^\/api\/providers\/([^/]+)\/models$/);
-    const data = match ? catalogs[match[1]] : url === "/api/models/custom" ? { models: custom }
-      : url === "/api/provider-nodes" ? { nodes: [] } : url === "/api/models/disabled" ? { disabled: {} } : { combos: [] };
+    const data = url === "/api/providers/kilo/free-models" ? { models: kilo } : match ? catalogs[match[1]] : url === "/api/models/custom" ? { models: custom }
+      : url === "/api/provider-nodes" ? { nodes } : url === "/api/models/disabled" ? { disabled } : { combos: [] };
     if (data instanceof Error) throw data;
     return { ok: true, json: async () => await data || { models: [] } };
   });
   const jsx = (type, props) => ({ type, props: props || {} });
-  const getCaps = () => null;
   const mod = { exports: {} };
   vm.runInNewContext(code, {
-    module: mod, exports: mod.exports, fetch, console,
+    module: mod, exports: mod.exports, fetch, console, AbortController,
     require(id) {
       if (id === "react") return hooks;
       if (id === "react/jsx-runtime") return { jsx, jsxs: jsx };
       if (id === "@/shared/constants/providers") return providers;
       if (id === "@/shared/constants/models") return models;
       if (id === "@/shared/utils/modelPickerFilter") return filtering;
+      if (id === "@/shared/utils/providerCustomModels") return customPolicies;
+      if (id === "@/shared/utils/disabledModels") return disabledPolicies;
+      if (id === "@/shared/utils/enabledModels") return enabledPolicies;
+      if (id === "@/shared/utils/quotaCaps") return quotaPolicies;
       if (id === "@/shared/hooks/useModelCaps") return { useModelCaps: () => ({ getCaps }) };
       if (["./Modal", "./ProviderIcon", "./CapacityBadges", "./ModelLifecycleBadge"].includes(id)) return { __esModule: true, default: id };
       return require(id);
@@ -205,6 +212,149 @@ describe("model picker live catalogs use enabled connection scope", () => {
       expect(button(tree, "Deprecated upstream suggestion")).toBeUndefined();
       expect(nodes(tree).filter(node => node.type === "button").map(text).join("\n")).not.toContain("gemini-2.5-pro");
     } finally { ui.close(); }
+  });
+
+  it.each(["stt", "embedding", "image", "tts", "imageToText"])("selects the declared %s model independent of a same-ID chat record", async kind => {
+    const id = "vendor/shared";
+    const ui = picker([connection("primary", "openai")], {
+      primary: { models: [{ id, name: "Live chat", kind: "llm" }] },
+    }, [
+      { id, providerAlias: "openai", name: "Operator chat", type: "llm" },
+      { id, providerAlias: "openai", name: "Typed service", type: kind },
+    ]);
+    const options = { kindFilter: kind, modelAliases: { [id]: `openai/${id}` } };
+    try {
+      ui.render(options);
+      const tree = await ui.flush(options);
+      expect(button(tree, "Live chat")).toBeUndefined();
+      expect(button(tree, "Operator chat")).toBeUndefined();
+      button(tree, "Typed service").props.onClick();
+      expect(ui.onSelect).toHaveBeenCalledWith(expect.objectContaining({ value: `openai/${id}`, kind }));
+    } finally { ui.close(); }
+  });
+
+  it("offers only audio-capable chat routes in the adapter, not a sibling, transcription service or Messages-only node", async () => {
+    const nodes = ["one", "two", "responses"].map(prefix => ({
+      id: `openai-compatible-chat-${prefix}`, prefix, name: prefix, apiType: prefix === "responses" ? "responses" : "chat",
+    }));
+    const accounts = nodes.map(node => connection(node.prefix, node.id));
+    const registrations = nodes.map((node, index) => ({
+      providerAlias: node.id, id: "shared", type: "llm", name: `Voice ${node.name}`, caps: { audioInput: index !== 1 },
+    }));
+    const ui = picker([...accounts, connection("groq", "groq")], {}, [
+      ...registrations, { providerAlias: "groq", id: "speech-only", name: "Speech only", type: "stt", caps: { audioInput: true } },
+    ], { nodes, getCaps: key => key.endsWith("/shared") ? { audioInput: true } : null });
+    const options = { capFilter: "audioInput", closeOnSelect: false };
+    try {
+      ui.render(options);
+      const tree = await ui.flush(options);
+      for (const name of ["Voice two", "Voice responses", "Speech only", "Whisper Large"]) expect(button(tree, name)).toBeUndefined();
+      button(tree, "Voice one").props.onClick();
+      expect(ui.onSelect).toHaveBeenCalledWith(expect.objectContaining({ value: "one/shared", kind: "llm" }));
+      const onDeselect = vi.fn();
+      const after = ui.render({ ...options, addedModelValues: ["one/shared"], onDeselect });
+      button(after, "Voice one").props.onClick();
+      expect(onDeselect).toHaveBeenCalledWith(expect.objectContaining({ value: "one/shared" }));
+    } finally { ui.close(); }
+  });
+
+  it("does not resurrect a denied vision capability from an image-to-text sibling or live catalog", async () => {
+    const id = "fixture-vision";
+    const ui = picker([connection("native", "openai")], { native: { models: [{ id, name: "Observed fixture" }] } }, [
+      { providerAlias: "openai", id, type: "imageToText", name: "Vision fixture" },
+      { providerAlias: "openai", id, type: "llm", name: "Chat fixture", caps: { vision: false } },
+      { providerAlias: "openai", id: "fixture-other", type: "imageToText", name: "Negative fixture", caps: { vision: false } },
+    ], { getCaps: () => ({ vision: true }) });
+    try {
+      const options = { capFilter: "vision" };
+      ui.render(options);
+      const tree = await ui.flush(options);
+      expect(button(tree, "Vision fixture")).toBeUndefined();
+      expect(button(tree, "Chat fixture")).toBeUndefined();
+      expect(button(tree, "Observed fixture")).toBeUndefined();
+      expect(button(tree, "Negative fixture")).toBeUndefined();
+    } finally { ui.close(); }
+  });
+
+  it("offers the same dynamically discovered free Kilo routes as the provider detail view", async () => {
+    const ui = picker([connection("paid", "kilocode")], { paid: { models: [{ id: "vendor/native", name: "Native fixture" }] } }, [],
+      { kilo: [{ id: "vendor/new-free", name: "Free Kilo fixture" }] });
+    try {
+      ui.render();
+      const tree = await ui.flush();
+      expect(button(tree, "Native fixture")).toBeDefined();
+      button(tree, "Free Kilo fixture").props.onClick();
+      expect(ui.onSelect).toHaveBeenCalledWith(expect.objectContaining({ value: `${providers.getProviderAlias("kilocode")}/vendor/new-free` }));
+    } finally { ui.close(); }
+  });
+
+  it("keeps custom embedding nodes out of Chat, using their safe public prefix for embeddings", async () => {
+    const node = { id: "custom-embedding-fixture", prefix: "vectors", name: "Local vectors" };
+    const ui = picker([connection("credential", node.id)], {}, [
+      { providerAlias: node.id, id: "opaque", type: "embedding", name: "Vector fixture" },
+    ], { nodes: [node] });
+    try {
+      ui.render();
+      expect(button(await ui.flush(), "Vector fixture")).toBeUndefined();
+      const options = { kindFilter: "embedding" };
+      ui.render(options);
+      button(await ui.flush(options), "Vector fixture").props.onClick();
+      expect(ui.onSelect).toHaveBeenCalledWith(expect.objectContaining({ value: "vectors/opaque" }));
+    } finally { ui.close(); }
+  });
+
+  it("filters disabled routes by canonical IDs, legacy alias, wildcard and compatible display prefix", async () => {
+    const node = { id: "openai-compatible-chat-legacy", prefix: "legacy", name: "Private endpoint" };
+    const ui = picker([connection("a", node.id), connection("b", "commandcode"), connection("c", "openai")], {}, [
+      { providerAlias: node.id, id: "node-hidden", type: "llm", name: "Private disabled" },
+      { providerAlias: "commandcode", id: "nested/blocked", type: "llm", name: "Canonical disabled" },
+      { providerAlias: "openai", id: "blocked", type: "llm", name: "Wildcard disabled" },
+    ], { nodes: [node], disabled: { legacy: ["node-hidden"], cmc: ["nested/blocked"], openai: ["*"] } });
+    try {
+      ui.render();
+      const tree = await ui.flush();
+      for (const name of ["Private disabled", "Wildcard disabled", "Canonical disabled"]) expect(button(tree, name)).toBeUndefined();
+      expect(button(tree, "DeepSeek V4 Pro")).toBeDefined();
+    } finally { ui.close(); }
+  });
+
+  it("uses active account selections without inventing a new catalog entry or overriding restricted Codex accounts", async () => {
+    const selected = (id, provider, enabledModels) => ({ ...connection(id, provider), providerSpecificData: { enabledModels } });
+    const ui = picker([
+      selected("one", "codex", ["cx/operator-selected"]),
+      selected("two", "codex", ["second-selection"]),
+      selected("third", "commandcode", ["cmc/vendor/account-only"]),
+      { ...connection("denied", "codex"), testStatus: "restricted" },
+      { ...connection("paused", "codex"), pausedUntil: "2099-12-31T00:00:00Z" },
+    ], { one: { models: [{ id: "not-selected", name: "Unselected live route" }] } });
+    try {
+      ui.render();
+      const tree = await ui.flush();
+      expect(button(tree, "Unselected live route")).toBeUndefined();
+      expect(button(tree, "operator-selected")).toBeDefined();
+      expect(button(tree, "second-selection")).toBeDefined();
+      button(tree, "vendor/account-only").props.onClick();
+      expect(ui.onSelect).toHaveBeenCalledWith(expect.objectContaining({ value: "cmc/vendor/account-only" }));
+      expect(ui.fetch.mock.calls.some(([url]) => url.includes("/denied/"))).toBe(false);
+      expect(ui.fetch.mock.calls.some(([url]) => url.includes("/paused/"))).toBe(false);
+    } finally { ui.close(); }
+  });
+
+  it("cancels pending discovery on close and does not start queued account probes", async () => {
+    let release;
+    const pending = new Promise(resolve => { release = resolve; });
+    const accounts = Array.from({ length: 14 }, (_, index) => connection(String(index), "cursor"));
+    const ui = picker(accounts, Object.fromEntries(accounts.map(({ id }) => [id, pending])));
+    ui.render();
+    const reads = () => ui.fetch.mock.calls.filter(([url]) => url.startsWith("/api/providers/"));
+    const active = reads();
+    ui.close();
+    release({ models: [{ id: "abandoned", name: "Abandoned" }] });
+    await new Promise(setImmediate);
+    expect(active.length).toBeGreaterThan(0);
+    expect(active.length).toBeLessThan(accounts.length);
+    expect(active.every(([, options]) => options.signal.aborted)).toBe(true);
+    expect(reads()).toHaveLength(active.length);
   });
 
   it("offers authenticated passthrough models without requiring a manual alias", async () => {

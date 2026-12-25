@@ -4,8 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 // Real SQLite repositories, revision fences, catalog parsers and HTTP handlers.
-// Only the upstream transport is synthetic; no inference requests are made.
+// Only upstream transport and grant exchanges are synthetic; no real provider calls are made.
 const upstream = vi.hoisted(() => vi.fn());
+const rotate = vi.hoisted(() => vi.fn());
+vi.mock("open-sse/services/tokenRefresh.js", async importOriginal => ({
+  ...await importOriginal(), refreshKiroToken: rotate, refreshCopilotToken: rotate,
+}));
 vi.mock("open-sse/utils/proxyFetch.js", async importOriginal => ({ ...await importOriginal(), proxyAwareFetch: upstream }));
 
 let root, dataDir, db, getAdapter, publicList, lookup, nativeList, nativeLookup, adminList, info;
@@ -53,6 +57,7 @@ beforeAll(async () => {
 beforeEach(async () => {
   await mkdir(dataDir, { recursive: true });
   upstream.mockReset().mockRejectedValue(new Error("Unexpected provider request"));
+  rotate.mockReset().mockRejectedValue(new Error("Unexpected credential exchange"));
   vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-22T00:00:00Z"));
 });
 
@@ -175,6 +180,241 @@ describe("account-scoped public discovery (#6172, #5997)", () => {
     expect(await loaded()).toContain("ag/gemini-4-argon");
     expect(upstream.mock.calls.map(([, options]) => options.headers.Authorization)).toEqual([
       "Bearer proof-first", "Bearer proof-second", "Bearer proof-third",
+    ]);
+  });
+
+  it("keeps both discovery protocols in sync as a restricted pool becomes unrestricted and shrinks again", async () => {
+    const account = (name, enabledModels, extra) => db.createProviderConnection({
+      provider: "gemini", authType: "apikey", name, providerSpecificData: { enabledModels }, ...extra,
+    });
+    const first = await account("primary", [paid]);
+    const second = await account("secondary", ["gemini-4-neon", "gemini-3.8-flash"]);
+    const all = await account("unrestricted", [], { isActive: false });
+    const selected = async () => (await list()).filter(row => row.owned_by === "gemini").map(row => row.id);
+    const ids = [paid, "gemini/gemini-4-neon"];
+    expect(await selected()).toEqual(ids);
+    const names = await nativeNames();
+    expect(names).toEqual(expect.arrayContaining(["models/gemini-4-neon", "models/gemini/gemini-4-neon", `models/${paid}`]));
+    expect(names).not.toContain("models/gemini-3.8-flash-tts");
+    const { moveProviderConnection } = await import("@/lib/db/repos/connectionsRepo.js");
+    await moveProviderConnection(second.id, { provider: "gemini", direction: "up", neighborId: first.id });
+    expect(await selected()).toEqual(ids);
+    expect(await nativeNames()).toEqual(names);
+    await db.updateProviderConnection(all.id, { isActive: true });
+    expect(await selected()).toContain("gemini/gemini-2.5-flash-lite");
+    expect(await nativeNames()).toContain("models/gemini-3.8-flash-tts");
+    await db.addCustomModel({ providerAlias: "gemini", id: "gemini-3.8-flash", caps: { maxInput: 12345, maxOutput: 4096 } });
+    expect(await (await native("gemini-3.8-flash")).json()).toMatchObject({ inputTokenLimit: 12345, outputTokenLimit: 4096 });
+    await db.updateProviderConnection(all.id, { testStatus: "needs_reauth" });
+    await db.deleteProviderConnection(second.id);
+    expect(await selected()).toEqual([paid]);
+    expect((await native("gemini-4-neon")).status).toBe(404);
+    expect((await model("gemini/gemini-4-neon")).status).toBe(404);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it("lists native tokenizer and embedding methods only for the exact active Gemini API-key selections", async () => {
+    const embedding = "gemini-embedding-2";
+    const model = "gemini-3.8-flash";
+    const methods = async id => (await (await native(id)).json()).supportedGenerationMethods;
+    await db.createProviderConnection({ provider: "gemini", name: "not a Developer API key", authType: "oauth",
+      accessToken: "synthetic-grant", providerSpecificData: { enabledModels: [model, embedding] } });
+    const key = await db.createProviderConnection({ provider: "gemini", name: "key", authType: "apikey", apiKey: "synthetic-key",
+      providerSpecificData: { enabledModels: [`gemini/${model}`] } });
+    await db.createProviderConnection({ provider: "openai", name: "other", authType: "apikey", apiKey: "synthetic-other" });
+    expect(await methods(model)).toContain("countTokens");
+    expect(await methods("openai/gpt-5.4")).toEqual(["generateContent", "streamGenerateContent"]);
+    expect((await native(embedding)).status).toBe(404);
+    await db.updateProviderConnection(key.id, { providerSpecificData: { enabledModels: [embedding] } });
+    expect(await methods(model)).not.toContain("countTokens");
+    expect(await methods(embedding)).toEqual(["countTokens", "embedContent", "batchEmbedContents"]);
+    expect(await nativeNames()).toContain(`models/gemini/${embedding}`);
+    expect(upstream).not.toHaveBeenCalled();
+
+    // Exercise real selection + fenced revalidation against exactly the row
+    // that justified discovery, not the OAuth sibling.
+    await db.updateSettings({ requireApiKey: false, fallbackStrategy: "fill-first" });
+    const { POST } = await import("@/app/api/v1beta/models/[...path]/route.js");
+    const path = `${embedding}:embedContent`;
+    const dispatch = () => POST(new Request(`http://localhost/v1beta/models/${path}`, {
+      method: "POST", body: JSON.stringify({ content: { parts: [{ text: "example" }] } }),
+    }), { params: { path: [path] } });
+    upstream.mockResolvedValueOnce(Response.json({ embedding: { values: [0.1] } }));
+    const reply = await dispatch();
+    expect(reply.status).toBe(200);
+    expect(upstream.mock.calls[0][1].headers["x-goog-api-key"]).toBe("synthetic-key");
+    await db.disableModels("gemini", [embedding]);
+    expect((await dispatch()).status).toBe(403);
+    expect((await native(embedding)).status).toBe(404);
+    await db.enableModels("gemini", []);
+    await db.updateProviderConnection(key.id, { isActive: false });
+    expect((await native(`gemini/${embedding}`)).status).toBe(404);
+    expect(upstream).toHaveBeenCalledOnce();
+    expect(rotate).not.toHaveBeenCalled();
+  });
+
+  it("does not let permanent denials expand or hide a temporarily cooling account's choices", async () => {
+    const account = (name, options) => db.createProviderConnection({
+      provider: "codex", authType: "oauth", name, accessToken: `proof-${name}`, ...options,
+    });
+    const connected = await account("cooling", {
+      providerSpecificData: { enabledModels: ["cx/gpt-6.1-sol"] }, testStatus: "unavailable",
+      rateLimitedUntil: new Date(Date.now() + 90_000).toISOString(), errorCode: 429,
+    });
+    await account("revoked", { testStatus: "needs_reauth" });
+    await account("blocked", { testStatus: "restricted", providerSpecificData: { enabledModels: ["gpt-6-astra"] } });
+    await db.addCustomModel({ providerAlias: "cx", id: "not-enabled", caps: { maxOutput: 10 } });
+    await db.setModelAlias("saved", { provider: "codex", model: "not-enabled" });
+    const selected = async () => (await list()).filter(row => row.owned_by === "cx");
+    const rows = await selected();
+    expect(rows.map(row => row.id)).toEqual(["cx/gpt-6.1-sol"]);
+    expect(rows[0].thinking.levels).toEqual(["low", "medium", "high", "xhigh", "max"]);
+    expect((await reference("cx/not-enabled")).status).toBe(404);
+    expect((await native("cx/gpt-6.1-sol")).status).toBe(200);
+    await db.updateProviderConnection(connected.id, { errorCode: 503, modelLock_global: new Date(Date.now() + 60_000).toISOString() });
+    expect(await selected()).toEqual(rows);
+    await db.updateProviderConnection(connected.id, { testStatus: "needs_reauth" });
+    expect(await selected()).toEqual([]);
+    expect((await native("cx/gpt-6.1-sol")).status).toBe(404);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it("uses one unrestricted account and only current public metadata for prefixed detail and passive info", async () => {
+    const account = (name, options = {}) => db.createProviderConnection({
+      provider: "antigravity", authType: "oauth", name, accessToken: `proof-${name}`, ...options,
+    });
+    await account("selected", { providerSpecificData: { enabledModels: ["ag/approved-only"] } });
+    await account("wrong-profile", { accessToken: null, apiKey: "not-an-oauth-proof" });
+    const original = await account("original", { providerSpecificData: { enabledModels: [] } });
+    await account("replacement");
+    const id = "antigravity/tenant/opaque";
+    const key = "ag/tenant/opaque";
+    const catalog = maxOutputTokens => Response.json({ models: {
+      "tenant/opaque": { maxOutputTokens, maxInputTokens: 76000, contextWindow: 90000 },
+      "tenant/disabled": { disabled: true }, "not-available": { available: false },
+      "tenant/extra": {}, "account-internal": { isInternal: true },
+    } });
+    const { getCachedModelsResponse } = await import("@/lib/modelsResponseCache.js");
+    await getCachedModelsResponse(() => [{ id: key, owned_by: "ag", capabilities: { maxOutput: 444 } }], { access: "admin" });
+    expect((await reference(id)).status).toBe(404);
+    expect(upstream).not.toHaveBeenCalled();
+    upstream.mockResolvedValueOnce(catalog(8192));
+    const rows = (await list()).filter(row => row.owned_by === "ag");
+    expect(rows.map(row => row.id)).toEqual(["ag/tenant/extra", key, "ag/approved-only"]);
+    expect(await (await model(id)).json()).toEqual(rows[1]);
+    for (const route of [id, key]) {
+      expect(await (await reference(route)).json()).toMatchObject({ id: route, contextWindow: 90000,
+        capabilities: { maxInput: 76000, maxOutput: 8192 } });
+    }
+    expect(upstream).toHaveBeenCalledOnce();
+    await db.deleteProviderConnection(original.id);
+    expect((await reference(id)).status).toBe(404);
+    upstream.mockResolvedValueOnce(catalog(2048));
+    expect((await list()).find(row => row.id === key).max_completion_tokens).toBe(2048);
+    expect((await (await reference(key)).json()).capabilities.maxOutput).toBe(2048);
+    Date.now.mockReturnValue(Date.now() + 30_001);
+    expect((await reference(id)).status).toBe(404);
+    expect(upstream.mock.calls.map(([, options]) => options.headers.Authorization)).toEqual([
+      "Bearer proof-original", "Bearer proof-replacement",
+    ]);
+  });
+
+  it("limits a cold model or nested-combo lookup to its own provider, including native percent escapes", async () => {
+    await db.createProviderConnection({ provider: "openai", name: "unrelated", authType: "apikey", apiKey: "unrelated" });
+    await db.createProviderConnection({ provider: "antigravity", name: "selected", authType: "oauth", accessToken: "selected" });
+    await db.setModelAlias("opaque", { provider: "antigravity", model: "vendor/a%2Fb" });
+    await db.createCombo({ name: "child", models: ["opaque"] });
+    await db.createCombo({ name: "parent", models: ["child"] });
+    upstream.mockResolvedValueOnce(Response.json({ models: { "vendor/a%2Fb": { maxOutputTokens: 9234 } } }));
+    expect((await model("missing-route")).status).toBe(404);
+    expect((await model("disabled-account/missing")).status).toBe(404);
+    expect(upstream).not.toHaveBeenCalled();
+    expect(await (await model("antigravity/vendor/a%2Fb")).json()).toMatchObject({ id: "ag/vendor/a%2Fb", max_completion_tokens: 9234 });
+    expect(await (await model("parent")).json()).toMatchObject({ max_completion_tokens: 9234, capabilities: { maxOutput: 9234 } });
+    expect(upstream.mock.calls.map(([, options]) => options.headers.Authorization)).toEqual(["Bearer selected"]);
+  });
+
+  it("resolves explicit passthrough declarations and object alias targets before a public listing without a probe", async () => {
+    await db.createProviderConnection({ provider: "kiro", name: "saved", authType: "oauth", accessToken: "kiro-fixture",
+      providerSpecificData: { enabledModels: ["kr/pinned"] } });
+    await db.setModelAlias("saved-route", { provider: "kiro", model: "private/edition" });
+    expect(await (await reference("kr/private/edition")).json()).toMatchObject({ id: "kr/private/edition", kind: "llm" });
+    expect((await reference("kr/pinned")).status).toBe(200);
+    expect((await reference("kiro/unsaved")).status).toBe(404);
+    await db.addCustomModel({ providerAlias: "kiro", id: "private/edition", caps: { maxInput: 89999, maxOutput: 3123 } });
+    expect(await (await reference("kr/private/edition")).json()).toMatchObject({
+      capabilities: { contextWindow: null, maxInput: 89999, maxOutput: 3123 },
+    });
+    const rows = await list();
+    expect(rows.find(row => row.id === "kr/private/edition")).toMatchObject({ max_input_tokens: 89999, max_completion_tokens: 3123 });
+    expect(rows.find(row => row.id === "kr/private/edition")).not.toHaveProperty("context_length");
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["github", "gh/gpt-5.6-luna"],
+    ["kiro", "kr/auto"],
+  ])("uses static fallback instead of exchanging or rewriting %s credentials during public discovery", async (provider, fallback) => {
+    const account = await db.createProviderConnection({ provider, name: "test", authType: "oauth",
+      accessToken: "provider-proof", refreshToken: "one-use-proof" });
+    const before = await db.getProviderConnectionById(account.id);
+    upstream.mockResolvedValueOnce(new Response(null, { status: 401 }));
+    expect((await list()).map(row => row.id)).toContain(fallback);
+    expect(upstream).toHaveBeenCalledOnce();
+    expect(rotate).not.toHaveBeenCalled();
+    expect(await db.getProviderConnectionById(account.id)).toEqual(before);
+  });
+
+  it("projects Copilot account limits, effort levels and explicit denials by kind without exposing private wire metadata", async () => {
+    await db.createProviderConnection({ provider: "github", name: "catalog", authType: "oauth", accessToken: "catalog-proof",
+      providerSpecificData: { copilotToken: "catalog-service-proof" } });
+    upstream.mockResolvedValueOnce(Response.json({ data: [
+      {
+        id: "gemini-helium", model_picker_enabled: false, policy: { state: "enabled" },
+        supported_endpoints: ["/chat/completions"], billing: { restricted_to: ["private-plan"] },
+        capabilities: {
+          type: "chat", limits: { max_context_window_tokens: 372000, max_prompt_tokens: 296000, max_output_tokens: 64000 },
+          supports: { vision: false, tool_calls: false, reasoning_effort: ["low", "high", "xhigh"] },
+        },
+      },
+      { id: "chat-only", capabilities: { type: "chat", supports: { thinking: false }, limits: { max_prompt_tokens: true } } },
+      { id: "text-embedding-3-small", capabilities: { type: "embeddings" } },
+      { id: "hidden", capabilities: { type: "chat" }, policy: { state: "disabled" } },
+      { id: "socket-only", capabilities: { type: "chat" }, supported_endpoints: ["ws:/responses"] },
+    ] }));
+    const rows = (await list()).filter(row => row.owned_by === "gh");
+    expect(rows.map(row => row.id)).toEqual(["gh/gemini-helium", "gh/chat-only"]);
+    expect(rows[0]).toMatchObject({
+      context_length: 372000, max_input_tokens: 296000, max_completion_tokens: 64000,
+      thinking: { levels: ["low", "high", "xhigh"] },
+      capabilities: { tools: false, vision: false, reasoning: true, thinkingEffortSupported: true },
+    });
+    expect(rows[1].capabilities.reasoning).toBe(false);
+    expect(rows[1]).not.toHaveProperty("max_input_tokens");
+    expect(JSON.stringify(rows)).not.toMatch(/private-plan|catalog-service-proof|supported_endpoints/);
+    expect((await list("embedding")).filter(row => row.owned_by === "gh").map(row => row.id)).toEqual(["gh/text-embedding-3-small"]);
+    expect(upstream).toHaveBeenCalledOnce();
+    expect(rotate).not.toHaveBeenCalled();
+  });
+
+  it("respects an empty Copilot policy without hiding a permitted sibling selection or treating picker hints as denials", async () => {
+    await db.createProviderConnection({ provider: "github", name: "pinned", authType: "oauth",
+      accessToken: "pinned-proof", providerSpecificData: { enabledModels: ["gh/extra"] } });
+    const live = await db.createProviderConnection({ provider: "github", name: "live", authType: "oauth", accessToken: "first-proof" });
+    const chat = { id: "fixture", model_picker_enabled: false, capabilities: { type: "chat" } };
+    const ids = async () => (await list()).filter(row => row.owned_by === "gh").map(row => row.id);
+    upstream.mockResolvedValueOnce(Response.json({ data: [{ ...chat, policy: { state: "disabled" } }] }));
+    expect(await ids()).toEqual(["gh/extra"]);
+    await db.setModelAlias("duplicate", "gh/extra");
+    expect(await ids()).toEqual(["gh/extra"]);
+    await db.updateProviderConnection(live.id, { accessToken: "next-proof" });
+    upstream.mockResolvedValueOnce(Response.json({ data: [{ ...chat, policy: { state: "enabled" } }] }));
+    expect(await ids()).toEqual(["gh/fixture", "gh/extra"]);
+    await db.updateProviderConnection(live.id, { accessToken: "last-proof" });
+    upstream.mockResolvedValueOnce(Response.json({ data: [], partial: true }));
+    expect(await ids()).toContain("gh/gpt-5.6-luna");
+    expect(upstream.mock.calls.map(([, options]) => options.headers.Authorization)).toEqual([
+      "Bearer first-proof", "Bearer next-proof", "Bearer last-proof",
     ]);
   });
 

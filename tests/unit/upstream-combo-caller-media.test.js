@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const io = vi.hoisted(() => ({
   combo: null, fetch: vi.fn(), unexpectedDb: vi.fn(), enqueue: vi.fn(),
   getCredentials: vi.fn(), markUnavailable: vi.fn(), clearError: vi.fn(),
-  ttsCore: vi.fn(), info: vi.fn(), error: vi.fn(),
+  ttsCore: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn(),
 }));
 vi.mock("@/lib/localDb", () => ({ getSettings: async () => ({}), isApiKeyRequired: () => false }));
 vi.mock("@/lib/db/driver.js", () => ({ getAdapter: io.unexpectedDb, getAdapterSync: io.unexpectedDb }));
@@ -26,7 +26,7 @@ vi.mock("@/sse/services/tokenRefresh.js", () => ({
   checkAndRefreshToken: async (_provider, credentials) => credentials, updateProviderCredentials: vi.fn(async () => true),
 }));
 vi.mock("@/sse/utils/logger.js", () => ({
-  request: vi.fn(), debug: vi.fn(), info: io.info, warn: vi.fn(), error: io.error, maskKey: vi.fn(() => "synthetic"),
+  request: vi.fn(), debug: vi.fn(), info: io.info, warn: io.warn, error: io.error, maskKey: vi.fn(() => "synthetic"),
 }));
 vi.mock("../../open-sse/executors/index.js", () => ({ getExecutor: () => ({ noAuth: true }) }));
 vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: (url, options) => globalThis.fetch(url, options) }));
@@ -63,6 +63,7 @@ beforeEach(() => {
   io.clearError.mockReset().mockResolvedValue();
   io.ttsCore.mockReset();
   io.info.mockReset();
+  io.warn.mockReset();
   vi.stubGlobal("fetch", io.fetch);
 });
 afterEach(() => {
@@ -91,53 +92,99 @@ describe("public image combo caller cancellation", () => {
     expect(io.markUnavailable).not.toHaveBeenCalled();
   });
 
-  it.each(["accepted", "rejected"])("aborts the initial Codex image peek and observes %s late accounting", async outcome => {
+  it("aborts streaming image dispatch before provider headers and discards a late response without replay", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     io.combo = ["codex/gpt-5.6-image", "openai/gpt-image-1"];
-    let reading, resolveAcceptance, rejectAcceptance;
-    const started = new Promise(resolve => { reading = resolve; });
-    let accepting;
-    const acceptanceStarted = new Promise(resolve => { accepting = resolve; });
-    const cancel = vi.fn();
-    const source = new ReadableStream({
-      // Keep generation in progress: a completed event correctly ends the
-      // reader without the subsequent source pull used to synchronize abort.
-      start(controller) { controller.enqueue(encoder.encode(event("response.in_progress", { response: { usage: nativeUsage } }))); },
-      pull() { reading(); }, cancel,
-    }, { highWaterMark: 0 });
-    io.fetch.mockResolvedValueOnce(new Response(source, { headers: { "content-type": "text/event-stream" } }));
-    io.enqueue.mockImplementation(() => new Promise((resolve, reject) => { resolveAcceptance = resolve; rejectAcceptance = reject; accepting(); }));
-    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const headers = Promise.withResolvers();
+    io.fetch.mockReturnValueOnce(headers.promise);
     const caller = new AbortController();
-    let settled = false;
-    const pending = imageRoute(imageRequest(caller.signal, true)).then(response => { settled = true; return response; });
-    await started;
-    await new Promise(resolve => setImmediate(resolve));
-    expect(settled).toBe(false); // no peek timeout has elapsed
-    expect(io.enqueue).not.toHaveBeenCalled();
-    expect(cancel).not.toHaveBeenCalled();
+    const pending = imageRoute(imageRequest(caller.signal, true));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(io.fetch).toHaveBeenCalledOnce();
+    const signal = io.fetch.mock.calls[0][1].signal;
+    expect(signal.aborted).toBe(false);
     caller.abort(new Error("caller closed"));
-    expect((await pending).status).toBe(499);
-    await acceptanceStarted;
-    expect(io.enqueue).toHaveBeenCalledOnce();
-    expect(io.enqueue.mock.calls[0][0]).toMatchObject({ status: "aborted", tokens: { prompt_tokens: 3, completion_tokens: 5, total_tokens: 8 } });
-    if (outcome === "rejected") {
-      rejectAcceptance(Object.assign(new Error(privateDetail), { code: "SQLITE_FULL" }));
-      await new Promise(resolve => setImmediate(resolve));
-      expect(io.error).toHaveBeenCalledWith("IMAGE", "Durable usage acceptance failed");
-    } else {
-      resolveAcceptance({ accepted: true });
-      await new Promise(resolve => setImmediate(resolve));
-      expect(io.error).not.toHaveBeenCalled();
-    }
+    const response = await pending;
+    expect(response.status).toBe(499);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect((await response.json()).error.code).toBe("client_aborted");
+    expect(signal.aborted).toBe(true);
+    const cancel = vi.fn();
+    headers.resolve(new Response(new ReadableStream({ cancel }), { headers: { "content-type": "text/event-stream" } }));
+    await vi.advanceTimersByTimeAsync(200);
     expect(cancel).toHaveBeenCalledOnce();
     expect(io.fetch).toHaveBeenCalledOnce();
+    expect(io.getCredentials).toHaveBeenCalledOnce();
+    expect(io.enqueue).not.toHaveBeenCalled();
+    expect(io.markUnavailable).not.toHaveBeenCalled();
+    expect(io.clearError).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["buffered", "accepted"], ["buffered", "rejected"],
+    ["streaming", "accepted"], ["streaming", "rejected"],
+  ])("aborts %s Codex image delivery and observes %s late accounting", async (delivery, outcome) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    io.combo = ["codex/gpt-5.6-image", "openai/gpt-image-1"];
+    const acceptance = Promise.withResolvers();
+    io.enqueue.mockReturnValueOnce(acceptance.promise);
+    const pull = vi.fn().mockImplementationOnce(controller => {
+      controller.enqueue(encoder.encode(event("response.in_progress", { response: { usage: nativeUsage } })));
+    });
+    const cancel = vi.fn();
+    const source = new ReadableStream({ pull, cancel }, { highWaterMark: 0 });
+    io.fetch.mockResolvedValueOnce(new Response(source, { headers: { "content-type": "text/event-stream" } }));
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const caller = new AbortController();
+    const reason = new Error("caller closed");
+    const stream = delivery === "streaming";
+    let response;
+    const pending = imageRoute(imageRequest(caller.signal, stream)).then(result => { response = result; });
+    await vi.advanceTimersByTimeAsync(0);
+    let reader, reading;
+    if (stream) {
+      // An accepted image stream is terminal: the combo must not peek or
+      // retry it. Only downstream demand starts the provider body read.
+      expect(response?.status).toBe(200);
+      expect(response.headers.get("x-should-retry")).toBe("false");
+      expect(pull).not.toHaveBeenCalled();
+      reader = response.body.getReader();
+      expect(new TextDecoder().decode((await reader.read()).value)).toContain("event: progress");
+      reading = expect(reader.read()).rejects.toBe(reason);
+      await vi.advanceTimersByTimeAsync(0);
+    } else {
+      // Buffered delivery consumes the same SSE before committing headers.
+      expect(response).toBeUndefined();
+    }
+    expect(pull).toHaveBeenCalledTimes(2);
+    expect(io.enqueue).not.toHaveBeenCalled();
+    expect(cancel).not.toHaveBeenCalled();
+    caller.abort(reason);
+    if (stream) {
+      await reading;
+      reader.releaseLock();
+    } else {
+      await pending;
+      expect(response.status).toBe(499);
+      expect(response.headers.get("x-should-retry")).toBe("false");
+    }
+    await vi.advanceTimersByTimeAsync(0);
+    expect(source.locked).toBe(false);
+    expect(io.enqueue).toHaveBeenCalledOnce();
+    expect(io.enqueue.mock.calls[0][0]).toMatchObject({ status: "aborted", tokens: { prompt_tokens: 3, completion_tokens: 5, total_tokens: 8 } });
+    if (outcome === "rejected") acceptance.reject(Object.assign(new Error(privateDetail), { code: "SQLITE_FULL" }));
+    else acceptance.resolve({ accepted: true });
+    await vi.advanceTimersByTimeAsync(200);
+    if (outcome === "rejected") expect(io.error).toHaveBeenCalledWith("IMAGE", "Durable usage acceptance failed");
+    else expect(io.error).not.toHaveBeenCalled();
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(io.enqueue).toHaveBeenCalledOnce();
+    expect(io.fetch).toHaveBeenCalledOnce();
     expect(io.fetch.mock.calls[0][1].signal.aborted).toBe(true);
+    expect(io.getCredentials).toHaveBeenCalledOnce();
     expect(io.markUnavailable).not.toHaveBeenCalled();
     expect(io.clearError).not.toHaveBeenCalled();
     expect(JSON.stringify([...io.error.mock.calls, ...consoleError.mock.calls])).not.toContain(privateDetail);
-    await vi.advanceTimersByTimeAsync(200);
-    expect(io.fetch).toHaveBeenCalledOnce();
     expect(io.info.mock.calls.some(([scope, message]) => scope === "COMBO" && message.includes("Trying model 2/"))).toBe(false);
   });
 
@@ -182,31 +229,25 @@ describe("public image combo caller cancellation", () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     io.combo = ["openai/dall-e-3", "openai/gpt-image-1"];
     const caller = new AbortController();
-    let handingOff;
-    const comboHandoff = new Promise(resolve => { handingOff = resolve; });
-    const logger = await import("@/sse/utils/logger.js");
-    vi.spyOn(logger, "warn").mockImplementation((scope, message) => {
-      if (scope === "COMBO" && message.includes("failed, trying next")) {
-        // Quota failures can safely advance after explicit pre-work rejection
-        // and pool exhaustion. They do not enter the transient 5xx backoff.
-        caller.abort(new Error("caller closed"));
-        handingOff();
-      }
+    // A pre-work quota rejection has no transient backoff. Cancel when the
+    // combo receives the exhausted member's status, before its next selection.
+    io.warn.mockImplementation((scope, _message, details) => {
+      if (scope === "COMBO" && details?.status === 429) caller.abort(new Error("caller closed"));
     });
     io.getCredentials
       .mockResolvedValueOnce({ connectionId: "fixture", apiKey: "synthetic-key", providerSpecificData: {} })
       .mockResolvedValue({ allRateLimited: true, lastErrorCode: "429", lastError: "rate limit exceeded" });
     io.markUnavailable.mockResolvedValue({ shouldFallback: true });
     io.fetch.mockImplementation(async () => Response.json({ error: { message: "rate limit exceeded" } }, { status: 429 }));
-    const pending = imageRoute(imageRequest(caller.signal));
-    await comboHandoff;
+    const response = await imageRoute(imageRequest(caller.signal));
+    expect(response.status).toBe(499);
+    expect(response.headers.get("x-should-retry")).toBe("false");
     expect(io.fetch).toHaveBeenCalledOnce();
     expect(io.fetch.mock.calls[0][1].method).toBe("POST");
     expect(io.getCredentials).toHaveBeenCalledTimes(2);
     expect(io.getCredentials.mock.calls[1][1].has("fixture")).toBe(true);
     expect(io.markUnavailable).toHaveBeenCalledOnce(); // the preceding provider failure, not the abort
     expect(io.markUnavailable.mock.calls[0][1]).toBe(429);
-    expect((await pending).status).toBe(499);
     await vi.advanceTimersByTimeAsync(6000);
     expect(io.fetch).toHaveBeenCalledOnce();
     expect(io.markUnavailable).toHaveBeenCalledOnce();

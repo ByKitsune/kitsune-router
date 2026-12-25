@@ -167,6 +167,21 @@ describe("configured egress uses real proxy transport without implicit direct re
     expect(selected.connects).toEqual([new URL(trap.url).host.replace("127.0.0.1", "egress-upstream.invalid")]);
   });
 
+  it("uses canonical account fields over conflicting legacy proxy URL and bypass aliases", async () => {
+    const trap = await origin("DIRECT EGRESS");
+    const stale = await proxy(trap.url);
+    const upstream = await origin("account policy");
+    const selected = await proxy(upstream.url);
+    const response = await proxyAwareFetch(upstreamUrl(trap), requestOptions(), {
+      connectionProxyEnabled: true, connectionProxyUrl: selected.url, connectionNoProxy: "",
+      enabled: true, url: stale.url, noProxy: "*",
+    });
+    expect(await response.text()).toBe("account policy");
+    expect(selected.connects).toHaveLength(1);
+    expect(stale.connects).toEqual([]);
+    expect(trap.requests).toEqual([]);
+  });
+
   it("does not treat an environment proxy failure as permission for direct egress", async () => {
     const trap = await origin("DIRECT EGRESS");
     const broken = await proxy();

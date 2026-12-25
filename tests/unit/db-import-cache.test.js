@@ -308,6 +308,19 @@ describe("atomic database import cache visibility", () => {
     expect.soft((await db.getPricing())["import-provider"]).toBeUndefined();
   });
 
+  it("validates token saver memberships against the imported combo set before replacing the active configuration", async () => {
+    const previous = await db.exportDb();
+    const rule = { name: "metadata", comboIds: ["new-combo"], skip: ["headroom"] };
+    const payload = { settings: { comboTokenSaverRules: [rule] }, combos: [{ id: "new-combo", name: "new-pool", models: [] }] };
+    await expect(db.importDb({ ...payload, combos: [] })).rejects.toThrow("Combo selection changed");
+    await expect(db.importDb({ ...payload, settings: { comboTokenSaverRules: [{ ...rule, skip: ["invalid"] }] } }))
+      .rejects.toThrow("Invalid combo token saver rules");
+    expect(await db.exportDb()).toEqual(previous);
+    const imported = await db.importDb(payload);
+    expect(imported.settings.comboTokenSaverRules).toEqual([rule]);
+    expect(await db.getComboByName("new-pool")).toMatchObject({ id: "new-combo" });
+  });
+
   it("rolls back a late SQLite constraint failure without expiring any warmed snapshot", async () => {
     const previous = await db.exportDb();
     const settings = await db.exportSettings();

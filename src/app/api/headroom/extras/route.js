@@ -11,13 +11,13 @@ export async function GET(req) {
     if (new URL(req.url).searchParams.get("log") === "1") {
       return NextResponse.json({ log: getInstallLogTail() });
     }
-    const status = getInstalledHeadroomExtras();
+    const status = await getInstalledHeadroomExtras();
     return NextResponse.json({
       available: HEADROOM_COMPRESSION_EXTRAS,
       ...status,
     });
-  } catch (error) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch {
+    return NextResponse.json({ error: "Unable to determine installed Headroom extras" }, { status: 500 });
   }
 }
 
@@ -28,7 +28,7 @@ function operationError(error) {
     INSTALL_BUSY: 409,
     MANAGED_PROFILE_REQUIRED: 409,
   }[error.code] ?? 500;
-  return NextResponse.json({ error: error.message, code: error.code || null }, { status });
+  return NextResponse.json(status === 500 ? { error: "Unable to update Headroom extras" } : { error: error.message, code: error.code }, { status });
 }
 
 export async function POST(req) {
@@ -46,9 +46,11 @@ export async function POST(req) {
 
 export async function DELETE(req) {
   try {
-    const body = await req.json().catch(() => ({}));
-    const requested = Array.isArray(body?.extras) ? body.extras : [];
-    const result = await uninstallHeadroomExtras(requested);
+    const body = await req.json().catch(() => null);
+    if (!Array.isArray(body?.extras) || !body.extras.length) {
+      return NextResponse.json({ error: "Select extras to remove", code: "INVALID_EXTRAS" }, { status: 400 });
+    }
+    const result = await uninstallHeadroomExtras(body.extras);
     return NextResponse.json(result);
   } catch (error) {
     return operationError(error);

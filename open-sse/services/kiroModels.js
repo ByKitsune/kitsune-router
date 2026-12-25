@@ -30,7 +30,8 @@ import {
   MODEL_CATALOG_MAX_CACHE_BYTES,
   MODEL_CATALOG_MAX_CACHE_ENTRIES,
 } from "../config/modelCatalog.js";
-import { readModelCatalogResponse } from "../utils/modelCatalog.js";
+import { catalogAllowed, catalogDenial, inspectCatalogResponse, readAccountCatalog, rejectCatalogAccess } from "./catalogAccess.js";
+import { refreshAccessDecision } from "./providerAccess.js";
 import { getDbImportGeneration } from "../../src/lib/db/helpers/importGeneration.js";
 import {
   KIRO_IDE_VERSION,
@@ -216,7 +217,7 @@ async function fetchKiroCatalogRaw(credentials, signal, proxyOptions = null) {
   const headers = {
     ...buildKiroFingerprintHeaders(credentials),
     "Authorization": `Bearer ${credentials.accessToken}`,
-    ...(isApiKey ? { TokenType: "API_KEY" } : {}),
+    ...(isApiKey ? { TokenType: "API_KEY" } : binding.authMethod === "external_idp" ? { TokenType: "EXTERNAL_IDP" } : {}),
   };
 
   const controller = new AbortController();
@@ -231,11 +232,8 @@ async function fetchKiroCatalogRaw(credentials, signal, proxyOptions = null) {
       headers,
       signal: requestSignal
     }, proxyOptions);
-    if (requestSignal.aborted || !response.ok) {
-      // An error body is neither model metadata nor required for refresh. Never
-      // wait for an unlimited diagnostic body or keep its connection occupied.
-      void response.body?.cancel().catch(() => {});
-      requestSignal.throwIfAborted();
+    await inspectCatalogResponse("kiro", response, requestSignal);
+    if (!response.ok) {
       const err = new Error(`Kiro ListAvailableModels ${response.status}`);
       err.status = response.status;
       throw err;
@@ -243,7 +241,7 @@ async function fetchKiroCatalogRaw(credentials, signal, proxyOptions = null) {
 
     // Keep the existing per-request deadline active through the bounded body,
     // not merely until headers. The reader cancels and unlocks on every path.
-    const data = await readModelCatalogResponse(response, requestSignal);
+    const data = await readAccountCatalog("kiro", response, requestSignal);
     return Array.isArray(data?.models) ? data.models : [];
   } finally {
     clearTimeout(timer);
@@ -254,10 +252,10 @@ async function fetchKiroCatalogRaw(credentials, signal, proxyOptions = null) {
  * Scope metadata to the selected proof, connection and fingerprint inputs.
  * A registered client/profile is not a substitute for the authenticated token.
  */
-function cacheKey(credentials) {
+function cacheKey(credentials, importRevision = credentials?._writeFence?.importRevision) {
   const psd = credentials?.providerSpecificData || {};
   return createHash("sha256").update(JSON.stringify([
-    credentials?.id || credentials?.connectionId || null,
+    credentials?.id || credentials?.connectionId || null, credentials?.credentialEpoch, importRevision,
     credentials?.accessToken || null, credentials?.refreshToken || null,
     psd.profileArn || null, psd.clientId || psd.client_id || null,
     psd.clientSecret || null, psd.authMethod || null, psd.region || null,
@@ -276,6 +274,7 @@ function cacheKey(credentials) {
  *   providerSpecificData {profileArn, authMethod, clientId, clientSecret, region})
  * @param {object} [options]
  * @param {boolean} [options.forceRefresh] Bypass the per-credential cache.
+ * @param {boolean} [options.allowRefresh] Set false for read-only public discovery.
  * @param {object}  [options.log] Logger.
  * @param {function} [options.onCredentialsRefreshed] Persist refreshed token
  *   back to your credential store. Called with `{ accessToken, refreshToken,
@@ -283,8 +282,8 @@ function cacheKey(credentials) {
  * @returns {Promise<{ models: object[], rawModels: object[] } | null>}
  */
 export async function resolveKiroModels(credentials, options = {}) {
-  if (options.signal?.aborted) return null;
-  if (!credentials || !credentials.accessToken) {
+  if (options.signal?.aborted || !catalogAllowed(credentials, "kiro")) return null;
+  if (!credentials.accessToken) {
     options.log?.debug?.("KIRO_MODELS", "No accessToken; skipping live fetch");
     return null;
   }
@@ -293,56 +292,72 @@ export async function resolveKiroModels(credentials, options = {}) {
 
   const epoch = generation;
   const imported = importedGeneration;
-  let scope = cacheKey(credentials);
+  let scope = cacheKey(credentials, options.importRevision);
   const proxyKey = getRefreshProxyKey(options.proxyOptions);
   const proxyOptions = options.proxyOptions ? { ...options.proxyOptions } : null;
   const selected = { ...credentials, providerSpecificData: structuredClone(credentials.providerSpecificData || {}) };
   const unchanged = () => !options.signal?.aborted && epoch === generation
     && imported === getDbImportGeneration()
-    && scope === cacheKey(credentials) && proxyKey === getRefreshProxyKey(options.proxyOptions);
+    && catalogAllowed(credentials, "kiro") && scope === cacheKey(credentials, options.importRevision)
+    && proxyKey === getRefreshProxyKey(options.proxyOptions);
   const key = JSON.stringify([scope, proxyKey]);
   sweepExpired();
   if (!options.forceRefresh) {
     const cached = catalogCache.get(key);
-    if (cached) return structuredClone({ models: cached.models, rawModels: cached.rawModels });
+    if (cached) {
+      if (options.isCurrent && !await options.isCurrent(options.signal)) return null;
+      return unchanged() && catalogCache.get(key) === cached ? structuredClone({ models: cached.models, rawModels: cached.rawModels }) : null;
+    }
   }
 
   let raw;
   try {
+    if (options.isCurrent && !await options.isCurrent(options.signal)) return null;
+    if (!unchanged()) return null;
     raw = await fetchKiroCatalogRaw(selected, options.signal, proxyOptions);
   } catch (err) {
-    if (err?.message?.includes("strictProxy=true")) throw err;
     if (!unchanged()) return null;
-    if (err && err.status === 401 && selected.refreshToken) {
+    if (catalogDenial(err) || err?.message?.includes("strictProxy=true")) throw err;
+    if (options.allowRefresh !== false && err?.status === 401 && selected.refreshToken) {
+      if (options.isCurrent && !await options.isCurrent(options.signal)) return null;
+      if (!unchanged()) return null;
       options.log?.info?.("KIRO_MODELS", "Got 401 from Kiro; refreshing token");
       let refreshed;
       try {
         refreshed = await refreshKiroToken(selected.refreshToken, selected.providerSpecificData, options.log, proxyOptions, options.signal);
       } catch (error) {
         if (error?.message?.includes("strictProxy=true")) throw error;
-        options.log?.warn?.("KIRO_MODELS", `Token refresh failed: ${error?.message || error}`);
+        options.log?.warn?.("KIRO_MODELS", "Catalog token refresh failed");
         return null;
       }
       if (!unchanged()) return null;
+      rejectCatalogAccess(refreshAccessDecision("kiro", refreshed));
       if (refreshed?.accessToken) {
-        const next = { ...selected, ...refreshed };
+        const next = { ...selected, ...refreshed, providerSpecificData: { ...selected.providerSpecificData, ...refreshed.providerSpecificData } };
         if (typeof options.onCredentialsRefreshed === "function") {
-          try { await options.onCredentialsRefreshed(refreshed); } catch (e) {
-            options.log?.warn?.("KIRO_MODELS", `onCredentialsRefreshed failed: ${e?.message || e}`);
+          try {
+            if (await options.onCredentialsRefreshed(refreshed) === false) return null;
+          } catch (error) {
+            if (catalogDenial(error)) throw error;
+            options.log?.warn?.("KIRO_MODELS", "Catalog credential commit failed");
+            return null;
           }
         }
+        if (options.isCurrent && !await options.isCurrent(options.signal)) return null;
         if (!unchanged()) return null;
         try {
           raw = await fetchKiroCatalogRaw(next, options.signal, proxyOptions);
+          if (options.isCurrent && !await options.isCurrent(options.signal)) return null;
           if (!unchanged()) return null;
           // Update the in-memory credential reference too so retry logic uses
           // the fresh token consistently.
           credentials.accessToken = next.accessToken;
           if (next.refreshToken) credentials.refreshToken = next.refreshToken;
-          scope = cacheKey(credentials);
+          if (refreshed.providerSpecificData) credentials.providerSpecificData = next.providerSpecificData;
+          scope = cacheKey(credentials, options.importRevision);
         } catch (err2) {
-          if (err2?.message?.includes("strictProxy=true")) throw err2;
-          options.log?.warn?.("KIRO_MODELS", `Retry after refresh failed: ${err2?.message || err2}`);
+          if (catalogDenial(err2) || err2?.message?.includes("strictProxy=true")) throw err2;
+          options.log?.warn?.("KIRO_MODELS", "Catalog retry after refresh failed");
           return null;
         }
       } else {
@@ -350,11 +365,12 @@ export async function resolveKiroModels(credentials, options = {}) {
         return null;
       }
     } else {
-      options.log?.warn?.("KIRO_MODELS", `ListAvailableModels failed: ${err?.message || err}`);
+      options.log?.warn?.("KIRO_MODELS", "ListAvailableModels failed");
       return null;
     }
   }
 
+  if (options.isCurrent && !await options.isCurrent(options.signal)) return null;
   if (!unchanged()) return null;
 
   const expanded = [];

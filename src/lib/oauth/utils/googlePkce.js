@@ -1,6 +1,9 @@
 // Like 9router 131e447, keep only the S256 challenge and immutable login
 // context. The verifier stays with the initiating client until exchange.
 import { generateCodeChallenge } from "./pkce.js";
+import { readModelCatalogResponse } from "open-sse/utils/modelCatalog.js";
+import { FETCH_CONNECT_TIMEOUT_MS } from "open-sse/config/runtimeConfig.js";
+import { createOAuthEndpointError } from "../endpointErrors.js";
 
 const LOGIN_TTL_MS = 5 * 60 * 1000;
 const MAX_PENDING_LOGINS = 256;
@@ -31,14 +34,66 @@ export function googleAuthorizationUrl(config, redirectUri, state, challenge) {
   return `${config.authorizeUrl}?${params}`;
 }
 
+function matchesLogin(config, login, redirectUri, verifier) {
+  return login && login.clientId === config.clientId && login.redirectUri === redirectUri
+    && typeof verifier === "string" && /^[A-Za-z0-9._~-]{43,128}$/.test(verifier)
+    && generateCodeChallenge(verifier) === login.challenge;
+}
+
+export function cancelGoogleSignIn(config, redirectUri, verifier, state) {
+  if (!matchesLogin(config, pending.get(state), redirectUri, verifier)) return false;
+  return pending.delete(state);
+}
+
 export function consumeGoogleSignIn(config, code, redirectUri, verifier, state) {
   const login = pending.get(state);
-  if (!login || login.expires <= Date.now() || login.clientId !== config.clientId
-      || login.redirectUri !== redirectUri || typeof code !== "string" || !code.trim()
-      || typeof verifier !== "string" || !/^[A-Za-z0-9._~-]{43,128}$/.test(verifier)
-      || generateCodeChallenge(verifier) !== login.challenge) {
+  if (!matchesLogin(config, login, redirectUri, verifier) || login.expires <= Date.now()
+      || typeof code !== "string" || !/^[!-~]+$/.test(code) || (code.startsWith("eyJ") && code.includes("."))) {
     throw new Error("Invalid or expired Google sign-in. Start a new login.");
   }
   // Consume before any await. A failed or ambiguous exchange cannot be replayed.
   pending.delete(state);
+}
+
+export function googleLoginSignal(caller) {
+  const timeout = AbortSignal.timeout(FETCH_CONNECT_TIMEOUT_MS);
+  const signal = caller ? AbortSignal.any([caller, timeout]) : timeout;
+  signal.throwIfAborted();
+  return signal;
+}
+
+export async function readGoogleLoginResponse(response, operation, signal) {
+  if (!response.ok) {
+    if (operation === "Token exchange") {
+      const error = await createOAuthEndpointError(response, operation, signal);
+      // Only the HTTP status and an allowlisted OAuth identifier are public.
+      console.warn("Google OAuth token exchange failed", response.status, error.oauthErrorCode || "upstream_error");
+      throw error;
+    }
+    void response.body?.cancel().catch(() => {});
+    throw new Error(`${operation} failed (HTTP ${response.status})`);
+  }
+  let data;
+  try {
+    data = await readModelCatalogResponse(response, signal, { remaining: 1024 * 1024 });
+  } catch {
+    signal.throwIfAborted();
+    throw new Error(`${operation} returned invalid JSON`);
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data) || data.error || data.response?.error) {
+    throw new Error(`${operation} returned an invalid ${operation === "Token exchange" ? "token " : ""}response`);
+  }
+  if (operation === "Token exchange") {
+    const validToken = value => typeof value === "string" && /^[!-~]+$/.test(value);
+    if (!validToken(data.access_token) || (data.refresh_token != null && !validToken(data.refresh_token))
+        || (data.token_type !== undefined && (typeof data.token_type !== "string" || data.token_type.toLowerCase() !== "bearer"))
+        || (data.expires_in !== undefined && (!Number.isFinite(data.expires_in) || data.expires_in <= 0))
+        || (data.scope !== undefined && typeof data.scope !== "string")) {
+      throw new Error("Token exchange returned an invalid token response");
+    }
+  }
+  if (operation === "User information request" && data.email != null && (typeof data.email !== "string" || !data.email.trim())) {
+    throw new Error("User information request returned an invalid response");
+  }
+  return data;
 }

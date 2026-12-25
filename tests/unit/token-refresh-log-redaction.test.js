@@ -80,7 +80,7 @@ describe("OAuth refresh failure diagnostics exclude credential payloads", () => 
 
   it.each(providers)("%s does not log JSON parser excerpts through the refresh/retry lifecycle", async (_provider, run) => {
     const log = logger();
-    network.fetch.mockResolvedValue({ ok: true, status: 200, json: async () => { throw new SyntaxError(`Malformed JSON: ${secret}`); } });
+    network.fetch.mockResolvedValue(new Response(`{"token":${secret}}`, { headers: { "content-type": "application/json" } }));
     const token = `parser-${++sequence}`;
     expect(await refreshWithRetry(() => run(token, log), 1, log)).toBeNull();
     assertPrivate(log);

@@ -247,95 +247,43 @@ describe("output-budget exhaustion through handleChat and real account health lo
     expectNoHealthWrites();
   });
 
-  it("tries each of two accounts once and preserves the budget error when both exhaust", async () => {
+  it.each(["direct", "alias", "combo"])("records one paid reasoning-only failure before stopping %s fallback", async route => {
     mocks.connections.push(connection("account-b"));
-    mocks.execute.mockImplementation(async () => exhausted());
-
-    await expectBudgetError(await handleChat(request()));
-
-    expect(attempts()).toEqual([["account-a", SONNET], ["account-b", SONNET]]);
-    expect(saveRequestUsage).toHaveBeenCalledTimes(2);
-    expectNoHealthWrites();
-  });
-
-  it("preserves upstream diagnostics after a zero-cooldown model failure exhausts the account list", async () => {
-    mocks.execute.mockImplementation(async () => upstream({
-      error: {
-        type: "invalid_request_error",
-        code: "unsupported_schema",
-        param: "tools",
-        message: "Unsupported schema in tool definition",
-      },
-    }, 400));
-
-    const response = await handleChat(request());
-
-    expect(response.status).toBe(400);
-    expect(await response.json()).toMatchObject({
-      error: { type: "invalid_request_error", code: "unsupported_schema", param: "tools" },
-    });
+    if (route !== "direct") mocks.combo = {
+      name: "paid-turn", models: route === "alias" ? [`cc/${SONNET}`] : [`cc/${SONNET}`, `cc/${OPUS}`],
+    };
+    mocks.execute.mockImplementationOnce(async () => exhausted()).mockImplementation(async () => completed(OPUS));
+    const response = await handleChat(request(mocks.combo?.name));
+    await expectBudgetError(response);
     expect(attempts()).toEqual([["account-a", SONNET]]);
+    expect(saveRequestUsage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      status: "error", model: SONNET, connectionId: "account-a",
+      tokens: expect.objectContaining({ prompt_tokens: 12, completion_tokens: 16, total_tokens: 28 }),
+    }));
     expectNoHealthWrites();
   });
 
-  it("falls through to a second account without locking the exhausted first account", async () => {
-    mocks.connections.push(connection("account-b"));
-    mocks.execute.mockImplementation(async ({ credentials }) =>
-      credentials.connectionId === "account-a" ? exhausted() : completed()
-    );
-
-    const response = await handleChat(request());
-
-    expect(response.status).toBe(200);
-    expect(await response.json()).toMatchObject({ content: [{ type: "text", text: "The answer is 42." }] });
-    expect(attempts()).toEqual([["account-a", SONNET], ["account-b", SONNET]]);
-    expect(saveRequestUsage).toHaveBeenCalledTimes(2);
-    expectNoHealthWrites();
-  });
-
-  it("advances a combo to a model that can answer without changing credential health", async () => {
-    mocks.combo = { name: "budget-safe-combo", models: [`cc/${SONNET}`, `cc/${OPUS}`] };
-    mocks.execute.mockImplementation(async ({ model }) => model === SONNET ? exhausted() : completed(OPUS));
-
-    const response = await handleChat(request("budget-safe-combo"));
-
-    expect(response.status).toBe(200);
-    expect(await response.json()).toMatchObject({
-      model: "budget-safe-combo",
-      content: [{ type: "text", text: "The answer is 42." }],
-    });
-    expect(attempts()).toEqual([["account-a", SONNET], ["account-a", OPUS]]);
-    expect(saveRequestUsage).toHaveBeenCalledTimes(2);
-    expectNoHealthWrites();
-  });
-
-  it.each([
-    ["single-model alias", [`cc/${SONNET}`]],
-    ["all exhausted models", [`cc/${SONNET}`, `cc/${OPUS}`]],
-  ])("preserves the budget error through a %s combo", async (_, models) => {
-    mocks.combo = { name: "claude-mythos-5", models };
-    mocks.execute.mockImplementation(async () => exhausted());
-
-    await expectBudgetError(await handleChat(request("claude-mythos-5")));
-
-    expect(attempts()).toEqual(models.map((model) => ["account-a", model.slice(3)]));
-    expectNoHealthWrites();
-  });
-
-  it("records measured usage from failed attempts once before retrying a genuine upstream failure", async () => {
+  it("does not replay a metered HTTP 500 and assigns a new event to the caller's next explicit turn", async () => {
     mocks.execute.mockImplementationOnce(async () => upstream({
       error: { type: "api_error", message: "Upstream internal server error" },
       usage: { input_tokens: 12, output_tokens: 3 },
-    }, 500));
-    mocks.execute.mockImplementation(async () => completed());
-    const response = await handleChat(request());
-    expect(response.status).toBe(200);
-    await response.json();
-    expect(attempts()).toEqual([["account-a", SONNET], ["account-a", SONNET]]);
-    expect(saveRequestUsage).toHaveBeenCalledTimes(2);
+    }, 500)).mockImplementation(async () => completed());
+
+    const failure = await handleChat(request());
+    expect(failure.status).toBe(500);
+    expect(failure.headers.get("x-should-retry")).toBe("false");
+    expect(attempts()).toEqual([["account-a", SONNET]]);
+    expect(saveRequestUsage).toHaveBeenCalledOnce();
+    expectNoHealthWrites();
+
+    const next = await handleChat(request());
+    expect(next.status).toBe(200);
+    expect((await next.json()).content).toMatchObject([{ text: "The answer is 42." }]);
     const rows = saveRequestUsage.mock.calls.map(([row]) => row);
-    expect(rows[0].tokens).toMatchObject({ prompt_tokens: 12, completion_tokens: 3 });
-    expect(rows[1].tokens).toMatchObject({ prompt_tokens: 12, completion_tokens: 6 });
+    expect(rows).toMatchObject([
+      { status: "error", tokens: { prompt_tokens: 12, completion_tokens: 3 } },
+      { status: "ok", tokens: { prompt_tokens: 12, completion_tokens: 6 } },
+    ]);
     expect(rows[0].eventId).not.toBe(rows[1].eventId);
     for (const row of rows) expect(Number.isFinite(Date.parse(row.timestamp))).toBe(true);
     expectNoHealthWrites();

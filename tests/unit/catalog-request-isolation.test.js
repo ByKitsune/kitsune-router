@@ -56,7 +56,7 @@ describe("bounded live-catalog requests (#6201)", () => {
     request.mockResolvedValueOnce(response("fresh"));
     expect((await load("A", { useCache: false }))[0].id).toBe("fresh");
     finish(response("stale"));
-    await first;
+    expect((await first)[0].id).toBe("fresh");
     expect((await load())[0].id).toBe("fresh");
     expect(request).toHaveBeenCalledTimes(4);
   });
@@ -177,6 +177,8 @@ describe("bounded live-catalog requests (#6201)", () => {
     { enabled: true, url: "http://proxy.invalid" },
     { proxyPoolId: "unavailable" },
     { connectionProxyPoolId: "unavailable" },
+    { proxyPoolId: 12 },
+    { vercelRelayUrl: new URL("https://relay.invalid") },
   ])("does not satisfy a configured transport with the direct cache: %j", async proxyOptions => {
     request.mockResolvedValueOnce(response("direct"));
     await load();
@@ -184,6 +186,98 @@ describe("bounded live-catalog requests (#6201)", () => {
     expect((await load("A", { proxyOptions }))[0].id).toBe("isolated");
     expect((await load())[0].id).toBe("direct");
     expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it("shares cold and warm reads only within the same effective account route", async () => {
+    const policy = { connectionProxyEnabled: true, connectionProxyUrl: "https://one.invalid", proxyPoolId: "pool-a", strictProxy: true };
+    const same = { enabled: true, url: policy.connectionProxyUrl, connectionProxyPoolId: "pool-a", strictProxy: true };
+    const read = proxyOptions => load("A", { proxyOptions });
+    const finish = holdRequest();
+    const burst = Promise.all([read(policy), read(same), read({ ...policy })]);
+    expect(request).toHaveBeenCalledOnce();
+    finish(response("pool-a"));
+    const [leader, follower] = await burst;
+    leader[0].capabilities.tools = false;
+    expect(follower[0].capabilities.tools).toBe(true);
+    const warm = await Promise.all(Array.from({ length: 20 }, () => read(same)));
+    expect(warm.every(rows => rows[0].capabilities.tools)).toBe(true);
+    expect(request).toHaveBeenCalledOnce();
+
+    const changes = [
+      { proxyPoolId: "pool-b" }, { connectionNoProxy: "api.tokenrouter.com" },
+      { strictProxy: false }, { connectionProxyUrl: "https://two.invalid" }, { vercelRelayUrl: "https://relay.invalid" },
+    ];
+    for (const [index, change] of changes.entries()) {
+      request.mockResolvedValueOnce(response(`other-${index}`));
+      expect((await read({ ...policy, ...change }))[0].id).toBe(`other-${index}`);
+    }
+    expect((await read(policy))[0].id).toBe("pool-a");
+    expect(request).toHaveBeenCalledTimes(1 + changes.length);
+  });
+
+  it("fences every pool for an invalidated key without aborting a sibling proof or publishing late data", async () => {
+    const read = (key, pool, options) => load(key, { proxyOptions: { proxyPoolId: pool, strictProxy: true }, ...options });
+    request.mockResolvedValueOnce(response("warm"));
+    await read("A", "warm");
+    const finishOne = holdRequest();
+    const one = read("A", "first");
+    const shared = read("A", "first");
+    const finishTwo = holdRequest();
+    const two = read("A", "second", { useCache: false });
+    const finishOther = holdRequest();
+    const other = read("B", "second");
+    invalidateApiKeyCatalog("tokenrouter", "A");
+    expect(request.mock.calls.slice(1).map(([, init]) => init.signal.aborted)).toEqual([true, true, false]);
+    expect(await Promise.all([one, shared, two])).toEqual([null, null, null]);
+    finishOther(response("sibling"));
+    finishOne(response("discarded-one"));
+    finishTwo(response("discarded-two"));
+    expect((await other)[0].id).toBe("sibling");
+    for (const pool of ["warm", "first", "second"]) {
+      request.mockResolvedValueOnce(response(`current-${pool}`));
+      expect((await read("A", pool))[0].id).toBe(`current-${pool}`);
+    }
+    expect((await read("B", "second"))[0].id).toBe("sibling");
+    expect(request).toHaveBeenCalledTimes(7);
+  });
+
+  it("detaches one proxied dashboard reader and cancels the shared GET only after the last leaves", async () => {
+    const proxyOptions = { vercelRelayUrl: "https://relay.invalid", strictProxy: true };
+    const first = new AbortController();
+    const second = new AbortController();
+    const finish = holdRequest();
+    const cancelled = load("A", { proxyOptions, signal: first.signal });
+    const other = load("A", { proxyOptions: { ...proxyOptions }, signal: second.signal });
+    first.abort(new Error("closed"));
+    await expect(cancelled).rejects.toBe(first.signal.reason);
+    expect(request.mock.calls[0][1].signal.aborted).toBe(false);
+    second.abort(new Error("navigated"));
+    await expect(other).rejects.toBe(second.signal.reason);
+    expect(request.mock.calls[0][1].signal.aborted).toBe(true);
+    expect(request).toHaveBeenCalledOnce();
+    finish(response("too-late"));
+    request.mockResolvedValueOnce(response("current"));
+    expect((await load("A", { proxyOptions }))[0].id).toBe("current");
+  });
+
+  it("stops pagination when inherited proxy policy changes and scopes the replacement cache", async () => {
+    const read = () => fetchProviderLiveModels("anthropic", "synthetic-catalog-key");
+    vi.stubEnv("HTTPS_PROXY", "https://first.invalid");
+    try {
+      const finish = holdRequest();
+      const original = read();
+      vi.stubEnv("HTTPS_PROXY", "https://second.invalid");
+      finish(Response.json({ data: [{ id: "discarded" }], has_more: true, last_id: "discarded" }));
+      expect(await original).toBeNull();
+      expect(request).toHaveBeenCalledOnce();
+      request.mockResolvedValueOnce(response("second"));
+      expect((await read())[0].id).toBe("second");
+      vi.stubEnv("HTTPS_PROXY", "https://third.invalid");
+      request.mockResolvedValueOnce(response("third"));
+      expect((await read())[0].id).toBe("third");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("fences only the invalidated API key, including its joined readers", async () => {
@@ -251,6 +345,31 @@ describe("bounded live-catalog requests (#6201)", () => {
     request.mockResolvedValueOnce(response("recovered"));
     expect((await load("A", { useCache: false }))[0].id).toBe("recovered");
     expect((await load())[0].id).toBe("recovered");
+    expect(request).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not substitute a passive cooldown for a caller-owned interactive request", async () => {
+    request.mockResolvedValueOnce(new Response(null, { status: 429 })).mockResolvedValueOnce(response("available"));
+    expect(await load()).toBeNull();
+    const interactive = await load("A", { signal: new AbortController().signal });
+    expect(interactive[0].id).toBe("available");
+    expect((await load())[0].id).toBe("available");
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it("respects bounded retry hints for passive requests and keeps valid results after a transient manual failure", async () => {
+    vi.useFakeTimers();
+    request.mockResolvedValueOnce(new Response(null, { status: 429, headers: { "Retry-After": "90" } }));
+    expect(await load()).toBeNull();
+    await vi.advanceTimersByTimeAsync(89_999);
+    expect(await load()).toBeNull();
+    expect(request).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    request.mockResolvedValueOnce(response("available"));
+    expect((await load())[0].id).toBe("available");
+    request.mockResolvedValueOnce(new Response(null, { status: 503, headers: { "Retry-After": "3600" } }));
+    await expect(load("A", { useCache: false, throwHttpErrors: true })).rejects.toMatchObject({ status: 503 });
+    expect((await load())[0].id).toBe("available");
     expect(request).toHaveBeenCalledTimes(3);
   });
 

@@ -1,6 +1,7 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { createServer } from "node:http";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { createOAuthRedirectPair } from "../helpers/oauthRedirectPair.js";
 import { exportPKCS8, generateKeyPair } from "jose";
+import { UPSTREAM_DELIVERY_UNCONFIRMED } from "../../open-sse/config/accountTransport.js";
 
 const route = vi.hoisted(() => ({ url: "" }));
 vi.mock("../../open-sse/config/appConstants.js", async importOriginal => {
@@ -33,20 +34,8 @@ import * as refresh from "../../open-sse/services/tokenRefresh.js";
 
 let key;
 let sequence = 0;
-const servers = [];
-const listen = async handler => {
-  const server = createServer(handler);
-  servers.push(server);
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-  return `http://127.0.0.1:${server.address().port}`;
-};
+const redirectPair = createOAuthRedirectPair();
 beforeAll(async () => { key = await exportPKCS8((await generateKeyPair("RS256", { extractable: true })).privateKey); });
-afterEach(async () => {
-  for (const server of servers.splice(0)) {
-    server.closeAllConnections();
-    await new Promise(resolve => server.close(resolve));
-  }
-});
 afterAll(async () => {
   const { closeUpstreamPools } = await import("../../open-sse/utils/proxyFetch.js");
   await closeUpstreamPools();
@@ -59,7 +48,7 @@ const cases = [
   ["GitHub", token => refresh.refreshGitHubToken(token)],
   ["Cline", token => refresh.refreshClineToken(token)],
   ["Codex", token => refresh.refreshCodexToken(token)],
-  ["Copilot", token => refresh.refreshCopilotToken(token)],
+  ["Copilot", token => refresh.refreshCopilotToken(token), "GET"],
   ["CodeBuddy CN", token => refresh.refreshCodebuddyToken(token)],
   ["CodeBuddy Intl", token => refresh.refreshCodebuddyIntlToken(token)],
   ["Trae", token => refresh.refreshTraeToken(token, {})],
@@ -67,11 +56,10 @@ const cases = [
   ["Google existing guard", token => refresh.refreshGoogleToken(token, "synthetic-client", "synthetic-secret")],
 ];
 
-describe.each(cases)("%s grant redirects", (_name, invoke) => {
+describe.each(cases)("%s grant redirects", (_name, invoke, method = "POST") => {
   it.each([[307, false], [308, false], [307, true], [308, true]])("refuses HTTP%s (cross origin: %s) before another endpoint receives the proof", async (status, crossOrigin) => {
     const received = [];
     let intendedRequests = 0;
-    let second;
     const handler = async (req, res) => {
       if (req.url === "/source") {
         intendedRequests++;
@@ -86,11 +74,20 @@ describe.each(cases)("%s grant redirects", (_name, invoke) => {
         res.end(JSON.stringify({ access_token: "synthetic-access", refresh_token: "synthetic-rotated", expires_in: 3600, token: "synthetic-access", code: 0, data: { accessToken: "synthetic-access" }, Result: { AccessToken: "synthetic-access" } }));
       }
     };
-    const source = await listen(handler);
-    second = crossOrigin ? await listen(handler) : source;
+    const { source, target: second } = redirectPair(handler, crossOrigin);
     route.url = `${source}/source`;
-    try { await invoke(`synthetic-proof-${++sequence}`); }
-    catch (error) { expect(error.cause?.message).toBe("unexpected redirect"); }
+    const proof = `synthetic-proof-${++sequence}`;
+    if (method === "POST") {
+      // The pool observed the POST upload before redirect:error rejected
+      // the response. Never expose the transport cause or retry that grant.
+      const error = await invoke(proof).catch(error => error);
+      expect(error).toBeInstanceOf(Error);
+      expect(error.code).toBe(UPSTREAM_DELIVERY_UNCONFIRMED);
+      expect(error.cause).toBeUndefined();
+      expect(error.message).not.toContain(proof);
+    } else {
+      await expect(invoke(proof)).resolves.toBeNull();
+    }
     expect(intendedRequests).toBe(1);
     expect(received).toEqual([]);
   });

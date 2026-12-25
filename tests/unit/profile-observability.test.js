@@ -54,6 +54,7 @@ function compile(filename) {
     if (id === "@/shared/components/Modal") return { __esModule: true, default: hidden, ConfirmModal: hidden };
     if (id === "@/shared/components/LanguageSwitcher" || id === "@/shared/components/LocaleBadge") return { __esModule: true, default: hidden };
     if (id === "@/shared/hooks/useTheme") return { useTheme: () => ({ theme: "light", isDark: false, setTheme() {} }) };
+    if (id === "@/shared/hooks/useGatewayShutdown.js") return compile(new URL("../../src/shared/hooks/useGatewayShutdown.js", import.meta.url));
     if (id === "@/shared/utils/cn") return { cn };
     if (id === "@/shared/constants/config") return { APP_CONFIG: { name: "Kitsune Router", version: "fixture" } };
     if (id === "@/i18n/runtime") return { onLocaleChange() {}, translate: text => text };

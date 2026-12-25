@@ -1,5 +1,6 @@
 import { FORMATS } from "../formats.js";
 import { RESPONSES_ITEM, RESPONSES_TOOL } from "../schema/index.js";
+import { countClaudeInlineTools } from "./claudeInlineTools.js";
 
 const CLAUDE_TOOL_MODES = new Map([["auto", "auto"], ["required", "any"], ["any", "any"], ["none", "none"]]);
 
@@ -38,7 +39,7 @@ export function narrowClaudeToolAllowlist(body, source, provider) {
   const responses = source === FORMATS.OPENAI_RESPONSES;
   // Other Claude-format providers already strip server-side tools. The exact
   // versioned native Chat declaration is preserved only on the existing lane.
-  const nativeBuiltins = !responses && provider === "claude";
+  const nativeBuiltins = !responses && (provider === "claude" || provider === "anthropic");
   const selected = new Set();
   for (const tool of group.tools) {
     const identity = toolIdentity(tool, responses, nativeBuiltins);
@@ -73,14 +74,17 @@ export function narrowClaudeToolAllowlist(body, source, provider) {
   if (!retained.size) {
     delete body.tool_choice;
     delete body.parallel_tool_calls;
-    return null;
+    // Deferred declarations can be lowered after this pass. An empty set is
+    // still a binding restriction, not the absence of a selection policy.
+    return { mode: undefined, size: 0 };
   }
   body.tool_choice = { type: expectedMode };
   return { mode: expectedMode, size: retained.size };
 }
 
 export function assertClaudeAllowlist(result, expected) {
-  if (expected && (result.tool_choice?.type !== expected.mode || result.tools?.length !== expected.size)) {
+  if (expected && (result.tool_choice?.type !== expected.mode ||
+      (result.tools?.length ?? 0) + countClaudeInlineTools(result) !== expected.size)) {
     throw unsupportedToolAllowlist("The selected Claude model cannot preserve the requested allowed_tools policy.");
   }
 }

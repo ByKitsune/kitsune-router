@@ -1,100 +1,86 @@
 import { register } from "../index.js";
 import { FORMATS } from "../formats.js";
-import { GEMINI_ROLE } from "../schema/index.js";
+import { GEMINI_ROLE, OPENAI_FINISH } from "../schema/index.js";
 import { toGeminiUsage } from "../concerns/usage.js";
 import { fromOpenAIFinish } from "../concerns/finishReason.js";
 import { openAIContentToGeminiParts, openAIToolCallToGeminiPart } from "../concerns/googleResponseParts.js";
+import { googleResponseEnvelope, googleThoughtSignature, googleTimestamp } from "../concerns/googleResponse.js";
+import { malformedGeminiCall } from "../concerns/googleFunctionCalls.js";
+import { chatToolSnapshot, createChatToolCollector } from "../../utils/chatToolCalls.js";
 
 export { openAIContentToGeminiParts, openAIToolCallToGeminiPart };
 
-// Convert OpenAI SSE chunk to Antigravity SSE format
-// Real Antigravity format:
-//   data: {"response":{"candidates":[{"content":{"role":"model","parts":[...]}, "finishReason":"STOP"}], "usageMetadata":{...}, "modelVersion":"...", "responseId":"..."}}
-// Tool calls: OpenAI sends incremental args across chunks → accumulate and emit ONCE at finish
-export function openaiToAntigravityResponse(chunk, state) {
-  const flushing = !chunk;
-  if (!chunk) {
-    if (!state._geminiFinishPending || state._geminiTerminalEmitted) return null;
-    chunk = { choices: [{ delta: {}, finish_reason: state._geminiFinishPending }], usage: state._usage };
+function observeUsage(state, usage) {
+  if (!usage) return false;
+  const input = usage.prompt_tokens ?? usage.input_tokens;
+  const output = usage.completion_tokens ?? usage.output_tokens;
+  const complete = input !== undefined && output !== undefined;
+  if (complete || !state.googleChatUsage) state.googleChatUsage = usage;
+  else {
+    state.googleChatUsage = { ...state.googleChatUsage, ...usage };
+    if (usage.total_tokens == null && (input !== undefined || output !== undefined)) delete state.googleChatUsage.total_tokens;
   }
-  if (chunk.usage) state._usage = chunk.usage;
-  const choice = chunk.choices?.[0];
-  if (!choice) return state._geminiFinishPending ? openaiToAntigravityResponse(null, state) : null;
-  if (state._geminiTerminalEmitted) return null;
-
-  const delta = choice.delta || {};
-  let finishReason = choice.finish_reason;
-  const completeUsage = typeof chunk.usage?.prompt_tokens === "number" && typeof chunk.usage?.completion_tokens === "number";
-  if (finishReason && !flushing && !completeUsage) {
-    state._geminiFinishPending = finishReason;
-    finishReason = null;
-  }
-
-  // Init state
-  if (!state._toolCallAccum) state._toolCallAccum = Object.create(null);
-  if (!state._responseId) state._responseId = chunk.id || `resp_${Date.now()}`;
-  if (!state._modelVersion) state._modelVersion = chunk.model || "";
-
-  const parts = openAIContentToGeminiParts(delta);
-
-  // Accumulate tool calls silently (no emit until finish)
-  if (delta.tool_calls) {
-    for (const tc of delta.tool_calls) {
-      const idx = tc.index ?? 0;
-      if (!state._toolCallAccum[idx]) {
-        state._toolCallAccum[idx] = { id: "", name: "", arguments: [] };
-      }
-      const accum = state._toolCallAccum[idx];
-      if (tc.id) accum.id = tc.id;
-      if (tc.function?.name) accum.name += tc.function.name;
-      if (tc.function?.arguments) accum.arguments.push(tc.function.arguments);
-    }
-    // Skip emit — wait for finish_reason
-    if (parts.length === 0 && !finishReason) return null;
-  }
-
-  // On finish, emit accumulated tool calls as complete functionCall parts
-  if (finishReason) {
-    state._geminiTerminalEmitted = true;
-    state._geminiFinishPending = null;
-    state.finishReason = finishReason;
-    for (const accum of Object.values(state._toolCallAccum)) {
-      parts.push(openAIToolCallToGeminiPart({ id: accum.id,
-        function: { name: accum.name, arguments: accum.arguments.join("") } }, state.toolNameMap));
-    }
-    state._toolCallAccum = null;
-  }
-
-  // Skip empty non-finish chunks
-  if (parts.length === 0 && !finishReason) return null;
-
-  // Ensure at least empty text part on finish with no content
-  if (parts.length === 0 && finishReason) {
-    parts.push({ text: "" });
-  }
-
-  // Build candidate
-  const candidate = { content: { role: GEMINI_ROLE.MODEL, parts } };
-
-  // Finish reason mapping
-  if (finishReason) {
-    candidate.finishReason = fromOpenAIFinish(finishReason, FORMATS.GEMINI);
-  }
-
-  // Build response
-  const response = {
-    candidates: [candidate],
-    modelVersion: state._modelVersion,
-    responseId: state._responseId
-  };
-
-  const usage = chunk.usage || state._usage;
-  if (usage) response.usageMetadata = toGeminiUsage(usage);
-
-  return state.sourceFormat === FORMATS.GEMINI || state.sourceFormat === FORMATS.VERTEX ? response : { response };
+  return complete;
 }
 
-// Register
+// Chat sends incremental arguments and sometimes a separate usage trailer.
+// Emit each native call exactly once, after an actual choice finish.
+export function openaiToAntigravityResponse(chunk, state) {
+  if (state.geminiTerminalEmitted) return null;
+  const completeUsage = observeUsage(state, chunk?.usage);
+  const choice = chunk?.choices?.find(item => (item.index ?? 0) === 0);
+  if (chunk && !choice && !state.geminiFinishPending) return null;
+  if (chunk?.id) state.googleResponseId ||= chunk.id;
+  if (chunk?.model) state.googleModelVersion ||= chunk.model;
+  if (state.targetFormat === FORMATS.OPENAI) state.googleCreateTime ??= googleTimestamp(chunk?.created);
+  const delta = choice?.delta || {};
+  const parts = openAIContentToGeminiParts(delta);
+  if (Array.isArray(delta.tool_calls)) {
+    const collect = state.googleCollectTool ??= createChatToolCollector();
+    const tools = state.googleChatTools ??= new Map();
+    for (const call of delta.tool_calls) {
+      const tool = collect(tools, call);
+      if (tool.invalid) throw malformedGeminiCall();
+      const signature = googleThoughtSignature(call);
+      if (signature) {
+        if (tool.signature && tool.signature !== signature) throw malformedGeminiCall();
+        tool.signature = signature;
+      }
+    }
+  }
+  const reason = choice?.finish_reason;
+  if (reason && (!state.geminiFinishPending || reason === OPENAI_FINISH.LENGTH || reason === OPENAI_FINISH.CONTENT_FILTER)) {
+    state.geminiFinishPending = reason;
+  }
+  // Chat can report an early finish on a partial call, then supply the last
+  // arguments before its usage trailer or sentinel. The stream owner already
+  // waits for that boundary; keep the same tool identity until it arrives.
+  const waitForTools = state.deferGeminiTools && choice && state.googleChatTools?.size;
+  const finish = state.geminiFinishPending && (!chunk || (completeUsage && !waitForTools)) ? state.geminiFinishPending : null;
+  if (!parts.length && !finish) return null;
+  if (finish) {
+    for (const tool of state.googleChatTools?.values() || []) {
+      const call = chatToolSnapshot(tool);
+      if (tool.signature) call.thoughtSignature = tool.signature;
+      parts.push(openAIToolCallToGeminiPart(call, state.toolNameMap));
+    }
+    state.googleChatTools = null;
+    state.geminiTerminalEmitted = true;
+    state.finishReason = finish;
+    if (!parts.length) parts.push({ text: "" });
+  }
+  const candidate = { content: { role: GEMINI_ROLE.MODEL, parts } };
+  if (finish) candidate.finishReason = fromOpenAIFinish(finish, FORMATS.GEMINI);
+  const response = {
+    candidates: [candidate],
+    modelVersion: state.responseModel || state.googleModelVersion || state.model || "",
+    responseId: state.googleResponseId ||= `resp_${crypto.randomUUID()}`,
+    ...(state.googleCreateTime ? { createTime: state.googleCreateTime } : {}),
+  };
+  if (finish && state.googleChatUsage) response.usageMetadata = toGeminiUsage(state.googleChatUsage);
+  return googleResponseEnvelope(response, state.sourceFormat);
+}
+
 register(FORMATS.OPENAI, FORMATS.ANTIGRAVITY, null, openaiToAntigravityResponse);
 register(FORMATS.OPENAI, FORMATS.GEMINI, null, openaiToAntigravityResponse);
 register(FORMATS.OPENAI, FORMATS.GEMINI_CLI, null, openaiToAntigravityResponse);

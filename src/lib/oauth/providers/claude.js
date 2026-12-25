@@ -1,6 +1,15 @@
 import { CLAUDE_CONFIG } from "../constants/oauth.js";
 import { claudeAccessDetails } from "open-sse/services/claudeAccountPolicy.js";
 import { readClaudeOAuthError } from "open-sse/utils/oauthDiagnostics.js";
+import { readModelCatalogResponse } from "open-sse/utils/modelCatalog.js";
+import { FETCH_CONNECT_TIMEOUT_MS } from "open-sse/config/runtimeConfig.js";
+import { OAuthInputError } from "../utils/server.js";
+
+// Only provider-issued plan labels. These are descriptive metadata, never an
+// entitlement or a routing decision. Do not copy organization/profile objects.
+function planLabel(value) {
+  return typeof value === "string" && /^[a-z][a-z0-9_-]{0,63}$/i.test(value) && !/^sk-/i.test(value) ? value : undefined;
+}
 
 const claude = {
   config: CLAUDE_CONFIG,
@@ -18,7 +27,7 @@ const claude = {
     });
     return `${config.authorizeUrl}?${params.toString()}`;
   },
-  exchangeToken: async (config, code, redirectUri, codeVerifier, state) => {
+  exchangeToken: async (config, code, redirectUri, codeVerifier, state, meta, context) => {
     // Parse code - may contain state after #
     let authCode = code;
     let codeState = "";
@@ -28,7 +37,11 @@ const claude = {
       codeState = parts[1] || "";
     }
 
+    const deadline = AbortSignal.timeout(FETCH_CONNECT_TIMEOUT_MS);
+    const signal = context?.signal ? AbortSignal.any([context.signal, deadline]) : deadline;
+    signal.throwIfAborted();
     const response = await fetch(config.tokenUrl, {
+      signal,
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -46,20 +59,32 @@ const claude = {
     });
 
     if (!response.ok) {
-      const failure = await readClaudeOAuthError(response);
-      throw new Error(failure?.claudeAccessFailure ? claudeAccessDetails(failure.claudeAccessFailure).message : "Claude sign-in failed.");
+      const failure = await readClaudeOAuthError(response, signal);
+      const reason = claudeAccessDetails(failure?.claudeAccessFailure);
+      throw new OAuthInputError(reason?.message || "Claude sign-in failed.", reason?.status || 502);
     }
 
-    const tokens = await response.json().catch(() => null);
-    if (typeof tokens?.access_token !== "string" || !tokens.access_token) throw new Error("Claude sign-in did not return an access token.");
+    const tokens = await readModelCatalogResponse(response, signal, { remaining: 128 * 1024 });
+    if (tokens?.error || typeof tokens?.access_token !== "string" || !tokens.access_token) throw new Error("Claude sign-in did not return an access token.");
     return tokens;
   },
-  mapTokens: (tokens) => ({
-    accessToken: tokens.access_token,
-    refreshToken: tokens.refresh_token,
-    expiresIn: tokens.expires_in,
-    scope: tokens.scope,
-  }),
+  mapTokens: (tokens) => {
+    const organizationType = planLabel(tokens.organization?.organization_type);
+    const rateLimitTier = planLabel(tokens.organization?.rate_limit_tier);
+    const mapped = {
+      accessToken: tokens.access_token,
+      refreshToken: tokens.refresh_token,
+      expiresIn: tokens.expires_in,
+      scope: tokens.scope,
+    };
+    if (organizationType || rateLimitTier) {
+      mapped.providerSpecificData = {
+        ...(organizationType ? { organizationType } : {}),
+        ...(rateLimitTier ? { rateLimitTier } : {}),
+      };
+    }
+    return mapped;
+  },
 };
 
 export default claude;

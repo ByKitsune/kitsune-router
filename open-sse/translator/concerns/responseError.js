@@ -1,9 +1,13 @@
 import { FORMATS } from "../formats.js";
-import { readAntigravityPolicyDenial } from "../../utils/antigravityPolicy.js";
+import { googleRpcError } from "../../services/googleEligibility.js";
+import { googleInBandFailure } from "../../utils/error.js";
+import { sanitizeClientError } from "../../utils/clientErrors.js";
 import { classifyClaudeRequestDenial, claudeAccessDetails } from "../../services/claudeAccountPolicy.js";
 import { toOpenAIUsage } from "./usage.js";
-import { ERROR_TYPES } from "../../config/errorConfig.js";
+import { toResponsesUsage } from "./responsesUsage.js";
+import { ERROR_TYPES, GOOGLE_QUOTA_RESET_HINTS, GOOGLE_RPC_HTTP, GOOGLE_RPC_STATUSES } from "../../config/errorConfig.js";
 import { codexQuotaCode } from "../../utils/codexQuota.js";
+import { classifyProviderAccess, ACCESS_DECISION } from "../../services/providerAccess.js";
 
 const STATUS_BY_TYPE = new Map();
 const STATUS_BY_CODE = new Map();
@@ -31,6 +35,7 @@ const CLAUDE_ERROR_BY_STATUS = new Map([
   [529, "overloaded_error"],
 ]);
 const CLAUDE_ERROR_TYPES = new Set(CLAUDE_ERROR_BY_STATUS.values());
+for (const [status, type] of CLAUDE_ERROR_BY_STATUS) STATUS_BY_TYPE.set(type, status);
 
 // Gemini uses the HTTP code and a google.rpc.Code name in its JSON errors.
 const GEMINI_ERROR_BY_STATUS = new Map([
@@ -40,18 +45,17 @@ const GEMINI_ERROR_BY_STATUS = new Map([
   [501, "UNIMPLEMENTED"], [502, "UNAVAILABLE"], [503, "UNAVAILABLE"],
   [504, "DEADLINE_EXCEEDED"], [529, "UNAVAILABLE"],
 ]);
-const GEMINI_ERROR_STATUSES = new Set([
-  ...GEMINI_ERROR_BY_STATUS.values(), "UNKNOWN", "ALREADY_EXISTS",
-  "FAILED_PRECONDITION", "OUT_OF_RANGE", "DATA_LOSS",
-]);
-
-function errorStatus(error) {
+function errorStatus(error, google = false) {
   const codexQuota = codexQuotaCode(error);
   // Some SSE providers serialize the HTTP status as a string. Accept only
   // three decimal digits; malformed values still use the existing safe fallback.
   for (const raw of [error.status, error.status_code, error.statusCode, error.code]) {
     const explicit = typeof raw === "string" && /^\d{3}$/.test(raw.trim()) ? Number(raw.trim()) : raw;
     if (Number.isInteger(explicit) && explicit >= 400 && explicit <= 599) return explicit === 400 && codexQuota ? 429 : explicit;
+  }
+  if (google) {
+    const rpc = GOOGLE_RPC_HTTP.get(error.status) || (Number.isInteger(error.code) && GOOGLE_RPC_HTTP.get(GOOGLE_RPC_STATUSES[error.code]));
+    if (rpc) return rpc;
   }
   if (codexQuota) return 429;
   if (REQUEST_ERROR_CODES.has(error.code)) return 400;
@@ -61,8 +65,10 @@ function errorStatus(error) {
 export function extractResponseError(chunk, provider = null) {
   const data = chunk?.data && typeof chunk.data === "object" ? chunk.data : chunk;
   if (!data || typeof data !== "object") return null;
-  const antigravityPolicy = provider === "antigravity" && readAntigravityPolicyDenial(data);
-  if (antigravityPolicy) return { error: antigravityPolicy, status: 403, antigravityPolicyDenied: true };
+  if (GOOGLE_QUOTA_RESET_HINTS.providers.has(provider)) {
+    const rpc = googleRpcError(data);
+    if (rpc) return googleInBandFailure(data, provider, errorStatus(rpc, true), rpc);
+  }
   let error = data.error;
   const flat = data.type === "error" && !error;
   if (flat) {
@@ -75,25 +81,40 @@ export function extractResponseError(chunk, provider = null) {
   if (!error) return null;
   error = typeof error === "object" ? error : { message: String(error) };
   const status = errorStatus(error);
-  const claudeAccessFailure = provider === "claude" ? classifyClaudeRequestDenial(status, error) : null;
+  // A native error event may only carry a provider code. Never use the
+  // generic 502 fallback as if it were a confirmed status from Anthropic.
+  const claudeAccessFailure = provider === "claude" ? classifyClaudeRequestDenial(
+    status === 502 && error.status == null && error.status_code == null && error.statusCode == null ? 200 : status,
+    data,
+  ) : null;
   if (claudeAccessFailure) {
     const { status: failureStatus, clientCode, clientMessage } = claudeAccessDetails(claudeAccessFailure);
     return { error: { type: ERROR_TYPES[failureStatus].type, code: clientCode, message: clientMessage }, status: failureStatus,
       usage: data.usage, claudeAccessFailure };
   }
+  const denial = classifyProviderAccess(provider, 200, data);
+  if (denial) {
+    const blocked = { ...denial, type: ERROR_TYPES[denial.status].type };
+    return { error: blocked, status: denial.status, usage: data.usage ?? data.response?.usage, flat,
+      ...(denial.requestScoped && { requestScoped: true }) };
+  }
   return { error, status, response: data.response, usage: data.usage, flat };
 }
 
 export function geminiResponseError(error, code, message) {
-  const status = GEMINI_ERROR_STATUSES.has(error.status) ? error.status
+  const status = GOOGLE_RPC_HTTP.has(error.status) ? error.status
     : GEMINI_ERROR_BY_STATUS.get(code) || "UNKNOWN";
   return { error: { code, message, status } };
 }
 
 export function responseErrorToClient(format, failure, state) {
-  const { error, response } = failure;
+  const { response } = failure;
+  // Google routing fields (quota/eligibility evidence, reset instants) are
+  // internal. Never forward them with a translated terminal error.
+  const error = failure.googleRpc || failure.error?.[ACCESS_DECISION] || failure.requestScoped
+    ? sanitizeClientError(failure.error, { status: failure.status }) : failure.error;
   if (format === FORMATS.GEMINI) {
-    return geminiResponseError(error, failure.status ?? errorStatus(error), error.message);
+    return geminiResponseError(failure.error, failure.status ?? errorStatus(error), error.message);
   }
   const usage = response?.usage ? toOpenAIUsage(response.usage, "responses") : failure.usage;
   if (format === FORMATS.CLAUDE) {
@@ -103,13 +124,7 @@ export function responseErrorToClient(format, failure, state) {
     return { type: "error", error: { ...error, type } };
   }
   if (format === FORMATS.OPENAI_RESPONSES || format === FORMATS.CODEX) {
-    const nativeUsage = response?.usage || (usage ? {
-      input_tokens: usage.prompt_tokens ?? usage.input_tokens ?? 0,
-      output_tokens: usage.completion_tokens ?? usage.output_tokens ?? 0,
-      total_tokens: usage.total_tokens ?? (usage.prompt_tokens || 0) + (usage.completion_tokens || 0),
-      ...(usage.prompt_tokens_details ? { input_tokens_details: usage.prompt_tokens_details } : {}),
-      ...(usage.completion_tokens_details ? { output_tokens_details: usage.completion_tokens_details } : {}),
-    } : null);
+    const nativeUsage = response?.usage || toResponsesUsage(usage, true);
     return { event: "response.failed", data: { type: "response.failed", response: {
       ...response, id: response?.id || state?.responseId || state?.id || `resp_${Date.now()}`,
       status: "failed", error, ...(nativeUsage ? { usage: nativeUsage } : {}),

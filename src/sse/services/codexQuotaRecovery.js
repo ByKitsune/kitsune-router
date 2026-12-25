@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { getProviderConnectionById, updateProviderConnection } from "@/lib/localDb";
 import { getDbImportGeneration } from "@/lib/db/helpers/importGeneration.js";
+import { isConnectionModelEnabled } from "@/shared/utils/enabledModels.js";
+import { evaluateQuotaCaps } from "./quotaAwareSelection.js";
+import { isConnectionPaused } from "@/shared/utils/quotaCaps.js";
 import { getModelQuotaFamily, getProviderModels, PROVIDER_ID_TO_ALIAS } from "open-sse/config/providerModels.js";
 import { getModelLockKey, getModelLockUntil } from "open-sse/services/accountFallback.js";
 import { CACHE_LIMITS, setBounded } from "open-sse/utils/boundedCache.js";
@@ -57,7 +60,9 @@ export function getCodexQuotaRecoveryTargets(connections, model, excludeSet, now
   if (!route) return [];
   const targets = [];
   for (const connection of connections) {
-    if (excludeSet.has(connection.id)) continue;
+    if (excludeSet.has(connection.id) || connection.isActive === false || isConnectionPaused(connection, now)
+      || new Date(connection.rateLimitedUntil).getTime() > now
+      || !isConnectionModelEnabled(connection, "codex", model)) continue;
     const evidence = connection[route.evidenceKey];
     const accountId = getAccountId(connection);
     if (!connection.accessToken || connection.testStatus !== "unavailable" || !accountId
@@ -87,10 +92,14 @@ export async function recoverCodexQuotaLocks(targets, callerSignal, fetchQuota) 
       const { scope, usage } = await fetchQuota(connection, evidence.accountId, signal);
       if (signal.aborted || generation !== getDbImportGeneration()
         || usage?.recoveryEvidence?.accountId !== evidence.accountId
-        || !usage.recoveryEvidence.families.includes(family)) return null;
+        || !usage.recoveryEvidence.families.includes(family)
+        || (connection.quotaCaps != null && evaluateQuotaCaps("codex", connection.quotaCaps, usage, model, Date.now()).blocked)) return null;
       const cleared = await updateProviderConnection(id, { [key]: null, [evidenceKey]: null }, {
         expected,
-        expectedValues: { [key]: evidence.until, [evidenceKey]: connection[evidenceKey], testStatus: connection.testStatus },
+        expectedValues: { [key]: evidence.until, [evidenceKey]: connection[evidenceKey], testStatus: connection.testStatus,
+          rateLimitedUntil: connection.rateLimitedUntil, quotaCaps: connection.quotaCaps, pausedUntil: connection.pausedUntil },
+        resolveHealth: (current, patch) => signal.aborted
+          || getModelLockUntil({ ...current, [key]: null }, model, "codex") ? null : patch,
       });
       if (!cleared || generation !== getDbImportGeneration()) return null;
       return { scope, usage };

@@ -4,6 +4,7 @@ const { showStatus } = require("../utils/display");
 const { selectModelFromList } = require("../utils/modelSelector");
 const { showMenuWithBack } = require("../utils/menuHelper");
 const { getEndpoint } = require("../utils/endpoint");
+const { endpointLabel, terminalText } = require("../utils/format");
 
 const COLORS = {
   reset: "\x1b[0m",
@@ -13,110 +14,85 @@ const COLORS = {
   cyan: "\x1b[36m"
 };
 
-// Claude model types with defaults (matching Web UI)
 const CLAUDE_MODEL_TYPES = [
-  { id: "sonnet", name: "Sonnet", envKey: "ANTHROPIC_DEFAULT_SONNET_MODEL", defaultValue: "cc/claude-sonnet-4-5-20250929" },
-  { id: "opus",   name: "Opus",   envKey: "ANTHROPIC_DEFAULT_OPUS_MODEL",   defaultValue: "cc/claude-opus-4-5-20251101" },
-  { id: "haiku",  name: "Haiku",  envKey: "ANTHROPIC_DEFAULT_HAIKU_MODEL",  defaultValue: "cc/claude-haiku-4-5-20251001" },
+  { name: "Sonnet", envKey: "ANTHROPIC_DEFAULT_SONNET_MODEL" },
+  { name: "Opus", envKey: "ANTHROPIC_DEFAULT_OPUS_MODEL" },
+  { name: "Haiku", envKey: "ANTHROPIC_DEFAULT_HAIKU_MODEL" },
 ];
 
-// ─── Shared helpers ───────────────────────────────────────────────────────────
+// The CLI is packaged separately from the dashboard. Only pass an active
+// literal gateway credential, never a template or a paused key.
+function usableKey({ key, isActive }) {
+  return isActive === true && typeof key === "string" && /^[a-z0-9+./_:@=-]{1,4096}$/i.test(key) &&
+    !/^(?:sk_(?:9|zen|kitsune[-_]?)router|your[-_](?:api[-_])?key(?:[-_]here)?|sk-\.{3}|undefined|null)$/i.test(key);
+}
 
-/**
- * Get first available API key from server
- * @returns {Promise<string|null>}
- */
-async function getFirstApiKey() {
-  const result = await api.getApiKeys();
-  const keys = result.success ? (result.data.keys || []) : [];
-  return keys.length > 0 ? keys[0].key : null;
+async function setupTarget(port) {
+  const [target, result] = await Promise.all([getEndpoint(port), api.getApiKeys()]);
+  const apiKey = result.success && result.data.keys.find(usableKey)?.key;
+  if (target.error || !apiKey) {
+    showStatus(target.error || result.error || "No active gateway key. Create one in API Keys first.", "error");
+    await pause();
+    return null;
+  }
+  const useTunnel = target.tunnelEnabled && await confirm(
+    "Use the managed public tunnel instead of the local endpoint? The tool will send its gateway key through the tunnel."
+  );
+  return { endpoint: target.tunnelEnabled && !useTunnel ? target.local : target.endpoint, apiKey };
+}
+
+async function loadToolSettings(tool) {
+  const result = await api.getCliToolSettings(tool);
+  if (result.success) return result.data;
+  showStatus(`Cannot load tool settings: ${result.error}`, "error");
+  await pause();
+  return null;
 }
 
 // ─── Claude Code ──────────────────────────────────────────────────────────────
 
-/**
- * Build header showing current Claude config status
- * @returns {Promise<string>}
- */
-async function buildClaudeHeader() {
-  const result = await api.getCliToolSettings("claude");
-  if (!result.success) return `  ${COLORS.red}Failed to load settings${COLORS.reset}`;
-
-  const settings = result.data.settings;
-  const currentUrl = settings?.env?.ANTHROPIC_BASE_URL;
-  const currentKey = settings?.env?.ANTHROPIC_AUTH_TOKEN;
-  const lines = [];
-
-  if (currentUrl) {
-    lines.push(`Status:   ${COLORS.green}✓ Configured${COLORS.reset}`);
-    lines.push(`Endpoint: ${COLORS.cyan}${currentUrl}${COLORS.reset}`);
-    if (currentKey) {
-      lines.push(`API Key:  ${COLORS.dim}${currentKey.substring(0, 10)}...${COLORS.reset}`);
-    }
-  } else {
-    lines.push(`Status:   ${COLORS.red}✗ Not configured${COLORS.reset}`);
-    lines.push(`${COLORS.dim}Run "Quick Setup" to configure${COLORS.reset}`);
-  }
-
-  return lines.join("\n");
+function buildClaudeHeader(data) {
+  if (!data.installed) return `Status:   ${COLORS.red}Claude Code not installed${COLORS.reset}`;
+  if (!data.hasKitsuneRouter) return `Status:   ${COLORS.red}Not configured for Kitsune Router${COLORS.reset}`;
+  const currentUrl = data.settings?.env?.ANTHROPIC_BASE_URL;
+  return [
+    `Status:   ${COLORS.green}✓ Configured${COLORS.reset}`,
+    `Endpoint: ${COLORS.cyan}${endpointLabel(currentUrl)}${COLORS.reset}`,
+    `API Key:  ${data.hasAuthToken ? "Configured" : "Not configured"}`,
+  ].join("\n");
 }
 
-/**
- * Get current Claude model from settings
- * @param {string} envKey
- * @returns {Promise<string>}
- */
-async function getClaudeModel(envKey) {
-  const result = await api.getCliToolSettings("claude");
-  return result.success ? (result.data.settings?.env?.[envKey] || "Not set") : "Not set";
-}
-
-/**
- * Quick setup for Claude Code — sets endpoint, key, and all default models
- * @param {number} port
- */
+// Only change the gateway. Existing model choices belong to this profile;
+// absent tiers must not be populated with guesses about the server catalog.
 async function claudeQuickSetup(port) {
-  const { endpoint } = await getEndpoint(port);
-  const apiKey = await getFirstApiKey();
-
-  if (!apiKey) {
-    showStatus("No API keys found. Create one in API Keys menu first.", "error");
-    await pause();
-    return;
-  }
-
-  const env = { ANTHROPIC_BASE_URL: endpoint, ANTHROPIC_AUTH_TOKEN: apiKey, API_TIMEOUT_MS: "600000" };
-  CLAUDE_MODEL_TYPES.forEach(t => { env[t.envKey] = t.defaultValue; });
-
+  const target = await setupTarget(port);
+  if (!target) return;
+  const env = { ANTHROPIC_BASE_URL: target.endpoint, ANTHROPIC_AUTH_TOKEN: target.apiKey, API_TIMEOUT_MS: "600000" };
   const result = await api.applyCliToolSettings("claude", { env });
   showStatus(result.success ? "Quick Setup completed!" : `Failed: ${result.error}`, result.success ? "success" : "error");
   await pause();
 }
 
-/**
- * Select and save a specific Claude model type
- * @param {Object} modelType
- * @param {number} port
- */
-async function claudeSelectModel(modelType, port) {
-  const current = await getClaudeModel(modelType.envKey);
+function currentClaudeModel(data, modelType) {
+  return terminalText(data.settings?.env?.[modelType.envKey]) || "Not set";
+}
+
+async function claudeSelectModel(modelType, port, data) {
+  const current = currentClaudeModel(data, modelType);
   const selected = await selectModelFromList(`Select ${modelType.name} Model`, current, { excludeCombos: true });
   if (!selected) return;
 
   const env = { [modelType.envKey]: selected };
-
-  // Also set base URL if not configured yet
-  const settingsResult = await api.getCliToolSettings("claude");
-  if (!settingsResult.data?.settings?.env?.ANTHROPIC_BASE_URL) {
-    const { endpoint } = await getEndpoint(port);
-    const apiKey = await getFirstApiKey();
-    env.ANTHROPIC_BASE_URL = endpoint;
+  if (!data.settings?.env?.ANTHROPIC_BASE_URL) {
+    const target = await setupTarget(port);
+    if (!target) return;
+    env.ANTHROPIC_BASE_URL = target.endpoint;
     env.API_TIMEOUT_MS = "600000";
-    if (apiKey) env.ANTHROPIC_AUTH_TOKEN = apiKey;
+    env.ANTHROPIC_AUTH_TOKEN = target.apiKey;
   }
 
   const result = await api.applyCliToolSettings("claude", { env });
-  showStatus(result.success ? `${modelType.name} → ${selected} saved!` : `Failed: ${result.error}`, result.success ? "success" : "error");
+  showStatus(result.success ? `${modelType.name} model saved!` : `Failed: ${result.error}`, result.success ? "success" : "error");
   await pause();
 }
 
@@ -139,28 +115,16 @@ async function showClaudeCodeMenu(port, breadcrumb = []) {
     title: "🔧 Claude Code Settings",
     breadcrumb,
     headerContent: buildClaudeHeader,
-    refresh: async () => ({
-      sonnet: await getClaudeModel("ANTHROPIC_DEFAULT_SONNET_MODEL"),
-      opus:   await getClaudeModel("ANTHROPIC_DEFAULT_OPUS_MODEL"),
-      haiku:  await getClaudeModel("ANTHROPIC_DEFAULT_HAIKU_MODEL"),
-    }),
+    refresh: () => loadToolSettings("claude"),
     items: [
       {
         label: "⚡ Quick Setup (recommended)",
         action: async () => { await claudeQuickSetup(port); return true; }
       },
-      {
-        label: (d) => `Sonnet → ${d.sonnet}`,
-        action: async () => { await claudeSelectModel(CLAUDE_MODEL_TYPES[0], port); return true; }
-      },
-      {
-        label: (d) => `Opus → ${d.opus}`,
-        action: async () => { await claudeSelectModel(CLAUDE_MODEL_TYPES[1], port); return true; }
-      },
-      {
-        label: (d) => `Haiku → ${d.haiku}`,
-        action: async () => { await claudeSelectModel(CLAUDE_MODEL_TYPES[2], port); return true; }
-      },
+      ...CLAUDE_MODEL_TYPES.map(type => ({
+        label: data => `${type.name} → ${currentClaudeModel(data, type)}`,
+        action: async data => { await claudeSelectModel(type, port, data); return true; }
+      })),
       {
         label: "Reset to Default",
         action: async () => { await claudeReset(); return true; }
@@ -173,13 +137,9 @@ async function showClaudeCodeMenu(port, breadcrumb = []) {
 
 /**
  * Build header showing current Codex config status
- * @returns {Promise<string>}
+ * @returns {string}
  */
-async function buildCodexHeader() {
-  const result = await api.getCliToolSettings("codex");
-  if (!result.success) return `  ${COLORS.red}Failed to load settings${COLORS.reset}`;
-
-  const { installed, hasKitsuneRouter, config } = result.data;
+function buildCodexHeader({ installed, hasKitsuneRouter, config }) {
   if (!installed) return `Status:   ${COLORS.red}✗ Codex CLI not installed${COLORS.reset}`;
 
   if (!hasKitsuneRouter) {
@@ -190,14 +150,14 @@ async function buildCodexHeader() {
   }
 
   // Parse base_url and model from raw TOML string
-  const baseUrlMatch = config && config.match(/base_url\s*=\s*"([^"]+)"/);
-  const modelMatch = config && config.match(/^model\s*=\s*"([^"]+)"/m);
+  const baseUrlMatch = typeof config === "string" && config.match(/^base_url\s*=\s*"([^"]+)"/m);
+  const modelMatch = typeof config === "string" && config.match(/^model\s*=\s*"([^"]+)"/m);
   const baseUrl = baseUrlMatch ? baseUrlMatch[1] : "";
   const model = modelMatch ? modelMatch[1] : "";
 
   const lines = [`Status:   ${COLORS.green}✓ Configured${COLORS.reset}`];
-  if (baseUrl) lines.push(`Endpoint: ${COLORS.cyan}${baseUrl}${COLORS.reset}`);
-  if (model)   lines.push(`Model:    ${COLORS.dim}${model}${COLORS.reset}`);
+  if (baseUrl) lines.push(`Endpoint: ${COLORS.cyan}${endpointLabel(baseUrl)}${COLORS.reset}`);
+  if (model)   lines.push(`Model:    ${COLORS.dim}${terminalText(model)}${COLORS.reset}`);
   return lines.join("\n");
 }
 
@@ -206,17 +166,12 @@ async function buildCodexHeader() {
  * @param {number} port
  */
 async function codexQuickSetup(port) {
-  const { endpoint } = await getEndpoint(port);
-  const apiKey = await getFirstApiKey();
-
-  if (!apiKey) {
-    showStatus("No API keys found. Create one in API Keys menu first.", "error");
-    await pause();
-    return;
-  }
+  const target = await setupTarget(port);
+  if (!target) return;
+  const { endpoint, apiKey } = target;
 
   // Get model selection
-  const model = await selectModelFromList("Select Codex Model", "cx/claude-sonnet-4-5-20250929", { excludeCombos: true });
+  const model = await selectModelFromList("Select Codex Model", "", { excludeCombos: true });
   if (!model) return;
 
   const result = await api.applyCliToolSettings("codex", { baseUrl: endpoint, apiKey, model });
@@ -243,7 +198,7 @@ async function showCodexMenu(port, breadcrumb = []) {
     title: "🤖 Codex CLI Settings",
     breadcrumb,
     headerContent: buildCodexHeader,
-    refresh: async () => ({}),
+    refresh: () => loadToolSettings("codex"),
     items: [
       {
         label: "⚡ Quick Setup",
@@ -261,13 +216,9 @@ async function showCodexMenu(port, breadcrumb = []) {
 
 /**
  * Build header showing current Droid config status
- * @returns {Promise<string>}
+ * @returns {string}
  */
-async function buildDroidHeader() {
-  const result = await api.getCliToolSettings("droid");
-  if (!result.success) return `  ${COLORS.red}Failed to load settings${COLORS.reset}`;
-
-  const { installed, hasKitsuneRouter, settings } = result.data;
+function buildDroidHeader({ installed, hasKitsuneRouter, settings }) {
   if (!installed) return `Status:   ${COLORS.red}✗ Factory Droid not installed${COLORS.reset}`;
 
   if (!hasKitsuneRouter) {
@@ -278,10 +229,10 @@ async function buildDroidHeader() {
   }
 
   // Extract Kitsune Router custom model config
-  const custom = settings?.customModels?.find(m => m.id === "custom:Kitsune Router-0");
+  const custom = Array.isArray(settings?.customModels) && settings.customModels.find(m => m?.id === "custom:Kitsune Router-0");
   const lines = [`Status:   ${COLORS.green}✓ Configured${COLORS.reset}`];
-  if (custom?.baseUrl) lines.push(`Endpoint: ${COLORS.cyan}${custom.baseUrl}${COLORS.reset}`);
-  if (custom?.model)   lines.push(`Model:    ${COLORS.dim}${custom.model}${COLORS.reset}`);
+  if (custom?.baseUrl) lines.push(`Endpoint: ${COLORS.cyan}${endpointLabel(custom.baseUrl)}${COLORS.reset}`);
+  if (custom?.model)   lines.push(`Model:    ${COLORS.dim}${terminalText(custom.model)}${COLORS.reset}`);
   return lines.join("\n");
 }
 
@@ -290,16 +241,11 @@ async function buildDroidHeader() {
  * @param {number} port
  */
 async function droidQuickSetup(port) {
-  const { endpoint } = await getEndpoint(port);
-  const apiKey = await getFirstApiKey();
+  const target = await setupTarget(port);
+  if (!target) return;
+  const { endpoint, apiKey } = target;
 
-  if (!apiKey) {
-    showStatus("No API keys found. Create one in API Keys menu first.", "error");
-    await pause();
-    return;
-  }
-
-  const model = await selectModelFromList("Select Droid Model", "cc/claude-sonnet-4-5-20250929", { excludeCombos: true });
+  const model = await selectModelFromList("Select Droid Model", "", { excludeCombos: true });
   if (!model) return;
 
   const result = await api.applyCliToolSettings("droid", { baseUrl: endpoint, apiKey, model });
@@ -326,7 +272,7 @@ async function showDroidMenu(port, breadcrumb = []) {
     title: "🤖 Factory Droid Settings",
     breadcrumb,
     headerContent: buildDroidHeader,
-    refresh: async () => ({}),
+    refresh: () => loadToolSettings("droid"),
     items: [
       {
         label: "⚡ Quick Setup",
@@ -344,13 +290,9 @@ async function showDroidMenu(port, breadcrumb = []) {
 
 /**
  * Build header showing current OpenClaw config status
- * @returns {Promise<string>}
+ * @returns {string}
  */
-async function buildOpenClawHeader() {
-  const result = await api.getCliToolSettings("openclaw");
-  if (!result.success) return `  ${COLORS.red}Failed to load settings${COLORS.reset}`;
-
-  const { installed, hasKitsuneRouter, settings } = result.data;
+function buildOpenClawHeader({ installed, hasKitsuneRouter, settings }) {
   if (!installed) return `Status:   ${COLORS.red}✗ Open Claw not installed${COLORS.reset}`;
 
   if (!hasKitsuneRouter) {
@@ -362,11 +304,12 @@ async function buildOpenClawHeader() {
 
   // Extract Kitsune Router provider config
   const provider = settings?.models?.providers?.["kitsunerouter"];
-  const primary = settings?.agents?.defaults?.model?.primary || "";
+  const configured = settings?.agents?.defaults?.model;
+  const primary = terminalText(typeof configured === "string" ? configured : configured?.primary);
   const model = primary.startsWith("kitsunerouter/") ? primary.replace("kitsunerouter/", "") : (provider?.models?.[0]?.id || "");
   const lines = [`Status:   ${COLORS.green}✓ Configured${COLORS.reset}`];
-  if (provider?.baseUrl) lines.push(`Endpoint: ${COLORS.cyan}${provider.baseUrl}${COLORS.reset}`);
-  if (model)             lines.push(`Model:    ${COLORS.dim}${model}${COLORS.reset}`);
+  if (provider?.baseUrl) lines.push(`Endpoint: ${COLORS.cyan}${endpointLabel(provider.baseUrl)}${COLORS.reset}`);
+  if (model)             lines.push(`Model:    ${COLORS.dim}${terminalText(model)}${COLORS.reset}`);
   return lines.join("\n");
 }
 
@@ -375,16 +318,11 @@ async function buildOpenClawHeader() {
  * @param {number} port
  */
 async function openClawQuickSetup(port) {
-  const { endpoint } = await getEndpoint(port);
-  const apiKey = await getFirstApiKey();
+  const target = await setupTarget(port);
+  if (!target) return;
+  const { endpoint, apiKey } = target;
 
-  if (!apiKey) {
-    showStatus("No API keys found. Create one in API Keys menu first.", "error");
-    await pause();
-    return;
-  }
-
-  const model = await selectModelFromList("Select OpenClaw Model", "cc/claude-sonnet-4-5-20250929", { excludeCombos: true });
+  const model = await selectModelFromList("Select OpenClaw Model", "", { excludeCombos: true });
   if (!model) return;
 
   const result = await api.applyCliToolSettings("openclaw", { baseUrl: endpoint, apiKey, model });
@@ -411,7 +349,7 @@ async function showOpenClawMenu(port, breadcrumb = []) {
     title: "🦞 Open Claw Settings",
     breadcrumb,
     headerContent: buildOpenClawHeader,
-    refresh: async () => ({}),
+    refresh: () => loadToolSettings("openclaw"),
     items: [
       {
         label: "⚡ Quick Setup",
@@ -427,11 +365,7 @@ async function showOpenClawMenu(port, breadcrumb = []) {
 
 // ─── OpenCode CLI ─────────────────────────────────────────────────────────────
 
-async function buildOpenCodeHeader() {
-  const result = await api.getCliToolSettings("opencode");
-  if (!result.success) return `  ${COLORS.red}Failed to load settings${COLORS.reset}`;
-
-  const { installed, hasKitsuneRouter, opencode } = result.data;
+function buildOpenCodeHeader({ installed, hasKitsuneRouter, opencode }) {
   if (!installed) return `Status:   ${COLORS.red}✗ OpenCode CLI not installed${COLORS.reset}`;
 
   if (!hasKitsuneRouter) {
@@ -442,23 +376,18 @@ async function buildOpenCodeHeader() {
   }
 
   const lines = [`Status:   ${COLORS.green}✓ Configured${COLORS.reset}`];
-  if (opencode?.baseURL) lines.push(`Endpoint: ${COLORS.cyan}${opencode.baseURL}${COLORS.reset}`);
-  if (opencode?.activeModel) lines.push(`Active:   ${COLORS.dim}${opencode.activeModel}${COLORS.reset}`);
+  if (opencode?.baseURL) lines.push(`Endpoint: ${COLORS.cyan}${endpointLabel(opencode.baseURL)}${COLORS.reset}`);
+  if (opencode?.activeModel) lines.push(`Active:   ${COLORS.dim}${terminalText(opencode.activeModel)}${COLORS.reset}`);
   if (Array.isArray(opencode?.models) && opencode.models.length > 0) {
-    lines.push(`Models:   ${COLORS.dim}${opencode.models.join(", ")}${COLORS.reset}`);
+    lines.push(`Models:   ${COLORS.dim}${opencode.models.map(terminalText).join(", ")}${COLORS.reset}`);
   }
   return lines.join("\n");
 }
 
 async function openCodeQuickSetup(port) {
-  const { endpoint } = await getEndpoint(port);
-  const apiKey = await getFirstApiKey();
-
-  if (!apiKey) {
-    showStatus("No API keys found. Create one in API Keys menu first.", "error");
-    await pause();
-    return;
-  }
+  const target = await setupTarget(port);
+  if (!target) return;
+  const { endpoint, apiKey } = target;
 
   // Pick first model (also becomes active model by default)
   const firstModel = await selectModelFromList("Select Active Model (OpenCode)", "", { excludeCombos: true });
@@ -505,7 +434,7 @@ async function showOpenCodeMenu(port, breadcrumb = []) {
     title: "💻 OpenCode CLI Settings",
     breadcrumb,
     headerContent: buildOpenCodeHeader,
-    refresh: async () => ({}),
+    refresh: () => loadToolSettings("opencode"),
     items: [
       { label: "⚡ Quick Setup", action: async () => { await openCodeQuickSetup(port); return true; } },
       { label: "Reset to Default", action: async () => { await openCodeReset(); return true; } }
@@ -515,11 +444,7 @@ async function showOpenCodeMenu(port, breadcrumb = []) {
 
 // ─── Hermes Agent ─────────────────────────────────────────────────────────────
 
-async function buildHermesHeader() {
-  const result = await api.getCliToolSettings("hermes");
-  if (!result.success) return `  ${COLORS.red}Failed to load settings${COLORS.reset}`;
-
-  const { installed, hasKitsuneRouter, settings } = result.data;
+function buildHermesHeader({ installed, hasKitsuneRouter, settings }) {
   if (!installed) return `Status:   ${COLORS.red}✗ Hermes Agent not installed${COLORS.reset}`;
 
   if (!hasKitsuneRouter) {
@@ -531,20 +456,15 @@ async function buildHermesHeader() {
 
   const model = settings?.model || {};
   const lines = [`Status:   ${COLORS.green}✓ Configured${COLORS.reset}`];
-  if (model.base_url) lines.push(`Endpoint: ${COLORS.cyan}${model.base_url}${COLORS.reset}`);
-  if (model.default)  lines.push(`Model:    ${COLORS.dim}${model.default}${COLORS.reset}`);
+  if (model.base_url) lines.push(`Endpoint: ${COLORS.cyan}${endpointLabel(model.base_url)}${COLORS.reset}`);
+  if (model.default)  lines.push(`Model:    ${COLORS.dim}${terminalText(model.default)}${COLORS.reset}`);
   return lines.join("\n");
 }
 
 async function hermesQuickSetup(port) {
-  const { endpoint } = await getEndpoint(port);
-  const apiKey = await getFirstApiKey();
-
-  if (!apiKey) {
-    showStatus("No API keys found. Create one in API Keys menu first.", "error");
-    await pause();
-    return;
-  }
+  const target = await setupTarget(port);
+  if (!target) return;
+  const { endpoint, apiKey } = target;
 
   const model = await selectModelFromList("Select Hermes Model", "", { excludeCombos: true });
   if (!model) return;
@@ -565,7 +485,7 @@ async function showHermesMenu(port, breadcrumb = []) {
     title: "⚡ Hermes Agent Settings",
     breadcrumb,
     headerContent: buildHermesHeader,
-    refresh: async () => ({}),
+    refresh: () => loadToolSettings("hermes"),
     items: [
       { label: "⚡ Quick Setup", action: async () => { await hermesQuickSetup(port); return true; } },
       { label: "Reset to Default", action: async () => { await hermesReset(); return true; } }
@@ -581,11 +501,11 @@ async function showHermesMenu(port, breadcrumb = []) {
  * @param {Array<string>} breadcrumb
  */
 async function showCliToolsMenu(port, breadcrumb = []) {
-  const { endpoint } = await getEndpoint(port);
+  const { label, error } = await getEndpoint(port);
   await showMenuWithBack({
     title: "🔧 CLI Tools",
     breadcrumb,
-    headerContent: `Configure CLI tools to use Kitsune Router\nEndpoint: ${endpoint}`,
+    headerContent: `Configure CLI tools to use Kitsune Router\nEndpoint: ${error || label}`,
     items: [
       {
         label: "Claude Code",

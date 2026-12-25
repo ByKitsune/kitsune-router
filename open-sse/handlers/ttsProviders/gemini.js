@@ -3,6 +3,9 @@ import { Buffer } from "node:buffer";
 import { PROVIDER_MEDIA, PROVIDER_MODELS } from "../../providers/index.js";
 import { KITSUNE_API_USER_AGENT } from "../../config/clientVersions.js";
 import { getTtsTransport, readTtsJson } from "./_base.js";
+import { audioRejection } from "../audioTransport.js";
+import { invalidSpeech } from "./parameters.js";
+import { MediaBodyError } from "../../utils/mediaBody.js";
 
 const TTS_CFG = PROVIDER_MEDIA["gemini"]?.ttsConfig || {};
 const TTS_BASE = TTS_CFG.baseUrl;
@@ -19,11 +22,11 @@ const DEFAULT_MODEL = KNOWN_MODELS[0] || FALLBACK_MODEL;
 const DEFAULT_VOICE = "Kore";
 
 // Parse "model/voice" — if input doesn't match a known TTS model, treat it as voice with default model
-function parseGeminiModelVoice(input) {
-  if (!input) return { modelId: DEFAULT_MODEL, voiceId: DEFAULT_VOICE };
-  for (const id of KNOWN_MODELS) {
-    if (input === id) return { modelId: id, voiceId: DEFAULT_VOICE };
-    if (input.startsWith(`${id}/`)) return { modelId: id, voiceId: input.slice(id.length + 1) };
+function parseGeminiModelVoice(input, voice) {
+  if (!input) return { modelId: DEFAULT_MODEL, voiceId: voice || DEFAULT_VOICE };
+  const [name, pathVoice] = input.split("/");
+  if (KNOWN_MODELS.includes(name) || /^gemini-.+-tts(?:-|$)/.test(name) || pathVoice !== undefined || voice) {
+    return { modelId: name, voiceId: pathVoice ?? (voice || DEFAULT_VOICE) };
   }
   return { modelId: DEFAULT_MODEL, voiceId: input };
 }
@@ -61,10 +64,14 @@ function buildPrompt(text, language) {
 }
 
 export default {
-  async synthesize(text, model, credentials, _responseFormat, opts = {}) {
+  async synthesize(text, model, credentials, responseFormat, opts = {}) {
     const { fetch, signal } = getTtsTransport(credentials, opts);
     if (!credentials?.apiKey) throw new Error("No Gemini API key configured");
-    const { modelId, voiceId } = parseGeminiModelVoice(model);
+    const { modelId, voiceId } = parseGeminiModelVoice(model, opts.voice?.trim());
+    if (!voiceId || !/^[a-z0-9][a-z0-9._-]*$/i.test(modelId) || model?.split("/").length > 2) {
+      return invalidSpeech("Select a Gemini speech model and voice", "model");
+    }
+    if (opts.audio) opts.audio.model = modelId;
     const url = `${TTS_BASE}/${modelId}:generateContent`;
     const res = await fetch(url, {
       signal,
@@ -78,17 +85,20 @@ export default {
         },
       }),
     });
-    if (!res.ok) {
-      const err = await readTtsJson(res, signal).catch(() => { signal?.throwIfAborted(); return {}; });
-      throw new Error(err?.error?.message || `Gemini TTS failed: ${res.status}`);
+    if (!res.ok) return audioRejection(res, "Gemini Speech", opts);
+    const data = await readTtsJson(res, signal, opts.audio);
+    const candidate = data?.candidates?.[0];
+    const part = candidate?.content?.parts?.find(p => !p?.thought && p?.inlineData?.data)?.inlineData;
+    const b64 = part?.data;
+    const type = part?.mimeType?.toLowerCase();
+    if ((candidate?.finishReason && candidate.finishReason !== "STOP") || typeof b64 !== "string" || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64)
+      || (type && (!/^audio\/(?:l16|pcm)(?:;|$)/.test(type) || (/rate=/.test(type) && !/rate=24000(?:;|$)/.test(type))))) {
+      throw new MediaBodyError("invalid_media_body", "Gemini returned missing or unsupported speech audio");
     }
-    const data = await readTtsJson(res, signal);
-    const b64 = data?.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data)?.inlineData?.data;
-    if (!b64) {
-      const reason = data?.candidates?.[0]?.finishReason || data?.promptFeedback?.blockReason || "unknown";
-      throw new Error(`Gemini TTS returned no audio (finishReason: ${reason}, voice: ${voiceId}, model: ${modelId})`);
-    }
-    const wav = pcmToWav(Buffer.from(b64, "base64"));
+    const pcm = Buffer.from(b64, "base64");
+    if (!pcm.length || pcm.length % 2) throw new MediaBodyError("invalid_media_body", "Gemini returned incomplete PCM audio");
+    if (responseFormat === "pcm") return { base64: b64, format: "pcm" };
+    const wav = pcmToWav(pcm);
     return { base64: wav.toString("base64"), format: "wav" };
   },
 };

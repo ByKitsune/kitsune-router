@@ -4,11 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
 const runtimeHook = fileURLToPath(new URL("../../cli/hooks/serverRuntime.js", import.meta.url));
-const { resolveServerRuntime, resolveServerInterpreter } = require(runtimeHook);
+const { resolveServerRuntime, resolveServerInterpreter, waitServerReady } = require(runtimeHook);
 const bunCommand = process.platform === "win32" ? "bun.exe" : "bun";
 const bunVersion = spawnSync(bunCommand, ["--version"], { encoding: "utf8", timeout: 3000 }).stdout?.trim();
 const [bunMajor, bunMinor, bunPatch] = bunVersion?.split(".").map(Number) ?? [];
@@ -44,6 +45,15 @@ function build(directory, dist = ".next", custom = true) {
 }
 
 describe("source and packaged CLI production runtime resolution", () => {
+  it("bounds unresponsive managed startup and rejects acknowledgement for another port", async () => {
+    const child = new EventEmitter();
+    const options = { managed: true, port: 20432, signal: new AbortController().signal, timeoutMs: 25 };
+    const pending = waitServerReady(child, options);
+    child.emit("message", { type: "kitsune-router:listening", port: 20433 });
+    expect(await pending).toBe(false);
+    expect(child.listenerCount("message")).toBe(0);
+  });
+
   it("enforces the minimum version even if started directly in Bun", () => {
     const result = spawnSync(process.execPath, ["--eval", `
       Object.defineProperty(process.versions, "bun", { configurable: true, value: "1.4.3" });

@@ -1,161 +1,117 @@
-/**
- * Kiro to OpenAI Response Translator
- * Converts Kiro/AWS CodeWhisperer streaming events to OpenAI SSE format
- */
+/** Kiro native events, or the already validated Chat stream from KiroExecutor. */
 import { register } from "../index.js";
 import { FORMATS } from "../formats.js";
-import { ROLE, OPENAI_BLOCK } from "../schema/index.js";
+import { ROLE, OPENAI_BLOCK, CLAUDE_STOP } from "../schema/index.js";
 import { buildChunk } from "../concerns/chunk.js";
-import { toOpenAIUsage } from "../concerns/usage.js";
 import { fallbackToolCallId } from "../concerns/toolCall.js";
-import { reasoningDelta } from "../concerns/reasoning.js";
 import { toOpenAIFinish } from "../concerns/finishReason.js";
+import { captureKiroUsage, createKiroTextFilter, finishKiroUsage } from "../concerns/kiroEvents.js";
 
-// Build chunk meta for current kiro state
-function chunkMeta(state) {
-  return { id: state.responseId, created: state.created, model: state.model || "kiro" };
+const KIRO_EVENTS = [
+  "assistantResponseEvent", "codeEvent", "reasoningContentEvent", "toolUseEvent",
+  "usageEvent", "metricsEvent", "meteringEvent", "contextUsageEvent", "messageStopEvent", "metadataEvent", "MetadataEvent",
+];
+
+function parseEvent(chunk) {
+  if (typeof chunk !== "string") return chunk;
+  let eventType;
+  const lines = [];
+  for (const line of chunk.split("\n")) {
+    if (line.startsWith("event:")) eventType = line.slice(6).trim();
+    else if (line.startsWith(":event-type:")) eventType = line.slice(12).trim();
+    else if (line.startsWith("data:")) lines.push(line.slice(5).trimStart());
+    else if (line.trim() && !line.startsWith(":")) lines.push(line);
+  }
+  if (!lines.length) return null;
+  const text = lines.join("\n");
+  let data;
+  try { data = JSON.parse(text); } catch { return null; }
+  return eventType ? { _eventType: eventType, [eventType]: data?.[eventType] ?? data } : data;
 }
 
-/**
- * Parse Kiro SSE event and convert to OpenAI format
- * Kiro events: assistantResponseEvent, codeEvent, supplementaryWebLinksEvent, etc.
- */
 export function kiroToOpenAIResponse(chunk, state) {
-  
-  if (!chunk) return null;
-
-  // If chunk is already in OpenAI format (from executor transform), return as-is
-  if (chunk.object === "chat.completion.chunk" && chunk.choices) {
-    return chunk;
+  const data = parseEvent(chunk);
+  if (data?.object === "chat.completion.chunk" && data.choices) {
+    const finish = data.choices[0]?.finish_reason;
+    if (finish) state.finishReason = finish;
+    if (data.usage) state.usage = data.usage;
+    return data;
   }
-  
-  // Handle string chunk (raw SSE data)
-  let data = chunk;
-  if (typeof chunk === "string") {
-    // Parse SSE format: event:xxx\ndata:xxx
-    const lines = chunk.split("\n");
-    let eventType = "";
-    let eventData = "";
+  if (!data && !(chunk === null && (state.kiroText || state.kiroStopReason))) return null;
 
-    for (const line of lines) {
-      if (line.startsWith("event:")) {
-        eventType = line.slice(6).trim();
-      } else if (line.startsWith(":event-type:")) {
-        eventType = line.slice(12).trim();
-      } else if (line.startsWith("data:")) {
-        eventData = line.slice(5).trim();
-      } else if (line.startsWith(":content-type:")) {
-        // Skip content-type header
-      } else if (line.trim() && !line.startsWith(":")) {
-        // Raw JSON data
-        eventData = line.trim();
+  state.responseId ||= `chatcmpl-${Date.now()}`;
+  state.created ??= Math.floor(Date.now() / 1000);
+  state.chunkIndex ??= 0;
+  const meta = { id: state.responseId, created: state.created, model: state.model || FORMATS.KIRO };
+  const delta = value => buildChunk(meta, state.chunkIndex++ === 0 ? { role: ROLE.ASSISTANT, ...value } : value);
+  const eventType = data?._eventType || data?.event || data?.type || KIRO_EVENTS.find(key => data?.[key] !== undefined);
+  const value = data?.[eventType] ?? data;
+  const accounting = state.kiroAccounting ??= { totalContentLength: 0 };
+
+  if (eventType === "metricsEvent" || eventType === "usageEvent" || eventType === "meteringEvent" || eventType === "contextUsageEvent") {
+    captureKiroUsage(accounting, eventType, value);
+    if (state.kiroStopped) {
+      const usage = finishKiroUsage(accounting);
+      if (usage) {
+        state.usage = usage;
+        return { ...meta, object: "chat.completion.chunk", choices: [], usage };
       }
     }
-
-    if (!eventData) return null;
-
-    try {
-      data = JSON.parse(eventData);
-      data._eventType = eventType;
-    } catch {
-      // Not JSON, might be raw text
-      data = { text: eventData, _eventType: eventType };
-    }
-  }
-
-  // Initialize state if needed
-  if (!state.responseId) {
-    state.responseId = `chatcmpl-${Date.now()}`;
-    state.created = Math.floor(Date.now() / 1000);
-    state.chunkIndex = 0;
-  }
-
-  const eventType = data._eventType || data.event || "";
-
-  // Handle different Kiro event types
-  if (eventType === "assistantResponseEvent" || data.assistantResponseEvent) {
-    const content = data.assistantResponseEvent?.content || data.content || "";
-    if (!content) return null;
-
-    const openaiChunk = buildChunk(chunkMeta(state), {
-      ...(state.chunkIndex === 0 ? { role: ROLE.ASSISTANT } : {}),
-      content: content
-    }, null);
-
-    state.chunkIndex++;
-    return openaiChunk;
-  }
-
-  // Handle reasoning/thinking events.
-  // Kiro emits reasoningContentEvent when the request enabled thinking via
-  // the <thinking_mode>enabled</thinking_mode> system-prompt tag. We surface
-  // this as OpenAI delta.reasoning_content so downstream translators can map
-  // it to Claude thinking blocks / Anthropic reasoning / etc.
-  if (eventType === "reasoningContentEvent" || data.reasoningContentEvent) {
-    const reasoning = data.reasoningContentEvent || data;
-    const content = (typeof reasoning === "string")
-      ? reasoning
-      : (reasoning.text || reasoning.content || data.content || "");
-    if (!content) return null;
-
-    const openaiChunk = buildChunk(chunkMeta(state), reasoningDelta(content, state.chunkIndex === 0), null);
-
-    state.chunkIndex++;
-    return openaiChunk;
-  }
-
-  // Handle tool use events
-  if (eventType === "toolUseEvent" || data.toolUseEvent) {
-    state.hadToolUse = true;
-    const toolUse = data.toolUseEvent || data;
-    const toolCallId = toolUse.toolUseId || fallbackToolCallId();
-    const rawToolName = toolUse.name || "";
-    const toolName = state?.toolNameMap?.get(rawToolName) ?? rawToolName;
-    const toolInput = toolUse.input || {};
-
-    const openaiChunk = buildChunk(chunkMeta(state), {
-      ...(state.chunkIndex === 0 ? { role: ROLE.ASSISTANT } : {}),
-      tool_calls: [{
-        index: 0,
-        id: toolCallId,
-        type: OPENAI_BLOCK.FUNCTION,
-        function: {
-          name: toolName,
-          arguments: JSON.stringify(toolInput)
-        }
-      }]
-    }, null);
-
-    state.chunkIndex++;
-    return openaiChunk;
-  }
-
-  // Handle completion/done events
-  if (eventType === "messageStopEvent" || eventType === "done" || data.messageStopEvent) {
-    // tool_calls when a tool was used this turn, else stop (kiro upstream has no explicit reason)
-    const finishReason = toOpenAIFinish(state.hadToolUse ? "tool_use" : "stop", "kiro");
-    state.finishReason = finishReason; // Mark for usage injection in stream.js
-
-    const openaiChunk = buildChunk(chunkMeta(state), {}, finishReason);
-
-    // Include usage in final chunk if available
-    if (state.usage && typeof state.usage === "object") {
-      openaiChunk.usage = state.usage;
-    }
-
-    return openaiChunk;
-  }
-
-// Handle usage events
-  if (eventType === "usageEvent" || data.usageEvent) {
-    const usage = toOpenAIUsage(data.usageEvent || data, "kiro");
-    if (usage) state.usage = usage;
     return null;
   }
-
-  // Unknown event type - skip
+  if (state.kiroStopped) return null;
+  if (eventType === "metadataEvent" || eventType === "MetadataEvent") {
+    const metadata = value?.metadataEvent ?? value?.metadata ?? value;
+    if (metadata?.usage) captureKiroUsage(accounting, "usageEvent", metadata.usage);
+    if (metadata?.metrics) captureKiroUsage(accounting, "metricsEvent", metadata.metrics);
+    state.kiroStopReason = metadata?.stopReason ?? metadata?.stop_reason ?? state.kiroStopReason;
+    return null;
+  }
+  if (eventType === "assistantResponseEvent" || eventType === "codeEvent") {
+    if (typeof value?.content !== "string") return null;
+    state.kiroText ??= createKiroTextFilter();
+    const content = state.kiroText(value.content);
+    accounting.totalContentLength += content.length;
+    return content ? delta({ content }) : null;
+  }
+  if (eventType === "reasoningContentEvent") {
+    const text = typeof value === "string" ? value : value?.text ?? value?.content;
+    if (typeof text !== "string" || !text) return null;
+    accounting.totalContentLength += text.length;
+    return delta({ reasoning_content: text });
+  }
+  if (eventType === "toolUseEvent") {
+    const calls = state.kiroCalls ??= new Map();
+    const toolCalls = [];
+    for (const tool of Array.isArray(value) ? value : [value]) {
+      const id = tool?.toolUseId ?? fallbackToolCallId(calls.size);
+      const known = calls.get(id);
+      if (!known && !tool?.name) continue;
+      const name = known?.name ?? state.toolNameMap?.get(tool.name) ?? tool.name;
+      const index = known?.index ?? calls.size;
+      if (!known) calls.set(id, { index, name });
+      const args = typeof tool.input === "string" ? tool.input : tool.input == null ? "" : JSON.stringify(tool.input);
+      if (known && !args) continue;
+      accounting.totalContentLength += (known ? 0 : name.length) + args.length;
+      toolCalls.push({ index, ...(!known ? { id, type: OPENAI_BLOCK.FUNCTION } : {}),
+        function: { ...(!known ? { name } : {}), arguments: args } });
+    }
+    return toolCalls.length ? delta({ tool_calls: toolCalls }) : null;
+  }
+  if (eventType === "messageStopEvent" || eventType === "done" || chunk === null) {
+    const content = state.kiroText?.(null);
+    if (content) accounting.totalContentLength += content.length;
+    if (chunk === null && !state.kiroStopReason) return content ? delta({ content }) : null;
+    state.kiroStopped = true;
+    const reason = String(value?.stopReason ?? value?.stop_reason ?? state.kiroStopReason ?? "").toLowerCase();
+    const normal = !reason || reason === CLAUDE_STOP.END_TURN || reason === "stop";
+    state.finishReason = toOpenAIFinish(normal && state.kiroCalls?.size ? CLAUDE_STOP.TOOL_USE : reason, FORMATS.KIRO);
+    const terminal = buildChunk(meta, {}, state.finishReason);
+    const usage = finishKiroUsage(accounting) || state.usage;
+    if (usage) state.usage = terminal.usage = usage;
+    return content ? [delta({ content }), terminal] : terminal;
+  }
   return null;
 }
 
-// Register translator
 register(FORMATS.KIRO, FORMATS.OPENAI, null, kiroToOpenAIResponse);

@@ -1,311 +1,153 @@
-// Web Fetch handler — dispatches to firecrawl, jina-reader, tavily, exa
-// Returns normalized shape across all providers
-
+// Web Fetch: a single guarded POST for the selected account and target.
 import { fetchPublic } from "../../../src/shared/utils/ssrfGuard.js";
 import { getAccountRoutingPolicy, hasAccountProxyPolicy } from "../../utils/accountTransport.js";
 import { DEFAULT_WEB_FETCH_FORMAT, getWebFetchFormatError } from "../../config/webFetchFormats.js";
-import firecrawlProvider from "../../providers/registry/firecrawl.js";
+import { PROVIDER_MEDIA } from "../../providers/index.js";
+import { parseUpstreamError } from "../../utils/error.js";
+import { classifyProviderAccess } from "../../services/providerAccess.js";
+import { limitWebText, publicWebUrl, readWebBody } from "./webContent.js";
 
 const DEFAULT_TIMEOUT_MS = 15000;
 
+function terminal(status, error) {
+  return { success: false, status, error, localFailure: true, errorScope: "request" };
+}
+
 /** Guarded fetch cannot delegate DNS validation to an account proxy. */
 export function getFetchAccountTransportFailure(credentials, proxyOptions = null) {
-  if (!hasAccountProxyPolicy(getAccountRoutingPolicy(credentials, proxyOptions))) return null;
-  return {
-    success: false, status: 502, localFailure: true, errorScope: "request",
-    error: "[ProxyFetch] Configured account proxy cannot preserve guarded WebFetch URL safety; this fetch transport is unavailable for that account.",
-  };
-}
-
-// Strip non-ASCII chars from header values (HTTP headers must be ByteString).
-function sanitizeHeaders(headers) {
-  if (!headers) return headers;
-  const out = {};
-  for (const [k, v] of Object.entries(headers)) {
-    out[k] = typeof v === "string" ? v.replace(/[^\x00-\xFF]/g, "").trim() : v;
-  }
-  return out;
-}
-
-async function tryFetch(url, init, signal) {
-  try {
-    const res = await fetchPublic(url, {
-      ...init, headers: sanitizeHeaders(init.headers), signal,
-    }, { maxRedirects: 0 });
-    return { ok: true, res };
-  } catch (err) {
-    if (signal?.aborted) throw err;
-    return { ok: false, error: err?.message || String(err) };
-  }
-}
-
-function truncate(text, max) {
-  if (!text || typeof text !== "string") return text || "";
-  if (!max || max <= 0) return text;
-  return text.length > max ? text.slice(0, max) : text;
+  if (!hasAccountProxyPolicy(getAccountRoutingPolicy(credentials)) &&
+      !(proxyOptions && hasAccountProxyPolicy(getAccountRoutingPolicy(null, proxyOptions)))) return null;
+  return terminal(502, "[ProxyFetch] Configured account proxy cannot preserve guarded WebFetch URL safety; this fetch transport is unavailable for that account.");
 }
 
 function parseJinaTitle(text) {
-  const source = String(text || "");
-  const metadataTitle = source.match(/^\s*Title:\s*(.+)$/mi);
+  const metadataTitle = text.match(/^[ \t]*Title:[ \t]*(.+)$/mi);
   if (metadataTitle) return metadataTitle[1].trim();
-  const m = source.match(/^\s*#\s+(.+)$/m);
-  return m ? m[1].trim() : null;
+  return text.match(/^[ \t]*#[ \t]+(.+)$/m)?.[1].trim() || null;
 }
 
-function buildData({ provider, url, title, format, text, links, costUsd, responseMs, upstreamMs }) {
-  const data = {
-    provider,
-    url,
-    title: title || null,
-    content: { format, text: text || "", length: (text || "").length },
-    metadata: { author: null, published_at: null, language: null },
-    usage: { fetch_cost_usd: costUsd ?? null },
-    metrics: { response_time_ms: responseMs, upstream_latency_ms: upstreamMs }
-  };
-  if (Array.isArray(links)) data.links = links;
-  return data;
-}
-
-async function readJsonOrText(res) {
-  const ct = res.headers.get("content-type") || "";
-  if (ct.includes("application/json")) {
-    try { return { json: await res.json() }; } catch { return { text: "" }; }
+function buildRequest(provider, config, url, format, apiKey, maxCharacters) {
+  const endpoint = PROVIDER_MEDIA[provider]?.fetchConfig?.baseUrl;
+  const headers = { "content-type": "application/json" };
+  if (apiKey) {
+    if (provider === "exa") headers["x-api-key"] = apiKey;
+    else headers.authorization = `Bearer ${apiKey}`;
   }
-  return { text: await res.text() };
+  switch (provider) {
+    case "jina-reader":
+      headers["x-return-format"] = format;
+      return { endpoint, headers, body: { url } };
+    case "firecrawl":
+      return { endpoint, headers, body: { url, formats: [format] } };
+    case "tavily":
+      return { endpoint, headers, body: { urls: [url], extract_depth: "basic", format } };
+    case "exa": {
+      // /contents defaults to the page text. Request Markdown links explicitly
+      // for the Markdown representation; never treat lightweight tags as HTML.
+      const text = {};
+      if (format === "markdown") text.linkStyle = "full";
+      if (maxCharacters > 0) text.maxCharacters = Math.min(maxCharacters, 5_000_000);
+      return { endpoint, headers, body: { urls: [url], text: Object.keys(text).length ? text : true } };
+    }
+    case "ollama":
+      return { endpoint: config?.baseUrl ?? endpoint, headers, body: { url } };
+    default:
+      return null;
+  }
 }
 
-/**
- * Main handler.
- * @param {Object} params
- * @param {string} params.url
- * @param {string} [params.format]
- * @param {number} [params.maxCharacters]
- * @param {string} params.provider
- * @param {Object} [params.providerConfig]
- * @param {Object} [params.credentials]
- * @param {Function} [params.log]
- * @returns {Promise<{success:boolean, status?:number, error?:string, data?:object}>}
- */
+// Each extraction request contains exactly one URL. Neither a failed URL
+// inside a 200 nor a malformed success document is a reason to bill a second
+// account or to record success against the first one.
+function extractDocument(provider, format, body, contentType) {
+  if (provider === "jina-reader") {
+    if (!body || (contentType && !["text/plain", `text/${format}`].includes(contentType))) return null;
+    return { title: parseJinaTitle(body), text: body };
+  }
+  const data = JSON.parse(body);
+  const denial = classifyProviderAccess(provider, 200, data);
+  if (denial) return { denial };
+  if (data?.error != null || data?.success === false) return null;
+  switch (provider) {
+    case "firecrawl":
+      if (data?.success !== true) return null;
+      return { title: data.data?.metadata?.title, text: data.data?.[format] };
+    case "tavily":
+      if (data?.failed_results != null && !Array.isArray(data.failed_results)) return null;
+      if (data?.failed_results?.length) return { targetFailed: true };
+      if (!Array.isArray(data?.results) || data.results.length !== 1) return null;
+      return { text: data.results[0]?.raw_content };
+    case "exa":
+      if (data?.statuses != null) {
+        if (!Array.isArray(data.statuses) || data.statuses.length !== 1) return null;
+        if (data.statuses[0]?.status === "error") return { targetFailed: true };
+        if (data.statuses[0]?.status !== "success") return null;
+      }
+      if (!Array.isArray(data?.results) || data.results.length !== 1) return null;
+      return { title: data.results[0]?.title, text: data.results[0]?.text };
+    case "ollama":
+      return { title: data?.title, text: data?.content, links: data?.links };
+  }
+}
+
 export async function handleFetchCore({ url, format, maxCharacters, provider, providerConfig, credentials, log, signal, proxyOptions = null }) {
-  if (signal?.aborted) return { success: false, status: 499, error: "Client closed request", localFailure: true, errorScope: "request" };
-  if (!url || typeof url !== "string") {
-    return { success: false, status: 400, error: "url is required" };
-  }
-  if (!provider) {
-    return { success: false, status: 400, error: "provider is required" };
-  }
-
+  if (signal?.aborted) return terminal(499, "Client closed request");
+  if (!publicWebUrl(url)) return terminal(400, "A public HTTP(S) URL without credentials is required");
+  if (!provider) return terminal(400, "provider is required");
+  if (maxCharacters !== undefined && !Number.isSafeInteger(maxCharacters)) return terminal(400, "max_characters must be an integer");
   const formatError = getWebFetchFormatError(provider, format);
-  if (formatError) return { success: false, status: 400, error: formatError };
-
+  if (formatError) return terminal(400, formatError);
   const routingFailure = getFetchAccountTransportFailure(credentials, proxyOptions);
   if (routingFailure) return routingFailure;
 
-  const fmt = format || DEFAULT_WEB_FETCH_FORMAT;
+  const fmt = format ?? DEFAULT_WEB_FETCH_FORMAT;
   const timeoutMs = providerConfig?.timeoutMs || DEFAULT_TIMEOUT_MS;
-  const apiKey = credentials?.apiKey || credentials?.key || credentials?.token || "";
-  const costPerQuery = providerConfig?.costPerQuery ?? null;
+  const apiKey = credentials?.apiKey || credentials?.key || credentials?.token;
+  const wire = buildRequest(provider, providerConfig, url, fmt, apiKey, maxCharacters);
+  if (!wire) return terminal(400, "Unsupported web fetch provider");
   const startedAt = Date.now();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const requestSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-
   try {
-    const runners = { firecrawl: runFirecrawl, "jina-reader": runJina, tavily: runTavily, exa: runExa, ollama: runOllama };
-    const run = Object.hasOwn(runners, provider) ? runners[provider] : null;
-    if (!run) return { success: false, status: 400, error: `Unsupported provider: ${provider}` };
-    const result = await run({ url, fmt, signal: requestSignal, apiKey, maxCharacters,
-      costPerQuery, startedAt, baseUrl: providerConfig?.baseUrl });
-    requestSignal.throwIfAborted();
-    return result;
+    const response = await fetchPublic(wire.endpoint, {
+      method: "POST", headers: wire.headers, body: JSON.stringify(wire.body), signal: requestSignal,
+    }, { maxRedirects: 0 });
+    const upstreamMs = Date.now() - startedAt;
+    if (!response.ok) {
+      const diagnostics = await parseUpstreamError(response, { provider }, null, { signal: requestSignal });
+      if (signal?.aborted) return terminal(499, "Client closed request");
+      if (response.status < 400) return terminal(502, "Unexpected upstream response");
+      if (diagnostics.requestScoped || diagnostics.noReplay || [400, 403, 422].includes(response.status)) {
+        return { ...terminal(diagnostics.statusCode, "Web extraction request rejected"), diagnostics };
+      }
+      return { success: false, status: response.status, error: diagnostics.message };
+    }
+    const body = await readWebBody(response, requestSignal, timeoutMs);
+    const contentType = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+    const document = extractDocument(provider, fmt, body, contentType);
+    if (document?.denial) return { ...terminal(document.denial.status, document.denial.message), diagnostics: document.denial };
+    if (document?.targetFailed) return terminal(422, "The target page could not be extracted");
+    if (typeof document?.text !== "string") return terminal(502, "Invalid web extraction response");
+    const text = limitWebText(document.text, maxCharacters);
+    return {
+      success: true,
+      data: {
+        provider, url, title: typeof document.title === "string" ? document.title : null,
+        content: { format: fmt, text, length: text.length },
+        metadata: { author: null, published_at: null, language: null },
+        ...(Array.isArray(document.links) ? { links: document.links.filter(publicWebUrl) } : {}),
+        usage: { fetch_cost_usd: providerConfig?.costPerQuery ?? null },
+        metrics: { response_time_ms: Date.now() - startedAt, upstream_latency_ms: upstreamMs },
+      },
+    };
   } catch (err) {
-    if (signal?.aborted) return { success: false, status: 499, error: "Client closed request", localFailure: true, errorScope: "request" };
-    if (controller.signal.aborted) return { success: false, status: 504, error: err?.message || "Upstream timeout" };
-    if (typeof log === "function") log("fetch handler error:", err?.message || err);
-    else log?.error?.("FETCH", err?.message || "Internal fetch error");
-    return { success: false, status: 502, error: err?.message || "Internal fetch error" };
+    if (signal?.aborted) return terminal(499, "Client closed request");
+    if (controller.signal.aborted || err?.code === "media_body_timeout") return terminal(504, "Upstream timeout");
+    const error = err?.message?.startsWith("Blocked URL:") ? err.message : "Web extraction unavailable or invalid upstream response";
+    log?.error?.("FETCH", error);
+    return terminal(502, error);
   } finally {
     clearTimeout(timer);
   }
 }
-
-async function runFirecrawl({ url, fmt, signal, apiKey, maxCharacters, costPerQuery, startedAt }) {
-  const upstreamStart = Date.now();
-  const r = await tryFetch(firecrawlProvider.fetchConfig.baseUrl, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {})
-    },
-    body: JSON.stringify({ url, formats: [fmt] })
-  }, signal);
-
-  if (!r.ok) {
-    return { success: false, status: 502, error: r.error };
-  }
-  const upstreamMs = Date.now() - upstreamStart;
-  const { json } = await readJsonOrText(r.res);
-  if (!r.res.ok) {
-    return { success: false, status: r.res.status, error: typeof json?.error === "string" ? json.error : `Firecrawl error: ${r.res.status}` };
-  }
-  const d = json?.data;
-  if (json?.success !== true || !d || typeof d !== "object" || Array.isArray(d) || typeof d[fmt] !== "string") {
-    return { success: false, status: 502, error: typeof json?.error === "string" ? json.error : "Firecrawl returned an invalid scrape document" };
-  }
-  // A native HTML request must not be relabeled markdown, including when its
-  // legitimate content is empty and another returned format is nonempty.
-  const text = truncate(d[fmt], maxCharacters);
-  const title = typeof d.metadata?.title === "string" ? d.metadata.title : null;
-  return {
-    success: true,
-    data: buildData({
-      provider: "firecrawl", url, title, format: fmt, text,
-      costUsd: costPerQuery, responseMs: Date.now() - startedAt, upstreamMs
-    })
-  };
-}
-
-async function runJina({ url, fmt, signal, apiKey, maxCharacters, costPerQuery, startedAt }) {
-  const upstreamStart = Date.now();
-  const r = await tryFetch("https://r.jina.ai/", {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-return-format": fmt,
-      ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {})
-    },
-    body: JSON.stringify({ url })
-  }, signal);
-
-  if (!r.ok) {
-    return { success: false, status: 502, error: r.error };
-  }
-  const upstreamMs = Date.now() - upstreamStart;
-  const body = await r.res.text();
-  if (!r.res.ok) {
-    return { success: false, status: r.res.status, error: body?.slice(0, 500) || `Jina error: ${r.res.status}` };
-  }
-  const text = truncate(body, maxCharacters);
-  return {
-    success: true,
-    data: buildData({
-      provider: "jina-reader", url, title: parseJinaTitle(body), format: fmt, text,
-      costUsd: costPerQuery, responseMs: Date.now() - startedAt, upstreamMs
-    })
-  };
-}
-
-async function runTavily({ url, fmt, signal, apiKey, maxCharacters, costPerQuery, startedAt }) {
-  const upstreamStart = Date.now();
-  const r = await tryFetch("https://api.tavily.com/extract", {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {})
-    },
-    body: JSON.stringify({ urls: [url], extract_depth: "basic", format: fmt })
-  }, signal);
-
-  if (!r.ok) {
-    return { success: false, status: 502, error: r.error };
-  }
-  const upstreamMs = Date.now() - upstreamStart;
-  const { json } = await readJsonOrText(r.res);
-  if (!r.res.ok) {
-    return { success: false, status: r.res.status, error: json?.error || `Tavily error: ${r.res.status}` };
-  }
-  const first = json?.results?.[0] || {};
-  const text = truncate(first.raw_content || "", maxCharacters);
-  return {
-    success: true,
-    data: buildData({
-      provider: "tavily", url, title: null, format: fmt, text,
-      costUsd: costPerQuery, responseMs: Date.now() - startedAt, upstreamMs
-    })
-  };
-}
-
-async function runExa({ url, fmt, signal, apiKey, maxCharacters, costPerQuery, startedAt }) {
-  const upstreamStart = Date.now();
-  const r = await tryFetch("https://api.exa.ai/contents", {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      ...(apiKey ? { "x-api-key": apiKey } : {})
-    },
-    body: JSON.stringify({ ids: [url], text: true })
-  }, signal);
-
-  if (!r.ok) {
-    return { success: false, status: 502, error: r.error };
-  }
-  const upstreamMs = Date.now() - upstreamStart;
-  const { json } = await readJsonOrText(r.res);
-  if (!r.res.ok) {
-    return { success: false, status: r.res.status, error: json?.error || `Exa error: ${r.res.status}` };
-  }
-  const first = json?.results?.[0] || {};
-  const text = truncate(first.text || "", maxCharacters);
-  return {
-    success: true,
-    data: buildData({
-      provider: "exa", url, title: first.title || null, format: fmt, text,
-      costUsd: costPerQuery, responseMs: Date.now() - startedAt, upstreamMs
-    })
-  };
-}
-
-async function runOllama({
-  url,
-  fmt,
-  signal,
-  apiKey,
-  maxCharacters,
-  costPerQuery,
-  startedAt,
-  baseUrl,
-}) {
-  const upstreamStart = Date.now();
-  const r = await tryFetch(baseUrl, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {})
-    },
-    body: JSON.stringify({ url })
-  }, signal);
-
-  if (!r.ok) {
-    return { success: false, status: 502, error: r.error };
-  }
-  const upstreamMs = Date.now() - upstreamStart;
-  const { json, text: responseText } = await readJsonOrText(r.res);
-  if (!r.res.ok) {
-    const error = json?.error
-      || json?.message
-      || responseText?.slice(0, 500)
-      || `Ollama error: ${r.res.status}`;
-    return { success: false, status: r.res.status, error };
-  }
-  if (!json || typeof json.content !== "string") {
-    return { success: false, status: 502, error: "Ollama returned an empty or invalid web fetch response" };
-  }
-
-  const text = truncate(json.content, maxCharacters);
-  return {
-    success: true,
-    data: buildData({
-      provider: "ollama",
-      url,
-      title: json.title || null,
-      format: fmt,
-      text,
-      links: json.links,
-      costUsd: costPerQuery,
-      responseMs: Date.now() - startedAt,
-      upstreamMs
-    })
-  };
-}
-

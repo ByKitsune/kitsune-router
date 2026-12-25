@@ -1,3 +1,7 @@
+// https://developers.deepgram.com/docs/diarization — Nova batch only, not Whisper.
+const transcriptParams = ["language", "response_format", "multichannel"];
+const novaParams = [...transcriptParams, "diarize", "diarize_model"];
+
 export default {
   id: "deepgram",
   priority: 20,
@@ -23,11 +27,15 @@ export default {
     baseUrl: "https://api.deepgram.com/v1/listen",
   },
   models: [
-    { id: "nova-3", name: "Nova 3", params: ["language"], kind: "stt" },
-    { id: "nova-2", name: "Nova 2", params: ["language"], kind: "stt" },
-    { id: "whisper-large", name: "Whisper Large", params: ["language"], kind: "stt" },
-    { id: "nova", name: "Nova", kind: "stt" },
+    { id: "nova-3", name: "Nova 3", params: novaParams, kind: "stt" },
+    { id: "nova-2", name: "Nova 2", params: novaParams, kind: "stt" },
+    { id: "whisper-large", name: "Whisper Large", params: transcriptParams, kind: "stt" },
+    { id: "nova", name: "Nova", params: novaParams, kind: "stt" },
+    // Additional Aura voice IDs are listed by /v1/audio/voices.
+    { id: "aura-asteria-en", name: "Aura Asteria (English)", kind: "tts", params: ["response_format"] },
+    { id: "aura-2-thalia-en", name: "Aura 2 Thalia (English)", kind: "tts", params: ["response_format"] },
   ],
-  serviceKinds: ["stt"],
+  serviceKinds: ["stt", "tts"],
+  ttsConfig: { baseUrl: "https://api.deepgram.com/v1/speak", authType: "apikey", authHeader: "token", format: "deepgram" },
   sttConfig: { baseUrl: "https://api.deepgram.com/v1/listen", authType: "apikey", authHeader: "token", format: "deepgram" },
 };

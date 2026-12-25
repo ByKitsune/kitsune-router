@@ -67,6 +67,8 @@ describe("safe JSON parser fast path", () => {
     const object = { result: { items: [0, false, ""] }, metadata: { complete: true } };
     expect(convertToolResultToGemini(JSON.stringify(object))).toEqual({ response: object, parts: [] });
     const error = { error: { message: "original tool error" }, retry: false };
-    expect(convertToolResultToGemini(TOOL_ERROR_PREFIX + JSON.stringify(error))).toEqual({ response: error, parts: [] });
+    const text = TOOL_ERROR_PREFIX + JSON.stringify(error);
+    expect(convertToolResultToGemini(text, true)).toEqual({ response: error, parts: [] });
+    expect(convertToolResultToGemini(text)).toEqual({ response: { result: text }, parts: [] });
   });
 });

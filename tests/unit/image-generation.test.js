@@ -438,12 +438,13 @@ describe("handleImageGenerationCore", () => {
     expect(result.success).toBe(true);
 
     const fetchCall = global.fetch.mock.calls[0];
-    expect(fetchCall[1].headers).not.toHaveProperty("Content-Type");
-    expect(fetchCall[1].body).toBeInstanceOf(FormData);
-    expect(fetchCall[1].body.get("prompt")).toBe("A mountain lake");
-    expect(fetchCall[1].body.get("width")).toBe("1792");
-    expect(fetchCall[1].body.get("height")).toBe("1024");
-    expect(fetchCall[1].body.get("steps")).toBe("4");
+    const wire = new Response(fetchCall[1].body, { headers: fetchCall[1].headers });
+    expect(wire.headers.get("content-type")).toMatch(/^multipart\/form-data; boundary=/);
+    const form = await wire.formData();
+    expect(form.get("prompt")).toBe("A mountain lake");
+    expect(form.get("width")).toBe("1792");
+    expect(form.get("height")).toBe("1024");
+    expect(form.get("steps")).toBe("4");
   });
 
   it("resolves Cloudflare img2img and inpainting URL inputs before sending", async () => {

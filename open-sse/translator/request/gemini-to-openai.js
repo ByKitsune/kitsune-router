@@ -2,12 +2,13 @@ import { register } from "../index.js";
 import { FORMATS } from "../formats.js";
 import { adjustMaxTokens, requiresMaxCompletionTokens } from "../formats/maxTokens.js";
 import { normalizeMediaPart, normalizeGoogleInlineText } from "../concerns/multimodal.js";
-import { convertGeminiFunctionResponseContent, copyGeminiRequestControls, geminiSchemaToJSONSchema, collapseGeminiParts } from "../formats/gemini.js";
+import { convertGeminiFunctionResponseContent, copyGeminiRequestControls, geminiSchemaToJSONSchema, collapseGeminiParts, normalizeGoogleRequestAliases } from "../formats/gemini.js";
 import { ROLE, GEMINI_ROLE, OPENAI_BLOCK } from "../schema/index.js";
 import { geminiToolHistory } from "../concerns/geminiToolHistory.js";
 
 // Convert Gemini request to OpenAI format
 export function geminiToOpenAIRequest(model, body, stream) {
+  body = normalizeGoogleRequestAliases(body, FORMATS.OPENAI);
   const contentsPath = body.request ? "request.contents" : "contents";
   body = body.request || body;
   const result = {
@@ -96,7 +97,7 @@ function convertGeminiContent(content, toolIds, partsPath) {
   const reasoningChunks = [];
 
   for (const [partIndex, part] of nativeParts.entries()) {
-    if (part.text !== undefined) {
+    if (typeof part.text === "string" && part.text !== "") {
       if (part.thought === true) {
         if (role === ROLE.ASSISTANT && typeof part.text === "string") reasoningChunks.push(part.text);
       } else {
@@ -171,4 +172,5 @@ function extractGeminiText(content) {
 // Register
 register(FORMATS.GEMINI, FORMATS.OPENAI, geminiToOpenAIRequest, null);
 register(FORMATS.GEMINI_CLI, FORMATS.OPENAI, geminiToOpenAIRequest, null);
+register(FORMATS.VERTEX, FORMATS.OPENAI, geminiToOpenAIRequest, null);
 

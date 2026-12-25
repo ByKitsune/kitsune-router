@@ -1,5 +1,5 @@
 // Fal.ai — async submit + queue polling
-import { nowSec, parseMediaError, sizeToAspectRatio, assertImagePollingUrl, fetchImageProvider, POLL_INTERVAL_MS, POLL_TIMEOUT_MS } from "./_base.js";
+import { nowSec, parseMediaError, readImageProviderJson, sizeToAspectRatio, assertImagePollingUrl, fetchImageProvider, POLL_INTERVAL_MS, POLL_TIMEOUT_MS } from "./_base.js";
 import { PROVIDER_MEDIA } from "../../providers/index.js";
 import { createAccountTransport } from "../../utils/accountTransport.js";
 
@@ -19,7 +19,7 @@ export default {
     return req;
   },
   async parseResponse(response, { headers, clientSignal, observeUsage, transport = createAccountTransport(null, { signal: clientSignal }) }) {
-    const data = await response.json();
+    const data = await readImageProviderJson(response, clientSignal);
     observeUsage?.(data);
     const statusUrl = assertImagePollingUrl(data.status_url, "fal-ai");
     const responseUrl = assertImagePollingUrl(data.response_url, "fal-ai");
@@ -31,7 +31,7 @@ export default {
         const diagnostics = await parseMediaError(r, observeUsage, clientSignal);
         throw Object.assign(new Error(diagnostics.message || `Fal status ${r.status}`), { upstreamStatus: r.status });
       }
-      const s = await r.json();
+      const s = await readImageProviderJson(r, clientSignal);
       observeUsage?.(s);
       clientSignal?.throwIfAborted();
       if (s.status === "COMPLETED") {
@@ -40,7 +40,7 @@ export default {
           const diagnostics = await parseMediaError(fr, observeUsage, clientSignal);
           throw Object.assign(new Error(diagnostics.message || `Fal status ${fr.status}`), { upstreamStatus: fr.status });
         }
-        const result = await fr.json();
+        const result = await readImageProviderJson(fr, clientSignal);
         observeUsage?.(result);
         clientSignal?.throwIfAborted();
         return result;

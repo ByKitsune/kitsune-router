@@ -48,22 +48,27 @@ function mergeTopLevelSystem(body) {
 
 function stripMessageArtifacts(body) {
   if (!Array.isArray(body?.messages)) return;
-  for (const msg of body.messages) {
-    if (!msg || typeof msg !== "object") continue;
-    delete msg.cache_control;
-    if (!Array.isArray(msg.content)) continue;
-    msg.content = msg.content.map((part) => {
-      if (!part || typeof part !== "object") return part;
-      const { cache_control, signature, ...clean } = part;
-      return clean;
+  // System merging and reasoning cleanup below must never edit caller history
+  // (or the history used by a retry). Detach only the affected containers.
+  body.messages = body.messages.map(msg => {
+    if (!msg || typeof msg !== "object") return msg;
+    const parts = Array.isArray(msg.content);
+    const mergeSystem = body.system && msg.role === "system";
+    if (!parts && !mergeSystem && msg.cache_control === undefined && !hasEchoedReasoning(msg)) return msg;
+    const { cache_control, ...clean } = msg;
+    if (parts) clean.content = msg.content.map(part => {
+      if (!part || typeof part !== "object" || (part.cache_control === undefined && part.signature === undefined)) return part;
+      const { cache_control, signature, ...value } = part;
+      return value;
     });
-  }
+    return clean;
+  });
 }
 
 function stripToolArtifacts(body) {
-  if (!Array.isArray(body?.tools)) return;
+  if (!Array.isArray(body?.tools) || !body.tools.some(tool => tool?.cache_control !== undefined)) return;
   body.tools = body.tools.map((tool) => {
-    if (!tool || typeof tool !== "object") return tool;
+    if (tool?.cache_control === undefined) return tool;
     const { cache_control, ...clean } = tool;
     return clean;
   });
@@ -77,12 +82,13 @@ function stripToolArtifacts(body) {
 // about missing reasoning on the next turn. Threshold matches the
 // placeholder length with a safety margin.
 const REASONING_PLACEHOLDER_MAX_LEN = 8;
+const hasEchoedReasoning = msg => msg?.role === "assistant" && typeof msg.reasoning_content === "string"
+  && msg.reasoning_content.length > REASONING_PLACEHOLDER_MAX_LEN;
 
 export function stripReasoningContent(body) {
   if (!Array.isArray(body?.messages)) return;
   for (const msg of body.messages) {
-    if (msg && msg.role === "assistant" && typeof msg.reasoning_content === "string"
-        && msg.reasoning_content.length > REASONING_PLACEHOLDER_MAX_LEN) {
+    if (hasEchoedReasoning(msg)) {
       delete msg.reasoning_content;
     }
   }
@@ -117,9 +123,11 @@ export class KimchiExecutor extends DefaultExecutor {
   }
 
   transformRequest(model, body, stream, credentials) {
-    const transformed = super.transformRequest(model, body, stream, credentials);
-    if (!transformed || typeof transformed !== "object") return transformed;
+    const prepared = super.transformRequest(model, body, stream, credentials);
+    if (!prepared || typeof prepared !== "object") return prepared;
+    const transformed = prepared === body ? { ...prepared } : prepared;
 
+    stripMessageArtifacts(transformed);
     mergeTopLevelSystem(transformed);
     for (const key of TOP_LEVEL_OPENAI_GATEWAY_DROPS) {
       if (transformed[key] !== undefined) delete transformed[key];
@@ -132,7 +140,6 @@ export class KimchiExecutor extends DefaultExecutor {
       delete transformed.thinking;
     }
 
-    stripMessageArtifacts(transformed);
     stripToolArtifacts(transformed);
     stripReasoningContent(transformed);
     return transformed;

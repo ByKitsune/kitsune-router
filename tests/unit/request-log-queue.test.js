@@ -88,6 +88,27 @@ describe("bounded async request logs", () => {
     expect(detail.response).toEqual(before.response);
   });
 
+  it("associates only trusted request and phase metadata with the selected attempt", async () => {
+    const db = await import("@/lib/db/index.js");
+    adapter = await (await import("@/lib/db/driver.js")).getAdapter();
+    const { requestLogContext } = await import("open-sse/utils/requestLogContext.js");
+    const { recordRequestPhase } = await import("open-sse/utils/requestTiming.js");
+    vi.stubEnv("KITSUNE_ROUTER_REQUEST_TIMING", "1");
+    await Promise.all(["a", "b"].map((id, index) =>
+      requestLogContext.run({ requestId: `server-${id}`, attempt: index + 1, comboPath: ["root", "pool"] }, async () => {
+        recordRequestPhase("request_prepare", 0);
+        recordRequestPhase("upstream_headers", index + 20);
+        await db.saveRequestDetail({ id, requestId: "caller-canary", request: { headers: { authorization: "secret" } } });
+      })));
+    await db.flushRequestDetails();
+    const page = await db.getRequestDetails({ requestId: "server-b" });
+    expect(page.pagination.totalItems).toBe(1);
+    expect(page.details[0]).toMatchObject({ id: "b", requestId: "server-b", attempt: 2, comboPath: ["root", "pool"],
+      latency: { requestPrepareMs: 0, upstreamHeadersMs: 21 }, request: { redacted: true } });
+    expect(JSON.stringify(page)).not.toMatch(/caller-canary|secret/);
+    expect((await db.getRequestDetails({ requestId: "caller-canary" })).pagination.totalItems).toBe(0);
+  });
+
   it("bounds the detail buffer without fabricating usage rows", async () => {
     const db = await import("@/lib/db/index.js");
     adapter = await (await import("@/lib/db/driver.js")).getAdapter();

@@ -69,6 +69,42 @@ describe("CursorExecutor Composer thinking-field responses", () => {
     expect(events.at(-1).usage).toEqual({ prompt_tokens: 13, completion_tokens: 1, total_tokens: 14, estimated: true });
   });
 
+  it.each(["transformProtobufToJSON", "transformProtobufToSSE"])("rejects a late terminal failure in %s instead of finalizing a prefix", async method => {
+    const executor = new CursorExecutor();
+    const failure = Buffer.from(wrapConnectRPCFrame(Buffer.from('{"error":{"code":"unavailable","message":"routing interrupted"}}')));
+    failure[0] = 2;
+    const response = executor[method](Buffer.concat([cursorResponseFrame({ text: "unfinished" }), failure]), "composer-2.5", {});
+    expect(response.status).toBe(503);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    const payload = await response.json();
+    expect(payload.error.code).toBe("unavailable");
+    expect(payload.choices).toBeUndefined();
+  });
+
+  it("retains tool declaration order and emits each fragmented identity only once", async () => {
+    const call = (id, name, part, last) => {
+      const payload = Buffer.concat([
+        encodeField(3, LEN, id), encodeField(9, LEN, name), encodeField(10, LEN, part), encodeField(11, 0, last ? 1 : 0),
+      ]);
+      return Buffer.from(wrapConnectRPCFrame(encodeField(1, LEN, payload)));
+    };
+    const buffer = Buffer.concat([
+      call("first", "lookup", '{"q":', false), call("second", "read", "{}", true), call("first", "", '"a"}', true),
+    ]);
+    const executor = new CursorExecutor();
+    const response = executor.transformProtobufToSSE(buffer, "composer-2.5", {});
+    const events = parseSSE(await response.text());
+    const calls = events.flatMap(item => item.choices[0].delta.tool_calls || []);
+    expect(calls.map(item => [item.index, item.id, item.function.name, item.function.arguments])).toEqual([
+      [0, "first", "lookup", '{"q":"a"}'], [1, "second", "read", "{}"],
+    ]);
+    const json = await executor.transformProtobufToJSON(buffer, "composer-2.5", {}).json();
+    expect(json.choices[0].message.tool_calls).toEqual(calls.map(({ index, ...item }) => item));
+    const partial = executor.transformProtobufToSSE(call("incomplete", "lookup", '{"q":', false), "composer-2.5", {});
+    expect(partial.status).toBe(502);
+    expect((await partial.json()).error.code).toBe("protocol_error");
+  });
+
   it("does not treat thinking as visible output for non-Composer models", async () => {
     const executor = new CursorExecutor();
     const buffer = cursorResponseFrame({
@@ -80,7 +116,9 @@ describe("CursorExecutor Composer thinking-field responses", () => {
     });
     const payload = await response.json();
 
-    expect(payload.choices[0].message.content).toBeNull();
+    expect(response.status).toBe(502);
+    expect(payload.error.code).toBe("empty_response");
+    expect(payload.choices).toBeUndefined();
     expect(JSON.stringify(payload)).not.toContain("SHOULD_NOT_APPEAR");
   });
 });

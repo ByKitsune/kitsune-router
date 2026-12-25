@@ -1,39 +1,14 @@
-import { decodeImageBase64, readImageProviderJson, readImageUrl, reportedImageUsage } from "./_base.js";
+import { decodeImageBase64, readImageProviderJson, reportedImageUsage } from "./_base.js";
+import { imageReferences, nativeEditBody } from "./references.js";
+import { imageFailureStatus } from "./lifecycle.js";
 import { CODEX_IMAGES_BASE_URL, CODEX_IMAGE_DEFAULT_MODEL, CODEX_IMAGE_NATIVE_MODEL, CODEX_IMAGE_LEGACY_MODEL,
   CODEX_IMAGE_MAX_COUNT, CODEX_IMAGE_MAX_REFERENCES, CODEX_IMAGE_FORMATS, CODEX_IMAGE_QUALITIES, CODEX_IMAGE_BACKGROUNDS } from "../../config/codexImage.js";
 import { parseUpstreamErrorBody } from "../../utils/error.js";
-import { MAX_IMAGE_BYTES } from "../../config/mediaConfig.js";
 import { sanitizeClientError } from "../../utils/clientErrors.js";
+import { ACCESS_DECISION, classifyProviderAccess } from "../../services/providerAccess.js";
 
-function references(body = {}) {
-  if (body.reference_images != null) throw new Error("Use image or images for reference images");
-  const images = body.images ?? [];
-  if (!Array.isArray(images)) throw new Error("images must be an array");
-  const image = body.image;
-  const additional = image == null ? [] : Array.isArray(image) ? image : [image];
-  if (Array.isArray(image) && !additional.length) throw new Error("Invalid reference image");
-  if (images.length + additional.length > CODEX_IMAGE_MAX_REFERENCES) throw new Error("Too many reference images");
-  return [...images, ...additional].map(value => {
-    if (value && typeof value === "object" && typeof value.file_id === "string" && value.file_id) return { file_id: value.file_id };
-    const url = typeof value === "string" ? value : value?.image_url;
-    if (typeof url !== "string" || !url.trim()) throw new Error("Invalid reference image");
-    return { image_url: url };
-  });
-}
-
-function resolveInlineReference(url) {
-  const header = /^data:(image\/[a-z0-9.+-]+);base64,/i.exec(url);
-  const base64 = header ? url.slice(header[0].length) : url;
-  const raster = decodeImageBase64(base64, MAX_IMAGE_BYTES);
-  const declared = header?.[1]?.toLowerCase();
-  if (!raster || (declared && declared !== raster.mimeType && !(declared === "image/jpg" && raster.mimeType === "image/jpeg"))) {
-    throw new Error("Invalid inline reference image");
-  }
-  return { image_url: `data:${raster.mimeType};base64,${base64}` };
-}
-
-export function codexImagesUrl(body) {
-  return `${CODEX_IMAGES_BASE_URL}/${references(body).length ? "edits" : "generations"}`;
+export function codexImagesUrl(body = {}) {
+  return `${CODEX_IMAGES_BASE_URL}/${imageReferences(body, CODEX_IMAGE_MAX_REFERENCES).length ? "edits" : "generations"}`;
 }
 
 export function buildCodexImageBody(model, body, { clientSignal, transport } = {}) {
@@ -55,15 +30,7 @@ export function buildCodexImageBody(model, body, { clientSignal, transport } = {
     if (typeof body.size !== "string" || !/^(?:auto|[1-9]\d{1,4}x[1-9]\d{1,4})$/.test(body.size)) throw new Error("Invalid image size");
     request.size = body.size;
   }
-  const images = references(body).map(image => image.file_id || /^https?:\/\//i.test(image.image_url)
-    ? image : resolveInlineReference(image.image_url));
-  const finish = refs => refs.length ? { ...request, images: refs } : request;
-  if (!images.some(image => /^https?:\/\//i.test(image.image_url || ""))) return finish(images);
-  return Promise.all(images.map(async image => {
-    if (!/^https?:\/\//i.test(image.image_url || "")) return image;
-    const fetched = await readImageUrl(image.image_url, clientSignal, transport);
-    return { image_url: `data:${fetched.mimeType};base64,${fetched.base64}` };
-  })).then(finish);
+  return nativeEditBody(request, body, { clientSignal, transport }, CODEX_IMAGE_MAX_REFERENCES);
 }
 
 async function readNative(response, options) {
@@ -71,16 +38,21 @@ async function readNative(response, options) {
   options.observeUsage?.(value);
   const usage = reportedImageUsage(value);
   try {
+    const denied = classifyProviderAccess("codex", 200, value);
+    if (denied) {
+      if (options.streamToClient && denied[ACCESS_DECISION] && !options.clientSignal?.aborted) await options.onAccessDenied?.(denied[ACCESS_DECISION]);
+      throw Object.assign(new Error(denied.message), denied);
+    }
     if (value.error) {
-      const diagnostic = parseUpstreamErrorBody(response, JSON.stringify(value));
+      const diagnostic = parseUpstreamErrorBody(response, JSON.stringify({ error: value.error }));
       throw Object.assign(new Error(diagnostic.message || "Codex image generation failed"), { ...diagnostic, upstreamStatus: 502 });
     }
-    if (!Number.isSafeInteger(value.created) || value.created < 0 || !Array.isArray(value.data) || !value.data.length ||
+    if (value.success === false || !Number.isSafeInteger(value.created) || value.created < 0 || !Array.isArray(value.data) || !value.data.length ||
       value.data.some(image => !image || !decodeImageBase64(image.b64_json))) {
-      throw new Error("Codex Images API did not return a completed image");
+      throw Object.assign(new Error("Codex Images API did not return a completed image"), { code: "image_not_returned" });
     }
   } catch (error) {
-    if (usage && !options.deferUsage) await options.onUsage?.(usage, { status: options.clientSignal?.aborted ? "aborted" : "error" });
+    if (usage && !options.deferUsage) await options.onUsage?.(usage, { status: imageFailureStatus(options.clientSignal) });
     throw error;
   }
   if (usage && !options.deferUsage) await options.onUsage?.(usage);
@@ -107,8 +79,10 @@ export async function parseNativeCodexImage(response, options) {
         if (cancelled) return;
         if (signal.aborted) destination.error(signal.reason);
         else {
-          const safe = sanitizeClientError(error, { status: 502, providerIds: ["codex"] });
-          destination.enqueue(encoder.encode(`event: error\ndata: ${JSON.stringify({ message: safe.message, ...(error.code ? { code: safe.code } : {}) })}\n\n`));
+          const { message, code } = error?.name === "TimeoutError"
+            ? { message: "Image provider response timed out", code: "upstream_timeout" }
+            : sanitizeClientError(error, { status: 502, providerIds: ["codex"] });
+          destination.enqueue(encoder.encode(`event: error\ndata: ${JSON.stringify({ message, code })}\n\n`));
           destination.close();
         }
       }

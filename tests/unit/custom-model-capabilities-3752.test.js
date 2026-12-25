@@ -165,6 +165,45 @@ describe("Custom Model Capabilities & Upsert (#3752)", () => {
     expect(await getDeclaredModelCaps(b, id)).toEqual(second);
   });
 
+  it("imports selected models atomically without replacing edits, then clears just the requested overrides", async () => {
+    const { createProviderNode } = await import("@/lib/db/repos/nodesRepo.js");
+    const { createProviderConnection, updateProviderConnection } = await import("@/lib/db/repos/connectionsRepo.js");
+    const { GET, DELETE } = await import("@/app/api/models/custom/route.js");
+    const { getDeclaredModelCaps } = await import("../../open-sse/providers/declaredCaps.js");
+    const providerAlias = "openai-compatible-chat-catalog";
+    const id = "vendor/shared";
+    await createProviderNode({
+      id: providerAlias, prefix: "local", name: "Catalog", type: "openai-compatible", apiType: "chat", baseUrl: "https://fixture.invalid/v1",
+    });
+    const connection = await createProviderConnection({ provider: providerAlias, name: "Fixture", authType: "apikey" });
+    const { importRevision } = await (await GET()).json();
+    const submit = fields => postCustomModel({ json: async () => ({ providerAlias, importRevision, ...fields }) });
+    const entries = [
+      { id, type: "llm", caps: { audioInput: true, reasoning: true, contextWindow: 1050000, maxInput: 900000, other: "discard" } },
+      { id, type: "embedding", caps: { maxInput: 8192 } },
+    ];
+    const batch = { connectionId: connection.id, models: entries };
+    expect((await submit({ ...batch, models: [...entries, { id: "unsupported", type: "stt" }] })).status).toBe(400);
+    expect(await getCustomModels()).toEqual([]);
+    expect((await submit({ ...batch, connectionId: "unrelated" })).status).toBe(409);
+    expect(await (await submit(batch)).json()).toEqual({ success: true, added: 2 });
+    expect(await getDeclaredModelCaps(providerAlias, id)).toEqual({ audioInput: true, reasoning: true, contextWindow: 1050000, maxInput: 900000 });
+    await submit({ id, name: "My voice", caps: { audioInput: false, unlisted: true, maxOutput: 20000 } });
+    expect(await (await submit(batch)).json()).toEqual({ success: true, added: 0 });
+    expect((await getDeclaredModelCaps(providerAlias, id)).audioInput).toBe(false);
+    await submit({ id, caps: { audioInput: null, contextWindow: null, unlisted: false, maxInput: 880000 } });
+    expect(await getDeclaredModelCaps(providerAlias, id)).toEqual({ reasoning: true, maxInput: 880000, maxOutput: 20000 });
+    const saved = await getCustomModels();
+    expect(saved.find(model => model.type === "llm").name).toBe("My voice");
+    expect(saved.find(model => model.type === "embedding").caps).toEqual({ maxInput: 8192 });
+    await updateProviderConnection(connection.id, { isActive: false });
+    expect((await submit({ ...batch, models: [{ id: "after-disable" }] })).status).toBe(409);
+    expect((await submit({ id, importRevision: "stale", caps: { vision: true } })).status).toBe(409);
+    const params = new URLSearchParams({ providerAlias, id, type: "embedding", importRevision: "stale" });
+    expect((await DELETE(new Request(`http://localhost/api/models/custom?${params}`))).status).toBe(409);
+    expect(await getCustomModels()).toEqual(saved);
+  });
+
   it("rejects explicitly disabled input audio before contacting a compatible Chat endpoint (#6244)", async () => {
     const { handleChatCore } = await import("../../open-sse/handlers/chatCore.js");
     const { getExecutor } = await import("../../open-sse/executors/index.js");

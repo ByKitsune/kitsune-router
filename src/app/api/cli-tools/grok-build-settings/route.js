@@ -1,163 +1,130 @@
-"use server";
-
 import { NextResponse } from "next/server";
-import { exec } from "child_process";
-import { promisify } from "util";
-import fs from "fs/promises";
-import path from "path";
-import os from "os";
+import fs from "node:fs/promises";
+import path from "node:path";
+import os from "node:os";
 import { getCapabilitiesForModel } from "open-sse/providers/capabilities.js";
+import { normalizeProviderNodeBaseUrl, normalizeV1BaseUrl, PROVIDER_NODE_URL_ERROR } from "open-sse/utils/providerNodeUrl.js";
 import {
-  applyGrokBuildConfig,
-  GROK_SUBAGENT_TYPES,
-  parseGrokBuildConfig,
-  resetGrokBuildConfig,
-} from "@/lib/grokBuildConfig";
+  CliConfigError, configError, hasCliBinary, isRecord, readConfigFile,
+  readSettingsRequest, serializeConfig, writeConfigFiles,
+} from "@/lib/cliTools/configFiles.js";
+import { defaultGatewayKey, selectedKey, usableKey } from "@/lib/cliTools/gatewayKey.js";
+import {
+  applyGrokBuildConfig, getGrokSubagentSlot, GROK_MAIN_MODEL_SLOT, GROK_SUBAGENT_TYPES,
+  parseGrokBuildConfig, readGrokBuildToml, resetGrokBuildConfig,
+} from "@/lib/grokBuildConfig.js";
 
-const execAsync = promisify(exec);
+const getConfigPath = () => path.join(os.homedir(), ".grok", "config.toml");
 
-const getGrokDir = () => path.join(os.homedir(), ".grok");
-const getGrokConfigPath = () => path.join(getGrokDir(), "config.toml");
-const getGrokBinPath = () => path.join(getGrokDir(), "bin", "grok");
-
-const checkGrokInstalled = async () => {
+async function hasLocalBinary() {
+  if (hasCliBinary("grok")) return true;
   try {
-    const isWindows = os.platform() === "win32";
-    await execAsync(isWindows ? "where grok" : "which grok", { windowsHide: true });
-    return true;
-  } catch {
-    for (const candidate of [getGrokBinPath(), getGrokConfigPath()]) {
-      try {
-        await fs.access(candidate);
-        return true;
-      } catch { /* try next */ }
-    }
-    return false;
-  }
-};
-
-const readConfigToml = async () => {
-  try {
-    return await fs.readFile(getGrokConfigPath(), "utf-8");
+    const bin = path.join(os.homedir(), ".grok", "bin", process.platform === "win32" ? "grok.exe" : "grok");
+    return (await fs.stat(bin)).isFile();
   } catch (error) {
-    if (error.code === "ENOENT") return "";
+    if (error.code === "ENOENT") return false;
     throw error;
   }
-};
+}
 
-const normalizeContextWindow = (value, model) => {
-  const explicit = Number(value);
-  if (Number.isFinite(explicit) && explicit > 0) return Math.floor(explicit);
+function modelName(value) {
+  if (typeof value !== "string" || /[\p{Cc}\p{Cs}\p{Zl}\p{Zp}]/u.test(value)) {
+    throw new CliConfigError("Select a valid Grok Build model.", 400);
+  }
+  return value.trim();
+}
+
+function contextFor(value, model, saved) {
+  if (value != null) {
+    if (!Number.isSafeInteger(value) || value <= 0) throw new CliConfigError("Invalid context window.", 400);
+    return value;
+  }
+  if (saved?.model === model && saved.context_window) return saved.context_window;
   const slash = model.indexOf("/");
   const provider = slash > 0 ? model.slice(0, slash) : null;
   const modelId = slash > 0 ? model.slice(slash + 1) : model;
   return getCapabilitiesForModel(provider, modelId).contextWindow;
-};
+}
 
-const normalizeSubagentModels = (value) => {
-  if (value === undefined) return undefined; // backwards-compatible callers leave current overrides untouched
-  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
-  const result = {};
-  for (const type of GROK_SUBAGENT_TYPES) {
-    const entry = value[type];
-    const model = typeof entry === "string" ? entry.trim() : entry?.model?.trim();
-    if (!model) continue; // blank means inherit the main model
-    result[type] = {
-      model,
-      contextWindow: normalizeContextWindow(entry?.contextWindow, model),
-    };
-  }
-  return result;
-};
+function savedKey(slot, endpoint) {
+  return normalizeProviderNodeBaseUrl(slot?.base_url) === endpoint && usableKey(slot.api_key) ? slot.api_key.trim() : null;
+}
 
-const hasKitsuneRouterConfig = (settings) => Boolean(settings?.model?.base_url);
+function visibleModel(slot) {
+  if (!slot) return null;
+  return { base_url: normalizeProviderNodeBaseUrl(slot.base_url), model: slot.model, context_window: slot.context_window };
+}
 
 export async function GET() {
   try {
-    const installed = await checkGrokInstalled();
-    if (!installed) {
-      return NextResponse.json({
-        installed: false,
-        settings: null,
-        message: "Grok Build is not installed",
-      });
-    }
-
-    const settings = parseGrokBuildConfig(await readConfigToml());
+    const configPath = getConfigPath();
+    const { content } = await readConfigFile(configPath);
+    const installed = content !== null || await hasLocalBinary();
+    const { model, subagentModels } = parseGrokBuildConfig(content);
+    const settings = { model: visibleModel(model), subagentModels: {} };
+    for (const type of GROK_SUBAGENT_TYPES) settings.subagentModels[type] = visibleModel(subagentModels[type]);
+    const configured = Boolean(settings.model?.base_url && usableKey(model.api_key));
     return NextResponse.json({
-      installed: true,
-      settings,
-      hasKitsuneRouter: hasKitsuneRouterConfig(settings),
-      configPath: getGrokConfigPath(),
-    });
+      installed, settings: installed ? settings : null, configPath,
+      hasKitsuneRouter: configured, hasSavedCredential: configured, canReset: Boolean(model?.base_url),
+    }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
-    console.log("Error checking grok-build settings:", error);
-    return NextResponse.json({ error: "Failed to check grok-build settings" }, { status: 500 });
+    return configError(error, "Failed to check Grok Build settings");
   }
 }
 
 export async function POST(request) {
   try {
-    const { baseUrl, apiKey, model, contextWindow, subagentModels } = await request.json();
-    const selectedModel = typeof model === "string" ? model.trim() : "";
-    if (!baseUrl || !selectedModel) {
-      return NextResponse.json({ error: "baseUrl and model are required" }, { status: 400 });
+    const { baseUrl, apiKey, model, contextWindow, subagentModels } = await readSettingsRequest(request);
+    const endpoint = normalizeV1BaseUrl(baseUrl);
+    if (!endpoint) throw new CliConfigError(PROVIDER_NODE_URL_ERROR, 400);
+    const selectedModel = modelName(model);
+    if (!selectedModel) throw new CliConfigError("Select a Grok Build model.", 400);
+    if (subagentModels !== undefined && (!isRecord(subagentModels)
+        || Object.keys(subagentModels).some(type => !GROK_SUBAGENT_TYPES.includes(type)))) {
+      throw new CliConfigError("Invalid Grok Build subagent models.", 400);
     }
-
-    await fs.mkdir(getGrokDir(), { recursive: true });
-    const normalizedBaseUrl = baseUrl.endsWith("/v1") ? baseUrl : `${baseUrl}/v1`;
-    let keyToUse = apiKey;
-    if (!keyToUse || keyToUse === "sk_kitsunerouter" || keyToUse === "sk_9router") {
-      try {
-        const { getApiKeys } = await import("@/lib/db/repos/apiKeysRepo.js");
-        const keys = await getApiKeys();
-        const active = keys?.filter(k => k.isActive);
-        keyToUse = active?.length > 0 ? active[0].key : (keyToUse || "sk_kitsunerouter");
-      } catch {
-        keyToUse = keyToUse || "sk_kitsunerouter";
+    const explicitKey = selectedKey(apiKey);
+    const configPath = getConfigPath();
+    await serializeConfig(configPath, async () => {
+      const snapshot = await readConfigFile(configPath);
+      const text = snapshot.content ?? "";
+      const config = readGrokBuildToml(text);
+      const main = config.model?.[GROK_MAIN_MODEL_SLOT];
+      const selections = subagentModels === undefined ? undefined : {};
+      for (const [type, entry] of Object.entries(subagentModels ?? {})) {
+        const name = modelName(typeof entry === "string" ? entry : entry?.model);
+        if (!name) continue;
+        const saved = config.model?.[getGrokSubagentSlot(type)];
+        selections[type] = {
+          model: name, contextWindow: contextFor(entry.contextWindow, name, saved),
+          apiKey: explicitKey || savedKey(saved, endpoint),
+        };
       }
-    }
-    const toml = applyGrokBuildConfig(await readConfigToml(), {
-      baseUrl: normalizedBaseUrl,
-      apiKey: keyToUse,
-      model: selectedModel,
-      contextWindow: normalizeContextWindow(contextWindow, selectedModel),
-      subagentModels: normalizeSubagentModels(subagentModels),
+      const next = applyGrokBuildConfig(text, {
+        baseUrl: endpoint, model: selectedModel, contextWindow: contextFor(contextWindow, selectedModel, main),
+        apiKey: explicitKey || savedKey(main, endpoint) || await defaultGatewayKey(endpoint),
+        subagentModels: selections,
+      }, config);
+      await writeConfigFiles([[snapshot, next]]);
     });
-    await fs.writeFile(getGrokConfigPath(), toml);
-
-    return NextResponse.json({
-      success: true,
-      message: "Grok Build settings applied successfully!",
-      configPath: getGrokConfigPath(),
-      modelSlot: "kitsunerouter",
-    });
+    return NextResponse.json({ success: true, configPath, modelSlot: GROK_MAIN_MODEL_SLOT });
   } catch (error) {
-    console.log("Error updating grok-build settings:", error);
-    return NextResponse.json({ error: "Failed to update grok-build settings" }, { status: 500 });
+    return configError(error, "Failed to update Grok Build settings");
   }
 }
 
 export async function DELETE() {
   try {
-    const configPath = getGrokConfigPath();
-    let toml;
-    try {
-      toml = await fs.readFile(configPath, "utf-8");
-    } catch (error) {
-      if (error.code === "ENOENT") {
-        return NextResponse.json({ success: true, message: "No config file to reset" });
-      }
-      throw error;
-    }
-
-    await fs.writeFile(configPath, resetGrokBuildConfig(toml));
-    return NextResponse.json({
-      success: true,
-      message: "kitsunerouter model slots removed from Grok Build",
+    const configPath = getConfigPath();
+    await serializeConfig(configPath, async () => {
+      const snapshot = await readConfigFile(configPath);
+      if (snapshot.content === null) return;
+      const next = resetGrokBuildConfig(snapshot.content);
+      if (next !== snapshot.content) await writeConfigFiles([[snapshot, next]]);
     });
+    return NextResponse.json({ success: true, message: "Kitsune Router model slots removed from Grok Build" });
   } catch (error) {
-    console.log("Error resetting grok-build settings:", error);
-    return NextResponse.json({ error: "Failed to reset grok-build settings" }, { status: 500 });
+    return configError(error, "Failed to reset Grok Build settings");
   }
 }

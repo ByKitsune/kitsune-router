@@ -86,11 +86,11 @@ describe("GitHub Haiku 5.5 thinking", () => {
   });
 
   it("avoids Copilot's rejected forced choice on dotted Opus 5.5 without changing other routes", async () => {
-    const result = await dispatch("claude-opus-5.5", {
+    await expect(dispatch("claude-opus-5.5", {
       tool_choice: "required",
       tools: [{ type: "function", function: { name: "offline_tool", parameters: { type: "object", properties: {} } } }],
-    });
-    expect(result.transformedBody.tool_choice).toEqual({ type: "auto" });
+    })).rejects.toMatchObject({ code: "unsupported_parameter", param: "tool_choice" });
+    expect(io.fetch).not.toHaveBeenCalled();
     expect(getCapabilitiesForModel("github", "claude-opus-5.5").forcedToolChoice).toBe(false);
     expect(getCapabilitiesForModel("cline", "claude-opus-5.5").forcedToolChoice).not.toBe(false);
   });

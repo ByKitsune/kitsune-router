@@ -1,9 +1,10 @@
 import { formatWithOptions, stripVTControlCharacters } from "node:util";
 import { LOG_FORMAT_LIMITS } from "../config/logging.js";
+import { redactCredentialSecrets } from "./credentialRedaction.js";
 
 const REDACTED = "[REDACTED]";
 const TRUNCATED = "[truncated]";
-const SENSITIVE_KEY = /authorization|authentication|api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|relay[-_]?(?:grant|token)|provider[-_]?seed|cookie|password|passwd|credential|signature|(?:^|[-_])(?:token|secret|session|auth)(?:$|[-_])/i;
+const SENSITIVE_KEY = /authorization|authentication|api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|relay[-_]?(?:grant|token)|provider[-_]?seed|cookie|password|passwd|credential|signature|(?:^|[-_])(?:token|secret|session|auth|plt|jwt|private[-_]?key|access[-_]?key)(?:$|[-_])/i;
 const PAYLOAD_KEY = /^(?:prompt|messages|contents|(?:request|response|raw)[-_]?body|body)$/i;
 const CREDENTIAL_ASSIGNMENT = /((?<![a-zA-Z0-9_-])(?:["']?)(?:authorization|proxy-authorization|token|secret|(?:x-kitsune-router-)?relay[-_]?(?:token|grant)|provider[-_]?seed|x-goog-api-key|api[-_ ]?key|x-api-key|access[-_]?token|refresh[-_]?token|client[-_]?secret|password|passwd|credential|cookie|set-cookie|signature)(?:["']?)\s*[:=]\s*)(?:(?:Bearer|Basic)\s+)?(?:\[REDACTED\]|"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;&)\]}]+)/gi;
 
@@ -12,9 +13,11 @@ export function isSensitiveLogKey(key) {
 }
 
 export function truncateLogText(text, maxBytes = LOG_FORMAT_LIMITS.maxBytes) {
-  if (text.length <= Math.floor(maxBytes / 3) || Buffer.byteLength(text) <= maxBytes) return text;
-  const bytes = Buffer.from(text);
-  let end = Math.max(0, maxBytes - Buffer.byteLength(TRUNCATED));
+  if (text.length <= Math.floor(maxBytes / 3) || (text.length <= maxBytes && Buffer.byteLength(text) <= maxBytes)) return text;
+  if (maxBytes <= TRUNCATED.length) return TRUNCATED.slice(0, Math.max(0, maxBytes));
+  // A pasted payload must not allocate a second full-size byte buffer.
+  const bytes = Buffer.from(text.slice(0, maxBytes));
+  let end = maxBytes - TRUNCATED.length;
   // Do not split a UTF-8 code point or grow the budget via a replacement char.
   while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
   return bytes.subarray(0, end).toString("utf8") + TRUNCATED;
@@ -38,7 +41,7 @@ function redactText(input) {
   text = text.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, `$1 ${REDACTED}`);
   // Cookie headers can carry multiple independent secrets on one line.
   text = text.replace(/(\b(?:set-cookie|cookie)\s*:\s*)[^\r\n]*/gi, `$1${REDACTED}`);
-  text = text.replace(CREDENTIAL_ASSIGNMENT, `$1${REDACTED}`);
+  text = redactCredentialSecrets(text.replace(CREDENTIAL_ASSIGNMENT, `$1${REDACTED}`));
   text = text.replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, character => {
     if (character === "\n") return "\\n";
     if (character === "\r") return "\\r";

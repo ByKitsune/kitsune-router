@@ -9,6 +9,9 @@ import { Card, Badge, Button, AddCustomEmbeddingModal, NoAuthProxyCard, Provider
 import ProviderIcon from "@/shared/components/ProviderIcon";
 import { ProviderLoadingState } from "../../../providers/components/ProviderWorkspace";
 import { MEDIA_PROVIDER_KINDS, AI_PROVIDERS, isCustomEmbeddingProvider } from "@/shared/constants/providers";
+import { TTS_PROVIDER_CONFIG } from "@/shared/constants/ttsProviders";
+import { useMediaModelCatalog } from "@/shared/hooks/useMediaModelCatalog";
+import { providerModelPrefix } from "@/shared/utils/providerCustomModels";
 import ConnectionsCard from "@/app/(dashboard)/dashboard/providers/components/ConnectionsCard";
 import ModelsCard from "@/app/(dashboard)/dashboard/providers/components/ModelsCard";
 import { KIND_EXAMPLE_CONFIG } from "./components/exampleShared";
@@ -20,6 +23,10 @@ import { SttExampleCard } from "./components/SttExampleCard";
 // MediaProviderDetailPage
 function MediaProviderDetailPage() {
   const { kind, id } = useParams();
+  return <MediaProviderDetail key={`${kind}/${id}`} kind={kind} id={id} />;
+}
+
+function MediaProviderDetail({ kind, id }) {
   const router = useRouter();
   const kindConfig = MEDIA_PROVIDER_KINDS.find((k) => k.id === kind);
   const isCustom = isCustomEmbeddingProvider(id) && kind === "embedding";
@@ -37,6 +44,10 @@ function MediaProviderDetailPage() {
   const [customNode, setCustomNode] = useState(null);
   const [customLoading, setCustomLoading] = useState(isCustom);
   const [showEditModal, setShowEditModal] = useState(false);
+  const [displayAlias, setDisplayAlias] = useState(null);
+  const hasModels = kind !== "webSearch" && kind !== "webFetch"
+    && (kind !== "tts" || TTS_PROVIDER_CONFIG[id]?.hasModelSelector === true);
+  const catalog = useMediaModelCatalog(id, kind, displayAlias || undefined, !!kindConfig && hasModels && (!isCustom || !!customNode));
 
   // Fetch custom node info from API for custom embedding nodes
   useEffect(() => {
@@ -46,7 +57,9 @@ function MediaProviderDetailPage() {
       .then((r) => r.json())
       .then((d) => {
         if (cancelled) return;
-        setCustomNode((d.nodes || []).find((n) => n.id === id) || null);
+        const node = (d.nodes || []).find((n) => n.id === id) || null;
+        setCustomNode(node);
+        if (node) setDisplayAlias(providerModelPrefix(id, node.prefix, d.nodes));
         setCustomLoading(false);
       })
       .catch(() => { if (!cancelled) setCustomLoading(false); });
@@ -134,7 +147,7 @@ function MediaProviderDetailPage() {
 
       <nav className="provider-section-nav" aria-label="Provider library">
         <a href="#provider-connections">Connections</a>
-        {kind !== "tts" && kind !== "webSearch" && kind !== "webFetch" && <a href="#provider-models">Models</a>}
+        {hasModels && <a href="#provider-models">Models</a>}
         <a href="#provider-reference">Test Example</a>
       </nav>
 
@@ -174,14 +187,14 @@ function MediaProviderDetailPage() {
 
       </section>
 
-      {/* Models - hidden for tts/webSearch/webFetch (provider IS the model); custom uses prefix as alias */}
-      {kind !== "tts" && kind !== "webSearch" && kind !== "webFetch" && (
+      {hasModels && (
         <section id="provider-models" className="provider-detail-section">
-        <ModelsCard
-          providerId={id}
-          kindFilter={kind}
-          providerAliasOverride={isCustom ? customNode?.prefix : undefined}
-        />
+          {!catalog ? <p role="status" className="text-sm text-text-muted">Fetching...</p> : catalog.failed ? (
+            <div role="alert" className="flex items-center gap-3 text-sm text-red-500">
+              Failed to fetch models
+              <Button size="sm" variant="secondary" onClick={catalog.reload}>Retry</Button>
+            </div>
+          ) : <ModelsCard key={catalog.importRevision} providerId={id} kindFilter={kind} catalog={catalog} />}
         </section>
       )}
 
@@ -201,13 +214,14 @@ function MediaProviderDetailPage() {
         />
       )}
 
-      {/* Example — per kind */}
-      {kind === "embedding" && (
-        <EmbeddingExampleCard providerId={id} customAlias={customNode?.prefix} />
+      {(!hasModels || catalog?.rows) && (
+        <>
+          {kind === "embedding" && <EmbeddingExampleCard providerId={id} catalog={catalog} />}
+          {kind === "tts" && <TtsExampleCard providerId={id} models={catalog?.rows} />}
+          {kind === "stt" && <SttExampleCard catalog={catalog} />}
+          {KIND_EXAMPLE_CONFIG[kind] && <GenericExampleCard providerId={id} kind={kind} catalog={catalog} />}
+        </>
       )}
-      {kind === "tts" && <TtsExampleCard providerId={id} />}
-      {kind === "stt" && !isCustom && <SttExampleCard providerId={id} />}
-      {!isCustom && KIND_EXAMPLE_CONFIG[kind] && <GenericExampleCard providerId={id} kind={kind} />}
 
       </div>
 
@@ -218,6 +232,7 @@ function MediaProviderDetailPage() {
           onClose={() => setShowEditModal(false)}
           onSaved={(updated) => {
             setCustomNode(updated);
+            setDisplayAlias(updated.prefix);
             setShowEditModal(false);
           }}
         />

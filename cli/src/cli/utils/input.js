@@ -138,7 +138,16 @@ async function selectMenu(title, items, defaultIndex = 0, subtitle = "", headerC
       if (key.name === "down") return move(1);
       if (key.name === "return") { cleanup(); resolve(selectedIndex); return; }
       if (key.name === "escape") { cleanup(); resolve(-1); return; }
-      if (key.ctrl && key.name === "c") { cleanup(); process.exit(0); }
+      if (key.ctrl && key.name === "c") {
+        cleanup();
+        // Raw mode turns Ctrl+C into a keypress rather than a signal. Let
+        // the launcher own its usual single drain; standalone menus can exit.
+        if (!process.emit("SIGINT")) {
+          if (process.stdin.isRaw) process.stdin.setRawMode(false);
+          process.exit(0);
+        }
+        resolve(-1);
+      }
     };
 
     process.stdin.on("keypress", onKeypress);

@@ -1,4 +1,5 @@
 import { ROLE, REASONING_DETAIL, RESPONSES_ITEM } from "../schema/index.js";
+import { responsesItemParts } from "./responsesText.js";
 
 // Build OpenAI delta carrying reasoning_content (optional leading assistant role)
 export function reasoningDelta(text, withRole = false) {
@@ -63,16 +64,8 @@ export function extractResponsesReasoningText(item) {
   return content === summary ? summary : summary + content;
 }
 
-function reasoningItemState(state, data) {
-  const items = state.responsesReasoningItems ??= new Map();
-  const id = data.item_id ?? data.item?.id;
-  const index = data.output_index;
-  const idKey = id == null ? null : `id:${id}`;
-  const indexKey = index == null ? (idKey ? null : "index:0") : `index:${index}`;
-  const item = (idKey && items.get(idKey)) || (indexKey && items.get(indexKey)) || new Map();
-  if (idKey) items.set(idKey, item);
-  if (indexKey) items.set(indexKey, item);
-  return item;
+function reasoningItemState(state, data, action) {
+  return responsesItemParts(state.responsesReasoning ??= {}, data, action);
 }
 
 function captureReasoningPart(parts, lane, index, text, snapshot) {
@@ -117,7 +110,19 @@ function captureReasoningItem(item, parts) {
 // delivered by deltas for that item and part; encrypted continuity is never read.
 export function captureResponsesReasoning(chunk, state) {
   const data = chunk?.data || chunk;
-  const type = chunk?.event || data?.type;
+  const type = data?.type || chunk?.event;
+  if (type === "response.output_item.added" && data.item?.type === RESPONSES_ITEM.REASONING) {
+    reasoningItemState(state, data, "start");
+    return "";
+  }
+  if (type === "response.reasoning_summary_part.added" ||
+      (type === "response.content_part.added" && data.part?.type === RESPONSES_ITEM.REASONING_TEXT)) {
+    reasoningItemState(state, data);
+    return "";
+  }
+  if (type === "response.content_part.done" && data.part?.type === RESPONSES_ITEM.REASONING_TEXT) {
+    return captureReasoningPart(reasoningItemState(state, data), "content", data.content_index, data.part.text, true);
+  }
   if (type === "response.reasoning_summary_text.delta" || type === "response.reasoning_summary_text.done") {
     return captureReasoningPart(reasoningItemState(state, data), "summary", data.summary_index,
       type.endsWith(".delta") ? data.delta : data.text, type.endsWith(".done"));
@@ -131,13 +136,13 @@ export function captureResponsesReasoning(chunk, state) {
       ? captureReasoningPart(reasoningItemState(state, data), "summary", data.summary_index, data.part.text, true) : "";
   }
   if (type === "response.output_item.done" && data.item?.type === RESPONSES_ITEM.REASONING) {
-    return captureReasoningItem(data.item, reasoningItemState(state, data));
+    return captureReasoningItem(data.item, reasoningItemState(state, data, "done"));
   }
   if (["response.completed", "response.done", "response.incomplete", "response.failed"].includes(type)) {
     const result = [];
     for (const [index, item] of (Array.isArray(data.response?.output) ? data.response.output : []).entries()) {
       if (item?.type === RESPONSES_ITEM.REASONING) {
-        result.push(captureReasoningItem(item, reasoningItemState(state, { item, output_index: index })));
+        result.push(captureReasoningItem(item, reasoningItemState(state, { item, output_index: index }, "done")));
       }
     }
     return result.join("");

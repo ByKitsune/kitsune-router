@@ -123,6 +123,16 @@ describe("Kiro service alternate OAuth/import boundaries", () => {
     expect(fetchMock.mock.calls[0][1].redirect).toBe("error");
   });
 
+  it("never imports a valid-looking partial grant or logs parser excerpts", async () => {
+    const service = new KiroService();
+    const incomplete = Response.json(grant, { headers: { "content-length": "9999" } });
+    const malformed = new Response(`{"accessToken":${client._clientSecret}}`, { headers: { "content-type": "application/json" } });
+    fetchMock.mockResolvedValueOnce(incomplete).mockResolvedValueOnce(malformed);
+    await expect(service.refreshToken("synthetic-refresh", registration)).rejects.toThrow("Token refresh returned an invalid JSON response");
+    await expect(service.exchangeSocialCode("synthetic-code", "synthetic-verifier")).rejects.toThrow(/returned an invalid JSON response$/);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it.each(malformedGrants)("rejects malformed social grants instead of importing them: %j", async payload => {
     fetchMock.mockResolvedValue(Response.json(payload));
     await expect(new KiroService().exchangeSocialCode("synthetic-code", "synthetic-verifier")).rejects.toThrow("invalid token response");

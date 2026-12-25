@@ -1,7 +1,8 @@
-import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { generatePKCE } from "../../src/lib/oauth/utils/pkce.js";
-import { createServer } from "node:http";
+import { createOAuthRedirectPair } from "../helpers/oauthRedirectPair.js";
 import { fetch as fixtureFetch } from "undici/index.js";
+import { UPSTREAM_DELIVERY_UNCONFIRMED } from "../../open-sse/config/accountTransport.js";
 import claude from "../../src/lib/oauth/providers/claude.js";
 import codex from "../../src/lib/oauth/providers/codex.js";
 import gemini from "../../src/lib/oauth/providers/gemini-cli.js";
@@ -17,20 +18,9 @@ import kilocode from "../../src/lib/oauth/providers/kilocode.js";
 import { OAuthService } from "../../src/lib/oauth/services/oauth.js";
 import { XaiService } from "../../src/lib/oauth/services/xai.js";
 
-const servers = [];
-const listen = async handler => {
-  const server = createServer(handler);
-  servers.push(server);
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-  return `http://127.0.0.1:${server.address().port}`;
-};
-afterEach(async () => {
-  for (const server of servers.splice(0)) {
-    server.closeAllConnections();
-    await new Promise(resolve => server.close(resolve));
-  }
-});
+const redirectPair = createOAuthRedirectPair();
 afterAll(async () => { const { closeUpstreamPools } = await import("../../open-sse/utils/proxyFetch.js"); await closeUpstreamPools(); });
+const proof = "synthetic-grant-proof";
 const config = source => ({ tokenUrl: `${source}/source`, deviceCodeUrl: `${source}/source`, validationUrl: `${source}/source`, clientId: "synthetic-client", clientSecret: "synthetic-client-secret" });
 const codeCases = [["Claude", claude], ["Codex", codex], ["Gemini", gemini], ["Antigravity", antigravity], ["iFlow", iflow]]
   .map(([name, provider]) => [`${name} code exchange`, source => {
@@ -39,57 +29,76 @@ const codeCases = [["Claude", claude], ["Codex", codex], ["Gemini", gemini], ["A
       const { codeVerifier, codeChallenge, state } = generatePKCE();
       const settings = { ...provider.config, ...config(source) };
       provider.buildAuthUrl(settings, redirectUri, state, codeChallenge);
-      return provider.exchangeToken(settings, "synthetic-code", redirectUri, codeVerifier, state);
+      return provider.exchangeToken(settings, proof, redirectUri, codeVerifier, state);
     }
-    return provider.exchangeToken(config(source), "synthetic-code", redirectUri, "synthetic-verifier", "synthetic-state");
+    return provider.exchangeToken(config(source), proof, redirectUri, "synthetic-verifier", "synthetic-state");
   }]);
 const xaiTokenUrl = "https://auth.x.ai/oauth2/token";
 async function xaiFixture(source, invoke) {
   // Validate the production endpoint and redirect policy before connecting the
   // synthetic request to the two real loopback fixture servers.
-  const spy = vi.spyOn(globalThis, "fetch").mockImplementationOnce((url, options) => {
+  const spy = vi.spyOn(globalThis, "fetch").mockImplementation((url, options) => {
     expect(url).toBe(xaiTokenUrl);
+    expect(options.redirect).toBe("error");
     return fixtureFetch(`${source}/source`, options);
   });
   try { return await invoke(); } finally { spy.mockRestore(); }
 }
+
+// Pooled POSTs have already sent the proof. Refuse replay without exposing
+// the transport cause. Read-only requests and the direct xAI fixture use Undici's error.
+const unconfirmedUpload = error => {
+  expect(error.code).toBe(UPSTREAM_DELIVERY_UNCONFIRMED);
+  expect(error.cause).toBeUndefined();
+};
+const undiciRedirect = error => expect(error.cause?.message).toBe("unexpected redirect");
+const guardedRedirect = error => expect(error.message).toBe("Blocked URL: too many redirects");
+
 const cases = [
   ...codeCases,
-  ["GitLab code exchange", source => gitlab.exchangeToken({ tokenUrlPath: "/source", userInfoUrlPath: "/user" }, "synthetic-code", "http://127.0.0.1/callback", "synthetic-verifier", "synthetic-state", { baseUrl: source, clientId: "synthetic-client", clientSecret: "synthetic-client-secret" })],
-  ["generic CLI code exchange", source => new OAuthService(config(source)).exchangeCode("synthetic-code", "http://127.0.0.1/callback", "synthetic-verifier")],
+  ["GitLab code exchange", source => gitlab.exchangeToken({ tokenUrlPath: "/source", userInfoUrlPath: "/user" }, proof, "http://127.0.0.1/callback", "synthetic-verifier", "synthetic-state", { baseUrl: source, clientId: "synthetic-client", clientSecret: "synthetic-client-secret" }, { local: true }), guardedRedirect],
+  ["generic CLI code exchange", source => new OAuthService(config(source)).exchangeCode(proof, "http://127.0.0.1/callback", "synthetic-verifier")],
   ["xAI dashboard code exchange", source => xaiFixture(source, () =>
-    xai.exchangeToken({ ...config(source), tokenUrl: xaiTokenUrl }, "synthetic-code", "http://127.0.0.1/callback", "synthetic-verifier"))],
+    xai.exchangeToken({ ...config(source), tokenUrl: xaiTokenUrl }, proof, "http://127.0.0.1/callback", "synthetic-verifier")), undiciRedirect],
   ["xAI CLI code exchange", source => xaiFixture(source, () =>
-    new XaiService().exchangeXaiCode({ tokenUrl: xaiTokenUrl, code: "synthetic-code", codeVerifier: "synthetic-verifier", redirectUri: "http://127.0.0.1/callback" }))],
-  ["Kimi device poll", source => kimi.pollToken(config(source), "synthetic-device-code")],
-  ["GitHub device poll", source => github.pollToken(config(source), "synthetic-device-code")],
-  ["Grok device poll", source => grok.pollToken(config(source), "synthetic-device-code")],
-  ["Kilo URL-proof poll", source => kilocode.pollToken({ pollUrlBase: `${source}/source` }, "synthetic-device-code")],
-  ["Kimchi authenticated profile", source => kimchi.exchangeToken(config(source), "synthetic-access-proof")],
+    new XaiService().exchangeXaiCode({ tokenUrl: xaiTokenUrl, code: proof, codeVerifier: "synthetic-verifier", redirectUri: "http://127.0.0.1/callback" })), undiciRedirect],
+  ["Kimi device poll", source => kimi.pollToken(config(source), proof)],
+  ["GitHub device poll", source => github.pollToken(config(source), proof)],
+  ["Grok device poll", source => grok.pollToken(config(source), proof)],
+  ["Kilo URL-proof poll", source => kilocode.pollToken({ pollUrlBase: `${source}/source` }, proof), undiciRedirect],
+  ["Kimchi authenticated profile", source => kimchi.exchangeToken(config(source), proof), undiciRedirect],
 ];
 
-describe.each(cases)("%s initial OAuth redirects", (_name, invoke) => {
+describe.each(cases)("%s initial OAuth redirects", (_name, invoke, checkRejection = unconfirmedUpload) => {
   it.each([[307, false], [308, false], [307, true], [308, true]])("refuses HTTP%s (cross origin: %s) without forwarding proofs", async (status, crossOrigin) => {
     let intended = 0;
+    let receivedProof = false;
     let forwarded = 0;
-    let target;
     const handler = async (req, res) => {
-      for await (const _chunk of req) { /* All values are synthetic, never print bodies. */ }
-      if (req.url.startsWith("/source")) {
+      if (req.url === "/source" || req.url === `/source/${proof}`) {
         intended++;
-        res.writeHead(status, { Location: `${target}/target` });
-        res.end();
+        let body = "";
+        req.setEncoding("utf8");
+        for await (const chunk of req) body += chunk;
+        receivedProof = req.method === "POST" ? body.includes(proof)
+          : req.url === `/source/${proof}` || req.headers.authorization === `Bearer ${proof}`;
+        res.writeHead(status, { Location: `${target}/target?code=synthetic-redirect` });
+        res.end("synthetic-redirect-body");
       } else {
         forwarded++;
+        req.resume();
         res.setHeader("content-type", "application/json");
         res.end('{"access_token":"synthetic-access","refresh_token":"synthetic-refresh","expires_in":3600}');
       }
     };
-    const source = await listen(handler);
-    target = crossOrigin ? await listen(handler) : source;
-    try { await invoke(source); }
-    catch (error) { expect(error.cause?.message).toBe("unexpected redirect"); }
-    expect(intended).toBe(1);
+    const { source, target } = redirectPair(handler, crossOrigin);
+    const error = await invoke(source).then(() => null, reason => reason);
+    expect(intended, error?.code || error?.name).toBe(1);
+    expect(receivedProof).toBe(true);
     expect(forwarded).toBe(0);
+    expect(error).toBeInstanceOf(Error);
+    checkRejection(error);
+    expect(error.message).not.toContain("synthetic-");
+    expect(error.message).not.toContain(target);
   });
 });

@@ -20,22 +20,33 @@
  *     different model upstream, so a missing entry is a hard error.
  */
 
-import { setImmediate as yieldToIO } from "node:timers/promises";
 import { qoderEncodeBody } from "../shared/qoder/encoding.js";
 import { buildCosyHeaders } from "../shared/qoder/cosy.js";
 import { v4 as uuidv4 } from "uuid";
 import { createHash } from "crypto";
 
 import { BaseExecutor } from "./base.js";
-import { UpstreamHeadersTimeout } from "../config/accountTransport.js";
+import { retryVetoResponses, UpstreamHeadersTimeout } from "../config/accountTransport.js";
+import { classifyProviderAccess } from "../services/providerAccess.js";
 import { PROVIDERS } from "../config/providers.js";
-import { fetchWithAccountPolicy } from "../utils/accountTransport.js";
-import { createSSEParser, sseChunk } from "../utils/sse.js";
-import { SSE_DONE } from "../utils/sseConstants.js";
+import { fetchWithAccountPolicy, getAccountRoutingPolicy, isAccountRoutingFailure } from "../utils/accountTransport.js";
+import { checkAttemptWindow } from "../services/attemptBudget.js";
+import { readOutputTokenCap } from "../translator/formats/maxTokens.js";
+import { parseSuffix } from "../translator/concerns/thinkingUnified.js";
+import { translateOpenAIToolChoice } from "../translator/concerns/openAIToolChoice.js";
+import { FORMATS } from "../translator/formats.js";
+import { ROLE, RESPONSES_TOOL } from "../translator/schema/index.js";
+import { readMediaBody } from "../utils/mediaBody.js";
+import { hasResponseWork } from "../utils/incurredUsage.js";
+import { safeClientMessage } from "../utils/clientErrors.js";
+import { chatJsonResponse, envelopeErrorResponse, wrapChatEnvelopeStream } from "./chatEnvelopeStream.js";
+import { retryAfterDateMs } from "../services/accountFallback.js";
+import { SSE_LIMITS } from "../utils/sse.js";
 import { normalizeUsage } from "../utils/usageTracking.js";
 import {
   COMMANDCODE_PEEK_LIMITS,
-  FETCH_CONNECT_TIMEOUT_MS,
+  STREAM_FIRST_CHUNK_TIMEOUT_MS,
+  STREAM_HEADERS_TIMEOUT_MS,
   HTTP_STATUS,
   QODER_SSE_PEEK_TIMEOUT_MS,
   QODER_SSE_PEEK_MAX_BYTES,
@@ -62,7 +73,7 @@ function normalizeMessages(messages) {
   const out = [];
   for (const msg of messages) {
     if (!msg || typeof msg !== "object") continue;
-    if (msg.role === "system") {
+    if (msg.role === ROLE.SYSTEM || msg.role === ROLE.DEVELOPER) {
       const text = extractText(msg.content);
       if (text) systemParts.push(text);
       continue;
@@ -87,9 +98,12 @@ function normalizeContent(content) {
   let hasImage = false;
   for (const item of content) {
     if (!item || typeof item !== "object") continue;
-    if (item.type === OPENAI_BLOCK.IMAGE_URL && typeof item.image_url?.url === "string" && item.image_url.url) {
-      blocks.push({ type: OPENAI_BLOCK.IMAGE_URL, image_url: { url: item.image_url.url } });
-      hasImage = true;
+    if (item.type === OPENAI_BLOCK.IMAGE_URL) {
+      const url = typeof item.image_url === "string" ? item.image_url : item.image_url?.url;
+      if (typeof url === "string" && url) {
+        blocks.push({ type: OPENAI_BLOCK.IMAGE_URL, image_url: { url } });
+        hasImage = true;
+      }
     } else if (item.type === CLAUDE_BLOCK.IMAGE && item.source) {
       const src = item.source;
       const url = src.type === "base64" && src.data
@@ -135,9 +149,7 @@ function extractText(content) {
 function lastUserText(messages) {
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
-    if (m?.role === "user" && typeof m.content === "string") {
-      return m.content;
-    }
+    if (m?.role === ROLE.USER) return extractText(m.content);
   }
   return "";
 }
@@ -181,13 +193,16 @@ function truncate(s, n) {
 /**
  * Map the OpenAI-style request body into the exact shape Qoder expects.
  */
-async function buildQoderRequestBody({ model, body, credentials, log, proxyOptions, signal }) {
-  const qoderKey = String(model || "").replace(/^qoder\//, "");
+async function buildQoderRequestBody({ model, body, credentials, log, proxyOptions, signal, attemptBudget }) {
+  const requestedModel = String(model || "").replace(/^qoder\//, "");
+  const { cleanModel, override } = parseSuffix(requestedModel);
+  const qoderKey = override ? cleanModel : requestedModel;
   
   // Fetch model config from dynamic API instead of relying on static QODER_MODEL_MAP.
   // This allows support for new Qoder models (e.g., qmodel_latest) without code changes.
   let modelConfig = await getQoderModelConfig(credentials, qoderKey, { log, proxyOptions, signal });
   if (!modelConfig) {
+    checkAttemptWindow(attemptBudget, signal);
     // Try a forced refresh once before giving up — the cache may simply
     // not be populated yet on first ever call for this credential.
     const refreshed = await resolveQoderModels(credentials, { forceRefresh: true, log, proxyOptions, signal });
@@ -201,18 +216,21 @@ async function buildQoderRequestBody({ model, body, credentials, log, proxyOptio
   }
 
   const { messages, systemText } = normalizeMessages(body.messages || []);
-  const tools = body.tools;
+  let tools = Array.isArray(body.tools) ? body.tools : [];
+  const choice = translateOpenAIToolChoice(body.tool_choice, tools, FORMATS.OPENAI);
+  if (choice === "none") tools = [];
+  else if (choice?.type === RESPONSES_TOOL.FUNCTION || choice?.type === RESPONSES_TOOL.ALLOWED_TOOLS) {
+    const names = new Set((choice.allowed_tools?.tools || [choice]).map(tool => tool.function.name));
+    tools = tools.filter(tool => names.has(tool?.function?.name ?? tool?.name));
+  }
   const isReasoning = !!modelConfig.is_reasoning;
-  const maxOutputTokens = Number(modelConfig.max_output_tokens) || 0;
-
-  let maxTokens = 32_768;
-  if (maxOutputTokens > 0) maxTokens = maxOutputTokens;
-  if (typeof body.max_tokens === "number" && body.max_tokens > 0 && body.max_tokens < maxTokens) {
-    maxTokens = body.max_tokens;
-  }
-  if (typeof body.max_completion_tokens === "number" && body.max_completion_tokens > 0 && body.max_completion_tokens < maxTokens) {
-    maxTokens = body.max_completion_tokens;
-  }
+  const maxOutputTokens = Number(modelConfig.max_output_tokens);
+  const requested = readOutputTokenCap(body);
+  const maxTokens = Number.isSafeInteger(maxOutputTokens) && maxOutputTokens > 0
+    ? Math.min(maxOutputTokens, requested ?? maxOutputTokens) : requested ?? 32_768;
+  const parameters = { max_tokens: maxTokens };
+  const effort = override?.mode === "auto" ? null : override?.level ?? body.reasoning_effort ?? body.reasoning?.effort;
+  if (typeof effort === "string" && effort && effort !== "auto") parameters.reasoning_effort = effort;
 
   const lastUser = lastUserText(messages);
   const psd = credentials.providerSpecificData || {};
@@ -241,8 +259,8 @@ async function buildQoderRequestBody({ model, body, credentials, log, proxyOptio
       aliyun_user_type: "",
       system: systemText,
       messages,
-      tools: Array.isArray(tools) ? tools : [],
-      parameters: { max_tokens: maxTokens },
+      tools,
+      parameters,
       chat_context: {
         chatPrompt: "",
         imageUrls: null,
@@ -274,35 +292,44 @@ function parseQoderBody(body) {
   try { return JSON.parse(body); } catch { return body; }
 }
 
+const LOGIN_EXPIRED = {
+  code: "login_expired", type: "authentication_error", message: "Login expired. Reconnect the account to continue.",
+};
+
 /** Queue saturation is retryable, whereas quota/payment blocks keep the 403 policy. */
 function classifyQoderError(envelope, body, event) {
   const detail = body?.error && typeof body.error === "object" ? body.error : body;
   const code = detail?.code;
-  const queue = String(code) === "10605";
-  const billing = String(code) === "110" || String(code) === "112" || !!detail?.pricingUrl;
   const status = Number(envelope?.statusCodeValue);
-  const rejected = status >= 400 && status <= 599;
-  if (!queue && !billing && !rejected && !body?.error && event !== "error" && body?.type !== "error") return null;
-  const error = detail && typeof detail === "object" ? { ...detail } : {};
-  error.message = typeof error.message === "string" ? error.message
-    : typeof body === "string" && body ? body : `qoder upstream error (${rejected ? status : HTTP_STATUS.BAD_GATEWAY})`;
-  if (error.code == null && rejected) error.code = status;
-  const retryAfterSeconds = Number(error.retryAfterSeconds ?? envelope?.retryAfterSeconds);
-  const usage = normalizeUsage(body?.usage ?? envelope?.usage ?? error.usage);
-  delete error.usage;
+  const rejected = Number.isInteger(status) && status >= 400 && status <= 599;
+  // A success envelope can contain a bare typed rejection. Only classify
+  // complete frames; raw HTTP errors go through the shared bounded parser.
+  const expired = (!rejected || status === 401 || status === 403) && code != null
+    && classifyProviderAccess("qoder", rejected ? status : 200, { error: detail })?.providerAccessFailure === "credential_reauthentication";
+  const billing = String(code) === "110" || String(code) === "112" || !!detail?.pricingUrl;
+  const queue = !expired && !billing && (String(code) === "10605" || detail?.isQueued === true);
+  if (!expired && !queue && !billing && !rejected && !body?.error && event !== "error" && body?.type !== "error") return null;
+  const message = typeof detail?.message === "string" ? detail.message : typeof body?.error === "string" ? body.error : body;
+  const error = expired ? { ...LOGIN_EXPIRED } : { message: safeClientMessage(message, {
+    fallback: queue ? "Upstream queue is full." : "Upstream request failed.",
+  }) };
+  if (!expired) {
+    if (typeof code === "string" || Number.isInteger(code)) error.code = code;
+    else if (rejected) error.code = status;
+    for (const key of ["type", "param", "request_id"]) if (typeof detail?.[key] === "string") error[key] = detail[key];
+  }
+  const delay = detail?.retryAfterSeconds ?? envelope?.retryAfterSeconds;
+  const seconds = typeof delay === "string" && /^\d+$/.test(delay) ? Number(delay) : delay;
+  const retryAfterSeconds = (queue || status === 429 || status === 503) && Number.isSafeInteger(seconds) && retryAfterDateMs(String(seconds))
+    ? seconds : null;
+  if (retryAfterSeconds) error.retryAfterSeconds = delay;
+  const usage = normalizeUsage(body?.usage ?? envelope?.usage ?? detail?.usage);
   return {
-    status: queue ? HTTP_STATUS.RATE_LIMITED : billing ? HTTP_STATUS.FORBIDDEN
-      : rejected ? status : HTTP_STATUS.BAD_GATEWAY,
-    payload: usage ? { error, usage } : { error },
-    retryAfterSeconds: queue && Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0 ? retryAfterSeconds : null,
+    status: expired ? (rejected ? status : HTTP_STATUS.FORBIDDEN) : queue ? HTTP_STATUS.RATE_LIMITED
+      : billing ? HTTP_STATUS.FORBIDDEN : rejected ? status : HTTP_STATUS.BAD_GATEWAY,
+    payload: usage ? { error, usage } : { error }, retryAfterSeconds,
+    noRetry: hasResponseWork(body) || hasResponseWork(envelope),
   };
-}
-
-function qoderErrorResponse(failure, noRetry) {
-  const headers = { "Content-Type": "application/json" };
-  if (failure.retryAfterSeconds != null) headers["Retry-After"] = String(failure.retryAfterSeconds);
-  if (noRetry || failure.payload.usage) headers["x-should-retry"] = "false";
-  return new Response(JSON.stringify(failure.payload), { status: failure.status, headers });
 }
 
 function decodeQoderFrame({ data, event }) {
@@ -315,166 +342,37 @@ function decodeQoderFrame({ data, event }) {
   const body = wrapped ? parseQoderBody(envelope.body) : envelope;
   const failure = classifyQoderError(envelope, body, event);
   if (failure) return { failure };
-  if (body === "[DONE]") return { done: true };
-  if (typeof body === "string" && body.trimStart().startsWith("{")) {
-    throw new Error("Malformed Qoder SSE event");
+  if (body === "[DONE]") {
+    const usage = normalizeUsage(envelope.usage);
+    return usage ? { done: true, body: { choices: [], usage } } : { done: true };
   }
-  if (!body || typeof body !== "object") return null;
-  return { body, metadata: typeof envelope.body !== "string" && !body.choices && !body.usage };
+  if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("Malformed Qoder SSE event");
+  const usage = wrapped && !body.usage && normalizeUsage(envelope.usage);
+  if (usage) body.usage = usage;
+  return { body, metadata: !body.choices && !body.usage };
 }
 
-/**
- * The peek and live stream share one decoder, paused event iterator and read.
- * Use the same packet ceiling as CommandCode: bytes alone don't bound empty
- * packets. After handoff, yield between silent batches so watchdogs can run.
- */
-async function nextQoderFrame(reader, cursor, deadline) {
-  let bytes = QODER_SSE_PEEK_MAX_BYTES;
-  let reads = COMMANDCODE_PEEK_LIMITS.chunks;
-  let events = COMMANDCODE_PEEK_LIMITS.chunks;
-  while (!cursor.closed) {
-    if (deadline && performance.now() >= deadline.until) return;
-    if (cursor.events && events) {
-      const next = cursor.events.next();
-      if (!next.done) {
-        events--;
-        const frame = decodeQoderFrame(next.value);
-        if (!frame) continue;
-        if (!deadline || !frame.metadata) return frame;
-        // Metadata precedes some queue denials. Preserve it only for a live
-        // stream, without committing HTTP success before inspecting the denial.
-        (cursor.prefix ??= []).push(frame);
-        continue;
-      }
-      cursor.events = null;
-    }
-    if (!events || !bytes || !reads) {
-      if (deadline) return;
-      await yieldToIO();
-      bytes = QODER_SSE_PEEK_MAX_BYTES;
-      reads = events = COMMANDCODE_PEEK_LIMITS.chunks;
-      continue;
-    }
-    if (cursor.eof) return { done: true };
-    if (!cursor.tail) {
-      const read = cursor.pendingRead ??= reader.read();
-      const packet = deadline ? await Promise.race([read, deadline.expired]) : await read;
-      if (cursor.closed || !packet) return;
-      cursor.pendingRead = null;
-      if (packet.done) {
-        cursor.eof = true;
-        reader.releaseLock();
-        cursor.events = cursor.parser.end();
-        continue;
-      }
-      reads--;
-      if (!packet.value.byteLength) continue;
-      cursor.tail = packet.value;
-    }
+const QODER_PEEK = { ...COMMANDCODE_PEEK_LIMITS, timeoutMs: QODER_SSE_PEEK_TIMEOUT_MS, bytes: QODER_SSE_PEEK_MAX_BYTES };
 
-    // Don't decode an oversized packet past the inspection or work budget.
-    const chunk = cursor.tail;
-    cursor.tail = chunk.byteLength > bytes ? chunk.subarray(bytes) : null;
-    cursor.events = cursor.parser.feed(cursor.tail ? chunk.subarray(0, bytes) : chunk);
-    bytes -= Math.min(bytes, chunk.byteLength);
-  }
-}
-
-/** Unwrap Qoder events; errors never become assistant text or reissue the request. */
-async function wrapQoderSSE(response, _model, signal) {
-  if (!response.ok || !response.body) return response;
-  const contentType = response.headers.get("content-type") || "";
-  if (contentType && !contentType.toLowerCase().includes("text/event-stream")) return response;
-  const reader = response.body.getReader();
-  const cursor = { parser: createSSEParser(), events: null, tail: null, pendingRead: null, prefix: null, eof: false, closed: false };
-  let first;
-  let output;
-  const onAbort = () => {
-    output?.error(signal.reason);
-    close(signal.reason);
-  };
-  function releaseInput(reason) {
-    cursor.parser.reset();
-    cursor.events = cursor.tail = cursor.pendingRead = null;
-    if (cursor.eof) return;
-    cursor.eof = true;
-    // Local reads settle on cancellation, even if transport cleanup hangs.
-    void reader.cancel(reason).catch(() => {});
-    reader.releaseLock();
-  }
-  function close(reason) {
-    if (cursor.closed) return;
-    cursor.closed = true;
-    signal?.removeEventListener("abort", onAbort);
-    first = cursor.prefix = null;
-    releaseInput(reason);
-  }
-
-  let timer;
-  signal?.addEventListener("abort", onAbort, { once: true });
-  try {
+async function wrapQoderSSE(response, _model, signal, stream = false) {
+  if (!response.ok) return response;
+  const contentType = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+  if (contentType === "application/json") {
+    let frame;
+    try {
+      const bytes = await readMediaBody(response, { signal, maxBytes: SSE_LIMITS.eventChars, timeoutMs: STREAM_FIRST_CHUNK_TIMEOUT_MS });
+      frame = decodeQoderFrame({ data: new TextDecoder("utf-8", { fatal: true }).decode(bytes) });
+    } catch { signal?.throwIfAborted(); }
     signal?.throwIfAborted();
-    first = await nextQoderFrame(reader, cursor, {
-      until: performance.now() + QODER_SSE_PEEK_TIMEOUT_MS,
-      expired: new Promise(resolve => { timer = setTimeout(resolve, QODER_SSE_PEEK_TIMEOUT_MS); }),
-    });
-    signal?.throwIfAborted();
-  } catch (error) {
-    close(signal?.reason ?? error);
-    signal?.throwIfAborted();
-    // Interrupted HTTP success isn't evidence the generation was rejected.
-    return Response.json({ error: { message: "Qoder stream interrupted" } },
-      { status: HTTP_STATUS.BAD_GATEWAY, headers: { "x-should-retry": "false" } });
-  } finally {
-    clearTimeout(timer);
+    if (frame?.failure) return envelopeErrorResponse(frame.failure, response);
+    return chatJsonResponse(frame?.body, stream);
   }
-
-  const noRetry = response.headers.get("x-should-retry") === "false";
-  if (first?.failure) {
-    const { failure } = first;
-    close();
-    return qoderErrorResponse(failure, noRetry);
+  const ndjson = contentType === "application/x-ndjson" || contentType === "application/ndjson";
+  if (contentType && !ndjson && contentType !== "text/event-stream") {
+    retryVetoResponses.add(response);
+    return response;
   }
-
-  const headers = { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" };
-  if (noRetry || !first?.done) headers["x-should-retry"] = "false";
-  const init = { status: response.status, statusText: response.statusText, headers };
-  // A terminal may already follow buffered metadata. Don't hold its socket
-  // open while waiting for the consumer to drain those frames.
-  if (first?.done) releaseInput();
-
-  const encoder = new TextEncoder();
-  let index = 0;
-  const stream = new ReadableStream({
-    start(controller) { output = controller; },
-    async pull(controller) {
-      try {
-        let frame;
-        if (cursor.prefix) {
-          frame = cursor.prefix[index++];
-          if (index === cursor.prefix.length) cursor.prefix = null;
-        } else {
-          frame = first ?? await nextQoderFrame(reader, cursor);
-          first = null;
-        }
-        if (cursor.closed) return;
-        if (frame.body) {
-          controller.enqueue(encoder.encode(sseChunk(frame.body)));
-          return;
-        }
-        if (frame.failure) controller.enqueue(encoder.encode(sseChunk(frame.failure.payload)));
-        close();
-        controller.enqueue(encoder.encode(SSE_DONE));
-        controller.close();
-      } catch (error) {
-        if (cursor.closed) return;
-        close(error);
-        controller.error(error);
-      }
-    },
-    cancel: close,
-  }, { highWaterMark: 0 });
-  return new Response(stream, init);
+  return wrapChatEnvelopeStream(response, signal, { mode: ndjson ? "ndjson" : "sse", decode: decodeQoderFrame, limits: QODER_PEEK });
 }
 
 export class QoderExecutor extends BaseExecutor {
@@ -497,8 +395,9 @@ export class QoderExecutor extends BaseExecutor {
   //   - body encoded with QoderEncodeBody before signing
   //   - COSY headers built from the *encoded* body bytes
   //   - response stream re-wrapped from {statusCodeValue, body} to OpenAI SSE
-  async execute({ model, body, stream, credentials, signal, log, proxyOptions = null }) {
-    signal?.throwIfAborted();
+  async execute({ model, body, stream, credentials, signal, log, proxyOptions = null, attemptBudget }) {
+    checkAttemptWindow(attemptBudget, signal);
+    proxyOptions ??= getAccountRoutingPolicy(credentials);
     // PAT (pt-...) → exchange for short-lived job token + resolve userId so
     // downstream COSY signing + catalog fetch work. Device tokens (dt-...) and
     // job tokens (jt-...) skip this and are used directly.
@@ -508,9 +407,10 @@ export class QoderExecutor extends BaseExecutor {
         credentials = await resolveQoderCredentials(credentials, proxyOptions, signal);
       } catch (err) {
         signal?.throwIfAborted();
-        log?.error?.("QODER", `PAT exchange failed: ${err.message}`);
+        if (isAccountRoutingFailure(err)) throw err;
+        log?.error?.("QODER", "PAT exchange failed");
         const fakeResp = new Response(
-          JSON.stringify({ error: { message: `qoder PAT exchange failed: ${err.message}` } }),
+          JSON.stringify({ error: { message: "Account authorization failed. Reconnect the account." } }),
           { status: 401, headers: { "Content-Type": "application/json" } },
         );
         return { response: fakeResp, url: this.buildUrl(credentials), headers: {}, transformedBody: body };
@@ -541,16 +441,19 @@ export class QoderExecutor extends BaseExecutor {
     let qoderKey;
     let payload;
     try {
-      ({ qoderKey, payload } = await buildQoderRequestBody({ model, body, credentials, log, proxyOptions, signal }));
+      checkAttemptWindow(attemptBudget, signal);
+      ({ qoderKey, payload } = await buildQoderRequestBody({ model, body, credentials, log, proxyOptions, signal, attemptBudget }));
     } catch (err) {
-      signal?.throwIfAborted();
+      checkAttemptWindow(attemptBudget, signal);
+      if (isAccountRoutingFailure(err) || err.code === "unsupported_parameter" || err.code === "invalid_output_budget") throw err;
       const fakeResp = new Response(
-        JSON.stringify({ error: { message: err.message } }),
+        JSON.stringify({ error: { message: "The requested model is not available in the account catalog." } }),
         { status: 400, headers: { "Content-Type": "application/json" } },
       );
       return { response: fakeResp, url, headers: {}, transformedBody: body };
     }
 
+    checkAttemptWindow(attemptBudget, signal);
     const plainBody = Buffer.from(JSON.stringify(payload), "utf8");
     const encodedBodyStr = qoderEncodeBody(plainBody);
     const encodedBodyBuf = Buffer.from(encodedBodyStr, "latin1");
@@ -591,7 +494,8 @@ export class QoderExecutor extends BaseExecutor {
     };
 
     // Abort if upstream doesn't return response headers within connect timeout.
-    const timeoutMs = this.config?.timeoutMs || FETCH_CONNECT_TIMEOUT_MS;
+    checkAttemptWindow(attemptBudget, signal);
+    const timeoutMs = this.config?.timeoutMs || STREAM_HEADERS_TIMEOUT_MS;
     const connectCtrl = new AbortController();
     const connectTimer = setTimeout(() => connectCtrl.abort(new UpstreamHeadersTimeout()), timeoutMs);
     const mergedSignal = signal ? AbortSignal.any([signal, connectCtrl.signal]) : connectCtrl.signal;
@@ -600,7 +504,7 @@ export class QoderExecutor extends BaseExecutor {
     try {
       response = await fetchWithAccountPolicy(
         url,
-        { method: "POST", headers, body: encodedBodyBuf, signal: mergedSignal },
+        { method: "POST", headers, body: encodedBodyBuf, signal: mergedSignal, upstreamHeadersTimeoutMs: timeoutMs },
         proxyOptions,
       );
     } finally {
@@ -612,16 +516,15 @@ export class QoderExecutor extends BaseExecutor {
       return { response, url, headers, transformedBody: payload };
     }
 
-    const wrapped = await wrapQoderSSE(response, `qoder/${qoderKey}`, mergedSignal);
+    const wrapped = await wrapQoderSSE(response, `qoder/${qoderKey}`, mergedSignal, stream);
     return { response: wrapped, url, headers, transformedBody: payload };
   }
 
   parseError(response, bodyText, generic) {
     const parsed = super.parseError(response, bodyText, generic);
     if (response.status !== HTTP_STATUS.RATE_LIMITED) return parsed;
-    const retryAfterSeconds = Number(response.headers.get("retry-after"));
-    if (!Number.isFinite(retryAfterSeconds) || retryAfterSeconds <= 0) return parsed;
-    return { ...parsed, resetsAtMs: Date.now() + retryAfterSeconds * 1000 };
+    const resetsAtMs = retryAfterDateMs(response.headers.get("retry-after"));
+    return resetsAtMs ? { ...parsed, resetsAtMs } : parsed;
   }
 
   // Qoder device tokens don't refresh through OAuth — the upstream returns

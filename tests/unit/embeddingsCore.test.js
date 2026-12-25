@@ -268,17 +268,18 @@ describe("buildEmbeddingsUrl", () => {
     expect(url).toBe("https://myhost.ai/v1/embeddings");
   });
 
-  it("openai-compatible-* without baseUrl → falls back to api.openai.com", async () => {
-    vi.mocked(fetch).mockResolvedValueOnce(makeProviderResponse(VALID_EMBEDDING_RESPONSE));
-
-    await handleEmbeddingsCore(makeOptions({
-      modelInfo: { provider: "openai-compatible-fallback", model: "embed" },
-      credentials: { apiKey: "sk-x", providerSpecificData: {} },
-    }));
-
-    const [url] = vi.mocked(fetch).mock.calls[0];
-    expect(url).toBe("https://api.openai.com/v1/embeddings");
-  });
+  it.each(["openai-compatible-orphan", "custom-embedding-orphan"])(
+    "refuses to forward a %s input or credential to any fallback for an absent or malformed destination", async provider => {
+      for (const baseUrl of [undefined, null, "", "  ", "https://invalid.example/v1?signature=private"]) {
+        const result = await handleEmbeddingsCore(makeOptions({
+          modelInfo: { provider, model: "embed" },
+          credentials: { apiKey: "synthetic-private", providerSpecificData: { baseUrl } },
+        }));
+        expect(result).toMatchObject({ success: false, status: 400, localFailure: true });
+        expect(await result.response.text()).not.toContain("private");
+      }
+      expect(fetch).not.toHaveBeenCalled();
+    });
 
   it("unsupported provider (e.g. gemini-cli) → 400 error, no fetch called", async () => {
     const result = await handleEmbeddingsCore(makeOptions({
@@ -366,6 +367,8 @@ describe("buildEmbeddingsHeaders", () => {
 
     const [, init] = vi.mocked(fetch).mock.calls[0];
     expect(init.headers["Authorization"]).toBe("Bearer local-key");
+    expect(init.redirect).toBe("error");
+    expect(new Headers(init.headers).has("user-agent")).toBe(false);
     expect(init.headers["HTTP-Referer"]).toBeUndefined();
     expect(init.headers["X-Title"]).toBeUndefined();
   });
@@ -425,16 +428,13 @@ describe("handleEmbeddingsCore — input validation", () => {
     expect(result.status).toBe(400);
   });
 
-  it("empty array input passes validation and reaches provider", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(
-      makeProviderResponse(VALID_EMBEDDING_RESPONSE)
-    ));
+  it("rejects an empty batch before dispatch", async () => {
+    vi.stubGlobal("fetch", vi.fn());
     const result = await handleEmbeddingsCore(makeOptions({
       body: { model: "text-embedding-ada-002", input: [] },
     }));
-    // Empty array is truthy → passes, fetch is called
-    expect(fetch).toHaveBeenCalledOnce();
-    expect(result.success).toBe(true);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(result.status).toBe(400);
   });
 });
 

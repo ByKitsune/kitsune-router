@@ -5,7 +5,10 @@ import { getAdapterSync } from "@/lib/db/driver.js";
 import { acquireCodexResetLease } from "@/lib/db/helpers/codexResetLease.js";
 import { getProviderConnectionById } from "@/lib/localDb";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
+import { getConnectionHoldStatus } from "@/shared/utils/connectionStatus.js";
+import { isConnectionPaused } from "@/shared/utils/quotaCaps.js";
 import { UPSTREAM_QUOTA_TIMEOUT_MS } from "open-sse/config/runtimeConfig.js";
+import { getCredentialExpiryMs } from "open-sse/services/oauthCredentialManager.js";
 import {
   CodexResetAuthError, consumeCodexRateLimitResetCredit, getCodexAccountId, getCodexRateLimitResetCredits, isCodexResetToken,
 } from "open-sse/services/usage.js";
@@ -17,8 +20,18 @@ const headers = { "Cache-Control": "private, no-store", "x-should-retry": "false
 const json = (body, status = 200) => Response.json(body, { status, headers });
 const failure = (status, message, code) => json({ code, reset: false, windows_reset: 0, message }, status);
 const unauthorized = () => failure(401, "Re-authorize the Codex connection.", "codex_auth_required");
+const restricted = () => failure(403, "The Codex account is restricted.", "upstream_account_restricted");
 const changed = () => failure(409, "Codex connection changed. Review the account before trying again.", "connection_changed");
 const unavailable = () => failure(409, "The selected Codex reset credit is no longer available. Review the credit list.", "no_credit");
+
+function admissionFailure(connection, redeem) {
+  const hold = getConnectionHoldStatus(connection);
+  if (hold === "restricted") return restricted();
+  if (hold === "needs_reauth") return unauthorized();
+  // An operator can inspect a valid credential without enabling it for spending.
+  if (redeem && (connection.isActive === false || isConnectionPaused(connection))) return changed();
+  return null;
+}
 
 function crossOrigin(request) {
   const site = request.headers.get("sec-fetch-site");
@@ -48,26 +61,46 @@ function earliestCredit({ availableCount, credits }) {
 
 async function handleAccount(original, redeem, action) {
   const { signal, checkDeadline } = action;
+  const revision = original._writeFence?.importRevision;
+  const epoch = original.credentialEpoch;
+  const metadata = JSON.stringify(original.providerSpecificData);
+  const canRefresh = original.authType === "oauth" && original.isActive !== false;
   const proxyConfig = await resolveConnectionProxyConfig(original.providerSpecificData);
   checkDeadline();
   const policy = getAccountRoutingPolicy(original, proxyConfig);
-  const revision = original._writeFence?.importRevision;
-  const metadata = JSON.stringify(original.providerSpecificData);
   let connection = original;
-  const current = row => {
+
+  function registrationFailure(row) {
     const owned = !redeem || action.lease.isCurrent();
     checkDeadline();
-    return owned && row?.id === original.id && row.provider === original.provider
-      && row.authType === original.authType && row.isActive === original.isActive
-      && row._writeFence?.importRevision === revision
-      && row.accessToken === connection.accessToken && row.refreshToken === connection.refreshToken
-      && row.idToken === connection.idToken
-      && JSON.stringify(row.providerSpecificData) === metadata;
-  };
+    // Only our own fenced OAuth rotation may replace the bearer. The original
+    // registration, workspace and policy must survive even a same-token edit.
+    if (!owned || row?.id !== original.id || row.provider !== original.provider
+        || row.authType !== original.authType || row.isActive !== original.isActive
+        || row.credentialEpoch !== epoch || row.projectId !== original.projectId
+        || row._writeFence?.importRevision !== revision
+        || row.accessToken !== connection.accessToken || row.refreshToken !== connection.refreshToken
+        || row.idToken !== connection.idToken || row.expiresAt !== connection.expiresAt
+        || row.tokenExpiresAt !== connection.tokenExpiresAt || row.lastRefreshAt !== connection.lastRefreshAt
+        || JSON.stringify(row.providerSpecificData) !== metadata) return changed();
+    return admissionFailure(row, redeem);
+  }
+
+  function dispatchFailure(row) {
+    const denied = registrationFailure(row);
+    if (denied) return denied;
+    const expiry = getCredentialExpiryMs(row);
+    return expiry != null && expiry <= Date.now() ? unauthorized() : null;
+  }
 
   async function refresh(force) {
+    let blocked;
+    const admit = row => {
+      blocked = registrationFailure(row);
+      return !blocked;
+    };
     try {
-      const result = await refreshAndUpdateCredentials(connection, force, policy, current, signal);
+      const result = await refreshAndUpdateCredentials(connection, force, policy, admit, signal);
       checkDeadline();
       if (!isCodexResetToken(result.connection.accessToken)
           || (force && (!result.refreshed || result.connection.accessToken === connection.accessToken))) return unauthorized();
@@ -75,11 +108,13 @@ async function handleAccount(original, redeem, action) {
       return null;
     } catch (error) {
       checkDeadline();
+      if (blocked) return blocked;
+      if (error?.decision?.code === "upstream_account_restricted") return restricted();
       return error?.code === "STALE_CONNECTION_WRITE" ? changed() : unauthorized();
     }
   }
 
-  if (connection.authType === "oauth") {
+  if (canRefresh) {
     const error = await refresh(false);
     if (error) return error;
   }
@@ -88,21 +123,24 @@ async function handleAccount(original, redeem, action) {
   let redeemRequestId;
   async function attempt() {
     checkDeadline();
+    // Proxy resolution, a lease wait and an OAuth grant can all outlive
+    // admission. Access-token connections never pass through OAuth checks.
+    const denied = dispatchFailure(await getProviderConnectionById(original.id));
+    if (denied) return denied;
     if (!selected) {
       const list = await getCodexRateLimitResetCredits(connection.accessToken, policy, original.providerSpecificData, { signal });
+      checkDeadline();
+      if (redeem) selected = earliestCredit(list);
+      const stale = dispatchFailure(await getProviderConnectionById(original.id));
+      if (stale) return stale;
       if (!redeem) return json(list);
-      selected = earliestCredit(list);
       if (!selected) return failure(409, "No Codex reset credits available.", "no_credit");
       redeemRequestId = crypto.randomUUID();
     }
-
-    // The list or an OAuth refresh can outlive a connection edit or an import.
-    const latest = await getProviderConnectionById(original.id);
-    if (!current(latest)) return changed();
     if (Date.parse(selected.expiresAt) <= Date.now()) return unavailable();
     action.unconfirmed = true;
     const result = await consumeCodexRateLimitResetCredit(
-      latest.accessToken, redeemRequestId, policy, selected.id, original.providerSpecificData, { signal },
+      connection.accessToken, redeemRequestId, policy, selected.id, original.providerSpecificData, { signal },
     );
     action.unconfirmed = false;
     if (!result.ok) return unavailable();
@@ -115,7 +153,7 @@ async function handleAccount(original, redeem, action) {
     checkDeadline();
     if (!(error instanceof CodexResetAuthError)) throw error;
     action.unconfirmed = false;
-    if (connection.authType !== "oauth" || !isCodexResetToken(connection.refreshToken)) return unauthorized();
+    if (!canRefresh || !isCodexResetToken(connection.refreshToken)) return unauthorized();
     // Retry only a definite authentication rejection, once. A selected credit
     // and its server-generated redemption ID belong to the entire action.
     const denied = await refresh(true);
@@ -157,12 +195,13 @@ async function handle(request, { params }, redeem) {
     if (connection.provider !== "codex" || !["oauth", "access_token"].includes(connection.authType)) {
       return json({ error: "Codex reset credits require a Codex OAuth or access-token connection." }, 400);
     }
+    const denied = admissionFailure(connection, redeem);
+    if (denied) return denied;
     if (!isCodexResetToken(connection.accessToken)
         || (connection.authType === "oauth" && connection.refreshToken && !isCodexResetToken(connection.refreshToken))) {
       return unauthorized();
     }
     if (redeem) {
-      if (connection.isActive === false) return changed();
       const accountId = getCodexAccountId(connection.providerSpecificData);
       // The connection lookup initialized this adapter. All route bundles and
       // same-host workers contend on both scopes before listing any credits.

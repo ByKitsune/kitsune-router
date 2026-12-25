@@ -5,9 +5,28 @@ import withRuntimeI18nPage from "@/i18n/withRuntimeI18nPage";
 
 import "../profile/operations.css";
 
-import { useCallback, useEffect, useMemo, useState, useRef } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState, useRef } from "react";
 import { Badge, Button, Card, CardSkeleton, Input, Modal, Select, Toggle, ConfirmModal } from "@/shared/components";
 import { useNotificationStore } from "@/store/notificationStore";
+import { forEachRow, setRowsActive, useVisibleSelection } from "@/shared/hooks/useVisibleSelection.js";
+import { adminErrorMessage } from "@/shared/utils/adminError.js";
+
+const POOLS_PER_PAGE = 40;
+const statusOptions = [
+  { value: "all", label: "All" },
+  { value: "enabled", label: "Enabled" },
+  { value: "disabled", label: "Disabled" },
+];
+
+// The stored URL is needed for editing and duplicate detection only. Neither
+// credentials, paths nor arbitrary query parameters belong in the list.
+function displayEndpoint(value) {
+  try {
+    const url = new URL(value.includes("://") ? value : `http://${value}`);
+    if (url.host) return `${url.protocol}//${url.host}`;
+  } catch { /* Do not echo malformed private input. */ }
+  return "Invalid proxy URL";
+}
 
 function getStatusVariant(status) {
   if (status === "active") return "success";
@@ -92,13 +111,64 @@ function ProxyPoolsPage() {
   const [importing, setImporting] = useState(false);
   const [deploying, setDeploying] = useState(false);
   const [testingId, setTestingId] = useState(null);
-  const [selectedIds, setSelectedIds] = useState([]);
+  const [query, setQuery] = useState("");
+  const [status, setStatus] = useState("all");
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [report, setReport] = useState(null);
+  const session = useRef(null);
+  const readRef = useRef(null);
+  const rangeRef = useRef(null);
+  const headingRef = useRef(null);
+  const restoreFocus = useRef(null);
   const [healthChecking, setHealthChecking] = useState(false);
   const [healthProgress, setHealthProgress] = useState({ current: 0, total: 0 });
   const [bulkBusy, setBulkBusy] = useState(false);
   const [confirmState, setConfirmState] = useState(null);
   const relayMenuRef = useRef(null);
   const notify = useNotificationStore();
+  const busy = healthChecking || bulkBusy || testingId !== null || saving || deploying || importing;
+  const search = query.trim().toLowerCase();
+  const filtered = useMemo(() => {
+    if (!search && status === "all") return proxyPools;
+    return proxyPools.filter(pool => (status === "all" || (status === "enabled") === (pool.isActive === true))
+      && (!search || pool.name.toLowerCase().includes(search)));
+  }, [proxyPools, search, status]);
+  const selection = useVisibleSelection(filtered, POOLS_PER_PAGE);
+  const { rows, selected, allSelected, selectAllRef, pageStart, pageIndex, lastPage } = selection;
+  const toEnable = selected.filter(pool => !pool.isActive);
+  const toDisable = selected.filter(pool => pool.isActive);
+  const canDelete = pool => !pool.boundConnectionCount;
+  const toDelete = selected.filter(canDelete);
+
+  // Re-check the live page at confirmation. Deletions, a health refresh or
+  // changes to the status filter must never leave hidden IDs queued for writes.
+  const confirmingDisable = confirmState?.kind === "disable";
+  const confirmTargets = confirmState ? (confirmState.single ? rows : selected).filter(pool => {
+    if (!confirmState.ids.has(pool.id)) return false;
+    if (!confirmingDisable) return canDelete(pool);
+    const checked = confirmState.ids.get(pool.id);
+    return pool.isActive && pool.proxyUrl === checked.url &&
+      (!checked.testedAt || (pool.lastTestedAt === checked.testedAt && pool.testStatus === "error"));
+  }) : [];
+  if (confirmState && !confirmTargets.length) setConfirmState(null);
+
+  const goToPage = index => {
+    selection.goToPage(index);
+    setReport(null);
+    if (index === 0 || index === lastPage) rangeRef.current?.focus();
+  };
+  const beginAction = () => {
+    restoreFocus.current = document.activeElement;
+    setReport(null);
+  };
+  useLayoutEffect(() => {
+    if (busy || !restoreFocus.current) return;
+    const trigger = restoreFocus.current;
+    restoreFocus.current = null;
+    if (document.activeElement === document.body && !confirmState) {
+      (trigger.isConnected && !trigger.disabled ? trigger : rangeRef.current || headingRef.current)?.focus();
+    }
+  }, [busy, confirmState]);
 
   useEffect(() => {
     const handleClickOutside = (e) => {
@@ -112,27 +182,38 @@ function ProxyPoolsPage() {
     return () => document.removeEventListener("mousedown", handleClickOutside);
   }, [showRelayMenu]);
 
-  const fetchProxyPools = useCallback(async () => {
-    try {
-      const res = await fetch("/api/proxy-pools?includeUsage=true", { cache: "no-store" });
-      const data = await res.json();
-      if (res.ok) {
-        setProxyPools(data.proxyPools || []);
-      }
-    } catch (error) {
-      console.log("Error fetching proxy pools:", error);
-    } finally {
-      setLoading(false);
-    }
+  const fetchProxyPools = useCallback(() => {
+    if (session.current.signal.aborted) return false;
+    readRef.current?.abort();
+    const controller = new AbortController();
+    readRef.current = controller;
+    return fetch("/api/proxy-pools?includeUsage=true", { cache: "no-store", signal: controller.signal })
+      .then(res => res.ok ? res.json() : null)
+      .then(data => {
+        if (controller.signal.aborted) return false;
+        if (!Array.isArray(data?.proxyPools)) {
+          setLoadFailed(true);
+          return false;
+        }
+        setProxyPools(data.proxyPools);
+        setLoadFailed(false);
+        return true;
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setLoadFailed(true);
+        return false;
+      })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
   }, []);
 
   useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      await fetchProxyPools();
-      if (cancelled) return;
-    })();
-    return () => { cancelled = true; };
+    const controller = new AbortController();
+    session.current = controller;
+    fetchProxyPools();
+    return () => {
+      controller.abort();
+      readRef.current?.abort();
+    };
   }, [fetchProxyPools]);
 
   const resetForm = () => {
@@ -152,6 +233,7 @@ function ProxyPoolsPage() {
   };
 
   const closeFormModal = () => {
+    if (saving) return;
     setShowFormModal(false);
     resetForm();
   };
@@ -170,238 +252,145 @@ function ProxyPoolsPage() {
     setSaving(true);
     try {
       const isEdit = !!editingProxyPool;
-      const res = await fetch(isEdit ? `/api/proxy-pools/${editingProxyPool.id}` : "/api/proxy-pools", {
+      const res = await fetch(isEdit ? `/api/proxy-pools/${encodeURIComponent(editingProxyPool.id)}` : "/api/proxy-pools", {
         method: isEdit ? "PUT" : "POST",
+        signal: session.current.signal,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
 
+      if (session.current.signal.aborted) return;
       if (res.ok) {
         await fetchProxyPools();
+        if (session.current.signal.aborted) return;
         closeFormModal();
         notify.success(editingProxyPool ? "Proxy pool updated" : "Proxy pool created");
       } else {
         const data = await res.json();
-        notify.error(data.error || "Failed to save proxy pool");
+        if (!session.current.signal.aborted) notify.error(adminErrorMessage(data.error, "Failed to save proxy pool"));
       }
-    } catch (error) {
-      console.log("Error saving proxy pool:", error);
+    } catch {
+      if (!session.current.signal.aborted) notify.error("Failed to save proxy pool");
     } finally {
       setSaving(false);
     }
   };
 
-  const handleDelete = async (proxyPool) => {
-    setConfirmState({
-      title: "Delete Proxy Pool",
-      message: `Delete proxy pool "${proxyPool.name}"?`,
-      onConfirm: async () => {
-        setConfirmState(null);
-        try {
-          const res = await fetch(`/api/proxy-pools/${proxyPool.id}`, { method: "DELETE" });
-          if (res.ok) {
-            setProxyPools((prev) => prev.filter((item) => item.id !== proxyPool.id));
-            notify.success("Proxy pool deleted");
-            return;
-          }
-
-          const data = await res.json();
-          if (res.status === 409) {
-            notify.warning(`Cannot delete: ${data.boundConnectionCount || 0} connection(s) are still using this pool.`);
-          } else {
-            notify.error(data.error || "Failed to delete proxy pool");
-          }
-        } catch (error) {
-          console.log("Error deleting proxy pool:", error);
-          notify.error("Failed to delete proxy pool");
-        }
-      }
-    });
+  const requestDelete = (targets, single = false) => {
+    if (!targets.length || busy) return;
+    setConfirmState({ kind: "delete", ids: new Set(targets.map(pool => pool.id)), single });
   };
 
-  const handleTest = async (proxyPoolId) => {
+  const deletePools = async () => {
+    if (!confirmTargets.length || busy) return;
+    const { signal } = session.current;
+    setConfirmState(null);
+    beginAction();
+    setBulkBusy(true);
+    const deleted = new Set();
+    const failed = new Set();
+    let bound = 0;
+    await forEachRow(confirmTargets, signal, async ({ id }) => {
+      try {
+        const response = await fetch(`/api/proxy-pools/${encodeURIComponent(id)}`, { method: "DELETE", signal });
+        if (response.status === 409) bound++;
+        if (response.ok && (await response.json()).success === true) {
+          deleted.add(id);
+          return;
+        }
+      } catch { /* Never replay a DELETE after an ambiguous response. */ }
+      failed.add(id);
+    });
+    if (signal.aborted) return;
+    setProxyPools(prev => prev.filter(pool => !deleted.has(pool.id)));
+    if (!confirmState.single) selection.retainSelection(failed);
+    if (failed.size) await fetchProxyPools();
+    if (signal.aborted) return;
+    setReport({
+      error: failed.size > 0,
+      text: translate("Proxy pools deleted: {deleted}. In use: {bound}. Failed: {failed}.", {
+        deleted: deleted.size, bound, failed: failed.size - bound,
+      }),
+    });
+    setBulkBusy(false);
+  };
+
+  const handleTest = async proxyPoolId => {
+    const { signal } = session.current;
+    beginAction();
     setTestingId(proxyPoolId);
     try {
-      const res = await fetch(`/api/proxy-pools/${proxyPoolId}/test`, { method: "POST" });
+      const res = await fetch(`/api/proxy-pools/${encodeURIComponent(proxyPoolId)}/test`, { method: "POST", signal });
       const data = await res.json();
-
-      if (!res.ok) {
-        notify.error(data.error || "Failed to test proxy");
+      if (signal.aborted) return;
+      if (!res.ok || typeof data?.ok !== "boolean") {
+        notify.error("Failed to test proxy");
         return;
       }
-
       await fetchProxyPools();
+      if (signal.aborted) return;
       if (data.ok) notify.success("Proxy test passed");
-      else notify.error(data.error || translate("Proxy test returned HTTP {status}", { status: data.status }));
-    } catch (error) {
-      console.log("Error testing proxy pool:", error);
-      notify.error("Failed to test proxy");
+      else notify.error(adminErrorMessage(data.error, translate("Proxy test returned HTTP {status}", { status: data.status })));
+    } catch {
+      if (!signal.aborted) notify.error("Failed to test proxy");
     } finally {
-      setTestingId(null);
+      if (!signal.aborted) setTestingId(null);
     }
   };
 
-  const handleToggleActive = async (pool) => {
-    const next = !pool.isActive;
-    setProxyPools((prev) => prev.map((p) => p.id === pool.id ? { ...p, isActive: next } : p));
-    try {
-      const res = await fetch(`/api/proxy-pools/${pool.id}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ isActive: next }),
-      });
-      if (!res.ok) {
-        setProxyPools((prev) => prev.map((p) => p.id === pool.id ? { ...p, isActive: pool.isActive } : p));
-        notify.error("Failed to update active state");
-      }
-    } catch (error) {
-      console.log("Error toggling active:", error);
-      setProxyPools((prev) => prev.map((p) => p.id === pool.id ? { ...p, isActive: pool.isActive } : p));
-    }
-  };
-
-  const allSelected = proxyPools.length > 0 && selectedIds.length === proxyPools.length;
-  const toggleSelect = (id) => setSelectedIds((prev) => prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]);
-  const toggleSelectAll = () => setSelectedIds(allSelected ? [] : proxyPools.map((p) => p.id));
-  const clearSelection = () => setSelectedIds([]);
-
-  const bulkSetActive = async (isActive) => {
-    const targets = selectedIds.length > 0 ? selectedIds : proxyPools.map((p) => p.id);
-    if (targets.length === 0) return;
+  const setActive = async (targets, isActive, single = false) => {
+    if (!targets.length || busy) return;
+    const { signal } = session.current;
+    setConfirmState(null);
+    beginAction();
     setBulkBusy(true);
-    try {
-      let ok = 0; let failed = 0;
-      for (const id of targets) {
-        try {
-          const res = await fetch(`/api/proxy-pools/${id}`, {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ isActive }),
-          });
-          if (res.ok) ok += 1; else failed += 1;
-        } catch { failed += 1; }
-      }
-      await fetchProxyPools();
-      notify.success(`${isActive ? "Activated" : "Deactivated"} ${ok}${failed ? `, failed ${failed}` : ""}`);
-    } finally {
-      setBulkBusy(false);
-    }
-  };
-
-  const bulkDelete = async () => {
-    if (selectedIds.length === 0) return;
-    setConfirmState({
-      title: "Delete Proxy Pools",
-      message: `Delete ${selectedIds.length} proxy pool(s)?`,
-      onConfirm: async () => {
-        setConfirmState(null);
-        setBulkBusy(true);
-        try {
-          let ok = 0; let blocked = 0; let failed = 0;
-          for (const id of selectedIds) {
-            try {
-              const res = await fetch(`/api/proxy-pools/${id}`, { method: "DELETE" });
-              if (res.ok) ok += 1;
-              else if (res.status === 409) blocked += 1;
-              else failed += 1;
-            } catch { failed += 1; }
-          }
-          await fetchProxyPools();
-          clearSelection();
-          notify.success(`Deleted ${ok}${blocked ? `, ${blocked} bound` : ""}${failed ? `, ${failed} failed` : ""}`);
-        } finally {
-          setBulkBusy(false);
-        }
-      }
+    const { updated, failed } = await setRowsActive("proxy-pools", targets, isActive, signal);
+    if (signal.aborted) return;
+    if (updated.size) setProxyPools(prev => prev.map(pool => updated.has(pool.id) ? { ...pool, isActive } : pool));
+    if (!single) selection.retainSelection(failed);
+    if (failed.size) await fetchProxyPools();
+    if (signal.aborted) return;
+    if (!single || failed.size) setReport({
+      error: failed.size > 0,
+      text: translate("Proxy pools updated: {updated}. Failed: {failed}.", { updated: updated.size, failed: failed.size }),
     });
+    setBulkBusy(false);
   };
 
   const handleHealthCheck = async () => {
-    const targets = selectedIds.length > 0
-      ? proxyPools.filter((p) => selectedIds.includes(p.id))
-      : proxyPools;
-    if (targets.length === 0) return;
+    if (!selected.length || busy) return;
+    const { signal } = session.current;
+    beginAction();
     setHealthChecking(true);
-    setHealthProgress({ current: 0, total: targets.length });
-    let alive = 0;
+    setHealthProgress({ current: 0, total: selected.length });
+    let passed = 0;
     let failed = 0;
     let unchecked = 0;
-    const disableIds = [];
     let done = 0;
-    const CONCURRENCY = 10;
-    const queue = [...targets];
-
-    const worker = async () => {
-      while (queue.length > 0) {
-        const pool = queue.shift();
-        if (!pool) break;
-        try {
-          const res = await fetch(`/api/proxy-pools/${pool.id}/test`, { method: "POST" });
-          const data = await res.json();
-          if (!res.ok) unchecked += 1;
-          else if (data.ok) alive += 1;
-          else {
-            failed += 1;
-            if (pool.isActive) disableIds.push(pool.id);
-          }
-        } catch {
-          unchecked += 1;
-        } finally {
-          done += 1;
-          setHealthProgress({ current: done, total: targets.length });
-        }
+    const disable = new Map();
+    await forEachRow(selected, signal, async pool => {
+      try {
+        const response = await fetch(`/api/proxy-pools/${encodeURIComponent(pool.id)}/test`, { method: "POST", signal });
+        const data = response.ok ? await response.json() : null;
+        if (data?.ok === true) passed++;
+        else if (data?.ok === false) {
+          failed++;
+          if (pool.isActive) disable.set(pool.id, { url: pool.proxyUrl, testedAt: data.testedAt });
+        } else unchecked++;
+      } catch {
+        unchecked++;
+      } finally {
+        if (!signal.aborted) setHealthProgress({ current: ++done, total: selected.length });
       }
-    };
-
-    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, targets.length) }, worker));
-    await fetchProxyPools();
+    }, 10);
+    if (signal.aborted) return;
+    const refreshed = await fetchProxyPools();
+    if (signal.aborted) return;
     setHealthChecking(false);
-    setHealthProgress({ current: 0, total: 0 });
-
-    const summary = translate("Health checks: {passed} passed, {failed} failed, {unchecked} unavailable.", { passed: alive, failed, unchecked });
-    if (disableIds.length > 0) {
-      setConfirmState({
-        title: "Disable proxies that failed the check?",
-        message: `${summary} ${disableIds.length === 1 ? translate("Disable 1 enabled proxy?") : translate("Disable {count} enabled proxies?", { count: disableIds.length })}`,
-        onConfirm: async () => {
-          setConfirmState(null);
-          setBulkBusy(true);
-          try {
-            let disabled = 0;
-            for (const id of disableIds) {
-              try {
-                const res = await fetch(`/api/proxy-pools/${id}`, {
-                  method: "PUT",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({ isActive: false }),
-                });
-                if (res.ok) disabled += 1;
-              } catch { /* Count only confirmed updates. */ }
-            }
-            await fetchProxyPools();
-            const message = translate("Disabled {disabled} of {total} proxies", { disabled, total: disableIds.length });
-            if (disabled === disableIds.length) notify.success(message);
-            else notify.error(message);
-          } finally {
-            setBulkBusy(false);
-          }
-        }
-      });
-    } else if (unchecked || failed) {
-      notify.error(summary);
-    } else {
-      notify.success(summary);
-    }
+    const summary = translate("Health checks: {passed} passed, {failed} failed, {unchecked} unavailable.", { passed, failed, unchecked });
+    setReport({ text: summary, error: unchecked > 0 || failed > 0 });
+    if (refreshed && disable.size) setConfirmState({ kind: "disable", ids: disable, summary });
   };
-
-  // Cleanup selectedIds when pools change
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      if (!cancelled) setSelectedIds((prev) => prev.filter((id) => proxyPools.some((p) => p.id === id)));
-    })();
-    return () => { cancelled = true; };
-  }, [proxyPools]);
 
   const openBatchImportModal = () => {
     setBatchImportText("");
@@ -448,21 +437,23 @@ function ProxyPoolsPage() {
     setDeploying(true);
     try {
       const res = await fetch("/api/proxy-pools/vercel-deploy", {
+        signal: session.current.signal,
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(vercelForm),
       });
       const data = await res.json();
+      if (session.current.signal.aborted) return;
       if (res.ok) {
         await fetchProxyPools();
+        if (session.current.signal.aborted) return;
         closeVercelModal();
         notify.success(`Deployed: ${data.deployUrl}`);
       } else {
-        notify.error(data.error || "Deploy failed");
+        notify.error(adminErrorMessage(data.error, "Deploy failed"));
       }
-    } catch (error) {
-      console.log("Error deploying Vercel relay:", error);
-      notify.error("Deploy failed");
+    } catch {
+      if (!session.current.signal.aborted) notify.error("Deploy failed");
     } finally {
       setDeploying(false);
     }
@@ -473,21 +464,23 @@ function ProxyPoolsPage() {
     setDeploying(true);
     try {
       const res = await fetch("/api/proxy-pools/cloudflare-deploy", {
+        signal: session.current.signal,
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(cloudflareForm),
       });
       const data = await res.json();
+      if (session.current.signal.aborted) return;
       if (res.ok) {
         await fetchProxyPools();
+        if (session.current.signal.aborted) return;
         closeCloudflareModal();
         notify.success(`Deployed: ${data.deployUrl}`);
       } else {
-        notify.error(data.error || "Deploy failed");
+        notify.error(adminErrorMessage(data.error, "Deploy failed"));
       }
-    } catch (error) {
-      console.log("Error deploying Cloudflare relay:", error);
-      notify.error("Deploy failed");
+    } catch {
+      if (!session.current.signal.aborted) notify.error("Deploy failed");
     } finally {
       setDeploying(false);
     }
@@ -498,21 +491,23 @@ function ProxyPoolsPage() {
     setDeploying(true);
     try {
       const res = await fetch("/api/proxy-pools/deno-deploy", {
+        signal: session.current.signal,
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(denoForm),
       });
       const data = await res.json();
+      if (session.current.signal.aborted) return;
       if (res.ok) {
         await fetchProxyPools();
+        if (session.current.signal.aborted) return;
         closeDenoModal();
         notify.success(`Deployed: ${data.deployUrl}`);
       } else {
-        notify.error(data.error || "Deploy failed");
+        notify.error(adminErrorMessage(data.error, "Deploy failed"));
       }
-    } catch (error) {
-      console.log("Error deploying Deno relay:", error);
-      notify.error("Deploy failed");
+    } catch {
+      if (!session.current.signal.aborted) notify.error("Deploy failed");
     } finally {
       setDeploying(false);
     }
@@ -542,7 +537,7 @@ function ProxyPoolsPage() {
       const parsed = new URL(proxyUrl);
       return {
         proxyUrl: parsed.toString(),
-        name: `Imported ${host}:${port}`,
+        name: `Imported ${parsed.host}`,
       };
     }
 
@@ -572,60 +567,53 @@ function ProxyPoolsPage() {
             lineNumber: index + 1,
           });
         }
-      } catch (error) {
-        invalidLines.push(`Line ${index + 1}: ${error.message}`);
+      } catch {
+        invalidLines.push(index + 1);
       }
     });
 
     if (invalidLines.length > 0) {
-      notify.error(`Invalid proxy format:\n${invalidLines.join("\n")}`);
+      notify.error(translate("Invalid proxy format on lines: {lines}", { lines: invalidLines.join(", ") }));
       return;
     }
 
+    const { signal } = session.current;
     setImporting(true);
-    try {
-      const existingKeys = new Set(
-        proxyPools.map((pool) => `${(pool.proxyUrl || "").trim()}|||${(pool.noProxy || "").trim()}`)
-      );
-
-      let created = 0;
-      let skipped = 0;
-      let failed = 0;
-
-      for (const entry of parsedEntries) {
-        const dedupeKey = `${entry.proxyUrl}|||`;
-        if (existingKeys.has(dedupeKey)) {
-          skipped += 1;
-          continue;
-        }
-
-        const res = await fetch("/api/proxy-pools", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            name: entry.name,
-            proxyUrl: entry.proxyUrl,
-            noProxy: "",
-            isActive: true,
-          }),
+    const seen = new Set(proxyPools.filter(pool => !pool.noProxy?.trim()).map(pool => pool.proxyUrl.trim()));
+    const unique = parsedEntries.filter(({ proxyUrl }) => {
+      if (seen.has(proxyUrl)) return false;
+      seen.add(proxyUrl);
+      return true;
+    });
+    let created = 0;
+    const failed = new Set();
+    await forEachRow(unique, signal, async entry => {
+      try {
+        const response = await fetch("/api/proxy-pools", {
+          method: "POST", signal, headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: entry.name, proxyUrl: entry.proxyUrl, noProxy: "", isActive: true }),
         });
-
-        if (res.ok) {
-          created += 1;
-          existingKeys.add(dedupeKey);
-        } else {
-          failed += 1;
+        if (response.ok && (await response.json()).proxyPool?.id) {
+          created++;
+          return;
         }
-      }
-
-      await fetchProxyPools();
+      } catch { /* A failed import must not hide earlier successful entries. */ }
+      failed.add(entry.lineNumber);
+    });
+    if (signal.aborted) return;
+    await fetchProxyPools();
+    if (signal.aborted) return;
+    setImporting(false);
+    const message = translate("Proxy pools created: {created}. Skipped: {skipped}. Failed: {failed}.", {
+      created, skipped: parsedEntries.length - unique.length, failed: failed.size,
+    });
+    if (failed.size) {
+      setBatchImportText(lines.filter((_, i) => failed.has(i + 1)).join("\n"));
+      notify.error(message);
+    } else {
+      setBatchImportText("");
       setShowBatchImportModal(false);
-      notify.success(`Batch import completed: Created ${created}, Skipped ${skipped}, Failed ${failed}`);
-    } catch (error) {
-      console.log("Error batch importing proxies:", error);
-      notify.error("Batch import failed");
-    } finally {
-      setImporting(false);
+      notify.success(message);
     }
   };
 
@@ -648,7 +636,7 @@ function ProxyPoolsPage() {
       <div className="operations-heading operations-heading-row">
         <div className="min-w-0">
           <p className="mb-2 text-[11px] font-semibold uppercase tracking-[0.18em] text-primary">Network workspace</p>
-          <h1 className="text-2xl font-semibold tracking-[-0.045em] sm:text-3xl">Your routes to the outside</h1>
+          <h1 ref={headingRef} tabIndex={-1} className="text-2xl font-semibold tracking-[-0.045em] sm:text-3xl">Your routes to the outside</h1>
           <p className="mt-3 max-w-xl text-sm leading-6 text-text-muted">Organize proxy pools and relay connections for your provider traffic.</p>
         </div>
 
@@ -658,6 +646,7 @@ function ProxyPoolsPage() {
               size="sm"
               variant="secondary"
               icon="rocket_launch"
+              disabled={busy || loadFailed}
               onClick={() => setShowRelayMenu(!showRelayMenu)}
             >
               Deploy Relay
@@ -702,69 +691,73 @@ function ProxyPoolsPage() {
             )}
           </div>
 
-          <Button size="sm" variant="secondary" icon="upload" onClick={openBatchImportModal}>
+          <Button size="sm" variant="secondary" icon="upload" disabled={busy || loadFailed} onClick={openBatchImportModal}>
             Batch Import
           </Button>
-          <Button size="sm" icon="add" onClick={openCreateModal}>Add Proxy Pool</Button>
+          <Button size="sm" icon="add" disabled={busy || loadFailed} onClick={openCreateModal}>Add Proxy Pool</Button>
         </div>
       </div>
 
+      {loadFailed ? (
+        <Card>
+          <div role="alert" className="flex flex-wrap items-center gap-3 text-sm text-red-600 dark:text-red-400">
+            Could not load proxy pools.
+            <Button variant="secondary" size="sm" onClick={fetchProxyPools}>Retry</Button>
+          </div>
+        </Card>
+      ) : <>
       <div className="operations-stat-strip" aria-label="Proxy pool summary">
         <div><p className="operations-stat-label">Total</p><p className="operations-stat-value">{proxyPools.length}</p></div>
-        <div><p className="operations-stat-label">Active</p><p className="operations-stat-value">{activeCount}</p></div>
-        <div><p className="operations-stat-label">Inactive</p><p className="operations-stat-value">{proxyPools.length - activeCount}</p></div>
+        <div><p className="operations-stat-label">Enabled</p><p className="operations-stat-value">{activeCount}</p></div>
+        <div><p className="operations-stat-label">Disabled</p><p className="operations-stat-value">{proxyPools.length - activeCount}</p></div>
       </div>
       <Card>
-        <div className="operations-toolbar mb-4 border-b border-border-subtle pb-4">
-          {proxyPools.length > 0 && (
-            <label className="flex items-center gap-1.5 text-xs text-text-muted cursor-pointer">
-              <input
-                type="checkbox"
-                checked={allSelected}
-                onChange={toggleSelectAll}
-                className="size-4 rounded border-black/20 dark:border-white/20"
-              />
-              {allSelected ? "Unselect all" : "Select all"}
-            </label>
-          )}
-          <div className="flex flex-wrap gap-2"><Badge variant="default">Total: {proxyPools.length}</Badge><Badge variant="success">Active: {activeCount}</Badge></div>
-        </div>
-
-        {(selectedIds.length > 0 || healthChecking) && (
-          <div className="mb-4 flex flex-wrap items-center gap-2 rounded-lg border border-primary/30 bg-primary/5 px-3 py-2">
-            <span className="material-symbols-outlined text-[18px] text-primary">checklist</span>
-            <span className="text-xs font-medium text-primary">
-              {selectedIds.length > 0 ? `${selectedIds.length} selected` : "All pools"}
-            </span>
-            <div className="ml-auto flex flex-wrap items-center gap-2">
-              <Button
-                size="sm"
-                icon={healthChecking ? "progress_activity" : "health_and_safety"}
-                onClick={handleHealthCheck}
-                disabled={healthChecking || bulkBusy || proxyPools.length === 0}
-              >
-                {healthChecking ? `Checking ${healthProgress.current}/${healthProgress.total}` : "Health Check"}
-              </Button>
-              {selectedIds.length > 0 && (
-                <>
-                  <Button size="sm" variant="secondary" icon="toggle_on" onClick={() => bulkSetActive(true)} disabled={bulkBusy || healthChecking}>
-                    Activate
-                  </Button>
-                  <Button size="sm" variant="secondary" icon="toggle_off" onClick={() => bulkSetActive(false)} disabled={bulkBusy || healthChecking}>
-                    Deactivate
-                  </Button>
-                  <Button size="sm" variant="secondary" icon="delete" onClick={bulkDelete} disabled={bulkBusy || healthChecking}>
-                    Delete
-                  </Button>
-                  <Button size="sm" variant="ghost" onClick={clearSelection} disabled={bulkBusy || healthChecking}>
-                    Clear
-                  </Button>
-                </>
-              )}
+        {proxyPools.length > 0 && (
+          <div className="operations-toolbar border-b border-border-subtle pb-3">
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+              <Input icon="search" type="search" value={query} aria-label="Search proxy pools" placeholder="Search by name"
+                className="flex-[1_1_12rem] sm:max-w-xs" inputClassName="sm:min-h-9 sm:py-1.5" disabled={busy}
+                onChange={event => { setQuery(event.target.value); selection.goToPage(0); setReport(null); }} />
+              <Select aria-label="Filter proxy pools by status" value={status} options={statusOptions} disabled={busy}
+                selectClassName="sm:min-h-9 sm:py-1.5"
+                onChange={event => { setStatus(event.target.value); selection.goToPage(0); setReport(null); }} />
             </div>
+            {rows.length > 0 && <div className="flex flex-wrap items-center gap-x-2">
+              <span ref={rangeRef} tabIndex={-1} aria-live="polite" aria-atomic="true" className="text-xs tabular-nums text-text-muted">
+                {pageStart + 1}–{pageStart + rows.length} / {filtered.length}
+              </span>
+              {lastPage > 0 && <div className="flex items-center">
+                {lastPage > 1 && <Button variant="ghost" size="sm" icon="first_page" className="w-11" aria-label="First Page" disabled={busy || !pageIndex} onClick={() => goToPage(0)} />}
+                <Button variant="ghost" size="sm" icon="chevron_left" className="w-11" aria-label="Previous page" disabled={busy || !pageIndex} onClick={() => goToPage(pageIndex - 1)} />
+                <Button variant="ghost" size="sm" icon="chevron_right" className="w-11" aria-label="Next page" disabled={busy || pageIndex === lastPage} onClick={() => goToPage(pageIndex + 1)} />
+                {lastPage > 1 && <Button variant="ghost" size="sm" icon="last_page" className="w-11" aria-label="Last Page" disabled={busy || pageIndex === lastPage} onClick={() => goToPage(lastPage)} />}
+              </div>}
+            </div>}
           </div>
         )}
-
+        {rows.length > 0 && <div className="operations-toolbar border-b border-border-subtle py-2">
+          <label className="flex min-h-9 cursor-pointer items-center gap-3 text-xs font-medium">
+            <input type="checkbox" ref={selectAllRef} checked={allSelected} onChange={selection.selectAll}
+              disabled={busy} className="size-4 shrink-0 accent-primary" />
+            {lastPage > 0 ? "Select page" : "Select all"}
+          </label>
+          {selected.length > 0 ? <>
+            <span role="status" className="mr-auto text-xs font-medium tabular-nums text-primary">
+              {translate("{count} selected", { count: selected.length })}
+            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button size="sm" icon={healthChecking ? "progress_activity" : "health_and_safety"} disabled={busy} onClick={handleHealthCheck}>
+                {healthChecking ? translate("Checking {current}/{total}", healthProgress) : "Health Check"}
+              </Button>
+              <Button size="sm" variant="secondary" icon="toggle_on" disabled={busy || !toEnable.length} onClick={() => setActive(toEnable, true)}>Activate</Button>
+              <Button size="sm" variant="secondary" icon="toggle_off" disabled={busy || !toDisable.length} onClick={() => setActive(toDisable, false)}>Deactivate</Button>
+              <Button size="sm" variant="secondary" icon="delete" disabled={busy || !toDelete.length} onClick={() => requestDelete(toDelete)}>Delete</Button>
+              <Button size="sm" variant="ghost" onClick={selection.clearSelection} disabled={busy}>Clear</Button>
+            </div>
+            {toDelete.length < selected.length && <p className="w-full text-xs text-text-muted">Pools in use cannot be deleted.</p>}
+          </> : <span className="hidden text-xs text-text-muted sm:inline">Shift-click to select a range.</span>}
+        </div>}
+        {report && <p role={report.error ? "alert" : "status"} className={`pt-3 text-sm ${report.error ? "text-red-600 dark:text-red-400" : "text-text-muted"}`}>{report.text}</p>}
         {proxyPools.length === 0 ? (
           <div className="text-center py-10">
             <p className="text-text-main font-medium mb-1">No proxy pool entries yet</p>
@@ -773,25 +766,32 @@ function ProxyPoolsPage() {
             </p>
             <Button icon="add" onClick={openCreateModal}>Add Proxy Pool</Button>
           </div>
+        ) : rows.length === 0 ? (
+          <div className="flex flex-wrap items-center justify-center gap-3 py-8 text-sm text-text-muted">
+            No proxy pools match your filters.
+            <Button variant="secondary" size="sm" onClick={() => {
+              setQuery(""); setStatus("all"); selection.goToPage(0); setReport(null); headingRef.current?.focus();
+            }}>Clear filters</Button>
+          </div>
         ) : (
-          <div className="flex flex-col divide-y divide-black/[0.04] dark:divide-white/[0.05]">
-            {proxyPools.map((pool) => (
-              <div key={pool.id} className="flex min-w-0 flex-col gap-4 py-5 lg:flex-row lg:items-center lg:justify-between">
+          <fieldset aria-label="Proxy pools" aria-busy={busy} disabled={busy} className="flex min-w-0 flex-col divide-y divide-border-subtle">
+            {rows.map(pool => (
+              <div role="group" aria-label={pool.name} key={pool.id} className="flex min-w-0 flex-col gap-2 py-4 lg:flex-row lg:items-center lg:justify-between">
                 <div className="flex items-start gap-3 min-w-0 flex-1">
                   <input
                     type="checkbox"
-                    checked={selectedIds.includes(pool.id)}
-                    onChange={() => toggleSelect(pool.id)}
-                    className="mt-1 size-4 shrink-0 rounded border-black/20 dark:border-white/20"
+                    aria-label={translate("Select {name}", { name: pool.name })}
+                    {...selection.checkboxProps(pool.id)}
+                    className="mt-1 size-4 shrink-0 accent-primary"
                   />
                   <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2 flex-wrap">
-                    <p className="min-w-0 max-w-full truncate text-sm font-medium sm:max-w-[18rem]">{pool.name}</p>
+                    <p data-i18n-skip title={pool.name} className="min-w-0 max-w-full truncate text-sm font-medium sm:max-w-[18rem]">{pool.name}</p>
                     <Badge variant={getStatusVariant(pool.testStatus)} size="sm" dot>
                       {pool.testStatus === "active" ? "check passed" : pool.testStatus || "unknown"}
                     </Badge>
                     <Badge variant={pool.isActive ? "success" : "default"} size="sm">
-                      {pool.isActive ? "active" : "inactive"}
+                      {pool.isActive ? "Enabled" : "Disabled"}
                     </Badge>
                     {["vercel", "cloudflare", "deno"].includes(pool.type) && (
                       <Badge variant="default" size="sm">{pool.type} relay</Badge>
@@ -800,14 +800,14 @@ function ProxyPoolsPage() {
                       {pool.boundConnectionCount || 0} bound
                     </Badge>
                   </div>
-                  <p className="mt-1 break-all font-mono text-xs leading-5 text-text-muted">{pool.proxyUrl}</p>
+                  <p className="mt-1 break-all font-mono text-xs leading-5 text-text-muted">{displayEndpoint(pool.proxyUrl)}</p>
                   {pool.noProxy ? (
                     <p className="break-all text-xs leading-5 text-text-muted">No proxy: {pool.noProxy}</p>
                   ) : null}
                   <p className="mt-1 break-words text-[11px] leading-5 text-text-muted">
                     Last tested: {formatDateTime(pool.lastTestedAt)}
                     {Number.isFinite(pool.lastTestElapsedMs) ? ` · ${pool.lastTestElapsedMs} ms` : ""}
-                    {pool.lastError ? ` · ${pool.lastError}` : ""}
+                    {pool.lastError ? ` · ${adminErrorMessage(pool.lastError)}` : ""}
                   </p>
                   </div>
                 </div>
@@ -816,14 +816,14 @@ function ProxyPoolsPage() {
                   <Toggle
                     size="sm"
                     checked={pool.isActive === true}
-                    onChange={() => handleToggleActive(pool)}
-                    title={pool.isActive ? "Disable" : "Enable"}
+                    onChange={active => setActive([pool], active, true)}
+                    aria-label={pool.isActive ? "Disable" : "Enable"}
                   />
                   <button
                     onClick={() => handleTest(pool.id)}
                     className="p-2 rounded hover:bg-black/5 dark:hover:bg-white/5 text-text-muted hover:text-primary"
                     title="Test proxy"
-                    disabled={testingId === pool.id}
+                    aria-label="Test proxy"
                   >
                     <span
                       className="material-symbols-outlined text-[18px]"
@@ -836,22 +836,26 @@ function ProxyPoolsPage() {
                     onClick={() => openEditModal(pool)}
                     className="p-2 rounded hover:bg-black/5 dark:hover:bg-white/5 text-text-muted hover:text-primary"
                     title="Edit"
+                    aria-label="Edit"
                   >
                     <span className="material-symbols-outlined text-[18px]">edit</span>
                   </button>
                   <button
-                    onClick={() => handleDelete(pool)}
-                    className="p-2 rounded hover:bg-red-500/10 text-red-500"
-                    title="Delete"
+                    onClick={() => requestDelete([pool], true)}
+                    className="rounded p-2 text-red-500 hover:bg-red-500/10 disabled:cursor-not-allowed disabled:opacity-40"
+                    disabled={!canDelete(pool)}
+                    aria-label="Delete"
+                    title={canDelete(pool) ? "Delete" : "Pools in use cannot be deleted."}
                   >
                     <span className="material-symbols-outlined text-[18px]">delete</span>
                   </button>
                 </div>
               </div>
             ))}
-          </div>
+          </fieldset>
         )}
       </Card>
+      </>}
 
       <Modal
         isOpen={showBatchImportModal}
@@ -863,6 +867,8 @@ function ProxyPoolsPage() {
             <label className="text-sm font-medium text-text-main mb-1 block">Paste Proxy List (One per line)</label>
             <textarea
               value={batchImportText}
+              disabled={importing}
+              aria-label="Paste Proxy List (One per line)"
               onChange={(e) => setBatchImportText(e.target.value)}
               placeholder={"http://user:pass@127.0.0.1:7897\n127.0.0.1:7897:user:pass"}
               className="w-full min-h-[180px] py-2 px-3 text-sm text-text-main bg-white dark:bg-white/5 border border-black/10 dark:border-white/10 rounded-md focus:ring-1 focus:ring-primary/30 focus:border-primary/50 focus:outline-none transition-all"
@@ -1052,19 +1058,24 @@ function ProxyPoolsPage() {
         <div className="flex flex-col gap-4">
           <Input
             label="Name"
+            disabled={saving}
             value={formData.name}
             onChange={(e) => setFormData((prev) => ({ ...prev, name: e.target.value }))}
             placeholder="Office Proxy"
           />
           <Input
             label="Proxy URL"
+            type="password"
+            autoComplete="off"
+            hint={editingProxyPool ? displayEndpoint(editingProxyPool.proxyUrl) : undefined}
             value={formData.proxyUrl}
-            disabled={editingProxyPool?.managedRelay === true}
+            disabled={saving || editingProxyPool?.managedRelay === true}
             onChange={(e) => setFormData((prev) => ({ ...prev, proxyUrl: e.target.value }))}
             placeholder="http://127.0.0.1:7897"
           />
           <Input
             label="No Proxy"
+            disabled={saving}
             value={formData.noProxy}
             onChange={(e) => setFormData((prev) => ({ ...prev, noProxy: e.target.value }))}
             placeholder="localhost,127.0.0.1,.internal"
@@ -1078,6 +1089,7 @@ function ProxyPoolsPage() {
             </div>
             <Toggle
               checked={formData.isActive === true}
+              aria-label="Active"
               onChange={() => setFormData((prev) => ({ ...prev, isActive: !prev.isActive }))}
               disabled={saving}
             />
@@ -1090,6 +1102,7 @@ function ProxyPoolsPage() {
             </div>
             <Toggle
               checked={formData.strictProxy === true}
+              aria-label="Strict Proxy"
               onChange={() => setFormData((prev) => ({ ...prev, strictProxy: !prev.strictProxy }))}
               disabled={saving}
             />
@@ -1112,11 +1125,15 @@ function ProxyPoolsPage() {
 
       {/* Confirm Modal */}
       <ConfirmModal
-        isOpen={!!confirmState}
+        isOpen={confirmTargets.length > 0}
         onClose={() => setConfirmState(null)}
-        onConfirm={confirmState?.onConfirm}
-        title={confirmState?.title || "Confirm"}
-        message={confirmState?.message}
+        onConfirm={confirmingDisable ? () => setActive(confirmTargets, false) : deletePools}
+        title={confirmingDisable ? "Disable proxies that failed the check?" : confirmState?.single ? "Delete Proxy Pool" : "Delete Proxy Pools"}
+        message={confirmingDisable
+          ? `${confirmState.summary} ${confirmTargets.length === 1 ? translate("Disable 1 enabled proxy?") : translate("Disable {count} enabled proxies?", { count: confirmTargets.length })}`
+          : confirmState?.single
+            ? translate('Delete proxy pool "{name}"?', { name: confirmTargets[0]?.name })
+            : translate("Delete {count} proxy pool(s)?", { count: confirmTargets.length })}
         variant="danger"
       />
     </div>

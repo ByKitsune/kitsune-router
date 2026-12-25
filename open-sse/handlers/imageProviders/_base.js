@@ -4,7 +4,13 @@ import { canonicalizeUsage, extractUsage } from "../../utils/usageTracking.js";
 import { MAX_UPSTREAM_ERROR_BYTES, parseUpstreamError } from "../../utils/error.js";
 import { mediaBodyChunks, readMediaBody } from "../../utils/mediaBody.js";
 import { detectImageMime, fetchImageAsBase64, parseDataUri } from "../../translator/concerns/image.js";
-import { hasAccountProxyPolicy } from "../../utils/accountTransport.js";
+import { discardAccountResponse, hasAccountProxyPolicy } from "../../utils/accountTransport.js";
+import { codexQuotaCode, codexQuotaResetAtMs } from "../../utils/codexQuota.js";
+import { isRequestValidationError } from "../../services/accountFallback.js";
+import { hasResponseWork } from "../../utils/incurredUsage.js";
+import { hasExplicitVeto, retryVetoed } from "../../config/accountTransport.js";
+import { unmarkedManagedRelayDenials } from "../../config/managedRelay.js";
+import { imageFailureStatus, waitForImage } from "./lifecycle.js";
 import { IMAGE_POLLING_ORIGINS } from "../../config/imagePolling.js";
 import {
   IMAGE_BASE64_PATTERN, MAX_IMAGE_RESPONSE_BYTES, IMAGE_RESPONSE_BODY_TIMEOUT_MS, IMAGE_RESPONSE_CHUNK_BATCH,
@@ -12,7 +18,7 @@ import {
 } from "../../config/mediaConfig.js";
 
 export function decodeImageBase64(value, maxBytes = MAX_IMAGE_RESPONSE_BYTES) {
-  if (typeof value !== "string" || !value || value.length > 4 * Math.ceil(maxBytes / 3) || !IMAGE_BASE64_PATTERN.test(value)) return null;
+  if (typeof value !== "string" || !value || value.length % 4 || value.length > 4 * Math.ceil(maxBytes / 3) || !IMAGE_BASE64_PATTERN.test(value)) return null;
   const bytes = Buffer.from(value, "base64");
   if (bytes.length < 12 || bytes.length > maxBytes || bytes.toString("base64") !== value) return null;
   const mimeType = detectImageMime(bytes);
@@ -42,7 +48,9 @@ export function assertImagePollingUrl(value, provider) {
 // The shared transport rejects redirects; retain the policy for custom callers.
 export async function fetchImageProvider(transport, url, init = {}) {
   try {
-    const response = await transport.fetch(url, { ...init, redirect: "error" });
+    const signal = init.signal ?? transport.signal;
+    signal?.throwIfAborted();
+    const response = await waitForImage(transport.fetch(url, { ...init, redirect: "error" }), signal, discardAccountResponse);
     if (response.status >= 300 && response.status < 400) {
       void response.body?.cancel().catch(() => {});
       throw imageRoutingError("Image provider redirect refused");
@@ -57,20 +65,46 @@ export async function fetchImageProvider(transport, url, init = {}) {
 }
 
 export function reportedImageUsage(value) {
-  const raw = value?.usage ?? value?.response?.usage ?? value?.usageMetadata ?? value?.response?.usageMetadata;
+  const raw = value?.response?.usage ?? value?.usage ?? value?.usageMetadata ?? value?.usage_metadata ??
+    value?.response?.usageMetadata ?? value?.response?.usage_metadata;
   if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.estimated === true) return null;
-  const prompt = raw.prompt_tokens ?? raw.input_tokens ?? raw.promptTokenCount;
-  const thoughts = raw.thoughtsTokenCount ?? 0;
-  const output = raw.completion_tokens ?? raw.output_tokens ?? raw.candidatesTokenCount ??
-    (raw.totalTokenCount === undefined ? undefined : raw.totalTokenCount - prompt - thoughts);
+  // A provider can report an exact aggregate without giving a split. Retain
+  // only that measurement; do not infer token prices from an image count.
+  const aggregate = raw.total_tokens ?? raw.totalTokenCount ?? raw.total_token_count;
+  if (Number.isSafeInteger(aggregate) && aggregate > 0 && raw.prompt_tokens === undefined && raw.input_tokens === undefined
+      && raw.completion_tokens === undefined && raw.output_tokens === undefined && raw.promptTokenCount === undefined
+      && raw.prompt_token_count === undefined && raw.candidatesTokenCount === undefined && raw.candidates_token_count === undefined) {
+    const counts = canonicalizeUsage(extractUsage(value));
+    if (counts?.total_tokens !== aggregate || counts.usage_invalid || counts.cache_write_invalid) return null;
+    return counts;
+  }
+  const prompt = raw.prompt_tokens ?? raw.input_tokens ?? raw.promptTokenCount ?? raw.prompt_token_count;
+  const thoughts = raw.thoughtsTokenCount ?? raw.thoughts_token_count ?? 0;
+  const total = raw.totalTokenCount ?? raw.total_token_count;
+  const output = raw.completion_tokens ?? raw.output_tokens ?? raw.candidatesTokenCount ?? raw.candidates_token_count ??
+    (Number.isSafeInteger(total) ? total - prompt - thoughts : undefined);
   if (!Number.isSafeInteger(prompt) || prompt < 0 || !Number.isSafeInteger(output) || output < 0 ||
       !Number.isSafeInteger(thoughts) || thoughts < 0 || !Number.isSafeInteger(prompt + output + thoughts) || prompt + output + thoughts <= 0) return null;
-  if (raw.total_tokens !== undefined && raw.total_tokens !== prompt + output) return null;
-  if (raw.totalTokenCount !== undefined && raw.totalTokenCount !== prompt + output + thoughts) return null;
+  if ((raw.input_tokens !== undefined && raw.input_tokens !== prompt) ||
+      (raw.output_tokens !== undefined && raw.output_tokens !== output) ||
+      (raw.total_tokens !== undefined && raw.total_tokens !== prompt + output)) return null;
+  if (total !== undefined && total !== prompt + output + thoughts) return null;
   const tokens = canonicalizeUsage(extractUsage(value));
   if (!tokens || tokens.usage_invalid === true || tokens.cache_write_invalid === true) return null;
+  // Usage payloads can include diagnostic strings and private vendor fields.
+  // Keep measured billing units, not an unrestricted copy of the document.
+  if (raw.input_tokens !== undefined) tokens.input_tokens = prompt;
+  if (raw.output_tokens !== undefined) tokens.output_tokens = output;
+  for (const field of ["input_tokens_details", "output_tokens_details"]) {
+    if (raw[field] == null) continue;
+    for (const key of ["cached_tokens", "reasoning_tokens", "text_tokens", "image_tokens"]) {
+      const count = raw[field][key];
+      if (Number.isSafeInteger(count) && count >= 0) (tokens[field] ??= {})[key] = count;
+    }
+  }
   const tier = value?.response?.service_tier ?? value?.service_tier;
-  return { ...structuredClone(raw), ...tokens, ...(typeof tier === "string" && tier ? { actualServiceTier: tier } : {}) };
+  if (typeof tier === "string" && /^[a-z_0-9-]{1,40}$/i.test(tier)) tokens.actualServiceTier = tier;
+  return tokens;
 }
 
 function checkImageBodyLength(response, size) {
@@ -109,13 +143,13 @@ async function readImageErrorText(response, signal) {
     // A client can leave after a full usage object arrived but before EOF.
     // Only that cancellation may retain bytes for accounting. Never accept
     // a prefix after overflow, transport failure or the provider deadline.
-    if (!signal?.aborted || error !== signal.reason) throw error;
+    if (imageFailureStatus(signal) !== "aborted" || error !== signal.reason) throw error;
   }
   checkImageBodyLength(response, used);
   return new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, used));
 }
 
-export async function parseMediaError(response, observeUsage, clientSignal) {
+export async function parseMediaError(response, observeUsage, clientSignal, provider) {
   let text = "";
   let value;
   try {
@@ -128,9 +162,31 @@ export async function parseMediaError(response, observeUsage, clientSignal) {
   if (bodyComplete) observeUsage?.(value);
   // Observed usage survives a disconnect, but it cannot authorize replay.
   clientSignal?.throwIfAborted();
-  const diagnostics = await parseUpstreamError(new Response(text, { status: response.status, headers: response.headers }));
+  const captured = new Response(text, { status: response.status, headers: response.headers });
+  if (unmarkedManagedRelayDenials.has(response)) unmarkedManagedRelayDenials.add(captured);
+  const diagnostics = await parseUpstreamError(captured, provider ? { provider } : null, null, { signal: clientSignal });
+  if (retryVetoed(response) || hasExplicitVeto(value) || hasResponseWork(value)) diagnostics.noReplay = true;
   clientSignal?.throwIfAborted();
-  return { ...diagnostics, bodyComplete };
+  const error = value?.error ?? value?.response?.error ?? value;
+  const rejected = bodyComplete && (typeof error === "string" ? !!error.trim() :
+    [error?.message, error?.code, error?.detail, error !== value && error?.type].some(field =>
+      typeof field === "string" ? !!field.trim() : Number.isInteger(field) && field >= 400));
+  const quotaCode = provider === "codex" && [400, 403, 429].includes(response.status) &&
+    !isRequestValidationError(response.status, diagnostics.message, diagnostics) && codexQuotaCode(error);
+  if (quotaCode) {
+    diagnostics.code = quotaCode;
+    const header = response.headers.get("x-codex-primary-reset-at");
+    const reset = codexQuotaResetAtMs(error) ?? (/^\d+$/.test(header) ? Number(header) * 1000 : null);
+    if (Number.isSafeInteger(reset) && reset > Date.now() && Number.isFinite(new Date(reset).getTime())) {
+      diagnostics.quotaResetAtMs = reset;
+      diagnostics.resetsAtMs = Math.max(diagnostics.resetsAtMs || 0, reset);
+    }
+  }
+  if (provider === "codex" && response.status === 400 && !diagnostics.code &&
+      /^The '[a-z0-9.-]+' model is not supported when using Codex with a ChatGPT account\.?$/i.test(diagnostics.message)) {
+    diagnostics.code = "model_not_supported";
+  }
+  return { ...diagnostics, bodyComplete, rejected };
 }
 
 // Bound successful provider JSON as carefully as error bodies. Cancellation
@@ -220,7 +276,7 @@ export async function readImageUrl(url, signal, transport, timeoutMs) {
   if (hasAccountProxyPolicy(transport?.proxyOptions)) {
     throw new Error("[ProxyFetch] Remote image downloads require inline data when an account proxy is configured");
   }
-  const image = await fetchImageAsBase64(url, { signal, timeoutMs });
+  const image = await waitForImage(fetchImageAsBase64(url, { signal, timeoutMs }), signal);
   signal?.throwIfAborted();
   const parsed = image && parseDataUri(image.url);
   if (!parsed) throw Object.assign(new Error("Remote image download rejected or unavailable"), { code: "unsafe_image_asset" });
@@ -236,42 +292,50 @@ export function invalidImageReference(message = "Invalid reference image. Use a 
 export async function resolveImageReferences(slots, clientSignal, transport, timeoutMs) {
   clientSignal?.throwIfAborted();
   let remaining = MAX_IMAGE_REFERENCE_BYTES;
-  let remote = 0;
-  function account(image) {
+  let remote;
+  function account(image, occurrences = 1) {
     const bytes = Buffer.byteLength(image.base64, "base64");
     if (!bytes) throw invalidImageReference();
-    if (bytes > MAX_IMAGE_BYTES || bytes > remaining) throw invalidImageReference("Reference images exceed size limit");
-    remaining -= bytes;
+    const cost = bytes * occurrences;
+    if (bytes > MAX_IMAGE_BYTES || cost > remaining) throw invalidImageReference("Reference images exceed size limit");
+    remaining -= cost;
   }
-  for (const image of slots) {
-    if (typeof image === "string") remote++;
-    else if (image) {
-      account(image);
-      if (!image.bytes && !/^[A-Za-z0-9+/_-]+={0,2}$/.test(image.base64)) throw invalidImageReference();
+  for (const [index, image] of slots.entries()) {
+    if (typeof image !== "string") {
+      if (image && !image.file_id) account(image);
+      continue;
     }
+    // Share only exact URLs in this attempt. The provider still receives
+    // each occurrence, so a duplicate must not bypass its decoded byte cap.
+    remote ??= new Map();
+    const indices = remote.get(image);
+    if (indices) indices.push(index);
+    else remote.set(image, [index]);
   }
   if (!remote) return slots;
 
-  const stop = new AbortController();
-  const signal = clientSignal ? AbortSignal.any([clientSignal, stop.signal]) : stop.signal;
-  let next = 0;
+  const stop = remote.size > 1 ? new AbortController() : null;
+  const signal = !stop ? clientSignal : clientSignal ? AbortSignal.any([clientSignal, stop.signal]) : stop.signal;
+  const pending = remote.entries();
   async function download() {
     try {
-      while (next < slots.length) {
-        signal.throwIfAborted();
-        const index = next++;
-        if (typeof slots[index] !== "string") continue;
-        const image = await readImageUrl(slots[index], signal, transport, timeoutMs);
-        account(image);
-        slots[index] = image;
+      for (const [url, indices] of pending) {
+        signal?.throwIfAborted();
+        const image = await readImageUrl(url, signal, transport, timeoutMs);
+        account(image, indices.length);
+        for (const index of indices) slots[index] = image;
       }
     } catch (error) {
       const failure = error?.code === "unsafe_image_asset" ? invalidImageReference(error.message) : error;
-      stop.abort(failure);
+      stop?.abort(failure);
       throw failure;
     }
   }
-  const count = Math.min(remote, IMAGE_REFERENCE_CONCURRENCY);
+  if (!stop) {
+    await download();
+    return slots;
+  }
+  const count = Math.min(remote.size, IMAGE_REFERENCE_CONCURRENCY);
   // A source may not acknowledge cancellation promptly. Keep observing all
   // workers but release the caller and stop admitting queued references.
   const aborted = Promise.withResolvers();

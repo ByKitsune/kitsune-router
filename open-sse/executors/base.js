@@ -1,11 +1,15 @@
 import { checkAttemptWindow } from "../services/attemptBudget.js";
-import { HTTP_STATUS, RETRY_CONFIG, DEFAULT_RETRY_CONFIG, resolveRetryEntry, FETCH_CONNECT_TIMEOUT_MS } from "../config/runtimeConfig.js";
-import { UpstreamHeadersTimeout } from "../config/accountTransport.js";
+import {
+  HTTP_STATUS, DEFAULT_RETRY_CONFIG, resolveRetryEntry,
+  FETCH_CONNECT_TIMEOUT_MS, STREAM_HEADERS_TIMEOUT_MS, MINIMAX_CODE_HEADERS_TIMEOUT_MS,
+} from "../config/runtimeConfig.js";
+import { MINIMAX_CODE_PROVIDERS, retryVetoed, UpstreamHeadersTimeout } from "../config/accountTransport.js";
+import { inspectRetryResponse } from "../utils/retryResponse.js";
 import { OPENCODE_QUOTA_PROVIDERS } from "../config/errorConfig.js";
 import { shouldRefreshCredentials } from "../services/oauthCredentialManager.js";
-import { discardAccountResponse, fetchWithAccountPolicy, isAccountRoutingFailure } from "../utils/accountTransport.js";
+import { discardAccountResponse, fetchWithAccountPolicy, getAccountRoutingPolicy, isAccountRoutingFailure } from "../utils/accountTransport.js";
 import { dbg } from "../utils/debugLog.js";
-import { ANTHROPIC_API_VERSION, OPENAI_COMPAT_BASE, ANTHROPIC_COMPAT_BASE } from "../providers/shared.js";
+import { ANTHROPIC_API_VERSION } from "../providers/shared.js";
 import { resolveOpenAICompatibleApiType } from "../services/provider.js";
 import { stripUnsupportedParams } from "../translator/concerns/paramSupport.js";
 import { openCodeRetryAt, parseUpstreamErrorBody } from "../utils/error.js";
@@ -13,6 +17,17 @@ import { providerNodeEndpoint } from "../utils/providerNodeUrl.js";
 import { setTimeout as delay } from "node:timers/promises";
 
 export const DEFER_RETRY_TO_ROUTER = Symbol("defer retry to router");
+
+function responseHeadersTimeout(provider, config, url, body) {
+  if (config.timeoutMs) return config.timeoutMs;
+  if (MINIMAX_CODE_HEADERS_TIMEOUT_MS && MINIMAX_CODE_PROVIDERS.has(provider)) return MINIMAX_CODE_HEADERS_TIMEOUT_MS;
+  if (STREAM_HEADERS_TIMEOUT_MS === FETCH_CONNECT_TIMEOUT_MS) return FETCH_CONNECT_TIMEOUT_MS;
+  // Cloud Code and Gemini choose the RPC in the URL. Other providers
+  // can force SSE or remove a client-requested stream during translation.
+  const method = /^[^?#]*:(streamGenerateContent|generateContent)(?:[?#]|$)/.exec(url);
+  const streaming = method ? method[1] === "streamGenerateContent" : body?.stream === true;
+  return streaming ? STREAM_HEADERS_TIMEOUT_MS : FETCH_CONNECT_TIMEOUT_MS;
+}
 
 /**
  * BaseExecutor - Base class for provider executors
@@ -38,13 +53,11 @@ export class BaseExecutor {
 
   buildUrl(model, stream, urlIndex = 0, credentials = null) {
     if (this.provider?.startsWith?.("openai-compatible-")) {
-      const baseUrl = credentials?.providerSpecificData?.baseUrl || OPENAI_COMPAT_BASE;
       const path = resolveOpenAICompatibleApiType(this.provider, credentials) === "responses" ? "/responses" : "/chat/completions";
-      return providerNodeEndpoint(baseUrl, path);
+      return providerNodeEndpoint(credentials?.providerSpecificData?.baseUrl, path);
     }
     if (this.provider?.startsWith?.("anthropic-compatible-")) {
-      const baseUrl = credentials?.providerSpecificData?.baseUrl || ANTHROPIC_COMPAT_BASE;
-      return providerNodeEndpoint(baseUrl, "/messages", "/messages");
+      return providerNodeEndpoint(credentials?.providerSpecificData?.baseUrl, "/messages");
     }
     const baseUrls = this.getBaseUrls();
     return baseUrls[urlIndex] || baseUrls[0] || this.config.baseUrl;
@@ -114,11 +127,15 @@ export class BaseExecutor {
     return { status: response.status, ...parsed, message: parsed.message || `HTTP ${response.status}` };
   }
 
-  async execute({ attemptBudget, model, body, stream, credentials, signal, log, proxyOptions = null, requestContext = null, transport = null }) {
+  async execute({ attemptBudget, checkAdmission, model, body, stream, credentials, signal, log, proxyOptions = null, requestContext = null, transport = null }) {
     // Image/media callers supply an account transport for one potentially
     // billable submission. Its routing/cancellation policy is authoritative;
     // replaying a failed POST or trying another URL could create a second job.
     const fallbackCount = transport ? 1 : this.getFallbackCount();
+    // A direct executor caller may not have supplied Core's resolved policy.
+    // Snapshot account intent before any request or retry can mutate it.
+    const policy = !transport && proxyOptions == null && credentials?.providerSpecificData
+      ? getAccountRoutingPolicy(credentials) : proxyOptions;
     let lastError = null;
     let lastStatus = 0;
     const retryAttemptsByUrl = {};
@@ -130,17 +147,24 @@ export class BaseExecutor {
     // to the router without a second origin on the same account.
     const tryRetry = async (urlIndex, statusKey, reason, response = null) => {
       if (transport) return false;
-      if (response?.headers?.get?.("x-should-retry") === "false") return DEFER_RETRY_TO_ROUTER;
+      if (retryVetoed(response)) return DEFER_RETRY_TO_ROUTER;
       if (attemptBudget && (!attemptBudget.canRetry(statusKey) || attemptBudget.expired())) {
         return response ? DEFER_RETRY_TO_ROUTER : false;
       }
       signal?.throwIfAborted();
       const { attempts, delayMs } = resolveRetryEntry(retryConfig[statusKey]);
-      if (attempts <= 0) return false;
       const withinBudget = retryAttemptsByUrl[urlIndex] < attempts;
-      if (!withinBudget && !(response && this.computeRetryDelay && this.shouldRetry(response.status, urlIndex))) return false;
-      // Let the router publish an upstream deadline instead of retrying before it.
-      if (response && OPENCODE_QUOTA_PROVIDERS.has(this.provider) && openCodeRetryAt(response)) return false;
+      const alternate = response && this.shouldRetry(response.status, urlIndex);
+      if (!withinBudget && !alternate) return false;
+      // Inspect only a response that might be discarded for a second POST,
+      // including URL fallback when status retries are disabled.
+      if (response) {
+        if (OPENCODE_QUOTA_PROVIDERS.has(this.provider) && openCodeRetryAt(response)) return DEFER_RETRY_TO_ROUTER;
+        if (await inspectRetryResponse(response, this.provider, signal) === null) return DEFER_RETRY_TO_ROUTER;
+        signal?.throwIfAborted();
+        if (attemptBudget?.expired()) return DEFER_RETRY_TO_ROUTER;
+      }
+      if (attempts <= 0 || (!withinBudget && !this.computeRetryDelay)) return false;
       // Hook: subclass may derive delay from the response (headers/body). null → skip retry, use fallback.
       let waitMs = delayMs;
       if (response && this.computeRetryDelay) {
@@ -186,18 +210,24 @@ export class BaseExecutor {
       // Preparing a large request can consume the rest of the admission
       // window. Local expiry is not a network failure and must not retry.
       const bodyStr = JSON.stringify(transformedBody);
+      // A cooldown, pause or access stop may land during provider-specific
+      // preparation, retry delay, or URL failover. Never re-send a stale grant.
+      if (checkAdmission && !await checkAdmission()) {
+        throw Object.assign(new Error("The selected connection changed before dispatch"), { code: "STALE_CONNECTION_WRITE" });
+      }
       checkAttemptWindow(attemptBudget, signal);
 
-      // Abort if upstream doesn't return response headers within connection timeout
-      const connectCtrl = new AbortController();
-      const timeoutMs = this.config?.timeoutMs || FETCH_CONNECT_TIMEOUT_MS;
-      const connectTimer = setTimeout(() => connectCtrl.abort(new UpstreamHeadersTimeout()), timeoutMs);
-      const mergedSignal = signal ? AbortSignal.any([signal, connectCtrl.signal]) : connectCtrl.signal;
+      // This budget includes pool wait, dial and upload, and ends at final
+      // response headers. First body bytes and inter-chunk stalls are separate.
+      const headersCtrl = new AbortController();
+      const timeoutMs = responseHeadersTimeout(this.provider, this.config, url, transformedBody);
+      const headersTimer = setTimeout(() => headersCtrl.abort(new UpstreamHeadersTimeout(timeoutMs)), timeoutMs);
+      const mergedSignal = signal ? AbortSignal.any([signal, headersCtrl.signal]) : headersCtrl.signal;
       let response;
 
       try {
         const fetchT0 = Date.now();
-        dbg("FETCH", `${this.provider.toUpperCase()} → ${url} | body=${bodyStr.length}B | connectTimeout=${timeoutMs}ms`);
+        dbg("FETCH", `${this.provider.toUpperCase()} → origin ${urlIndex + 1} | body=${bodyStr.length} chars | headersTimeout=${timeoutMs}ms`);
         const request = {
           method: "POST",
           headers,
@@ -205,20 +235,21 @@ export class BaseExecutor {
           signal: mergedSignal,
           upstreamHeadersTimeoutMs: timeoutMs
         };
-        response = transport ? await transport.fetch(url, request) : await fetchWithAccountPolicy(url, request, proxyOptions);
-        clearTimeout(connectTimer);
+        response = transport ? await transport.fetch(url, request) : await fetchWithAccountPolicy(url, request, policy);
+        clearTimeout(headersTimer);
         mergedSignal.throwIfAborted();
         const ct = response.headers?.get?.("content-type") || "";
         const cl = response.headers?.get?.("content-length") || "?";
-        dbg("FETCH", `${this.provider.toUpperCase()} ← ${response.status} | ttft=${Date.now() - fetchT0}ms | ct=${ct} | cl=${cl}`);
+        dbg("FETCH", `${this.provider.toUpperCase()} ← ${response.status} | headers=${Date.now() - fetchT0}ms | ct=${ct} | cl=${cl}`);
 
         const retry = await tryRetry(urlIndex, response.status, `status ${response.status}`, response);
+        signal?.throwIfAborted();
         if (retry === true) { urlIndex--; continue; }
 
         if (!transport && retry !== DEFER_RETRY_TO_ROUTER && this.shouldRetry(response.status, urlIndex)) {
           discardAccountResponse(response);
           signal?.throwIfAborted();
-          log?.debug?.("RETRY", `${response.status} on ${url}, trying fallback ${urlIndex + 1}`);
+          log?.debug?.("RETRY", `${response.status} on origin ${urlIndex + 1}, trying fallback ${urlIndex + 1}`);
           lastStatus = response.status;
           continue;
         }
@@ -226,24 +257,24 @@ export class BaseExecutor {
         return { response, url, headers, transformedBody,
           ...(retry === DEFER_RETRY_TO_ROUTER ? { skipAccountRetry: true } : {}) };
       } catch (error) {
-        clearTimeout(connectTimer);
+        clearTimeout(headersTimer);
         discardAccountResponse(response);
         // AbortSignal.reason may be an ordinary Error, not an AbortError.
         // Caller cancellation must never enter network retry or URL fallback.
         signal?.throwIfAborted();
-        if (transport) throw error;
-        if (isAccountRoutingFailure(error) || error?.code === "ACCOUNT_REDIRECT_REFUSED") throw error;
+        if (transport || isAccountRoutingFailure(error)) throw error;
+        // A post-header inspection failure is not a new network failure.
+        if (response) throw error;
+        if (headersCtrl.signal.aborted) error = headersCtrl.signal.reason;
         lastError = error;
-        const isConnectTimeout = connectCtrl.signal.aborted;
-        dbg("FETCH", `${this.provider.toUpperCase()} ✖ ${error.name}: ${error.message}${isConnectTimeout ? " (connect timeout)" : ""}`);
-        // Connect timeout is internal — convert to retryable network error, don't propagate AbortError
-        if (error.name === "AbortError" && !isConnectTimeout) throw error;
+        dbg("FETCH", `${this.provider.toUpperCase()} ✖ ${error.name}${headersCtrl.signal.aborted ? " (headers timeout)" : ""}`);
+        if (error.name === "AbortError") throw error;
 
         // Map network/fetch exceptions to 502 retry config
-        if (await tryRetry(urlIndex, HTTP_STATUS.BAD_GATEWAY, `network "${error.message}"`)) { urlIndex--; continue; }
+        if (await tryRetry(urlIndex, HTTP_STATUS.BAD_GATEWAY, "network failure")) { urlIndex--; continue; }
 
         if (urlIndex + 1 < fallbackCount && (!attemptBudget || (attemptBudget.canRetry(HTTP_STATUS.BAD_GATEWAY) && !attemptBudget.expired()))) {
-          log?.debug?.("RETRY", `Error on ${url}, trying fallback ${urlIndex + 1}`);
+          log?.debug?.("RETRY", `Error on origin ${urlIndex + 1}, trying fallback ${urlIndex + 1}`);
           continue;
         }
         throw error;

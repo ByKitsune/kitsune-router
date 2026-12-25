@@ -140,6 +140,23 @@ describe("SOCKS dispatcher", () => {
     expect(text).toBe("ok:/auth");
   });
 
+  it("bounds TLS to the final origin after a successful SOCKS5 handshake", async () => {
+    let sawClientHello = false;
+    const origin = createNetServer(socket => {
+      socket.on("error", () => {});
+      socket.on("data", bytes => { if (bytes[0] === 22) sawClientHello = true; });
+      socket.on("end", () => socket.end());
+    });
+    const port = await listen(origin);
+    const proxy = await startSocksStub();
+    const agent = new Agent({ connect: createSocksConnect(`socks5://127.0.0.1:${proxy}`, 150) });
+    cleanups.push(() => agent.destroy());
+    await expect(undiciFetch(`https://127.0.0.1:${port}/private`, {
+      dispatcher: agent, signal: AbortSignal.timeout(1500),
+    })).rejects.toMatchObject({ cause: { code: "UND_ERR_CONNECT_TIMEOUT" } });
+    expect(sawClientHello).toBe(true);
+  });
+
   it("fails the request when the SOCKS server rejects the connection (no direct fallback)", async () => {
     const upstreamPort = await startUpstream();
     const socksPort = await startSocksStub({ reject: true });

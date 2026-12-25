@@ -156,12 +156,18 @@ it('forced Chat refusal is usable and survives Responses conversion', async () =
  expect(json.output.find(x => x.type === 'message').content).toContainEqual({ type: 'refusal', refusal: 'Cannot comply' });
  expect(json.status).toBe('incomplete');
 });
-it('request detail retains budget configuration without arbitrary body secrets', async () => {
- const body = { messages: [], model: 'fixture', max_output_tokens: 16, reasoning_effort: 'high', generationConfig: { maxOutputTokens: 16, thinkingConfig: { thinkingBudget: 8 } }, credential: 'offline-private-field' };
- await native({ ...ctx(Response.json(chat())), body });
- const request = db.saveRequestDetail.mock.calls[0][0].request;
- expect(request).toMatchObject({ max_output_tokens: 16, reasoning_effort: 'high', generationConfig: body.generationConfig });
- expect(request).not.toHaveProperty('credential');
+it.each(['json', 'chat-sse', 'responses-sse'])('reports the caller budget field and failed receipt without recording the rejected %s body', async transport => {
+ const body = { messages: [{ role: 'user', content: 'private-prompt' }], model: 'fixture', max_output_tokens: 16, reasoning_effort: 'high',
+   generationConfig: { maxOutputTokens: 16, thinkingConfig: { thinkingBudget: 8 }, extra: 'private-generation-data' }, credential: 'offline-private-field' };
+ const result = transport === 'json' ? await native({ ...ctx(Response.json(chat()), F.OPENAI_RESPONSES), body })
+   : await forced({ ...ctx(transport === 'chat-sse' ? chatSSE() : responsesSSE(), F.OPENAI_RESPONSES,
+     transport === 'chat-sse' ? F.OPENAI : F.OPENAI_RESPONSES), body });
+ expect((await result.response.json()).error).toMatchObject({ code: 'output_budget_exhausted', param: 'max_output_tokens' });
+ expect(result.response.headers.get('x-should-retry')).toBe('false');
+ expect(db.saveRequestDetail).toHaveBeenCalledOnce();
+ const detail = db.saveRequestDetail.mock.calls[0][0];
+ expect(detail).toMatchObject({ status: 'failed', httpStatus: 400, tokens: { prompt_tokens: 12, completion_tokens: 16, reasoning_tokens: 16 } });
+ expect(JSON.stringify(detail)).not.toMatch(/private-prompt|private-generation-data|offline-private-field/);
 });
 
 it.each([F.OPENAI, F.CLAUDE])('forced Responses refusal remains usable for %s clients', async (sourceFormat) => {

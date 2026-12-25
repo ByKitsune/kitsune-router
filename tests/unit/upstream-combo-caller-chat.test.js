@@ -48,7 +48,6 @@ vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: io.trans
 vi.mock("../../open-sse/executors/index.js", async () => {
   const { GithubExecutor } = await import("../../open-sse/executors/github.js");
   const github = new GithubExecutor();
-  github.knownCodexModels.add("gpt-5.3-codex");
   io.executor = github;
   return {
     getExecutor: provider => { if (provider !== "github") throw new Error(`Unexpected executor ${provider}`); return github; },

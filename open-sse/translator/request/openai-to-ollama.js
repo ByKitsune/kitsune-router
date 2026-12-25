@@ -6,7 +6,10 @@ import { safeParseJSON } from "../concerns/json.js";
 import { translateOpenAIToolChoice } from "../concerns/openAIToolChoice.js";
 import { ROLE, OPENAI_BLOCK, RESPONSES_TOOL, TOOL_ERROR_PREFIX } from "../schema/index.js";
 import { expandToolResultMessages } from "../concerns/toolCall.js";
-import { splitToolResultContent } from "../concerns/multimodal.js";
+import { normalizeMediaPart, splitToolResultContent } from "../concerns/multimodal.js";
+import { captureThinking, parseSuffix } from "../concerns/thinkingUnified.js";
+import { normalizeChatReasoningAliases } from "../concerns/reasoningAliases.js";
+import { isValidStreamIndex } from "../../utils/sse.js";
 
 /**
  * Convert OpenAI request to Ollama format
@@ -24,28 +27,33 @@ import { splitToolResultContent } from "../concerns/multimodal.js";
  */
 export function openaiToOllamaRequest(model, body, stream) {
   const result = {
-    model: model,
-    messages: normalizeMessages(body.messages),
-    stream: stream
+    model,
+    messages: normalizeMessages(normalizeChatReasoningAliases(body).messages),
+    stream
   };
 
-  // Temperature
-  if (body.temperature !== undefined) {
-    result.options = result.options || {};
-    result.options.temperature = body.temperature;
+  for (const key of ["temperature", "top_p", "top_k", "seed"]) {
+    if (body[key] != null) (result.options ??= {})[key] = body[key];
   }
-
-  // Max tokens (Ollama uses num_predict)
   const outputCap = readOutputTokenCap(body);
-  if (outputCap !== undefined) {
-    result.options = result.options || {};
-    result.options.num_predict = outputCap;
-  }
+  if (outputCap !== undefined) (result.options ??= {}).num_predict = outputCap;
+  if (body.stop != null) (result.options ??= {}).stop = typeof body.stop === "string" ? [body.stop] : body.stop;
 
-  // Top_p
-  if (body.top_p !== undefined) {
-    result.options = result.options || {};
-    result.options.top_p = body.top_p;
+  // Native /api/chat accepts `think`, not an OpenAI reasoning envelope.
+  // Do not opt in to thinking merely because the model can reason.
+  const intent = parseSuffix(model).override || captureThinking(body);
+  if (body.think != null) result.think = body.think;
+  else if (intent?.mode === "none") result.think = false;
+  else if (intent?.mode === "level" && ["low", "medium", "high"].includes(intent.level)) result.think = intent.level;
+  else if (intent?.mode) result.think = true;
+
+  const format = body.response_format;
+  if (format?.type === "json_object") result.format = "json";
+  else if (format?.type === "json_schema" && format.json_schema?.schema && format.json_schema.strict !== true) {
+    result.format = format.json_schema.schema;
+  } else if (format != null && format.type !== "text") {
+    throw Object.assign(new Error("This Ollama route cannot preserve the requested response format or guarantee a strict schema."),
+      { code: "unsupported_parameter", param: "response_format" });
   }
 
   // Some native Ollama servers ignore tool_choice. Restrict declarations
@@ -85,81 +93,57 @@ function normalizeMessages(messages) {
     toolImages = [];
   };
 
-  // First pass: build tool_call_id -> tool_name map from assistant messages
-  for (const msg of messages) {
-    if (msg.role === ROLE.ASSISTANT && msg.tool_calls) {
-      for (const tc of msg.tool_calls) {
-        if (tc.id && tc.function?.name) {
-          toolCallMap.set(tc.id, tc.function.name);
-        }
-      }
-    }
-  }
-
-  // Second pass: convert messages
-  for (const msg of expandToolResultMessages(messages)) {
+  // Resolve each reply against the preceding calls, not a future turn
+  // that happens to reuse an ID.
+  for (const msg of expandToolResultMessages(messages, true)) {
     if (msg.role !== ROLE.TOOL) flushToolImages();
     // Handle tool result messages (OpenAI format -> Ollama format)
     if (msg.role === ROLE.TOOL) {
       const split = splitToolResultContent(msg.content);
       const images = extractImagesFromContent(split.media);
-      const toolResult = msg.is_error && !split.text.startsWith(TOOL_ERROR_PREFIX)
+      const toolResult = (msg.is_error === true || msg.status === "error") && !split.text.startsWith(TOOL_ERROR_PREFIX)
         ? TOOL_ERROR_PREFIX + split.text : split.text;
-      if (!toolResult && !images.length) continue;
-      toolImages.push(...images);
+      for (const image of images) toolImages.push(image);
 
       // Get tool_name from map or use msg.name as fallback
       const toolName = toolCallMap.get(msg.tool_call_id) || msg.name || "unknown_tool";
 
       result.push({
         role: ROLE.TOOL,
+        ...(msg.tool_call_id ? { tool_call_id: msg.tool_call_id } : {}),
         tool_name: toolName,
         content: toolResult
       });
       continue;
     }
 
-    // Handle assistant messages with tool_calls
-    if (msg.role === ROLE.ASSISTANT && msg.tool_calls) {
-      const content = normalizeContent(msg.content) || "";
-      
-      // Convert OpenAI tool_calls format to Ollama format
-      const ollamaToolCalls = msg.tool_calls.map(tc => ({
-        type: OPENAI_BLOCK.FUNCTION,
-        function: {
-          index: tc.index || 0,
-          name: tc.function?.name || "",
-          arguments: typeof tc.function?.arguments === "string" 
-            ? safeParseJSON(tc.function.arguments || "{}", {})
-            : tc.function?.arguments || {}
-        }
-      }));
-
-      result.push({
-        role: ROLE.ASSISTANT,
-        content: content,
-        tool_calls: ollamaToolCalls
-      });
-      continue;
-    }
-
-    // Normal messages
-    const role = msg.role;
+    const role = msg.role === ROLE.DEVELOPER ? ROLE.SYSTEM : msg.role;
     const content = normalizeContent(msg.content);
     const images = extractImagesFromContent(msg.content);
-
-    // Skip empty messages (except assistant)
     if (!content && !images.length && role !== ROLE.ASSISTANT) continue;
 
-    const out = {
-      role: role,
-      content: content
-    };
-
-    if (images.length > 0) {
-      out.images = images;
+    const out = { role, content };
+    if (images.length) out.images = images;
+    if (role === ROLE.ASSISTANT) {
+      const thinking = msg.reasoning_content ?? msg.thinking;
+      if (typeof thinking === "string" && thinking) out.thinking = thinking;
+      if (Array.isArray(msg.tool_calls) && msg.tool_calls.length) {
+        out.tool_calls = msg.tool_calls.map((tc, position) => {
+          const name = tc.function?.name || "";
+          if (tc.id && name) toolCallMap.set(tc.id, name);
+          const args = tc.function?.arguments;
+          return {
+            ...(tc.id ? { id: tc.id } : {}),
+            type: OPENAI_BLOCK.FUNCTION,
+            function: {
+              index: isValidStreamIndex(tc.index) ? tc.index : position,
+              name,
+              arguments: typeof args === "string" ? safeParseJSON(args || "{}", {}) : args || {},
+            },
+          };
+        });
+      }
     }
-
     result.push(out);
   }
 
@@ -199,14 +183,16 @@ function extractImagesFromContent(content) {
 
   const images = [];
 
-  for (const block of content) {
-    if (!block || block.type !== OPENAI_BLOCK.IMAGE_URL) continue;
-
-    const url = typeof block.image_url === "string" ? block.image_url : block.image_url?.url;
-    if (typeof url !== "string" || !url) continue;
-
-    const parsed = parseDataUri(url);
-    if (!parsed) continue;
+  for (const part of content) {
+    const block = normalizeMediaPart(part) || part;
+    if (!block || block.type === OPENAI_BLOCK.TEXT) continue;
+    if (![OPENAI_BLOCK.IMAGE_URL, OPENAI_BLOCK.IMAGE, OPENAI_BLOCK.FILE, OPENAI_BLOCK.INPUT_AUDIO,
+      OPENAI_BLOCK.AUDIO_URL, OPENAI_BLOCK.INPUT_VIDEO, OPENAI_BLOCK.VIDEO_URL].includes(block.type)) continue;
+    const parsed = parseDataUri(block.image_url?.url);
+    if (!parsed?.mimeType?.toLowerCase().startsWith("image/")) {
+      throw Object.assign(new Error("This Ollama route requires inline base64 image data. The attachment was not sent."),
+        { code: "unsupported_parameter", param: "messages" });
+    }
 
     images.push(parsed.base64);
   }

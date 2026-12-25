@@ -1,36 +1,24 @@
 // Antigravity image adapter - delegates to the executor for correct request
 // envelope (project, model, requestType, sessionId) and auth headers.
 import { invalidImageReference, nowSec, parseMediaError, readImageProviderJson, resolveImageReferences, sizeToAspectRatio } from "./_base.js";
+import { imageReferences, rasterReference } from "./references.js";
+import { waitForImage } from "./lifecycle.js";
 import { getExecutor } from "../../executors/index.js";
-import { detectImageMime, parseDataUri } from "../../translator/concerns/image.js";
 import { createAccountTransport, discardAccountResponse, isAccountRoutingFailure } from "../../utils/accountTransport.js";
 import { redactClientDiagnostic } from "../../utils/clientErrors.js";
-import { ANTIGRAVITY_REFERENCE_TIMEOUT_MS, MAX_IMAGE_REFERENCES } from "../../config/mediaConfig.js";
+import { ANTIGRAVITY_REFERENCE_TIMEOUT_MS } from "../../config/mediaConfig.js";
 import { HTTP_STATUS } from "../../config/runtimeConfig.js";
+import { UPSTREAM_ACCOUNT_POLICY_DENIED } from "../../config/errorConfig.js";
+import { ACCESS_DECISION } from "../../services/providerAccess.js";
 
 import { verifyGoogleAccess, blockGoogleAccess } from "../../services/projectId.js";
 import { googlePolicyDenial } from "../../services/googleEligibility.js";
 
-function accessFailure(status = 503) {
+function accessFailure(status = 503, resetsAtMs, reason) {
   return Object.assign(new Error("Google account access, tier or project could not be verified."), {
-    code: "google_image_access_failed", status: [401, 403, 502, 503].includes(status) ? status : 503,
-    allowAccountFallback: false,
+    code: "google_image_access_failed", status: [401, 403, 429, 502, 503, 504].includes(status) ? status : 503,
+    allowAccountFallback: false, resetsAtMs, ...(reason && { [ACCESS_DECISION]: reason }),
   });
-}
-
-function imageReference(input) {
-  if (typeof input !== "string" || !input) throw invalidImageReference();
-  if (/^https?:\/\//i.test(input)) return input;
-
-  const parsed = parseDataUri(input);
-  if (parsed?.mimeType.startsWith("image/")) {
-    const detected = detectImageMime(Buffer.from(parsed.base64.slice(0, 32), "base64"));
-    return { mimeType: detected || parsed.mimeType, base64: parsed.base64 };
-  }
-  if (input.length > 100 && /^[A-Za-z0-9+/]/.test(input)) {
-    return { mimeType: "image/png", base64: input };
-  }
-  throw invalidImageReference();
 }
 
 function buildImagePrompt(prompt, referenceCount) {
@@ -44,18 +32,15 @@ export default {
   // Delegate to executor instead of building URL/headers/body manually
   useExecutor: true,
 
-  // Stubs - required by imageGenerationCore interface but unused with useExecutor
-  buildUrl: () => "",
-  buildHeaders: () => ({}),
-  buildBody: () => ({}),
-
-  async executeViaExecutor(model, body, credentials, log, { clientSignal, observeUsage, transport, googleAccess } = {}) {
+  async executeViaExecutor(model, body, credentials, log, { clientSignal, executorSignal, observeUsage, transport, googleAccess, imageDeadline, recheck } = {}) {
     clientSignal?.throwIfAborted();
+    const slots = imageReferences(body).map(value => rasterReference(value));
     transport ||= createAccountTransport(credentials, { signal: clientSignal });
 
-    // Ensure we use an image model for image generation
-    const isImageModel = (m) => /image|imagen|image-generation/i.test(m || "");
-    let targetModel = isImageModel(model) ? model : "gemini-3.1-flash-image";
+    // The executor only emits image_gen for image models. Never substitute
+    // a different model (and potentially a different cost) for an unknown ID.
+    if (!/image/i.test(model)) throw invalidImageReference("Unsupported image model");
+    let targetModel = model;
 
     // Aspect ratio resolution: from body.aspect_ratio or body.size
     let ratio = null;
@@ -82,10 +67,10 @@ export default {
     const proxyOptions = transport.proxyOptions;
     let access;
     try {
-      access = await verifyGoogleAccess({
+      access = await waitForImage(verifyGoogleAccess({
         provider: "antigravity", model: targetModel.replace(/-\d+x\d+$/, ""),
         connectionId, accessToken, projectId, proxyOptions, signal: clientSignal, policy: googleAccess?.policy,
-      });
+      }), clientSignal);
     } catch (error) {
       clientSignal?.throwIfAborted();
       if (isAccountRoutingFailure(error) || error?.code === "ACCOUNT_REDIRECT_REFUSED") throw accessFailure(502);
@@ -93,17 +78,18 @@ export default {
     }
     clientSignal?.throwIfAborted();
     if (access?.eligible !== true || !access.projectId || (projectId && access.projectId !== projectId)) {
-      throw accessFailure(access?.httpStatus);
+      throw accessFailure(access?.httpStatus, access?.resetsAtMs, access?.accountPolicyDenied && access.reason);
     }
+    const restrict = policyReason => {
+      blockGoogleAccess(connectionId, accessToken, "antigravity", proxyOptions, {
+        access, wireModel: access.wireModel, projectId: access.projectId,
+        code: UPSTREAM_ACCOUNT_POLICY_DENIED, policyReason,
+      });
+      return accessFailure(403, undefined, policyReason);
+    };
     const executor = getExecutor("antigravity");
     if (!executor) throw new Error("Antigravity executor not found");
 
-    const images = body.images ?? [];
-    if (!Array.isArray(images)) throw invalidImageReference("images must be an array");
-    const additional = body.image == null ? [] : Array.isArray(body.image) ? body.image : [body.image];
-    if (images.length + additional.length > MAX_IMAGE_REFERENCES) throw invalidImageReference("Too many reference images");
-    const slots = images.map(imageReference);
-    for (const input of additional) slots.push(imageReference(input));
     if (slots.length) await resolveImageReferences(slots, clientSignal, transport, ANTIGRAVITY_REFERENCE_TIMEOUT_MS);
     clientSignal?.throwIfAborted();
     const parts = slots.map(({ mimeType, base64 }) => ({ inlineData: { mimeType, data: base64 } }));
@@ -113,28 +99,26 @@ export default {
       contents: [{ role: "user", parts }],
     };
 
-    const result = await executor.execute({
+    if (recheck) await recheck();
+    imageDeadline?.check();
+    const result = await waitForImage(executor.execute({
       model: targetModel,
       body: chatBody,
       stream: false,
       credentials: { ...credentials, connectionId, accessToken, projectId: access.projectId },
       log,
-      signal: clientSignal,
-      proxyOptions: transport?.proxyOptions,
+      signal: executorSignal || clientSignal,
+      proxyOptions: transport.proxyOptions,
       transport,
-    });
+    }), clientSignal, late => discardAccountResponse(late?.response));
 
     if (clientSignal?.aborted) {
       discardAccountResponse(result.response);
       clientSignal.throwIfAborted();
     }
     if (!result.response.ok) {
-      let denied = false;
-      const diagnostics = await parseMediaError(result.response, value => {
-        denied = !!googlePolicyDenial("antigravity", result.response.status, value);
-        observeUsage?.(value);
-      }, clientSignal);
-      if (denied && diagnostics.bodyComplete) blockGoogleAccess(connectionId, accessToken, "antigravity", proxyOptions);
+      const diagnostics = await parseMediaError(result.response, observeUsage, clientSignal, "antigravity");
+      if (diagnostics[ACCESS_DECISION]) throw restrict(diagnostics[ACCESS_DECISION]);
       if ([HTTP_STATUS.UNAUTHORIZED, HTTP_STATUS.FORBIDDEN].includes(result.response.status)) {
         throw accessFailure(result.response.status);
       }
@@ -144,7 +128,7 @@ export default {
       // real status (e.g. 404 for an unavailable model) instead of reporting a
       // generic 502 that would cool down healthy pooled accounts.
       error.upstreamStatus = result.response.status;
-      error.allowAccountFallback = diagnostics.bodyComplete && result.response.status === HTTP_STATUS.RATE_LIMITED;
+      error.allowAccountFallback = !diagnostics.noReplay && diagnostics.rejected && result.response.status === HTTP_STATUS.RATE_LIMITED;
       error.resetsAtMs = diagnostics.resetsAtMs;
       throw error;
     }
@@ -152,10 +136,8 @@ export default {
     const responseBody = await readImageProviderJson(result.response, clientSignal);
     observeUsage?.(responseBody);
     clientSignal?.throwIfAborted();
-    if (googlePolicyDenial("antigravity", result.response.status, responseBody)) {
-      blockGoogleAccess(connectionId, accessToken, "antigravity", proxyOptions);
-      throw accessFailure(403);
-    }
+    const denial = googlePolicyDenial("antigravity", result.response.status, responseBody);
+    if (denial) throw restrict(denial.reason);
     return responseBody;
   },
 
@@ -169,11 +151,11 @@ export default {
 
     if (images.length === 0) {
       const text = redactClientDiagnostic(parts.find(p => typeof p.text === "string" && p.text.trim())?.text);
-      throw new Error(
+      throw Object.assign(new Error(
         text
           ? `Antigravity returned text instead of an image: ${text}`
           : "Antigravity did not return an image."
-      );
+      ), { code: "image_not_returned" });
     }
 
     return {

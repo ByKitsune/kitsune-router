@@ -253,6 +253,42 @@ describe("Kiro measured usage on tool turns", () => {
 });
 
 describe("C: one unusable tool fragment does not take the whole turn with it", () => {
+  it("does not lose siblings after a malformed entry or reuse a conflicted tool identity", async () => {
+    const body = await run([
+      frame("toolUseEvent", [
+        { toolUseId: "before", name: "read", input: { file: "a" } },
+        { toolUseId: "conflict", name: "read", input: { file: "bad" } },
+        { toolUseId: "conflict", name: "write", input: { file: "bad" } },
+        { toolUseId: "after", name: "read", input: { file: "b" } },
+      ]),
+      frame("metadataEvent", { stopReason: "TOOL_USE" }),
+    ]);
+    const chunks = body.split("\n").filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6)));
+    const calls = chunks.flatMap(chunk => chunk.choices[0].delta.tool_calls || []);
+    expect(calls.filter(call => call.id).map(call => [call.id, call.index])).toEqual([["before", 0], ["after", 1]]);
+    expect(body).not.toContain("conflict");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not replay an incomplete generation when the upstream vetoes retries", async () => {
+    const upstream = response([frame("assistantResponseEvent", { content: "..." })]);
+    upstream.headers.set("x-should-retry", "false");
+    fetchMock.mockResolvedValueOnce(upstream);
+    const result = await execute();
+    expect(await result.response.text()).toContain("kiro_missing_terminal");
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not reinterpret a budget-limited ellipsis as a repairable stop", async () => {
+    const body = await run([
+      frame("assistantResponseEvent", { content: "..." }),
+      frame("metadataEvent", { stopReason: "MAX_TOKENS" }),
+    ]);
+    expect(body).toContain('"finish_reason":"length"');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it("ships the valid call and drops only the invalid one", async () => {
     const body = await run([
       frame("toolUseEvent", {
@@ -294,6 +330,32 @@ describe("C: one unusable tool fragment does not take the whole turn with it", (
 });
 
 describe("B: truncation after output closes as length, not as a failure", () => {
+  it("keeps text private when a cancellation follows context truncation", async () => {
+    const body = await run([
+      frame("assistantResponseEvent", { content: "private partial" }),
+      frame("metadataEvent", { stopReason: "model_context_window_exceeded" }),
+      frame("messageStopEvent", { stopReason: "cancelled" }),
+    ]);
+    expect(body).toContain("kiro_terminal_incomplete");
+    expect(body).not.toContain("private partial");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("releases distinct deltas in order after integrity validation", async () => {
+    fetchMock.mockResolvedValueOnce(response([concat([
+      frame("assistantResponseEvent", { content: "first" }),
+      frame("assistantResponseEvent", { content: "second" }),
+      frame("messageStopEvent", {}),
+    ])]));
+    const stream = (await execute()).response.body;
+    const parts = [];
+    for await (const bytes of stream) {
+      const text = new TextDecoder().decode(bytes);
+      if (text.startsWith("data: {")) parts.push(JSON.parse(text.slice(6)).choices[0]);
+    }
+    expect(parts.map(choice => choice.delta.content ?? choice.finish_reason)).toEqual(["first", "second", "stop"]);
+  });
+
   it("keeps the text and reports finish_reason length", async () => {
     const body = await run([
       frame("assistantResponseEvent", { content: "Partial but usable answer." }),
@@ -335,7 +397,7 @@ describe("D: cache tokens survive the kiro -> claude translation", () => {
       cache_read_input_tokens: 98000,
       cache_creation_input_tokens: 1912
     })).toEqual({
-      input_tokens: 103000,
+      input_tokens: 3088,
       output_tokens: 640,
       cache_read_input_tokens: 98000,
       cache_creation_input_tokens: 1912
@@ -348,7 +410,7 @@ describe("D: cache tokens survive the kiro -> claude translation", () => {
       completion_tokens: 20,
       prompt_tokens_details: { cached_tokens: 480, cache_creation_tokens: 20 }
     })).toEqual({
-      input_tokens: 500,
+      input_tokens: 0,
       output_tokens: 20,
       cache_read_input_tokens: 480,
       cache_creation_input_tokens: 20
@@ -366,7 +428,7 @@ describe("D: cache tokens survive the kiro -> claude translation", () => {
       usage: { prompt_tokens: 90, completion_tokens: 4, cache_read_input_tokens: 80 }
     });
     expect(message.usage).toMatchObject({
-      input_tokens: 90,
+      input_tokens: 10,
       output_tokens: 4,
       cache_read_input_tokens: 80
     });

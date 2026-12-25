@@ -3,6 +3,22 @@ import { createHash } from "node:crypto";
 const REFRESH_RESULT_TTL_MS = 10_000;
 export const MAX_DEDUP_CACHE_SIZE = 500;
 const refreshDedupCache = new Map();
+const grantTimes = new WeakMap();
+const commitSignals = new WeakSet();
+const retryDeadlines = new WeakMap();
+
+// A late subscriber must not restart a grant's lifetime at cache lookup time.
+export function getGrantTime(grant) {
+  return grantTimes.get(grant) ?? Date.now();
+}
+
+export function deferRefreshUntil(signal, deadline) {
+  if (deadline > Date.now()) retryDeadlines.set(signal, deadline);
+}
+
+function refreshKey(provider, oldToken, proxyOptions) {
+  return JSON.stringify([provider, createHash("sha256").update(oldToken).digest("hex"), getRefreshProxyKey(proxyOptions)]);
+}
 
 // Periodic sweep to clean up expired cache entries and prevent memory leaks
 const sweepInterval = setInterval(() => {
@@ -62,8 +78,9 @@ export function getRefreshProxyKey(proxyOptions = null) {
 // Deferring dispatch one microtask also prevents a same-turn cancellation from
 // starting a new OAuth request. A credential commit already in progress may
 // finish, but no follow-up network operation may ignore this signal.
-export function createRefreshOperation(fn) {
+export function createRefreshOperation(fn, { retainGrant = false } = {}) {
   const operation = { controller: new AbortController(), waiters: 0, settled: false };
+  if (retainGrant) commitSignals.add(operation.controller.signal);
   operation.promise = Promise.resolve().then(() => {
     operation.controller.signal.throwIfAborted();
     return fn(operation.controller.signal);
@@ -88,7 +105,16 @@ export function waitForRefresh(operation, signal = null) {
     const onAbort = () => {
       if (!release()) return;
       if (!operation.waiters && !operation.settled) operation.controller.abort(signal.reason);
-      reject(signal.reason);
+      // HTTP subscribers leave immediately. Internal persistence owners also
+      // stop transport, but observe this exact operation until it settles: a
+      // successful rotation can still win the race with abort. Never acquire
+      // another grant, adopt a negative result, or issue follow-up I/O here.
+      if (commitSignals.has(signal)) {
+        operation.promise.then(value => {
+          if (hasAcquiredToken(value)) resolve(value);
+          else reject(signal.reason);
+        }, () => reject(signal.reason));
+      } else reject(signal.reason);
     };
     signal?.addEventListener("abort", onAbort, { once: true });
     operation.promise.then(value => {
@@ -108,7 +134,7 @@ function hasAcquiredToken(result) {
 // waiter cancels optional post-grant enrichment. This observation never invokes
 // a refresh function or starts I/O, including on a cache miss.
 export async function getAcquiredRefreshResult(provider, oldToken, proxyOptions = null) {
-  const key = JSON.stringify([provider, oldToken, getRefreshProxyKey(proxyOptions)]);
+  const key = refreshKey(provider, oldToken, proxyOptions);
   const entry = refreshDedupCache.get(key);
   if (!entry) return null;
   try {
@@ -122,7 +148,7 @@ export async function getAcquiredRefreshResult(provider, oldToken, proxyOptions 
 export async function dedupRefresh(provider, oldToken, fn, log, proxyOptions = null, signal = null) {
   signal?.throwIfAborted();
   if (!oldToken) return waitForRefresh(createRefreshOperation(fn), signal);
-  const key = JSON.stringify([provider, oldToken, getRefreshProxyKey(proxyOptions)]);
+  const key = refreshKey(provider, oldToken, proxyOptions);
   const hit = refreshDedupCache.get(key);
   if (hit) {
     if (hit.promise) {
@@ -153,8 +179,15 @@ export async function dedupRefresh(provider, oldToken, fn, log, proxyOptions = n
   refreshDedupCache.set(key, operation);
   operation.promise.then(result => {
     if (refreshDedupCache.get(key) !== operation) return;
-    if (operation.controller.signal.aborted && !hasAcquiredToken(result)) refreshDedupCache.delete(key);
-    else refreshDedupCache.set(key, { result, expiresAt: Date.now() + REFRESH_RESULT_TTL_MS });
+    const acquired = hasAcquiredToken(result);
+    if (operation.controller.signal.aborted && !acquired) {
+      refreshDedupCache.delete(key);
+      return;
+    }
+    const now = Date.now();
+    if (acquired) grantTimes.set(result, now);
+    const retryAt = retryDeadlines.get(operation.controller.signal);
+    refreshDedupCache.set(key, { result, expiresAt: Math.max(now + REFRESH_RESULT_TTL_MS, retryAt || 0) });
   }, () => {
     if (refreshDedupCache.get(key) === operation) refreshDedupCache.delete(key);
   });

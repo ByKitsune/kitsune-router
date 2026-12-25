@@ -78,6 +78,19 @@ describe("published CodeBuddy hosted-route metadata", () => {
     expect(getCapabilitiesForModel("codebuddy-cn", "hy4-preview").contextWindow).toBe(1000000);
   });
 
+  it("does not borrow GLM image support, output limits or effort choices from another region (#6194)", () => {
+    expect(getCapabilitiesForModel("cbcn", "glm-5.2")).toMatchObject({ vision: false, maxOutput: 64000, maxInput: null });
+    expect(getCapabilitiesForModel("cbai", "glm-5.2")).toMatchObject({ vision: true, maxOutput: 48000, maxInput: null });
+    expect(getThinkingLevels("codebuddy-intl", "glm-5.2")).toEqual(["high", "xhigh"]);
+    expect(getCapabilitiesForModel("cbcn", "glm-5.3(high)")).toMatchObject({ vision: true, maxOutput: 64000, thinkingCanDisable: false });
+    expect(getCapabilitiesForModel("cbcn", "glm-5.3-flash")).toMatchObject({ vision: true, maxOutput: 131072, thinkingCanDisable: true });
+    expect(getReviewedModelMetadata("cbcn", "glm-5.3").limits).toMatchObject({
+      authenticatedRouteVerified: false, bundleMember: "package/product.internal.json",
+    });
+    expect(getReviewedModelMetadata("cbai", "glm-5.2").limits.bundleMember).toBe("package/product.json");
+    expect(calculateCostFromTokens({ prompt_tokens: 1, completion_tokens: 10 }, getPricingForModel("cbcn", "glm-5.3"))).toBeNull();
+  });
+
   it("retains the explicitly published hosted effort set instead of native-vendor guesses", () => {
     expect(getCapabilitiesForModel("codebuddy-intl", "glm-5.3-flash").thinkingEfforts).toEqual(["low", "high", "max"]);
     expect(getCapabilitiesForModel("codebuddy-intl", "gpt-5.5").thinkingEfforts).toEqual(["low", "medium", "high", "xhigh"]);

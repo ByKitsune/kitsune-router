@@ -4,12 +4,13 @@ import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { getScopedCache, readScopeRevision } from "../helpers/scopedCache.js";
 import { bumpScopeRevisions, connectionScopes } from "../helpers/cacheRevisions.js";
 import { isOpenAICompatibleProvider } from "../../../shared/constants/providerNodeTypes.js";
-import { CLAUDE_ACCESS, claudeAccessDetails, savedClaudeAccessRestriction } from "../../../../open-sse/services/claudeAccountPolicy.js";
+import { claudeAccessDetails, savedClaudeAccessRestriction } from "../../../../open-sse/services/claudeAccountPolicy.js";
+import { providerAccessDetails } from "../../../../open-sse/services/providerAccess.js";
 
 const RUNTIME_FIELDS = new Set(["lastUsedAt", "consecutiveUseCount"]);
 
 const OPTIONAL_FIELDS = [
-  "displayName", "email", "globalPriority", "defaultModel", "quotaCaps",
+  "displayName", "email", "globalPriority", "defaultModel", "quotaCaps", "pausedUntil",
   "accessToken", "refreshToken", "expiresAt", "tokenType",
   "scope", "projectId", "apiKey", "testStatus",
   "lastTested", "lastError", "lastErrorAt", "rateLimitedUntil", "expiresIn", "errorCode",
@@ -18,17 +19,51 @@ const OPTIONAL_FIELDS = [
 
 const MODEL_LOCK_PREFIX = "modelLock_";
 const CODEX_QUOTA_EVIDENCE_PREFIX = "codexQuotaLock_";
+const HEALTH_FIELDS = ["testStatus", "lastError", "lastErrorAt", "errorCode", "backoffLevel", "rateLimitedUntil"];
+
+function isNewProof(value, previous) {
+  return typeof value === "string" && value.trim() !== "" && value.trim() !== String(previous ?? "").trim();
+}
 
 // Exported for unit tests (pure function, no DB access).
-export function resetHealthStateOnActivation(existing, patch) {
+export function resetHealthStateOnActivation(existing, patch, { replacingCredential = false } = {}) {
+  const decision = providerAccessDetails(existing?.providerAccessFailure, existing?.provider);
   const restriction = savedClaudeAccessRestriction(existing);
-  if (restriction) {
-    const { message, status } = claudeAccessDetails(restriction);
-    return { ...patch, isActive: false, claudeAccessFailure: restriction,
-      testStatus: restriction === CLAUDE_ACCESS.reauth ? "needs_reauth" : "restricted",
-      lastError: message, lastErrorAt: existing.lastErrorAt, errorCode: status };
+  // Some imported rows predate the structured access reason. A health write
+  // or manual toggle must not turn absence of that metadata into permission.
+  const legacyHold = existing?.testStatus === "restricted" || existing?.testStatus === "needs_reauth";
+  if (decision || restriction || legacyHold) {
+    // Replacing an expired credential and releasing a provider-imposed hold
+    // are different operations. A grant cannot clear an account restriction.
+    const claude = restriction && claudeAccessDetails(restriction);
+    const blocked = decision?.status === 403 ? decision : claude || decision || {
+      status: existing.testStatus === "restricted" ? 403 : 401,
+      message: existing.lastError,
+    };
+    if (!replacingCredential || blocked.status !== 401) {
+      return { ...patch, isActive: false,
+        ...(decision && { providerAccessFailure: decision.providerAccessFailure }),
+        ...(restriction && { claudeAccessFailure: restriction }),
+        testStatus: blocked.status === 401 ? "needs_reauth" : "restricted",
+        lastError: blocked.message, errorCode: blocked.status, lastErrorAt: existing.lastErrorAt };
+    }
+    patch = { ...patch, ...(decision && { providerAccessFailure: null }), ...(restriction && { claudeAccessFailure: null }),
+      ...(existing.authType === "oauth" && { isActive: patch.isActive !== false }),
+      testStatus: patch.testStatus === "active" ? "active" : "unknown", lastError: null, errorCode: null, lastErrorAt: null };
   }
   if (patch?.testStatus !== "active") return patch;
+
+  // A model-specific release is not a credential reactivation. Do not let
+  // clearing one cooldown implicitly remove the other models (or a later
+  // account-wide deadline) and their diagnostics.
+  const scoped = Object.keys(patch).some(key => key.startsWith(MODEL_LOCK_PREFIX));
+  const now = Date.now();
+  if (scoped && existing && (new Date(existing.rateLimitedUntil).getTime() > now
+    || existing.testStatus === "needs_reauth" || existing.testStatus === "restricted"
+    || Object.keys(existing).some(key => key.startsWith(MODEL_LOCK_PREFIX)
+      && new Date(Object.hasOwn(patch, key) ? patch[key] : existing[key]).getTime() > now))) {
+    return Object.fromEntries(Object.entries(patch).filter(([field]) => !HEALTH_FIELDS.includes(field)));
+  }
 
   const normalized = {
     ...patch,
@@ -40,12 +75,11 @@ export function resetHealthStateOnActivation(existing, patch) {
     backoffLevel: 0,
   };
 
-  // Preserve manually-injected far-future locks (operator kill-switches for
-  // dead models, e.g. year 2099). Runtime cooldowns never exceed hours, so a
-  // lock expiring more than a day out is certainly manual, not a stale
-  // cooldown (9router #4250).
+  if (scoped) return normalized;
+
+  // Preserve far-future operator kill-switches as well as long provider
+  // resets on an explicit credential reactivation (9router #4250).
   const MANUAL_LOCK_MS = 24 * 60 * 60 * 1000;
-  const now = Date.now();
   for (const key of Object.keys(existing || {})) {
     if (!key.startsWith(MODEL_LOCK_PREFIX)) continue;
     const until = new Date(existing[key]).getTime();
@@ -149,14 +183,14 @@ function comparePriority(a, b) {
   return (a.priority || 999) - (b.priority || 999);
 }
 
-export async function getProviderConnections(filter = {}) {
+export async function getProviderConnections(filter = {}, selection = null) {
   const db = await getAdapter();
   const provider = filter.provider || null;
   const active = filter.isActive === undefined ? null : Boolean(filter.isActive);
   const descriptor = ["providerConnections", "internal", "list", provider, active];
   const scopes = provider ? ["connectionImport", `connections:${provider}`] : ["connectionImport", "connections"];
   const runtimeScopes = provider ? [`connectionRuntime:${provider}`] : ["connectionRuntime"];
-  return getScopedCache(db, "connectionViews").get(descriptor, [...scopes, ...runtimeScopes], async () => {
+  const { rows, importRevision, revision } = await getScopedCache(db, "connectionViews").get(descriptor, [...scopes, ...runtimeScopes], async () => {
     const base = await getScopedCache(db, "connections").get(descriptor, scopes, () => {
       const where = [];
       const params = [];
@@ -167,11 +201,19 @@ export async function getProviderConnections(filter = {}) {
     });
     const runtime = db.all(`SELECT connectionId, data, updatedAt FROM connectionRuntime${provider ? " WHERE provider = ?" : ""}`, provider ? [provider] : []);
     const byId = new Map(runtime.map(row => [row.connectionId, row]));
-    return base.map(connection => {
+    const rows = base.map(connection => {
       const row = byId.get(connection.id);
       return row ? withRuntime(connection, row) : connection;
     });
+    return { rows, importRevision: readScopeRevision(db, ["connectionImport"]), revision: readScopeRevision(db, scopes) };
   });
+  // Capture the revision of the actual immutable view, not a separate read
+  // after an import. Rotation counters do not supersede a routed attempt.
+  if (selection) {
+    selection.importRevision = importRevision;
+    selection.isCurrent = () => readScopeRevision(db, scopes) === revision;
+  }
+  return rows;
 }
 
 export async function getProviderConnectionHealth() {
@@ -190,7 +232,8 @@ export async function getProviderConnectionHealth() {
         if (data.testStatus === "needs_reauth") needsReauth++;
         let deadline = -Infinity;
         for (const [field, value] of Object.entries(data)) {
-          if (!field.startsWith(MODEL_LOCK_PREFIX) || (typeof value !== "number" && typeof value !== "string")) continue;
+          if ((field !== "rateLimitedUntil" && field !== "pausedUntil" && !field.startsWith(MODEL_LOCK_PREFIX))
+            || (typeof value !== "number" && typeof value !== "string")) continue;
           const until = new Date(value).getTime();
           if (Number.isFinite(until) && until > deadline) deadline = until;
         }
@@ -364,8 +407,16 @@ export async function createProviderConnection(data) {
         err.existingName = existing.name;
         throw err;
       }
-      const normalized = resetHealthStateOnActivation(existing, data);
-      const merged = { ...readConnection(db, existing.id), ...normalized, updatedAt: now };
+      const replacingCredential = data.authType === "apikey"
+        ? isNewProof(data.apiKey, existing.apiKey)
+        : isNewProof(data.accessToken, existing.accessToken) && isNewProof(data.refreshToken, existing.refreshToken);
+      const normalized = resetHealthStateOnActivation(existing, data, { replacingCredential });
+      if (data.authType === "oauth" && data.testStatus === "active" && (normalized.testStatus === "restricted" || normalized.testStatus === "needs_reauth")) {
+        // Do not replace the old proof or report a successful login on a
+        // blocked account or when the issuer repeated the rejected grant.
+        throw Object.assign(new Error("Provider access remains restricted"), { code: "PROVIDER_ACCESS_RESTRICTED" });
+      }
+      const merged = { ...readConnection(db, existing.id), ...normalized, updatedAt: now, credentialEpoch: uuidv4() };
       upsert(db, merged);
       result = merged;
       return;
@@ -415,7 +466,7 @@ export async function createProviderConnection(data) {
   return result;
 }
 
-export async function updateProviderConnection(id, data, { expected, expectedValues, expectedModelLocks } = {}) {
+export async function updateProviderConnection(id, data, { expected, expectedValues, expectedModelLocks, resolveHealth } = {}) {
   const db = await getAdapter();
   const runtimeOnly = Object.keys(data).length > 0 && Object.keys(data).every(key => RUNTIME_FIELDS.has(key));
   let result = null;
@@ -424,8 +475,13 @@ export async function updateProviderConnection(id, data, { expected, expectedVal
     const existing = readConnection(db, id);
     if (!existing) return;
     if (expected) {
-      const fields = ["provider", "authType", "isActive", "apiKey", "accessToken", "refreshToken", "idToken", "expiresAt", "lastRefreshAt", "projectId", "providerSpecificData"];
-      if (expected.importRevision !== readScopeRevision(db, ["connectionImport"])
+      const fields = ["provider", "authType", "isActive", "credentialEpoch", "apiKey", "accessToken", "refreshToken", "idToken", "expiresAt", "lastRefreshAt", "projectId", "providerSpecificData"];
+      // A legacy writer may have recorded only the status, without changing
+      // activation or the credential epoch. Reject a late renewal at commit.
+      const blockedGrant = (existing.testStatus === "restricted" || existing.testStatus === "needs_reauth") &&
+        (Object.hasOwn(data, "accessToken") || Object.hasOwn(data, "refreshToken") || Object.hasOwn(data, "idToken")
+          || Object.hasOwn(data, "apiKey") || data.providerSpecificData?.copilotToken != null);
+      if (blockedGrant || expected.importRevision !== readScopeRevision(db, ["connectionImport"])
         || fields.some(field => JSON.stringify(expected.connection?.[field]) !== JSON.stringify(existing[field]))) {
         const error = new Error("Provider credentials changed while refresh was in flight");
         error.code = "STALE_CONNECTION_WRITE";
@@ -441,8 +497,24 @@ export async function updateProviderConnection(id, data, { expected, expectedVal
       error.code = "STALE_CONNECTION_WRITE";
       throw error;
     }
-    const normalized = resetHealthStateOnActivation(existing, data);
+    // Scope a delayed outcome under the same writer lock as the merge. A
+    // conflicting model can keep its own lock without taking over the row's
+    // newer diagnostics. Returning null is a rejected, non-writing outcome.
+    const patch = resolveHealth ? resolveHealth(existing, data) : data;
+    if (!patch) return;
+    if (typeof patch.then === "function") throw new TypeError("Health updates must be synchronous");
+    const replacingCredential = !expected && !resolveHealth && existing.authType === "apikey"
+      && isNewProof(patch.apiKey, existing.apiKey);
+    const normalized = resetHealthStateOnActivation(existing, patch, { replacingCredential });
     const merged = { ...existing, ...normalized, id, updatedAt: new Date().toISOString() };
+    // A disable/enable cycle or operator replacement may restore identical
+    // values. Fence that ABA case even across workers; routine fenced OAuth
+    // rotation is still the same registration.
+    if (existing.isActive !== merged.isActive || (!expected && !resolveHealth && (
+      data.testStatus === "active" || ["apiKey", "accessToken", "refreshToken", "idToken"]
+        .some(field => Object.hasOwn(data, field) && data[field] !== existing[field])))) {
+      merged.credentialEpoch = uuidv4();
+    }
     if (Object.keys(normalized).some(key => key.startsWith(MODEL_LOCK_PREFIX))) {
       for (const [key, evidence] of Object.entries(existing)) {
         if (key.startsWith(CODEX_QUOTA_EVIDENCE_PREFIX) && evidence?.key

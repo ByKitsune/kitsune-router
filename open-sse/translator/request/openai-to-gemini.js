@@ -25,13 +25,15 @@ import {
   tryParseJSON,
   generateRequestId,
   generateSessionId,
-  cleanJSONSchemaForAntigravity
+  cleanJSONSchemaForAntigravity,
+  cloudCodeToolConfig,
+  googleSearchTools,
 } from "../formats/gemini.js";
 import { deriveSessionId, toNumericSessionId } from "../../utils/sessionManager.js";
 import { ROLE, GEMINI_ROLE, OPENAI_BLOCK, CLAUDE_BLOCK, RESPONSES_TOOL } from "../schema/index.js";
-import { splitToolCallId, validateThoughtSignature, thoughtSignatureError, validateGoogleThoughtSignatures } from "../concerns/thoughtSignature.js";
+import { splitToolCallId, googleExtensionSignature, thoughtSignatureError, validateGoogleThoughtSignatures } from "../concerns/thoughtSignature.js";
 import { expandToolResultMessages } from "../concerns/toolCall.js";
-import { antigravityOutputConfig } from "../concerns/structuredOutput.js";
+import { antigravityOutputConfig, geminiOutputConfig } from "../concerns/structuredOutput.js";
 import { translateOpenAIToolChoice } from "../concerns/openAIToolChoice.js";
 import { assertClaudeAllowlist, narrowClaudeToolAllowlist } from "../concerns/claudeToolAllowlist.js";
 
@@ -39,7 +41,9 @@ import { assertClaudeAllowlist, narrowClaudeToolAllowlist } from "../concerns/cl
 // Gemini requires: starts with [a-zA-Z_], followed by [a-zA-Z0-9_.:\-], max 64 chars.
 // Replace any invalid character with '_' and disambiguate with hash suffix on collision or truncation.
 function sanitizeGeminiFunctionName(name, existingNames = new Set(), toolNameMap = null) {
-  if (!name) return "_unknown";
+  if (typeof name !== "string" || !name.trim()) {
+    throw Object.assign(new Error("Google functions require a nonempty name."), { code: "unsupported_parameter", param: "tools" });
+  }
   if (toolNameMap && toolNameMap.has(name)) {
     return toolNameMap.get(name);
   }
@@ -86,6 +90,11 @@ function normalizeGeminiToolCalls(messages) {
   for (const msg of messages) {
     if (msg.role !== ROLE.ASSISTANT || !Array.isArray(msg.tool_calls)) continue;
     for (const tc of msg.tool_calls) {
+      if (tc === null || typeof tc !== "object" || Array.isArray(tc)) {
+        throw Object.assign(new Error("Expected a Chat tool call object."), {
+          code: "unsupported_parameter", param: "messages.tool_calls",
+        });
+      }
       if (tc.type === OPENAI_BLOCK.FUNCTION) reservedIds.add(splitToolCallId(tc.id).rawId);
     }
   }
@@ -101,15 +110,13 @@ function normalizeGeminiToolCalls(messages) {
       const turnPending = new Map();
       for (const tc of msg.tool_calls) {
         if (tc.type !== OPENAI_BLOCK.FUNCTION) continue;
+        if (typeof tc.function?.name !== "string" || !tc.function.name.trim()) {
+          throw Object.assign(new Error("Google function calls require a nonempty name."), {
+            code: "unsupported_parameter", param: "messages.tool_calls.function.name",
+          });
+        }
         const { rawId, thoughtSignature: encodedSignature } = splitToolCallId(tc.id, null, { strict: true });
-        const googleMetadata = tc.extra_content?.google;
-        const signaturePath = "messages.tool_calls.extra_content.google";
-        const snakeSignature = googleMetadata?.thought_signature;
-        const camelSignature = googleMetadata?.thoughtSignature;
-        if (snakeSignature !== undefined) validateThoughtSignature(snakeSignature, `${signaturePath}.thought_signature`);
-        if (camelSignature !== undefined) validateThoughtSignature(camelSignature, `${signaturePath}.thoughtSignature`);
-        if (snakeSignature !== undefined && camelSignature !== undefined && snakeSignature !== camelSignature) throw thoughtSignatureError(signaturePath);
-        const explicitSignature = snakeSignature ?? camelSignature;
+        const explicitSignature = googleExtensionSignature(tc, "messages.tool_calls");
         if (encodedSignature && explicitSignature !== undefined && encodedSignature !== explicitSignature) throw thoughtSignatureError("messages.tool_calls");
         const thoughtSignature = explicitSignature ?? encodedSignature;
         let wireId = rawId;
@@ -121,7 +128,7 @@ function normalizeGeminiToolCalls(messages) {
           nextSuffixById.set(rawId, suffix);
         }
         usedIds.add(wireId);
-        const call = { toolCall: tc, wireId, thoughtSignature, response: undefined };
+        const call = { toolCall: tc, wireId, thoughtSignature, args: googleCallArguments(tc.function?.arguments), response: undefined };
         calls.push(call);
         if (!turnPending.has(rawId)) turnPending.set(rawId, []);
         turnPending.get(rawId).push(call);
@@ -136,7 +143,7 @@ function normalizeGeminiToolCalls(messages) {
         const call = pending.calls[pending.next++];
         call.response = msg.content;
         call.responseIndex = i;
-        call.isError = msg.is_error === true;
+        call.isError = msg.is_error === true || msg.status === "error";
       }
     }
   }
@@ -146,16 +153,20 @@ function normalizeGeminiToolCalls(messages) {
 // Normalize before the Claude bridge so its global name map sees unique IDs,
 // and retain original tool content for MIME metadata that Claude cannot carry.
 function normalizeAntigravityClaudeHistory(body) {
-  const messages = Array.isArray(body.messages) ? body.messages : [];
+  const messages = Array.isArray(body.messages) ? [...expandToolResultMessages(body.messages)] : [];
   const callsByMessage = normalizeGeminiToolCalls(messages);
   const responseIds = new Map();
   const toolResponses = new Map();
   const toolSignatures = new Map();
-  for (const calls of callsByMessage.values()) {
+  for (const [index, calls] of callsByMessage) {
+    // The Claude bridge keeps result-message order. Reorder only a complete
+    // contiguous parallel run, moving the original typed content with its ID.
+    const contiguous = calls.every(call => call.responseIndex > index && call.responseIndex <= index + calls.length);
+    let destination = index;
     for (const call of calls) {
       if (call.thoughtSignature) toolSignatures.set(call.wireId, call.thoughtSignature);
       if (call.responseIndex !== undefined) {
-        responseIds.set(call.responseIndex, call.wireId);
+        responseIds.set(contiguous ? ++destination : call.responseIndex, call.wireId);
         toolResponses.set(call.wireId, messages[call.responseIndex]);
       }
     }
@@ -164,9 +175,16 @@ function normalizeAntigravityClaudeHistory(body) {
     const calls = callsByMessage.get(index);
     if (calls) {
       let callIndex = 0;
-      return { ...message, tool_calls: message.tool_calls.map(call => call.type === OPENAI_BLOCK.FUNCTION ? { ...call, id: calls[callIndex++].wireId } : call) };
+      return { ...message, tool_calls: message.tool_calls.map(call => {
+        if (call.type !== OPENAI_BLOCK.FUNCTION) return call;
+        const normalized = calls[callIndex++];
+        return { ...call, id: normalized.wireId, function: { ...call.function, arguments: normalized.args } };
+      }) };
     }
-    if (responseIds.has(index)) return { ...message, tool_call_id: responseIds.get(index) };
+    if (responseIds.has(index)) {
+      const id = responseIds.get(index);
+      return { ...toolResponses.get(id), tool_call_id: id };
+    }
     return message;
   });
   return { body: { ...body, messages: normalized }, toolResponses, toolSignatures };
@@ -178,10 +196,33 @@ function normalizeAntigravityClaudeHistory(body) {
 function isWebSearchTool(t) {
   if (!t || typeof t !== "object") return false;
   const type = typeof t.type === "string" ? t.type : "";
-  if (/^web_search/.test(type)) return true;
-  if (type === OPENAI_BLOCK.FUNCTION) return false;
-  const name = t.function?.name || t.name || "";
+  if (/^web_search(?:_preview)?(?:_\d{4}_?\d{2}_?\d{2})?$/.test(type)) return true;
+  if (type || t.input_schema || t.function) return false;
+  const name = t.name || "";
   return /^(web_search|webSearch|googleSearch|google_search)$/.test(name);
+}
+
+function googleCallArguments(value) {
+  if (value == null || value === "") return {};
+  const parsed = tryParseJSON(value);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw Object.assign(new Error("Google function arguments must be a JSON object."), {
+      code: "unsupported_parameter", param: "messages.tool_calls.function.arguments",
+    });
+  }
+  return parsed;
+}
+
+function toolSchema(fn, useJSONSchema) {
+  const schema = fn.parameters ?? fn.input_schema ?? { type: "object", properties: {} };
+  if (typeof schema !== "object" || Array.isArray(schema) ||
+      (fn.strict != null && typeof fn.strict !== "boolean") || (!useJSONSchema && fn.strict === true)) {
+    throw Object.assign(new Error("This destination requires an object schema and cannot preserve unsupported strict tool constraints."), {
+      code: "unsupported_parameter", param: "tools",
+    });
+  }
+  return useJSONSchema ? { parametersJsonSchema: schema }
+    : { parameters: cleanJSONSchemaForAntigravity(structuredClone(schema)) };
 }
 
 function geminiToolChoice(choice, rename) {
@@ -239,15 +280,8 @@ function openaiToGeminiBase(model, body, stream, useJSONSchema = false) {
   if (outputCap !== undefined) {
     result.generationConfig.maxOutputTokens = outputCap;
   }
-  if (useJSONSchema && body.response_format) {
-    if (body.response_format.type === "json_schema" && body.response_format.json_schema?.schema) {
-      result.generationConfig.responseMimeType = "application/json";
-      result.generationConfig.responseJsonSchema = body.response_format.json_schema.schema;
-    } else if (body.response_format.type === "json_object") {
-      result.generationConfig.responseMimeType = "application/json";
-    } else if (body.response_format.type === "text") {
-      result.generationConfig.responseMimeType = "text/plain";
-    }
+  if (useJSONSchema && body.response_format != null) {
+    Object.assign(result.generationConfig, geminiOutputConfig(body.response_format));
   }
 
   const messages = Array.isArray(body.messages) ? [...expandToolResultMessages(body.messages)] : [];
@@ -296,7 +330,7 @@ function openaiToGeminiBase(model, body, stream, useJSONSchema = false) {
           const toolCalls = callsByMessage.get(i);
           for (const call of toolCalls) {
             const tc = call.toolCall;
-            const args = tryParseJSON(tc.function?.arguments || "{}");
+            const args = call.args;
             parts.push({
               ...(call.thoughtSignature ? { thoughtSignature: call.thoughtSignature } : {}),
               functionCall: {
@@ -340,47 +374,40 @@ function openaiToGeminiBase(model, body, stream, useJSONSchema = false) {
   }
 
   // Convert tools
-  let declaredFunctionCount = 0;
-  if (body.tools && Array.isArray(body.tools) && body.tools.length > 0) {
-    const functionDeclarations = [];
-    let googleSearch = false;
-    for (const t of body.tools) {
-      if (isWebSearchTool(t)) { googleSearch = true; continue; }
-      // Check if already in Anthropic/Claude format (no type field, direct name/description/input_schema)
-      if (t.name && t.input_schema) {
-        const schema = t.input_schema || { type: "object", properties: {} };
-        functionDeclarations.push({
-          name: sanitizeGeminiFunctionName(t.name, existingToolNames, toolNameMap),
-          description: t.description || "",
-          ...(useJSONSchema ? { parametersJsonSchema: schema } : { parameters: cleanJSONSchemaForAntigravity(structuredClone(schema)) })
-        });
+  const functionDeclarations = [];
+  let grounding = googleSearchTools(body);
+  if (Array.isArray(body.tools)) {
+    for (const tool of body.tools) {
+      if (isWebSearchTool(tool)) {
+        if (body.tool_choice !== "none" && body.tool_choice?.type !== "none") grounding ??= [{ googleSearch: {} }];
+        continue;
       }
-      // OpenAI format
-      else if (t.type === OPENAI_BLOCK.FUNCTION && t.function) {
-        const fn = t.function;
-        const schema = fn.parameters || { type: "object", properties: {} };
-        functionDeclarations.push({
-          name: sanitizeGeminiFunctionName(fn.name, existingToolNames, toolNameMap),
-          description: fn.description || "",
-          ...(useJSONSchema ? { parametersJsonSchema: schema } : { parameters: cleanJSONSchemaForAntigravity(structuredClone(schema)) })
-        });
-      }
+      const fn = tool?.input_schema && tool.name ? tool
+        : tool?.type === OPENAI_BLOCK.FUNCTION || tool?.type == null ? tool?.function : null;
+      if (!fn) continue;
+      functionDeclarations.push({
+        name: sanitizeGeminiFunctionName(fn.name, existingToolNames, toolNameMap),
+        description: fn.description || "",
+        ...toolSchema(fn, useJSONSchema),
+      });
     }
-
-    declaredFunctionCount = functionDeclarations.length;
-    if (functionDeclarations.length > 0 || googleSearch) {
-      result.tools = [
-        ...(functionDeclarations.length > 0 ? [{ functionDeclarations }] : []),
-        ...(googleSearch ? [{ googleSearch: {} }] : []),
-      ];
-    }
+  }
+  if (functionDeclarations.length || grounding) {
+    result.tools = functionDeclarations.length ? [{ functionDeclarations }] : [];
+    if (grounding) result.tools.push(...grounding);
   }
   // functionCallingConfig requires function declarations; a search-only
   // request must not be forced into an invalid function-calling mode.
   const selector = body.tool_choice?.type === RESPONSES_TOOL.ALLOWED_TOOLS
     ? translateOpenAIToolChoice(body.tool_choice, body.tools, FORMATS.OPENAI) : body.tool_choice;
   const choice = geminiToolChoice(selector, name => sanitizeGeminiFunctionName(name, existingToolNames, toolNameMap));
-  if (choice && declaredFunctionCount > 0) result.toolConfig = { functionCallingConfig: choice };
+  if (choice?.allowedFunctionNames?.length) {
+    const declared = new Set(functionDeclarations.map(fn => fn.name));
+    if (choice.allowedFunctionNames.some(name => !declared.has(name))) {
+      throw Object.assign(new Error("Select a declared Google function."), { code: "unsupported_parameter", param: "tool_choice" });
+    }
+  }
+  if (choice && functionDeclarations.length) result.toolConfig = { functionCallingConfig: choice };
 
   validateGoogleThoughtSignatures(result.contents, model);
   result.contents = normalizeGeminiContents(result.contents, model);
@@ -434,11 +461,8 @@ function wrapInCloudCodeEnvelope(model, geminiCLI, credentials = null, isAntigra
     envelope.request.safetySettings = geminiCLI.safetySettings;
   }
 
-  if (geminiCLI.toolConfig) {
-    envelope.request.toolConfig = geminiCLI.toolConfig;
-  } else if (geminiCLI.tools?.some(tool => tool?.functionDeclarations?.length > 0)) {
-    envelope.request.toolConfig = { functionCallingConfig: { mode: "VALIDATED" } };
-  }
+  const toolConfig = cloudCodeToolConfig(geminiCLI.tools, geminiCLI.toolConfig);
+  if (toolConfig) envelope.request.toolConfig = toolConfig;
 
   if (geminiCLI._toolNameMap) {
     envelope._toolNameMap = geminiCLI._toolNameMap;
@@ -448,7 +472,7 @@ function wrapInCloudCodeEnvelope(model, geminiCLI, credentials = null, isAntigra
 }
 
 // Wrap Claude format in Cloud Code envelope for Antigravity
-function wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials = null, toolResponses = new Map(), toolSignatures = new Map()) {
+function wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials, toolResponses, toolSignatures, grounding) {
   const projectId = readCloudCodeProjectId(credentials);
   const existingToolNames = new Set();
   const toolNameMap = new Map();
@@ -472,13 +496,13 @@ function wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials = nu
   if (claudeRequest.stop_sequences !== undefined) envelope.request.generationConfig.stopSequences = [...claudeRequest.stop_sequences];
 
   // Build tool_use id -> name map so functionResponse can use the correct name
-  const toolUseIdToName = {};
+  const toolUseIdToName = new Map();
   if (claudeRequest.messages && Array.isArray(claudeRequest.messages)) {
     for (const msg of claudeRequest.messages) {
       if (Array.isArray(msg.content)) {
         for (const block of msg.content) {
           if (block.type === CLAUDE_BLOCK.TOOL_USE && block.id && block.name) {
-            toolUseIdToName[block.id] = block.name;
+            toolUseIdToName.set(block.id, block.name);
           }
         }
       }
@@ -525,15 +549,15 @@ function wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials = nu
               functionCall: {
                 id: block.id,
                 name: sanitizeGeminiFunctionName(block.name, existingToolNames, toolNameMap),
-                args: block.input || {}
+                args: googleCallArguments(block.input)
               }
             });
           } else if (block.type === CLAUDE_BLOCK.TOOL_RESULT) {
             const original = toolResponses.get(block.tool_use_id);
             const converted = convertToolResultToGemini(original ? original.content : block.content, block.is_error === true);
             // Resolve the original tool name from the id — Gemini requires it to match the functionCall name
-            const resolvedName = toolUseIdToName[block.tool_use_id]
-              ? sanitizeGeminiFunctionName(toolUseIdToName[block.tool_use_id], existingToolNames, toolNameMap)
+            const resolvedName = toolUseIdToName.has(block.tool_use_id)
+              ? sanitizeGeminiFunctionName(toolUseIdToName.get(block.tool_use_id), existingToolNames, toolNameMap)
               : "tool";
             parts.push({
               functionResponse: {
@@ -560,36 +584,27 @@ function wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials = nu
 
   // Convert Claude tools to Gemini functionDeclarations (+ native grounding
   // for Anthropic web_search built-ins, decolua/9router#6060)
-  let hasFunctionDeclarations = false;
-  if (claudeRequest.tools && Array.isArray(claudeRequest.tools)) {
-    const functionDeclarations = [];
-    let googleSearch = false;
-    for (const tool of claudeRequest.tools) {
-      if (isWebSearchTool(tool)) { googleSearch = true; continue; }
-      if (tool.name && tool.input_schema) {
-        const cleanedSchema = cleanJSONSchemaForAntigravity(structuredClone(tool.input_schema));
-        functionDeclarations.push({
-          name: sanitizeGeminiFunctionName(tool.name, existingToolNames, toolNameMap),
-          description: tool.description || "",
-          parameters: cleanedSchema
-        });
-      }
+  const functionDeclarations = [];
+  for (const tool of claudeRequest.tools || []) {
+    if (isWebSearchTool(tool)) {
+      if (claudeRequest.tool_choice?.type !== "none") grounding ??= [{ googleSearch: {} }];
+      continue;
     }
-    hasFunctionDeclarations = functionDeclarations.length > 0;
-    if (hasFunctionDeclarations || googleSearch) {
-      envelope.request.tools = [
-        ...(hasFunctionDeclarations ? [{ functionDeclarations }] : []),
-        ...(googleSearch ? [{ googleSearch: {} }] : []),
-      ];
-    }
-    if (hasFunctionDeclarations) {
-      envelope.request.toolConfig = {
-        functionCallingConfig: { mode: "VALIDATED" }
-      };
+    if (tool.name && tool.input_schema) {
+      functionDeclarations.push({
+        name: sanitizeGeminiFunctionName(tool.name, existingToolNames, toolNameMap),
+        description: tool.description || "",
+        ...toolSchema(tool, false),
+      });
     }
   }
+  if (functionDeclarations.length || grounding) {
+    envelope.request.tools = functionDeclarations.length ? [{ functionDeclarations }] : [];
+    if (grounding) envelope.request.tools.push(...grounding);
+  }
   const choice = geminiToolChoice(claudeRequest.tool_choice, name => sanitizeGeminiFunctionName(name, existingToolNames, toolNameMap));
-  if (choice && hasFunctionDeclarations) envelope.request.toolConfig = { functionCallingConfig: choice };
+  const toolConfig = cloudCodeToolConfig(envelope.request.tools, choice && functionDeclarations.length ? { functionCallingConfig: choice } : null);
+  if (toolConfig) envelope.request.toolConfig = toolConfig;
 
   const systemParts = [];
   // Merge user system prompt from claudeRequest
@@ -629,8 +644,8 @@ function isClaudeModel(model) {
 
 // OpenAI -> Antigravity (Sandbox Cloud Code with wrapper)
 export function openaiToAntigravityRequest(model, body, stream, credentials = null) {
-  const outputConfig = antigravityOutputConfig(body, model);
   if (isClaudeModel(model)) {
+    antigravityOutputConfig(body, model);
     // Validate before the Claude bridge can coerce an invalid cap or replace zero.
     readOutputTokenCap(body);
     const normalized = normalizeAntigravityClaudeHistory(body);
@@ -641,11 +656,10 @@ export function openaiToAntigravityRequest(model, body, stream, credentials = nu
       ? narrowClaudeToolAllowlist(bridge, FORMATS.OPENAI, FORMATS.ANTIGRAVITY) : null;
     const claudeRequest = openaiToClaudeRequestForAntigravity(model, bridge, stream);
     assertClaudeAllowlist(claudeRequest, subset);
-    return wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials, normalized.toolResponses, normalized.toolSignatures);
+    return wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials, normalized.toolResponses, normalized.toolSignatures, googleSearchTools(body));
   }
 
   const geminiCLI = openaiToGeminiCLIRequest(model, body, stream);
-  if (outputConfig) Object.assign(geminiCLI.generationConfig, outputConfig);
   return wrapInCloudCodeEnvelope(model, geminiCLI, credentials, true);
 }
 

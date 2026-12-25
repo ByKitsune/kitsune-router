@@ -39,6 +39,10 @@ const targets = [
   { format: F.OPENAI_RESPONSES, provider: "openai-compatible-responses-modernize", model: "gpt-4o" },
   { format: F.GEMINI, provider: "gemini", model: "gemini-2.5-flash" },
 ];
+const credentials = provider => ({
+  apiKey: "synthetic-offline-matrix",
+  ...(provider.includes("-compatible-") ? { providerSpecificData: { baseUrl: `${network.origin}/v1` } } : {}),
+});
 const png = "iVBORw0KGgo=";
 const image = `data:image/png;base64,${png}`;
 const schema = { type: "object", properties: { key: { type: "string" } }, required: ["key"] };
@@ -271,7 +275,7 @@ it.each([1, 2])("enforces explicitly forwarded Chat choice counts with %s return
   const body = { model: target.model, n: 2, stream: false, messages: [{ role: "user", content: "Give two choices" }] };
   const onRequestSuccess = vi.fn();
   const result = await handleChatCore({ body, modelInfo: { provider: target.provider, model: target.model },
-    sourceFormatOverride: F.OPENAI, credentials: { apiKey: "synthetic-offline-matrix" }, connectionId: "modernize-matrix",
+    sourceFormatOverride: F.OPENAI, credentials: credentials(target.provider), connectionId: "modernize-matrix",
     clientRawRequest: { endpoint: "/v1/chat/completions", body, headers: {} }, onRequestSuccess });
   expect(network.requests).toHaveLength(1);
   expect(network.requests[0].body.n).toBe(2);
@@ -296,7 +300,7 @@ it.each([[4096, 1000], [700, 700], [undefined, 1000]])("enforces the declared Cl
   const body = { model: target.model, input: "A bounded response", stream: false,
     ...(maxTokens === undefined ? {} : { max_output_tokens: maxTokens }) };
   const result = await handleChatCore({ body, modelInfo: { provider: target.provider, model: target.model },
-    sourceFormatOverride: F.OPENAI_RESPONSES, credentials: { apiKey: "synthetic-offline-matrix" }, connectionId: "modernize-matrix",
+    sourceFormatOverride: F.OPENAI_RESPONSES, credentials: credentials(target.provider), connectionId: "modernize-matrix",
     clientRawRequest: { endpoint: "/v1/responses", body, headers: {} } });
   expect(result.success).toBe(true);
   expect(network.requests).toHaveLength(1);
@@ -317,7 +321,7 @@ describe("explicit allowed_tools on Claude routes", () => {
     const body = { ...request, model, stream: false };
     const original = structuredClone(body);
     const result = await handleChatCore({ body, modelInfo: { provider, model }, sourceFormatOverride: source,
-      credentials: { apiKey: "synthetic-allowlist-fixture" }, connectionId: "modernize-matrix",
+      credentials: credentials(provider), connectionId: "modernize-matrix",
       clientRawRequest: { endpoint: source === F.OPENAI_RESPONSES ? "/v1/responses" : "/v1/chat/completions", body, headers: {} } });
     expect(body).toEqual(original);
     return result;
@@ -406,7 +410,7 @@ describe("optional OpenAI sampling and output caps translated to Claude", () => 
     network.reply = { target: F.CLAUDE, stream: false };
     const body = { model: target.model, stream: false, messages: [{ role: "user", content: "Fixture" }], ...params };
     return handleChatCore({ body, modelInfo: { provider: target.provider, model: target.model }, sourceFormatOverride: source,
-      credentials: { apiKey: "synthetic-output-cap-fixture" }, connectionId: "modernize-matrix",
+      credentials: credentials(target.provider), connectionId: "modernize-matrix",
       clientRawRequest: { endpoint: source === F.CLAUDE ? "/v1/messages" : "/v1/chat/completions", body, headers: {} } });
   }
 
@@ -449,7 +453,7 @@ for (const target of targets) describe(`${target.format} actual upstream protoco
     const before = JSON.stringify(body);
     network.reply = { target: target.format, stream };
     const result = await handleChatCore({ body: { ...body, model: target.model, stream }, modelInfo: { provider: target.provider, model: target.model },
-      sourceFormatOverride: source, credentials: { apiKey: "synthetic-offline-matrix" }, connectionId: "modernize-matrix",
+      sourceFormatOverride: source, credentials: credentials(target.provider), connectionId: "modernize-matrix",
       clientRawRequest: { endpoint: source === F.CLAUDE ? "/v1/messages" : source === F.OPENAI_RESPONSES ? "/v1/responses" : source === F.GEMINI ? "/v1beta/models/gemini:generateContent" : "/v1/chat/completions", body, headers: {} },
       log: { debug() {}, info() {}, warn() {}, error() {} },
       rtkEnabled: false, headroomEnabled: false, cavemanEnabled: false, ponytailEnabled: false, pxpipeEnabled: false,

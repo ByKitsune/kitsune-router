@@ -1,14 +1,16 @@
 import { register } from "../index.js";
 import { FORMATS } from "../formats.js";
-import { ROLE, CLAUDE_BLOCK, MODEL_FALLBACK } from "../schema/index.js";
+import { ROLE, CLAUDE_BLOCK, MODEL_FALLBACK, OPENAI_FINISH } from "../schema/index.js";
 import { fromOpenAIFinish } from "../concerns/finishReason.js";
 import { extractReasoningText } from "../concerns/reasoning.js";
-import { toClaudeUsage } from "../concerns/usage.js";
+import { chatTextFields } from "../concerns/responsesText.js";
+import { chatUsageToClaude, getCacheCreationUsage, toOpenAIUsage } from "../concerns/usage.js";
+import { mergeUsageSnapshot } from "../../utils/usageTracking.js";
 import { isCompleteToolName } from "../../utils/toolCompressor.js";
+import { parseChatToolInput } from "../../utils/chatToolCalls.js";
 
 // Sanitize tool call arguments to fix bad params from non-Anthropic models
-function sanitizeToolArgs(toolName, argsJson) {
-  if (toolName !== "Read") return argsJson;
+function sanitizeToolArgs(argsJson, final) {
   try {
     const args = JSON.parse(argsJson);
     const before = JSON.stringify(args);
@@ -16,7 +18,9 @@ function sanitizeToolArgs(toolName, argsJson) {
     const after = JSON.stringify(args);
     return before === after ? argsJson : after;
   } catch {
-    return argsJson;
+    // At the actual boundary preserve malformed bytes for the client to
+    // reject. Before then, even a closing brace may belong to a nested value.
+    return final ? argsJson : null;
   }
 }
 
@@ -66,8 +70,14 @@ function stopTextBlock(state, results) {
 function flushToolArguments(state, index, tool, results) {
   const parts = state.toolArgBuffers?.get(index);
   if (tool.name === "Read" || !parts?.length) return;
+  const partial_json = parts.join("");
+  // Keep references only through the first finish. Ordinary deltas still
+  // stream immediately; a partial object must not close its owning block.
+  if (!state.claudeFinishPending && (!state.targetFormat || state.targetFormat === FORMATS.OPENAI)) {
+    (tool.sentParts ??= []).push(partial_json);
+  }
   results.push({ type: "content_block_delta", index: tool.blockIndex,
-    delta: { type: "input_json_delta", partial_json: parts.join("") } });
+    delta: { type: "input_json_delta", partial_json } });
   state.toolArgBuffers.delete(index);
 }
 
@@ -87,15 +97,44 @@ function startPendingTools(state, results, finishing = false) {
   }
 }
 
+function closeClaudeBlocks(state, results, final) {
+  stopThinkingBlock(state, results);
+  stopTextBlock(state, results);
+  startPendingTools(state, results, true);
+  for (const [index, tool] of state.toolCalls) {
+    if (!tool.started || tool.closed) continue;
+    if (tool.name === "Read") {
+      const parts = state.toolArgBuffers?.get(index);
+      if (parts?.length) {
+        const partial_json = sanitizeToolArgs(parts.join(""), final);
+        if (partial_json === null) continue;
+        results.push({ type: "content_block_delta", index: tool.blockIndex,
+          delta: { type: "input_json_delta", partial_json } });
+        state.toolArgBuffers.delete(index);
+      } else if (!final) continue;
+    } else if (!final && (!state.targetFormat || state.targetFormat === FORMATS.OPENAI)) {
+      const input = tool.sentParts?.join("");
+      tool.sentParts = null;
+      if (!parseChatToolInput(input)) continue;
+    }
+    tool.closed = true;
+    results.push({ type: "content_block_stop", index: tool.blockIndex });
+  }
+}
+
 function emitClaudeTerminal(state) {
   if (!state.claudeFinishPending || state.claudeTerminalEmitted) return null;
   state.claudeTerminalEmitted = true;
   const finishReason = state.claudeFinishPending;
   state.claudeFinishPending = null;
-  return [
-    { type: "message_delta", delta: { stop_reason: convertFinishReason(finishReason) }, usage: state.claudeUsage || { input_tokens: 0, output_tokens: 0 } },
+  const results = [];
+  closeClaudeBlocks(state, results, true);
+  state.toolArgBuffers?.clear();
+  results.push(
+    { type: "message_delta", delta: { stop_reason: convertFinishReason(finishReason) }, usage: state.claudeUsage || {} },
     { type: "message_stop" },
-  ];
+  );
+  return results;
 }
 
 // Convert OpenAI stream chunk to Claude format
@@ -104,17 +143,33 @@ export function openaiToClaudeResponse(chunk, state) {
 
   const results = [];
 
-  // Track usage from OpenAI chunk if available
-  if (chunk.usage && typeof chunk.usage === "object") {
-    state.usage = toClaudeUsage(chunk.usage, "openai");
-    state.claudeUsage = state.usage;
+  // Split usage-only frames can arrive before or after the finish. Merge on
+  // the inclusive side, then subtract cache reads/creation exactly once. Keep
+  // OpenAI-only write lifetimes in accounting, never in the Messages buckets.
+  const report = chunk.usage || chunk.x_groq?.usage;
+  if (report) {
+    const usage = mergeUsageSnapshot(state.claudeChatUsage, chunk);
+    if (usage && usage !== state.claudeChatUsage) {
+      state.claudeChatUsage = usage;
+      state.usage = toOpenAIUsage(usage, "openai");
+      state.claudeUsage = chatUsageToClaude(state.usage);
+      // A Messages consumer merges deltas into the opening usage. Omission
+      // would leave that consumer holding a superseded positive cache bucket.
+      if (state.claudeStartUsage?.cache_read_input_tokens && usage.cached_tokens === 0) {
+        state.claudeUsage.cache_read_input_tokens = 0;
+      }
+      if (state.claudeStartUsage?.cache_creation_input_tokens && getCacheCreationUsage(usage)?.total === 0) {
+        state.claudeUsage.cache_creation_input_tokens = 0;
+      }
+    }
   }
-  const completeUsage = chunk.usage?.prompt_tokens !== undefined && chunk.usage?.completion_tokens !== undefined;
+  const completeUsage = (report?.prompt_tokens !== undefined || report?.input_tokens !== undefined) &&
+    (report?.completion_tokens !== undefined || report?.output_tokens !== undefined);
   // Messages carries one answer. Never splice a multiplexed sibling's tool
   // deltas or terminal into choice zero when a provider changes frame order.
   const choice = chunk.choices?.find(item => (item.index ?? 0) === 0);
   if (!choice) return completeUsage ? emitClaudeTerminal(state) : null;
-  const delta = choice.delta;
+  const delta = choice.delta || {};
   if (state.claudeTerminalEmitted) return null;
   // First chunk - ALWAYS send message_start first
   if (!state.messageStartSent) {
@@ -127,6 +182,8 @@ export function openaiToClaudeResponse(chunk, state) {
     }
     state.model = state.responseModel || state.model || chunk.model || MODEL_FALLBACK;
     state.nextBlockIndex = 0;
+    const initialUsage = state.claudeUsage || (state.geminiUsage && chatUsageToClaude(state.geminiUsage));
+    state.claudeStartUsage = initialUsage;
     results.push({
       type: "message_start",
       message: {
@@ -137,7 +194,12 @@ export function openaiToClaudeResponse(chunk, state) {
         content: [],
         stop_reason: null,
         stop_sequence: null,
-        usage: { input_tokens: 0, output_tokens: 0 }
+        usage: { input_tokens: initialUsage?.input_tokens ?? 0, output_tokens: 0,
+          ...(initialUsage?.cache_read_input_tokens ? { cache_read_input_tokens: initialUsage.cache_read_input_tokens } : {}),
+          ...(initialUsage?.cache_creation_input_tokens ? { cache_creation_input_tokens: initialUsage.cache_creation_input_tokens } : {}),
+          ...(initialUsage?.cache_creation ? { cache_creation: initialUsage.cache_creation } : {}),
+          ...(initialUsage?.estimated ? { estimated: true } : {}),
+          ...(initialUsage?.usage_invalid ? { usage_invalid: true } : {}) }
       }
     });
   }
@@ -165,8 +227,8 @@ export function openaiToClaudeResponse(chunk, state) {
   }
 
   // Messages has text blocks and a refusal stop reason, not a refusal text block.
-  const textContent = (typeof delta?.content === "string" ? delta.content : "") +
-    (typeof delta?.refusal === "string" ? delta.refusal : "");
+  const { content, refusal } = chatTextFields(delta);
+  const textContent = (typeof content === "string" ? content : "") + (typeof refusal === "string" ? refusal : "");
   if (textContent) {
     stopThinkingBlock(state, results);
 
@@ -196,6 +258,7 @@ export function openaiToClaudeResponse(chunk, state) {
     for (const tc of delta.tool_calls) {
       const idx = tc.index ?? 0;
       let tool = state.toolCalls.get(idx);
+      if (tool?.closed) continue;
       if (!tool) {
         stopThinkingBlock(state, results);
         stopTextBlock(state, results);
@@ -224,37 +287,18 @@ export function openaiToClaudeResponse(chunk, state) {
     startPendingTools(state, results);
   }
 
-  // Finish. Guarded: some providers repeat finish_reason on a trailing usage
-  // chunk — re-running this block would emit the buffered args a second time.
+  // Preserve the usual block-stop timing for complete inputs. Only partial
+  // tool calls wait for the real usage trailer or stream boundary.
   if (choice.finish_reason && !state.claudeFinishPending) {
-
-    stopThinkingBlock(state, results);
-    stopTextBlock(state, results);
-    startPendingTools(state, results, true);
-
-    for (const [idx, toolInfo] of state.toolCalls) {
-      if (!toolInfo.started) continue;
-      const parts = state.toolArgBuffers?.get(idx);
-      if (parts?.length) {
-        const args = sanitizeToolArgs(toolInfo.name, parts.join(""));
-        results.push({ type: "content_block_delta", index: toolInfo.blockIndex,
-          delta: { type: "input_json_delta", partial_json: args } });
-      }
-      results.push({
-        type: "content_block_stop",
-        index: toolInfo.blockIndex
-      });
-    }
-    state.toolArgBuffers?.clear();
-
+    closeClaudeBlocks(state, results, false);
     state.finishReason = choice.finish_reason;
     state.claudeFinishPending = choice.finish_reason;
-    // A native upstream may also put usage in a separate trailer before EOF.
-    if (completeUsage) {
-      results.push(...emitClaudeTerminal(state));
-    }
+  } else if (choice.finish_reason === OPENAI_FINISH.CONTENT_FILTER ||
+      (choice.finish_reason === OPENAI_FINISH.LENGTH && state.claudeFinishPending !== OPENAI_FINISH.CONTENT_FILTER)) {
+    // A later explicit refusal/truncation overrides a premature tool finish.
+    state.finishReason = state.claudeFinishPending = choice.finish_reason;
   }
-  if (state.claudeFinishPending && completeUsage) results.push(...emitClaudeTerminal(state));
+  if (state.claudeFinishPending && completeUsage && !state.toolCalls.size) results.push(...emitClaudeTerminal(state));
 
   return results.length > 0 ? results : null;
 }

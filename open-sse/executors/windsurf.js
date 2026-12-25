@@ -1,5 +1,14 @@
 import { BaseExecutor } from "./base.js";
-import { fetchWithAccountPolicy } from "../utils/accountTransport.js";
+import { agentDocumentFailure, agentPolicy, agentUsage, checkAgentDispatch, fetchAgentRequest, readAgentDocument } from "./agentTransport.js";
+import { envelopeErrorResponse, wrapChatEnvelopeStream } from "./chatEnvelopeStream.js";
+import { checkAttemptWindow } from "../services/attemptBudget.js";
+import { discardAccountResponse } from "../utils/accountTransport.js";
+import { decodeMessage, cursorField, cursorString } from "../utils/cursorProtobuf.js";
+import { GOOGLE_RPC_HTTP, GOOGLE_RPC_STATUSES, DEFAULT_ERROR_MESSAGES } from "../config/errorConfig.js";
+import { HTTP_STATUS, UPSTREAM_JSON_MAX_BYTES } from "../config/runtimeConfig.js";
+import { MAX_UPSTREAM_ACCOUNTING_BYTES } from "../utils/error.js";
+import { OPENAI_FINISH, ROLE } from "../translator/schema/index.js";
+import { SSE_LIMITS } from "../utils/sse.js";
 import { PROVIDERS } from "../config/providers.js";
 import { WINDSURF_IDE_VERSION, WINDSURF_EXTENSION_VERSION } from "../config/clientVersions.js";
 import { randomUUID } from "node:crypto";
@@ -149,7 +158,7 @@ function concatBytes(arrays) {
 }
 
 const TEXT_ENC = new TextEncoder();
-const TEXT_DEC = new TextDecoder();
+const TEXT_DEC = new TextDecoder("utf-8", { fatal: true });
 
 function encodeField(fieldNum, payload) {
   const tag = encodeVarint((fieldNum << 3) | 2);
@@ -219,133 +228,86 @@ export function grpcWebFrame(payload) {
 // ─── Protobuf response decoder ───────────────────────────────────────────────
 // CompletionChunk (oneof):
 //   field 1 → ContentChunk { field 1: string text }
-//   field 2 → ToolCallChunk (skipped)
+//   field 2 → ToolCallChunk (unsupported; cannot report a successful text turn)
 //   field 3 → DoneChunk    { field 1: UsageStats{ field1: prompt, field2: completion } }
 //   field 4 → ErrorChunk   { field 1: string message }
 
-function readVarint(buf, offset) {
-  let result = 0;
-  let shift = 0;
-  while (offset < buf.length) {
-    const b = buf[offset++];
-    result |= (b & 0x7f) << shift;
-    if ((b & 0x80) === 0) break;
-    shift += 7;
-  }
-  return [result >>> 0, offset];
-}
-
-function decodeStringField(buf, targetField) {
-  let offset = 0;
-  while (offset < buf.length) {
-    let tag;
-    [tag, offset] = readVarint(buf, offset);
-    const fieldNum = tag >>> 3;
-    const wireType = tag & 0x07;
-    if (wireType === 2) {
-      let len;
-      [len, offset] = readVarint(buf, offset);
-      const payload = buf.slice(offset, offset + len);
-      offset += len;
-      if (fieldNum === targetField) return TEXT_DEC.decode(payload);
-    } else if (wireType === 0) {
-      let v;
-      [v, offset] = readVarint(buf, offset);
-    } else if (wireType === 1) {
-      offset += 8;
-    } else if (wireType === 5) {
-      offset += 4;
-    } else {
-      break;
-    }
-  }
-  return null;
-}
-
-function decodeDoneChunk(buf) {
-  // DoneChunk: field 1 = UsageStats (nested)
-  // UsageStats: field 1 = prompt_tokens (varint), field 2 = completion_tokens (varint)
-  let offset = 0;
-  let usageBytes = null;
-  while (offset < buf.length) {
-    let tag;
-    [tag, offset] = readVarint(buf, offset);
-    const fieldNum = tag >>> 3;
-    const wireType = tag & 0x07;
-    if (wireType === 2) {
-      let len;
-      [len, offset] = readVarint(buf, offset);
-      if (fieldNum === 1) usageBytes = buf.slice(offset, offset + len);
-      offset += len;
-    } else if (wireType === 0) {
-      let v;
-      [v, offset] = readVarint(buf, offset);
-    } else {
-      break;
-    }
-  }
-  if (!usageBytes) return [0, 0];
-  let promptTokens = 0;
-  let completionTokens = 0;
-  offset = 0;
-  while (offset < usageBytes.length) {
-    let tag;
-    [tag, offset] = readVarint(usageBytes, offset);
-    const fieldNum = tag >>> 3;
-    const wireType = tag & 0x07;
-    if (wireType === 0) {
-      let v;
-      [v, offset] = readVarint(usageBytes, offset);
-      if (fieldNum === 1) promptTokens = v;
-      else if (fieldNum === 2) completionTokens = v;
-    } else if (wireType === 2) {
-      let len;
-      [len, offset] = readVarint(usageBytes, offset);
-      offset += len;
-    } else {
-      break;
-    }
-  }
-  return [promptTokens, completionTokens];
-}
-
 export function decodeCompletionChunk(buf) {
-  let offset = 0;
-  while (offset < buf.length) {
-    let tag;
-    [tag, offset] = readVarint(buf, offset);
-    const fieldNum = tag >>> 3;
-    const wireType = tag & 0x07;
+  // These generic protobuf primitives check lengths, varints, singular fields
+  // and UTF-8. No Cursor-specific message or frame layout is used here.
+  const fields = decodeMessage(buf);
+  const variants = [1, 2, 3, 4].filter(field => fields.has(field));
+  if (variants.length !== 1) return { kind: "unknown" };
+  const variant = variants[0];
+  if (variant === 2) return { kind: "tool" };
+  const nested = decodeMessage(cursorField(fields, variant));
+  if (variant === 1) return { kind: "content", text: cursorString(nested, 1) };
+  if (variant === 4) return { kind: "error", message: cursorString(nested, 1) };
+  const usageBytes = cursorField(nested, 1);
+  if (!usageBytes) return { kind: "done" };
+  const stats = decodeMessage(usageBytes);
+  return { kind: "done", promptTokens: cursorField(stats, 1, 0), completionTokens: cursorField(stats, 2, 0) };
+}
 
-    if (wireType === 2) {
-      let len;
-      [len, offset] = readVarint(buf, offset);
-      const payload = buf.slice(offset, offset + len);
-      offset += len;
-
-      if (fieldNum === 1) {
-        const text = decodeStringField(payload, 1);
-        if (text !== null) return { kind: "content", text };
-      } else if (fieldNum === 3) {
-        const usage = decodeDoneChunk(payload);
-        return { kind: "done", promptTokens: usage[0], completionTokens: usage[1] };
-      } else if (fieldNum === 4) {
-        const msg = decodeStringField(payload, 1);
-        return { kind: "error", message: msg ?? "unknown windsurf error" };
+// gRPC-web's uncompressed message/trailer flags differ from Connect's. Keep
+// one split frame, never concatenate a growing prefix on every network read.
+// https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-WEB.md
+function grpcWebParser() {
+  const header = new Uint8Array(5);
+  const view = new DataView(header.buffer);
+  let filled = 0, received = 0, length = 0, frames = 0, bytes = 0;
+  let pending;
+  return {
+    *feed(chunk) {
+      let offset = 0;
+      bytes += chunk.length;
+      if (bytes > UPSTREAM_JSON_MAX_BYTES) { yield { error: "Upstream gRPC-web reply exceeds limit." }; return; }
+      while (offset < chunk.length) {
+        if (filled < header.length) {
+          const size = Math.min(header.length - filled, chunk.length - offset);
+          header.set(chunk.subarray(offset, offset + size), filled);
+          offset += size;
+          filled += size;
+          if (filled < header.length) return;
+          length = view.getUint32(1);
+          if (header[0] !== 0 && header[0] !== 0x80) { yield { error: "Unsupported gRPC-web frame." }; return; }
+          const limit = header[0] === 0x80 ? MAX_UPSTREAM_ACCOUNTING_BYTES : 4 * 1024 * 1024;
+          if (length > limit) { yield { error: "Incomplete gRPC-web frame: declared length exceeds limit." }; return; }
+        }
+        const size = Math.min(length - received, chunk.length - offset);
+        const part = chunk.subarray(offset, offset + size);
+        offset += size;
+        if (size !== length) {
+          if (size === 0) return;
+          (pending ??= new Uint8Array(length)).set(part, received);
+          received += size;
+          if (received < length) return;
+        }
+        const payload = pending ?? part;
+        pending = undefined;
+        received = filled = 0;
+        if (++frames > SSE_LIMITS.outputItems) { yield { error: "Too many gRPC-web frames." }; return; }
+        yield { payload, trailer: header[0] === 0x80, trailing: offset < chunk.length };
       }
-      // field 2 = ToolCallChunk — not yet handled; skip
-    } else if (wireType === 0) {
-      let v;
-      [v, offset] = readVarint(buf, offset);
-    } else if (wireType === 1) {
-      offset += 8;
-    } else if (wireType === 5) {
-      offset += 4;
-    } else {
-      break;
-    }
-  }
-  return { kind: "unknown" };
+    },
+    *end() {
+      yield { error: filled ? "Incomplete gRPC-web frame" : frames ? "Missing gRPC-web trailer" : "Upstream returned no gRPC-web frames" };
+    },
+    reset() { pending = undefined; },
+  };
+}
+
+function rpcFailure(status, usage, message = DEFAULT_ERROR_MESSAGES[status]) {
+  return { status, noRetry: true, payload: { error: { message, code: "upstream_error", status }, usage } };
+}
+
+function grpcStatus(value) {
+  return typeof value === "string" && /^(?:[0-9]|1[0-6])$/.test(value) ? Number(value) : null;
+}
+
+function grpcStatusFailure(code, usage) {
+  const status = GOOGLE_RPC_HTTP.get(GOOGLE_RPC_STATUSES[code]) ?? HTTP_STATUS.BAD_GATEWAY;
+  return rpcFailure(status, usage, DEFAULT_ERROR_MESSAGES[status] ?? "Upstream RPC failed.");
 }
 
 // ─── OpenAI messages → Windsurf wire ─────────────────────────────────────────
@@ -397,13 +359,16 @@ export class WindsurfExecutor extends BaseExecutor {
     return null;
   }
 
-  async execute({ model, body, stream, credentials, signal, log, upstreamExtraHeaders, proxyOptions = null }) {
+  async execute(options) {
+    const { model, body, credentials, signal, log, upstreamExtraHeaders, attemptBudget } = options;
+    checkAttemptWindow(attemptBudget, signal);
+    const policy = agentPolicy(options);
     const apiKey = credentials?.accessToken || credentials?.apiKey || "";
     const wsModel = resolveWsModelId(model);
 
     const b = body ?? {};
     const rawMessages = Array.isArray(b.messages) ? b.messages : [];
-    let wsMessages = openAIMessagesToWs(rawMessages);
+    const wsMessages = openAIMessagesToWs(rawMessages);
     if (wsMessages.length === 0) {
       wsMessages.push({ role: "user", content: "" });
     }
@@ -417,157 +382,65 @@ export class WindsurfExecutor extends BaseExecutor {
 
     log?.debug?.("WS", `Windsurf → ${wsModel} (${wsMessages.length} messages)`);
 
-    const upstream = await fetchWithAccountPolicy(url, {
-      method: "POST",
-      headers,
-      body: framedPayload,
-      signal,
-    }, proxyOptions);
-
-    if (!upstream.ok && upstream.status !== 200) {
-      return { response: upstream, url, headers, transformedBody: protoPayload };
-    }
-
-    const sseResponse = this.transformToSSE(upstream, model);
-    return { response: sseResponse, url, headers, transformedBody: protoPayload };
+    await checkAgentDispatch(options);
+    const upstream = await fetchAgentRequest(url, { method: "POST", headers, body: framedPayload }, policy, signal);
+    const response = upstream.ok ? await this.transformToSSE(upstream, model, signal, options.onUsageObserved) : upstream;
+    signal?.throwIfAborted();
+    // Protobuf Metadata contains the verbatim credential. Never retain it as
+    // transformedBody in request details, even on an unsuccessful attempt.
+    return { response, url, headers, transformedBody: { model: wsModel, messageCount: wsMessages.length } };
   }
 
-  // Convert a gRPC-web binary response into an OpenAI-compatible SSE stream.
-  transformToSSE(upstream, model) {
-    const responseId = `chatcmpl-ws-${Date.now()}`;
-    const created = Math.floor(Date.now() / 1000);
-    const executor = this;
-
-    const sseStream = new ReadableStream({
-      async start(controller) {
-        const enc = new TextEncoder();
-        let roleEmitted = false;
-        let promptTokens = 0;
-        let completionTokens = 0;
-        let hadError = null;
-
-        const emit = (data) => controller.enqueue(enc.encode(data));
-
-        try {
-          let pending = new Uint8Array(0);
-          let frameCount = 0;
-          const reader = upstream.body?.getReader();
-
-          const handleFrame = (flag, payload) => {
-            if (flag === 0x80) {
-              // Trailer frame — contains grpc-status, grpc-message
-              const trailer = TEXT_DEC.decode(payload);
-              const statusMatch = /grpc-status:\s*(\d+)/i.exec(trailer);
-              if (statusMatch && statusMatch[1] !== "0") {
-                const msgMatch = /grpc-message:\s*(.+)/i.exec(trailer);
-                hadError = msgMatch
-                  ? decodeURIComponent(msgMatch[1].trim())
-                  : `gRPC status ${statusMatch[1]}`;
-              }
-              return;
-            }
-            if (flag !== 0x00) return; // skip unknown flags
-
-            const chunk = executor.constructor.decodeCompletionChunk
-              ? executor.constructor.decodeCompletionChunk(payload)
-              : decodeCompletionChunk(payload);
-
-            if (chunk.kind === "content" && chunk.text) {
-              if (!roleEmitted) {
-                emit(`data: ${JSON.stringify({
-                  id: responseId, object: "chat.completion.chunk", created, model,
-                  choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }],
-                })}\n\n`);
-                roleEmitted = true;
-              }
-              emit(`data: ${JSON.stringify({
-                id: responseId, object: "chat.completion.chunk", created, model,
-                choices: [{ index: 0, delta: { content: chunk.text }, finish_reason: null }],
-              })}\n\n`);
-            } else if (chunk.kind === "done") {
-              promptTokens = chunk.promptTokens;
-              completionTokens = chunk.completionTokens;
-            } else if (chunk.kind === "error") {
-              hadError = chunk.message;
-            }
-          };
-
-          const drainFrames = () => {
-            let offset = 0;
-            while (offset + 5 <= pending.length) {
-              const flag = pending[offset];
-              const len =
-                (pending[offset + 1] << 24) |
-                (pending[offset + 2] << 16) |
-                (pending[offset + 3] << 8) |
-                pending[offset + 4];
-              if (len < 0 || offset + 5 + len > pending.length) break;
-              handleFrame(flag, pending.slice(offset + 5, offset + 5 + len));
-              frameCount++;
-              offset += 5 + len;
-            }
-            if (offset > 0) pending = pending.slice(offset);
-          };
-
-          if (reader) {
-            try {
-              while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                if (!value) continue;
-                pending = pending.length === 0 ? value : concatBytes([pending, value]);
-                drainFrames();
-              }
-            } finally {
-              reader.releaseLock();
-            }
-          }
-          drainFrames();
-          if (pending.length > 0) throw new Error("Incomplete gRPC-web frame");
-          if (frameCount === 0) throw new Error("Upstream returned no gRPC-web frames");
-
-          if (hadError) {
-            emit(`data: ${JSON.stringify({
-              error: { message: hadError, type: "windsurf_error", code: "upstream_error" },
-            })}\n\n`);
-            emit("data: [DONE]\n\n");
-            controller.close();
-            return;
-          }
-
-          const finishPayload = {
-            id: responseId, object: "chat.completion.chunk", created, model,
-            choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-          };
-          if (promptTokens > 0 || completionTokens > 0) {
-            finishPayload.usage = {
-              prompt_tokens: promptTokens,
-              completion_tokens: completionTokens,
-              total_tokens: promptTokens + completionTokens,
-            };
-          }
-          emit(`data: ${JSON.stringify(finishPayload)}\n\n`);
-          emit("data: [DONE]\n\n");
-        } catch (err) {
-          const msg = err?.message ? String(err.message) : String(err);
-          emit(`data: ${JSON.stringify({
-            error: { message: `Windsurf stream error: ${msg}`, type: "windsurf_error" },
-          })}\n\n`);
-          emit("data: [DONE]\n\n");
+  async transformToSSE(upstream, model, signal, onUsageObserved) {
+    signal?.throwIfAborted();
+    const header = upstream.headers.get("grpc-status");
+    if (header !== null) {
+      // Trailers-only responses have no data frames. A successful status
+      // without completion data must not fabricate an empty answer.
+      discardAccountResponse(upstream);
+      return envelopeErrorResponse(grpcStatusFailure(grpcStatus(header)), upstream);
+    }
+    if (/json/i.test(upstream.headers.get("content-type"))) {
+      const document = await readAgentDocument(upstream, signal);
+      return envelopeErrorResponse(agentDocumentFailure(this.provider, document, undefined, onUsageObserved), upstream);
+    }
+    const identity = { id: `chatcmpl-ws-${Date.now()}`, object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000), model };
+    let content = false;
+    let completed = false;
+    let rejected = false;
+    let usage;
+    const invalid = message => ({ failure: rpcFailure(HTTP_STATUS.BAD_GATEWAY, usage, message) });
+    function decode(frame) {
+      if (frame.error) return invalid(frame.error);
+      try {
+        if (frame.trailer) {
+          const fields = TEXT_DEC.decode(frame.payload).split(/\r?\n/).filter(line => /^grpc-status:/i.test(line));
+          const code = fields.length === 1 ? grpcStatus(fields[0].slice("grpc-status:".length).trim()) : null;
+          if (code !== 0) return { failure: grpcStatusFailure(code, usage) };
+          if (rejected) return invalid("Upstream RPC rejected the request.");
+          if (frame.trailing || !content) return invalid("Invalid or empty gRPC-web completion.");
+          return { done: true, body: { ...identity, choices: [{ index: 0, delta: {}, finish_reason: OPENAI_FINISH.STOP }] } };
         }
-
-        controller.close();
-      },
-    });
-
-    return new Response(sseStream, {
-      status: 200,
-      headers: {
-        "Content-Type": "text/event-stream",
-        "Cache-Control": "no-cache",
-        Connection: "keep-alive",
-      },
-    });
+        const part = decodeCompletionChunk(frame.payload);
+        // An ErrorChunk has no machine status. Retain the refusal, then
+        // prefer the authoritative grpc-status in the terminal trailer.
+        if (part.kind === "error") { rejected = true; return null; }
+        if (rejected && part.kind !== "done") return invalid("Upstream RPC rejected the request.");
+        if (completed || part.kind === "unknown" || part.kind === "tool") return invalid("Unsupported gRPC-web completion.");
+        if (part.kind === "done") {
+          completed = true;
+          usage = agentUsage(usage, { prompt_tokens: part.promptTokens, completion_tokens: part.completionTokens }, onUsageObserved);
+          return usage ? { metadata: true, body: { ...identity, choices: [], usage } } : null;
+        }
+        if (!part.text) return null;
+        const delta = { ...(!content && { role: ROLE.ASSISTANT }), content: part.text };
+        content = true;
+        return { body: { ...identity, choices: [{ index: 0, delta, finish_reason: null }] } };
+      } catch {
+        return invalid("Invalid gRPC-web completion.");
+      }
+    }
+    return wrapChatEnvelopeStream(upstream, signal, { parser: grpcWebParser(), decode, usage: () => usage, watchReads: true });
   }
 
   // apiKey is long-lived (Firebase-derived or Devin ide_token); refresh handled out-of-band.

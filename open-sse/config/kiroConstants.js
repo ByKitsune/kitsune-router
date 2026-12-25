@@ -83,7 +83,8 @@ export function applyKiroThinkingOverride(body, override) {
   if (!override) return body;
 
   const next = { ...body };
-  const display = body.thinking?.display ?? captureThinking(body)?.display;
+  const intent = captureThinking(body);
+  const display = body.thinking?.display ?? (intent?.includeThoughts !== undefined ? intent.display : undefined);
   if (override.mode === "budget") {
     delete next.output_config;
     delete next.reasoning_effort;
@@ -108,7 +109,7 @@ export function applyKiroThinkingOverride(body, override) {
     // explicitly client-sent display (e.g. "omitted") is preserved so the
     // builder's explicit-adaptive branch can still honor it; the
     // synthesized capture default is not client intent and is dropped.
-    if (typeof body.thinking?.display === "string") next.thinking = { display: body.thinking.display };
+    if (display) next.thinking = { display };
     else delete next.thinking;
   }
   return next;
@@ -181,10 +182,14 @@ REMEMBER: When in doubt, write LESS per operation. Multiple small operations > o
  */
 export function resolveKiroThinkingBudget(body, headers, model) {
   // Native reduced-thinking mode is independent of output_config.effort.
-  if (captureThinking(body)?.mode === "none" || body?.thinking?.type === "between_tools") return null;
-  const cfg = extractThinking(body);
-  if (cfg) {
-    if (cfg.mode === "none") return null;
+  const cfg = captureThinking(body);
+  if (cfg?.mode === "none" || body?.thinking?.type === "between_tools") return null;
+  // An explicit Claude budget and an independent output effort can coexist.
+  // Only the former determines the numeric prompt hint.
+  if (body?.thinking?.type === "enabled" && Number(body.thinking.budget_tokens) > 0) {
+    return Number(body.thinking.budget_tokens);
+  }
+  if (cfg?.mode) {
     if (cfg.mode === "budget") return cfg.budget;
     if (cfg.mode === "level") return effortToBudget(cfg.level) ?? KIRO_THINKING_BUDGET_DEFAULT;
     return KIRO_THINKING_BUDGET_DEFAULT;
@@ -240,7 +245,7 @@ function extractKiroGptEffortLevel(body) {
   return null;
 }
 
-export function buildKiroAdditionalModelRequestFields(body, effortPath = "output_config", model) {
+export function buildKiroAdditionalModelRequestFields(body, effortPath = "output_config", model, thinkingBudget) {
   if (effortPath === "reasoning") {
     const effort = extractKiroGptEffortLevel(body);
     return effort ? { reasoning: { effort } } : undefined;
@@ -253,20 +258,26 @@ export function buildKiroAdditionalModelRequestFields(body, effortPath = "output
     const caps = getCapabilitiesForModel("kiro", model);
     type = caps.thinkingOffType || (caps.thinkingCanDisable !== false ? "disabled" : undefined);
     if (type === "between_tools" && (effort === "xhigh" || effort === "max")) effort = "high";
-  } else if (effort || intent?.mode === "auto" || (intent?.mode && intent.display) || type === "adaptive") {
-    // Level-derived effort (reasoning_effort / output_config.effort / model
-    // suffix): upstream suppresses streamed reasoning when the adaptive
-    // thinking block accompanies the effort, while the explicit-budget
-    // shape streams it (decolua/9router#6077). Keep the effort itself
-    // (already clamped per model above) but drop the adaptive block.
-    // Explicit adaptive requests (raw thinking.type/display on the body;
-    // captureThinking synthesizes a default display, so it cannot be used
-    // as the explicitness signal) keep the adaptive block below.
-    const explicitAdaptive = type === "adaptive" || intent?.mode === "auto" || typeof body?.thinking?.display === "string";
-    if (effort && !explicitAdaptive) return { output_config: { effort } };
-    type = "adaptive";
   } else {
-    return undefined;
+    const explicitDisplay = body?.thinking?.display ?? (intent?.includeThoughts !== undefined ? intent.display : undefined);
+    const sonnet55 = typeof model === "string" && /(?:^|\/)claude-sonnet-5[.-]5(?:-|$)/i.test(model);
+    // Sonnet 5.5 accepts adaptive, not the enabled/budget union arm. Keep
+    // numeric intent in the prompt, including when it came from a route alias.
+    if (sonnet55 && (thinkingBudget === undefined
+      ? resolveKiroThinkingBudget(body, null, model) : thinkingBudget) !== null) {
+      return {
+        thinking: { type: "adaptive", ...(explicitDisplay ? { display: explicitDisplay } : {}) },
+        ...(effort ? { output_config: { effort } } : {}),
+      };
+    }
+
+    const explicitAdaptive = type === "adaptive" || intent?.mode === "auto" || !!explicitDisplay;
+    // Other Claude models retain their native effort, without synthesizing
+    // an adaptive display from Chat effort alone (#6077). A client budget
+    // never becomes an enabled union arm in additionalModelRequestFields.
+    if (effort && !explicitAdaptive) return { output_config: { effort } };
+    if (!intent?.mode || !explicitAdaptive) return undefined;
+    type = "adaptive";
   }
 
   const display = type === "adaptive" ? body?.thinking?.display ?? intent?.display ?? "summarized" : undefined;
@@ -305,10 +316,10 @@ export function usesKiroNativeGptEffort(body, model) {
     && extractKiroGptEffortLevel(body) !== null;
 }
 
-export function buildKiroAdditionalModelRequestFieldsForModel(body, model) {
+export function buildKiroAdditionalModelRequestFieldsForModel(body, model, thinkingBudget) {
   const effortPath = resolveKiroEffortPath(model);
   if (!effortPath) return undefined;
-  return buildKiroAdditionalModelRequestFields(body, effortPath, model);
+  return buildKiroAdditionalModelRequestFields(body, effortPath, model, thinkingBudget);
 }
 
 /**

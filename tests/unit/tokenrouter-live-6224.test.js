@@ -18,7 +18,8 @@ vi.mock("@/models", () => ({ getProviderConnectionById: async () => env.saved, g
 vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledModels: async () => env.disabled }));
 vi.mock("@/lib/network/connectionProxy", () => ({ resolveConnectionProxyConfig: async () => ({}) }));
 vi.mock("@/dashboardGuard", () => ({ hasValidCliToken: async () => true, isAuthenticated: async () => false }));
-vi.mock("open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: env.fetch }));
+vi.mock("open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: env.fetch, getEnvProxyUrl: () => null }));
+vi.mock("@/shared/utils/ssrfGuard.js", () => ({ fetchPublic: env.fetch }));
 vi.mock("@/sse/services/tokenRefresh", () => ({
   refreshGoogleToken: vi.fn(), refreshCodexToken: vi.fn(), updateProviderCredentials: vi.fn(),
 }));
@@ -50,7 +51,7 @@ afterEach(() => vi.unstubAllGlobals());
 
 describe("TokenRouter native account workflow (#6224, #1675)", () => {
   it.each([200, 401, 403, 429, 503])("uses the same non-billable GET when adding and retesting a saved error-state account (%s)", async status => {
-    env.fetch.mockImplementation(async () => new Response("private response", { status }));
+    env.fetch.mockImplementation(async () => status === 200 ? catalog("fixture") : new Response("private response", { status }));
     const result = await validate(new Request("http://localhost/api/providers/validate", {
       method: "POST", body: JSON.stringify(account),
     }));
@@ -60,7 +61,13 @@ describe("TokenRouter native account workflow (#6224, #1675)", () => {
     expect(retest.valid).toBe(status === 200);
     expect(retest.error).toBe(validation.error);
     expect(JSON.stringify(retest)).not.toContain("private response");
-    expect(env.update).toHaveBeenCalledWith("saved", expect.objectContaining({ testStatus: status === 200 ? "active" : "error" }));
+    if (status === 429 || status >= 500) {
+      expect(retest.inconclusive).toBe(true);
+      expect(env.update).not.toHaveBeenCalled();
+    } else {
+      expect(env.update).toHaveBeenCalledWith("saved", expect.objectContaining({ testStatus: status === 200 ? "active" : "error" }),
+        expect.objectContaining({ expectedValues: expect.objectContaining({ testStatus: "error" }) }));
+    }
     expect(env.fetch).toHaveBeenCalledTimes(2);
     for (const [url, init] of env.fetch.mock.calls) {
       expect(url).toBe(origin + "/models");

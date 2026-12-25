@@ -100,7 +100,7 @@ it.each([{}, { architecture: { input_modalities: ["image"] } }])("merges untyped
 
 
 it("maps Zed's typed image/thinking/tool booleans without inventing capabilities", async () => {
-  connect("zed");
+  mocks.getProviderConnections.mockResolvedValue([{ provider: "zed", accessToken: "zed-fixture" }]);
   mocks.live.mockResolvedValue({ models: [{ id: "claude-sonnet-4-6", supportsImages: false, supportsThinking: false, supportsTools: false }] });
   const row = (await buildModelsList(["llm"])).find(m => m.id === "zd/claude-sonnet-4-6");
   expect(row.capabilities).toMatchObject({ vision: false, reasoning: false, tools: false });
@@ -110,6 +110,82 @@ it("applies imageToText declarations as chat-input overrides before vision filte
   mocks.getCustomModels.mockResolvedValue([{ providerAlias: "anthropic", id: "claude-sonnet-4-6", type: "imageToText", caps: { vision: false, contextWindow: 333333 } }]);
   expect((await buildModelsList(["llm"])).find(m => m.id === "anthropic/claude-sonnet-4-6").capabilities).toMatchObject({ vision: false, contextWindow: 333333 });
   expect((await buildModelsList(["imageToText"])).some(m => m.id === "anthropic/claude-sonnet-4-6")).toBe(false);
+});
+
+describe("active account model selections (#6301, #4205)", () => {
+  const row = (provider, enabledModels, options = {}) => ({
+    provider, accessToken: `proof-${provider}`, providerSpecificData: { enabledModels }, ...options,
+  });
+  const ids = async alias => (await buildModelsList(["llm"])).filter(m => m.owned_by === alias).map(m => m.id);
+
+  it.each([false, true])("combines restricted accounts without widening a native namespace (reversed=%s)", async reverse => {
+    const native = "poolside/laguna-s-2.1";
+    const pool = [
+      row("poolside", [native, " ps/other ", "poolside/other", 42, null, " "]),
+      row("ps", [`ps/${native}`, "poolside/alpha", "second"]),
+      row("poolside", [], { isActive: false }),
+    ];
+    mocks.getProviderConnections.mockResolvedValue(reverse ? pool.reverse() : pool);
+    mocks.getDisabledModels.mockResolvedValue({ poolside: ["second"] });
+    expect(await ids("ps")).toEqual(["ps/alpha", "ps/other", `ps/${native}`]);
+    expect(mocks.live).not.toHaveBeenCalled();
+    expect(mocks.proxy).not.toHaveBeenCalled();
+  });
+
+  it("does not strip an unlisted operator model's native namespace into a new visible ID", async () => {
+    mocks.getProviderConnections.mockResolvedValue([row("nvidia", ["nvidia/private-selector", "nvidia/another"])]);
+    mocks.getCustomModels.mockResolvedValue([
+      { providerAlias: "nvidia", id: "nvidia/private-selector", caps: { unlisted: true } },
+      { providerAlias: "nvidia", id: "nvidia/another" },
+    ]);
+    expect(await ids("nvidia")).toEqual(["nvidia/nvidia/another"]);
+  });
+
+  it("does not let siblings restrict a complete static catalog, or allow malformed entries to open it", async () => {
+    const restricted = row("codex", ["gpt-6-luna"]);
+    const open = row("codex", [], { accessToken: null });
+    mocks.getProviderConnections.mockResolvedValue([open]);
+    const unrestricted = await ids("cx");
+    expect(unrestricted).toContain("cx/gpt-6.1-sol");
+    for (const accounts of [[restricted, open], [open, restricted]]) {
+      mocks.getProviderConnections.mockResolvedValue(accounts);
+      expect(await ids("cx")).toEqual(unrestricted);
+    }
+    mocks.getProviderConnections.mockResolvedValue([row("codex", [" ", null, { id: "gpt-6-luna" }, "cx/"])]);
+    expect(await ids("cx")).toEqual([]);
+    expect(mocks.proxy).not.toHaveBeenCalled();
+  });
+
+  it("keeps an explicit Copilot union offline, then admits only the first unrestricted credential and its proxy", async () => {
+    const accounts = [
+      row("github", ["gh/alpha", "gh/disabled"]), row("github", ["github/beta", "gh/alpha"]),
+      row("github", undefined, { isActive: false }),
+    ];
+    mocks.getDisabledModels.mockResolvedValue({ github: ["disabled", "blocked-live"] });
+    mocks.getProviderConnections.mockResolvedValue(accounts);
+    expect(await ids("gh")).toEqual(["gh/alpha", "gh/beta"]);
+    expect(mocks.live).not.toHaveBeenCalled();
+    accounts.push(row("github", [], { accessToken: "preferred", providerSpecificData: { proxyPoolId: "chosen" } }),
+      row("github", [], { accessToken: "unrelated" }));
+    mocks.proxy.mockResolvedValue({ strictProxy: true, proxyPoolId: "chosen" });
+    mocks.live.mockResolvedValue({ models: [{ id: "dynamic" }, { id: "blocked-live" }, { id: "alpha" }] });
+    expect(await ids("gh")).toEqual(["gh/dynamic", "gh/alpha", "gh/beta"]);
+    expect(mocks.live).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ accessToken: "preferred" }),
+      expect.objectContaining({ proxyOptions: { strictProxy: true, proxyPoolId: "chosen" } }));
+    expect(mocks.proxy).toHaveBeenCalledExactlyOnceWith({ proxyPoolId: "chosen" });
+  });
+
+  it("uses stable node IDs for ambiguous enabled-only compatible accounts and never probes their custom origins", async () => {
+    const provider = "openai-compatible-chat-fixture";
+    mocks.getProviderNodes.mockResolvedValue([{ id: provider, prefix: "cx" }]);
+    mocks.getProviderConnections.mockResolvedValue([
+      row(provider, ["vendor/local-model"], { apiKey: "fixture" }),
+      row(provider, [`${provider}/other`], { apiKey: "fixture" }),
+    ]);
+    expect(await ids(provider)).toEqual([`${provider}/other`, `${provider}/vendor/local-model`]);
+    expect(await ids("cx")).toEqual([]);
+    expect(mocks.proxy).not.toHaveBeenCalled();
+  });
 });
 
 describe("bounded live catalog discovery", () => {
@@ -290,7 +366,7 @@ describe("catalog live and declared metadata", () => {
     expect(grok).not.toHaveProperty("max_completion_tokens");
   });
   it.each(["qoder", "zed", "grok-cli", "kiro"])("retains %s typed live limits and explicit false", async provider => {
-    connect(provider);
+    mocks.getProviderConnections.mockResolvedValue([{ provider, accessToken: "catalog-fixture" }]);
     mocks.live.mockResolvedValue({ models: [{ id: "claude-sonnet-4-6", contextLength: 123456, maxOutputTokens: 12345, supportsTools: false, capabilities: { vision: false } }] });
     const row = (await buildModelsList(["llm"])).find(m => m.id.endsWith("/claude-sonnet-4-6"));
     expect(row).toMatchObject({ context_length: 123456, max_completion_tokens: 12345, capabilities: { vision: false, reasoning: true } });

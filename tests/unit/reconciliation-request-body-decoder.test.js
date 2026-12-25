@@ -29,6 +29,19 @@ beforeEach(() => { Object.assign(fixture.limits, { maxWireBytes: 4096, maxDecode
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
 describe("G07 bounded request JSON reader", () => {
+  it("does not silently replace invalid UTF-8 in a model ID, even between JSON string delimiters", async () => {
+    const bytes = Buffer.concat([Buffer.from('{"model":"a'), Buffer.from([0xcf]), Buffer.from('"}')]);
+    await expect(readRequestJson(request(fragmented(bytes)))).rejects.toMatchObject({ status: 400, code: "bad_request" });
+  });
+
+  it.each(["identity", "zstd"])("applies a smaller route limit to %s data after decoding", async encoding => {
+    const decoded = Buffer.from(JSON.stringify({ text: "a".repeat(1024) }));
+    const bytes = encoding === "identity" ? decoded : zstdCompressSync(decoded);
+    const read = max => readRequestJson(request(fragmented(bytes, 27), encoding), max);
+    expect(await read(decoded.length)).toEqual({ text: "a".repeat(1024) });
+    await expect(read(decoded.length - 1)).rejects.toMatchObject({ status: 413 });
+  });
+
   it("retains UTF-8 split across tiny identity chunks and releases the reader", async () => {
     const stream = fragmented(Buffer.from('{"text":"猫 🦊","max_output_tokens":37}'));
     expect(await readRequestJson(request(stream, "identity"))).toEqual({ text: "猫 🦊", max_output_tokens: 37 });
@@ -50,6 +63,26 @@ describe("G07 bounded request JSON reader", () => {
     const allocations = vi.spyOn(Buffer, "allocUnsafe");
     expect(await readRequestJson(inbound)).toEqual({ text: "a".repeat(200) });
     expect(allocations.mock.calls.filter(([size]) => size === 16 * 1024)).toHaveLength(1);
+  });
+
+  it("combines tiny fragments with borrowed large views before reuse, including split multibyte scalars", async () => {
+    const expected = { text: `x${"中".repeat(22000)}${"z".repeat(17000)}` };
+    const bytes = Buffer.from(JSON.stringify(expected));
+    fixture.limits.maxWireBytes = fixture.limits.maxDecodedBytes = bytes.length;
+    const borrowed = new Uint8Array(32768);
+    const lengths = [11, 32768, 4, 16384, 16382, 3, 16384, 32768];
+    let offset = 0;
+    const inbound = request(new ReadableStream({
+      pull(controller) {
+        if (offset === bytes.length) return controller.close();
+        const size = Math.min(lengths.shift(), bytes.length - offset);
+        borrowed.fill(0);
+        borrowed.set(bytes.subarray(offset, offset + size));
+        controller.enqueue(borrowed.subarray(0, size));
+        offset += size;
+      },
+    }, { highWaterMark: 0 }));
+    expect(await readRequestJson(inbound)).toEqual(expected);
   });
 
   it("reassembles an identity body across slab boundaries without trailing bytes", async () => {

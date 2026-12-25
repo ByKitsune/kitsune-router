@@ -64,6 +64,92 @@ test("serves h2c POST requests as HTTP/1.1", async () => {
   }
 });
 
+test("ends an asynchronous downgraded catalog GET after the last response byte", async () => {
+  const original = http.createServer;
+  delete require.cache[require.resolve("../../custom-server.js")];
+  require("../../custom-server.js");
+  const payload = JSON.stringify({ data: Array.from({ length: 1000 }, (_, i) => ({ id: `fixture/model-${i}`, object: "model" })) });
+  const server = http.createServer(async (req, res) => {
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(req.method, "GET");
+    assert.equal(req.headers.upgrade, undefined);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.write(payload.slice(0, 4096));
+    await new Promise(resolve => setImmediate(resolve));
+    res.end(payload.slice(4096));
+  });
+  server.on("upgrade", (_req, socket) => socket.destroy());
+  try {
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+    const result = await new Promise((resolve, reject) => {
+      const chunks = [];
+      const socket = net.createConnection({ host: "127.0.0.1", port }, () => socket.write([
+        "GET /v1/models HTTP/1.1", `Host: 127.0.0.1:${port}`, "Connection: Upgrade, HTTP2-Settings",
+        "Upgrade: h2c", "HTTP2-Settings: AAEAAEAAAAIAAAAA", "", "",
+      ].join("\r\n")));
+      socket.setTimeout(2000, () => socket.destroy(new Error("No EOF after async GET")));
+      socket.on("data", chunk => chunks.push(chunk));
+      socket.once("error", reject);
+      socket.once("end", () => resolve(Buffer.concat(chunks).toString()));
+    });
+    assert.match(result, /^HTTP\/1\.1 200 OK/i);
+    assert.match(result, /\r\nConnection: close\r\n/i);
+    const body = result.slice(result.indexOf("\r\n\r\n") + 4);
+    const decoded = /transfer-encoding: chunked/i.test(result) ? body.split("\r\n").filter((_, i) => i % 2).join("") : body;
+    assert.equal(decoded, payload);
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise(resolve => server.close(resolve));
+    http.createServer = original;
+  }
+});
+
+test("idle keep-alive applies only between requests, not during a delayed response", async () => {
+  const original = http.createServer;
+  const key = "KITSUNE_ROUTER_HTTP_KEEP_ALIVE_MS";
+  const saved = process.env[key];
+  delete require.cache[require.resolve("../../custom-server.js")];
+  require("../../custom-server.js");
+  process.env[key] = "1000";
+  let calls = 0;
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { "Content-Length": "4" });
+    if (++calls === 1) res.end("fast");
+    else setTimeout(() => res.end("slow"), 1200);
+  });
+  try {
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+    const result = await new Promise((resolve, reject) => {
+      const request = `GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: keep-alive\r\n\r\n`;
+      const socket = net.createConnection({ host: "127.0.0.1", port }, () => socket.write(request));
+      let response = "";
+      let reused = false;
+      let finished;
+      socket.setTimeout(3700, () => socket.destroy(new Error("Idle keep-alive was not closed")));
+      socket.on("data", chunk => {
+        response += chunk.toString();
+        if (!reused && response.endsWith("fast")) {
+          reused = true;
+          socket.write(request);
+        }
+        if (response.endsWith("slow")) finished = performance.now();
+      });
+      socket.once("error", reject);
+      socket.once("end", () => resolve({ response, idle: performance.now() - finished }));
+    });
+    assert.equal(calls, 2);
+    assert.match(result.response, /fastHTTP\/1\.1 200 [\s\S]*slow$/);
+    assert.ok(result.idle >= 800, `idle socket closed early: ${result.idle}ms`);
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise(resolve => server.close(resolve));
+    http.createServer = original;
+    if (saved == null) delete process.env[key]; else process.env[key] = saved;
+  }
+});
+
 test("applies a body limit and an absolute read deadline before handling h2c requests", async () => {
   const originalCreateServer = http.createServer;
   const maxBodyKey = "KITSUNE_ROUTER_H2C_MAX_BODY_BYTES";

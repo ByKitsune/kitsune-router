@@ -8,7 +8,7 @@ function translated(messages, headers = null) {
   return prepareClaudeRequest({
     model: "claude-sonnet-4-6",
     messages: structuredClone(messages),
-  }, "anthropic", null, null, headers);
+  }, "anthropic", headers);
 }
 
 function passthrough(messages, headers = null) {

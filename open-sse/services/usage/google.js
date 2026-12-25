@@ -1,225 +1,156 @@
-import { requiresOfficialAgent } from "../antigravityAccess.js";
-/**
- * Google usage handlers (Gemini CLI + Antigravity)
- */
-
 import { CLIENT_METADATA, GEMINI_CLI_CLIENT_METADATA } from "../../config/appConstants.js";
 import { GEMINI_AUTH_USER_AGENT, GEMINI_CLI_API_CLIENT } from "../../config/clientVersions.js";
+import { UPSTREAM_ACCOUNT_POLICY_DENIED } from "../../config/errorConfig.js";
 import { ANTIGRAVITY_CLI_USER_AGENT, ANTIGRAVITY_CLI_VERSION } from "../../providers/shared.js";
 import { PROVIDER_MODELS } from "../../providers/index.js";
-import { normalizeAntigravityQuota, parseAntigravityQuotaSummary } from "./antigravity.js";
-import { U, parseResetTime, normalizeCloudCodeProjectId, fetchWithTimeout } from "./shared.js";
+import { requiresOfficialAgent } from "../antigravityAccess.js";
+import {
+  googleDescriptorVisible, googleField, googleLoadedProject, isGoogleAccountPolicyReason, normalizeCloudCodeProjectId,
+} from "../googleEligibility.js";
+import {
+  googleMetadataScope, googleRestriction, postGoogleMetadata, restrictGoogleCredential, shareGoogleLookup,
+} from "../googleMetadata.js";
+import { addGoogleQuota, normalizeGoogleQuota, parseAntigravityQuotaSummary } from "./antigravity.js";
+import { U } from "./shared.js";
 
-const ANTIGRAVITY_CONFIG = U("antigravity");
 const antigravityModelIds = new Set((PROVIDER_MODELS.ag || []).map(({ id }) => id));
 
-function geminiUsageHeaders(accessToken) {
+function usageHeaders(provider, accessToken) {
   return {
-    "Authorization": `Bearer ${accessToken}`,
+    Authorization: `Bearer ${accessToken}`,
     "Content-Type": "application/json",
-    "User-Agent": GEMINI_AUTH_USER_AGENT,
-    "X-Goog-Api-Client": GEMINI_CLI_API_CLIENT,
+    ...(provider === "antigravity" ? {
+      "User-Agent": ANTIGRAVITY_CLI_USER_AGENT,
+      "X-Client-Name": "antigravity",
+      "X-Client-Version": ANTIGRAVITY_CLI_VERSION,
+    } : {
+      "User-Agent": GEMINI_AUTH_USER_AGENT,
+      "X-Goog-Api-Client": GEMINI_CLI_API_CLIENT,
+    }),
   };
 }
 
-function antigravityUsageHeaders(accessToken) {
-  return {
-    "Authorization": `Bearer ${accessToken}`,
-    "User-Agent": ANTIGRAVITY_CLI_USER_AGENT,
-    "Content-Type": "application/json",
-    "X-Client-Name": "antigravity",
-    "X-Client-Version": ANTIGRAVITY_CLI_VERSION,
+function label(value, token) {
+  return typeof value === "string" && value.length <= 128 && !/[\u0000-\u001f\u007f]|:\/\//.test(value)
+    && !value.includes(token) ? value.trim() : null;
+}
+
+function planName(data, token) {
+  const paid = googleField(data, "paidTier", "paid_tier");
+  const current = googleField(data, "currentTier", "current_tier");
+  const active = paid && paid.id !== "free-tier" ? paid : current;
+  return label(active?.name, token) || label(active?.id, token) || "Unknown";
+}
+
+function parseGeminiBuckets(buckets, token) {
+  const quotas = {};
+  for (const bucket of buckets) {
+    const id = googleField(bucket, "modelId", "model_id");
+    if (typeof id !== "string" || id.includes(token) || !/^[\w.-][\w.()/:+-]{0,255}$/.test(id)
+      || Object.hasOwn(Object.prototype, id) || !googleDescriptorVisible(bucket)) continue;
+    addGoogleQuota(quotas, id, normalizeGoogleQuota(bucket));
+  }
+  return quotas;
+}
+
+function parseAntigravityModels(models, token) {
+  const quotas = {};
+  for (const [id, info] of Object.entries(models)) {
+    if (!antigravityModelIds.has(id) || !googleDescriptorVisible(info)) continue;
+    const displayName = label(googleField(info, "displayName", "display_name"), token) || id;
+    const quota = normalizeGoogleQuota(googleField(info, "quotaInfo", "quota_info"), displayName);
+    if (quota) quotas[id] = quota;
+  }
+  return quotas;
+}
+
+function quotaError(name, failure) {
+  if (failure?.accountPolicyDenied === true && isGoogleAccountPolicyReason(failure.policyReason)) return {
+    code: UPSTREAM_ACCOUNT_POLICY_DENIED, accountPolicyDenied: true, policyReason: failure.policyReason, httpStatus: 403,
+    message: `${name} requires account authorization or verification. Check the account with the provider.`,
   };
+  if (failure?.httpStatus === 401) return { httpStatus: 401, message: `${name} quota API authentication expired (401).` };
+  if (failure?.httpStatus === 403) return { message: `${name} quota API access forbidden (403).` };
+  return { message: `${name} quota unavailable.`, ...(failure?.resetsAtMs ? { resetsAtMs: failure.resetsAtMs } : {}) };
 }
 
-/**
- * Gemini CLI Usage — fetch per-model quota via Cloud Code Assist API.
- * Uses retrieveUserQuota (same endpoint as `gemini /stats`) returning
- * per-model buckets with remainingFraction + resetTime.
- */
-export async function getGeminiUsage(accessToken, providerSpecificData, proxyOptions = null) {
-  if (requiresOfficialAgent("gemini-cli")) return { message: "Check usage in the official agent.", code: "official_agent_required" };
-  if (!accessToken) {
-    return { plan: "Free", message: "Gemini CLI access token not available." };
-  }
-
-  try {
-    // Resolve project id: prefer connection-stored id, else loadCodeAssist lookup.
-    // #1271: OAuth save stores projectId on the connection, not providerSpecificData.
-    let projectId = normalizeCloudCodeProjectId(providerSpecificData?.projectId);
-    let plan = "Free";
-
-    if (!projectId) {
-      const subInfo = await getGeminiSubscriptionInfo(accessToken, proxyOptions);
-      projectId = normalizeCloudCodeProjectId(subInfo?.cloudaicompanionProject);
-      plan = subInfo?.currentTier?.name || plan;
-    }
-
-    if (!projectId) {
-      return {
-        plan,
-        message: "Gemini CLI project ID not available. Reconnect Gemini CLI, or configure a Google Cloud project with Gemini Code Assist access before checking quota.",
-      };
-    }
-
-    const response = await fetchWithTimeout(
-      U("gemini-cli").quotaUrl,
-      {
-        method: "POST",
-        headers: geminiUsageHeaders(accessToken),
-        body: JSON.stringify({ project: projectId }),
-      },
-      10000,
-      proxyOptions
-    );
-
-    if (!response.ok) {
-      return { plan, message: `Gemini CLI quota error (${response.status}).` };
-    }
-
-    const data = await response.json();
-    const quotas = {};
-
-    if (Array.isArray(data.buckets)) {
-      for (const bucket of data.buckets) {
-        if (!bucket.modelId || bucket.remainingFraction == null) continue;
-
-        const remainingFraction = Number(bucket.remainingFraction) || 0;
-        const total = 1000; // Normalized base, matches antigravity convention
-        const remaining = Math.round(total * remainingFraction);
-        const used = Math.max(0, total - remaining);
-
-        quotas[bucket.modelId] = {
-          used,
-          total,
-          resetAt: parseResetTime(bucket.resetTime),
-          remainingPercentage: remainingFraction * 100,
-          unlimited: false,
-        };
-      }
-    }
-
-    return { plan, quotas };
-  } catch (error) {
-    return { message: `Gemini CLI error: ${error.message}` };
-  }
-}
-
-/**
- * Get Gemini CLI subscription info via loadCodeAssist
- */
-async function getGeminiSubscriptionInfo(accessToken, proxyOptions = null) {
-  try {
-    const response = await fetchWithTimeout(
-      U("gemini-cli").loadCodeAssistUrl,
-      {
-        method: "POST",
-        headers: geminiUsageHeaders(accessToken),
-        body: JSON.stringify({ metadata: GEMINI_CLI_CLIENT_METADATA }),
-      },
-      10000,
-      proxyOptions
-    );
-    if (!response.ok) return null;
-    return await response.json();
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Antigravity Usage - Fetch quota from Google Cloud Code API
- */
-export async function getAntigravityUsage(accessToken, providerSpecificData, proxyOptions = null) {
-  if (requiresOfficialAgent("antigravity")) return { message: "Check usage in the official agent.", code: "official_agent_required" };
-  try {
-    // Fetch subscription info once — reuse for both projectId and plan
-    const subscriptionInfo = await getAntigravitySubscriptionInfo(accessToken, proxyOptions);
-    const projectId = normalizeCloudCodeProjectId(subscriptionInfo?.cloudaicompanionProject)
-      || normalizeCloudCodeProjectId(providerSpecificData?.projectId);
-
-    const response = await fetchWithTimeout(ANTIGRAVITY_CONFIG.quotaApiUrl, {
-      method: "POST",
-      headers: antigravityUsageHeaders(accessToken),
-      body: JSON.stringify({
-        ...(projectId ? { project: projectId } : {})
-      }),
-    }, 10000, proxyOptions);
-
-    if (response.status === 403) {
-      return {
-        message: "Antigravity quota API access forbidden. Chat may still work.",
-        quotas: {}
-      };
-    }
-
-    if (response.status === 401) {
-      return {
-        message: "Antigravity quota API authentication expired. Chat may still work.",
-        quotas: {}
-      };
-    }
-
-    if (!response.ok) {
-      throw new Error(`Antigravity API error: ${response.status}`);
-    }
-
-    const data = await response.json();
-    const quotas = {};
-
-    if (data.models && typeof data.models === "object") {
-      for (const [modelKey, info] of Object.entries(data.models)) {
-        if (!info?.quotaInfo || info.isInternal || !antigravityModelIds.has(modelKey)) continue;
-        const quota = normalizeAntigravityQuota(info.quotaInfo, info.displayName || modelKey);
-        if (quota) quotas[modelKey] = quota;
-      }
-    }
-
-    // Summary access is optional. A denied or malformed summary must not turn
-    // a valid per-model reading into an error or a fabricated quota window.
-    if (ANTIGRAVITY_CONFIG.quotaSummaryApiUrl) {
-      try {
-        const summaryResponse = await fetchWithTimeout(ANTIGRAVITY_CONFIG.quotaSummaryApiUrl, {
-          method: "POST",
-          headers: antigravityUsageHeaders(accessToken),
-          body: JSON.stringify(projectId ? { project: projectId } : {}),
-        }, 10000, proxyOptions);
-        if (summaryResponse.ok) {
-          Object.assign(quotas, parseAntigravityQuotaSummary(await summaryResponse.json()));
-        } else {
-          console.warn("[Antigravity Usage] Quota summary unavailable:", summaryResponse.status);
-        }
-      } catch (error) {
-        console.warn("[Antigravity Usage] Quota summary unavailable:", error.message);
-      }
-    }
-
-    return {
-      plan: subscriptionInfo?.currentTier?.name || "Unknown",
-      quotas,
-      subscriptionInfo,
+async function readUsage(scope, token, storedProject, signal) {
+  const { provider } = scope;
+  const ag = provider === "antigravity";
+  const config = U(provider);
+  const headers = usageHeaders(provider, token);
+  const send = (url, body) => postGoogleMetadata(scope, url, headers, body, signal);
+  let project = storedProject;
+  let plan = "Unknown";
+  if (ag || !project) {
+    const lookup = await send(ag ? config.loadProjectApiUrl : config.loadCodeAssistUrl, ag
+      ? { metadata: { ...CLIENT_METADATA, clientVersion: ANTIGRAVITY_CLI_VERSION }, mode: 1 }
+      : { metadata: GEMINI_CLI_CLIENT_METADATA });
+    if (lookup.failure) return lookup;
+    const bound = googleLoadedProject(provider, lookup.data);
+    if (!bound || (storedProject && bound !== storedProject)) return {
+      message: ag ? "Antigravity project could not be verified. Check the account with the provider."
+        : "Gemini CLI project ID not available. Reconnect Gemini CLI, or configure a Google Cloud project with Gemini Code Assist access before checking quota.",
     };
-  } catch (error) {
-    console.error("[Antigravity Usage] Error:", error.message, error.cause);
-    return { message: `Antigravity error: ${error.message}` };
+    project = bound;
+    plan = planName(lookup.data, token);
+  }
+
+  const result = await send(ag ? config.quotaApiUrl : config.quotaUrl, { project });
+  if (result.failure) return result;
+  if (!ag) {
+    if (!Array.isArray(result.data.buckets)) return null;
+    return { plan, quotas: parseGeminiBuckets(result.data.buckets, token) };
+  }
+  const models = result.data.models;
+  if (!models || typeof models !== "object" || Array.isArray(models)) return null;
+  const quotas = parseAntigravityModels(models, token);
+  // An optional summary can be absent. Never turn a partial response into
+  // new windows, log a raw exception, or suppress a typed policy decision.
+  if (config.quotaSummaryApiUrl) {
+    try {
+      const summary = await send(config.quotaSummaryApiUrl, { project });
+      if (summary.failure?.accountPolicyDenied) return summary;
+      if (summary.failure) console.warn("[Antigravity Usage] Quota summary unavailable:", summary.status ?? "invalid_response");
+      else Object.assign(quotas, parseAntigravityQuotaSummary(summary.data));
+    } catch {
+      signal.throwIfAborted();
+      console.warn("[Antigravity Usage] Quota summary unavailable:", "transport");
+    }
+  }
+  return { plan, quotas };
+}
+
+async function googleUsage(provider, token, data, proxyOptions, { signal, connectionId, projectId, deferRestriction } = {}) {
+  signal?.throwIfAborted();
+  if (requiresOfficialAgent(provider)) return { message: "Check usage in the official agent.", code: "official_agent_required" };
+  const name = provider === "antigravity" ? "Antigravity" : "Gemini CLI";
+  const scope = googleMetadataScope(connectionId, token, provider, proxyOptions, { usage: true });
+  if (!scope) return { message: `${name} access token not available.` };
+  const original = googleField(data, "projectId", "project_id");
+  const project = normalizeCloudCodeProjectId(projectId ?? original);
+  if ((projectId != null && !project) || (original != null && (!project || normalizeCloudCodeProjectId(original) !== project))) {
+    return { message: `${name} project ID is invalid.` };
+  }
+  try {
+    const result = await shareGoogleLookup(scope, `usage:${project ?? ""}`, signal,
+      shared => readUsage(scope, token, project, shared), { isolateResult: true });
+    signal?.throwIfAborted();
+    // The automatic refresh path first revalidates its registration fence and
+    // commits the decision. It must not publish a stale in-memory denial here.
+    if (result?.failure?.accountPolicyDenied && !deferRestriction) restrictGoogleCredential(scope, result.failure);
+    if (!result || result.failure) return quotaError(name, googleRestriction(scope) ?? result?.failure);
+    return result;
+  } catch {
+    signal?.throwIfAborted();
+    return quotaError(name);
   }
 }
 
-/**
- * Get Antigravity subscription info
- */
-async function getAntigravitySubscriptionInfo(accessToken, proxyOptions = null) {
-  try {
-    const response = await fetchWithTimeout(ANTIGRAVITY_CONFIG.loadProjectApiUrl, {
-      method: "POST",
-      headers: antigravityUsageHeaders(accessToken),
-      body: JSON.stringify({ metadata: { ...CLIENT_METADATA, clientVersion: ANTIGRAVITY_CLI_VERSION }, mode: 1 }),
-    }, 10000, proxyOptions);
+export function getGeminiUsage(accessToken, providerSpecificData, proxyOptions = null, options) {
+  return googleUsage("gemini-cli", accessToken, providerSpecificData, proxyOptions, options);
+}
 
-    if (!response.ok) return null;
-    return await response.json();
-  } catch (error) {
-    console.error("[Antigravity Subscription] Error:", error.message);
-    return null;
-  }
+export function getAntigravityUsage(accessToken, providerSpecificData, proxyOptions = null, options) {
+  return googleUsage("antigravity", accessToken, providerSpecificData, proxyOptions, options);
 }

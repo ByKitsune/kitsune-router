@@ -1,235 +1,217 @@
-// Standalone detached updater process.
-// Spawns `bun add -g <pkg>@latest`, exposes progress via tiny HTTP server.
-// Survives after parent Next server exits (detached + unref by spawner).
+// Loaded by the packaged Bun launcher, never by the application server or an
+// independently executable helper. The current CLI owns the drain, installation
+// and handoff; installing must not depend on a PID file or a TCP liveness poll.
+const { execFile, spawn } = require("node:child_process");
+const { randomUUID } = require("node:crypto");
+const { once } = require("node:events");
+const fs = require("node:fs");
+const http = require("node:http");
+const os = require("node:os");
+const path = require("node:path");
+const { promisify } = require("node:util");
 
-const { spawn } = require("child_process");
-const http = require("http");
-const net = require("net");
-const path = require("path");
-const fs = require("fs");
-const os = require("os");
-
-const packageName = process.env.UPDATER_PKG_NAME || "@bykitsune/router";
-const port = parseInt(process.env.UPDATER_PORT || "20129", 10);
-const tailLines = parseInt(process.env.UPDATER_TAIL_LINES || "8", 10);
-const maxRetries = parseInt(process.env.UPDATER_RETRIES || "3", 10);
-const retryDelayMs = parseInt(process.env.UPDATER_RETRY_DELAY_MS || "5000", 10);
-const lingerMs = parseInt(process.env.UPDATER_LINGER_MS || "30000", 10);
-const waitMinMs = parseInt(process.env.UPDATER_WAIT_MIN_MS || "3000", 10);
-const waitMaxMs = parseInt(process.env.UPDATER_WAIT_MAX_MS || "15000", 10);
-const waitCheckMs = parseInt(process.env.UPDATER_WAIT_CHECK_MS || "500", 10);
-const appPort = parseInt(process.env.UPDATER_APP_PORT || "20128", 10);
-
-// Data directory (match mitm/paths.js logic)
-function getDataDir() {
-  if (process.env.DATA_DIR) return path.resolve(process.env.DATA_DIR);
-  if (process.platform === "win32") {
-    return path.join(process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming"), "kitsune-router");
+function installEnvironment() {
+  // The package manager must neither run lifecycle scripts nor inherit the
+  // dashboard credentials, provider keys, preload hooks or peer proof.
+  const env = {};
+  for (const name of ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SystemRoot", "TEMP", "TMP", "TMPDIR",
+    "XDG_CONFIG_HOME", "BUN_INSTALL", "BUN_INSTALL_CACHE_DIR", "BUN_INSTALL_GLOBAL_DIR", "BUN_INSTALL_BIN",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy", "NODE_EXTRA_CA_CERTS"]) {
+    if (process.env[name] !== undefined) env[name] = process.env[name];
   }
-  return path.join(os.homedir(), ".kitsune-router");
-}
-const updateDir = path.join(getDataDir(), "update");
-try { fs.mkdirSync(updateDir, { recursive: true }); } catch { /* best effort */ }
-const statusFile = path.join(updateDir, "status.json");
-const logFile = path.join(updateDir, "install.log");
-
-const state = {
-  phase: "starting",
-  packageName,
-  startedAt: Date.now(),
-  finishedAt: null,
-  attempt: 0,
-  maxRetries,
-  done: false,
-  success: false,
-  exitCode: null,
-  error: null,
-  logTail: [],
-};
-
-function pushLog(line) {
-  const trimmed = line.replace(/\r?\n$/, "");
-  if (!trimmed) return;
-  state.logTail.push(trimmed);
-  if (state.logTail.length > tailLines) state.logTail = state.logTail.slice(-tailLines);
-  try { fs.appendFileSync(logFile, `${trimmed}\n`); } catch { /* best effort */ }
+  return env;
 }
 
-function persistStatus() {
-  try { fs.writeFileSync(statusFile, JSON.stringify(state, null, 2)); } catch { /* best effort */ }
-}
+async function checkGlobalInstallation(options, directory, name, signal) {
+  // Match install.sh: use the actual global package root, not a PATH shim,
+  // a local dependency, a bunx cache entry or the caller's working directory.
+  const { stdout } = await promisify(execFile)(process.execPath, ["--no-env-file", "pm", "-g", "ls"], {
+    ...options, timeout: 3000, maxBuffer: 256 * 1024, signal,
+  });
+  const root = /^([^\r\n]+) node_modules\b/.exec(stdout)?.[1];
+  if (!root || !path.isAbsolute(root) || path.join(fs.realpathSync(root), "node_modules", name) !== directory ||
+      fs.realpathSync(directory) !== directory) throw new Error("NOT_GLOBAL_INSTALLATION");
 
-function setPhase(phase) {
-  state.phase = phase;
-  persistStatus();
-}
-
-// HTTP server exposing status (browser polls this while Next server is dead)
-const server = http.createServer((req, res) => {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Cache-Control", "no-store");
-  if (req.url === "/update/status" || req.url === "/") {
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify(state));
-    return;
+  // Updating replaces the package tree. Refuse rather than erasing state
+  // or losing package-local authentication and network policy on restart.
+  const insidePackage = location => {
+    const relative = path.relative(directory, location);
+    return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+  };
+  if (insidePackage(process.env.DATA_DIR) || insidePackage(fs.realpathSync(process.env.DATA_DIR)) ||
+      [directory, path.join(directory, "app")].some(dir => fs.readdirSync(dir).some(file => /^\.env(?:\.|$)/.test(file)))) {
+    throw new Error("PACKAGE_LOCAL_STATE");
   }
-  res.statusCode = 404;
-  res.end("not found");
-});
-
-server.on("error", (e) => {
-  state.error = `status server error: ${e.message}`;
-  persistStatus();
-});
-
-server.listen(port, "127.0.0.1", () => {
-  persistStatus();
-  waitForAppExit().then(runInstall);
-});
-
-// Check if app port is still being listened on (= app server still alive)
-function isAppPortBusy() {
-  return new Promise((resolve) => {
-    const socket = new net.Socket();
-    const done = (busy) => {
-      socket.destroy();
-      resolve(busy);
-    };
-    socket.setTimeout(300);
-    socket.once("connect", () => done(true));
-    socket.once("timeout", () => done(false));
-    socket.once("error", () => done(false));
-    socket.connect(appPort, "127.0.0.1");
-  });
 }
 
-// Wait for app process to fully exit before running the installer (avoids Windows file-lock)
-async function waitForAppExit() {
-  setPhase("waitingForExit");
-  pushLog(`[updater] waiting for app to exit (min ${Math.round(waitMinMs / 1000)}s)...`);
-
-  // Hard minimum delay: OS needs time to release file handles
-  await sleep(waitMinMs);
-
-  // Poll app port until free or max timeout
-  const deadline = Date.now() + (waitMaxMs - waitMinMs);
-  while (Date.now() < deadline) {
-    const busy = await isAppPortBusy();
-    if (!busy) {
-      pushLog(`[updater] app port :${appPort} is free, proceeding`);
-      return;
-    }
-    await sleep(waitCheckMs);
+async function relaunch({ directory, address, port, tray, showLog, recoveryMode, pkg }, waitServerReady) {
+  const manifest = JSON.parse(fs.readFileSync(path.join(directory, "package.json"), "utf8"));
+  const entry = path.join(directory, "cli.js");
+  if (manifest.name !== pkg.name || !/^\d+\.\d+\.\d+$/.test(manifest.version) ||
+      globalThis.Bun.semver.order(manifest.version, pkg.version) < 0 || fs.realpathSync(directory) !== directory ||
+      !fs.lstatSync(entry).isFile() || !fs.lstatSync(path.join(directory, "app/custom-server.js")).isFile()) {
+    return false;
   }
-  pushLog(`[updater] timeout waiting for app, proceeding anyway`);
-}
 
-function sleep(ms) {
-  return new Promise((r) => setTimeout(r, ms));
-}
-
-function runInstall() {
-  state.attempt += 1;
-  setPhase("installing");
-  pushLog(`[updater] attempt ${state.attempt}/${maxRetries} — bun add -g ${packageName}@latest`);
-
-  const isWin = process.platform === "win32";
-  const cmd = isWin ? "bun.exe" : "bun";
-  const args = ["add", "-g", `${packageName}@latest`];
-
-  const child = spawn(cmd, args, {
-    stdio: ["ignore", "pipe", "pipe"],
-    windowsHide: true,
-    shell: isWin,
+  // Only the replacement CLI gets the original launcher's operator settings.
+  // It resolves the same DATA_DIR and secrets, and generates a fresh peer proof.
+  const env = { ...process.env, TRAY_MODE: tray ? "1" : "0" };
+  delete env.KITSUNE_ROUTER_PEER_TOKEN;
+  delete env.KITSUNE_ROUTER_LAUNCH_ADDRESS;
+  delete env.KITSUNE_ROUTER_MANAGED_SHUTDOWN;
+  if (recoveryMode) env.KITSUNE_ROUTER_DISABLE_MITM = "1";
+  const child = spawn(process.execPath, ["--no-env-file", "--dns-result-order=ipv4first", entry,
+    "--skip-update", "--no-browser", "--host", address, "--port", String(port),
+    ...(tray ? ["--tray"] : []), ...(showLog ? ["--log"] : [])], {
+    env, detached: true, windowsHide: true, shell: false, stdio: ["ignore", "ignore", "ignore", "ipc"],
   });
-
-  child.stdout.on("data", (buf) => {
-    buf.toString().split(/\r?\n/).forEach(pushLog);
-    persistStatus();
-  });
-  child.stderr.on("data", (buf) => {
-    buf.toString().split(/\r?\n/).forEach(pushLog);
-    persistStatus();
-  });
-
-  child.on("error", (e) => {
-    pushLog(`[updater] spawn error: ${e.message}`);
-    finalize(false, null, e.message);
-  });
-
-  child.on("close", (code) => {
-    pushLog(`[updater] installer exited with code ${code}`);
-    if (code === 0) {
-      finalize(true, code, null);
-      return;
-    }
-    if (state.attempt < maxRetries) {
-      pushLog(`[updater] retrying in ${Math.round(retryDelayMs / 1000)}s...`);
-      setTimeout(runInstall, retryDelayMs);
-      return;
-    }
-    finalize(false, code, `Install failed after ${maxRetries} attempts`);
-  });
-}
-
-function openBrowser(url) {
-  const platform = process.platform;
-  const cmd = platform === "darwin" ? `open "${url}"`
-    : platform === "win32" ? `start "" "${url}"`
-    : `xdg-open "${url}"`;
-  try { spawn(cmd, { shell: true, detached: true, stdio: "ignore" }).unref(); } catch { /* ignore */ }
-}
-
-// Wait until app port is listening (server alive again), then open dashboard
-async function waitForAppAndOpenBrowser() {
-  const deadline = Date.now() + 30000;
-  while (Date.now() < deadline) {
-    const busy = await isAppPortBusy();
-    if (busy) {
-      openBrowser(`http://localhost:${appPort}/dashboard`);
-      pushLog(`[updater] app ready, opened dashboard`);
-      return;
-    }
-    await sleep(1000);
-  }
-  pushLog(`[updater] app not responding within 30s, skip browser open`);
-}
-
-function relaunchApp() {
-  if (process.env.UPDATER_RELAUNCH !== "1") return;
-  const cmd = process.env.UPDATER_RELAUNCH_CMD;
-  if (!cmd) return;
-  let args = [];
-  try { args = JSON.parse(process.env.UPDATER_RELAUNCH_ARGS || "[]"); } catch { /* noop */ }
-  const isWin = process.platform === "win32";
+  const startup = new AbortController();
+  const cancel = () => startup.abort();
+  child.once("exit", cancel);
+  child.once("close", cancel);
+  child.once("error", cancel);
+  child.once("disconnect", cancel);
   try {
-    const child = spawn(cmd, args, {
-      detached: true,
-      stdio: "ignore",
-      windowsHide: true,
-      shell: isWin,
-      env: { ...process.env, UPDATER_RELAUNCH: "", UPDATER_RELAUNCH_CMD: "", UPDATER_RELAUNCH_ARGS: "" },
-    });
+    const ready = await waitServerReady(child, { managed: true, port, signal: startup.signal, timeoutMs: 20000 });
+    return ready && !startup.signal.aborted;
+  } finally {
+    if (child.connected) child.disconnect();
     child.unref();
-    pushLog(`[updater] relaunched: ${cmd} ${args.join(" ")} (pid=${child.pid})`);
-    // Wait for new app to come up, then auto-open browser so user sees the result
-    waitForAppAndOpenBrowser();
-  } catch (e) {
-    pushLog(`[updater] relaunch failed: ${e.message}`);
   }
 }
 
-function finalize(success, exitCode, error) {
-  state.done = true;
-  state.success = success;
-  state.exitCode = exitCode;
-  state.error = error;
-  state.finishedAt = Date.now();
-  setPhase(success ? "done" : "error");
-  if (success) relaunchApp();
-  // Linger so browser can poll final status, then exit & close the port
-  setTimeout(() => {
-    try { server.close(); } catch { /* ignore */ }
-    process.exit(success ? 0 : 1);
-  }, lingerMs);
+function prepareUpdate(options) {
+  const { child, message, address, port, directory, pkg, onCancel } = options;
+  const { id, statusPort, lingerMs } = message;
+  const { BRAND } = require(path.join(directory, "app/branding/identity.mjs"));
+  if (!process.versions.bun || pkg.name !== BRAND.npmPackage || !/^[a-f0-9-]{36}$/.test(id) ||
+      !Number.isInteger(statusPort) || statusPort < 1 || statusPort > 65535 ||
+      !Number.isInteger(lingerMs) || lingerMs < 0 || lingerMs > 60000) throw new Error("INVALID_UPDATE");
+  const { checkListenAddress, waitServerReady } = require(path.join(directory, "hooks/serverRuntime.js"));
+  const { shutdownGraceMs } = require(path.join(directory, "hooks/serverShutdown.js"));
+  const statusDir = path.join(process.env.DATA_DIR, "update");
+  const state = {
+    phase: "starting", packageName: pkg.name, startedAt: Date.now(), finishedAt: null,
+    attempt: 0, maxRetries: 1, done: false, success: false, exitCode: null, error: null, logTail: [],
+  };
+  const server = http.createServer((req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    if (req.method !== "GET" || (req.url !== "/update/status" && req.url !== "/")) {
+      res.writeHead(404).end();
+    } else if (req.headers.authorization !== `Bearer ${id}`) {
+      res.writeHead(401).end();
+    } else {
+      res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(state));
+    }
+  });
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "kitsune-router-update-"));
+  const installOptions = { cwd, env: installEnvironment(), windowsHide: true, shell: false };
+  const preparation = new AbortController();
+  let ready = false;
+  let committed = false;
+  let finishing = false;
+  let timer = setTimeout(cancel, 6000);
+
+  function record(phase) {
+    state.phase = phase;
+    // Never store a bearer token, subprocess output or an exception string.
+    const temporary = path.join(statusDir, `status.${randomUUID()}.tmp`);
+    try {
+      fs.writeFileSync(temporary, JSON.stringify(state), { flag: "wx", mode: 0o600 });
+      fs.renameSync(temporary, path.join(statusDir, "status.json"));
+    } catch {
+      // The private HTTP status remains authoritative if persistence fails.
+      try { fs.unlinkSync(temporary); } catch { /* Nothing published. */ }
+    }
+  }
+
+  function finalize(error) {
+    state.done = true;
+    state.success = !error;
+    state.error = error;
+    state.finishedAt = Date.now();
+    record(error ? "error" : "done");
+  }
+
+  function close() {
+    clearTimeout(timer);
+    child.off("message", receive);
+    preparation.abort();
+    server.close();
+    server.closeAllConnections?.();
+    try { fs.rmdirSync(cwd); } catch { /* Never recursively remove unexpected files. */ }
+  }
+
+  function send(type) {
+    if (!child.connected) return cancel();
+    try { child.send({ type, id, port }, error => { if (error) cancel(); }); }
+    catch { cancel(); }
+  }
+
+  function cancel() {
+    if (preparation.signal.aborted || finishing) return;
+    if (committed) finalize("Shutdown was not confirmed");
+    close();
+    onCancel();
+    send("kitsune-router:update-rejected");
+  }
+
+  function receive(reply) {
+    if (reply?.id !== id || reply.port !== port) return;
+    if (reply.type === "kitsune-router:update-cancel") return cancel();
+    if (reply.type === "kitsune-router:update-commit" && ready && !committed) {
+      clearTimeout(timer);
+      timer = setTimeout(cancel, shutdownGraceMs());
+      committed = true;
+      record("waitingForExit");
+      send("kitsune-router:update-accepted");
+    }
+  }
+
+  async function prepare() {
+    server.on("error", cancel);
+    server.listen({ host: "127.0.0.1", port: statusPort, exclusive: true });
+    await once(server, "listening");
+    await checkGlobalInstallation(installOptions, directory, pkg.name, preparation.signal);
+    if (preparation.signal.aborted) return;
+    fs.mkdirSync(statusDir, { recursive: true, mode: 0o700 });
+    if (!fs.lstatSync(statusDir).isDirectory()) throw new Error("INVALID_STATUS_DIRECTORY");
+    ready = true;
+    send("kitsune-router:update-ready");
+  }
+
+  async function complete(cleanExit) {
+    finishing = true;
+    clearTimeout(timer);
+    let error = "Server did not shut down cleanly";
+    if (cleanExit && committed) {
+      try {
+        error = "Application address unavailable";
+        await checkListenAddress(address, port);
+        error = "Package installation failed";
+        state.attempt = 1;
+        record("installing");
+        const installer = spawn(process.execPath, ["--no-env-file", "add", "-g", `${pkg.name}@latest`, "--ignore-scripts"], {
+          ...installOptions, stdio: "ignore", timeout: 180000,
+        });
+        const [code, signal] = await once(installer, "exit");
+        state.exitCode = code;
+        if (code === 0 && !signal) {
+          error = "Replacement launcher did not confirm readiness";
+          record("relaunching");
+          if (await relaunch(options, waitServerReady)) error = null;
+        }
+      } catch { /* Keep the fixed failure for this phase; never publish raw diagnostics. */ }
+    }
+    finalize(error);
+    await new Promise(resolve => setTimeout(resolve, lingerMs));
+    close();
+    return state.success;
+  }
+
+  child.on("message", receive);
+  prepare().catch(cancel);
+  return { get committed() { return committed; }, cancel, complete };
 }
+
+module.exports = { prepareUpdate };

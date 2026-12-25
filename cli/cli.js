@@ -1,30 +1,11 @@
 #!/usr/bin/env bun
 
-const { spawn, exec, execSync } = require("child_process");
+const { spawn } = require("child_process");
 const path = require("path");
 const fs = require("fs");
 const https = require("https");
 const net = require("net");
 const os = require("os");
-
-// Poll until the server accepts TCP connections on port, or timeout — avoids blind fixed waits.
-function waitServerReady(port, { timeoutMs = 15000, intervalMs = 150 } = {}) {
-  const deadline = Date.now() + timeoutMs;
-  return new Promise((resolve) => {
-    const tryConnect = () => {
-      const socket = net.connect({ host: "127.0.0.1", port }, () => {
-        socket.destroy();
-        resolve(true);
-      });
-      socket.on("error", () => {
-        socket.destroy();
-        if (Date.now() >= deadline) return resolve(false);
-        setTimeout(tryConnect, intervalMs);
-      });
-    };
-    tryConnect();
-  });
-}
 
 // Native spinner - no external dependency
 function createSpinner(text) {
@@ -50,14 +31,6 @@ function createSpinner(text) {
       if (process.stdout.isTTY) {
         process.stdout.write("\r\x1b[K");
       }
-    },
-    succeed(msg) {
-      this.stop();
-      console.log(`✅ ${msg}`);
-    },
-    fail(msg) {
-      this.stop();
-      console.log(`❌ ${msg}`);
     }
   };
 }
@@ -81,7 +54,9 @@ Options:
   -n, --no-browser    Don't open browser automatically
   -l, --log           Show server logs (default: hidden)
   -t, --tray          Run in system tray mode (background)
-  --skip-update      Skip auto-update check
+  --foreground       No tray, menu or internal restarts; forward server logs
+  --supervised       Same as --foreground (non-TTY runs skip UI by default)
+  --skip-update      Skip the launcher's update check
   --check-install    Verify the production server bundle without starting it
   -h, --help         Show this help message
   -v, --version      Show version
@@ -92,7 +67,7 @@ Commands:
                      (see: ${APP_NAME} xai video --help)`);
   process.exit(0);
 }
-const { resolveServerRuntime, resolveServerInterpreter } = require("./hooks/serverRuntime");
+const { resolveServerRuntime, resolveServerInterpreter, checkListenAddress, waitServerReady } = require("./hooks/serverRuntime");
 if (!videoCommand && args.includes("--check-install")) {
   try {
     const runtime = resolveServerRuntime(__dirname);
@@ -103,6 +78,50 @@ if (!videoCommand && args.includes("--check-install")) {
   }
   process.exit(0);
 }
+const DEFAULT_PORT = 20128;
+const DEFAULT_HOST = "0.0.0.0";
+let port = DEFAULT_PORT;
+let host = DEFAULT_HOST;
+let foreground = false;
+let trayRequested = false;
+let showLog = false;
+let skipUpdate = false;
+
+function usageError(message) {
+  console.error(`[kitsune-router] ${message}`);
+  process.exit(1);
+}
+
+if (!videoCommand) {
+  for (let i = 0; i < args.length; i++) {
+    const flag = args[i];
+    if (flag === "--port" || flag === "-p") {
+      const value = args[++i];
+      if (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 65535) {
+        usageError("--port requires an integer between 1 and 65535");
+      }
+      port = Number(value);
+    } else if (flag === "--host" || flag === "-H") {
+      const value = args[++i];
+      if (!value || (!net.isIP(value) && !/^[a-z0-9_][a-z0-9._-]*$/i.test(value))) {
+        usageError("--host requires a bind address or hostname");
+      }
+      host = value;
+    } else if (flag === "--log" || flag === "-l") showLog = true;
+    else if (flag === "--skip-update") skipUpdate = true;
+    else if (flag === "--tray" || flag === "-t") trayRequested = true;
+    else if (flag === "--foreground" || flag === "--supervised") foreground = true;
+    else if (flag !== "--no-browser" && flag !== "-n") usageError("Unknown option. Use --help for launcher options.");
+  }
+  if (foreground && trayRequested) usageError("--foreground and --tray cannot be used together");
+}
+
+// No TTY is normal under a supervisor. Only explicit intent selects a tray;
+// neither an update flag nor a graphical environment implies that intent.
+const trayMode = trayRequested || (!foreground && process.env.TRAY_MODE === "1");
+const interactive = !foreground && !trayMode && process.stdin.isTTY && process.stdout.isTTY;
+const supervised = !trayMode && !interactive;
+
 const { resolveDataDirectory } = require("./hooks/dataDirectory");
 // Resolve/migrate before runtime warm-up or secret generation can create an
 // empty destination. Migration failures are fatal, not a fresh-install fallback.
@@ -112,8 +131,7 @@ catch (error) {
   process.exit(1);
 }
 const { ensureSqliteRuntime, buildEnvWithRuntime } = require("./hooks/sqliteRuntime");
-const { buildSecretsEnv, getSecretsPath } = require("./hooks/runtimeSecrets");
-const { ensureTrayRuntime } = require("./hooks/trayRuntime");
+const { buildSecretsEnv } = require("./hooks/runtimeSecrets");
 const { stopOwnedServer } = require("./hooks/serverShutdown");
 
 // Subcommands (`kitsune-router xai video …`) run against an already-running gateway
@@ -130,8 +148,11 @@ if (videoCommand) {
 }
 
 // Check the selected Bun built-in engine before generating runtime state.
-const runtime = resolveServerInterpreter();
-try { ensureSqliteRuntime({ silent: true, runtime }); }
+let runtime;
+try {
+  runtime = resolveServerInterpreter();
+  ensureSqliteRuntime({ silent: true, runtime });
+}
 catch (error) {
   console.error(`[kitsune-router] SQLite startup stopped: ${error.message}`);
   process.exit(1);
@@ -168,9 +189,6 @@ try {
 // Configuration constants
 const INSTALL_CMD_LATEST = "curl -fsSL https://raw.githubusercontent.com/ByKitsune/kitsune-router/master/install.sh | bash";
 
-const DEFAULT_PORT = 20128;
-const DEFAULT_HOST = "0.0.0.0";
-
 // First non-internal IPv4 — the address remote peers actually reach when bound to 0.0.0.0.
 function getLanIp() {
   for (const ifaces of Object.values(os.networkInterfaces())) {
@@ -181,57 +199,10 @@ function getLanIp() {
   return null;
 }
 
-// Local URL stays "localhost"; warn separately when bound to all interfaces (network-exposed).
 function getDisplayHost() {
-  return host === DEFAULT_HOST ? "localhost" : host;
-}
-const MAX_PORT_ATTEMPTS = 10;
-// Never treat every next-server/cli.js/node process as ours. Match the actual
-// installation or stable package/binary path, with both Node and Bun runtimes.
-function isAppCommand(command) {
-  const normalized = command.toLowerCase().replaceAll("\\", "/");
-  const installation = __dirname.toLowerCase().replaceAll("\\", "/");
-  return /(?:node|bun)(?:\.exe)?(?:[\s"/]|$)/.test(normalized)
-    && (normalized.includes(`${installation}/cli.js`) || normalized.includes(`${installation}/app/`) || /\/@bykitsune\/router\//.test(normalized) || /\/kitsune-router(?:[\s"]|\/)/.test(normalized))
-    && /(?:cli|server)\.js|kitsune-router(?:[\s"]|$)/.test(normalized);
-}
-
-// Parse arguments
-let port = DEFAULT_PORT;
-let host = DEFAULT_HOST;
-let noBrowser = false;
-let skipUpdate = false;
-let showLog = false;
-let trayMode = false;
-
-for (let i = 0; i < args.length; i++) {
-  if (args[i] === "--port" || args[i] === "-p") {
-    port = parseInt(args[i + 1], 10) || DEFAULT_PORT;
-    i++;
-  } else if (args[i] === "--host" || args[i] === "-H") {
-    host = args[i + 1] || DEFAULT_HOST;
-    i++;
-  } else if (args[i] === "--no-browser" || args[i] === "-n") {
-    noBrowser = true;
-  } else if (args[i] === "--log" || args[i] === "-l") {
-    showLog = true;
-  } else if (args[i] === "--skip-update") {
-    skipUpdate = true;
-  } else if (args[i] === "--tray" || args[i] === "-t") {
-    trayMode = true;
-    process.env.TRAY_MODE = "1";
-  }
-}
-
-const headless = noBrowser && !trayMode && !process.stdin.isTTY
-  && process.platform === "linux" && !process.env.DISPLAY;
-if (!headless) {
-  try { ensureTrayRuntime({ silent: true }); } catch {}
-  // A detached update relaunch can still use the tray on a desktop.
-  if (skipUpdate && !trayMode && !process.stdin.isTTY) {
-    trayMode = true;
-    process.env.TRAY_MODE = "1";
-  }
+  if (host === DEFAULT_HOST) return "localhost";
+  if (host === "::") return "[::1]";
+  return net.isIPv6(host) ? `[${host}]` : host;
 }
 
 const RUNTIME_FLAGS = ["--no-env-file", "--dns-result-order=ipv4first"];
@@ -247,338 +218,14 @@ function compareVersions(a, b) {
   return 0;
 }
 
-// Get app data dir (matches app/src/lib/dataDir.js convention)
-function getAppDataDir() {
-  return process.env.DATA_DIR;
-}
-
-// Kill PID from file (best-effort, removes file after)
-function killByPidFile(pidFile) {
-  try {
-    if (!fs.existsSync(pidFile)) return;
-    const pid = Number(fs.readFileSync(pidFile, "utf8").trim());
-    if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) return;
-    try {
-      if (process.platform === "win32") {
-        execSync(`taskkill /F /T /PID ${pid}`, { stdio: "ignore", windowsHide: true, timeout: 3000 });
-      } else {
-        process.kill(pid, "SIGKILL");
-      }
-    } catch { }
-    try { fs.unlinkSync(pidFile); } catch { }
-  } catch { }
-  cleanMitmHostsSync();
-}
-
-// Kill tunnel processes (cloudflared/tailscale) by their PID files
-function killTunnelByPidFile() {
-  const tunnelDir = path.join(getAppDataDir(), "tunnel");
-  killByPidFile(path.join(tunnelDir, "cloudflared.pid"));
-  killByPidFile(path.join(tunnelDir, "tailscale.pid"));
-}
-
-// Kill cloudflared whose --url targets this app's port (covers stale PID file case)
-function killCloudflaredByAppPort(appPort) {
-  if (!appPort) return [];
-  const portMatchers = [`localhost:${appPort}`, `127.0.0.1:${appPort}`];
-  const pids = [];
-  try {
-    if (process.platform === "win32") {
-      const psCmd = `powershell -NonInteractive -WindowStyle Hidden -Command "Get-WmiObject Win32_Process -Filter 'Name=\\"cloudflared.exe\\"' | Select-Object ProcessId,CommandLine | ConvertTo-Csv -NoTypeInformation"`;
-      const output = execSync(psCmd, { encoding: "utf8", windowsHide: true, timeout: 5000 });
-      const lines = output.split("\n").slice(1).filter(l => l.trim());
-      lines.forEach(line => {
-        if (portMatchers.some(m => line.includes(m))) {
-          const match = line.match(/^"(\d+)"/);
-          if (match && match[1]) pids.push(match[1]);
-        }
-      });
-    } else {
-      const output = execSync("ps -eo pid,command 2>/dev/null", { encoding: "utf8", timeout: 5000 });
-      output.split("\n").forEach(line => {
-        if (line.includes("cloudflared") && portMatchers.some(m => line.includes(m))) {
-          const parts = line.trim().split(/\s+/);
-          const pid = parts[0];
-          if (pid && !isNaN(pid)) pids.push(pid);
-        }
-      });
-    }
-  } catch { }
-  return pids;
-}
-
-// Kill Kitsune Router processes only.
-function killAllAppProcesses(appPort) {
+// Only the interactive menu consumes this check. Never keep a server or a
+// supervisor waiting for an optional registry request.
+function checkForUpdate(signal) {
+  if (skipUpdate || !interactive) return Promise.resolve(null);
   return new Promise((resolve) => {
-    try {
-      // Background: MITM + tunnel/cloudflared run on separate ports/processes —
-      // killing them doesn't free the app port, so don't block the critical path.
-      // Server-side MITM manager has stale-lock recovery and starts deferred (~3s).
-      setImmediate(() => {
-        try { killProxyByPidFile(); } catch {}
-        try { killTunnelByPidFile(); } catch {}
-        try { killCloudflaredByAppPort(appPort); } catch {}
-      });
-
-      const platform = process.platform;
-      let pids = [];
-
-      if (platform === "win32") {
-        // Windows: use WMI to get full CommandLine (tasklist /V doesn't include it)
-        try {
-          const psCmd = `powershell -NonInteractive -WindowStyle Hidden -Command "Get-WmiObject Win32_Process -Filter 'Name=\\"node.exe\\" OR Name=\\"bun.exe\\"' | Select-Object ProcessId,CommandLine | ConvertTo-Csv -NoTypeInformation"`;
-          const output = execSync(psCmd, {
-            encoding: "utf8",
-            windowsHide: true,
-            timeout: 5000
-          });
-          const lines = output.split("\n").slice(1).filter(l => l.trim());
-          lines.forEach(line => {
-            const cmd = line.toLowerCase();
-            const isAppProcess = isAppCommand(cmd);
-            if (isAppProcess) {
-              const match = line.match(/^"(\d+)"/);
-              if (match && match[1] && match[1] !== process.pid.toString()) {
-                pids.push(match[1]);
-              }
-            }
-          });
-        } catch (e) {
-          // No processes found or error - continue
-        }
-      } else {
-        // macOS/Linux: `ps -o pid=,args=` prints the pid first with no header
-        // and unwrapped args — immune to the column-shift / line-wrap hazard of
-        // parsing `ps aux` by token position (9router #4295). On Linux each
-        // candidate is additionally verified against /proc/<pid>/cmdline
-        // before any signal is sent.
-        try {
-          const output = execSync('ps -ww -eo pid=,args= 2>/dev/null', {
-            encoding: 'utf8',
-            timeout: 5000
-          });
-          const lines = output.split('\n');
-
-          lines.forEach(line => {
-            const m = line.match(/^\s*(\d+)\s+(.*)$/);
-            if (!m) return;
-            const pid = m[1];
-            if (!pid || pid === process.pid.toString()) return;
-            const cmd = m[2].toLowerCase();
-            const isAppProcess = isAppCommand(cmd);
-            if (!isAppProcess) return;
-            if (platform !== "win32" && process.platform === "linux") {
-              // Verify the pid still belongs to that command: /proc is ground
-              // truth, the ps snapshot may be stale or wrapped.
-              try {
-                const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ").toLowerCase();
-                const verified = isAppCommand(cmdline);
-                if (!verified) return;
-              } catch {
-                return; // pid gone or unreadable — never kill on doubt
-              }
-            }
-            pids.push(pid);
-          });
-        } catch (e) {
-          // No processes found or error - continue
-        }
-      }
-
-      // Kill all found processes
-      if (pids.length > 0) {
-        pids.forEach(pid => {
-          try {
-            if (platform === "win32") {
-              execSync(`taskkill /F /PID ${pid} 2>nul`, { stdio: 'ignore', shell: true, windowsHide: true, timeout: 3000 });
-            } else {
-              execSync(`kill -9 ${pid} 2>/dev/null`, { stdio: 'ignore', timeout: 3000 });
-            }
-          } catch (err) {
-            // Process already dead or can't kill - continue
-          }
-        });
-
-        // Wait for processes to fully terminate
-        setTimeout(() => resolve(), 1000);
-      } else {
-        resolve();
-      }
-    } catch (err) {
-      // Silent fail - continue anyway
-      resolve();
-    }
-  });
-}
-
-// Sleep helper using SharedArrayBuffer wait (sync, no busy-loop)
-function sleepSync(ms) {
-  try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch { /* ignore */ }
-}
-
-// Wait until process dies or timeout reached
-function waitForExit(pid, timeoutMs) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try { process.kill(pid, 0); } catch { return true; }
-    sleepSync(100);
-  }
-  return false;
-}
-
-// Clean all MITM tool hosts from system hosts file safely
-function cleanMitmHostsSync() {
-  try {
-    const TOOL_HOSTS = [
-      "daily-cloudcode-pa.googleapis.com",
-      "cloudcode-pa.googleapis.com",
-      "api.individual.githubcopilot.com",
-      "runtime.us-east-1.kiro.dev",
-      "q.us-east-1.amazonaws.com",
-      "codewhisperer.us-east-1.amazonaws.com",
-      "api2.cursor.sh"
-    ];
-    const hostsFile = process.platform === "win32"
-      ? path.join(process.env.SystemRoot || "C:\\Windows", "System32", "drivers", "etc", "hosts")
-      : "/etc/hosts";
-    if (!fs.existsSync(hostsFile)) return;
-    const content = fs.readFileSync(hostsFile, "utf8");
-    const eol = process.platform === "win32" ? "\r\n" : "\n";
-    const filtered = content.split(/\r?\n/).filter(l => !TOOL_HOSTS.some(h => l.includes(h))).join(eol);
-    const next = filtered.replace(/[\r\n\s]+$/g, "") + eol;
-    if (next !== content) {
-      try {
-        fs.writeFileSync(hostsFile, next, "utf8");
-      } catch (e) {
-        if (process.platform === "win32") {
-          try {
-            const ps = `$h='${hostsFile}'; $t=@(${TOOL_HOSTS.map(x => `'${x}'`).join(',')}); $c=(Get-Content -LiteralPath $h | Where-Object { $l=$_; -not ($t | Where-Object { $l -match [regex]::Escape($_) }) }); Set-Content -LiteralPath $h -Value $c; ipconfig /flushdns`;
-            const b64 = Buffer.from(ps, "utf16le").toString("base64");
-            execSync(`powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ${b64}`, { stdio: "ignore", windowsHide: true });
-          } catch { }
-        }
-      }
-      if (process.platform === "win32") {
-        try { execSync("ipconfig /flushdns", { stdio: "ignore", windowsHide: true }); } catch { }
-      }
-    }
-  } catch { }
-}
-
-// Kill MIT server by PID file (runs privileged, needs special handling)
-// Sends SIGTERM first so MIT can clean up host entries before dying.
-function killProxyByPidFile() {
-  try {
-    const pidFile = path.join(getAppDataDir(), "mitm", ".mitm.pid");
-    if (!fs.existsSync(pidFile)) return;
-    const pid = Number(fs.readFileSync(pidFile, "utf8").trim());
-    if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) return;
-
-    if (process.platform === "win32") {
-      // Graceful first (lets server cleanup hosts), then force
-      try { execSync(`taskkill /T /PID ${pid}`, { stdio: "ignore", windowsHide: true, timeout: 2000 }); } catch { }
-      if (!waitForExit(pid, 1500)) {
-        try { execSync(`taskkill /F /T /PID ${pid}`, { stdio: "ignore", windowsHide: true, timeout: 3000 }); } catch { }
-      }
-      // Last-resort: PowerShell Stop-Process (sometimes succeeds where taskkill fails on admin processes)
-      if (!waitForExit(pid, 500)) {
-        try { execSync(`powershell -NonInteractive -WindowStyle Hidden -Command "Stop-Process -Id ${pid} -Force"`, { stdio: "ignore", windowsHide: true, timeout: 3000 }); } catch { }
-      }
-    } else {
-      // SIGTERM via cached sudo token first
-      try { execSync(`sudo -n kill -TERM ${pid} 2>/dev/null`, { stdio: "ignore", timeout: 2000 }); }
-      catch { try { process.kill(pid, "SIGTERM"); } catch { } }
-      if (!waitForExit(pid, 1500)) {
-        try { execSync(`sudo -n kill -9 ${pid} 2>/dev/null`, { stdio: "ignore", timeout: 2000 }); }
-        catch { try { process.kill(pid, "SIGKILL"); } catch { } }
-      }
-    }
-    try { fs.unlinkSync(pidFile); } catch { }
-  } catch { }
-}
-
-// Kill any process on specific port
-function killProcessOnPort(port) {
-  return new Promise((resolve) => {
-    try {
-      const platform = process.platform;
-      let pid;
-
-      if (platform === "win32") {
-        try {
-          const output = execSync(`netstat -ano | findstr :${port}`, {
-            encoding: 'utf8',
-            shell: true,
-            windowsHide: true,
-            timeout: 5000
-          }).trim();
-          const lines = output.split('\n').filter(l => l.includes('LISTENING'));
-          if (lines.length > 0) {
-            pid = lines[0].trim().split(/\s+/).pop();
-            execSync(`taskkill /F /PID ${pid} 2>nul`, { stdio: 'ignore', shell: true, windowsHide: true, timeout: 3000 });
-          }
-        } catch (e) {
-          // Port is free or error
-        }
-      } else {
-        // macOS/Linux
-        try {
-          const pidOutput = execSync(`lsof -ti:${port}`, {
-            encoding: 'utf8',
-            stdio: ['pipe', 'pipe', 'ignore']
-          }).trim();
-          if (pidOutput) {
-            pid = pidOutput.split('\n')[0];
-            execSync(`kill -9 ${pid} 2>/dev/null`, { stdio: 'ignore', timeout: 3000 });
-          }
-        } catch (e) {
-          // Port is free or error
-        }
-      }
-
-      // Wait for port to be released
-      setTimeout(() => resolve(), 500);
-    } catch (err) {
-      // Silent fail - continue anyway
-      resolve();
-    }
-  });
-}
-
-
-// Detect if running in restricted environment (Codespaces, Docker)
-function isRestrictedEnvironment() {
-  // Check for Codespaces
-  if (process.env.CODESPACES === "true" || process.env.GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN) {
-    return "GitHub Codespaces";
-  }
-
-  // Check for Docker
-  if (fs.existsSync("/.dockerenv") || (fs.existsSync("/proc/1/cgroup") && fs.readFileSync("/proc/1/cgroup", "utf8").includes("docker"))) {
-    return "Docker";
-  }
-
-  return null;
-}
-
-// Check if new version available, return latest version or null
-function checkForUpdate() {
-  return new Promise((resolve) => {
-    if (skipUpdate) {
-      resolve(null);
-      return;
-    }
-
     const spinner = createSpinner("Checking for updates...").start();
     let resolved = false;
-
-    const safetyTimeout = setTimeout(() => {
-      if (!resolved) {
-        resolved = true;
-        spinner.stop();
-        resolve(null);
-      }
-    }, 8000);
+    const safetyTimeout = setTimeout(() => { req.destroy(); done(null); }, 8000);
 
     const done = (version) => {
       if (resolved) return;
@@ -588,13 +235,20 @@ function checkForUpdate() {
       resolve(version);
     };
 
-    const req = https.get(`https://registry.npmjs.org/${pkg.name}/latest`, { timeout: 3000 }, (res) => {
+    const req = https.get(`https://registry.npmjs.org/${pkg.name}/latest`, { timeout: 3000, signal }, (res) => {
       let data = "";
-      res.on("data", chunk => data += chunk);
+      res.on("error", () => done(null));
+      res.on("aborted", () => done(null));
+      res.on("data", chunk => {
+        if (data.length + chunk.length > 1024 * 1024) {
+          res.destroy();
+          done(null);
+        } else data += chunk;
+      });
       res.on("end", () => {
         try {
           const latest = JSON.parse(data);
-          if (latest.version && compareVersions(latest.version, pkg.version) > 0) {
+          if (/^\d+\.\d+\.\d+$/.test(latest.version) && compareVersions(latest.version, pkg.version) > 0) {
             done(latest.version);
           } else {
             done(null);
@@ -610,24 +264,8 @@ function checkForUpdate() {
   });
 }
 
-// Open browser
 function openBrowser(url) {
-  const platform = process.platform;
-  let cmd;
-
-  if (platform === "darwin") {
-    cmd = `open "${url}"`;
-  } else if (platform === "win32") {
-    cmd = `start "" "${url}"`;
-  } else {
-    cmd = `xdg-open "${url}"`;
-  }
-
-  exec(cmd, { windowsHide: true }, (err) => {
-    if (err) {
-      console.log(`Open browser manually: ${url}`);
-    }
-  });
+  require("./src/cli/tray/tray").openBrowser(url);
 }
 
 let serverRuntime;
@@ -637,12 +275,6 @@ catch (error) {
   process.exit(1);
 }
 const { directory: standaloneDir, serverPath } = serverRuntime;
-
-// Start server immediately; run update check in parallel (not on the critical path).
-const updatePromise = checkForUpdate();
-killAllAppProcesses(port)
-  .then(() => killProcessOnPort(port))
-  .then(() => startServer(updatePromise));
 
 // Show interface selection menu
 async function showInterfaceMenu(latestVersion) {
@@ -654,16 +286,9 @@ async function showInterfaceMenu(latestVersion) {
 
   const displayHost = getDisplayHost();
 
-  // Detect tunnel/local mode for server URL display
-  let serverUrl;
-  try {
-    const { endpoint, tunnelEnabled } = await getEndpoint(port);
-    serverUrl = tunnelEnabled ? endpoint.replace(/\/v1$/, "") : `http://${displayHost}:${port}`;
-  } catch (e) {
-    serverUrl = `http://${displayHost}:${port}`;
-  }
-
-  const subtitle = `🚀 Server: \x1b[32m${serverUrl}\x1b[0m`;
+  const { tunnelEnabled, error } = await getEndpoint(port);
+  const tunnelStatus = error ? " (tunnel status unavailable)" : tunnelEnabled ? " (tunnel enabled)" : "";
+  const subtitle = `🚀 Server: \x1b[32mhttp://${displayHost}:${port}\x1b[0m${tunnelStatus}`;
 
   const menuItems = [];
 
@@ -692,360 +317,321 @@ async function showInterfaceMenu(latestVersion) {
 const MAX_RESTARTS = 2;
 const RESTART_RESET_MS = 30000; // Reset counter if alive > 30s
 
-function startServer(updatePromise) {
-  // Accept either a Promise (parallel update check) or a resolved value.
-  const latestVersionPromise = Promise.resolve(updatePromise);
+function startServer() {
   const displayHost = getDisplayHost();
   const url = `http://${displayHost}:${port}/dashboard`;
-  // Surface real network exposure when bound to all interfaces (default 0.0.0.0).
-  if (host === DEFAULT_HOST) {
-    const lanIp = getLanIp();
-    if (lanIp) console.log(`\x1b[33m⚠ Network-exposed: reachable at http://${lanIp}:${port} (bound 0.0.0.0). Use --host 127.0.0.1 for local-only.\x1b[0m`);
-  }
-
+  const shutdown = new AbortController();
+  let server = null;
+  let cancelReadiness;
+  let restartTimer;
   let restartCount = 0;
-  let serverStartTime = Date.now();
+  let recoveryMode = process.env.KITSUNE_ROUTER_DISABLE_MITM === "1";
+  let cleanupPromise;
+  let exiting = false;
+  let inTray = false;
+  let trayStartup, closeTray;
+  let trayAvailable = false;
+  const managed = path.basename(serverPath) === "custom-server.js";
+  let interfaceStarted = false;
 
-  const CRASH_LOG_LINES = 50;
-  let crashLog = [];
-
-  function spawnServer() {
-    serverStartTime = Date.now();
-    crashLog = [];
-    const child = spawn(runtime.command, [...RUNTIME_FLAGS, serverPath], {
-      cwd: standaloneDir,
-      stdio: ["ignore", "pipe", "pipe", "ipc"],
-      detached: true,
-      windowsHide: true,
-      env: {
-        ...buildEnvWithRuntime(process.env),
-        // Generated per-install (persisted in the data dir) so the dashboard can
-        // sign session cookies without the user hand-editing a .env inside
-        // node_modules. An explicitly exported JWT_SECRET still wins.
-        ...secretsEnv,
-        PORT: port.toString(),
-        HOSTNAME: host
-      }
-    });
-
-    if (child.stdout) {
-      child.stdout.on("data", (data) => {
-        if (showLog) {
-          process.stdout.write(data);
-        }
-      });
-      child.stdout.on("error", () => {});
+  function releaseTerminal() {
+    if (!interactive) return;
+    if (process.stdin.isRaw) {
+      // The terminal may already have disappeared on SIGHUP.
+      try { process.stdin.setRawMode(false); } catch {}
     }
-
-    if (child.stderr) {
-      child.stderr.on("data", (data) => {
-        if (showLog) {
-          process.stderr.write(data);
-        }
-        const lines = data.toString().split("\n").filter(Boolean);
-        crashLog.push(...lines);
-        if (crashLog.length > CRASH_LOG_LINES) crashLog = crashLog.slice(-CRASH_LOG_LINES);
-      });
-      child.stderr.on("error", () => {});
-    }
-    return child;
+    process.stdin.pause();
   }
 
-  let server = spawnServer();
-  attachServerEvents();
-
-  let isShuttingDown = false;
-  let cleanupPromise = null;
-  let restartTimer = null;
-  // Wait for HTTP, durable usage and database shutdown before terminating the
-  // launcher. Repeated signals/menu callbacks share one bounded cleanup.
+  // Only this launcher's child handle proves ownership. The managed wrapper
+  // owns its helpers and DNS restoration; a PID file, port or process name
+  // cannot authorize an unrelated process kill or a hosts-file edit.
   function cleanup() {
     if (cleanupPromise) return cleanupPromise;
-    isShuttingDown = true;
+    shutdown.abort();
+    cancelReadiness?.();
     clearTimeout(restartTimer);
-    cleanupPromise = (async () => {
-      const serverStop = stopOwnedServer(server);
-      try {
-        const { killTray } = require("./src/cli/tray/tray");
-        await killTray();
-      } catch {}
-      const result = await serverStop;
-      // Managed server hooks own helper teardown first; keep legacy cleanup as
-      // a best-effort fallback after the server has drained (or timed out).
-      try { killProxyByPidFile(); } catch {}
-      try { cleanMitmHostsSync(); } catch {}
-      try { killTunnelByPidFile(); } catch {}
-      return result;
-    })();
+    releaseTerminal();
+    const serverStop = server ? stopOwnedServer(server, { managed }) : Promise.resolve({ code: 0 });
+    cleanupPromise = Promise.all([serverStop, trayStartup, closeTray?.()]).then(([result]) => result);
     return cleanupPromise;
   }
-  async function finish(code = 0) {
+
+  async function finish(code = 0, update = null) {
+    if (exiting) return;
+    exiting = true;
     const result = await cleanup();
-    process.exit(code || result.code || 0);
+    if (update && !await update.complete(code === 0 && result.code === 0)) {
+      console.error("Automatic update failed. Check the local update status before restarting manually.");
+      code = 1;
+    }
+    process.exit(code || result.code);
   }
 
-  // Suppress all errors during shutdown (systray lib throws JSON parse errors)
-  process.on("uncaughtException", (err) => {
-    if (isShuttingDown) return;
-    console.error("Error:", err.message);
-  });
+  // A replacement launcher belongs to the updater until its own managed
+  // listener is ready. Don't orphan a booting server if that handoff fails.
+  const lostParent = () => { void finish(1); };
+  if (managed && process.connected) process.once("disconnect", lostParent);
 
-  // Handle all exit scenarios
-  process.on("SIGINT", () => {
-    if (isShuttingDown) return;
-    console.log("\nExiting...");
-    void finish();
-  });
-  process.on("SIGTERM", () => {
-    if (isShuttingDown) return;
-    void finish();
-  });
-  process.on("SIGHUP", () => {
-    if (isShuttingDown) return;
-    void finish();
-  });
+  process.on("SIGINT", () => { void finish(); });
+  process.on("SIGTERM", () => { void finish(); });
+  process.on("SIGHUP", () => { if (!inTray) void finish(); });
+  if (interactive) process.stdin.once("end", () => { if (!inTray) void finish(); });
 
-  // Initialize tray icon (runs alongside TUI)
-  let trayStartup = null;
-  const initTrayIcon = () => {
+  const latestVersionPromise = checkForUpdate(shutdown.signal);
+  function initTrayIcon() {
     if (trayStartup) return trayStartup;
-    trayStartup = new Promise(resolve => {
-      const onError = err => {
-        if (!isShuttingDown) {
+    if (supervised || (!trayMode && process.env.TRAY_MODE === "0")) return Promise.resolve(false);
+    const { signal } = shutdown;
+    trayStartup = (async () => {
+      try {
+        const { ensureTrayRuntime } = require("./hooks/trayRuntime");
+        await ensureTrayRuntime({ silent: true, signal, runtime });
+      } catch {
+        // A bundled tray may still be available if the optional install failed.
+      }
+      if (signal.aborted) return false;
+      return new Promise(resolve => {
+        const cancelled = () => resolve(false);
+        signal.addEventListener("abort", cancelled, { once: true });
+        const settle = ready => {
+          signal.removeEventListener("abort", cancelled);
+          trayAvailable = ready;
+          resolve(ready);
+        };
+        const onError = err => {
+          settle(false);
+          inTray = false;
+          if (signal.aborted) return;
           console.log("\n⚠️  No tray icon — the server keeps running.");
           if (err?.message) console.log(`   ${err.message.split("\n").join("\n   ")}`);
           console.log(`   Dashboard: ${url}\n`);
-        }
-        resolve(false);
-      };
-      try {
-        const { initTray } = require("./src/cli/tray/tray");
-        initTray({
-          port,
-          onQuit: () => {
-            console.log("\n👋 Shutting down from tray...");
-            void finish();
-          },
-          onOpenDashboard: () => openBrowser(url),
-          onReady: () => resolve(true),
-          onError,
-        });
-      } catch (err) { onError(err); }
-    });
+        };
+        try {
+          const { initTray, killTray } = require("./src/cli/tray/tray");
+          closeTray = killTray;
+          initTray({
+            port,
+            onQuit: () => finish(),
+            onOpenDashboard: () => openBrowser(url),
+            onReady: () => settle(true),
+            onError,
+          });
+        } catch (error) { onError(error); }
+      });
+    })();
     return trayStartup;
-  };
-
-  if (headless) {
-    console.log(`Server: http://${displayHost}:${port}`);
-    return;
   }
 
-  // Tray-only mode: no TUI, just tray icon
-  if (trayMode) {
-    // Ignore SIGHUP so macOS terminal close doesn't kill the background tray process
-    process.removeAllListeners("SIGHUP");
-    process.on("SIGHUP", () => {});
-
-    console.log(`\n🚀 ${pkg.name} v${pkg.version}`);
+  async function showInterface(address) {
+    if (interfaceStarted) return;
+    interfaceStarted = true;
     console.log(`Server: http://${displayHost}:${port}`);
-
-    waitServerReady(port).then(async () => {
-      if (isShuttingDown) return;
-      if (await initTrayIcon() && !isShuttingDown) {
+    if (host === DEFAULT_HOST || host === "::") {
+      const lanIp = getLanIp();
+      const exposure = lanIp && host === DEFAULT_HOST ? `reachable at http://${lanIp}:${port} ` : "";
+      console.log(`\x1b[33m⚠ Network-exposed: ${exposure}(bound ${host}). Use --host 127.0.0.1 for local-only.\x1b[0m`);
+    }
+    if (supervised) return;
+    if (trayMode) {
+      if (await initTrayIcon() && trayAvailable && !shutdown.signal.aborted) {
+        inTray = true;
         console.log("\n💡 Router is now running in system tray. Close this terminal if you want.");
         console.log("   Right-click tray icon to open dashboard or quit.\n");
       }
-    });
-
-    return;
-  }
-
-  // Wait for server to be ready, then show interface menu loop + tray
-  waitServerReady(port).then(async () => {
-    // Resolve parallel update check (already running); don't block server start on it.
-    const latestVersion = await latestVersionPromise;
-    if (isShuttingDown) return;
-    // Start tray icon alongside TUI
-    initTrayIcon();
-
-    try {
-      while (true) {
-        const choice = await showInterfaceMenu(latestVersion);
-        if (isShuttingDown) return;
-
-        if (choice === "update") {
-          const { clearScreen } = require("./src/cli/utils/display");
-          clearScreen();
-          console.log(`\n⬆  Update v${pkg.version} → v${latestVersion}\n`);
-          console.log(`Run this after exit:\n`);
-          console.log(`   \x1b[33m${INSTALL_CMD_LATEST}\x1b[0m\n`);
-          await finish();
-          return;
-        } else if (choice === "web") {
-          openBrowser(url);
-          // Wait for user to come back
-          const { pause } = require("./src/cli/utils/input");
-          await pause("\nPress Enter to go back to menu...");
-        } else if (choice === "terminal") {
-          // Start Terminal UI - it will return when user selects Back
-          const { startTerminalUI } = require("./src/cli/terminalUI");
-          await startTerminalUI(port);
-          // Loop continues, show menu again
-        } else if (choice === "hide") {
-          if (!(await initTrayIcon())) {
-            console.log("\nHide to Tray is unavailable. The server and terminal menu remain active.");
-            const { pause } = require("./src/cli/utils/input");
-            await pause("\nPress Enter to return to the menu...");
-            continue;
-          }
-          const { clearScreen } = require("./src/cli/utils/display");
-          clearScreen();
-
-          // Autostart is now opt-in via tray menu only (#3628).
-          // Previously hide auto-enabled autostart, which made it impossible to
-          // disable (deleting the .vbs/plist was undone on next hide).
-          // Respect user's explicit choice: do not touch autostart here.
-
-          if (process.platform === "darwin") {
-            // macOS: keep current process alive — spawning a detached child puts
-            // it outside the login session so NSStatusItem silently fails.
-            process.removeAllListeners("SIGHUP");
-            process.on("SIGHUP", () => {});
-
-            console.log(`\n⏳ Switching to tray mode... (icon already visible in menu bar)`);
-            console.log(`🔔 Kitsune Router is running in tray (PID: ${process.pid})`);
-            console.log(`   Server: http://${displayHost}:${port}`);
-            console.log(`\n💡 You can close this terminal. Right-click tray icon to quit.\n`);
-
-            // Tray already init'd at startup — just keep event loop alive.
-            return;
-          }
-
-          // Windows/Linux: spawn detached bgProcess (systray works fine in child)
-          console.log(`\n⏳ Starting background launcher...`);
-
-          // Release the old server/tray before the new launcher can discover
-          // and replace them. Otherwise its startup cleanup races our drain.
-          const stopped = await cleanup();
-          if (stopped.code) { process.exit(stopped.code); return; }
-          const bgProcess = spawn(runtime.command, [...RUNTIME_FLAGS, __filename, "--tray", "--skip-update", "-p", port.toString(), "--host", host], {
-            detached: true,
-            stdio: "ignore",
-            windowsHide: true,
-            env: { ...process.env }
-          });
-          bgProcess.unref();
-
-          console.log(`🔔 Background launcher started (PID: ${bgProcess.pid})`);
-          console.log(`   Server: http://${displayHost}:${port}`);
-          console.log(`\n💡 The background launcher checks tray readiness. Use the dashboard if no icon appears.\n`);
-
-          process.exit(0);
-        } else if (choice === "exit") {
-          console.log("\nExiting...");
-          await finish();
-          return;
-        }
-      }
-    } catch (err) {
-      console.error("Error:", err.message);
-      await finish(1);
-    }
-  });
-
-  function attachServerEvents() {
-    const child = server;
-    child.on("error", (err) => {
-      if (child !== server) return;
-      console.error("Failed to start server:", err.message);
-      if (!isShuttingDown) tryRestart();
-      // A shutdown caller already owns completion; do not exit underneath it.
-    });
-
-    child.on("close", async (code) => {
-      if (child !== server) return;
-      if (isShuttingDown) return;
-      if (code === 0) {
-        await finish(code);
-        return;
-      }
-      tryRestart(code);
-    });
-  }
-
-  function disableMitmInDatabase() {
-    const dataDir = getAppDataDir();
-
-    // 1. Legacy db.json
-    try {
-      const legacyPath = path.join(dataDir, "db.json");
-      if (fs.existsSync(legacyPath)) {
-        const db = JSON.parse(fs.readFileSync(legacyPath, "utf-8"));
-        if (db.settings) db.settings.mitmEnabled = false;
-        fs.writeFileSync(legacyPath, JSON.stringify(db, null, 2));
-      }
-    } catch { /* best effort */ }
-
-    // 2. SQLite data.sqlite (#3755: ensure mitm is disabled in sqlite so server does not loop)
-    try {
-      const sqlitePath = path.join(dataDir, "db", "data.sqlite");
-      if (fs.existsSync(sqlitePath)) {
-        let db = null;
-        try {
-          const BuiltinDatabase = require("bun:sqlite").Database;
-          db = new BuiltinDatabase(sqlitePath);
-        } catch {}
-
-        if (db) {
-          try {
-            const row = db.prepare("SELECT data FROM settings WHERE id = 1").get();
-            if (row && row.data) {
-              const settings = JSON.parse(row.data);
-              settings.mitmEnabled = false;
-              db.prepare("UPDATE settings SET data = ? WHERE id = 1").run(JSON.stringify(settings));
-            }
-          } catch {} finally { db.close(); }
-        }
-      }
-    } catch { /* best effort */ }
-  }
-
-  function tryRestart(code) {
-    if (isShuttingDown || restartTimer) return;
-    const aliveMs = Date.now() - serverStartTime;
-    // Reset counter if last run was stable
-    if (aliveMs >= RESTART_RESET_MS) restartCount = 0;
-
-    if (restartCount >= MAX_RESTARTS) {
-      console.error(`\n⚠️  Server crashed ${MAX_RESTARTS} times. Disabling MITM and restarting...`);
-      if (crashLog.length) {
-        console.error("\n--- Server crash log ---");
-        crashLog.forEach(l => console.error(l));
-        console.error("--- End crash log ---\n");
-      }
-      disableMitmInDatabase();
-      process.env.KITSUNE_ROUTER_DISABLE_MITM = "1";
-      restartCount = 0;
-      server = spawnServer();
-      attachServerEvents();
       return;
     }
-
-    restartCount++;
-    const delay = Math.min(1000 * restartCount, 10000);
-    console.error(`\n⚠️  Server exited (code=${code ?? "unknown"}). Restarting in ${delay / 1000}s... (${restartCount}/${MAX_RESTARTS})`);
-    if (crashLog.length) {
-      console.error("\n--- Server crash log ---");
-      crashLog.forEach(l => console.error(l));
-      console.error("--- End crash log ---\n");
+    // The interface queries tunnel status on first paint, before the user
+    // enters the TUI. Never send its private CLI token to an unrelated default port.
+    require("./src/cli/api/client").configure({ port, host: address });
+    const latestVersion = await latestVersionPromise;
+    if (shutdown.signal.aborted) return;
+    void initTrayIcon();
+    while (!shutdown.signal.aborted) {
+      const choice = await showInterfaceMenu(latestVersion);
+      if (shutdown.signal.aborted) return;
+      if (choice === "update") {
+        const { clearScreen } = require("./src/cli/utils/display");
+        clearScreen();
+        console.log(`\n⬆  Update v${pkg.version} → v${latestVersion}\n`);
+        console.log(`Run this after exit:\n`);
+        console.log(`   \x1b[33m${INSTALL_CMD_LATEST}\x1b[0m\n`);
+        return finish();
+      }
+      if (choice === "exit") return finish();
+      if (choice === "web") {
+        openBrowser(url);
+        const { pause } = require("./src/cli/utils/input");
+        await pause("\nPress Enter to go back to menu...");
+      } else if (choice === "terminal") {
+        const { startTerminalUI } = require("./src/cli/terminalUI");
+        await startTerminalUI(port);
+      } else if (choice === "hide") {
+        const ready = await initTrayIcon();
+        if (shutdown.signal.aborted) return;
+        if (!ready || !trayAvailable) {
+          console.log("\nHide to Tray is unavailable. The server and terminal menu remain active.");
+          const { pause } = require("./src/cli/utils/input");
+          await pause("\nPress Enter to return to the menu...");
+          continue;
+        }
+        const { clearScreen } = require("./src/cli/utils/display");
+        clearScreen();
+        // Hide never opts into autostart. A macOS status item must remain in
+        // the login session; the other platforms need a detached launcher.
+        if (process.platform === "darwin") {
+          inTray = true;
+          releaseTerminal();
+          console.log(`Kitsune Router is running in tray (PID: ${process.pid}). Dashboard: ${url}`);
+          return;
+        }
+        const stopped = await cleanup();
+        if (exiting) return;
+        if (stopped.code) return finish(stopped.code);
+        const background = spawn(runtime.command, [
+          ...RUNTIME_FLAGS, __filename, "--tray", "--skip-update", "-p", String(port), "--host", host,
+        ], { detached: true, stdio: "ignore", windowsHide: true });
+        background.once("error", () => {
+          console.error("Background launcher could not start.");
+          void finish(1);
+        });
+        background.once("spawn", () => {
+          background.unref();
+          console.log(`Background launcher started (PID: ${background.pid}). Dashboard: ${url}`);
+          void finish();
+        });
+        return;
+      }
     }
-
-    restartTimer = setTimeout(() => {
-      restartTimer = null;
-      if (isShuttingDown) return;
-      server = spawnServer();
-      attachServerEvents();
-    }, delay);
   }
 
+  function onCrash(code, signal, stable) {
+    const reason = signal ? `signal=${signal}` : `code=${code}`;
+    const failure = code > 0 && code <= 255 ? code : 1;
+    if (supervised) {
+      console.error(`Server exited (${reason}).`);
+      void finish(failure);
+      return;
+    }
+    if (stable) restartCount = 0;
+    if (restartCount >= MAX_RESTARTS) {
+      if (recoveryMode) {
+        console.error(`Server exited (${reason}). Restart limit reached. Use --log to inspect server output.`);
+        void finish(failure);
+        return;
+      }
+      // One last session-only recovery attempt. A crash is not permission to
+      // rewrite the operator's SQLite settings or legacy JSON backups.
+      recoveryMode = true;
+      console.error(`Server exited (${reason}). Trying once with MITM disabled for this session.`);
+      void launch();
+      return;
+    }
+    const delay = 1000 * ++restartCount;
+    console.error(`Server exited (${reason}). Restarting in ${delay / 1000}s... (${restartCount}/${MAX_RESTARTS})`);
+    restartTimer = setTimeout(launch, delay);
+  }
+
+  async function launch() {
+    if (shutdown.signal.aborted) return;
+    try {
+      const address = await checkListenAddress(host, port);
+      if (shutdown.signal.aborted) return;
+      const logs = foreground || showLog ? "inherit" : "ignore";
+      const child = spawn(runtime.command, [...RUNTIME_FLAGS, serverPath], {
+        cwd: standaloneDir,
+        // Keep the referenced server in its own POSIX process group. A
+        // terminal signal then reaches the launcher once, never the worker
+        // twice; disconnecting private IPC also drains an orphaned wrapper.
+        detached: process.platform !== "win32",
+        stdio: ["ignore", logs, logs, "ipc"],
+        windowsHide: true,
+        env: {
+          ...buildEnvWithRuntime(process.env),
+          ...secretsEnv,
+          PORT: String(port),
+          HOSTNAME: address,
+          TRAY_MODE: trayMode ? "1" : "0",
+          KITSUNE_ROUTER_LAUNCH_ADDRESS: address,
+          ...(recoveryMode ? { KITSUNE_ROUTER_DISABLE_MITM: "1" } : {}),
+        },
+      });
+      server = child;
+      let readyAt = 0;
+      let update;
+      let stopping = false;
+      if (managed) child.on("message", message => {
+        if (server !== child || shutdown.signal.aborted || message?.port !== port) return;
+        if (message.type === "kitsune-router:stopping") {
+          stopping = true;
+          return;
+        }
+        if (message.type !== "kitsune-router:update" || !child.connected) return;
+        const reject = () => {
+          if (child.connected) child.send({ type: "kitsune-router:update-rejected", id: message.id, port }, () => {});
+        };
+        // Source builds and supervised services have an external upgrade owner.
+        if (!readyAt || supervised || stopping || update || standaloneDir !== path.join(__dirname, "app") ||
+            message.packageName !== pkg.name) return reject();
+        try {
+          const { prepareUpdate } = require(path.join(standaloneDir, "src/lib/updater/updater.js"));
+          update = prepareUpdate({
+            child, message, address, port, directory: __dirname, pkg, tray: trayMode || inTray,
+            showLog, recoveryMode, onCancel: () => { update = null; },
+          });
+        } catch { reject(); }
+      });
+      const readiness = new AbortController();
+      cancelReadiness = () => readiness.abort();
+      const exited = (code, signal) => {
+        if (server !== child) return;
+        server = null;
+        cancelReadiness();
+        // An IPC disconnect or closed port is not evidence of a clean drain.
+        // Only this child's successful exit can authorize its prepared update.
+        if (update?.committed && !shutdown.signal.aborted) {
+          void finish(code === 0 && !signal ? 0 : 1, update);
+          return;
+        }
+        update?.cancel();
+        if (shutdown.signal.aborted) return;
+        if (code === 0 || stopping) { void finish(code ?? 1); return; }
+        onCrash(code, signal, readyAt !== 0 && Date.now() - readyAt >= RESTART_RESET_MS);
+      };
+      // "close" can wait indefinitely for an inherited descriptor. "exit"
+      // owns completion; close also covers a failed spawn with no exit event.
+      child.once("exit", exited);
+      child.once("close", exited);
+      child.on("error", error => {
+        if (server !== child || shutdown.signal.aborted) return;
+        console.error(`Server process error (${error.code || "spawn failed"}).`);
+        void finish(1);
+      });
+      const reachable = address === DEFAULT_HOST ? "127.0.0.1" : address === "::" ? "::1" : address;
+      const ready = await waitServerReady(child, { managed, host: reachable, port, signal: readiness.signal });
+      if (server !== child || shutdown.signal.aborted) return;
+      if (!ready) {
+        console.error(`Server did not start listening on ${displayHost}:${port} before the startup deadline.`);
+        return finish(1);
+      }
+      readyAt = Date.now();
+      if (managed && process.connected && typeof process.send === "function") {
+        process.off("disconnect", lostParent);
+        process.send({ type: "kitsune-router:listening", port }, error => { if (error) lostParent(); });
+      }
+      await showInterface(reachable);
+    } catch (error) {
+      if (exiting) return;
+      if (error.code === "EADDRINUSE") {
+        console.error(`Port ${port} is already in use on ${displayHost}. Stop its owner or choose a different --port.`);
+      } else {
+        console.error(`[kitsune-router] Launcher failed: ${error.message}`);
+      }
+      await finish(1);
+    }
+  }
+
+  void launch();
 }
+
+startServer();

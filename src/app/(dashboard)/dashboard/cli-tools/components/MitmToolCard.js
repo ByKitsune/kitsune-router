@@ -20,11 +20,11 @@ export default function MitmToolCard({
   hasCachedPassword,
   needsSudoPassword,
   isWin,
-  apiKeys,
+
   activeProviders,
   hasActiveProviders,
   modelAliases = {},
-  cloudEnabled,
+
   onDnsChange,
 }) {
   const [loading, setLoading] = useState(false);

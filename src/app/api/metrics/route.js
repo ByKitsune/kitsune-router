@@ -90,11 +90,14 @@ export async function GET(request) {
     // `_total` suffix these are rolling 24h gauges, not monotonic counters:
     // retention, window expiry and DB imports can reduce them. Do not rate().
     lines.push(line("kitsunerouter_requests_total", stats.totalRequests || 0, null, "Usage records in the rolling 24h window (legacy gauge name)", "gauge"));
-    lines.push(line("kitsunerouter_prompt_tokens_total", stats.totalPromptTokens || 0, null, "Prompt tokens in the rolling 24h window", "gauge"));
-    lines.push(line("kitsunerouter_completion_tokens_total", stats.totalCompletionTokens || 0, null, "Completion tokens in the rolling 24h window", "gauge"));
-    lines.push(line("kitsunerouter_cached_tokens_total", stats.totalCachedTokens || 0, null, "Cached prompt tokens in the rolling 24h window", "gauge"));
-    if (stats.totalCost !== null) {
-      lines.push(line("kitsunerouter_cost_usd_total", round(stats.totalCost, 6), null, "Reported cost in the rolling 24h window", "gauge"));
+    // A provider can report a total without a split, or just one component.
+    // Omit only unavailable measurements, never publish a fabricated zero.
+    if (Number.isFinite(stats.totalTokens)) lines.push(line("kitsunerouter_tokens_total", stats.totalTokens, null, "Total tokens in the rolling 24h window", "gauge"));
+    if (Number.isFinite(stats.totalPromptTokens)) lines.push(line("kitsunerouter_prompt_tokens_total", stats.totalPromptTokens, null, "Prompt tokens in the rolling 24h window", "gauge"));
+    if (Number.isFinite(stats.totalCompletionTokens)) lines.push(line("kitsunerouter_completion_tokens_total", stats.totalCompletionTokens, null, "Completion tokens in the rolling 24h window", "gauge"));
+    if (Number.isFinite(stats.totalCachedTokens)) lines.push(line("kitsunerouter_cached_tokens_total", stats.totalCachedTokens, null, "Cached prompt tokens in the rolling 24h window", "gauge"));
+    if (Number.isFinite(stats.totalCost)) {
+      lines.push(line("kitsunerouter_cost_usd_total", stats.totalCost, null, "Estimated cost in the rolling 24h window", "gauge"));
     }
 
     // Per-model request counts. The model id is already published in the

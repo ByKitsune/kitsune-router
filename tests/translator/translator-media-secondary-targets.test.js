@@ -23,7 +23,7 @@ describe.each(["claude", "openai"])("%s tool screenshots on secondary destinatio
     const before = structuredClone(body);
     const wire = translateRequest(source, "ollama", "kimi-k2.6", body, false, null, "ollama");
     expect(wire.messages.filter(message => message.role === "tool")).toEqual([
-      { role: "tool", tool_name: "read_image", content: imageOnly ? "" : "Screenshot ready" },
+      { role: "tool", tool_call_id: "capture", tool_name: "read_image", content: imageOnly ? "" : "Screenshot ready" },
     ]);
     expect(wire.messages.filter(message => message.images).flatMap(message => message.images)).toEqual([png]);
     expect(wire.messages.some(message => message.content === "Describe this screenshot.")).toBe(true);
@@ -37,7 +37,7 @@ describe.each(["claude", "openai"])("%s tool screenshots on secondary destinatio
     const wire = translateRequest(source, "commandcode", "moonshotai/Kimi-K2.6", body, false, null, "commandcode");
     const blocks = wire.params.messages.flatMap(message => message.content);
     expect(blocks.filter(block => block.type === "tool-result")).toEqual([
-      { type: "tool-result", toolCallId: "capture", toolName: "", output: { type: "text", value: imageOnly ? "" : "Screenshot ready" } },
+      { type: "tool-result", toolCallId: "capture", toolName: "read_image", output: { type: "text", value: imageOnly ? "" : "Screenshot ready" } },
     ]);
     expect(blocks.filter(block => block.type === "image")).toEqual([
       { type: "image", source: { type: "base64", media_type: "image/png", data: png } },

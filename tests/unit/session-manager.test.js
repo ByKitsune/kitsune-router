@@ -1,8 +1,10 @@
 // A2: locks resolveSessionId priority/stickiness (codex/kiro/antigravity centralization).
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, vi } from "vitest";
+import { MEMORY_CONFIG } from "../../open-sse/config/runtimeConfig.js";
+import { detectFormat } from "../../open-sse/services/provider.js";
 import { resolveContinuationId, resolveSessionId, resolveSessionIdentity, deriveSessionId, clearSessionStore } from "../../open-sse/utils/sessionManager.js";
 
-// Assistant text must reach ASSISTANT_MIN_LEN (80) to use assistant anchor; else first user message.
+// The first visible assistant text provides a bounded conversation anchor.
 const longAssistant = "x".repeat(80);
 const bodyWithAssistant = { messages: [{ role: "assistant", content: longAssistant }] };
 const bodyWithUserOnly = { messages: [{ role: "user", content: "hello from first user message anchor" }] };
@@ -38,7 +40,7 @@ describe("resolveSessionId", () => {
     expect(a).not.toBe(b);
   });
 
-  it("first user message anchor when assistant text below cap", () => {
+  it("uses the connection fallback when assistant text is absent", () => {
     const opts = { body: bodyWithUserOnly, connectionId: "conn1", scope: "codex" };
     expect(resolveSessionId(opts)).toBe(resolveSessionId(opts));
   });
@@ -188,6 +190,92 @@ describe("resolveSessionId", () => {
     const a = resolveSessionId({ body: withAssistant, connectionId: "conn1", scope: "kiro" });
     const b = resolveSessionId({ body: withAssistant, connectionId: "conn1", scope: "kiro" });
     expect(a).not.toBe(b);
+  });
+});
+
+describe("native envelope and subagent isolation", () => {
+  const session = body => resolveSessionId({ body, connectionId: "shared", scope: "antigravity" });
+
+  it("recognizes wrapped sessions through null content and keeps distinct child identities", () => {
+    const wrapped = metadata => ({ contents: null, request: { contents: [], metadata } });
+    expect(session(wrapped({ user_id: "user_u_account_a_session_4444-abcd" }))).toBe("claude:4444-abcd");
+    expect(session(wrapped({ session: "legacy" }))).toBe("legacy");
+    expect(session({ contents: null, request: { conversation: { id: "chat-A" } } })).toBe("chat-A");
+    const leaf = session(wrapped({ session: "root", subagentId: "leaf", parentAgentId: "main" }));
+    expect(leaf).toBe(session({ session_id: "root", metadata: { subagent_id: "leaf", parent_agent_id: "leaf" } }));
+    expect(leaf).not.toBe(session(wrapped({ session: "root", subagentId: "other" })));
+    expect(leaf).not.toBe(session(wrapped({ session: "root", subagentId: "leaf", parentAgentId: "branch" })));
+    expect(leaf).not.toContain("leaf");
+    expect(leaf).not.toBe(session({ session_id: "root" }));
+    expect(session(wrapped({ session: "root", agentId: "leaf" }))).toBe(leaf);
+    expect(session({ session_id: "other", metadata: { agent_id: "leaf" } })).not.toBe(leaf);
+  });
+
+  it("distinguishes cascades, trajectories, parents and custom agent branches", () => {
+    const withLabels = (labels, type) => session({ requestType: type, request: { labels } });
+    const root = withLabels({ root_cascade_id: "root" });
+    const child = withLabels({ root_cascade_id: "root", cascade_id: "child" });
+    expect(root).toBe("antigravity:root");
+    expect(child).toBe("antigravity:child");
+    expect(withLabels({ trajectoryId: "trajectory", rootCascadeId: "root" })).toBe("antigravity:trajectory");
+    expect(withLabels({ cascadeId: "child", parentCascadeId: "root" })).not.toBe(child);
+    expect(withLabels({ cascadeId: "child" }, "custom_agent")).not.toBe(child);
+    expect(withLabels({ cascadeId: "child", parentCascadeId: "one" })).not.toBe(withLabels({ cascadeId: "child", parentCascadeId: "two" }));
+    expect(session({ request: { sessionId: {}, labels: { cascade_id: "valid" } } })).toBe("antigravity:valid");
+    expect(session({ request: { sessionId: 0 } })).toBe("antigravity:0");
+  });
+
+  it("prioritizes a current OpenCode child over a copied parent without leaking the parent across turns", () => {
+    for (const headers of [{ "X-Session-Id": "parent", "X-OpenCode-Session-ID": "child" }, new Headers({ "x-session-id": "parent", "x-opencode-session-id": "child" })]) {
+      expect(resolveSessionId({ headers })).toBe("child");
+      expect(resolveSessionId({ headers, body: { metadata: { user_id: "user_session_abcd" } } })).toBe("claude:abcd");
+    }
+    expect(resolveSessionId({ headers: { "X-HTTP-Session-ID": "hub" } })).toBe("hub");
+  });
+
+  it("rejects header-unsafe and oversized metadata without discarding a valid lower-priority session", () => {
+    expect(session({ metadata: { user_id: `user_session_${"a".repeat(257)}` }, session_id: "valid" })).toBe("valid");
+    expect(session({ prompt_cache_key: "unsafe\rsuffix", session_id: "valid" })).toBe("valid");
+    expect(session({ prompt_cache_key: "not-a-byte-界", sessionId: "valid" })).toBe("valid");
+  });
+
+  it("stops at a visible assistant anchor without copying or reading later multimedia", () => {
+    const trap = Object.defineProperty({}, "text", { get() { throw Error("examined unneeded media"); } });
+    const turn = { role: "MODEL", parts: [{ thought: true, text: "private".repeat(20) }, null, { text: longAssistant }, trap] };
+    const wrapped = session({ contents: null, request: { contents: [turn] } });
+    expect(wrapped).toBe(session(bodyWithAssistant));
+    expect(wrapped).not.toBe(session({ contents: [{ role: "model", parts: [{ text: "y".repeat(55) }] }] }));
+    expect(session({ input: [{ role: "assistant", content: [{ type: "reasoning", text: longAssistant }, { output: { private: longAssistant } }] }] }))
+      .toBe(session({}));
+  });
+
+  it("expires every generated identity on read, even before the cleanup tick", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const continuation = () => resolveContinuationId({ sessionId: "thread", connectionId: "shared", scope: "kiro" });
+      const ids = () => [session({}), session(bodyWithAssistant), continuation()];
+      const before = ids();
+      vi.setSystemTime(Date.now() + MEMORY_CONFIG.sessionTtlMs - 1);
+      expect(ids()).toEqual(before);
+      vi.setSystemTime(Date.now() + MEMORY_CONFIG.sessionTtlMs);
+      ids().forEach((id, index) => expect(id).not.toBe(before[index]));
+      expect(session({ session_id: "client" })).toBe("client");
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("does not share account-only fallbacks or delimiter-colliding continuation tuples", () => {
+    expect(resolveSessionId({ connectionId: "shared", scope: "codex" })).not.toBe(session({}));
+    expect(resolveContinuationId({ sessionId: "a:b", connectionId: "c" }))
+      .not.toBe(resolveContinuationId({ sessionId: "b", connectionId: "c:a" }));
+  });
+
+  it("detects system-less Claude blocks and nullable Responses fields without stealing explicit Chat messages", () => {
+    for (const type of ["tool_use", "tool_result", "thinking", "redacted_thinking"]) {
+      expect(detectFormat({ messages: [{ role: "user", content: "hello" }, { role: "assistant", content: [null, { type }] }] })).toBe("claude");
+    }
+    expect(detectFormat({ messages: null, input: "" })).toBe("openai-responses");
+    expect(detectFormat({ messages: [], input: "ignored", system: null })).toBe("openai");
+    expect(detectFormat({ model: "openai/custom", messages: [{ role: "user", content: [{ type: "tool_result" }] }] })).toBe("openai");
   });
 });
 

@@ -26,7 +26,7 @@ vi.mock("@/lib/localDb", () => ({
 }));
 
 vi.mock("@/lib/db/index.js", () => ({
-  getProviderConnections: async () => [{ provider: "gemini", isActive: true }],
+  getProviderConnections: async () => [{ provider: "gemini", isActive: true, authType: "apikey", apiKey: "fixture-only-key" }],
   getCustomModels: async () => [],
 }));
 vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledModels: async () => ({}) }));
@@ -122,13 +122,24 @@ describe("Gemini native v1beta endpoint", () => {
     }
     expect(models.find(model => model.name === "models/gemini-3.8-flash")).toMatchObject({
       displayName: expect.any(String), description: expect.any(String),
-      supportedGenerationMethods: ["generateContent", "streamGenerateContent"], inputTokenLimit: 1048576, outputTokenLimit: 65536,
+      supportedGenerationMethods: ["generateContent", "streamGenerateContent", "countTokens"], inputTokenLimit: 1048576, outputTokenLimit: 65536,
     });
     expect(models.find(model => model.name === "models/gemini-4-neon")).not.toHaveProperty("inputTokenLimit");
   });
 
-  it("returns a canonical 404 for an unknown model or a non-generation selector", async () => {
-    for (const id of ["missing-fixture", "gemini/gemini-embedding-2"]) {
+  it("exposes native embedding methods, never generation, in the list and both lookup forms", async () => {
+    const { models } = await (await GET()).json();
+    for (const id of ["gemini/gemini-embedding-2", "gemini-embedding-2", "gemini-embedding-001"]) {
+      const detail = await getModel(new Request(`https://router.test/v1beta/models/${id}`), { params: { path: id.split("/") } });
+      const row = await detail.json();
+      expect(detail.status).toBe(200);
+      expect(row).toEqual(models.find(model => model.name === `models/${id}`));
+      expect(row.supportedGenerationMethods).toEqual(["countTokens", "embedContent", "batchEmbedContents"]);
+    }
+  });
+
+  it("returns a canonical 404 for an unknown model or an unrelated provider's embedding selector", async () => {
+    for (const id of ["missing-fixture", "openai/text-embedding-3-small"]) {
       const detail = await getModel(new Request(`https://router.test/v1beta/models/${id}`), { params: { path: id.split("/") } });
       expect(detail.status).toBe(404);
       expect(await detail.json()).toEqual({ error: { code: 404, message: "Model not found", status: "NOT_FOUND" } });

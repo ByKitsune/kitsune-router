@@ -5,11 +5,9 @@ import { useSearchParams, useRouter } from "next/navigation";
 import { FREE_PROVIDERS, AI_PROVIDERS } from "@/shared/constants/providers";
 import { addNullableCost, mergeCostCoverage } from "@/shared/utils/cost.js";
 
-// Keep providers without serviceKinds (default LLM) or with "llm" in serviceKinds
 function isLLMProvider(id) {
   const p = AI_PROVIDERS[id];
-  if (!p?.serviceKinds) return true;
-  return p.serviceKinds.includes("llm");
+  return !p?.hidden && !p?.hiddenKinds?.includes("llm") && (!p?.serviceKinds || p.serviceKinds.includes("llm"));
 }
 import Badge from "./Badge";
 import Card from "./Card";
@@ -49,6 +47,34 @@ function TimeAgo({ timestamp }) {
   return <>{timeAgo(timestamp)}</>;
 }
 
+const hasCount = n => Number.isSafeInteger(n) && n >= 0;
+const exactCount = n => hasCount(n) ? fmt(n) : "Not specified";
+const compactCount = n => hasCount(n) ? fmtCompact(n) : "—";
+
+function RequestTokens({ request }) {
+  const { promptTokens, completionTokens, cachedTokens, totalTokens } = request;
+  const incomplete = !hasCount(promptTokens) || !hasCount(completionTokens);
+  const rate = hasCount(cachedTokens) && cachedTokens > 0 && hasCount(promptTokens) && promptTokens > 0
+    ? `${Math.min(100, Math.round(100 * cachedTokens / promptTokens))}%` : "—";
+  return (
+    <Tooltip position="left" text={
+      <>
+        <span>Input tokens</span>: {exactCount(promptTokens)} · <span>Cached tokens</span>: {exactCount(cachedTokens)}
+        {" · "}<span>Output tokens</span>: {exactCount(completionTokens)}
+        {hasCount(totalTokens) && <> · <span>Total tokens</span>: {fmt(totalTokens)}</>}
+        {Number.isFinite(request.reportedCost) && <> · <span>Provider-reported cost</span>: {request.reportedCost}</>}
+      </>
+    }>
+      <span className="flex shrink-0 flex-col items-end gap-1 text-[11px] tabular-nums">
+        {incomplete && hasCount(totalTokens) && <span><span>Total tokens</span>: {fmtCompact(totalTokens)}</span>}
+        <span className="text-primary">{compactCount(promptTokens)} ↑</span>
+        <span className="text-info"><span>Cached</span>: {compactCount(cachedTokens)} · {rate}</span>
+        <span className="text-text-muted">{compactCount(completionTokens)} ↓</span>
+      </span>
+    </Tooltip>
+  );
+}
+
 function RecentRequests({ requests = [], connected = false }) {
   return (
     <Card className="flex min-w-0 flex-col overflow-hidden" padding="none">
@@ -74,10 +100,12 @@ function RecentRequests({ requests = [], connected = false }) {
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-xs font-semibold text-text-main" title={r.model}>{r.model}</p>
                   <p className="mt-1 truncate text-[11px] text-text-subtle">{r.provider || "Gateway"} · <TimeAgo timestamp={r.timestamp} /></p>
+                  {r.keyId && <p className="mt-1 truncate text-[11px] text-text-muted" title={r.keyId}>
+                    <span>API key</span>: <span data-i18n-skip="true">{r.keyName || r.keyId}</span>
+                  </p>}
+                  {r.estimated && <p className="mt-1 text-[11px] text-text-muted">Estimated tokens</p>}
                 </div>
-                <Tooltip text={`${fmt(r.promptTokens)} in / ${fmt(r.completionTokens)} out`} position="left">
-                  <span className="flex shrink-0 flex-col items-end gap-1 text-[11px] tabular-nums"><span className="text-primary">{fmtCompact(r.promptTokens)} ↑</span><span className="text-text-muted">{fmtCompact(r.completionTokens)} ↓</span></span>
-                </Tooltip>
+                <RequestTokens request={r} />
               </div>
             );
           })}
@@ -90,7 +118,7 @@ function RecentRequests({ requests = [], connected = false }) {
 function compareUsageData(a, b, sortBy, sortOrder) {
   let valA = a[sortBy];
   let valB = b[sortBy];
-  if (sortBy === "cost" || sortBy.endsWith("Cost")) {
+  if (sortBy === "cost" || sortBy.endsWith("Cost") || sortBy.endsWith("Tokens")) {
     if (valA === null && valB !== null) return 1;
     if (valB === null && valA !== null) return -1;
   }
@@ -108,9 +136,8 @@ function compareUsageData(a, b, sortBy, sortOrder) {
 function sortData(dataMap, pendingMap = {}, sortBy, sortOrder) {
   return Object.entries(dataMap || {})
     .map(([key, data]) => {
-      const totalTokens = (data.promptTokens || 0) + (data.completionTokens || 0);
+      const totalTokens = data.totalTokens !== undefined ? data.totalTokens : addNullableCost(data.promptTokens, data.completionTokens);
       const totalCost = data.totalCost !== undefined ? data.totalCost : data.cost === undefined ? null : data.cost;
-      const cachedTokens = data.cachedTokens || 0;
       // Preserve every recorded component, including null and zero. Legacy
       // totals cannot recover input/output/cache-write/reasoning/media rates.
       // Only the isolated cache-read component has a measured unused zero.
@@ -163,10 +190,10 @@ function groupDataByKey(data, keyField, sortBy, sortOrder) {
     const s = group.summary;
     mergeCostCoverage(s, item);
     s.requests += item.requests || 0;
-    s.promptTokens += item.promptTokens || 0;
-    s.completionTokens += item.completionTokens || 0;
-    s.cachedTokens += item.cachedTokens || 0;
-    s.totalTokens += item.totalTokens || 0;
+    s.promptTokens = addNullableCost(s.promptTokens, item.promptTokens);
+    s.completionTokens = addNullableCost(s.completionTokens, item.completionTokens);
+    s.cachedTokens = addNullableCost(s.cachedTokens, item.cachedTokens);
+    s.totalTokens = addNullableCost(s.totalTokens, item.totalTokens);
     s.cost = addNullableCost(s.cost, item.totalCost);
     s.totalCost = s.cost;
     s.inputCost = addNullableCost(s.inputCost, item.inputCost);
@@ -254,7 +281,7 @@ const USAGE_REFRESH_DELAY_MS = 400;
 const USAGE_FETCH_TIMEOUT_MS = 15000;
 const STREAM_BREAKDOWN_FIELDS = new Set(["byProvider", "byModel", "byAccount", "byApiKey", "byEndpoint"]);
 const STREAM_COMMITTED_FIELDS = [
-  "totalRequests", "totalPromptTokens", "totalCompletionTokens", "totalCachedTokens", "totalCost",
+  "totalRequests", "totalPromptTokens", "totalCompletionTokens", "totalCachedTokens", "totalTokens", "totalCost",
   "inputCost", "cachedCost", "outputCost", "costCoverage", "latency", ...STREAM_BREAKDOWN_FIELDS,
 ];
 const STREAM_VOLATILE_FIELDS = new Set(["pending", "activeRequests", "recentRequests", "errorProvider", "last10Minutes"]);
@@ -325,7 +352,7 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
   const [viewMode, setViewMode] = useState("costs");
   const sortBy = resolveUsageSort(searchParams.get("sortBy"), tableView, viewMode);
   const sortOrder = searchParams.get("sortOrder") === "desc" ? "desc" : "asc";
-  const [providers, setProviders] = useState([]);
+  const [connections, setConnections] = useState([]);
   const [periodLocal, setPeriodLocal] = useState("today");
   const refreshRef = useRef(null);
   const period = periodProp ?? periodLocal;
@@ -335,37 +362,40 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
   // Only model and account breakdowns display pending highlights.
   const pending = tableView === "model" || tableView === "account" ? live?.pending ?? stats?.pending : null;
 
-  // Fetch connected providers once, deduplicate by provider type
-  // Always include noAuth free providers (e.g. opencode) regardless of connections
+  // Only retain the public display fields needed by the routing map.
   useEffect(() => {
-    Promise.all([
-      fetch("/api/providers").then((r) => r.ok ? r.json() : null),
-      fetch("/api/provider-nodes").then((r) => r.ok ? r.json() : null),
-    ])
-      .then(([d, nodesData]) => {
-        // Build node name lookup for custom providers
-        const nodeNameMap = {};
-        for (const node of (nodesData?.nodes || [])) {
-          nodeNameMap[node.id] = node.name;
+    const controller = new AbortController();
+    const load = async path => {
+      const response = await fetch(path, { signal: controller.signal });
+      return response.ok ? response.json() : null;
+    };
+    Promise.allSettled([load("/api/providers"), load("/api/provider-nodes")])
+      .then(([data, nodesData]) => {
+        if (controller.signal.aborted) return;
+        const nodes = new Map((nodesData.value?.nodes || []).map(node => [node.id, node]));
+        const unique = new Map();
+        for (const c of data.value?.connections || []) {
+          if (c.isActive === false || unique.has(c.provider) || !isLLMProvider(c.provider)) continue;
+          const node = nodes.get(c.provider);
+          unique.set(c.provider, {
+            provider: c.provider, name: c.name, nodeName: node?.name,
+            apiType: node?.apiType ?? c.providerSpecificData?.apiType,
+          });
         }
-        const seen = new Set();
-        const unique = (d?.connections || []).filter((c) => {
-          if (c.isActive === false) return false;
-          if (!isLLMProvider(c.provider)) return false;
-          if (seen.has(c.provider)) return false;
-          seen.add(c.provider);
-          return true;
-        }).map((c) => ({
-          ...c,
-          nodeName: nodeNameMap[c.provider] || null,
-        }));
-        const noAuthProviders = Object.values(FREE_PROVIDERS)
-          .filter((p) => p.noAuth && !seen.has(p.id) && isLLMProvider(p.id))
-          .map((p) => ({ provider: p.id, name: p.name }));
-        setProviders([...unique, ...noAuthProviders]);
-      })
-      .catch(() => {});
+        setConnections([...unique.values()]);
+      });
+    return () => controller.abort();
   }, []);
+
+  // Merely being in the free catalog doesn't mean the provider is connected.
+  // Use the displayed snapshot, not the all-time activity stream.
+  const providers = useMemo(() => {
+    const extras = Object.values(FREE_PROVIDERS).filter(p =>
+      p.noAuth && isLLMProvider(p.id) && stats?.byProvider?.[p.id]?.requests > 0 &&
+      !connections.some(c => c.provider === p.id)
+    );
+    return extras.length ? [...connections, ...extras.map(p => ({ provider: p.id, name: p.name }))] : connections;
+  }, [connections, stats?.byProvider]);
 
   // Both endpoints always use the selected period. Keep the last successful
   // snapshots (and their period labels) if a refresh fails or a period changes.

@@ -262,7 +262,8 @@ describe("handleVideoProxyCore", () => {
     expect(result.success).toBe(false);
     expect(result.error).not.toContain("sk-secret-token-value-123456");
     expect(result.error).not.toContain("tok-SECRETSECRET");
-    expect(result.error).toContain("[redacted]");
+    expect(await result.response.text()).not.toMatch(/denied for|sk-secret|tok-SECRET/);
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
   });
 
   it("maps client aborts to 408 without retrying", async () => {

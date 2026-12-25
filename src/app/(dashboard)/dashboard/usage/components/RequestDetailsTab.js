@@ -1,572 +1,408 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import Card from "@/shared/components/Card";
 import Button from "@/shared/components/Button";
 import Drawer from "@/shared/components/Drawer";
 import Pagination from "@/shared/components/Pagination";
-import { cn } from "@/shared/utils/cn";
-import { AI_PROVIDERS, getProviderByAlias } from "@/shared/constants/providers";
 import { formatTokens, formatMilliseconds, hasInvalidTokens } from "./requestDetailUsage";
 
-let providerNameCache = null;
-let providerNodesCache = null;
+const REQUEST_ID = /^[A-Za-z0-9._:-]{1,128}$/;
+const EMPTY_FILTERS = { provider: "", model: "", requestId: "", startDate: "", endDate: "", nonZero: false };
+const fieldStyle = "h-11 w-full min-w-0 rounded-lg border border-border-subtle bg-surface px-3 text-sm text-text-main focus-visible:outline-2 focus-visible:outline-primary";
+const text = value => typeof value === "string" && value ? value : null;
+const measured = value => Number.isFinite(value) && value >= 0;
 
-async function fetchProviderNames() {
-  if (providerNameCache && providerNodesCache) {
-    return { providerNameCache, providerNodesCache };
-  }
-
-  const nodesRes = await fetch("/api/provider-nodes");
-  const nodesData = await nodesRes.json();
-  const nodes = nodesData.nodes || [];
-  providerNodesCache = {};
-
-  for (const node of nodes) {
-    providerNodesCache[node.id] = node.name;
-  }
-
-  providerNameCache = {
-    ...AI_PROVIDERS,
-    ...providerNodesCache
+// Even if an older gateway returns bodies, never retain them in the table,
+// drawer state or button handlers. Render only known diagnostic metadata.
+export function requestDetailMetadata(record) {
+  const { latency, tokens, pxpipe } = record;
+  const timestamp = text(record.timestamp) && new Date(record.timestamp);
+  return {
+    id: text(record.id),
+    timestamp: timestamp && Number.isFinite(timestamp.getTime()) ? timestamp.toLocaleString() : "—",
+    provider: text(record.provider), model: text(record.model), status: text(record.status),
+    requestId: text(record.requestId) && REQUEST_ID.test(record.requestId) ? record.requestId : null,
+    upstreamRequestId: text(record.upstreamRequestId) && REQUEST_ID.test(record.upstreamRequestId) ? record.upstreamRequestId : null,
+    httpStatus: Number.isInteger(record.httpStatus) && record.httpStatus >= 100 && record.httpStatus <= 599 ? record.httpStatus : null,
+    attempt: Number.isSafeInteger(record.attempt) && record.attempt > 0 ? record.attempt : null,
+    comboPath: Array.isArray(record.comboPath) && record.comboPath.every(text) ? record.comboPath.join(" → ") : null,
+    tokens: {
+      input: formatTokens(tokens, "input"), cached: formatTokens(tokens, "cached"),
+      creation: formatTokens(tokens, "creation"), output: formatTokens(tokens, "output"),
+      total: formatTokens(tokens, "total"), partial: tokens?.token_counts_partial === true,
+      estimated: tokens?.estimated === true, invalid: hasInvalidTokens(tokens),
+    },
+    latency: {
+      ttft: formatMilliseconds(latency?.ttft), total: formatMilliseconds(latency?.total),
+      prepare: measured(latency?.requestPrepareMs) ? formatMilliseconds(latency.requestPrepareMs) : null,
+      headers: measured(latency?.upstreamHeadersMs) ? formatMilliseconds(latency.upstreamHeadersMs) : null,
+    },
+    pxpipe: typeof pxpipe?.applied === "boolean" ? {
+      applied: pxpipe.applied,
+      before: measured(pxpipe.tokensBeforeEst) ? pxpipe.tokensBeforeEst.toLocaleString() : "—",
+      after: measured(pxpipe.tokensAfterEst) ? pxpipe.tokensAfterEst.toLocaleString() : "—",
+      saved: measured(pxpipe.savedPct) ? `${pxpipe.savedPct}%` : "—",
+      images: measured(pxpipe.imageCount) ? pxpipe.imageCount : "—",
+      duration: formatMilliseconds(pxpipe.durationMs),
+      reason: text(pxpipe.reason) && /^[a-z_]{1,60}$/.test(pxpipe.reason) ? pxpipe.reason : null,
+    } : null,
   };
-
-  return { providerNameCache, providerNodesCache };
-}
-
-function getProviderName(providerId, cache) {
-  if (!providerId) return providerId;
-  if (!cache) return providerId;
-
-  const cached = cache[providerId];
-
-  if (typeof cached === 'string') {
-    return cached;
-  }
-
-  if (cached?.name) {
-    return cached.name;
-  }
-
-  const providerConfig = getProviderByAlias(providerId) || AI_PROVIDERS[providerId];
-  return providerConfig?.name || providerId;
-}
-
-function CollapsibleSection({ title, children, defaultOpen = false, icon = null }) {
-  const [isOpen, setIsOpen] = useState(defaultOpen);
-  
-  return (
-    <div className="overflow-hidden rounded-xl border border-border-subtle">
-      <button 
-        type="button"
-        onClick={() => setIsOpen(!isOpen)}
-        aria-expanded={isOpen}
-        className="flex min-h-12 w-full items-center justify-between gap-3 bg-surface-2/40 px-4 py-3 transition-colors hover:bg-surface-2"
-      >
-        <div className="flex items-center gap-2">
-          {icon && <span className="material-symbols-outlined text-[18px] text-text-muted">{icon}</span>}
-          <span className="font-semibold text-sm text-text-main">{title}</span>
-        </div>
-        <span className={cn(
-          "material-symbols-outlined text-[20px] text-text-muted transition-transform duration-200",
-          isOpen ? "rotate-90" : ""
-        )}>
-          chevron_right
-        </span>
-      </button>
-      
-      {isOpen && (
-        <div className="min-w-0 overflow-x-auto border-t border-border-subtle p-4">
-          {children}
-        </div>
-      )}
-    </div>
-  );
 }
 
 function UsageQuality({ tokens }) {
-  const invalid = hasInvalidTokens(tokens);
-  if (tokens?.estimated !== true && !invalid) return null;
+  if (!tokens.estimated && !tokens.invalid && !tokens.partial) return null;
   return (
     <div className="mt-1.5 flex flex-wrap gap-1.5 font-sans text-[10px] font-medium">
-      {tokens?.estimated === true && (
+      {tokens.partial && (
+        <span className="rounded-md bg-surface-2 px-1.5 py-1 text-text-muted" title="The provider did not report the full input and output split.">
+          Partial usage{tokens.total !== "—" && <> · <code>{tokens.total}</code> total</>}
+        </span>
+      )}
+      {tokens.estimated && (
         <span className="rounded-md bg-surface-2 px-1.5 py-1 text-text-muted" title="Token counts were estimated locally, not measured by the provider.">Estimated tokens</span>
       )}
-      {invalid && (
+      {tokens.invalid && (
         <span className="rounded-md bg-amber-500/10 px-1.5 py-1 text-amber-800 dark:text-amber-300" title="Some recorded usage counters are invalid or inconsistent.">Invalid usage</span>
       )}
     </div>
   );
 }
 
-function RequestDetailResponseContent({ response }) {
-  let content = response?.content;
-  if (response?.redacted === true) content = "Content redacted";
-  else if (content == null) content = "[No content]";
-  else if (typeof content === "object") {
-    try { content = JSON.stringify(content, null, 2) ?? "[No content]"; }
-    catch { content = "[Unable to display content]"; }
-  } else content = String(content);
+function Status({ status }) {
+  const color = status === "success" ? "text-green-700 dark:text-green-300"
+    : status === "error" || status === "failed" ? "text-red-700 dark:text-red-300" : "text-text-muted";
+  return <span className={`font-medium ${color}`}>{status || "—"}</span>;
+}
 
+export function RequestDetailPanel({ detail, providerName }) {
+  const { latency, tokens, pxpipe } = detail;
   return (
-    <pre className="max-h-[300px] max-w-full overflow-auto rounded-lg border border-black/5 bg-black/5 p-3 font-mono text-xs text-text-main dark:border-white/5 dark:bg-white/5 sm:p-4">
-      {content}
-    </pre>
+    <div className="usage-request-detail space-y-4">
+      {(detail.requestId || detail.attempt || detail.comboPath || detail.upstreamRequestId || detail.httpStatus) && (
+        <div className="space-y-2 text-sm [overflow-wrap:anywhere]">
+          {detail.requestId && <div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs text-text-muted">Request ID</span>
+              <Link prefetch={false} href={`/dashboard/console-log?requestId=${encodeURIComponent(detail.requestId)}`}
+                className="inline-flex items-center gap-1 text-xs font-semibold text-primary underline underline-offset-4">
+                View in console <span aria-hidden="true" className="material-symbols-outlined text-[16px]">terminal</span>
+              </Link>
+            </div>
+            <code>{detail.requestId}</code>
+          </div>}
+          {detail.upstreamRequestId && <div><span className="text-text-muted">Upstream request ID:</span> <code>{detail.upstreamRequestId}</code></div>}
+          {detail.httpStatus && <div><span className="text-text-muted">HTTP status:</span> <code>{detail.httpStatus}</code></div>}
+          {detail.attempt && <div><span className="text-text-muted">Attempt:</span> <code>{detail.attempt}</code></div>}
+          {detail.comboPath && <div><span className="text-text-muted">Combo path:</span> <code>{detail.comboPath}</code></div>}
+        </div>
+      )}
+      <div className="usage-detail-summary grid min-w-0 grid-cols-1 overflow-hidden rounded-xl border border-border-subtle text-sm sm:grid-cols-2">
+        <div><span className="text-text-muted">ID:</span> <code>{detail.id || "—"}</code></div>
+        <div><span className="text-text-muted">Timestamp:</span> <span>{detail.timestamp}</span></div>
+        <div><span className="text-text-muted">Provider:</span> <span data-i18n-skip>{providerName || detail.provider || "—"}</span></div>
+        <div><span className="text-text-muted">Model:</span> <code>{detail.model || "—"}</code><UsageQuality tokens={tokens} /></div>
+        <div><span className="text-text-muted">Status:</span> <Status status={detail.status} /></div>
+        <div>
+          <span className="text-text-muted">Latency:</span>{" "}
+          <span className="font-mono">TTFT {latency.ttft} / Total {latency.total}</span>
+          {latency.prepare && <div className="mt-1 text-xs"><span className="text-text-muted">Request preparation:</span> <code>{latency.prepare}</code></div>}
+          {latency.headers && <div className="mt-1 text-xs"><span className="text-text-muted">Upstream headers:</span> <code>{latency.headers}</code></div>}
+        </div>
+        <div><span className="text-text-muted">Input Tokens:</span> <code>{tokens.input}</code></div>
+        <div><span className="text-text-muted">Cached Tokens:</span> <code>{tokens.cached}</code></div>
+        <div><span className="text-text-muted">Cache Creation:</span> <code>{tokens.creation}</code></div>
+        <div><span className="text-text-muted">Output Tokens:</span> <code>{tokens.output}</code></div>
+        {tokens.total !== "—" && !tokens.partial && <div><span className="text-text-muted">Total Tokens:</span> <code>{tokens.total}</code></div>}
+      </div>
+      {pxpipe && (
+        <div className="rounded-lg border border-border-subtle p-4">
+          <div className="mb-2 flex items-center gap-2">
+            <span className="material-symbols-outlined text-[18px] text-text-muted" aria-hidden="true">image</span>
+            <span className="text-sm font-semibold">PXPIPE</span>
+            <span className={`rounded px-2 py-0.5 text-xs ${pxpipe.applied ? "bg-green-500/15 text-green-700 dark:text-green-300" : "bg-amber-500/15 text-amber-800 dark:text-amber-300"}`}>
+              {pxpipe.applied ? "Activated" : "Skipped"}
+            </span>
+          </div>
+          {pxpipe.applied ? (
+            <div className="grid grid-cols-2 gap-2 text-sm sm:grid-cols-4">
+              <div><span className="block text-xs text-text-muted">Original (est.)</span><code>{pxpipe.before} tokens</code></div>
+              <div><span className="block text-xs text-text-muted">Compressed (est.)</span><code>{pxpipe.after} tokens</code></div>
+              <div><span className="block text-xs text-text-muted">Saved</span><code>{pxpipe.saved}</code></div>
+              <div><span className="block text-xs text-text-muted">Images</span><code>{pxpipe.images} ({pxpipe.duration})</code></div>
+            </div>
+          ) : pxpipe.reason && <p className="text-sm text-text-muted">Reason: <code>{pxpipe.reason}</code></p>}
+        </div>
+      )}
+      <p className="flex items-center gap-2 text-xs text-text-muted">
+        <span aria-hidden="true" className="material-symbols-outlined text-[16px]">lock</span><span>Content redacted</span>
+      </p>
+    </div>
   );
 }
 
+async function readJson(url, signal) {
+  const response = await fetch(url, { signal, cache: "no-store" });
+  if (!response.ok) throw new Error();
+  return response.json();
+}
+
+function useHistoryContext(refresh) {
+  const [providers, setProviders] = useState(new Map());
+  const [observability, setObservability] = useState(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    // The distinct-provider endpoint already resolves custom node names.
+    readJson("/api/usage/providers", signal).then(data => {
+      if (!signal.aborted) setProviders(new Map(data.providers.map(({ id, name }) => [id, name])));
+    }).catch(() => { if (!signal.aborted) setProviders(null); });
+    readJson("/api/settings", signal).then(data => {
+      if (signal.aborted) return;
+      const enabled = data.observabilityEnabled ?? (data.enableRequestLogsDefined ? data.enableRequestLogs : data.enableObservability);
+      const source = ["OBSERVABILITY_ENABLED", "ENABLE_REQUEST_LOGS"].includes(data.observabilitySource) ? data.observabilitySource : null;
+      setObservability({ enabled, source });
+    }).catch(() => { if (!signal.aborted) setObservability(null); });
+    return () => controller.abort();
+  }, [refresh]);
+  return { providers, observability };
+}
+
+function ModelFilter({ value, provider, onChange }) {
+  const [active, setActive] = useState(false);
+  const [suggestions, setSuggestions] = useState(null);
+  useEffect(() => {
+    if (!active) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const load = async () => {
+      try {
+        const params = new URLSearchParams({ provider, contains: value });
+        const { models } = await readJson(`/api/usage/request-details/models?${params}`, signal);
+        if (!signal.aborted && Array.isArray(models)) setSuggestions({ value, models });
+      } catch { /* Optional suggestions: the exact-match field still works. */ }
+    };
+    const timer = setTimeout(load, value ? 250 : 0);
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [active, provider, value]);
+  return (
+    <div className="flex min-w-0 flex-col gap-1.5">
+      <label htmlFor="model-filter">Model</label>
+      <input type="search" id="model-filter" list="recorded-models" value={value} placeholder="Exact model ID" autoComplete="off" spellCheck={false}
+        onFocus={() => setActive(true)} onBlur={() => setActive(false)}
+        onChange={event => onChange(event.target.value)} className={fieldStyle} />
+      <datalist id="recorded-models">
+        {suggestions?.value === value && suggestions.models.map(id => <option key={id} value={id} />)}
+      </datalist>
+    </div>
+  );
+}
+
+export function requestDetailsUrl(query) {
+  const { filters, page, pageSize } = query;
+  const params = new URLSearchParams({ page, pageSize });
+  for (const key of ["provider", "model", "requestId"]) {
+    if (filters[key]) params.set(key, filters[key]);
+  }
+  if (filters.nonZero) params.set("nonZero", "1");
+  // datetime-local refers to the operator's clock, not the server's timezone.
+  if (filters.startDate) params.set("startDate", new Date(filters.startDate).toISOString());
+  if (filters.endDate) params.set("endDate", new Date(filters.endDate).toISOString());
+  return `/api/usage/request-details?${params}`;
+}
+
 export default function RequestDetailsTab() {
-  const [details, setDetails] = useState([]);
-  const [pagination, setPagination] = useState({
-    page: 1,
-    pageSize: 20,
-    totalItems: 0,
-    totalPages: 0
-  });
-  const [loading, setLoading] = useState(false);
-  const [selectedDetail, setSelectedDetail] = useState(null);
-  const [isDrawerOpen, setIsDrawerOpen] = useState(false);
-  const [providers, setProviders] = useState([]);
-  const [providerNameCache, setProviderNameCache] = useState(null);
-  const [observabilityEnabled, setObservabilityEnabled] = useState(null);
-  const [filters, setFilters] = useState({
-    provider: "",
-    startDate: "",
-    endDate: "",
-    nonZero: false
-  });
+  const linkedId = useSearchParams().get("requestId");
+  const [lastLink, setLastLink] = useState(linkedId);
+  const [query, setQuery] = useState(() => ({
+    filters: { ...EMPTY_FILTERS, requestId: linkedId ?? "" },
+    page: 1, pageSize: 20, refresh: 0,
+  }));
+  const [result, setResult] = useState(null);
+  const [selected, setSelected] = useState(null);
+  const { providers, observability } = useHistoryContext(query.refresh);
+  const { filters, page, pageSize } = query;
+  const filtered = Object.values(filters).some(Boolean);
+  const invalidId = (filters.requestId !== "" || linkedId === "") && !REQUEST_ID.test(filters.requestId);
+  const invalidRange = filters.startDate && filters.endDate && new Date(filters.startDate) > new Date(filters.endDate);
+  const invalid = Boolean(invalidId || invalidRange);
 
-  const fetchProviders = useCallback(async () => {
-    try {
-      const res = await fetch("/api/usage/providers");
-      const data = await res.json();
-      setProviders(data.providers || []);
-
-      const cache = await fetchProviderNames();
-      setProviderNameCache(cache.providerNameCache);
-    } catch (error) {
-      console.error("Failed to fetch providers:", error);
+  // The parent Usage page owns a Suspense boundary and can navigate between
+  // two request URLs without remounting this tab.
+  if (linkedId !== lastLink) {
+    setLastLink(linkedId);
+    if (linkedId !== null || filters.requestId === lastLink) {
+      setQuery({ ...query, page: 1, delay: false, filters: { ...EMPTY_FILTERS, requestId: linkedId ?? "" } });
     }
-  }, []);
+  }
 
-  const fetchObservability = useCallback(async () => {
-    try {
-      const res = await fetch("/api/settings");
-      const data = await res.json();
-      if (typeof data.observabilityEnabled === "boolean") {
-        setObservabilityEnabled(data.observabilityEnabled);
-      } else {
-        const disabled = data.enableRequestLogsDefined
-          ? data.enableRequestLogs !== true
-          : data.enableObservability !== true;
-        setObservabilityEnabled(!disabled);
+  useEffect(() => {
+    if (invalid) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    async function load() {
+      try {
+        const { details, pagination } = await readJson(requestDetailsUrl(query), signal);
+        if (signal.aborted) return;
+        if (!Array.isArray(details) || !Number.isSafeInteger(pagination?.totalItems) || pagination.totalItems < 0) throw new Error();
+        const records = details.map(requestDetailMetadata);
+        // A legacy server ignoring the ID filter cannot provide exact totals.
+        if (query.filters.requestId && records.some(record => record.requestId !== query.filters.requestId)) throw new Error();
+        setResult({ query, details: records, totalItems: pagination.totalItems, beforeTokens: pagination.beforeTokens });
+      } catch {
+        if (!signal.aborted) setResult({ query, failed: true });
       }
-    } catch {
-      setObservabilityEnabled(false);
     }
-  }, []);
+    const timer = query.delay ? setTimeout(load, 250) : null;
+    if (!query.delay) load();
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [query, invalid]);
 
-  const fetchDetails = useCallback(async () => {
-    setLoading(true);
-    try {
-      const params = new URLSearchParams({
-        page: pagination.page.toString(),
-        pageSize: pagination.pageSize.toString()
-      });
-      if (filters.provider) params.append("provider", filters.provider);
-      if (filters.nonZero) params.append("nonZero", "1");
-      if (filters.startDate) params.append("startDate", filters.startDate);
-      if (filters.endDate) params.append("endDate", filters.endDate);
-
-      const res = await fetch(`/api/usage/request-details?${params}`);
-      const data = await res.json();
-
-      setDetails(data.details || []);
-      setPagination(prev => ({ ...prev, ...data.pagination }));
-    } catch (error) {
-      console.error("Failed to fetch request details:", error);
-    } finally {
-      setLoading(false);
+  // Key both rows and totals to the exact request, including manual retries.
+  const current = result?.query === query ? result : null;
+  const loading = !invalid && !current;
+  const selectedDetail = current?.details?.includes(selected) ? selected : null;
+  function changeFilters(patch, delay = false) {
+    setQuery({ ...query, filters: { ...filters, ...patch }, page: 1, delay });
+    if (linkedId !== null && Object.hasOwn(patch, "requestId")) {
+      const url = new URL(window.location.href);
+      url.searchParams.delete("requestId");
+      window.history.replaceState(null, "", url);
     }
-  }, [pagination.page, pagination.pageSize, filters]);
-
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      await Promise.all([fetchProviders(), fetchObservability()]);
-      if (cancelled) return;
-    })();
-    return () => { cancelled = true; };
-  }, [fetchProviders, fetchObservability]);
-
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      await fetchDetails();
-      if (cancelled) return;
-    })();
-    return () => { cancelled = true; };
-  }, [fetchDetails]);
-
-  const handleViewDetail = (detail) => {
-    setSelectedDetail(detail);
-    setIsDrawerOpen(true);
-  };
-
-  const handlePageChange = (newPage) => {
-    setPagination(prev => ({ ...prev, page: newPage }));
-  };
-
-  const handlePageSizeChange = (newPageSize) => {
-    setPagination(prev => ({ ...prev, pageSize: newPageSize, page: 1 }));
-  };
-
-  const handleClearFilters = () => {
-    setFilters({ provider: "", startDate: "", endDate: "", nonZero: false });
-  };
+  }
+  const refresh = () => setQuery({ ...query, delay: false, refresh: query.refresh + 1 });
+  const providerName = id => providers?.get(id) || id || "—";
 
   return (
     <div className="usage-request-workspace flex min-w-0 flex-col gap-5">
       <section className="workspace-toolbar usage-request-filters min-w-0" aria-label="Filter your activity">
-        <div className="mb-4">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-semibold">Filter your activity</h2>
+          <Button variant="ghost" size="sm" onClick={() => changeFilters(EMPTY_FILTERS)} disabled={!filtered && linkedId === null}>Clear Filters</Button>
         </div>
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          <div className="flex min-w-0 flex-col gap-2">
-            <label htmlFor="provider-filter" className="text-sm font-medium text-text-main">Provider</label>
-            <select
-              id="provider-filter"
-              value={filters.provider}
-              onChange={(e) => setFilters({ ...filters, provider: e.target.value })}
-              className={cn(
-                "h-11 px-3 rounded-lg border border-border-subtle bg-surface",
-                "text-sm text-text-main focus:outline-none focus:ring-2 focus:ring-primary/20",
-                "w-full min-w-0 cursor-pointer"
-              )}
-              style={{ colorScheme: 'auto' }}
-            >
+        <div className="grid grid-cols-1 gap-3 text-sm font-medium text-text-main sm:grid-cols-2 xl:grid-cols-3">
+          <label className="flex min-w-0 flex-col gap-1.5" htmlFor="provider-filter">Provider
+            <select id="provider-filter" value={filters.provider} onChange={event => changeFilters({ provider: event.target.value, model: "" })} className={fieldStyle}>
               <option value="">All Providers</option>
-              {providers.map((provider) => (
-                <option key={provider.id} value={provider.id}>
-                  {provider.name}
-                </option>
-              ))}
+              {filters.provider && !providers?.has(filters.provider) && <option data-i18n-skip value={filters.provider}>{filters.provider}</option>}
+              {providers && Array.from(providers, ([id, name]) => <option data-i18n-skip key={id} value={id}>{name}</option>)}
             </select>
-            <label className="flex items-center gap-2 text-sm text-text-main cursor-pointer">
-              <input
-                type="checkbox"
-                checked={filters.nonZero}
-                onChange={(e) => setFilters({ ...filters, nonZero: e.target.checked })}
-                className="h-4 w-4 accent-primary"
-              />
-              Only non-zero usage
-            </label>
-          </div>
-          
-          <div className="flex min-w-0 flex-col gap-2">
-            <label htmlFor="start-date-filter" className="text-sm font-medium text-text-main">Start Date</label>
-            <input
-              id="start-date-filter"
-              type="datetime-local"
-              value={filters.startDate}
-              onChange={(e) => setFilters({ ...filters, startDate: e.target.value })}
-              className={cn(
-                "h-11 px-3 rounded-lg border border-border-subtle bg-surface",
-                "w-full min-w-0 text-sm text-text-main focus:outline-none focus:ring-2 focus:ring-primary/20"
-              )}
-            />
-          </div>
-
-          <div className="flex min-w-0 flex-col gap-2">
-            <label htmlFor="end-date-filter" className="text-sm font-medium text-text-main">End Date</label>
-            <input
-              id="end-date-filter"
-              type="datetime-local"
-              value={filters.endDate}
-              onChange={(e) => setFilters({ ...filters, endDate: e.target.value })}
-              className={cn(
-                "h-11 px-3 rounded-lg border border-border-subtle bg-surface",
-                "w-full min-w-0 text-sm text-text-main focus:outline-none focus:ring-2 focus:ring-primary/20"
-              )}
-            />
-          </div>
-          
-          <div className="flex min-w-0 flex-col gap-2 sm:col-span-2 lg:col-span-1">
-            <span className="hidden text-sm font-medium text-text-main opacity-0 lg:block" aria-hidden="true">Clear</span>
-            <Button 
-              variant="ghost" 
-              onClick={handleClearFilters}
-              disabled={!filters.provider && !filters.startDate && !filters.endDate && !filters.nonZero}
-              className="w-full"
-            >
-              Clear Filters
-            </Button>
-          </div>
+          </label>
+          <ModelFilter key={filters.provider} value={filters.model} provider={filters.provider} onChange={model => changeFilters({ model }, true)} />
+          <label className="flex min-w-0 flex-col gap-1.5" htmlFor="request-id-filter">Request ID
+            <input type="search" id="request-id-filter" value={filters.requestId} placeholder="Exact request ID" autoComplete="off" spellCheck={false}
+              aria-invalid={Boolean(invalidId)} aria-describedby={invalidId ? "request-id-error" : undefined}
+              onChange={event => changeFilters({ requestId: event.target.value }, true)} className={fieldStyle} />
+          </label>
+          <label className="flex min-w-0 flex-col gap-1.5" htmlFor="start-date-filter">Start Date
+            <input id="start-date-filter" type="datetime-local" value={filters.startDate} onChange={event => changeFilters({ startDate: event.target.value })} className={fieldStyle} />
+          </label>
+          <label className="flex min-w-0 flex-col gap-1.5" htmlFor="end-date-filter">End Date
+            <input id="end-date-filter" type="datetime-local" value={filters.endDate} onChange={event => changeFilters({ endDate: event.target.value })}
+              aria-invalid={Boolean(invalidRange)} aria-describedby={invalidRange ? "date-range-error" : undefined} className={fieldStyle} />
+          </label>
+          <label className="flex min-h-11 cursor-pointer items-center gap-2 self-end">
+            <input type="checkbox" checked={filters.nonZero} onChange={event => changeFilters({ nonZero: event.target.checked })} className="size-4 accent-primary" />
+            Only non-zero usage
+          </label>
         </div>
+        {invalidId && <p role="alert" id="request-id-error" className="mt-2 text-sm text-red-700 dark:text-red-300">Enter a valid request ID.</p>}
+        {invalidRange && <p role="alert" id="date-range-error" className="mt-2 text-sm text-red-700 dark:text-red-300">End date must not precede the start date.</p>}
+        {!providers && <p role="status" className="mt-2 text-xs text-text-muted">Provider names are unavailable. Refresh to try again.</p>}
       </section>
 
       <Card padding="none" className="usage-history-panel min-w-0 overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle px-4 py-4 sm:px-5">
-          <h2 className="text-sm font-semibold">Request history</h2>
-          <span className="rounded-full bg-surface-2 px-3 py-1.5 text-xs text-text-muted">{filters.nonZero ? `Showing ${pagination.totalItems.toLocaleString()} non-zero` : `${pagination.totalItems.toLocaleString()} recorded`}</span>
-        </div>
-        <div className="overflow-x-auto overscroll-x-contain" role="region" aria-label="Request history table" tabIndex={0}>
-          <table className="usage-data-table w-full min-w-[880px] text-xs">
-            <thead className="bg-surface-2/60">
-              <tr className="border-b border-black/5 dark:border-white/5">
-                <th className="text-left px-4 py-3 text-[11px] font-medium text-text-muted">Timestamp</th>
-                <th className="text-left px-4 py-3 text-[11px] font-medium text-text-muted">Model</th>
-                <th className="text-left px-4 py-3 text-[11px] font-medium text-text-muted">Provider</th>
-                <th className="text-right px-4 py-3 text-[11px] font-medium text-text-muted">Input Tokens</th>
-                <th className="text-right px-4 py-3 text-[11px] font-medium text-text-muted">Cached</th>
-                <th className="text-right px-4 py-3 text-[11px] font-medium text-text-muted">Cache Creation</th>
-                <th className="text-right px-4 py-3 text-[11px] font-medium text-text-muted">Output Tokens</th>
-                <th className="text-left px-4 py-3 text-[11px] font-medium text-text-muted">Latency</th>
-                <th className="text-center px-4 py-3 text-[11px] font-medium text-text-muted">Action</th>
-              </tr>
-            </thead>
-            <tbody>
-              {loading ? (
-                <tr>
-                  <td colSpan="9" className="p-8 text-center text-text-muted">
-                    <div className="flex items-center justify-center gap-2">
-                      <span className="material-symbols-outlined animate-spin text-[20px]">progress_activity</span>
-                      Loading...
-                    </div>
-                  </td>
-                </tr>
-              ) : details.length === 0 ? (
-                <tr>
-                  <td colSpan="9" className="p-8 text-center text-text-muted">
-                    {observabilityEnabled === false ? (
-                      <div className="flex flex-col items-center gap-2">
-                        <span>Observability is disabled — request details are not recorded.</span>
-                        <span className="text-xs">Enable it in <Link href="/dashboard/profile" className="underline text-primary">Profile → Observability</Link> or set <code className="px-1 py-0.5 rounded bg-black/5 dark:bg-white/5">OBSERVABILITY_ENABLED=true</code></span>
-                      </div>
-                    ) : (
-                      "No request details found"
-                    )}
-                  </td>
-                </tr>
-              ) : (
-                details.map((detail, index) => (
-                  <tr
-                    key={`${detail.id}-${index}`}
-                    className="border-b border-black/5 dark:border-white/5 last:border-b-0 hover:bg-black/[0.02] dark:hover:bg-white/[0.02] transition-colors"
-                  >
-                    <td className="whitespace-nowrap p-4 text-sm text-text-main">
-                      {new Date(detail.timestamp).toLocaleString()}
-                    </td>
-                    <td className="max-w-[260px] p-4 text-sm text-text-main">
-                      <div className="truncate font-mono" data-i18n-skip>{detail.model}</div>
-                      <UsageQuality tokens={detail.tokens} />
-                    </td>
-                    <td className="max-w-[180px] truncate p-4 text-sm text-text-main">
-                       <span className="font-medium">
-                         {getProviderName(detail.provider, providerNameCache)}
-                       </span>
-                     </td>
-                    <td className="p-4 text-sm text-text-main text-right font-mono">
-                      {formatTokens(detail.tokens, "input")}
-                    </td>
-                    <td className="p-4 text-sm text-text-main text-right font-mono">
-                      {formatTokens(detail.tokens, "cached")}
-                    </td>
-                    <td className="p-4 text-sm text-text-main text-right font-mono">
-                      {formatTokens(detail.tokens, "creation")}
-                    </td>
-                    <td className="p-4 text-sm text-text-main text-right font-mono">
-                      {formatTokens(detail.tokens, "output")}
-                    </td>
-                    <td className="p-4 text-sm text-text-muted">
-                      <div className="flex flex-col gap-0.5">
-                        <div>TTFT: <span className="font-mono">{formatMilliseconds(detail.latency?.ttft)}</span></div>
-                        <div>Total: <span className="font-mono">{formatMilliseconds(detail.latency?.total)}</span></div>
-                      </div>
-                    </td>
-                    <td className="p-4 text-center">
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={() => handleViewDetail(detail)}
-                      >
-                        Detail
-                      </Button>
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
-
-        {!loading && details.length > 0 && (
-          <div className="border-t border-black/5 dark:border-white/5">
-            <Pagination
-              currentPage={pagination.page}
-              pageSize={pagination.pageSize}
-              totalItems={pagination.totalItems}
-              onPageChange={handlePageChange}
-              onPageSizeChange={handlePageSizeChange}
-            />
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle px-4 py-3 sm:px-5">
+          <div className="flex flex-wrap items-center gap-3">
+            <h2 className="text-sm font-semibold">Request history</h2>
+            {current?.details && <span className="text-xs tabular-nums text-text-muted">
+              {filters.nonZero ? `Showing ${current.totalItems.toLocaleString()} non-zero` : `${current.totalItems.toLocaleString()} recorded`}
+              {filters.nonZero && Number.isSafeInteger(current.beforeTokens) && <> / {current.beforeTokens.toLocaleString()} recorded</>}
+            </span>}
           </div>
+          <Button variant="outline" size="sm" icon="refresh" onClick={refresh} disabled={loading || invalid}>Refresh</Button>
+        </div>
+        {observability?.enabled === false && (
+          <div role="status" className="space-y-1 border-b border-border-subtle bg-surface-2/50 px-4 py-3 text-sm text-text-muted [overflow-wrap:anywhere] sm:px-5">
+            <p>Observability is disabled — request details are not recorded.</p>
+            {observability.source
+              ? <p>Managed by environment variable <code>{observability.source}</code>.</p>
+              : <Link href="/dashboard/profile#observability" className="text-primary underline">Profile → Observability</Link>}
+          </div>
+        )}
+        {invalid ? null : loading ? (
+          <div role="status" className="flex items-center justify-center gap-2 p-8 text-sm text-text-muted">
+            <span aria-hidden="true" className="material-symbols-outlined animate-spin text-[20px] motion-reduce:animate-none">progress_activity</span>Loading...
+          </div>
+        ) : current.failed ? (
+          <p role="alert" className="p-6 text-center text-sm text-red-700 dark:text-red-300">Could not load request history. Refresh to try again.</p>
+        ) : current.details.length === 0 ? (
+          <div className="space-y-2 p-6 text-center text-sm text-text-muted">
+            <p role="status">{filtered ? "No requests match these filters." : "No request details found"}</p>
+            {page > 1 && <Button size="sm" variant="outline" onClick={() => setQuery({ ...query, page: 1, delay: false })}>First page</Button>}
+          </div>
+        ) : (
+          <>
+            <div className="overflow-x-auto overscroll-x-contain" role="region" aria-label="Request history table" tabIndex={0}>
+              <table className="usage-data-table w-full min-w-[880px] text-xs">
+                <thead className="bg-surface-2/60">
+                  <tr className="border-b border-black/5 text-left text-[11px] text-text-muted dark:border-white/5">
+                    <th className="py-3 font-medium">Timestamp</th>
+                    <th className="py-3 font-medium">Model</th>
+                    <th className="py-3 font-medium">Provider</th>
+                    <th className="py-3 text-right font-medium">Input Tokens</th>
+                    <th className="py-3 text-right font-medium">Cached</th>
+                    <th className="py-3 text-right font-medium">Cache Creation</th>
+                    <th className="py-3 text-right font-medium">Output Tokens</th>
+                    <th className="py-3 font-medium">Latency</th>
+                    <th className="py-3 text-center font-medium">Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {current.details.map((detail, index) => (
+                    <tr key={`${detail.id}:${index}`} className="border-b border-border-subtle text-sm text-text-main last:border-b-0 hover:bg-surface-2/50">
+                      <td className="max-w-[240px] whitespace-nowrap py-3">
+                        {detail.timestamp}
+                        {detail.requestId && <code className="mt-1 block truncate text-xs text-text-muted" title={detail.requestId}>{detail.requestId}</code>}
+                      </td>
+                      <td className="max-w-[260px] py-3">
+                        <div className="truncate font-mono" data-i18n-skip>{detail.model || "—"}</div>
+                        <div className="mt-1 flex flex-wrap gap-x-2 text-xs text-text-muted">
+                          <Status status={detail.status} />
+                          {detail.attempt && <span>Attempt: <code>{detail.attempt}</code></span>}
+                        </div>
+                        <UsageQuality tokens={detail.tokens} />
+                      </td>
+                      <td className="max-w-[180px] truncate py-3 font-medium" data-i18n-skip>{providerName(detail.provider)}</td>
+                      <td className="py-3 text-right font-mono">{detail.tokens.input}</td>
+                      <td className="py-3 text-right font-mono">{detail.tokens.cached}</td>
+                      <td className="py-3 text-right font-mono">{detail.tokens.creation}</td>
+                      <td className="py-3 text-right font-mono">{detail.tokens.output}</td>
+                      <td className="whitespace-nowrap py-3 text-xs text-text-muted">
+                        <div>TTFT: <span className="font-mono">{detail.latency.ttft}</span></div>
+                        <div>Total: <span className="font-mono">{detail.latency.total}</span></div>
+                      </td>
+                      <td className="py-3 text-center"><Button variant="outline" size="sm" onClick={() => setSelected(detail)}>Detail</Button></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="border-t border-border-subtle">
+              <Pagination currentPage={page} pageSize={pageSize} totalItems={current.totalItems}
+                onPageChange={next => setQuery({ ...query, page: next, delay: false })}
+                onPageSizeChange={next => setQuery({ ...query, page: 1, pageSize: next, delay: false })} />
+            </div>
+          </>
         )}
       </Card>
-
-      <Drawer
-        isOpen={isDrawerOpen}
-        onClose={() => setIsDrawerOpen(false)}
-        title="Request Details"
-        width="lg"
-      >
-        {selectedDetail && (
-          <div className="usage-request-detail space-y-6">
-            <div className="usage-detail-summary grid min-w-0 grid-cols-1 gap-0 overflow-hidden rounded-xl border border-border-subtle text-sm sm:grid-cols-2">
-              <div>
-                <span className="text-text-muted">ID:</span>{" "}
-                <span className="break-all font-mono text-text-main">{selectedDetail.id}</span>
-              </div>
-              <div>
-                <span className="text-text-muted">Timestamp:</span>{" "}
-                <span className="text-text-main">{new Date(selectedDetail.timestamp).toLocaleString()}</span>
-              </div>
-              <div>
-                 <span className="text-text-muted">Provider:</span>{" "}
-                 <span className="text-text-main font-medium">{getProviderName(selectedDetail.provider, providerNameCache)}</span>
-               </div>
-              <div>
-                <span className="text-text-muted">Model:</span>{" "}
-                <span className="break-all font-mono text-text-main" data-i18n-skip>{selectedDetail.model}</span>
-                <UsageQuality tokens={selectedDetail.tokens} />
-              </div>
-              <div>
-                <span className="text-text-muted">Status:</span>{" "}
-                <span className={cn(
-                  "font-medium",
-                  selectedDetail.status === "success" ? "text-green-600"
-                    : selectedDetail.status === "streaming" ? "text-text-muted" : "text-red-600"
-                )}>
-                  {selectedDetail.status}
-                </span>
-              </div>
-              <div>
-                <span className="text-text-muted">Latency:</span>{" "}
-                <span className="text-text-main font-mono">
-                  TTFT {formatMilliseconds(selectedDetail.latency?.ttft)} / Total {formatMilliseconds(selectedDetail.latency?.total)}
-                </span>
-              </div>
-              <div>
-                <span className="text-text-muted">Input Tokens:</span>{" "}
-                <span className="text-text-main font-mono">
-                  {formatTokens(selectedDetail.tokens, "input")}
-                </span>
-              </div>
-              <div>
-                <span className="text-text-muted">Cached Tokens:</span>{" "}
-                <span className="text-text-main font-mono">{formatTokens(selectedDetail.tokens, "cached")}</span>
-              </div>
-              <div>
-                <span className="text-text-muted">Cache Creation:</span>{" "}
-                <span className="text-text-main font-mono">{formatTokens(selectedDetail.tokens, "creation")}</span>
-              </div>
-              <div>
-                <span className="text-text-muted">Output Tokens:</span>{" "}
-                <span className="text-text-main font-mono">
-                  {formatTokens(selectedDetail.tokens, "output")}
-                </span>
-              </div>
-            </div>
-
-            {selectedDetail.pxpipe && (
-              <div className="rounded-lg border border-black/5 dark:border-white/5 p-4">
-                <div className="flex items-center gap-2 mb-2">
-                  <span className="material-symbols-outlined text-[18px] text-text-muted">image</span>
-                  <span className="font-semibold text-sm text-text-main">PXPIPE</span>
-                  <span className={cn(
-                    "text-xs px-2 py-0.5 rounded",
-                    selectedDetail.pxpipe.applied
-                      ? "bg-green-500/15 text-green-600"
-                      : "bg-amber-500/15 text-amber-600"
-                  )}>
-                    {selectedDetail.pxpipe.applied ? "Activated" : "Skipped"}
-                  </span>
-                </div>
-                {selectedDetail.pxpipe.applied ? (
-                  <div className="grid grid-cols-2 gap-2 text-sm sm:grid-cols-4">
-                    <div>
-                      <span className="text-text-muted block text-xs">Original (est.)</span>
-                      <span className="font-mono">{(selectedDetail.pxpipe.tokensBeforeEst || 0).toLocaleString()} tokens</span>
-                    </div>
-                    <div>
-                      <span className="text-text-muted block text-xs">Compressed (est.)</span>
-                      <span className="font-mono">{(selectedDetail.pxpipe.tokensAfterEst || 0).toLocaleString()} tokens</span>
-                    </div>
-                    <div>
-                      <span className="text-text-muted block text-xs">Saved</span>
-                      <span className="font-mono text-green-600">{selectedDetail.pxpipe.savedPct || 0}%</span>
-                    </div>
-                    <div>
-                      <span className="text-text-muted block text-xs">Images</span>
-                      <span className="font-mono">{selectedDetail.pxpipe.imageCount || 0} ({selectedDetail.pxpipe.durationMs || 0}ms)</span>
-                    </div>
-                  </div>
-                ) : (
-                  <p className="text-sm text-text-muted">
-                    Reason: <span className="font-mono">{selectedDetail.pxpipe.reason}</span>
-                    {selectedDetail.pxpipe.detail ? ` — ${selectedDetail.pxpipe.detail}` : ""}
-                  </p>
-                )}
-              </div>
-            )}
-
-            <div className="space-y-4">
-              <CollapsibleSection title="1. Client Request (Input)" defaultOpen={true} icon="input">
-                <pre className="max-h-[300px] max-w-full overflow-auto rounded-lg border border-black/5 bg-black/5 p-3 font-mono text-xs text-text-main dark:border-white/5 dark:bg-white/5 sm:p-4">
-                  {JSON.stringify(selectedDetail.request, null, 2)}
-                </pre>
-              </CollapsibleSection>
-
-              {selectedDetail.providerRequest && (
-                <CollapsibleSection title="2. Provider Request (Translated)" icon="translate">
-                  <pre className="max-h-[300px] max-w-full overflow-auto rounded-lg border border-black/5 bg-black/5 p-3 font-mono text-xs text-text-main dark:border-white/5 dark:bg-white/5 sm:p-4">
-                    {JSON.stringify(selectedDetail.providerRequest, null, 2)}
-                  </pre>
-                </CollapsibleSection>
-              )}
-
-              {selectedDetail.providerResponse && (
-                <CollapsibleSection title="3. Provider Response (Raw)" icon="data_object">
-                  <pre className="max-h-[300px] max-w-full overflow-auto rounded-lg border border-black/5 bg-black/5 p-3 font-mono text-xs text-text-main dark:border-white/5 dark:bg-white/5 sm:p-4">
-                    {typeof selectedDetail.providerResponse === 'object'
-                      ? JSON.stringify(selectedDetail.providerResponse, null, 2)
-                      : selectedDetail.providerResponse
-                    }
-                  </pre>
-                </CollapsibleSection>
-              )}
-              
-              <CollapsibleSection title="4. Client Response (Final)" defaultOpen={true} icon="output">
-                {selectedDetail.response?.thinking && (
-                  <div className="mb-4">
-                    <h4 className="font-semibold text-text-main mb-2 flex items-center gap-2 text-xs uppercase tracking-wide opacity-70">
-                      <span className="material-symbols-outlined text-[16px]">psychology</span>
-                      Thinking Process
-                    </h4>
-                    <pre className="max-h-[200px] max-w-full overflow-auto rounded-lg border border-amber-200 bg-amber-50 p-3 font-mono text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100 sm:p-4">
-                      {selectedDetail.response.thinking}
-                    </pre>
-                  </div>
-                )}
-                
-                <h4 className="font-semibold text-text-main mb-2 text-xs uppercase tracking-wide opacity-70">
-                  Content
-                </h4>
-                <RequestDetailResponseContent response={selectedDetail.response} />
-              </CollapsibleSection>
-            </div>
-          </div>
-        )}
+      <Drawer isOpen={Boolean(selectedDetail)} onClose={() => setSelected(null)} title="Request Details" width="lg">
+        {selectedDetail && <RequestDetailPanel detail={selectedDetail} providerName={providerName(selectedDetail.provider)} />}
       </Drawer>
     </div>
   );

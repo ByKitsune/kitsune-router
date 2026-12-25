@@ -1,11 +1,11 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useId } from "react";
 import { Card } from "@/shared/components";
-import { getProviderAlias, isCustomEmbeddingProvider } from "@/shared/constants/providers";
-import { getModelsByProviderId, getModelKind, filterAdvertisedModels } from "@/shared/constants/models";
+import { isCustomEmbeddingProvider } from "@/shared/constants/providers";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
-import { Row } from "./exampleShared";
+import { ExampleKeyRow, Row, useExampleModel } from "./exampleShared";
+import { jsonExampleCurl, useExampleRequest } from "../../../exampleRequest";
 
 const DEFAULT_RESPONSE_EXAMPLE = `{
   "object": "list",
@@ -18,16 +18,14 @@ const DEFAULT_RESPONSE_EXAMPLE = `{
   "usage": { "prompt_tokens": 9, "total_tokens": 9 }
 }`;
 
-export function EmbeddingExampleCard({ providerId, customAlias }) {
+export function EmbeddingExampleCard({ providerId, catalog }) {
   const isCustom = isCustomEmbeddingProvider(providerId);
-  const providerAlias = isCustom ? (customAlias || providerId) : getProviderAlias(providerId);
-  const embeddingModels = isCustom ? [] : filterAdvertisedModels(providerId, getModelsByProviderId(providerId))
-    .filter((m) => getModelKind(m) === "embedding");
-
-  const [selectedModel, setSelectedModel] = useState(embeddingModels[0]?.id ?? "");
+  const choicesId = useId();
+  const embeddingModels = catalog.rows;
+  const { selectedModel, setSelectedModel, modelFull } = useExampleModel(catalog, isCustom);
   const [input, setInput] = useState("The quick brown fox jumps over the lazy dog");
   const [dimensions, setDimensions] = useState("");
-  const [apiKey, setApiKey] = useState("");
+  const runExample = useExampleRequest();
   const [useTunnel, setUseTunnel] = useState(false);
   const [localEndpoint, setLocalEndpoint] = useState("");
   const [tunnelEndpoint, setTunnelEndpoint] = useState("");
@@ -43,10 +41,6 @@ export function EmbeddingExampleCard({ providerId, customAlias }) {
     (async () => {
       if (!cancelled) setLocalEndpoint(nextEndpoint);
     })();
-    fetch("/api/keys")
-      .then((r) => r.json())
-      .then((d) => { setApiKey((d.keys || []).find((k) => k.isActive !== false)?.key || ""); })
-      .catch(() => {});
     fetch("/api/tunnel/status")
       .then((r) => r.json())
       .then((d) => { if (d.publicUrl) setTunnelEndpoint(d.publicUrl); })
@@ -55,7 +49,6 @@ export function EmbeddingExampleCard({ providerId, customAlias }) {
   }, []);
 
   const endpoint = useTunnel ? tunnelEndpoint : localEndpoint;
-  const modelFull = selectedModel ? `${providerAlias}/${selectedModel}` : "";
 
   // Build request body — include dimensions only if user provided a positive number
   const buildBody = () => {
@@ -65,10 +58,8 @@ export function EmbeddingExampleCard({ providerId, customAlias }) {
     return body;
   };
 
-  const curlSnippet = `curl -X POST ${endpoint}/v1/embeddings \\
-  -H "Content-Type: application/json" \\
-  -H "Authorization: Bearer ${apiKey || "YOUR_KEY"}" \\
-  -d '${JSON.stringify(buildBody())}'`;
+  const requestBody = buildBody();
+  const curlSnippet = jsonExampleCurl(`${endpoint}/v1/embeddings`, requestBody);
 
   const handleRun = async () => {
     if (!input.trim() || !modelFull) return;
@@ -77,12 +68,8 @@ export function EmbeddingExampleCard({ providerId, customAlias }) {
     setResult(null);
     const start = Date.now();
     try {
-      const headers = { "Content-Type": "application/json" };
-      if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
-      const res = await fetch("/api/v1/embeddings", {
-        method: "POST",
-        headers,
-        body: JSON.stringify(buildBody()),
+      const res = await runExample("/api/v1/embeddings", {
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify(requestBody),
       });
       const latencyMs = Date.now() - start;
       const data = await res.json();
@@ -117,18 +104,24 @@ export function EmbeddingExampleCard({ providerId, customAlias }) {
         {/* Model — text input for custom node, dropdown otherwise */}
         <Row label="Model">
           {isCustom ? (
-            <input
-              value={selectedModel}
-              onChange={(e) => setSelectedModel(e.target.value)}
-              placeholder="e.g. voyage-3, embed-english-v3.0, text-embedding-3-small"
-              className="w-full px-3 py-1.5 text-sm border border-border rounded-lg bg-background focus:outline-none focus:border-primary font-mono"
-            />
+            <>
+              <input aria-label="Model" list={choicesId}
+                value={selectedModel}
+                onChange={(e) => setSelectedModel(e.target.value)}
+                placeholder="e.g. voyage-3, embed-english-v3.0, text-embedding-3-small"
+                className="w-full px-3 py-1.5 text-sm border border-border rounded-lg bg-background focus:outline-none focus:border-primary font-mono"
+              />
+              <datalist id={choicesId}>
+                {embeddingModels.map(model => <option key={model.id} value={model.id}>{model.name}</option>)}
+              </datalist>
+            </>
           ) : (
-            <select
+            <select aria-label="Model"
               value={selectedModel}
               onChange={(e) => setSelectedModel(e.target.value)}
               className="w-full px-3 py-1.5 text-sm border border-border rounded-lg bg-background focus:outline-none focus:border-primary"
             >
+              {!selectedModel && <option value="" disabled>Select Model</option>}
               {embeddingModels.map((m) => (
                 <option key={m.id} value={m.id}>{m.name || m.id}</option>
               ))}
@@ -161,16 +154,7 @@ export function EmbeddingExampleCard({ providerId, customAlias }) {
           </div>
         </Row>
 
-        {/* API Key */}
-        <Row label="API Key">
-          <input
-            type="password"
-            value={apiKey}
-            onChange={(e) => setApiKey(e.target.value)}
-            placeholder="sk-..."
-            className="w-full px-3 py-1.5 text-sm border border-border rounded-lg bg-background focus:outline-none focus:border-primary font-mono"
-          />
-        </Row>
+        <ExampleKeyRow />
 
         {/* Input */}
         <Row label="Input">
@@ -213,7 +197,7 @@ export function EmbeddingExampleCard({ providerId, customAlias }) {
                 onClick={() => copyCurl(curlSnippet)}
                 className="inline-flex items-center gap-1 text-xs text-text-muted hover:text-primary transition-colors"
               >
-                <span className="material-symbols-outlined text-[14px]">{copiedCurl ? "check" : "content_copy"}</span>
+                <span aria-hidden="true" className="material-symbols-outlined text-[14px]">{copiedCurl ? "check" : "content_copy"}</span>
                 {copiedCurl ? "Copied" : "Copy"}
               </button>
               <button
@@ -221,7 +205,7 @@ export function EmbeddingExampleCard({ providerId, customAlias }) {
                 disabled={running || !input.trim() || !modelFull}
                 className="flex w-full sm:w-auto items-center justify-center gap-1.5 px-3 py-1 rounded-lg bg-primary text-white text-xs font-medium hover:bg-primary/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
               >
-                <span className="material-symbols-outlined text-[14px]" style={running ? { animation: "spin 1s linear infinite" } : undefined}>
+                <span aria-hidden="true" className="material-symbols-outlined text-[14px]" style={running ? { animation: "spin 1s linear infinite" } : undefined}>
                   play_arrow
                 </span>
                 {running ? "Running..." : "Run"}
@@ -245,7 +229,7 @@ export function EmbeddingExampleCard({ providerId, customAlias }) {
                 onClick={() => copyRes(resultJson)}
                 className="inline-flex items-center gap-1 text-xs text-text-muted hover:text-primary transition-colors"
               >
-                <span className="material-symbols-outlined text-[14px]">{copiedRes ? "check" : "content_copy"}</span>
+                <span aria-hidden="true" className="material-symbols-outlined text-[14px]">{copiedRes ? "check" : "content_copy"}</span>
                 {copiedRes ? "Copied" : "Copy"}
               </button>
             )}

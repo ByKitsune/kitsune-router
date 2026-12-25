@@ -21,21 +21,25 @@ const zed = {
     return { ...config, ...auth };
   },
   buildAuthUrl: (config, redirectUri, state) => config.authUrl,
-  exchangeToken: async (config, code, redirectUri, codeVerifier, state) => {
-    // code = raw callback URL/query; codeVerifier = encoded private key verifier.
+  exchangeToken: async (config, code, redirectUri, codeVerifier, state, meta, { systemId = config.systemId } = {}) => {
+    // Never accept a replacement system ID from a callback or generate a new
+    // one while exchanging a credential issued to a different attempt.
+    if (!systemId) throw new Error("Missing Zed login identity");
     const { userId, encryptedAccessToken } = parseZedCallbackPayload(code);
     const accessToken = decryptZedAccessToken(encryptedAccessToken, codeVerifier);
-    return { accessToken, userId, systemId: config.systemId };
+    if (!/^[!-~]+$/.test(accessToken)) throw new Error("Invalid Zed access token");
+    return { accessToken, userId, systemId };
   },
-  postExchange: async (tokens) => {
+  postExchange: async (tokens, { signal } = {}) => {
     const credentials = {
       accessToken: tokens.accessToken,
       providerSpecificData: { userId: tokens.userId, systemId: tokens.systemId },
     };
-    let userInfo = null;
-    try {
-      userInfo = await fetchZedAuthenticatedUser(credentials, { config: ZED_HOSTED_CONFIG });
-    } catch { /* best-effort */ }
+    const userInfo = await fetchZedAuthenticatedUser(credentials, { config: ZED_HOSTED_CONFIG, signal });
+    if (!userInfo || typeof userInfo !== "object" || Array.isArray(userInfo) || userInfo.error ||
+        (userInfo.id != null && String(userInfo.id) !== tokens.userId)) {
+      throw new Error("Zed account verification failed");
+    }
     const organizationId = resolveZedOrganizationId(credentials, userInfo);
     return {
       userInfo,

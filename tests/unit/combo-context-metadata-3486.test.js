@@ -168,6 +168,84 @@ describe("combo entries expose token limits (#3486, #4096)", () => {
     expect(list.some((model) => model.id.startsWith("oc/"))).toBe(true);
   });
 
+  it.each([false, true])("publishes the lowest actual fallback output in both fields for legacy aliases and nested members (reversed=%s)", async reverse => {
+    const narrow = "deepseek/deepseek-v4.1-flash";
+    mocks.getProviderConnections.mockResolvedValue([
+      activeConnection("opencode-go", ["deepseek-v4.1-flash"]),
+      activeConnection("commandcode", [narrow]),
+    ]);
+    mocks.getModelAliases.mockResolvedValue({ small: { provider: "cmc", model: narrow }, saved: "small" });
+    const seats = ["saved", MILLION_MEMBER];
+    mocks.getCombos.mockResolvedValue([
+      { name: "root", models: ["inside", { fullModel: MILLION_MEMBER }], maxOutput: 384000 },
+      { name: "inside", models: reverse ? seats.reverse() : seats },
+      { name: "direct-object", models: [{ provider: "commandcode", model: narrow }, MILLION_MEMBER] },
+    ]);
+    // The static CommandCode route has a verified gateway ceiling but no
+    // verified model output. A parent override must still obey the ceiling.
+    const unknown = await buildModelsList(["llm"]);
+    expect(unknown.find(row => row.id === "inside")).not.toHaveProperty("max_completion_tokens");
+    expect(unknown.find(row => row.id === "inside").capabilities).not.toHaveProperty("maxOutput");
+    expect(unknown.find(row => row.id === "root")).toMatchObject({
+      max_completion_tokens: 200_000, capabilities: { maxOutput: 200_000 },
+    });
+    mocks.getCustomModels.mockResolvedValue([{ providerAlias: "cmc", id: narrow, caps: { maxOutput: 384_000 } }]);
+    const rows = await buildModelsList(["llm"]);
+    for (const name of ["inside", "root", "direct-object"]) {
+      expect(rows.find(row => row.id === name)).toMatchObject({
+        context_length: 1_000_000, max_completion_tokens: 200_000,
+        capabilities: { contextWindow: 1_000_000, maxOutput: 200_000 },
+      });
+    }
+    expect(rows.filter(row => row.id.endsWith(`/${narrow}`))).toHaveLength(1);
+  });
+
+  it("excludes disconnected, disabled and denied branches but carries the declared limit through a client suffix", async () => {
+    mocks.getProviderConnections.mockResolvedValue([
+      activeConnection("openai", ["restricted", "chosen"]),
+      activeConnection("codex", ["gpt-6.1-sol"]),
+      activeConnection("antigravity", ["gemini-3.8-flash-high"]),
+    ]);
+    mocks.getModelAliases.mockResolvedValue({ old: { provider: "openai", model: "restricted" }, secret: "openai/chosen(high)[1m]" });
+    mocks.getDisabledModels.mockResolvedValue({ openai: ["restricted"] });
+    mocks.getCustomModels.mockResolvedValue([
+      { providerAlias: "openai", id: "chosen", caps: { contextWindow: 88000, maxInput: 74000, maxOutput: 6000, unlisted: true } },
+      { providerAlias: "openai", id: "restricted", caps: { contextWindow: 100, maxOutput: 2 } },
+      { providerAlias: "cx", id: "denied", caps: { contextWindow: 100, maxOutput: 2 } },
+      { providerAlias: "ag", id: "gemini-3.8-flash-high", caps: { contextWindow: 62000, maxInput: 50000, maxOutput: 4000 } },
+    ]);
+    mocks.getCombos.mockResolvedValue([
+      { name: "gone", models: ["old", "missing/model", "cx/denied"] },
+      { name: "parent", models: ["gone", "secret"] },
+      { name: "tier", models: ["parent", "ag/gemini-3.8-flash(high)"] },
+    ]);
+    const rows = await buildModelsList(["llm"]);
+    expect(rows.find(row => row.id === "gone")).not.toHaveProperty("capabilities");
+    expect(rows.find(row => row.id === "parent")).toMatchObject({
+      context_length: 88000, max_input_tokens: 74000, max_completion_tokens: 6000,
+      capabilities: { contextWindow: 88000, maxInput: 74000, maxOutput: 6000 },
+    });
+    expect(rows.find(row => row.id === "tier")).toMatchObject({
+      context_length: 62000, max_input_tokens: 50000, max_completion_tokens: 4000,
+      capabilities: { contextWindow: 62000, maxInput: 50000, maxOutput: 4000 },
+    });
+    expect(rows.some(row => row.id.startsWith("openai/chosen") || ["openai/restricted", "cx/denied"].includes(row.id))).toBe(false);
+  });
+
+  it("keeps cyclic aliases unknown without overriding a known lower transport bound", async () => {
+    mocks.getModelAliases.mockResolvedValue({ loop: "again", again: "loop" });
+    mocks.getCombos.mockResolvedValue([
+      { name: "partial", models: ["loop", MILLION_MEMBER] },
+      { name: "explicit", models: ["partial"], contextWindow: 90000, max_completion_tokens: 999999 },
+    ]);
+    const rows = await buildModelsList(["llm"]);
+    expect(rows.find(row => row.id === "partial")).not.toHaveProperty("capabilities");
+    expect(rows.find(row => row.id === "explicit")).toMatchObject({
+      context_length: 90000, max_completion_tokens: 384000,
+      capabilities: { contextWindow: 90000, maxOutput: 384000 },
+    });
+  });
+
   it("leaves cyclic envelopes unknown without inventing a generic context allowance", async () => {
     mocks.getProviderConnections.mockResolvedValue([activeConnection("opencode-go", ["deepseek-v4.1-flash"])]);
     const combo = await comboEntry("recursive", ["recursive", MILLION_MEMBER]);

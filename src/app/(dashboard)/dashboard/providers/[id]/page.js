@@ -12,8 +12,11 @@ import { ProviderLoadingState } from "../components/ProviderWorkspace";
 import { CONNECTIONS_PER_PAGE, useConnectionMove } from "../useConnectionMove";
 import Image from "next/image";
 import { getProviderIconSrc, markProviderIconMissing } from "@/shared/utils/providerIcon";
-import { Card, Button, Badge, Input, Modal, OAuthModal, KiroOAuthWrapper, CursorAuthModal, ZedAuthModal, IFlowCookieModal, GitLabAuthModal, Select, EditConnectionModal, NoAuthProxyCard, ConfirmModal } from "@/shared/components";
-import { OAUTH_PROVIDERS, APIKEY_PROVIDERS, FREE_PROVIDERS, FREE_TIER_PROVIDERS, WEB_COOKIE_PROVIDERS, getProviderAlias, isOpenAICompatibleProvider, isAnthropicCompatibleProvider, AI_PROVIDERS } from "@/shared/constants/providers";
+import { Card, Button, Modal, OAuthModal, KiroOAuthWrapper, CursorAuthModal, ZedAuthModal, IFlowCookieModal, GitLabAuthModal, Select, EditConnectionModal, NoAuthProxyCard, ConfirmModal } from "@/shared/components";
+import { OAUTH_PROVIDERS, APIKEY_PROVIDERS, FREE_PROVIDERS, FREE_TIER_PROVIDERS, WEB_COOKIE_PROVIDERS, getProviderAlias, isOpenAICompatibleProvider, isAnthropicCompatibleProvider } from "@/shared/constants/providers";
+import { getConnectionHoldStatus } from "@/shared/utils/connectionStatus";
+import { UPSTREAM_ACCOUNT_POLICY_DENIED } from "open-sse/config/errorConfig.js";
+import { routableAccount } from "@/shared/utils/enabledModels.js";
 import { getModelsByProviderId, getModelKind, filterAdvertisedModels } from "@/shared/constants/models";
 import ModelLifecycleBadge from "@/shared/components/ModelLifecycleBadge";
 import { isModelRetired } from "open-sse/providers/modelLifecycle.js";
@@ -23,10 +26,9 @@ import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
 import { useModelCaps } from "@/shared/hooks/useModelCaps";
 import { translate } from "@/i18n/runtime";
 import { fetchSuggestedModels } from "@/shared/utils/providerModelsFetcher";
-import { getProviderCustomModelRows } from "@/shared/utils/providerCustomModels";
+import { canProbeModelKind, catalogModelKind, getProviderCustomModelRows, MODEL_KIND_LABELS, providerModelKinds, providerModelPrefix, supportsChatAudio } from "@/shared/utils/providerCustomModels";
 import { createDisabledModelMatcher } from "@/shared/utils/disabledModels.js";
 import ModelRow from "./ModelRow";
-import PassthroughModelsSection from "./PassthroughModelsSection";
 import CompatibleModelsSection from "./CompatibleModelsSection";
 import ConnectionRow from "./ConnectionRow";
 import AddApiKeyModal from "./AddApiKeyModal";
@@ -47,9 +49,12 @@ function sleep(ms) {
 }
 
 function ProviderDetailPage() {
-  const params = useParams();
+  const { id } = useParams();
+  return <ProviderDetail key={id} providerId={id} />;
+}
+
+function ProviderDetail({ providerId }) {
   const router = useRouter();
-  const providerId = params.id;
   const providerScope = useMemo(() => ({ providerId }), [providerId]);
   const providerRequestsRef = useRef(null);
   const { getCaps } = useModelCaps();
@@ -66,11 +71,15 @@ function ProviderDetailPage() {
   const [showBulkImportCodex, setShowBulkImportCodex] = useState(false);
   const [showBulkImportGrokCli, setShowBulkImportGrokCli] = useState(false);
   const [showEditModal, setShowEditModal] = useState(false);
+  const connectionEditor = useRef(null);
   const [showEditNodeModal, setShowEditNodeModal] = useState(false);
   const [showBulkProxyModal, setShowBulkProxyModal] = useState(false);
   const [selectedConnection, setSelectedConnection] = useState(null);
   const [modelAliases, setModelAliases] = useState({});
-  const [customModels, setCustomModels] = useState([]);
+  const [customCatalog, setCustomCatalog] = useState(null);
+  const customModels = customCatalog?.models || [];
+  const [customError, setCustomError] = useState("");
+  const [nodePrefix, setNodePrefix] = useState(null);
   const [headerImgError, setHeaderImgError] = useState(false);
   const [modelTestResults, setModelTestResults] = useState({});
   const [modelTestError, setModelTestError] = useState(null);
@@ -80,21 +89,23 @@ function ProviderDetailPage() {
   const [selectedConnectionIds, setSelectedConnectionIds] = useState([]);
   const selectedIds = useMemo(() => new Set(selectedConnectionIds), [selectedConnectionIds]);
   const [connectionPage, setConnectionPage] = useState(null);
-  const [bulkProxyPoolId, setBulkProxyPoolId] = useState("__none__");
+  const [connectionAction, setConnectionAction] = useState(null);
+  const [connectionResult, setConnectionResult] = useState(null);
   const [bulkUpdatingProxy, setBulkUpdatingProxy] = useState(false);
   const [providerStrategy, setProviderStrategy] = useState(null);
   const [providerStickyLimit, setProviderStickyLimit] = useState("");
   const [thinkingMode, setThinkingMode] = useState("auto");
   const [serviceTierConfig, setServiceTierConfig] = useState({ providerId: null, mode: "auto", loaded: false, saving: false, error: "" });
   const [autoPing, setAutoPing] = useState({ enabled: false, connections: {} });
-  const [suggestedModels, setSuggestedModels] = useState([]);
-  const [liveModels, setLiveModels] = useState([]);
-  const [liveModelsSource, setLiveModelsSource] = useState(null);
+  const [suggestions, setSuggestions] = useState(null);
+  const suggestedModels = suggestions?.scope === providerScope ? suggestions.rows : [];
+  const [liveCatalog, setLiveCatalog] = useState(null);
   const [kiloFreeModels, setKiloFreeModels] = useState([]);
   const [modelSearch, setModelSearch] = useState("");
   const [modelFilter, setModelFilter] = useState("all"); // all | enabled | disabled
   const [liveFetching, setLiveFetching] = useState(false);
-  const [disabledModelIds, setDisabledModelIds] = useState([]);
+  const [disabledModelIds, setDisabledModelIds] = useState(null);
+  const [disabledError, setDisabledError] = useState(false);
   const [confirmState, setConfirmState] = useState(null);
   const [oneByOneRunning, setOneByOneRunning] = useState(false);
   const [oneByOneStopping, setOneByOneStopping] = useState(false);
@@ -116,16 +127,24 @@ function ProviderDetailPage() {
       serviceTierMode: "auto",
       testGeneration: 0,
       modelTests: new Map(),
+      lifetime: new AbortController(),
+      customRead: 0,
+      disabledRead: 0,
+      connectionMutation: 0,
     };
     providerRequestsRef.current = requests;
     return () => {
       if (providerRequestsRef.current === requests) providerRequestsRef.current = null;
+      requests.lifetime.abort();
+      requests.liveRead?.abort();
+      for (const probe of requests.modelTests.values()) probe.controller.abort();
     };
   }, [providerScope]);
 
   const invalidateModelTests = useCallback((requests) => {
     if (providerRequestsRef.current !== requests) return;
     requests.testGeneration += 1;
+    for (const probe of requests.modelTests.values()) probe.controller.abort();
     requests.modelTests.clear();
     setModelTestResults({});
     setTestingModelRequests({});
@@ -198,10 +217,18 @@ function ProviderDetailPage() {
   const isOAuth = !!OAUTH_PROVIDERS[providerId] || !!FREE_PROVIDERS[providerId] || authModes.includes("oauth");
   const supportsApiKeyAuth = !!APIKEY_PROVIDERS[providerId] || authModes.includes("apikey");
   const isFreeNoAuth = !!FREE_PROVIDERS[providerId]?.noAuth;
-  const staticModels = filterAdvertisedModels(providerId, getModelsByProviderId(providerId));
-  const models = filterAdvertisedModels(providerId, liveModels.length > 0
-    ? [...liveModels.filter((m) => !staticModels.some((s) => s.id === m.id)), ...staticModels]
-    : staticModels);
+  const liveConnectionId = officialAgentOnly ? null : connections.find(routableAccount)?.id;
+  const liveModels = liveCatalog?.connectionId === liveConnectionId ? liveCatalog?.models : null;
+  const models = useMemo(() => {
+    const rows = new Map();
+    for (const source of [getModelsByProviderId(providerId), liveModels, kiloFreeModels]) {
+      for (const model of filterAdvertisedModels(providerId, source)) {
+        if (typeof model?.id !== "string" || rows.has(model.id) || catalogModelKind(model) !== "llm") continue;
+        rows.set(model.id, model.type && !model.kind ? { ...model, kind: "llm" } : model);
+      }
+    }
+    return [...rows.values()];
+  }, [providerId, liveModels, kiloFreeModels]);
   const providerAlias = getProviderAlias(providerId);
   
   const isOpenAICompatible = isOpenAICompatibleProvider(providerId);
@@ -232,10 +259,8 @@ function ProviderDetailPage() {
   const serviceTierMode = currentServiceTier?.mode || "auto";
   const serviceTierUnavailable = hasServiceTiers && (!currentServiceTier?.loaded || currentServiceTier.saving);
   const serviceTierLabel = serviceTierOptions.find((option) => option.value === serviceTierMode)?.label || serviceTierMode;
-  const activeConnections = connections.filter((connection) => connection.isActive !== false);
-  const hasCurrentLiveModels = activeConnections.length === 1
-    && liveModelsSource?.providerId === providerId
-    && liveModelsSource.connectionId === activeConnections[0].id;
+  const activeConnections = connections.filter(routableAccount);
+  const hasCurrentLiveModels = activeConnections.length === 1 && !!liveModels;
   const getServiceTierWarning = (modelId) => {
     if (!hasServiceTiers) return null;
     // One account's catalog cannot establish eligibility for a multi-account route.
@@ -246,7 +271,7 @@ function ProviderDetailPage() {
       : `${serviceTierLabel} is not supported for this model. Choose another processing speed; no fallback is applied.`;
   };
   const providerStorageAlias = isCompatible ? providerId : providerAlias;
-  const isModelDisabled = useMemo(() => createDisabledModelMatcher(providerStorageAlias, disabledModelIds), [providerStorageAlias, disabledModelIds]);
+  const isModelDisabled = useMemo(() => createDisabledModelMatcher(providerStorageAlias, disabledModelIds || []), [providerStorageAlias, disabledModelIds]);
   const modelTestContext = JSON.stringify([providerId, providerStorageAlias, thinkingMode, serviceTierMode]);
   const getModelTestStatus = (modelId) => {
     const result = modelTestResults[modelId];
@@ -282,70 +307,103 @@ function ProviderDetailPage() {
     }
     return set.size ? ["auto", ...[...set]] : null;
   })();
-  const providerDisplayAlias = isCompatible
-    ? (providerNode?.prefix || providerId)
-    : providerAlias;
+  const providerDisplayAlias = isCompatible ? (nodePrefix || providerId) : providerAlias;
+  const modelKinds = providerModelKinds(providerId);
+  const availableModels = useMemo(() => {
+    const builtIn = new Map(models.map(model => [model.id, model]));
+    const custom = getProviderCustomModelRows({
+      customModels: customCatalog?.models, modelAliases, providerAlias: providerStorageAlias,
+      displayAlias: providerDisplayAlias, type: null,
+    });
+    const rows = [];
+    for (const model of custom) {
+      const builtin = model.type === "llm" ? builtIn.get(model.id) : null;
+      if (builtin) {
+        if (model.source === "custom") builtIn.set(model.id, {
+          ...builtin, ...model, name: model.name !== model.id ? model.name : builtin.name || model.id,
+        });
+        continue;
+      }
+      rows.push(model);
+    }
+    return rows.concat([...builtIn.values()]);
+  }, [customCatalog, modelAliases, models, providerStorageAlias, providerDisplayAlias]);
+  const [modelTypeFilter, setModelTypeFilter] = useState("all");
+  const visibleModels = useMemo(() => {
+    const query = modelSearch.trim().toLowerCase();
+    const enabled = [], disabled = [];
+    const kinds = new Set();
+    const seen = new Set();
+    const matches = (row, kind) => (modelTypeFilter === "all" || modelTypeFilter === kind)
+      && (!query || `${providerDisplayAlias}/${row.id}`.toLowerCase().includes(query)
+        || String(row.name || row.alias || "").toLowerCase().includes(query));
+    for (const model of availableModels) {
+      const kind = getModelKind(model, "llm");
+      kinds.add(kind);
+      if (!matches(model, kind)) continue;
+      if (isModelDisabled(model.id)) {
+        if (!seen.has(model.id)) disabled.push(model);
+        seen.add(model.id);
+      } else enabled.push(model);
+    }
+    for (const model of getModelsByProviderId(providerId)) {
+      if (!seen.has(model.id) && getModelKind(model, "llm") === "llm" && matches(model, "llm") && isModelDisabled(model.id)) {
+        disabled.push(model);
+        seen.add(model.id);
+      }
+    }
+    return { enabled, disabled, kinds };
+  }, [availableModels, providerDisplayAlias, providerId, modelSearch, modelTypeFilter, isModelDisabled]);
 
   const fetchDisabledModels = useCallback(async () => {
+    const requests = providerRequestsRef.current;
+    if (!requests) return;
+    const read = ++requests.disabledRead;
     try {
-      const res = await fetch(`/api/models/disabled?providerAlias=${encodeURIComponent(providerStorageAlias)}`, { cache: "no-store" });
+      const res = await fetch(`/api/models/disabled?providerAlias=${encodeURIComponent(providerStorageAlias)}`, {
+        cache: "no-store", signal: requests.lifetime.signal,
+      });
       const data = await res.json();
-      if (res.ok) setDisabledModelIds(data.ids || []);
-    } catch (error) {
-      console.log("Error fetching disabled models:", error);
+      if (!res.ok || !Array.isArray(data.ids)) throw new Error();
+      if (requests.disabledRead === read && !requests.lifetime.signal.aborted) {
+        setDisabledModelIds(data.ids);
+        setDisabledError(false);
+      }
+    } catch {
+      if (requests.disabledRead === read && !requests.lifetime.signal.aborted) setDisabledError(true);
     }
   }, [providerStorageAlias]);
 
-  const handleDisableModel = async (modelId) => {
+  const changeDisabledModels = async (ids, enable = false) => {
+    const requests = providerRequestsRef.current;
+    if (!requests) return;
+    const { signal } = requests.lifetime;
     try {
-      const res = await fetch("/api/models/disabled", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ providerAlias: providerStorageAlias, ids: [modelId] }),
-      });
-      if (res.ok) await fetchDisabledModels();
-    } catch (error) {
-      console.log("Error disabling model:", error);
+      const params = new URLSearchParams({ providerAlias: providerStorageAlias });
+      if (enable && ids.length) params.set("id", ids[0]);
+      const res = enable
+        ? await fetch(`/api/models/disabled?${params}`, { method: "DELETE", signal })
+        : await fetch("/api/models/disabled", {
+          method: "POST", headers: { "Content-Type": "application/json" }, signal,
+          body: JSON.stringify({ providerAlias: providerStorageAlias, ids }),
+        });
+      if (!res.ok) throw new Error();
+      if (!signal.aborted) {
+        invalidateModelTests(requests);
+        await fetchDisabledModels();
+      }
+    } catch {
+      if (!signal.aborted) setDisabledError(true);
     }
   };
 
-  const handleEnableModel = async (modelId) => {
-    try {
-      const res = await fetch(`/api/models/disabled?providerAlias=${encodeURIComponent(providerStorageAlias)}&id=${encodeURIComponent(modelId)}`, { method: "DELETE" });
-      if (res.ok) await fetchDisabledModels();
-    } catch (error) {
-      console.log("Error enabling model:", error);
-    }
-  };
-
-  const handleDisableAll = async (ids) => {
+  const handleDisableAll = ids => {
     if (!ids.length) return;
     setConfirmState({
       title: "Disable All Models",
       message: `Disable all ${ids.length} model(s)?`,
-      onConfirm: async () => {
-        setConfirmState(null);
-        try {
-          const res = await fetch("/api/models/disabled", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ providerAlias: providerStorageAlias, ids }),
-          });
-          if (res.ok) await fetchDisabledModels();
-        } catch (error) {
-          console.log("Error disabling all models:", error);
-        }
-      }
+      onConfirm: () => { setConfirmState(null); void changeDisabledModels(ids); },
     });
-  };
-
-  const handleEnableAll = async () => {
-    try {
-      const res = await fetch(`/api/models/disabled?providerAlias=${encodeURIComponent(providerStorageAlias)}`, { method: "DELETE" });
-      if (res.ok) await fetchDisabledModels();
-    } catch (error) {
-      console.log("Error enabling all models:", error);
-    }
   };
 
   // Define callbacks BEFORE the useEffect that uses them
@@ -362,30 +420,44 @@ function ProviderDetailPage() {
   }, []);
 
   const fetchCustomModels = useCallback(async () => {
+    const requests = providerRequestsRef.current;
+    if (!requests) return;
+    const read = ++requests.customRead;
+    const { signal } = requests.lifetime;
     try {
-      const res = await fetch("/api/models/custom", { cache: "no-store" });
+      const res = await fetch("/api/models/custom", { cache: "no-store", signal });
       const data = await res.json();
-      if (res.ok) {
-        setCustomModels(data.models || []);
+      if (!res.ok || !Array.isArray(data.models)) throw new Error();
+      if (!signal.aborted && read === requests.customRead) {
+        setCustomCatalog(data);
+        setCustomError("");
       }
-    } catch (error) {
-      console.log("Error fetching custom models:", error);
+    } catch {
+      if (!signal.aborted && read === requests.customRead) setCustomError("Failed to fetch custom models");
     }
   }, []);
+
+  const refreshCustomModels = async () => {
+    window.dispatchEvent(new Event("customModelChanged"));
+    await fetchCustomModels();
+  };
 
   // Fetch free models from Kilo API for kilocode provider
   useEffect(() => {
     if (providerId !== "kilocode") return;
-    fetch("/api/providers/kilo/free-models")
-      .then((res) => res.json())
-      .then((data) => { if (data.models?.length) setKiloFreeModels(data.models); })
+    const controller = new AbortController();
+    fetch("/api/providers/kilo/free-models", { signal: controller.signal })
+      .then((res) => res.ok ? res.json() : null)
+      .then((data) => { if (!controller.signal.aborted && Array.isArray(data?.models)) setKiloFreeModels(data.models); })
       .catch(() => {});
+    return () => controller.abort();
   }, [providerId]);
 
   const fetchConnections = useCallback(async () => {
     const requests = providerRequestsRef.current;
     if (requests?.scope !== providerScope) return;
     const read = ++requests.settingsRead;
+    const connectionMutation = requests.connectionMutation;
     const mutation = requests.settingsMutation;
     const startedDuringMutation = requests.pendingSettingsMutations > 0;
     const isCurrent = () => providerRequestsRef.current === requests && requests.settingsRead === read;
@@ -425,7 +497,7 @@ function ProviderDetailPage() {
       ]);
       if (!isCurrent()) return;
       setDeniedScope(null);
-      if (connectionsRes.ok) {
+      if (connectionsRes.ok && requests.connectionMutation === connectionMutation && !requests.changingConnections) {
         const filtered = (connectionsData.connections || []).filter(c => c.provider === providerId);
         setConnections(filtered);
       }
@@ -469,7 +541,10 @@ function ProviderDetailPage() {
           }
         }
 
-        if (isCurrent()) setProviderNode(node);
+        if (isCurrent()) {
+          setProviderNode(node);
+          if (node) setNodePrefix(providerModelPrefix(providerId, node.prefix, nodesData.nodes || []));
+        }
       }
     } catch (error) {
       console.log("Error fetching connections:", error);
@@ -645,72 +720,48 @@ function ProviderDetailPage() {
     return () => { cancelled = true; };
   }, [fetchConnections, fetchAliases, fetchCustomModels, fetchDisabledModels]);
 
-  // Load the active connection live catalog for providers exposing a /models
-  // endpoint (nvidia, openrouter, cursor, ...). Compatible nodes are managed
-  // in their own section; the static registry stays as fallback.
+  // A delayed initial load must not win over a manual refresh or the next account.
+  const loadLiveModels = useCallback(async (refresh = false) => {
+    const requests = providerRequestsRef.current;
+    if (!requests || isCompatible || !liveConnectionId) return;
+    requests.liveRead?.abort();
+    const controller = new AbortController();
+    requests.liveRead = controller;
+    if (refresh) setLiveFetching(true);
+    try {
+      const res = await fetch(`/api/providers/${encodeURIComponent(liveConnectionId)}/models${refresh ? "?refresh=1" : ""}`,
+        { cache: "no-store", signal: controller.signal });
+      const data = await res.json();
+      if (controller.signal.aborted) return;
+      if (!res.ok || !Array.isArray(data.models)) throw new Error();
+      setLiveCatalog({ connectionId: liveConnectionId, models: data.models });
+      if (refresh) setCustomError(data.warning ? "Live catalog unavailable. Showing configured models." : "");
+    } catch {
+      if (refresh && !controller.signal.aborted) setCustomError("Failed to fetch models, please check the API key");
+    } finally {
+      if (requests.liveRead === controller) {
+        requests.liveRead = null;
+        setLiveFetching(false);
+      }
+    }
+  }, [liveConnectionId, isCompatible]);
+
   useEffect(() => {
-    // Load the active connection live catalog for providers exposing a /models
-    // endpoint (nvidia, openrouter, cursor, ...). Compatible nodes are managed
-    // in their own section; the static registry stays as fallback.
-    if (isCompatible) {
-      let cancelled = false;
-      (async () => {
-        if (!cancelled) setLiveModels([]);
-      })();
-      return () => { cancelled = true; };
-    }
-
-    const connection = connections.find((item) => item.isActive !== false);
-    if (!connection?.id) {
-      let cancelled = false;
-      (async () => {
-        if (!cancelled) setLiveModels([]);
-      })();
-      return () => { cancelled = true; };
-    }
-
-    let cancelled = false;
-    fetch(`/api/providers/${connection.id}/models`, { cache: "no-store" })
-      .then(async (res) => ({ ok: res.ok, data: await res.json() }))
-      .then(({ ok, data }) => {
-        if (!cancelled && ok && Array.isArray(data.models) && data.models.length > 0) {
-          setLiveModels(data.models);
-          setLiveModelsSource({ providerId, connectionId: connection.id });
-        } else if (!cancelled) {
-          setLiveModels([]);
-          setLiveModelsSource(null);
-        }
-      })
-      .catch(() => { if (!cancelled) setLiveModelsSource(null); });
-
-    return () => { cancelled = true; };
-  }, [providerId, connections, isCompatible]);
+    const requests = providerRequestsRef.current;
+    void loadLiveModels();
+    return () => requests?.liveRead?.abort();
+  }, [loadLiveModels]);
 
   // Fetch suggested models from provider's public API (if configured)
   useEffect(() => {
     const fetcher = (OAUTH_PROVIDERS[providerId] || APIKEY_PROVIDERS[providerId] || FREE_PROVIDERS[providerId] || FREE_TIER_PROVIDERS[providerId])?.modelsFetcher;
     if (!fetcher) return;
-    fetchSuggestedModels(fetcher).then(setSuggestedModels);
-  }, [providerId]);
-
-  const handleSetAlias = async (modelId, alias, providerAliasOverride = providerAlias) => {
-    const fullModel = `${providerAliasOverride}/${modelId}`;
-    try {
-      const res = await fetch("/api/models/alias", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ model: fullModel, alias }),
-      });
-      if (res.ok) {
-        await fetchAliases();
-      } else {
-        const data = await res.json();
-        alert(data.error || "Failed to set alias");
-      }
-    } catch (error) {
-      console.log("Error setting alias:", error);
-    }
-  };
+    const controller = new AbortController();
+    fetchSuggestedModels(fetcher, { signal: controller.signal }).then(rows => {
+      if (!controller.signal.aborted) setSuggestions({ scope: providerScope, rows });
+    });
+    return () => controller.abort();
+  }, [providerId, providerScope]);
 
   const handleDeleteAlias = async (alias) => {
     try {
@@ -725,40 +776,30 @@ function ProviderDetailPage() {
     }
   };
 
-  const handleAddCustomModel = async (modelId, type = "llm", providerAliasOverride = providerStorageAlias, caps = null) => {
+  const saveCustomModel = async (model, storageAlias = providerStorageAlias) => {
     try {
       const res = await fetch("/api/models/custom", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ providerAlias: providerAliasOverride, id: modelId, type, ...(caps ? { caps } : {}) }),
+        body: JSON.stringify({ ...model, providerAlias: storageAlias, importRevision: customCatalog?.importRevision }),
       });
-      if (res.ok) {
-        await fetchCustomModels();
-        if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("customModelChanged"));
-      } else {
-        const data = await res.json();
-        alert(data.error || "Failed to add custom model");
-      }
-    } catch (error) {
-      console.log("Error adding custom model:", error);
+      if (!res.ok) return res.status === 409 ? "Provider configuration changed. Reload before saving." : "Failed to save";
+      await refreshCustomModels();
+      return null;
+    } catch {
+      return "Network error";
     }
   };
 
-  const handleEditCaps = (modelId, currentCaps = null) => {
-    setEditingModelCaps({ id: modelId, caps: currentCaps });
-    setShowAddCustomModel(true);
-  };
-
-  const handleDeleteCustomModel = async (modelId, type = "llm", providerAliasOverride = providerStorageAlias) => {
+  const handleDeleteCustomModel = async (model) => {
     try {
-      const params = new URLSearchParams({ providerAlias: providerAliasOverride, id: modelId, type });
+      const params = new URLSearchParams({ providerAlias: model.storageAlias || providerStorageAlias, id: model.id, type: model.storedType || model.type });
+      if (customCatalog?.importRevision) params.set("importRevision", customCatalog.importRevision);
       const res = await fetch(`/api/models/custom?${params}`, { method: "DELETE" });
-      if (res.ok) {
-        await fetchCustomModels();
-        if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("customModelChanged"));
-      }
-    } catch (error) {
-      console.log("Error deleting custom model:", error);
+      if (res.ok) await refreshCustomModels();
+      else setCustomError(res.status === 409 ? "Provider configuration changed. Reload before saving." : "Failed to remove model.");
+    } catch {
+      setCustomError("Network error");
     }
   };
 
@@ -799,7 +840,9 @@ function ProviderDetailPage() {
           continue;
         }
 
-        await handleAddCustomModel(cleanModelId, "llm", providerStorageAlias);
+        if (!providerRequestsRef.current) return;
+        const failure = await saveCustomModel({ id: cleanModelId, type: "llm" });
+        if (failure) { setCustomError(failure); return; }
         importedCount += 1;
       }
       
@@ -817,7 +860,8 @@ function ProviderDetailPage() {
   };
 
   const handleRunOneByOneTest = async () => {
-    if (oneByOneRunning || connections.length === 0) return;
+    if (oneByOneRunning || officialAgentOnly || connections.length === 0) return;
+    const signal = providerRequestsRef.current.lifetime.signal;
 
     const queuedState = Object.fromEntries(
       connections.map((connection) => [connection.id, { state: "queued", error: null }]),
@@ -835,6 +879,7 @@ function ProviderDetailPage() {
 
     try {
       for (let index = 0; index < connections.length; index += 1) {
+        if (signal.aborted) return;
         if (stopOneByOneRef.current) {
           setOneByOneSummary({
             total: connections.length,
@@ -854,9 +899,10 @@ function ProviderDetailPage() {
         }));
 
         try {
-          const res = await fetch(`/api/providers/${connection.id}/test`, { method: "POST" });
+          const res = await fetch(`/api/providers/${encodeURIComponent(connection.id)}/test`, { method: "POST", signal });
           const data = await res.json();
-          const valid = !!data.valid;
+          if (signal.aborted) return;
+          const valid = res.ok && data.valid === true;
 
           if (valid) {
             passed += 1;
@@ -869,9 +915,11 @@ function ProviderDetailPage() {
             [connection.id]: {
               state: valid ? "success" : "failed",
               error: valid ? null : (data.error || null),
+              code: valid ? null : data.code,
             },
           }));
         } catch (error) {
+          if (signal.aborted) return;
           failed += 1;
           setOneByOneResults((prev) => ({
             ...prev,
@@ -926,32 +974,6 @@ function ProviderDetailPage() {
     });
   }, []);
 
-  const handleBulkDelete = () => {
-    const count = selectedConnectionIds.length;
-    if (count === 0) return;
-    setConfirmState({
-      title: `Delete ${count} Connection${count > 1 ? "s" : ""}`,
-      message: `Delete ${count} connection${count > 1 ? "s" : ""}? This cannot be undone.`,
-      onConfirm: async () => {
-        setConfirmState(null);
-        let failed = 0;
-        const idsToDelete = [...selectedConnectionIds];
-        for (const id of idsToDelete) {
-          try {
-            const res = await fetch(`/api/providers/${id}`, { method: "DELETE" });
-            if (!res.ok) failed += 1;
-          } catch (error) {
-            console.log("Error deleting connection:", error);
-            failed += 1;
-          }
-        }
-        setConnections(prev => prev.filter(c => !idsToDelete.includes(c.id)));
-        setSelectedConnectionIds([]);
-        if (failed > 0) alert(`Deleted ${idsToDelete.length - failed} connection(s), ${failed} failed.`);
-      }
-    });
-  };
-
   const handleOAuthSuccess = () => {
     fetchConnections();
     fetchCustomModels();
@@ -1004,42 +1026,117 @@ function ProviderDetailPage() {
   };
 
   const handleUpdateConnection = async (formData) => {
+    const editor = connectionEditor.current;
+    if (!editor || editor.connection !== selectedConnection) return false;
     try {
-      const res = await fetch(`/api/providers/${selectedConnection.id}`, {
+      const res = await fetch(`/api/providers/${encodeURIComponent(selectedConnection.id)}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(formData),
       });
-      if (res.ok) {
-        await fetchConnections();
+      if (!res.ok) return false;
+      await fetchConnections();
+      if (connectionEditor.current === editor) {
+        connectionEditor.current = null;
         setShowEditModal(false);
       }
-    } catch (error) {
-      console.log("Error updating connection:", error);
+      return true;
+    } catch {
+      return false;
     }
   };
 
-  const handleUpdateConnectionStatus = useCallback(async (id, isActive) => {
-    try {
-      const res = await fetch(`/api/providers/${id}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ isActive }),
-      });
-      if (res.ok) {
-        setConnections(prev => prev.map(c => c.id === id ? { ...c, isActive } : c));
+  // A selection is a snapshot of the visible page, never an instruction to
+  // update the whole provider. Keep individual rejections selected for retry.
+  const changeConnections = useCallback(async (ids, action, bulk = true, undo = false) => {
+    const requests = providerRequestsRef.current;
+    if (!requests || requests.changingConnections || !ids.length) return;
+    requests.changingConnections = true;
+    requests.connectionMutation++;
+    setConnectionAction(action);
+    setConnectionResult(null);
+    const { signal } = requests.lifetime;
+    const deleting = action === "delete";
+    const isActive = action === "enable";
+    const succeeded = new Set();
+    const queue = ids.values();
+    const worker = async () => {
+      for (const id of queue) {
+        if (signal.aborted) break;
+        try {
+          const res = await fetch(`/api/providers/${encodeURIComponent(id)}`, deleting ? { method: "DELETE", signal } : {
+            method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ isActive }), signal,
+          });
+          if (!res.ok) continue;
+          if (!deleting) {
+            const { connection } = await res.json();
+            if (connection?.id !== id || connection.isActive !== isActive) continue;
+          }
+          succeeded.add(id);
+        } catch {
+          // Never replay an ambiguous mutation. Its selection stays visible.
+        }
       }
-    } catch (error) {
-      console.log("Error updating connection status:", error);
+    };
+    await Promise.all(Array.from({ length: Math.min(ids.length, 4) }, worker));
+    if (signal.aborted) return;
+    requests.changingConnections = false;
+    requests.connectionMutation++;
+    if (succeeded.size) {
+      setConnections(previous => deleting ? previous.filter(c => !succeeded.has(c.id))
+        : previous.map(c => succeeded.has(c.id) ? { ...c, isActive } : c));
+      invalidateModelTests(requests);
     }
-  }, []);
+    const failed = ids.filter(id => !succeeded.has(id));
+    if (bulk) setSelectedConnectionIds(previous => undo
+      ? [...new Set([...previous.filter(id => !succeeded.has(id)), ...failed])] : failed);
+    if (bulk || failed.length) setConnectionResult({
+      failed: failed.length, changed: succeeded.size, action,
+      undo: !deleting && bulk && !undo ? succeeded : null,
+    });
+    setConnectionAction(null);
+  }, [invalidateModelTests]);
+
+  const handleUpdateConnectionStatus = useCallback((id, isActive) =>
+    changeConnections([id], isActive ? "enable" : "disable", false), [changeConnections]);
 
   const { handleSwapPriority, listRef, moving, moveFailed } = useConnectionMove(
     providerId, connections, setConnections, fetchConnections
   );
 
-  const selectedConnections = connections.filter((conn) => selectedIds.has(conn.id));
-  const allSelected = connections.length > 0 && selectedConnections.length === connections.length;
+  const perPage = CONNECTIONS_PER_PAGE;
+  const pageCount = Math.max(1, Math.ceil(connections.length / perPage));
+  const pageIndex = connectionPage?.scope === providerScope ? Math.min(connectionPage.index, pageCount - 1) : 0;
+  const pageStart = pageIndex * perPage;
+  const visibleConnections = connections.slice(pageStart, pageStart + perPage);
+  const selectedConnections = visibleConnections.filter(conn => selectedIds.has(conn.id));
+  const allSelected = visibleConnections.length > 0 && selectedConnections.length === visibleConnections.length;
+  const canEnable = conn => !officialAgentOnly && !getConnectionHoldStatus(conn)
+    && oneByOneResults[conn.id]?.code !== UPSTREAM_ACCOUNT_POLICY_DENIED;
+  const disableIds = selectedConnections.filter(conn => conn.isActive !== false).map(conn => conn.id);
+  const enableIds = selectedConnections.filter(conn => conn.isActive === false && canEnable(conn)).map(conn => conn.id);
+  const undoIds = connectionResult?.undo ? visibleConnections.filter(conn => connectionResult.undo.has(conn.id)
+    && conn.isActive === (connectionResult.action === "enable") && (conn.isActive || canEnable(conn))).map(conn => conn.id) : [];
+  const changingConnections = !!connectionAction || moving || bulkUpdatingProxy;
+  const goToPage = (index) => {
+    setConnectionPage({ scope: providerScope, index });
+    setSelectedConnectionIds([]);
+    setConnectionResult(null);
+  };
+
+  const handleBulkDelete = () => {
+    const ids = selectedConnections.map(connection => connection.id);
+    const count = ids.length;
+    if (!count) return;
+    setConfirmState({
+      title: `Delete ${count} Connection${count > 1 ? "s" : ""}`,
+      message: `Delete ${count} connection${count > 1 ? "s" : ""}? This cannot be undone.`,
+      onConfirm: () => {
+        setConfirmState(null);
+        void changeConnections(ids, "delete");
+      },
+    });
+  };
 
   const toggleSelectConnection = (connectionId) => {
     setSelectedConnectionIds((prev) => (
@@ -1050,43 +1147,7 @@ function ProviderDetailPage() {
   };
 
   const toggleSelectAllConnections = () => {
-    if (allSelected) {
-      setSelectedConnectionIds([]);
-      return;
-    }
-    setSelectedConnectionIds(connections.map((conn) => conn.id));
-  };
-
-  const clearSelection = () => {
-    setSelectedConnectionIds([]);
-    setBulkProxyPoolId("__none__");
-  };
-
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      if (!cancelled) setSelectedConnectionIds((prev) => prev.filter((id) => connections.some((conn) => conn.id === id)));
-    })();
-    return () => { cancelled = true; };
-  }, [connections]);
-
-  const selectedProxySummary = (() => {
-    if (selectedConnections.length === 0) return "";
-    const poolIds = new Set(selectedConnections.map((conn) => conn.providerSpecificData?.proxyPoolId || "__none__"));
-    if (poolIds.size === 1) {
-      const onlyId = [...poolIds][0];
-      if (onlyId === "__none__") return "All selected currently unbound";
-      const pool = proxyPools.find((p) => p.id === onlyId);
-      return `All selected currently bound to ${pool?.name || onlyId}`;
-    }
-    return "Selected connections have mixed proxy bindings";
-  })();
-
-  const openBulkProxyModal = () => {
-    if (selectedConnections.length === 0) return;
-    const uniquePoolIds = [...new Set(selectedConnections.map((conn) => conn.providerSpecificData?.proxyPoolId || "__none__"))];
-    setBulkProxyPoolId(uniquePoolIds.length === 1 ? uniquePoolIds[0] : "__none__");
-    setShowBulkProxyModal(true);
+    setSelectedConnectionIds(allSelected ? [] : visibleConnections.map(conn => conn.id));
   };
 
   const closeBulkProxyModal = () => {
@@ -1138,20 +1199,15 @@ function ProviderDetailPage() {
   };
 
 
-  // Keep the expensive connection controls bounded. Selection, bulk actions,
-  // testing and the move buttons still operate on the full ordered list.
-  const perPage = CONNECTIONS_PER_PAGE;
-  const pageCount = Math.max(1, Math.ceil(connections.length / perPage));
-  const pageIndex = connectionPage?.scope === providerScope
-    ? Math.min(connectionPage.index, pageCount - 1) : 0;
-  const pageStart = pageIndex * perPage;
-  const goToPage = (index) => setConnectionPage({ scope: providerScope, index });
-
   // Stable row callbacks: memoized ConnectionRow instances re-render only
   // when their own connection/props change (decolua/9router#6100).
   const handleMoveUp = useCallback((index) => handleSwapPriority(index, index - 1), [handleSwapPriority]);
   const handleMoveDown = useCallback((index) => handleSwapPriority(index, index + 1), [handleSwapPriority]);
-  const handleEditConnection = useCallback((conn) => { setSelectedConnection(conn); setShowEditModal(true); }, []);
+  const handleEditConnection = useCallback((conn) => {
+    connectionEditor.current = { connection: conn };
+    setSelectedConnection(conn);
+    setShowEditModal(true);
+  }, []);
   const handleUpdateProxyForRow = useCallback(async (connId, proxyPoolId) => {
     try {
       const res = await fetch(`/api/providers/${connId}`, {
@@ -1178,28 +1234,29 @@ function ProviderDetailPage() {
         <span className="text-xs tabular-nums text-text-muted" aria-live="polite">
           {pageStart + 1}–{Math.min(pageStart + perPage, connections.length)} / {connections.length}
         </span>
-        <button type="button" aria-label="Previous page" disabled={!pageIndex}
+        <button type="button" aria-label="Previous page" disabled={changingConnections || !pageIndex}
           className="rounded p-1 hover:bg-black/5 disabled:opacity-35" onClick={() => goToPage(pageIndex - 1)}>
           <span aria-hidden="true" className="material-symbols-outlined text-[18px]">chevron_left</span>
         </button>
-        <button type="button" aria-label="Next page" disabled={pageIndex + 1 >= pageCount}
+        <button type="button" aria-label="Next page" disabled={changingConnections || pageIndex + 1 >= pageCount}
           className="rounded p-1 hover:bg-black/5 disabled:opacity-35" onClick={() => goToPage(pageIndex + 1)}>
           <span aria-hidden="true" className="material-symbols-outlined text-[18px]">chevron_right</span>
         </button>
       </div>
     )}
     {moveFailed && <p role="alert" className="pb-2 text-sm text-red-500">Failed to save</p>}
-    <fieldset key={pageIndex} ref={listRef} disabled={moving} aria-busy={moving} aria-label="Connections" tabIndex={-1}
+    <fieldset key={pageIndex} ref={listRef} disabled={changingConnections} aria-busy={changingConnections} aria-label="Connections" tabIndex={-1}
       className="flex min-w-0 flex-col divide-y divide-black/[0.03] dark:divide-white/[0.03] max-h-[500px] overflow-y-auto pr-1">
-      {connections.slice(pageStart, pageStart + perPage)
+      {visibleConnections
         .map((conn, offset) => (
           <div key={conn.id} className="flex min-w-0 items-stretch">
             <div className="flex shrink-0 items-center pl-1 sm:pl-2">
               <input
                 type="checkbox"
+                aria-label={`Select ${conn.displayName || conn.name || conn.email || `#${pageStart + offset + 1}`}`}
                 checked={selectedIds.has(conn.id)}
                 onChange={() => toggleSelectConnection(conn.id)}
-                className="h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary"
+                className="size-4 rounded border-border accent-primary focus:ring-primary"
               />
             </div>
             <div className="flex-1 min-w-0">
@@ -1214,7 +1271,6 @@ function ProviderDetailPage() {
                 onMoveDown={handleMoveDown}
                 onToggleActive={handleUpdateConnectionStatus}
                 autoPingOn={AUTO_PING_SETTINGS_KEYS[providerId] && conn.authType === "oauth" ? autoPing.connections[conn.id] === true : null}
-                autoPingProvider={providerId}
                 onAutoPingToggle={handleAutoPingConnection}
                 onUpdateProxy={handleUpdateProxyForRow}
                 onEdit={handleEditConnection}
@@ -1279,130 +1335,77 @@ function ProviderDetailPage() {
     </Modal>
   );
 
-  const handleTestModel = async (modelId) => {
+  const probeFor = (modelId, kind) => {
+    if (officialAgentOnly || isModelDisabled(modelId) || isModelRetired(providerId, modelId, undefined, kind)) return null;
+    const chat = kind === "llm";
+    if (chat && (serviceTierUnavailable || getServiceTierWarning(modelId))) return null;
+    const suffix = chat && resolveThinkingSuffix(modelId);
+    return {
+      model: `${providerStorageAlias}/${modelId}${suffix ? `(${suffix})` : ""}`,
+      kind,
+      ...(chat && hasServiceTiers ? { service_tier: serviceTierMode } : {}),
+    };
+  };
+
+  const handleTestModel = async (modelId, kind, testKey) => {
     const requests = providerRequestsRef.current;
-    if (requests?.scope !== providerScope || requests.modelTests.has(modelId)) return;
+    if (requests?.scope !== providerScope || requests.modelTests.has(testKey)) return;
     if (requests.thinkingMode !== thinkingMode || requests.serviceTierMode !== serviceTierMode) return;
-    const speedWarning = getServiceTierWarning(modelId);
-    if (serviceTierUnavailable || requests.speedSave || speedWarning) {
+    const chat = kind === "llm";
+    const speedWarning = chat && getServiceTierWarning(modelId);
+    if (chat && (serviceTierUnavailable || requests.speedSave || speedWarning)) {
       setModelsTestError(speedWarning || "Wait for processing speed settings to finish loading or saving.");
       return;
     }
-    const request = { scope: providerScope, context: modelTestContext, generation: requests.testGeneration };
+    const probe = probeFor(modelId, kind);
+    if (!probe) return;
+    const request = { scope: providerScope, context: modelTestContext, generation: requests.testGeneration, controller: new AbortController() };
     const isCurrent = () => providerRequestsRef.current === requests
-      && requests.testGeneration === request.generation && requests.modelTests.get(modelId) === request;
-    requests.modelTests.set(modelId, request);
-    setTestingModelRequests((previous) => ({ ...previous, [modelId]: request }));
-    const thinkingSuffix = resolveThinkingSuffix(modelId);
+      && requests.testGeneration === request.generation && requests.modelTests.get(testKey) === request;
+    requests.modelTests.set(testKey, request);
+    setTestingModelRequests((previous) => ({ ...previous, [testKey]: request }));
     try {
       const res = await fetch("/api/models/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model: `${providerStorageAlias}/${modelId}${thinkingSuffix ? `(${thinkingSuffix})` : ""}`,
-          kind: "llm",
-          ...(hasServiceTiers ? { service_tier: serviceTierMode } : {}),
-        }),
+        signal: request.controller.signal,
+        body: JSON.stringify(probe),
       });
       const data = await res.json();
       if (!isCurrent()) return;
       const ok = res.ok && data.ok;
-      setModelTestResults((previous) => ({ ...previous, [modelId]: { ...request, status: ok ? "ok" : "error" } }));
+      setModelTestResults((previous) => ({ ...previous, [testKey]: { ...request, status: ok ? "ok" : "error" } }));
       setModelsTestError(ok ? "" : (data.error || "Model not reachable"));
     } catch {
       if (!isCurrent()) return;
-      setModelTestResults((previous) => ({ ...previous, [modelId]: { ...request, status: "error" } }));
+      setModelTestResults((previous) => ({ ...previous, [testKey]: { ...request, status: "error" } }));
       setModelsTestError("Network error");
     } finally {
       if (isCurrent()) {
-        requests.modelTests.delete(modelId);
+        requests.modelTests.delete(testKey);
         setTestingModelRequests((previous) => {
-          if (previous[modelId] !== request) return previous;
+          if (previous[testKey] !== request) return previous;
           const updated = { ...previous };
-          delete updated[modelId];
+          delete updated[testKey];
           return updated;
         });
       }
     }
   };
 
-  const handleFetchLiveModels = async () => {
-    const connection = connections.find((item) => item.isActive !== false);
-    if (!connection?.id) {
-      setModelsTestError(translate("Add an API key/connection before fetching models"));
-      return;
-    }
-    setLiveFetching(true);
-    try {
-      const res = await fetch(`/api/providers/${connection.id}/models?refresh=1`, { cache: "no-store" });
-      const data = await res.json();
-      if (res.ok && Array.isArray(data.models) && data.models.length > 0) {
-        setLiveModels(data.models);
-        setLiveModelsSource({ providerId, connectionId: connection.id });
-        setModelsTestError("");
-      } else {
-        setLiveModels([]);
-        setLiveModelsSource(null);
-        setModelsTestError(data?.error ? `${translate("Failed to fetch models")}: ${data.error}` : translate("Failed to fetch models, please check the API key"));
-      }
-    } catch {
-      setLiveModels([]);
-      setLiveModelsSource(null);
-      setModelsTestError(translate("Failed to fetch models: network error"));
-    } finally {
-      setLiveFetching(false);
-    }
-  };
-
   const renderModelsSection = () => {
-    if (isCompatible) {
-      return (
-        <CompatibleModelsSection
-          providerStorageAlias={providerStorageAlias}
-          providerDisplayAlias={providerDisplayAlias}
-          modelAliases={modelAliases}
-          customModels={customModels}
-          copied={copied}
-          onCopy={copy}
-          onSetAlias={handleSetAlias}
-          onDeleteAlias={handleDeleteAlias}
-          onAddCustomModel={(modelId) => handleAddCustomModel(modelId, "llm", providerStorageAlias)}
-          onDeleteCustomModel={(modelId) => handleDeleteCustomModel(modelId, "llm", providerStorageAlias)}
-          connections={connections}
-          isAnthropic={isAnthropicCompatible}
-          onEditCaps={handleEditCaps}
-        />
-      );
-    }
-    // Combine hardcoded models with Kilo free models (deduplicated)
-    // Exclude non-llm models (embedding, tts, etc.) — they have dedicated pages under media-providers
-    const allModels = [
-      ...models,
-      ...filterAdvertisedModels(providerId, kiloFreeModels).filter((fm) => !models.some((m) => m.id === fm.id)),
-    ].filter((m) => { const k = getModelKind(m); return !k || k === "llm"; });
-    const lowerQuery = modelSearch.trim().toLowerCase();
-    const matchesQuery = (m) =>
-      !lowerQuery ||
-      m.id.toLowerCase().includes(lowerQuery) ||
-      String(m.name || "").toLowerCase().includes(lowerQuery);
-    const displayModels = allModels
-      .filter((m) => !isModelDisabled(m.id))
-      .filter(matchesQuery);
-    const storedDisabledModels = getModelsByProviderId(providerId).filter((m) =>
-      getModelKind(m, "llm") === "llm" && !allModels.some((current) => current.id === m.id));
-    const disabledDisplayModels = [...allModels, ...storedDisabledModels]
-      .filter((m) => isModelDisabled(m.id))
-      .filter(matchesQuery);
-    const customModelRows = getProviderCustomModelRows({
-      customModels,
-      modelAliases,
-      providerAlias: providerStorageAlias,
-      builtInModels: models,
-      type: "llm",
-    });
-
+    const { enabled, disabled, kinds } = visibleModels;
+    const disabledOnly = modelFilter === "disabled";
+    if (disabledError) return (
+      <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-red-500">
+        Failed to load disabled models.
+        <Button variant="secondary" size="sm" onClick={fetchDisabledModels}>Retry</Button>
+      </div>
+    );
+    if (!disabledModelIds) return <p role="status" className="text-sm text-text-muted">Fetching...</p>;
     return (
       <div>
+        {customError && <p role="alert" className="mb-3 text-sm text-red-500">{customError}</p>}
         <div className="mb-3 flex flex-wrap items-center gap-2">
           <input
             type="text"
@@ -1412,11 +1415,18 @@ function ProviderDetailPage() {
             aria-label="Search models..."
             className="min-h-11 w-full min-w-0 rounded-lg border border-border bg-surface px-3 py-2 text-sm text-text-main placeholder:text-text-muted/70 focus:outline-none focus:ring-2 focus:ring-primary/30 sm:w-64"
           />
+          {(kinds.size > 1 || modelTypeFilter !== "all") && (
+            <select aria-label="Model type" value={modelTypeFilter} onChange={event => setModelTypeFilter(event.target.value)}
+              className="min-h-10 max-w-full rounded-lg border border-border bg-surface px-2 text-sm text-text-main">
+              <option value="all">All types</option>
+              {[...kinds].map(kind => <option key={kind} value={kind}>{MODEL_KIND_LABELS[kind] || kind}</option>)}
+            </select>
+          )}
           <div className="flex max-w-full flex-wrap items-center gap-1">
             {[
-              { key: "all", label: `All (${allModels.length})` },
-              { key: "enabled", label: `Enabled (${displayModels.length})` },
-              { key: "disabled", label: `Disabled (${disabledDisplayModels.length})` },
+              { key: "all", label: `All (${enabled.length + disabled.length})` },
+              { key: "enabled", label: `Enabled (${enabled.length})` },
+              { key: "disabled", label: `Disabled (${disabled.length})` },
             ].map((opt) => (
               <button
                 key={opt.key}
@@ -1432,87 +1442,53 @@ function ProviderDetailPage() {
               </button>
             ))}
           </div>
-          <button
-            onClick={handleFetchLiveModels}
-            disabled={liveFetching || connections.length === 0}
-            title={connections.length === 0 ? translate("Add an API key/connection first") : translate("Fetch live models for this provider")}
-            className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs border border-primary/30 text-primary hover:bg-primary/5 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-          >
-            <span className="material-symbols-outlined text-[13px]" style={liveFetching ? { animation: "spin 1s linear infinite" } : undefined}>
-              {liveFetching ? "progress_activity" : "refresh"}
-            </span>
-            {liveFetching ? translate("Fetching...") : translate("Fetch Models")}
-          </button>
+          <Button size="sm" icon="add" disabled={!customCatalog} onClick={() => {
+            setEditingModelCaps(null);
+            setShowAddCustomModel(true);
+          }}>Add Model</Button>
+          {isCompatible ? (
+            <CompatibleModelsSection connections={activeConnections} providerId={providerId} apiType={providerNode?.apiType}
+              existing={availableModels} importRevision={customCatalog?.importRevision} onRefresh={refreshCustomModels} />
+          ) : (
+            <Button size="sm" variant="secondary" icon="refresh" disabled={!liveConnectionId} loading={liveFetching}
+              onClick={() => loadLiveModels(true)} title={!liveConnectionId ? translate("Add an API key/connection first") : translate("Fetch live models for this provider")}>
+              {liveFetching ? translate("Fetching...") : translate("Fetch Models")}
+            </Button>
+          )}
         </div>
         <div className="provider-model-grid">
-        {/* Custom models first */}
-        {customModelRows.map((model) => (
-          <ModelRow
-            key={`${model.source}-${model.fullModel}`}
-            model={{ id: model.id, name: model.name }}
-            fullModel={`${providerDisplayAlias}/${model.id}`}
-            alias={model.alias}
-            copied={copied}
-            onCopy={copy}
-            onSetAlias={() => {}}
-            onDeleteAlias={() => {
-              if (model.source === "custom") {
-                handleDeleteCustomModel(model.id, "llm", providerStorageAlias);
-              } else {
-                handleDeleteAlias(model.alias);
-              }
-            }}
-            testStatus={getModelTestStatus(model.id)}
-            onTest={connections.length > 0 || isFreeNoAuth ? () => handleTestModel(model.id) : undefined}
-            isTesting={isModelTesting(model.id)}
-            isCustom
-            isFree={false}
-            caps={getCaps(`${providerId}/${model.id}`)}
-            thinkingSuffix={resolveThinkingSuffix(model.id)}
-            serviceTierWarning={getServiceTierWarning(model.id)}
-            testDisabledReason={serviceTierUnavailable ? "Processing speed settings are loading or saving" : getServiceTierWarning(model.id)}
-            onEditCaps={() => handleEditCaps(model.id, getCaps(`${providerId}/${model.id}`))}
-          />
-        ))}
-
-        {modelFilter !== "disabled" && displayModels.map((model) => {
-          const fullModel = `${providerStorageAlias}/${model.id}`;
-          const oldFormatModel = `${providerId}/${model.id}`;
-          const existingAlias = Object.entries(modelAliases).find(
-            ([, m]) => m === fullModel || m === oldFormatModel
-          )?.[0];
-          return (
-            <ModelRow
-              key={model.id}
-              model={model}
-              fullModel={`${providerDisplayAlias}/${model.id}`}
-              alias={existingAlias}
-              copied={copied}
-              onCopy={copy}
-              onSetAlias={(alias) => handleSetAlias(model.id, alias, providerStorageAlias)}
-              onDeleteAlias={() => handleDeleteAlias(existingAlias)}
-              testStatus={getModelTestStatus(model.id)}
-              onTest={connections.length > 0 || isFreeNoAuth ? () => handleTestModel(model.id) : undefined}
-              isTesting={isModelTesting(model.id)}
-              isFree={model.isFree}
-              onDisable={() => handleDisableModel(model.id)}
-              caps={getCaps(`${providerId}/${model.id}`)}
-              thinkingSuffix={resolveThinkingSuffix(model.id)}
-              serviceTierWarning={getServiceTierWarning(model.id)}
-              testDisabledReason={serviceTierUnavailable ? "Processing speed settings are loading or saving" : getServiceTierWarning(model.id)}
-              onEditCaps={() => handleEditCaps(model.id, getCaps(`${providerId}/${model.id}`))}
-            />
-          );
-        })}
-
-        {/* Add model button — inline, same style as model chips */}
-        <button
-          onClick={() => setShowAddCustomModel(true)}
-          className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-primary/40 px-3 py-2 text-xs text-primary transition-colors hover:border-primary hover:bg-primary/5 sm:w-auto"
-        >
-          <span className="material-symbols-outlined text-sm">add</span>
-          Add Model
-        </button>
+          {!disabledOnly && enabled.map(model => {
+            const kind = getModelKind(model, "llm");
+            const testKey = `${kind}|${model.id}`;
+            const chat = kind === "llm";
+            const supported = modelKinds.includes(kind);
+            const route = `${providerDisplayAlias}/${model.id}`;
+            const tierWarning = chat ? getServiceTierWarning(model.id) : null;
+            const canTest = !officialAgentOnly && canProbeModelKind(kind) && supported && (activeConnections.length > 0 || isFreeNoAuth)
+              && !isModelRetired(providerId, model.id, undefined, kind);
+            let caps = chat || kind === "imageToText" ? getCaps(`${providerId}/${model.id}`) : null;
+            if (model.source === "custom" && (chat || kind === "imageToText")) {
+              caps = { ...caps, ...(kind === "imageToText" ? { vision: true } : {}), ...model.caps };
+            }
+            if (caps?.audioInput && !supportsChatAudio(providerId, model.id, providerNode?.apiType)) caps = { ...caps, audioInput: false };
+            const remove = model.source === "custom" ? () => handleDeleteCustomModel(model)
+              : model.source === "legacyAlias" ? () => handleDeleteAlias(model.alias) : undefined;
+            return (
+              <ModelRow key={testKey} model={model} fullModel={route} copied={copied} onCopy={copy}
+                onDeleteAlias={remove} onDisable={chat ? () => changeDisabledModels([model.id]) : undefined}
+                testStatus={getModelTestStatus(testKey)} isTesting={isModelTesting(testKey)}
+                onTest={canTest ? () => handleTestModel(model.id, kind, testKey) : undefined}
+                caps={caps} thinkingSuffix={chat ? resolveThinkingSuffix(model.id) : null}
+                serviceTierWarning={supported ? tierWarning : "This provider does not support the saved model type."}
+                testDisabledReason={chat && serviceTierUnavailable ? "Processing speed settings are loading or saving" : tierWarning}
+                onEditCaps={customCatalog && supported ? () => {
+                  setEditingModelCaps({ ...model, type: kind, caps: model.source === "custom" ? model.caps : null });
+                  setShowAddCustomModel(true);
+                } : undefined} />
+            );
+          })}
+          {(!enabled.length || disabledOnly) && (!disabled.length || modelFilter === "enabled") && customCatalog &&
+            <p className="w-full py-3 text-sm text-text-muted" role="status">No models found</p>}
 
         {/* Import Qoder models button — only show for qoder provider */}
         {providerId === "qoder" && connections.some((conn) => conn.isActive !== false) && (
@@ -1529,14 +1505,10 @@ function ProviderDetailPage() {
         )}
 
         {/* Suggested models from provider API — show only models not yet added */}
-        {suggestedModels.length > 0 && (() => {
-          const addedFullModels = new Set([
-            ...Object.values(modelAliases),
-            ...customModelRows.map((model) => model.fullModel),
-          ]);
-          const hardcodedIds = new Set(models.map((m) => m.id));
+        {!disabledOnly && customCatalog && !modelSearch.trim() && modelTypeFilter === "all" && suggestedModels.length > 0 && (() => {
+          const addedIds = new Set(availableModels.map(model => model.id));
           const notAdded = filterAdvertisedModels(providerId, suggestedModels).filter(
-            (m) => !addedFullModels.has(`${providerStorageAlias}/${m.id}`) && !hardcodedIds.has(m.id)
+            m => !addedIds.has(m.id) && !isModelDisabled(m.id) && catalogModelKind(m) === "llm"
           );
           if (notAdded.length === 0) return null;
           return (
@@ -1547,7 +1519,8 @@ function ProviderDetailPage() {
                   <button
                     key={m.id}
                     onClick={async () => {
-                      await handleAddCustomModel(m.id, "llm", providerStorageAlias);
+                      const failure = await saveCustomModel({ id: m.id, type: "llm" });
+                      if (failure) setCustomError(failure);
                     }}
                     className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-black/10 dark:border-white/10 text-xs text-text-muted hover:text-primary hover:border-primary/40 hover:bg-primary/5 transition-colors"
                     title={`${m.name} · ${(m.contextLength / 1000).toFixed(0)}k ctx`}
@@ -1562,24 +1535,25 @@ function ProviderDetailPage() {
         })()}
 
         {/* Disabled models — restorable */}
-        {modelFilter !== "enabled" && disabledDisplayModels.length > 0 && (
+        {modelFilter !== "enabled" && disabled.length > 0 && (
           <div className="w-full mt-2">
-            <p className="text-xs text-text-muted mb-2">Disabled models ({disabledDisplayModels.length}):</p>
+            <p className="text-xs text-text-muted mb-2">Disabled models ({disabled.length}):</p>
             <div className="flex flex-wrap gap-2">
-              {disabledDisplayModels.map((m) => {
-                const retired = isModelRetired(providerId, m.id, undefined, "llm");
+              {disabled.map((m) => {
+                const kind = getModelKind(m, "llm");
+                const retired = isModelRetired(providerId, m.id, undefined, kind);
                 return (
                   <button
                     key={m.id}
                     type="button"
-                    onClick={() => handleEnableModel(m.id)}
-                    disabled={retired}
+                    onClick={() => changeDisabledModels([m.id], true)}
+                    disabled={retired || isModelDisabled("*")}
                     className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-dashed border-black/10 dark:border-white/10 text-xs text-text-muted enabled:hover:text-primary enabled:hover:border-primary/40 enabled:hover:bg-primary/5 transition-colors"
                     title={retired ? "Retired by the provider" : "Restore model"}
                   >
                     {!retired && <span className="material-symbols-outlined text-[13px]">add</span>}
                     {m.id}
-                    <ModelLifecycleBadge provider={providerId} model={m.id} kind="llm" />
+                    <ModelLifecycleBadge provider={providerId} model={m.id} kind={kind} />
                   </button>
                 );
               })}
@@ -1809,28 +1783,19 @@ function ProviderDetailPage() {
                   variant="secondary"
                   icon="lan"
                   onClick={() => setShowBulkProxyModal(true)}
+                  disabled={changingConnections}
                 >
                   Apply Proxy
                 </Button>
               )}
               {connections.length > 0 && (
                 <>
-                  {selectedConnectionIds.length > 0 && (
-                    <Button
-                      size="sm"
-                      variant="danger"
-                      icon="delete"
-                      onClick={handleBulkDelete}
-                    >
-                      Delete Selected ({selectedConnectionIds.length})
-                    </Button>
-                  )}
                   <Button
                     size="sm"
                     variant="secondary"
                     icon="sync"
                     onClick={handleRunOneByOneTest}
-                    disabled={oneByOneRunning}
+                    disabled={oneByOneRunning || changingConnections || officialAgentOnly}
                   >
                     {oneByOneRunning ? "Testing Connection One-by-One..." : "Test Connection One-by-One"}
                   </Button>
@@ -1872,6 +1837,16 @@ function ProviderDetailPage() {
             </div>
           </div>
 
+          {connectionAction && <p role="status" className="mb-2 text-xs text-text-muted">Updating connections...</p>}
+          {connectionResult && (
+            <div role={connectionResult.failed ? "alert" : "status"} className="mb-3 flex flex-wrap items-center gap-3 text-xs text-text-muted">
+              <span>Updated: {connectionResult.changed}</span>
+              {!!connectionResult.failed && <span className="text-red-500">Failed: {connectionResult.failed}</span>}
+              {undoIds.length > 0 && <Button size="sm" variant="secondary" icon="undo"
+                disabled={changingConnections || oneByOneRunning}
+                onClick={() => changeConnections(undoIds, connectionResult.action === "enable" ? "disable" : "enable", true, true)}>Undo</Button>}
+            </div>
+          )}
           {officialAgentOnly && connections.length === 0 ? (
             <p className="text-sm text-text-muted">No saved connections.</p>
           ) : connections.length === 0 ? (
@@ -1945,19 +1920,32 @@ function ProviderDetailPage() {
                   </div>
                 </div>
               )}
-              {connections.length > 0 && (
-                <div className="mb-3 flex items-center gap-2 border-b border-black/[0.03] pb-2 dark:border-white/[0.03]">
-                  <label className="flex cursor-pointer items-center gap-1.5 text-xs text-text-muted hover:text-primary">
-                    <input
-                      type="checkbox"
-                      checked={allSelected}
-                      onChange={toggleSelectAllConnections}
-                      className="h-3.5 w-3.5 rounded border-gray-300 text-primary focus:ring-primary"
-                    />
-                    Select All
-                  </label>
-                </div>
-              )}
+              <div className="mb-3 flex flex-wrap items-center gap-2 border-b border-border-subtle pb-2">
+                <label className="flex min-h-10 cursor-pointer items-center gap-2 text-xs text-text-muted">
+                  <input type="checkbox" checked={allSelected} disabled={changingConnections}
+                    ref={element => { if (element) element.indeterminate = !allSelected && selectedConnections.length > 0; }}
+                    onChange={toggleSelectAllConnections} className="size-4 rounded border-border accent-primary" />
+                  {pageCount > 1 ? "Select Page" : "Select All"}
+                </label>
+                {selectedConnections.length > 0 && (
+                  <>
+                    <Button size="sm" variant="ghost" onClick={() => setSelectedConnectionIds([])} disabled={changingConnections}>Clear selection</Button>
+                    <div className="flex min-w-0 flex-wrap gap-2 sm:ml-auto">
+                      {disableIds.length > 0 && (
+                        <Button size="sm" variant="secondary" icon="pause" disabled={changingConnections || oneByOneRunning}
+                          onClick={() => changeConnections(disableIds, "disable")}>Disable Selected</Button>
+                      )}
+                      {enableIds.length > 0 && (
+                        <Button size="sm" variant="secondary" icon="play_arrow" disabled={changingConnections || oneByOneRunning}
+                          onClick={() => changeConnections(enableIds, "enable")}>Enable Selected</Button>
+                      )}
+                      <Button size="sm" variant="danger" icon="delete" onClick={handleBulkDelete} disabled={changingConnections || oneByOneRunning}>
+                        Delete Selected ({selectedConnections.length})
+                      </Button>
+                    </div>
+                  </>
+                )}
+              </div>
               {connectionsList}
               {!isCompatible && !officialAgentOnly && (
                 <div className="mt-4 grid grid-cols-1 gap-2 sm:flex">
@@ -2080,17 +2068,18 @@ function ProviderDetailPage() {
               </label>
             )}
           </div>
-          {!isCompatible && (() => {
-            const allIds = [
-              ...models,
-              ...filterAdvertisedModels(providerId, kiloFreeModels).filter((fm) => !models.some((m) => m.id === fm.id)),
-            ].filter((m) => { const k = getModelKind(m); return !k || k === "llm"; }).map((m) => m.id);
-            const activeIds = allIds.filter((id) => !isModelDisabled(id));
+          {disabledModelIds && !disabledError && (() => {
+            const activeIds = modelFilter === "disabled" ? [] : visibleModels.enabled.filter(model => getModelKind(model, "llm") === "llm").map(model => model.id);
             return (
-              <div className="flex gap-2">
-                {disabledModelIds.length > 0 && (
-                  <Button size="sm" variant="secondary" icon="restart_alt" onClick={handleEnableAll}>
-                    Active All
+              <div className="flex flex-wrap gap-2">
+                {isModelDisabled("*") && (
+                  <Button size="sm" variant="secondary" icon="play_arrow" onClick={() => changeDisabledModels(["*"], true)}>
+                    Enable provider
+                  </Button>
+                )}
+                {disabledModelIds.length > 0 && !modelSearch.trim() && modelTypeFilter === "all" && modelFilter !== "enabled" && (
+                  <Button size="sm" variant="secondary" icon="restart_alt" onClick={() => changeDisabledModels([], true)}>
+                    Enable All
                   </Button>
                 )}
                 {activeIds.length > 0 && (
@@ -2196,11 +2185,15 @@ function ProviderDetailPage() {
         }}
       />
       <EditConnectionModal
+        key={selectedConnection?.id}
         isOpen={showEditModal}
         connection={selectedConnection}
         proxyPools={proxyPools}
         onSave={handleUpdateConnection}
-        onClose={() => setShowEditModal(false)}
+        onClose={() => {
+          connectionEditor.current = null;
+          setShowEditModal(false);
+        }}
       />
       {isCompatible && (
         <EditCompatibleNodeModal
@@ -2215,12 +2208,23 @@ function ProviderDetailPage() {
         isOpen={showAddCustomModel}
         providerAlias={providerStorageAlias}
         providerDisplayAlias={providerDisplayAlias}
-        initialModelId={editingModelCaps?.id || ""}
-        initialCaps={editingModelCaps?.caps || null}
-        onSave={async (modelId, caps) => {
-          await handleAddCustomModel(modelId, "llm", providerStorageAlias, caps);
-          setEditingModelCaps(null);
-          setShowAddCustomModel(false);
+        providerId={providerId}
+        apiType={providerNode?.apiType}
+        initialModel={editingModelCaps}
+        getCaps={getCaps}
+        allowTest={!officialAgentOnly && (activeConnections.length > 0 || isFreeNoAuth)}
+        probeFor={probeFor}
+        onSave={async model => {
+          if (!editingModelCaps && availableModels.some(row => row.id === model.id && getModelKind(row, "llm") === model.type)) {
+            return "Model already exists for this provider.";
+          }
+          const error = await saveCustomModel(model, editingModelCaps?.storageAlias);
+          if (!error && !editingModelCaps) {
+            setModelSearch("");
+            setModelFilter("all");
+            setModelTypeFilter("all");
+          }
+          return error;
         }}
         onClose={() => {
           setEditingModelCaps(null);

@@ -1,82 +1,76 @@
 import { describe, expect, it } from "vitest";
 import { VertexExecutor } from "../../open-sse/executors/vertex.js";
 
-// G04 source: decolua/9router@9c1419100c2c3db083e850f9572968d942fac7f9.
-// These are real executor URLs, not a second implementation of the builder.
 const model = "gemini-2.5-flash";
 const modes = [
-  { stream: false, action: "generateContent", query: "?key=fixture-key" },
-  { stream: true, action: "streamGenerateContent", query: "?alt=sse&key=fixture-key" },
+  { stream: false, action: "generateContent" },
+  { stream: true, action: "streamGenerateContent?alt=sse" },
+];
+const locations = [
+  ["global", "https://aiplatform.googleapis.com"],
+  ["eu", "https://aiplatform.eu.rep.googleapis.com"],
+  ["us", "https://aiplatform.us.rep.googleapis.com"],
+  ["europe-west1", "https://europe-west1-aiplatform.googleapis.com"],
 ];
 
-describe.each(modes)("Vertex routes (stream=$stream)", ({ stream, action, query }) => {
-  it.each(["eu", "us", "global", "europe-west1"])("honors a raw-key project in %s", (location) => {
+describe.each(modes)("Vertex routes (stream=$stream)", ({ stream, action }) => {
+  it.each(locations)("honors the configured %s origin and resource on Gemini and Partner", (location, origin) => {
+    for (const auth of [{ apiKey: "fixture-key" }, { accessToken: "fixture-token" }]) {
+      const credentials = { ...auth, providerSpecificData: { projectId: "research-project", location } };
+      const endpoint = `${origin}/v1/projects/research-project/locations/${location}`;
+      expect(new VertexExecutor().buildUrl(model, stream, 0, credentials)).toBe(`${endpoint}/publishers/google/models/${model}:${action}`);
+      expect(new VertexExecutor("vertex-partner").buildUrl("qwen/fixture-model", stream, 0, credentials))
+        .toBe(`${endpoint}/endpoints/openapi/chat/completions`);
+    }
+  });
+
+  it.each([undefined, null, ""])("defaults an explicit raw-key project to global when location=%s", location => {
     const url = new VertexExecutor().buildUrl(model, stream, 0, {
       apiKey: "fixture-key", providerSpecificData: { projectId: "research-project", location },
     });
-    expect(url).toBe(`https://aiplatform.googleapis.com/v1/projects/research-project/locations/${location}/publishers/google/models/gemini-2.5-flash:${action}${query}`);
+    expect(url).toBe(`https://aiplatform.googleapis.com/v1/projects/research-project/locations/global/publishers/google/models/${model}:${action}`);
   });
 
-  it.each([undefined, null, ""])("defaults an explicit raw-key project to global when location=%s", (location) => {
+  it.each([undefined, null, ""])("retains express mode when project=%s and no region is requested", projectId => {
     const url = new VertexExecutor().buildUrl(model, stream, 0, {
-      apiKey: "fixture-key", providerSpecificData: { projectId: "research-project", location },
+      apiKey: "fixture-key", providerSpecificData: { projectId },
     });
-    expect(url).toBe(`https://aiplatform.googleapis.com/v1/projects/research-project/locations/global/publishers/google/models/gemini-2.5-flash:${action}${query}`);
-  });
-
-  it.each([undefined, null, ""])("retains the legacy projectless route when project=%s", (projectId) => {
-    const url = new VertexExecutor().buildUrl(model, stream, 0, {
-      apiKey: "fixture-key", providerSpecificData: { projectId, location: "eu" },
-    });
-    expect(url).toBe(`https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:${action}${query}`);
+    expect(url).toBe(`https://aiplatform.googleapis.com/v1/publishers/google/models/${model}:${action}`);
   });
 
   it("accepts a numeric project number without changing its path segment", () => {
     const url = new VertexExecutor().buildUrl(model, stream, 0, {
       apiKey: "fixture-key", providerSpecificData: { projectId: "123456789012" },
     });
-    expect(new URL(url).pathname).toBe(`/v1/projects/123456789012/locations/global/publishers/google/models/gemini-2.5-flash:${action}`);
+    expect(url).toBe(`https://aiplatform.googleapis.com/v1/projects/123456789012/locations/global/publishers/google/models/${model}:${action}`);
   });
 
   it.each([
     { name: "access token", credentials: { accessToken: "fixture-token", providerSpecificData: { projectId: "oauth-project" } } },
     { name: "service account", credentials: { apiKey: JSON.stringify({ type: "service_account", client_email: "fixture@example.invalid", private_key: "not-a-real-key", project_id: "oauth-project" }) } },
     { name: "ADC", credentials: { apiKey: JSON.stringify({ type: "authorized_user", client_id: "fixture-client", client_secret: "fixture-secret", refresh_token: "fixture-refresh", quota_project_id: "oauth-project" }) } },
-  ])("preserves the OAuth regional default for $name", ({ credentials }) => {
-    const url = new VertexExecutor().buildUrl(model, stream, 0, credentials);
-    expect(url).toBe(`https://aiplatform.googleapis.com/v1/projects/oauth-project/locations/us-central1/publishers/google/models/gemini-2.5-flash:${action}${stream ? "?alt=sse" : ""}`);
-    expect(new URL(url).searchParams.has("key")).toBe(false);
-  });
-
-  it.each(["eu", "us", "global", "asia-east1"])("retains explicit OAuth location %s and Bearer auth", (location) => {
+  ])("preserves the OAuth regional default for $name and routes reviewed global models separately", ({ credentials }) => {
     const executor = new VertexExecutor();
-    const credentials = { accessToken: "fixture-token", providerSpecificData: { projectId: "oauth-project", location } };
-    const url = executor.buildUrl(model, stream, 0, credentials);
-    expect(new URL(url).pathname).toBe(`/v1/projects/oauth-project/locations/${location}/publishers/google/models/gemini-2.5-flash:${action}`);
-    expect(executor.buildHeaders(credentials, stream)).toMatchObject({ Authorization: "Bearer fixture-token" });
+    expect(executor.buildUrl(model, stream, 0, credentials))
+      .toBe(`https://us-central1-aiplatform.googleapis.com/v1/projects/oauth-project/locations/us-central1/publishers/google/models/${model}:${action}`);
+    expect(executor.buildUrl("gemini-4-argon(high)", stream, 0, credentials))
+      .toBe(`https://aiplatform.googleapis.com/v1/projects/oauth-project/locations/global/publishers/google/models/gemini-4-argon:${action}`);
   });
 
-  it("keeps partner models on the global OpenAI endpoint", () => {
-    const url = new VertexExecutor("vertex-partner").buildUrl("qwen/fixture-model", stream, 0, {
-      apiKey: "fixture-key", providerSpecificData: { projectId: "partner-project", location: "eu" },
-    });
-    expect(url).toBe("https://aiplatform.googleapis.com/v1/projects/partner-project/locations/global/endpoints/openapi/chat/completions?key=fixture-key");
-  });
-
-  it("encodes a raw key as exactly one query value on Gemini and partner routes", () => {
-    const apiKey = "fixture+key&alt=wrong&key=second#fragment%/?=雪";
+  it("sends each credential once in the corresponding header, never in a URL or another auth scheme", () => {
+    const apiKey = "fixture+key&alt=wrong&key=second#fragment%/?=";
     for (const provider of ["vertex", "vertex-partner"]) {
-      for (const projectId of [undefined, "research-project"]) {
-        if (provider === "vertex-partner" && !projectId) continue;
-        const executor = new VertexExecutor(provider);
-        const url = new URL(executor.buildUrl(model, stream, 0, { apiKey, providerSpecificData: { projectId } }));
-        expect(url.origin).toBe("https://aiplatform.googleapis.com");
-        expect(url.hash).toBe("");
-        expect(url.searchParams.getAll("key")).toEqual([apiKey]);
-        expect(url.searchParams.getAll("alt")).toEqual(provider === "vertex" && stream ? ["sse"] : []);
-        expect([...url.searchParams.keys()]).toHaveLength(provider === "vertex" && stream ? 2 : 1);
-        expect(executor.buildHeaders({ apiKey }, stream).Authorization).toBeUndefined();
-      }
+      const executor = new VertexExecutor(provider);
+      const credentials = { apiKey, providerSpecificData: { projectId: "research-project" } };
+      const url = new URL(executor.buildUrl(model, stream, 0, credentials));
+      expect(url.origin).toBe("https://aiplatform.googleapis.com");
+      expect(url.hash).toBe("");
+      expect(url.search).toBe(provider === "vertex" && stream ? "?alt=sse" : "");
+      expect(executor.buildHeaders(credentials, stream)).toMatchObject({ "x-goog-api-key": apiKey });
+      expect(executor.buildHeaders(credentials, stream)).not.toHaveProperty("Authorization");
+      const bearer = executor.buildHeaders({ ...credentials, accessToken: "fixture-token" }, stream);
+      expect(bearer.Authorization).toBe("Bearer fixture-token");
+      expect(bearer).not.toHaveProperty("x-goog-api-key");
     }
   });
 });
@@ -107,6 +101,16 @@ describe("Vertex route input safety", () => {
     ["location", ["eu"]],
     ["location", false],
     ["location", 0],
+    ["location", "constructor"],
+    ["location", "unknown-region1"],
+    ["location", "us-central1-"],
+    ["baseUrl", "https://aiplatform.googleapis.com@attacker.invalid"],
+    ["baseUrl", "https://attacker.invalid/aiplatform.googleapis.com"],
+    ["baseUrl", "https://aiplatform.googleapis.com.attacker.invalid"],
+    ["baseUrl", "https://aiplatform.googleapis.com/v1/../v1"],
+    ["baseUrl", "https://aiplatform.googleapis.com?key=fixture-secret"],
+    ["baseUrl", "http://aiplatform.googleapis.com"],
+    ["baseUrl", "https://aiplatform.us.rep.googleapis.com"],
   ])("rejects malformed %s without exposing credentials (%j)", (field, value) => {
     for (const provider of ["vertex", "vertex-partner"]) {
       for (const auth of [{ apiKey: "fixture-secret-key" }, { accessToken: "fixture-secret-token" }]) {
@@ -114,20 +118,30 @@ describe("Vertex route input safety", () => {
         let error;
         try { new VertexExecutor(provider).buildUrl(model, true, 0, credentials); } catch (caught) { error = caught; }
         expect(error).toBeInstanceOf(Error);
-        expect(error.message).toMatch(field === "projectId" ? /project/i : /location/i);
-        expect(error.message).not.toContain("fixture-secret");
-        expect(error.message).not.toContain("attacker");
-        expect(error.message).not.toContain("key=");
+        expect(error.message).toMatch({ projectId: /project/i, location: /location/i, baseUrl: /endpoint/i }[field]);
+        expect(error.message).not.toMatch(/fixture-secret|attacker|key=/);
       }
     }
   });
 
-  it.each(["../other?key=leak", "gemini#fragment", "gemini:generateContent", "gemini%2fforged", "gemini\\forged"])("rejects model path/query injection: %s", (unsafeModel) => {
-    expect(() => new VertexExecutor().buildUrl(unsafeModel, true, 0, { apiKey: "fixture-secret-key" })).toThrow(/model/i);
+  it.each(["", "/", "/v1", "/v1/"])("keeps exactly one API version on a registered base ending in %s", suffix => {
+    const url = new VertexExecutor().buildUrl("gemini-4-argon(high)", false, 0, {
+      apiKey: "fixture-key", providerSpecificData: { baseUrl: `https://aiplatform.googleapis.com${suffix}` },
+    });
+    expect(url).toBe("https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-4-argon:generateContent");
   });
 
-  it("requires a project for OAuth and partner routes", () => {
+  it.each(["../other?key=leak", "gemini#fragment", "gemini:generateContent", "gemini%2fforged", "gemini\\forged",
+    "gemini(../wrong)", "gemini(invalid)", "gemini(high)(low)", "gemini(high)\n", "invalid/path/extra", "a".repeat(257)])("rejects model path or suffix injection: %s", unsafeModel => {
+    for (const provider of ["vertex", "vertex-partner"]) {
+      expect(() => new VertexExecutor(provider).buildUrl(unsafeModel, true, 0, { apiKey: "fixture-secret-key" }))
+        .toThrow(expect.objectContaining({ code: "unsupported_parameter", param: "model" }));
+    }
+  });
+
+  it("requires a project for OAuth and partner routes, and never silently sends regional Gemini prompts through global express mode", () => {
     expect(() => new VertexExecutor().buildUrl(model, false, 0, { accessToken: "fixture-secret-token" })).toThrow(/project/i);
     expect(() => new VertexExecutor("vertex-partner").buildUrl(model, false, 0, { apiKey: "fixture-secret-key" })).toThrow(/project/i);
+    expect(() => new VertexExecutor().buildUrl(model, false, 0, { apiKey: "fixture-secret-key", providerSpecificData: { location: "eu" } })).toThrow(/project/i);
   });
 });

@@ -1,207 +1,254 @@
-/**
- * CommandCode → OpenAI response translator
- *
- * CommandCode upstream emits NDJSON-style AI SDK v5 stream events:
- *   {"type":"start"} {"type":"start-step", ...}
- *   {"type":"reasoning-start","id":"..."} {"type":"reasoning-delta","text":"..."}
- *   {"type":"text-start","id":"..."}     {"type":"text-delta","text":"..."}
- *   {"type":"tool-input-start","id","toolName"}
- *   {"type":"tool-input-delta","id","delta"}
- *   {"type":"tool-input-end","id"}
- *   {"type":"tool-call","toolCallId","toolName","input"}
- *   {"type":"finish-step","finishReason","usage": {...}, ...}
- *   {"type":"finish",...}
- *
- * Each upstream "event" arrives as one JSON object per line — we receive it as a string chunk
- * already split per line by the upstream SSE/JSON-line reader in kitsunerouter.
- */
+import { isDeepStrictEqual } from "node:util";
 import { register } from "../index.js";
 import { FORMATS } from "../formats.js";
-import { ROLE, OPENAI_BLOCK } from "../schema/index.js";
+import { ROLE, OPENAI_BLOCK, OPENAI_FINISH } from "../schema/index.js";
 import { buildChunk } from "../concerns/chunk.js";
-import { toOpenAIUsage } from "../concerns/usage.js";
+import { hasInvalidUsageCounters, reportedUsageCost, toOpenAIUsage } from "../concerns/usage.js";
 import { reasoningDelta } from "../concerns/reasoning.js";
-import { fallbackToolCallId } from "../concerns/toolCall.js";
 import { toOpenAIFinish } from "../concerns/finishReason.js";
-import { extractResponseError, responseErrorToClient } from "../concerns/responseError.js";
+import { classifyProviderAccess } from "../../services/providerAccess.js";
+import { sanitizeClientError } from "../../utils/clientErrors.js";
+import { parseSSEEvent, SSE_LIMITS } from "../../utils/sse.js";
+import { parseChatToolInput } from "../../utils/chatToolCalls.js";
 
-function ensureState(state, model) {
-  if (!state.responseId) {
-    state.responseId = `chatcmpl-${Date.now()}`;
-    state.created = Math.floor(Date.now() / 1000);
-    state.model = state.model || model || "commandcode";
-    state.chunkIndex = 0;
-    state.toolIndex = 0;
-    state.toolIndexById = new Map();
-    state.toolArgumentsSent = new Set();
-    state.openTools = new Set();
-    state.openText = false;
-    state.finishReason = null;
-    state.usage = null;
+// The Responses encoder owns state.responseId, state.usage and its own tool
+// indexes. Its preallocated ID is not proof the CommandCode decoder has run.
+function commandState(state, model) {
+  return state.commandCode ??= {
+    // The Responses pivot adds resp_ to the intermediate ID itself.
+    id: (state.sourceFormat === FORMATS.OPENAI_RESPONSES ? state.responseId?.replace(/^resp_/, "") : state.responseId) || `chatcmpl-${Date.now()}`,
+    created: state.created ?? Math.floor(Date.now() / 1000),
+    model: state.model || model || FORMATS.COMMANDCODE,
+    tools: new Map(), toolChars: 0, toolFragments: 0, started: false, finished: false,
+  };
+}
+
+export function parseCommandCodeFrame(line) {
+  line = line.trim();
+  if (!line || line.startsWith(":") || line.startsWith("event:")) return null;
+  const data = line.startsWith("data:") ? line.slice(5).trim() : line;
+  if (!data) return null;
+  return parseSSEEvent({ data });
+}
+
+const record = value => value && typeof value === "object" && !Array.isArray(value);
+const nonempty = value => typeof value === "string" && value.trim() !== "";
+
+function measuredUsage(raw) {
+  if (!record(raw)) return null;
+  const native = raw.inputTokens !== undefined || raw.outputTokens !== undefined || raw.totalTokens !== undefined ||
+    raw.cachedInputTokens !== undefined || raw.cacheReadTokens !== undefined || raw.reasoningTokens !== undefined ||
+    raw.inputTokenDetails?.cacheReadTokens !== undefined || raw.inputTokenDetails?.cacheWriteTokens !== undefined ||
+    raw.outputTokenDetails?.reasoningTokens !== undefined;
+  const responses = raw.input_tokens !== undefined || raw.output_tokens !== undefined;
+  const kind = native ? "commandcode" : responses ? "responses" : "openai";
+  if (hasInvalidUsageCounters(raw, kind)) return null;
+  if (!native && !responses && raw.prompt_tokens === undefined && raw.completion_tokens === undefined && raw.total_tokens === undefined) return null;
+  return toOpenAIUsage(raw, kind);
+}
+
+// AI SDK finish-step.usage belongs to one model step; finish.totalUsage
+// describes the entire generation. Never add a final report onto its steps.
+function addStep(previous, current) {
+  if (!previous) return current;
+  const sum = {};
+  for (const key of ["prompt_tokens", "completion_tokens", "total_tokens", "cost"]) {
+    if (previous[key] !== undefined && current[key] !== undefined) sum[key] = previous[key] + current[key];
   }
+  for (const key of ["prompt_tokens_details", "completion_tokens_details"]) {
+    if (!previous[key] && !current[key]) continue;
+    const details = { ...previous[key] };
+    for (const [field, count] of Object.entries(current[key] || {})) {
+      if (typeof count === "number") details[field] = (details[field] ?? 0) + count;
+    }
+    sum[key] = details;
+  }
+  if (previous.estimated || current.estimated) sum.estimated = true;
+  if (previous.token_counts_partial || current.token_counts_partial) sum.token_counts_partial = true;
+  if (previous.usage_invalid || current.usage_invalid || hasInvalidUsageCounters(sum)) sum.usage_invalid = true;
+  return sum;
 }
 
-function makeChunk(state, delta, finishReason = null) {
-  return buildChunk(
-    { id: state.responseId, created: state.created, model: state.model },
-    delta,
-    finishReason
-  );
+function recordUsage(event, state) {
+  const step = event.type === "finish-step" && measuredUsage(event.usage);
+  if (step) state.usage = addStep(state.usage, step);
+  const rejection = event.type === "error" || event.type === "finish-step" || event.type === "finish" ? event.error : null;
+  const next = measuredUsage(event.totalUsage) || (!step && measuredUsage(event.usage)) ||
+    measuredUsage(rejection?.totalUsage) || measuredUsage(rejection?.usage);
+  // A cost-only envelope must not hide valid counters on its sibling.
+  const cost = reportedUsageCost(event.totalUsage) ?? (!step ? reportedUsageCost(event.usage) : undefined)
+    ?? reportedUsageCost(rejection?.totalUsage) ?? reportedUsageCost(rejection?.usage);
+  const before = state.usage;
+  if (!next) {
+    if (cost !== undefined) state.usage = { ...before, cost };
+    return;
+  }
+  if (cost !== undefined) next.cost = cost;
+  if (before) {
+    // A matching total-only summary does not invalidate known components.
+    if (next.total_tokens === before.total_tokens && next.total_tokens !== undefined &&
+        (next.prompt_tokens == null || next.prompt_tokens === before.prompt_tokens) &&
+        (next.completion_tokens == null || next.completion_tokens === before.completion_tokens)) {
+      next.prompt_tokens ??= before.prompt_tokens;
+      next.completion_tokens ??= before.completion_tokens;
+      if (next.prompt_tokens != null && next.completion_tokens != null) delete next.token_counts_partial;
+    }
+    if (next.prompt_tokens === before.prompt_tokens && before.prompt_tokens_details) next.prompt_tokens_details ??= before.prompt_tokens_details;
+    if (next.completion_tokens === before.completion_tokens && before.completion_tokens_details) next.completion_tokens_details ??= before.completion_tokens_details;
+    if (next.cost === undefined && before.cost !== undefined) next.cost = before.cost;
+  }
+  state.usage = next;
 }
 
-const mapFinishReason = (reason) => toOpenAIFinish(reason, "commandcode");
+function wireError(event) {
+  const raw = record(event.error) ? event.error : typeof event.error === "string" ? { message: event.error } : event;
+  const explicit = [raw.statusCode, raw.status, raw.status_code, event.statusCode, event.status, raw.code]
+    .find(value => (typeof value === "number" || typeof value === "string") && /^[45]\d{2}$/.test(value));
+  // Only an error frame can carry access evidence. Preserve its allowlisted
+  // native code for the downstream classifier, not private decision fields.
+  const denial = classifyProviderAccess(FORMATS.COMMANDCODE, explicit ? Number(explicit) : 200, { type: "error", error: raw });
+  if (denial) return { statusCode: denial.status, message: denial.message,
+    code: raw.code ?? raw.error_code ?? (typeof raw.error === "string" ? raw.error : raw.type) };
+  const safe = sanitizeClientError(raw, { status: Number(explicit) || 502 });
+  return {
+    message: safe.message,
+    ...(raw.type && raw.type !== "error" && { type: safe.type }),
+    ...(raw.code != null && { code: safe.code }),
+    ...(safe.param && { param: safe.param }),
+    ...(explicit && { statusCode: Number(explicit) }),
+  };
+}
+
+function failure(state, error) {
+  state.responseErrorSent = true;
+  const usage = state.commandCode?.usage;
+  return [{ error, ...(usage && { usage }) }];
+}
+
+export function interruptedCommandCodeResponse(state) {
+  return failure(state, { type: "server_error", code: "stream_disconnected", statusCode: 502,
+    message: "The upstream stream ended without a valid finish event." });
+}
+
+function invalidCall(state) {
+  return failure(state, { type: "server_error", code: "malformed_function_call", statusCode: 502,
+    message: "The upstream tool call was incomplete or inconsistent." });
+}
+
+function toolEvent(event, state, stream) {
+  const id = event.toolCallId ?? event.id;
+  if (!nonempty(id) || (event.toolCallId != null && event.id != null && event.toolCallId !== event.id) ||
+      event.invalid === true || event.providerExecuted === true || ++stream.toolFragments > SSE_LIMITS.outputItems) return invalidCall(state);
+  let tool = stream.tools.get(id);
+  if (!tool) {
+    stream.toolChars += id.length;
+    tool = { index: stream.tools.size, fragments: [], emitted: false };
+    stream.tools.set(id, tool);
+  }
+  if (nonempty(event.toolName)) {
+    if (tool.name && tool.name !== event.toolName) return invalidCall(state);
+    if (!tool.name) stream.toolChars += event.toolName.length;
+    tool.name = event.toolName;
+  }
+  if (stream.toolChars > SSE_LIMITS.eventChars) return invalidCall(state);
+  let args = "";
+  if (event.type === "tool-input-start") tool.opened = true;
+  if (event.type === "tool-input-end") {
+    tool.ended = true;
+    return null;
+  }
+  if (event.type === "tool-input-delta") {
+    args = event.delta ?? event.inputTextDelta;
+    if (typeof args !== "string" || tool.complete || tool.ended) return invalidCall(state);
+    if (args) {
+      stream.toolChars += args.length;
+      if (stream.toolChars > SSE_LIMITS.eventChars) return invalidCall(state);
+      tool.fragments.push(args);
+    }
+  } else if (event.type === "tool-call") {
+    const value = parseChatToolInput(event.input);
+    if (!tool.name || !value) return invalidCall(state);
+    const snapshot = typeof event.input === "string" ? event.input : JSON.stringify(value);
+    const prefix = tool.fragments.join("");
+    if (snapshot.startsWith(prefix)) {
+      args = snapshot.slice(prefix.length);
+      stream.toolChars += args.length;
+      if (stream.toolChars > SSE_LIMITS.eventChars) return invalidCall(state);
+      if (args) tool.fragments.push(args);
+    } else if (!isDeepStrictEqual(parseChatToolInput(prefix), value)) return invalidCall(state);
+    tool.complete = true;
+  }
+  if (!tool.name || (!tool.opened && !tool.complete)) return null;
+  const call = { index: tool.index, function: {} };
+  if (!tool.emitted) {
+    tool.emitted = true;
+    call.id = id;
+    call.type = OPENAI_BLOCK.FUNCTION;
+    call.function.name = tool.name;
+    args = tool.fragments.join("");
+  } else if (!args) return null;
+  call.function.arguments = args;
+  const delta = { ...(!stream.started && { role: ROLE.ASSISTANT }), tool_calls: [call] };
+  stream.started = true;
+  return [buildChunk(stream, delta)];
+}
 
 export function commandCodeToOpenAIResponse(chunk, state) {
-  if (!chunk || state.responseErrorSent) return null;
-
-  // Already-OpenAI chunk: pass through
-  if (chunk && typeof chunk === "object" && chunk.object === "chat.completion.chunk") {
-    return chunk;
-  }
-
-  // Parse string lines coming out of upstream
+  if (chunk == null || state.responseErrorSent || state.commandCode?.finished) return null;
   let event = chunk;
   if (typeof chunk === "string") {
-    const line = chunk.trim();
-    if (!line) return null;
-    // Tolerate raw "data: {...}" framing if the upstream wrapper inserts it
-    const json = line.startsWith("data:") ? line.slice(5).trim() : line;
-    if (!json || json === "[DONE]") return null;
-    try {
-      event = JSON.parse(json);
-    } catch {
-      return null;
-    }
+    try { event = parseCommandCodeFrame(chunk); } catch { return interruptedCommandCodeResponse(state); }
+    if (!event) return null;
   }
-
-  if (!event || typeof event !== "object" || !event.type) return null;
-
-  ensureState(state, event.model);
-  const out = [];
-
+  if (event.object === "chat.completion.chunk" && !event.error) return event;
+  if (!record(event) || (!event.type && !event.error)) return interruptedCommandCodeResponse(state);
+  const stream = commandState(state, event.model);
+  if (!event.type) event = { ...event, type: "error" };
+  if (event.usage || event.totalUsage || event.error) recordUsage(event, stream);
   switch (event.type) {
-    case "text-delta": {
-      const text = event.text || event.delta || "";
-      if (!text) break;
-      const delta = state.chunkIndex === 0 ? { role: ROLE.ASSISTANT, content: text } : { content: text };
-      state.chunkIndex++;
-      state.openText = true;
-      out.push(makeChunk(state, delta));
-      break;
-    }
+    case "text-delta":
     case "reasoning-delta": {
-      const text = event.text || "";
-      if (!text) break;
-      // Map reasoning to OpenAI "reasoning_content" field (used by deepseek-reasoner-style clients).
-      const delta = reasoningDelta(text, state.chunkIndex === 0);
-      state.chunkIndex++;
-      out.push(makeChunk(state, delta));
-      break;
+      const text = event.text ?? event.delta;
+      if (typeof text !== "string") return interruptedCommandCodeResponse(state);
+      if (!text) return null;
+      const delta = event.type === "reasoning-delta" ? reasoningDelta(text, !stream.started)
+        : { ...(!stream.started && { role: ROLE.ASSISTANT }), content: text };
+      stream.started = true;
+      return [buildChunk(stream, delta)];
     }
-    case "tool-input-start": {
-      const id = event.id || event.toolCallId || fallbackToolCallId(state.toolIndex);
-      let idx = state.toolIndexById.get(id);
-      if (idx == null) {
-        idx = state.toolIndex++;
-        state.toolIndexById.set(id, idx);
-      }
-      state.openTools.add(id);
-      const delta = {
-        ...(state.chunkIndex === 0 ? { role: ROLE.ASSISTANT } : {}),
-        tool_calls: [{
-          index: idx,
-          id,
-          type: OPENAI_BLOCK.FUNCTION,
-          function: { name: event.toolName || "", arguments: "" },
-        }],
-      };
-      state.chunkIndex++;
-      out.push(makeChunk(state, delta));
-      break;
-    }
-    case "tool-input-delta": {
-      const id = event.id || event.toolCallId;
-      const idx = state.toolIndexById.get(id);
-      if (idx == null) break;
-      const argumentsDelta = event.delta || event.inputTextDelta || "";
-      if (argumentsDelta) state.toolArgumentsSent.add(id);
-      const delta = {
-        tool_calls: [{
-          index: idx,
-          function: { arguments: argumentsDelta },
-        }],
-      };
-      out.push(makeChunk(state, delta));
-      break;
-    }
-    case "tool-call": {
-      // An opener alone contains no arguments. Complete it from the snapshot
-      // only if no nonempty argument deltas (or prior snapshot) were emitted.
-      const id = event.toolCallId;
-      const argsStr = typeof event.input === "string" ? event.input : JSON.stringify(event.input ?? {});
-      if (state.toolIndexById.has(id)) {
-        if (!state.toolArgumentsSent.has(id)) {
-          state.toolArgumentsSent.add(id);
-          out.push(makeChunk(state, { tool_calls: [{ index: state.toolIndexById.get(id), function: { arguments: argsStr } }] }));
-        }
-        break;
-      }
-      const idx = state.toolIndex++;
-      state.toolIndexById.set(id, idx);
-      state.toolArgumentsSent.add(id);
-      const delta = {
-        ...(state.chunkIndex === 0 ? { role: ROLE.ASSISTANT } : {}),
-        tool_calls: [{
-          index: idx,
-          id,
-          type: OPENAI_BLOCK.FUNCTION,
-          function: { name: event.toolName || "", arguments: argsStr },
-        }],
-      };
-      state.chunkIndex++;
-      out.push(makeChunk(state, delta));
-      break;
-    }
-    case "finish-step": {
-      state.finishReason = mapFinishReason(event.finishReason);
-      if (event.usage) state.usage = event.usage;
-      break;
-    }
+    case "tool-input-start":
+    case "tool-input-delta":
+    case "tool-input-end":
+    case "tool-call": return toolEvent(event, state, stream);
+    case "tool-input-error":
+    case "tool-error": return invalidCall(state);
+    case "finish-step":
     case "finish": {
-      const finishReason = state.finishReason || mapFinishReason(event.finishReason || "stop");
-      const finalChunk = makeChunk(state, {}, finishReason);
-      const totalUsage = event.totalUsage || state.usage;
-      const usage = toOpenAIUsage(totalUsage, "commandcode");
-      if (usage) finalChunk.usage = usage;
-      out.push(finalChunk);
-      break;
+      if (event.error) return failure(state, wireError(event));
+      const reason = event.finishReason;
+      if (["abort", "aborted", "error", "interrupted"].includes(reason)) return interruptedCommandCodeResponse(state);
+      if (reason && stream.reason !== OPENAI_FINISH.CONTENT_FILTER &&
+          (stream.reason !== OPENAI_FINISH.LENGTH || reason === "content-filter")) {
+        stream.reason = toOpenAIFinish(reason, FORMATS.COMMANDCODE);
+      }
+      if (event.type !== "finish") return null;
+      const incomplete = stream.reason === OPENAI_FINISH.CONTENT_FILTER || stream.reason === OPENAI_FINISH.LENGTH;
+      if (!incomplete) {
+        if (stream.reason === OPENAI_FINISH.TOOL_CALLS && !stream.tools.size) return invalidCall(state);
+        for (const tool of stream.tools.values()) {
+          if (!tool.emitted || (!tool.complete && !parseChatToolInput(tool.fragments.join("")))) return invalidCall(state);
+        }
+      }
+      const finish = !incomplete && stream.tools.size ? OPENAI_FINISH.TOOL_CALLS : stream.reason || OPENAI_FINISH.STOP;
+      const finalChunk = buildChunk(stream, {}, finish);
+      if (stream.usage) finalChunk.usage = stream.usage;
+      stream.finished = true;
+      return [finalChunk];
     }
-    case "error": {
-      // Initial errors are intercepted by the executor before HTTP headers are
-      // committed. A later error is terminal structured failure, never prose or
-      // successful STOP; preserve only usage measured before/on that failure.
-      const failure = extractResponseError(event);
-      const rawUsage = [event.totalUsage, event.usage, state.usage].find(value => {
-        if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-        const counts = [value.inputTokens, value.outputTokens, value.totalTokens].filter(count => count !== undefined);
-        return counts.length > 0 && counts.every(count => (typeof count === "number"
-          || typeof count === "string" && count.trim() !== "")
-          && Number.isSafeInteger(Number(count)) && Number(count) >= 0);
-      });
-      state.responseErrorSent = true;
-      out.push(responseErrorToClient(FORMATS.OPENAI, {
-        ...failure,
-        usage: toOpenAIUsage(rawUsage, "commandcode"),
-      }, state));
-      break;
-    }
-    // Silently ignore: start, start-step, reasoning-start, reasoning-end, text-start, text-end,
-    // provider-metadata, message-metadata, etc. They carry no client-visible content.
-    default:
-      break;
+    case "error": return failure(state, wireError(event));
+    case "abort": return interruptedCommandCodeResponse(state);
+    default: return null;
   }
-
-  return out.length ? out : null;
 }
 
 register(FORMATS.COMMANDCODE, FORMATS.OPENAI, null, commandCodeToOpenAIResponse);

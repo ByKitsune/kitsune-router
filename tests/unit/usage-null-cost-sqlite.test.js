@@ -259,7 +259,7 @@ describe("SQLite usage consumers preserve unknown cost", () => {
         expect(group, `${period}:${axis}`).toMatchObject({ inputCost: 0.004, cachedCost: 0, outputCost: null });
       }
       expect(stats.last10Minutes.filter((bucket) => bucket.requests > 0)).toEqual([
-        { requests: 2, promptTokens: 2000, completionTokens: 1000, cost: null },
+        { requests: 2, promptTokens: 2000, completionTokens: 1000, totalTokens: 3000, cost: null },
       ]);
     }
     for (const period of ["today", "24h", "7d", "30d", "60d"]) {
@@ -367,6 +367,31 @@ describe("SQLite usage consumers preserve unknown cost", () => {
     expect(stats.totalCost).toBeCloseTo(0.0285, 12);
   });
 
+  it("keeps opted-in Codex API equivalents as a known subtotal beside earlier unpriced requests", async () => {
+    vi.setSystemTime(new Date("2026-12-22T18:00:00.000Z"));
+    const { updateSettings } = await import("@/lib/db/repos/settingsRepo.js");
+    const apiKey = "codex-key-fixture";
+    db.run("INSERT INTO apiKeys(id,key,name,createdAt) VALUES('owner',?,'Owner','1')", [apiKey]);
+    const record = async model => usage.saveRequestUsage(request({ provider: "codex", model, apiKey,
+      tokens: { prompt_tokens: 1000, completion_tokens: 100, cached_tokens: 500 } }));
+    await updateSettings({ subscriptionApiEstimates: false });
+    await record("gpt-6.2-sol");
+    await updateSettings({ subscriptionApiEstimates: true });
+    await record("gpt-6.2-sol[1m]");
+    await record("gpt-6.2-astra");
+    await updateSettings({ subscriptionApiEstimates: false });
+    const [unpriced, sol, astra] = await usage.getUsageHistory();
+    expect(unpriced.cost).toBeNull();
+    expect(sol.cost).toBeCloseTo(0.00205, 12);
+    expect(astra.cost).toBeCloseTo(0.0082, 12);
+    for (const report of [await usage.getKeyUsage("today", "owner"), await usage.getKeyUsage("all", "owner")]) {
+      expect(report).toMatchObject([{ requests: 3, totalTokens: 3300, cost: null,
+        costCoverage: { totalCost: { knownCost: expect.closeTo(0.01025, 12), unknownRequests: 1 } } }]);
+    }
+    expect((await usage.getKeyUsageSummary("owner"))[0].all.cost).toBeNull();
+    expect((await usage.getUsageStats("all")).totalCost).toBeNull();
+  });
+
   it("does not reprice a saved request object during a later endpoint backfill", async () => {
     const entry = await saveWithTariff(fullTariff, { endpoint: undefined });
     await pricing.updatePricing({ [provider]: { [model]: { input: 100, output: 100 } } });
@@ -426,11 +451,14 @@ describe("SQLite usage consumers preserve unknown cost", () => {
     await saveWithTariff({ input: 2 });
     const { GET: chartGET } = await import("../../src/app/api/usage/chart/route.js");
     const { GET: historyGET } = await import("../../src/app/api/usage/history/route.js");
-    const chartResponse = await chartGET(new Request("http://localhost/api/usage/chart?period=today"));
+    const { createDashboardAuthToken } = await import("../../src/lib/auth/dashboardSession.js");
+    const { NextRequest } = await import("next/server");
+    const headers = { cookie: `auth_token=${await createDashboardAuthToken()}` };
+    const chartResponse = await chartGET(new NextRequest("http://localhost/api/usage/chart?period=today", { headers }));
     expect(chartResponse.status).toBe(200);
     expect((await chartResponse.json()).filter((bucket) => bucket.tokens > 0)[0])
       .toMatchObject({ tokens: 1500, cost: null });
-    const historyResponse = await historyGET();
+    const historyResponse = await historyGET(new NextRequest("http://localhost/api/usage/history", { headers }));
     expect(historyResponse.status).toBe(200);
     const stats = await historyResponse.json();
     expect(stats).toMatchObject({ totalRequests: 1, totalPromptTokens: 1000, totalCompletionTokens: 500, totalCost: null });

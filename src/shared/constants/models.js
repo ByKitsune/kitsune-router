@@ -16,7 +16,8 @@ export {
 } from "open-sse/config/providerModels.js";
 
 import { AI_PROVIDERS, isOpenAICompatibleProvider } from "./providers.js";
-import { PROVIDER_MODELS as MODELS, isAdvertisedModel } from "open-sse/config/providerModels.js";
+import { PROVIDER_MODELS as MODELS, getModelsByProviderId, isAdvertisedModel } from "open-sse/config/providerModels.js";
+import { canonicalizeProviderId, PROVIDER_IDENTITIES } from "open-sse/providers/identity.js";
 import { inferModelKind } from "open-sse/providers/models/schema.js";
 
 // Providers that accept any model (passthrough)
@@ -35,6 +36,8 @@ export function isValidModel(aliasOrId, modelId) {
   return models.some(m => m.id === modelId);
 }
 
+const registeredKinds = new WeakMap();
+
 // Legacy AI_MODELS for backward compatibility
 export const AI_MODELS = Object.entries(MODELS).flatMap(([alias, models]) =>
   models.filter((m) => getModelKind(m, "llm") === "llm" && isAdvertisedModel(alias, m))
@@ -42,10 +45,24 @@ export const AI_MODELS = Object.entries(MODELS).flatMap(([alias, models]) =>
 );
 
 export function getModelKind(m, fallback = null) {
-  // Old custom rows may have saved a registered generator as type=llm.
-  // Correct their presentation without rewriting the user's database.
-  const registered = m?.providerAlias && MODELS[m.providerAlias]?.find((entry) => entry.id === m.id);
-  return registered?.kind || registered?.type || m?.kind || m?.type || inferModelKind(m) || fallback;
+  const declared = m?.kind || m?.type;
+  if (declared && declared !== "llm") return declared;
+  // Older clients saved media-only generators as chat. Correct those rows,
+  // but do not collapse two intentional kinds sharing a native ID (e.g. Gemini).
+  if (m?.providerAlias && Object.hasOwn(PROVIDER_IDENTITIES, m.providerAlias)) {
+    const catalog = getModelsByProviderId(canonicalizeProviderId(m.providerAlias));
+    let kinds = registeredKinds.get(catalog);
+    if (!kinds) {
+      kinds = new Map();
+      for (const entry of catalog) {
+        const kind = entry.kind || entry.type || inferModelKind(entry) || "llm";
+        if (!kinds.has(entry.id) || kind === "llm") kinds.set(entry.id, kind);
+      }
+      registeredKinds.set(catalog, kinds);
+    }
+    if (kinds.has(m.id)) return kinds.get(m.id);
+  }
+  return declared || inferModelKind(m) || fallback;
 }
 
 // Capacity metadata for UI badges — icon + label + color per capability.

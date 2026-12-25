@@ -2,9 +2,9 @@ import { register } from "../index.js";
 import { FORMATS } from "../formats.js";
 import { ROLE, OPENAI_BLOCK, CLAUDE_BLOCK, OPENAI_FINISH } from "../schema/index.js";
 import { buildChunk } from "../concerns/chunk.js";
-import { getCacheCreationUsage, hasInvalidUsageCounters, normalizeUsageCount, toOpenAIUsage } from "../concerns/usage.js";
+import { mergeClaudeUsage, toOpenAIUsage } from "../concerns/usage.js";
 import { reasoningDelta } from "../concerns/reasoning.js";
-import { toOpenAIFinish } from "../concerns/finishReason.js";
+import { CLAUDE_REFUSAL_ERROR, claudeRefusalError, toOpenAIFinish } from "../concerns/finishReason.js";
 
 // Create OpenAI chunk helper
 function createChunk(state, delta, finishReason = null) {
@@ -15,41 +15,15 @@ function createChunk(state, delta, finishReason = null) {
   );
 }
 
-// Record Anthropic usage on the translator state in the canonical OpenAI
-// convention: prompt_tokens is cache-INCLUSIVE and the cache split rides in
-// cached_tokens / prompt_tokens_details. stream.js re-emits state.usage to the
-// client through filterUsageForFormat() (which keeps only OpenAI field names)
-// and hands it to canonicalizeUsage() for logging (which folds cache into the
-// prompt only when cached_tokens is absent). Keeping the raw Claude-exclusive
-// split here without cached_tokens dropped the cache from the client's final
-// chunk and double-counted the prompt in usage logs.
-function setUsageState(state, { inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, cacheCreation5mTokens, cacheCreation1hTokens, usageInvalid = false, estimated = false }) {
-  state.usage = {
-    ...toOpenAIUsage({
-      input_tokens: inputTokens,
-      output_tokens: outputTokens,
-      cache_read_input_tokens: cacheReadTokens,
-      cache_creation_input_tokens: cacheCreationTokens,
-      cache_creation_5m_tokens: cacheCreation5mTokens,
-      cache_creation_1h_tokens: cacheCreation1hTokens,
-      usage_invalid: usageInvalid,
-      estimated,
-    }, "claude"),
-    cached_tokens: cacheReadTokens,
-    input_tokens: inputTokens,
-    output_tokens: outputTokens
-  };
-  if (cacheReadTokens > 0) state.usage.cache_read_input_tokens = cacheReadTokens;
-  if (cacheCreationTokens > 0) state.usage.cache_creation_input_tokens = cacheCreationTokens;
-  if (cacheCreation5mTokens !== undefined) state.usage.cache_creation_5m_tokens = cacheCreation5mTokens;
-  if (cacheCreation1hTokens !== undefined) state.usage.cache_creation_1h_tokens = cacheCreation1hTokens;
-}
-
-// The OpenAI-facing subset of state.usage (drops the Claude-native mirror fields).
-function clientUsage(usage) {
-  const { prompt_tokens, completion_tokens, total_tokens, prompt_tokens_details } = usage;
-  return { prompt_tokens, completion_tokens, total_tokens, ...(prompt_tokens_details ? { prompt_tokens_details } : {}),
-    ...(usage.usage_invalid ? { usage_invalid: true } : {}), ...(usage.estimated ? { estimated: true } : {}) };
+// The stream observer and another translator in a pivot both use state.usage.
+// Neither may become the base of the next native cumulative update: Chat input
+// already includes the cache buckets, whereas Messages input excludes them.
+function observeUsage(state, current) {
+  state.claudeNativeUsage = mergeClaudeUsage(state.claudeNativeUsage, current);
+  const chat = toOpenAIUsage(state.claudeNativeUsage, "claude");
+  state.claudeChatUsage = chat;
+  const cached = chat?.prompt_tokens_details?.cached_tokens;
+  state.usage = cached === undefined ? chat : { ...chat, cached_tokens: cached };
 }
 
 function closeToolInput(state, blockIndex, results) {
@@ -106,10 +80,15 @@ function captureNativeClaudeResponse(chunk, state) {
   } else if (chunk?.type === "message_delta") {
     Object.assign(message, chunk.delta);
     if (chunk.usage) {
-      message.usage = {
-        ...message.usage, ...chunk.usage,
-        ...(chunk.usage.cache_creation ? { cache_creation: { ...message.usage?.cache_creation, ...chunk.usage.cache_creation } } : {}),
-      };
+      const usage = { ...message.usage, ...chunk.usage };
+      // Preserve unrelated native metadata (server tools, service tier, etc.)
+      // while applying the same nullable updates and TTL resets as the pivot.
+      for (const field of ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens_details"]) {
+        if (chunk.usage[field] === null && message.usage[field] != null) usage[field] = message.usage[field];
+      }
+      if (state.claudeNativeUsage?.cache_creation) usage.cache_creation = state.claudeNativeUsage.cache_creation;
+      else if (chunk.usage.cache_creation_input_tokens != null) delete usage.cache_creation;
+      message.usage = usage;
     }
   }
   if (!chunk || chunk.type === "message_stop") {
@@ -120,6 +99,8 @@ function captureNativeClaudeResponse(chunk, state) {
 
 // Convert Claude stream chunk to OpenAI format
 export function claudeToOpenAIResponse(chunk, state) {
+  const usage = chunk?.type === "message_start" ? chunk.message?.usage : chunk?.type === "message_delta" ? chunk.usage : null;
+  if (usage) observeUsage(state, usage);
   if (state.collectNativeResponse) captureNativeClaudeResponse(chunk, state);
   if (!chunk) {
     const results = [];
@@ -135,23 +116,6 @@ export function claudeToOpenAIResponse(chunk, state) {
       state.messageId = chunk.message?.id || `msg_${Date.now()}`;
       state.model = chunk.message?.model;
       state.toolCallIndex = 0;
-      // Claude sends input_tokens + cache_read + cache_creation here; message_delta
-      // later carries only the final output_tokens. Capture cache now so the
-      // delta (output-only) doesn't reset it to zero.
-      const startUsage = chunk.message?.usage;
-      if (startUsage && typeof startUsage === "object") {
-        const creation = getCacheCreationUsage(startUsage);
-        setUsageState(state, {
-          inputTokens: normalizeUsageCount(startUsage.input_tokens),
-          outputTokens: 0,
-          cacheReadTokens: normalizeUsageCount(startUsage.cache_read_input_tokens),
-          cacheCreationTokens: creation?.total || 0,
-          cacheCreation5mTokens: creation?.fiveMinute,
-          cacheCreation1hTokens: creation?.oneHour,
-          usageInvalid: hasInvalidUsageCounters(startUsage, "claude") || creation?.invalid === true,
-          estimated: startUsage.estimated === true,
-        });
-      }
       results.push(createChunk(state, { role: ROLE.ASSISTANT }));
       break;
     }
@@ -244,36 +208,15 @@ export function claudeToOpenAIResponse(chunk, state) {
     }
 
     case "message_delta": {
-      // Extract usage from message_delta event (Claude native format).
-      // Anthropic sends input/cache in message_start and only output here, so
-      // fall back to cache captured in message_start when the delta omits it.
-      if (chunk.usage && typeof chunk.usage === "object") {
-        const prev = state.usage || {};
-        const creation = getCacheCreationUsage(chunk.usage);
-        const previousCreation = getCacheCreationUsage(prev);
-        setUsageState(state, {
-          inputTokens: chunk.usage.input_tokens !== undefined ? normalizeUsageCount(chunk.usage.input_tokens) : (prev.input_tokens ?? 0),
-          outputTokens: chunk.usage.output_tokens !== undefined ? normalizeUsageCount(chunk.usage.output_tokens) : (prev.output_tokens ?? 0),
-          cacheReadTokens: chunk.usage.cache_read_input_tokens !== undefined ? normalizeUsageCount(chunk.usage.cache_read_input_tokens) : (prev.cache_read_input_tokens ?? 0),
-          cacheCreationTokens: Math.max(creation?.total || 0, previousCreation?.total || 0),
-          cacheCreation5mTokens: creation?.fiveMinute ?? previousCreation?.fiveMinute,
-          cacheCreation1hTokens: creation?.oneHour ?? previousCreation?.oneHour,
-          // Preserve invalid observations before normalization can erase them.
-          // A later output-only update cannot make malformed input/cache free.
-          usageInvalid: prev.usage_invalid === true || hasInvalidUsageCounters(chunk.usage, "claude") || creation?.invalid === true,
-          estimated: prev.estimated === true || chunk.usage.estimated === true,
-        });
-      }
-
       if (chunk.delta?.stop_reason) {
         closeToolInputs(state, results);
         state.finishReason = convertStopReason(chunk.delta.stop_reason);
+        if (state.sourceFormat === FORMATS.OPENAI_RESPONSES || state.clientFormat === FORMATS.OPENAI_RESPONSES) {
+          state[CLAUDE_REFUSAL_ERROR] = claudeRefusalError(chunk.delta);
+        }
         const finalChunk = createChunk(state, {}, state.finishReason);
 
-        if (state.usage) {
-          // state.usage already merges cache from message_start with output from message_delta.
-          finalChunk.usage = clientUsage(state.usage);
-        }
+        if (state.claudeChatUsage) finalChunk.usage = state.claudeChatUsage;
 
         if (chunk.safeguard_results !== undefined || chunk.delta?.safeguard_results !== undefined) {
           finalChunk.safeguard_results = chunk.safeguard_results || chunk.delta?.safeguard_results;
@@ -289,7 +232,7 @@ export function claudeToOpenAIResponse(chunk, state) {
       closeToolInputs(state, results);
       if (!state.finishReasonSent) {
         const finishReason = state.finishReason || (state.toolCallIndex > 0 ? OPENAI_FINISH.TOOL_CALLS : OPENAI_FINISH.STOP);
-        const usageObj = (state.usage && typeof state.usage === "object") ? { usage: clientUsage(state.usage) } : {};
+        const usageObj = state.claudeChatUsage ? { usage: state.claudeChatUsage } : {};
         results.push({ ...createChunk(state, {}, finishReason), ...usageObj });
         state.finishReasonSent = true;
       }

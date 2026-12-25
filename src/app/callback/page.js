@@ -1,134 +1,111 @@
 "use client";
 
+import { useEffect, useRef, useState } from "react";
+import Image from "next/image";
 import withRuntimeI18nPage from "@/i18n/withRuntimeI18nPage";
 import RuntimeI18nBoundary from "@/i18n/RuntimeI18nBoundary";
 
-import { Suspense, useEffect, useState } from "react";
-import { useSearchParams } from "next/navigation";
-import Image from "next/image";
-
-/**
- * OAuth Callback Page Content
- */
 function CallbackContent() {
-  const searchParams = useSearchParams();
   const [status, setStatus] = useState("processing");
+  const proof = useRef(null);
 
   useEffect(() => {
-    (() => {
-    const code = searchParams.get("code");
-    const token = searchParams.get("token");
-    const state = searchParams.get("state");
-    const error = searchParams.get("error");
-    const errorDescription = searchParams.get("error_description");
-
-    const callbackData = {
-      code,
-      token,
-      state,
-      error,
-      errorDescription,
-      fullUrl: window.location.href,
+    // Read the original query exactly once. It must not survive in history,
+    // localStorage, component render state, or a shared callback channel.
+    const raw = proof.current ?? window.location.href;
+    const url = new URL(raw);
+    window.history.replaceState(null, "", url.pathname);
+    try { localStorage.removeItem("oauth_callback"); } catch { /* Remove legacy receipts where storage is available. */ }
+    const params = url.searchParams;
+    const state = params.get("state");
+    const credentials = ["code", "token", "error"].filter(key => params.has(key));
+    const fields = [...params.keys()];
+    if (credentials.length !== 1 || !params.get(credentials[0]) || url.hash || fields.length !== new Set(fields).size ||
+        (state !== null && !/^[a-zA-Z0-9_-]{1,128}$/.test(state))) {
+      const timer = setTimeout(() => setStatus("invalid"), 0);
+      return () => clearTimeout(timer);
+    }
+    proof.current = raw;
+    const data = { state, fullUrl: raw };
+    const denied = params.has("error");
+    const { origin } = url;
+    let channel;
+    let closeTimer;
+    const manual = setTimeout(() => setStatus(denied ? "denied" : "manual"), 1000);
+    const expire = setTimeout(() => {
+      proof.current = null;
+      channel?.close();
+      setStatus("expired");
+    }, 300000);
+    const acknowledge = message => {
+      if (message?.type !== "oauth_callback_received" || message.state !== state || !proof.current) return;
+      proof.current = null;
+      clearTimeout(manual);
+      clearTimeout(expire);
+      channel?.close();
+      setStatus(denied ? "denied" : "received");
+      closeTimer = setTimeout(() => window.close(), 1500);
     };
-
-    let relayed = false;
-
-    // Trusted origins that may receive this callback. The OAuth code/state
-    // must only be relayed to the dashboard window we expect to be the opener
-    // (same origin) or the Codex helper that listens on a fixed loopback port.
-    // Any other origin is treated as hostile (drive-by attacker that opened
-    // the popup against the well-known redirect_uri to phish the code).
-    const expectedOrigins = [
-      window.location.origin, // Same origin (for most providers)
-      "http://localhost:1455", // Codex specific port
-    ];
-
-    // Method 1: postMessage to opener (popup mode)
-    // Send once per expected origin. The browser delivers the message only
-    // when the opener's origin matches the targetOrigin we pass — using "*"
-    // here would leak the code/state to any opener (e.g. an attacker page
-    // that opened this URL in a popup), so iterate over the allowlist.
-    if (window.opener) {
-      for (const origin of expectedOrigins) {
-        try {
-          window.opener.postMessage({ type: "oauth_callback", data: callbackData }, origin);
-          relayed = true;
-        } catch (e) {
-          console.log("postMessage failed:", e);
-        }
-      }
-    }
-
-    // Method 2: BroadcastChannel (same origin tabs)
+    const onMessage = event => {
+      if (event.origin === origin && window.opener && event.source === window.opener) acknowledge(event.data);
+    };
+    window.addEventListener("message", onMessage);
     try {
-      const channel = new BroadcastChannel("oauth_callback");
-      channel.postMessage(callbackData);
-      channel.close();
-      relayed = true;
-    } catch (e) {
-      console.log("BroadcastChannel failed:", e);
+      window.opener?.postMessage({ type: "oauth_callback", data }, origin);
+    } catch { /* An isolated popup can still use the state-bound channel. */ }
+    if (state && typeof BroadcastChannel !== "undefined") {
+      try {
+        channel = new BroadcastChannel(`oauth_callback:${state}`);
+        channel.onmessage = event => acknowledge(event.data);
+        channel.postMessage(data);
+      } catch { /* Keep explicit manual copy available. */ }
     }
+    return () => {
+      window.removeEventListener("message", onMessage);
+      channel?.close();
+      clearTimeout(manual);
+      clearTimeout(expire);
+      clearTimeout(closeTimer);
+    };
+  }, []);
 
-    // Method 3: localStorage event (fallback)
+  const copy = async () => {
+    const value = proof.current;
+    if (!value) return;
     try {
-      localStorage.setItem("oauth_callback", JSON.stringify({ ...callbackData, timestamp: Date.now() }));
-      relayed = true;
-    } catch (e) {
-      console.log("localStorage failed:", e);
+      await navigator.clipboard.writeText(value);
+      if (proof.current === value) setStatus("copied");
+    } catch {
+      if (proof.current === value) setStatus("copy-failed");
     }
-
-    if (!(code || token || error)) {
-      setTimeout(() => setStatus("manual"), 0);
-      return;
-    }
-
-    setStatus("success");
-    setTimeout(() => {
-      window.close();
-      setTimeout(() => setStatus("done"), 500);
-    }, 1500);
-    })();
-  }, [searchParams]);
-
+  };
+  const canCopy = ["manual", "copied", "copy-failed"].includes(status);
   return (
     <div className="min-h-dvh flex items-center justify-center bg-bg text-text-main">
       <main className="text-center p-8 max-w-md" aria-live="polite">
         <Image src="/icons/logo.svg" width={56} height={56} alt="" className="mx-auto mb-4" />
         <p className="mb-6 text-sm font-semibold">Kitsune Router</p>
-        {status === "processing" && (
+        {status === "processing" && <h1 className="text-xl font-semibold">Returning to the dashboard…</h1>}
+        {status === "received" && (
           <>
-            <div className="size-16 mx-auto mb-4 rounded-full bg-primary/10 flex items-center justify-center">
-              <span className="material-symbols-outlined text-3xl text-primary animate-spin">progress_activity</span>
-            </div>
-            <h1 className="text-xl font-semibold mb-2">Processing...</h1>
-            <p className="text-text-muted">Please wait while we complete the authorization.</p>
+            <h1 className="text-xl font-semibold mb-2">Callback received</h1>
+            <p className="text-text-muted">Return to the dashboard to check the sign-in result. You can close this window.</p>
           </>
         )}
-
-        {(status === "success" || status === "done") && (
+        {canCopy && (
           <>
-            <div className="size-16 mx-auto mb-4 rounded-full bg-green-100 dark:bg-green-900/30 flex items-center justify-center">
-              <span className="material-symbols-outlined text-3xl text-green-600">check_circle</span>
-            </div>
-            <h1 className="text-xl font-semibold mb-2">Authorization Successful!</h1>
-            <p className="text-text-muted">
-              {status === "success" ? "This window will close automatically..." : "You can close this tab now."}
-            </p>
+            <h1 className="text-xl font-semibold mb-2">Return to your sign-in window</h1>
+            <p className="text-text-muted mb-4">Copy the callback URL and paste it only into the Kitsune Router login you started. Do not share it.</p>
+            <button type="button" onClick={copy} className="min-h-11 rounded-lg bg-primary px-4 font-medium text-[var(--color-on-primary)]">
+              {status === "copied" ? "Copied" : "Copy callback URL"}
+            </button>
+            {status === "copy-failed" && <p role="alert" className="mt-3 text-sm text-text-muted">Allow clipboard access to copy the callback, then try again.</p>}
           </>
         )}
-
-        {status === "manual" && (
+        {["invalid", "expired", "denied"].includes(status) && (
           <>
-            <div className="size-16 mx-auto mb-4 rounded-full bg-yellow-100 dark:bg-yellow-900/30 flex items-center justify-center">
-              <span className="material-symbols-outlined text-3xl text-yellow-600">info</span>
-            </div>
-            <h1 className="text-xl font-semibold mb-2">Copy This URL</h1>
-            <p className="text-text-muted mb-4">
-              Please copy the URL from the address bar and paste it in the application.
-            </p>
-            <div className="bg-surface border border-border rounded-lg p-3 text-left">
-              <code className="text-xs break-all">{typeof window !== "undefined" ? window.location.href : ""}</code>
-            </div>
+            <h1 className="text-xl font-semibold mb-2">{status === "denied" ? "Authorization declined" : "Invalid or expired callback"}</h1>
+            <p className="text-text-muted">Return to the dashboard and start a new sign-in.</p>
           </>
         )}
       </main>
@@ -136,25 +113,8 @@ function CallbackContent() {
   );
 }
 
-/**
- * OAuth Callback Page
- * Receives callback from OAuth providers and sends data back via multiple methods
- */
 function CallbackPage() {
-  return (
-    <Suspense fallback={
-      <div className="min-h-screen flex items-center justify-center bg-bg">
-        <div className="text-center p-8">
-          <div className="size-16 mx-auto mb-4 rounded-full bg-primary/10 flex items-center justify-center">
-            <span className="material-symbols-outlined text-3xl text-primary animate-spin">progress_activity</span>
-          </div>
-          <p className="text-text-muted">Loading...</p>
-        </div>
-      </div>
-    }>
-      <RuntimeI18nBoundary><CallbackContent /></RuntimeI18nBoundary>
-    </Suspense>
-  );
+  return <RuntimeI18nBoundary><CallbackContent /></RuntimeI18nBoundary>;
 }
 
 export default withRuntimeI18nPage(CallbackPage);

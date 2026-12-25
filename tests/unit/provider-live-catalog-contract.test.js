@@ -5,7 +5,7 @@ vi.mock("open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: io.fetch }));
 vi.mock("open-sse/config/modelCatalog.js", async importOriginal => ({
   ...await importOriginal(), MODEL_CATALOG_MAX_CACHE_ENTRIES: 2, MODEL_CATALOG_MAX_CACHE_BYTES: 1024,
 }));
-import { clearProviderLiveModelsCache, fetchProviderLiveModels } from "@/shared/utils/providerLiveModels.js";
+import { clearProviderLiveModelsCache, fetchProviderLiveModels, normalizeLiveModel } from "@/shared/utils/providerLiveModels.js";
 import { BRAND } from "../../branding/identity.mjs";
 import appPackage from "../../package.json" with { type: "json" };
 
@@ -15,6 +15,88 @@ afterEach(() => { vi.useRealTimers(); clearProviderLiveModelsCache(); });
 const native = (id, extra = {}) => ({ id, type: "model", display_name: `Native ${id}`, ...extra });
 
 describe("provider-owned live catalog contracts", () => {
+  it("does not dispatch credentials to public suggestion sources or unresolved account placeholders", async () => {
+    for (const provider of ["opencode", "cloudflare-ai"]) {
+      expect(await fetchProviderLiveModels(provider, "synthetic")).toBeNull();
+    }
+    expect(io.fetch).not.toHaveBeenCalled();
+  });
+
+  it("uses authoritative context aliases rather than guessed display limits, preserving unverified estimates only as such", async () => {
+    const row = { id: "runtime", contextLength: 1000000, context_length: 1000000, contextLengthEstimated: true };
+    const live = { ...row, context_window: "invalid", max_model_len: "8192", max_completion_tokens: 0, max_output_tokens: "2048",
+      capabilities: { tools: false, maxOutput: "not-a-limit" } };
+    expect(normalizeLiveModel("openai", live)).toMatchObject({ contextLength: 8192, context_length: 8192, contextLengthEstimated: false });
+    expect(normalizeLiveModel("openai", row)).toMatchObject(row);
+    expect(live.contextLength).toBe(1000000);
+    io.fetch.mockResolvedValueOnce(Response.json({ data: [live, { ...row, id: "estimate-only" }] }));
+    const [actual, estimated] = await fetchProviderLiveModels("openai", "synthetic");
+    expect(actual).toMatchObject({ context_length: 8192, max_completion_tokens: 2048,
+      capabilities: { contextWindow: 8192, maxOutput: 2048, tools: false } });
+    expect(estimated).not.toHaveProperty("context_length");
+    expect(estimated.capabilities?.contextWindow).toBeUndefined();
+  });
+
+  it("keeps explicit capability and parameter metadata across overlapping pages and isolates later readers", async () => {
+    io.fetch.mockResolvedValueOnce(Response.json({ data: [{ id: "shared", capabilities: { tools: false },
+      architecture: { input_modalities: ["text"] } }], has_more: true, last_id: "shared" }));
+    io.fetch.mockResolvedValueOnce(Response.json({ data: [
+      { id: "shared", display_name: "New model", max_tokens: 32768, supported_parameters: ["temperature", "max_tokens"],
+        architecture: { output_modalities: ["text"] }, capabilities: { tools: true, vision: false } },
+      { id: "second" },
+    ], has_more: false }));
+    const read = () => fetchProviderLiveModels("anthropic", "synthetic-overlap");
+    const [first, other] = await Promise.all([read(), read()]);
+    expect(first.map(row => row.id)).toEqual(["shared", "second"]);
+    expect(first[0]).toMatchObject({ name: "New model", capabilities: { tools: false, vision: false, maxOutput: 32768 },
+      architecture: { input_modalities: ["text"], output_modalities: ["text"] }, supported_parameters: ["temperature", "max_tokens"] });
+    first[0].supported_parameters.pop();
+    first[0].architecture.output_modalities.push("image");
+    expect(other[0].supported_parameters).toEqual(["temperature", "max_tokens"]);
+    expect((await read())[0].architecture.output_modalities).toEqual(["text"]);
+    expect(io.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps exact OpenRouter variant efforts and controls without inventing them for another tier", async () => {
+    const id = "vendor/model";
+    const levels = ["minimal", "low", "medium", "high", "xhigh", "max"];
+    io.fetch.mockResolvedValueOnce(Response.json({ data: [
+      { id: `${id}:free`, reasoning: { supported_efforts: ["none", ...levels, "max", "private-value"], mandatory: true },
+        supported_parameters: ["tools", "temperature", "structured_outputs"], capabilities: { tools: false } },
+      { id },
+    ] }));
+    const [free, paid] = await fetchProviderLiveModels("openrouter", "synthetic-openrouter");
+    expect(free).toMatchObject({ id: `${id}:free`, capabilities: { thinkingEfforts: levels, reasoning: true,
+      thinkingCanDisable: false, thinkingEffortSupported: true, temperature: true, structuredOutput: true, tools: false } });
+    expect(JSON.stringify(free)).not.toContain("private-value");
+    expect(paid.capabilities?.thinkingEfforts).toBeUndefined();
+    expect(paid.capabilities?.reasoning).toBeUndefined();
+  });
+
+  it("follows native snake-case Gemini pagination when camel-case optionals are null", async () => {
+    io.fetch.mockResolvedValueOnce(Response.json({ models: [{ name: "models/chat", supportedGenerationMethods: null,
+      supported_generation_methods: ["generateContent"], input_token_limit: "64000" }], nextPageToken: null, next_page_token: "next" }));
+    io.fetch.mockResolvedValueOnce(Response.json({ models: [{ name: "models/embed", supported_generation_methods: ["embedContent"] }] }));
+    const models = await fetchProviderLiveModels("gemini", "synthetic-pages");
+    expect(models).toMatchObject([{ id: "chat", kind: "llm", max_input_tokens: 64000 }, { id: "embed", kind: "embedding" }]);
+    expect(new URL(io.fetch.mock.calls[1][0]).searchParams.get("pageToken")).toBe("next");
+  });
+
+  it.each([
+    ["partial status", () => Response.json({ data: [] }, { status: 206 })],
+    ["partial content", () => Response.json({ data: [] }, { headers: { "Content-Range": "bytes 0-10/1024" } })],
+    ["short declaration", () => Response.json({ data: [] }, { headers: { "Content-Length": "1" } })],
+    ["error envelope", () => Response.json({ error: { message: "not available" }, data: [] })],
+    ["unknown cursor", () => Response.json({ data: [{ id: "partial" }], has_more: true })],
+  ])("does not replace verified availability with a %s", async (_reason, invalid) => {
+    const read = options => fetchProviderLiveModels("openai", "synthetic-complete", { allowEmptyCatalog: true, ...options });
+    io.fetch.mockResolvedValueOnce(Response.json({ data: [{ id: "verified" }] })).mockResolvedValueOnce(invalid());
+    expect((await read())[0].id).toBe("verified");
+    expect(await read({ useCache: false })).toBeNull();
+    expect((await read())[0].id).toBe("verified");
+    expect(io.fetch).toHaveBeenCalledTimes(2);
+  });
+
   it("uses native Anthropic API authentication and typed model facts without claiming an OAuth client", async () => {
     io.fetch.mockResolvedValueOnce(Response.json({ data: [native("new-native-model", {
       max_input_tokens: 900000, max_tokens: 64000,

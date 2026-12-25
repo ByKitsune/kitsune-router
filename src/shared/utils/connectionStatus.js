@@ -1,3 +1,5 @@
+import { CLAUDE_ACCESS, savedClaudeAccessRestriction } from "../../../open-sse/services/claudeAccountPolicy.js";
+
 // Connection status → UI badge variant.
 //
 // `needs_reauth` is a first-class status: the credential was revoked or
@@ -17,6 +19,17 @@ export function getStatusVariant(isActive, effectiveStatus) {
 // True when the status means "a human must re-authenticate this credential".
 export function requiresReauth(status) {
   return status === "needs_reauth";
+}
+
+// Independent of the operator's enable switch, model cooldowns and quota.
+// A credential replacement can restore authentication, not a provider hold.
+export function getConnectionHoldStatus(connection) {
+  const reason = connection.providerAccessFailure;
+  const claude = savedClaudeAccessRestriction(connection);
+  if (connection.testStatus === "restricted" || (claude && claude !== CLAUDE_ACCESS.reauth)
+      || (reason && reason !== "credential_revoked" && reason !== "credential_reauthentication")) return "restricted";
+  if (requiresReauth(connection.testStatus) || reason || claude) return "needs_reauth";
+  return null;
 }
 
 // Human-readable label for a connection status badge.

@@ -43,9 +43,10 @@ describe("openaiToClaudeResponse arg doubling guards (#2869)", () => {
       choices: [{ delta: {}, finish_reason: "tool_calls" }],
     }, state);
 
-    const partials = getInputJsonDeltas(events);
-    expect(partials).toHaveLength(1);
-    expect(partials[0]).toBe(ARGS.slice(0, 10) + ARGS);
+    // Malformed input cannot be distinguished from a premature finish
+    // until the actual stream boundary. It must still survive literally.
+    const partials = getInputJsonDeltas([...(events || []), ...(openaiToClaudeResponse(null, state) || [])]);
+    expect(partials).toEqual([ARGS.slice(0, 10) + ARGS]);
   });
 
   it("emits buffered args only once when finish_reason repeats on a trailing chunk", () => {

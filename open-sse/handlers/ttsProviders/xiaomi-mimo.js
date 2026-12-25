@@ -3,7 +3,8 @@
 // Message contract: target text in `role: assistant` content, style/voice
 // instructions in `role: user` content. Voice is selected via the top-level
 // `audio.voice` field (NOT embedded in the model name).
-import { getTtsTransport, parseModelVoice, readTtsText } from "./_base.js";
+import { getTtsTransport, parseModelVoice, readTtsJson } from "./_base.js";
+import { audioRejection } from "../audioTransport.js";
 
 const DEFAULT_MODEL = "mimo-v2.5-tts";
 const DEFAULT_VOICE = "mimo_default";
@@ -11,13 +12,18 @@ const DEFAULT_VOICE = "mimo_default";
 export default {
   synthesize(text, model, credentials, responseFormat, options = {}) {
     if (!credentials?.apiKey) throw new Error("xiaomi-mimo API key required");
-    return synthesizeMiMo(text, model, credentials.apiKey, options.style, options.language, getTtsTransport(credentials, options));
+    return synthesizeMiMo(text, model, credentials.apiKey, options.style, options.language, optionsWithVoice(credentials, options));
   },
 };
 
+function optionsWithVoice(credentials, options) {
+  return { ...getTtsTransport(credentials, options), voice: options.voice };
+}
+
 export async function synthesizeMiMo(text, model, apiKey, style, language, options = {}) {
   const { fetch, signal } = getTtsTransport({ apiKey }, options);
-  const { modelId, voiceId } = parseModelVoice(model, DEFAULT_MODEL, DEFAULT_VOICE, [DEFAULT_MODEL]);
+  const { modelId, voiceId } = parseModelVoice(model, DEFAULT_MODEL, options.voice?.trim() || DEFAULT_VOICE, [DEFAULT_MODEL]);
+  if (options.audio) options.audio.model = modelId;
 
   // Language and style are soft instructions → prepend as a role:user message.
   // MiMo auto-detects the spoken language of the text; the hint only nudges it
@@ -47,18 +53,10 @@ export async function synthesizeMiMo(text, model, apiKey, style, language, optio
     }),
   });
 
-  const rawText = await readTtsText(res, signal);
-  let data = {};
-  if (rawText) {
-    try { data = JSON.parse(rawText); } catch { data = {}; }
-  }
-
-  if (!res.ok) {
-    throw new Error(data?.error?.message || rawText || `MiMo TTS error (${res.status})`);
-  }
-
+  if (!res.ok) return audioRejection(res, "MiMo Speech", options);
+  const data = await readTtsJson(res, signal, options.audio);
   const audio = data?.choices?.[0]?.message?.audio?.data;
-  if (!audio) throw new Error(data?.error?.message || "MiMo TTS returned no audio");
+  if (!audio) throw new Error("MiMo TTS returned no audio");
 
   return {
     base64: audio,

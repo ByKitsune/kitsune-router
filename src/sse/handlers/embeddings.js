@@ -1,195 +1,92 @@
 import { withAccountLoad } from "../services/accountLoad.js";
-import {
-  getProviderCredentials,
-  markAccountUnavailable,
-  clearAccountError,
-  extractApiKey,
-  isValidApiKey,
-} from "../services/auth.js";
+import { getProviderCredentials, clearAccountError, extractApiKey, isValidApiKey } from "../services/auth.js";
 import { getSettings, isApiKeyRequired } from "@/lib/localDb";
 import { getModelInfo } from "../services/model.js";
+import { getEmbeddingAdapter } from "open-sse/handlers/embeddingProviders/index.js";
 import { handleEmbeddingsCore } from "open-sse/handlers/embeddingsCore.js";
 import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
-import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
+import { getAccountRoutingPolicy } from "open-sse/utils/accountTransport.js";
 import * as log from "../utils/logger.js";
-import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
-import { randomUUID } from "node:crypto";
-import { enqueueRequestUsage } from "@/lib/usageDb.js";
-import { redactAccountName } from "@/shared/utils/accountRedaction.js";
 import { publicMessage } from "open-sse/utils/clientErrors.js";
 import { withInferenceLimit } from "@/lib/rateLimit/inferenceLimit.js";
 import { withInferenceJsonBody } from "../utils/inferenceJson.js";
 import { getRetiredModelResponse } from "../utils/modelLifecycle.js";
+import { redactAccount } from "@/shared/utils/accountRedaction.js";
+import { acceptMeasurements, cancelledResponse, quotaFallback, runAccountAttempt } from "./embeddingVideoAttempt.js";
 
-function exactEmbeddingUsage(raw) {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.estimated === true) return null;
-  const promptTokens = raw.prompt_tokens ?? raw.input_tokens;
-  const completionTokens = raw.completion_tokens ?? raw.output_tokens ?? 0;
-  const totalTokens = raw.total_tokens;
-  if (!Number.isSafeInteger(promptTokens) || promptTokens <= 0 || completionTokens !== 0 || totalTokens !== promptTokens) return null;
-  return { ...structuredClone(raw), prompt_tokens: promptTokens, completion_tokens: 0, total_tokens: totalTokens };
-}
-
-/**
- * Handle embeddings request for the SSE/Next.js server.
- * Follows the same auth + fallback pattern as handleChat.
- *
- * @param {Request} request
- */
-export async function handleEmbeddings(request) {
-  const cancelled = () => errorResponse(499, "Client closed request");
-  if (request.signal?.aborted) return cancelled();
-
-  // Log API key (masked)
+export async function handleEmbeddings(request, { requiredConnectionId } = {}) {
+  const { signal } = request;
+  if (signal?.aborted) return cancelledResponse();
   const apiKey = extractApiKey(request);
-  if (apiKey) {
-    log.debug("AUTH", `API Key: ${log.maskKey(apiKey)}`);
-  } else {
-    log.debug("AUTH", "No API key provided (local mode)");
-  }
-
-  // Enforce API key if enabled in settings
   const settings = await getSettings();
-  if (request.signal?.aborted) return cancelled();
+  if (signal?.aborted) return cancelledResponse();
   if (isApiKeyRequired(settings)) {
     if (!apiKey) {
       log.warn("AUTH", "Missing API key (requireApiKey=true)");
-      return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Missing API key");
+      return errorResponse(401, "Missing API key");
     }
     const valid = await isValidApiKey(apiKey);
-    if (request.signal?.aborted) return cancelled();
+    if (signal?.aborted) return cancelledResponse();
     if (!valid) {
       log.warn("AUTH", "Invalid API key (requireApiKey=true)");
-      return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Invalid API key");
+      return errorResponse(401, "Invalid API key");
     }
   }
-
-  return withInferenceLimit(request, apiKey, () => withInferenceJsonBody(request, body => handleAdmittedEmbeddings(request, body, apiKey)));
+  return withInferenceLimit(request, apiKey, () => withInferenceJsonBody(request,
+    body => handleAdmittedEmbeddings(request, body, apiKey, requiredConnectionId)));
 }
 
-const handleAdmittedEmbeddings = withAccountLoad(async (accountLoad, request, body, apiKey) => {
-  const cancelled = () => errorResponse(499, "Client closed request");
-  const url = new URL(request.url);
-  const modelStr = body.model;
-  log.request("POST", `${url.pathname} | ${modelStr}`);
-  if (!modelStr) {
-    log.warn("EMBEDDINGS", "Missing model");
-    return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing model");
-  }
-
-  if (!body.input) {
-    log.warn("EMBEDDINGS", "Missing input");
-    return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing required field: input");
-  }
-
-  const modelInfo = await getModelInfo(modelStr);
-  if (request.signal?.aborted) return cancelled();
-  if (!modelInfo.provider) {
-    log.warn("EMBEDDINGS", "Invalid model format", { model: modelStr });
-    return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid model format");
-  }
-
-  const { provider, model } = modelInfo;
+const handleAdmittedEmbeddings = withAccountLoad(async (accountLoad, request, body, apiKey, requiredConnectionId) => {
+  const { signal } = request;
+  const endpoint = new URL(request.url).pathname;
+  if (typeof body.model !== "string" || !body.model.trim()) return errorResponse(400, "Missing model");
+  if (!body.input) return errorResponse(400, "Missing required field: input");
+  const { provider, model } = await getModelInfo(body.model);
+  if (signal?.aborted) return cancelledResponse();
+  if (!provider) return errorResponse(400, "Invalid model format");
   const retirement = getRetiredModelResponse(provider, model, "embedding");
   if (retirement) return retirement;
+  // No selection, quota probe or proactive OAuth refresh for unsupported routes.
+  if (!getEmbeddingAdapter(provider)) return errorResponse(400, publicMessage("provider_unsupported_modality"));
 
-  if (modelStr !== `${provider}/${model}`) {
-    log.info("ROUTING", `${modelStr} → ${provider}/${model}`);
-  } else {
-    log.info("ROUTING", `Provider: ${provider}, Model: ${model}`);
-  }
-
-  // Credential + fallback loop (mirrors handleChat)
   const excludeConnectionIds = new Set();
-  let lastError = null;
-  let lastStatus = null;
-
+  let lastRejection;
   while (true) {
-    if (request.signal?.aborted) return cancelled();
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { service: "embedding", accountLoad, signal: request.signal });
-    if (request.signal?.aborted) return cancelled();
-
-    // All accounts unavailable
-    if (!credentials || credentials.allRateLimited) {
-      if (credentials?.allRateLimited) {
-        const errorMsg = lastError || credentials.lastError || "Unavailable";
-        const status = lastStatus || Number(credentials.lastErrorCode) || HTTP_STATUS.SERVICE_UNAVAILABLE;
-        log.warn("EMBEDDINGS", `[${provider}/${model}] ${errorMsg} (${credentials.retryAfterHuman})`);
-        return unavailableResponse(status, `[${provider}/${model}] ${errorMsg}`, credentials.retryAfter, credentials.retryAfterHuman);
-      }
-      if (excludeConnectionIds.size === 0) {
-        log.error("AUTH", `No credentials for provider: ${provider}`);
-        return errorResponse(HTTP_STATUS.BAD_REQUEST, publicMessage("no_credentials"));
-      }
-      log.warn("EMBEDDINGS", "No more accounts available", { provider });
-      return errorResponse(lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable");
-    }
-
-    log.info("AUTH", `\x1b[32mUsing ${provider} account: ${redactAccountName(credentials.connectionName, credentials.connectionId)}\x1b[0m`);
-
-    let refreshedCredentials;
-    try {
-      refreshedCredentials = await checkAndRefreshToken(provider, credentials, { signal: request.signal });
-    } catch (error) {
-      if (request.signal?.aborted) return cancelled();
-      if (error?.code === "STALE_CONNECTION_WRITE") return errorResponse(503, "Credentials changed during refresh", { code: error.code });
-      throw error;
-    }
-    if (request.signal?.aborted) return cancelled();
-
-    const usageEventId = randomUUID();
-    const usageTimestamp = new Date().toISOString();
-    const result = await handleEmbeddingsCore({
-      body: { ...body, model: `${provider}/${model}` },
-      modelInfo: { provider, model },
-      credentials: refreshedCredentials,
-      clientSignal: request.signal,
-      log,
-      onCredentialsRefreshed: async (newCreds) => {
-        const committed = await updateProviderCredentials(credentials.connectionId, {
-          ...newCreds,
-          existingProviderSpecificData: credentials.providerSpecificData,
-          testStatus: "active"
-        }, { expected: refreshedCredentials._writeFence });
-        if (committed === false) throw Object.assign(new Error("Credentials changed during refresh"), { code: "STALE_CONNECTION_WRITE" });
-      },
-      onRequestSuccess: async () => {
-        await clearAccountError(credentials.connectionId, credentials, model);
-      }
+    if (signal?.aborted) return cancelledResponse();
+    const selected = await getProviderCredentials(provider, excludeConnectionIds, model, {
+      service: "embedding", accountLoad, signal,
+      ...(requiredConnectionId && { requiredConnectionId, probeOnly: true }),
     });
-    const usage = exactEmbeddingUsage(result.usage);
-    if (usage) {
-      try {
-        await enqueueRequestUsage({
-          eventId: usageEventId,
-          timestamp: usageTimestamp,
-          provider,
-          model,
-          connectionId: credentials.connectionId,
-          apiKey,
-          endpoint: url.pathname,
-          tokens: usage,
-          status: request.signal?.aborted || result.status === 499 ? "aborted" : result.success ? "success" : "error",
-        });
-      } catch {
-        log.error("EMBEDDINGS", "Durable usage acceptance failed");
-        await result.response?.body?.cancel().catch(() => {});
-        return errorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, "Usage accounting could not be accepted", { code: "usage_acceptance_failed" });
+    if (signal?.aborted) return cancelledResponse();
+    if (!selected || selected.allRateLimited) {
+      if (lastRejection) return lastRejection;
+      if (selected?.allRateLimited) {
+        return unavailableResponse(Number(selected.lastErrorCode) || 503, publicMessage("all_accounts_unavailable"), selected.retryAfter, selected.retryAfterHuman);
       }
+      return errorResponse(400, publicMessage("no_credentials"));
     }
-    if (request.signal?.aborted || result.status === 499) return cancelled();
-    if (result.success || result.localFailure) return result.response;
-
-    const { shouldFallback } = await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model);
-
-    if (shouldFallback) {
-      log.warn("AUTH", `Account ${redactAccountName(credentials.connectionName, credentials.connectionId)} unavailable (${result.status}), trying fallback`);
-      excludeConnectionIds.add(credentials.connectionId);
-      lastError = result.error;
-      lastStatus = result.status;
-      continue;
+    if (requiredConnectionId && selected.connectionId !== requiredConnectionId) {
+      return errorResponse(409, "The selected connection is unavailable");
     }
 
-    return result.response;
+    const timestamp = new Date().toISOString();
+    const result = await runAccountAttempt(selected, { provider, model, signal, proxyOptions: getAccountRoutingPolicy(selected) },
+      options => handleEmbeddingsCore({ ...options, body, modelInfo: { provider, model }, clientSignal: signal, log }));
+    const accountingError = await acceptMeasurements(result, {
+      provider, model, connectionId: selected.connectionId, apiKey, endpoint, timestamp, signal, embedding: true,
+    });
+    if (accountingError) return accountingError;
+    if (signal?.aborted || result.status === 499) return cancelledResponse();
+    if (result.success) {
+      await clearAccountError(selected.connectionId, selected, model);
+      return signal?.aborted ? cancelledResponse() : result.response;
+    }
+    if (requiredConnectionId || !await quotaFallback(result, selected, provider, model)) {
+      return signal?.aborted ? cancelledResponse() : result.response;
+    }
+    if (signal?.aborted) return cancelledResponse();
+    log.warn("AUTH", `Account acc_${redactAccount(selected.connectionId)} unavailable (${result.status}), trying fallback`);
+    excludeConnectionIds.add(selected.connectionId);
+    lastRejection = result.response;
   }
 });

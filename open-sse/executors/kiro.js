@@ -8,11 +8,14 @@ import {
 } from "../config/kiroConstants.js";
 import { v4 as uuidv4 } from "uuid";
 import { ManagedRelayConfigurationError } from "../config/managedRelay.js";
+import { retryVetoed } from "../config/accountTransport.js";
 import { refreshKiroToken } from "../services/tokenRefresh.js";
 import { SSE_DONE, SSE_HEADERS } from "../utils/sseConstants.js";
 import { getCapabilitiesForModel } from "../providers/capabilities.js";
 import { STREAM_FIRST_CHUNK_TIMEOUT_MS } from "../config/runtimeConfig.js";
 import { assertValidAwsRegion } from "../config/awsRegions.js";
+import { captureKiroUsage, createKiroTextFilter, finishKiroUsage } from "../translator/concerns/kiroEvents.js";
+import { ROLE, OPENAI_BLOCK } from "../translator/schema/index.js";
 
 const KIRO_REPAIR_BUFFER_MAX_BYTES = 8 * 1024 * 1024;
 const KIRO_REPAIR_HEARTBEAT_MS = 10_000;
@@ -29,7 +32,8 @@ const KIRO_EVENT_TYPES = new Set([
   "MetadataEvent",
   "contextUsageEvent",
   "meteringEvent",
-  "metricsEvent"
+  "metricsEvent",
+  "usageEvent"
 ]);
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -67,34 +71,6 @@ function crc32(bytes) {
 function envPositiveInt(name, fallback) {
   const parsed = Number.parseInt(process.env?.[name] || "", 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
-}
-
-function metricCount(value) {
-  if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) return undefined;
-  const count = Number(value);
-  return Number.isSafeInteger(count) && count >= 0 ? count : undefined;
-}
-
-function mergeKiroMetrics(usage, metrics) {
-  const prompt = metricCount(metrics.inputTokens);
-  const completion = metricCount(metrics.outputTokens);
-  const cacheRead = metricCount(metrics.cacheReadInputTokens ?? metrics.cache_read_input_tokens);
-  const cacheCreation = metricCount(metrics.cacheCreationInputTokens ?? metrics.cache_creation_input_tokens);
-  if (!prompt && !completion && !cacheRead && !cacheCreation) return usage;
-
-  const next = { ...usage };
-  // Partial snapshots can omit counters or carry a zero placeholder. Keep each
-  // reported count until a later measurement replaces it.
-  if (prompt || completion) {
-    if (prompt !== undefined && (prompt > 0 || next.prompt_tokens === undefined)) next.prompt_tokens = prompt;
-    if (completion !== undefined && (completion > 0 || next.completion_tokens === undefined)) next.completion_tokens = completion;
-    const total = next.prompt_tokens + next.completion_tokens;
-    if (Number.isSafeInteger(total)) next.total_tokens = total;
-    else delete next.total_tokens;
-  }
-  if (cacheRead) next.cache_read_input_tokens = cacheRead;
-  if (cacheCreation) next.cache_creation_input_tokens = cacheCreation;
-  return next;
 }
 
 function concatChunks(chunks, totalBytes) {
@@ -153,7 +129,7 @@ async function readResponsePrefix(response, signal, maxBytes, timeoutMs) {
       if (value.byteLength > remaining) break;
     }
   } finally {
-    await reader.cancel("bounded Kiro retry error body").catch(() => {});
+    void reader.cancel("bounded Kiro retry error body").catch(() => {});
   }
   return decoder.decode(concatChunks(chunks, totalBytes));
 }
@@ -202,12 +178,14 @@ function mergeStopReason(current, incoming) {
   if (!incoming) return current;
   if (!current) return incoming;
   const severity = (reason) => {
+    // Context truncation can still release text. A later cancellation or
+    // unknown failure must outrank it, regardless of terminal frame order.
+    if (KIRO_TRUNCATION_STOP_REASONS.has(reason)) return 2;
     const disposition = stopDisposition(reason, false);
     if (disposition === "terminal_refusal") return 6;
     if (disposition === "terminal_incomplete") return 5;
     if (disposition === "unknown_failure") return 4;
     if (disposition === "retryable_protocol_failure") return 3;
-    if (disposition === "length") return 2;
     return 1;
   };
   return severity(incoming) > severity(current) ? incoming : current;
@@ -227,31 +205,11 @@ function isShortFutureAction(value) {
     !COMPLETED_FINAL.test(text) && !RESULT_EVIDENCE.test(text);
 }
 
-function encodeSSEError(code, message, details) {
-  return encoder.encode(`data: ${JSON.stringify({ error: {
-    message,
-    type: "upstream_error",
-    code,
-    ...(details ? { details } : {})
-  } })}\n\ndata: [DONE]\n\n`);
-}
-
-function inspectSSEChunk(chunk, state) {
-  for (const line of decoder.decode(chunk).split("\n")) {
-    if (!line.startsWith("data: ")) continue;
-    const data = line.slice(6).trim();
-    if (!data || data === "[DONE]") continue;
-    try {
-      const event = JSON.parse(data);
-      if (event.error) state.error = event.error;
-      for (const choice of event.choices || []) {
-        const delta = choice.delta || {};
-        if (typeof delta.content === "string") state.content += delta.content;
-        if (typeof delta.reasoning_content === "string") state.reasoning += delta.reasoning_content;
-        if (delta.tool_calls?.length) state.hasToolCalls = true;
-      }
-    } catch { /* a malformed SSE line is diagnosed by the transformer */ }
-  }
+function encodeSSEError(code, message, details, usage) {
+  return encoder.encode(`data: ${JSON.stringify({
+    error: { message, type: "upstream_error", code, ...(details ? { details } : {}) },
+    ...(usage ? { usage } : {}),
+  })}\n\ndata: [DONE]\n\n`);
 }
 
 /**
@@ -365,10 +323,14 @@ export class KiroExecutor extends BaseExecutor {
     // members from Responses (Codex), Gemini or Ollama clients that cause Kiro to
     // return 400 {"reason":"REQUEST_BODY_INVALID"} (#3641, #2716, #3749).
     // Nested additionalModelRequestFields.output_config is preserved.
-    if (body && typeof body === "object") {
-      for (const field of KIRO_UNSUPPORTED_THINKING_FIELDS) delete body[field];
+    if (!body || typeof body !== "object") return body;
+    let wire = body;
+    for (const field of KIRO_UNSUPPORTED_THINKING_FIELDS) {
+      if (!Object.hasOwn(body, field)) continue;
+      if (wire === body) wire = { ...body };
+      delete wire[field];
     }
-    return body;
+    return wire;
   }
 
   /**
@@ -399,17 +361,21 @@ export class KiroExecutor extends BaseExecutor {
     const legacyTimeout = envPositiveInt("KIRO_TOOL_CALL_REPAIR_TIMEOUT_MS", STREAM_FIRST_CHUNK_TIMEOUT_MS);
     const ttftTimeoutMs = envPositiveInt("KIRO_TOOL_CALL_REPAIR_TTFT_TIMEOUT_MS", legacyTimeout);
     const stallTimeoutMs = envPositiveInt("KIRO_TOOL_CALL_REPAIR_STALL_TIMEOUT_MS", legacyTimeout);
-    const repairEnabled = args.credentials?.providerSpecificData?.kiroToolCallRepair !== false &&
+    const vetoReplay = retryVetoed(result.response);
+    const repairEnabled = !vetoReplay && args.credentials?.providerSpecificData?.kiroToolCallRepair !== false &&
       process.env.KIRO_TOOL_CALL_REPAIR !== "false";
     const forwardAbort = () => abortController.abort(args.signal?.reason);
-    args.signal?.addEventListener("abort", forwardAbort, { once: true });
+    if (args.signal?.aborted) forwardAbort();
+    else args.signal?.addEventListener("abort", forwardAbort, { once: true });
     let open = true;
     let heartbeatTimer;
+    let validated;
+    let next = 0;
 
     const stream = new ReadableStream({
       start: async (controller) => {
         const heartbeat = () => {
-          if (!open) return;
+          if (!open || controller.desiredSize <= 0) return;
           try {
             controller.enqueue(encoder.encode(": kiro-validation\n\n"));
           } catch {
@@ -420,7 +386,7 @@ export class KiroExecutor extends BaseExecutor {
         heartbeatTimer = setInterval(heartbeat, KIRO_REPAIR_HEARTBEAT_MS);
 
         try {
-          const bytes = await this.runIntegrityRecovery(result.response, args, {
+          const resultBytes = await this.runIntegrityRecovery(result.response, args, {
             signal: abortController.signal,
             maxBytes,
             ttftTimeoutMs,
@@ -428,8 +394,10 @@ export class KiroExecutor extends BaseExecutor {
             repairEnabled
           });
           if (abortController.signal.aborted) throw makeAbortError(abortController.signal.reason);
-          controller.enqueue(bytes);
-          controller.close();
+          // A late refusal, corrupt frame or repair must stay private. After
+          // validation, release the original deltas with consumer backpressure
+          // rather than allocating a second full-response byte buffer.
+          validated = Array.isArray(resultBytes) ? resultBytes : [resultBytes];
         } catch (error) {
           if (open && error.name === "AbortError") {
             controller.error(error);
@@ -446,8 +414,19 @@ export class KiroExecutor extends BaseExecutor {
           args.signal?.removeEventListener?.("abort", forwardAbort);
         }
       },
+      pull(controller) {
+        if (args.signal?.aborted) {
+          validated = null;
+          controller.error(makeAbortError(args.signal.reason));
+          return;
+        }
+        controller.enqueue(validated[next]);
+        validated[next++] = null;
+        if (next === validated.length) controller.close();
+      },
       cancel(reason) {
         open = false;
+        validated = null;
         clearInterval(heartbeatTimer);
         abortController.abort(reason || "client cancelled");
       }
@@ -456,7 +435,7 @@ export class KiroExecutor extends BaseExecutor {
     result.response = new Response(stream, {
       status: result.response.status,
       statusText: result.response.statusText,
-      headers: { ...SSE_HEADERS }
+      headers: { ...SSE_HEADERS, ...(vetoReplay ? { "x-should-retry": "false" } : {}) }
     });
   }
 
@@ -467,13 +446,15 @@ export class KiroExecutor extends BaseExecutor {
       options,
       "initial"
     );
-    if (first.kind === "complete") return first.bytes;
+    if (first.kind === "complete") return first.chunks;
     if (first.kind === "terminal_stop" || first.kind === "upstream_error") {
       return this.integrityFailureSSE(first);
     }
-    if (first.kind === "invalid_tool" && !options.repairEnabled) {
-      return encodeSSEError("invalid_kiro_tool_call", first.message, first.diagnostics);
+    if (!options.repairEnabled) {
+      const code = first.kind === "invalid_tool" ? "invalid_kiro_tool_call" : "kiro_missing_terminal";
+      return encodeSSEError(code, first.message || "Kiro response was incomplete", first.diagnostics, first.usage);
     }
+    if (options.signal.aborted) throw makeAbortError(options.signal.reason);
 
     const repairKind = ["ellipsis", "short_final", "invalid_tool"].includes(first.kind)
       ? first.kind
@@ -512,7 +493,7 @@ export class KiroExecutor extends BaseExecutor {
       options,
       "retry"
     );
-    if (second.kind === "complete") return second.bytes;
+    if (second.kind === "complete") return second.chunks;
     if (second.kind === "terminal_stop" || second.kind === "upstream_error") {
       return this.integrityFailureSSE(second);
     }
@@ -526,7 +507,8 @@ export class KiroExecutor extends BaseExecutor {
     return encodeSSEError(
       code,
       `Kiro integrity validation failed after one bounded retry: ${second.message || second.kind}`,
-      { attempts: [first.diagnostics, second.diagnostics].filter(Boolean) }
+      { attempts: [first.diagnostics, second.diagnostics].filter(Boolean) },
+      second.usage
     );
   }
 
@@ -541,13 +523,14 @@ export class KiroExecutor extends BaseExecutor {
         : disposition === "terminal_incomplete"
           ? "kiro_terminal_incomplete"
           : "kiro_unknown_stop_reason";
-    return encodeSSEError(code, attempt.message || "Kiro stream ended with a terminal failure", attempt.diagnostics);
+    return encodeSSEError(code, attempt.message || "Kiro stream ended with a terminal failure", attempt.diagnostics, attempt.usage);
   }
 
   async readRecoverableIntegrityAttempt(rawResponse, model, options, attempt) {
     try {
       return await this.readIntegrityAttempt(rawResponse, model, options, attempt);
     } catch (error) {
+      if (options.signal.aborted) throw makeAbortError(options.signal.reason);
       if (error.name === "AbortError") throw error;
       return {
         kind: "missing_terminal",
@@ -568,17 +551,28 @@ export class KiroExecutor extends BaseExecutor {
 
   async readIntegrityAttempt(rawResponse, model, options, attempt) {
     let diagnostics;
+    let failure;
+    const content = [];
+    const reasoning = [];
+    let contentLength = 0;
+    let reasoningLength = 0;
     const transformed = this.transformEventStreamToSSE(rawResponse, model, {
       maxToolBytes: Math.max(1, Math.floor(options.maxBytes / 2)),
-      onTerminalState: (value) => {
+      onDelta(delta) {
+        // Repair heuristics only inspect short answers and exact ellipses.
+        // Do not keep a second copy of a long completion beside its SSE.
+        if (delta.content && (contentLength += delta.content.length) <= KIRO_SHORT_FINAL_MAX_CHARS) content.push(delta.content);
+        if (delta.reasoning_content && (reasoningLength += delta.reasoning_content.length) <= KIRO_SHORT_FINAL_MAX_CHARS) reasoning.push(delta.reasoning_content);
+      },
+      onTerminalState(value, error) {
         diagnostics = value;
+        failure = error;
       }
     });
     const reader = transformed.body.getReader();
     const chunks = [];
     let totalBytes = 0;
     let sawChunk = false;
-    const output = { content: "", reasoning: "", hasToolCalls: false, error: null };
 
     try {
       while (true) {
@@ -594,18 +588,18 @@ export class KiroExecutor extends BaseExecutor {
         sawChunk = true;
         totalBytes += value.byteLength;
         if (totalBytes > options.maxBytes) {
-          await reader.cancel("kiro_integrity_buffer_exceeded").catch(() => {});
+          void reader.cancel("kiro_integrity_buffer_exceeded").catch(() => {});
           return {
             kind: "terminal_stop",
             message: `Kiro integrity buffer exceeded ${options.maxBytes} bytes`,
             diagnostics: { terminal_provenance: "integrity_buffer_exceeded" }
           };
         }
-        chunks.push(value);
-        inspectSSEChunk(value, output);
+        // Internal activity comments feed the watchdog, not the output queue.
+        if (value[0] !== 58) chunks.push(value);
       }
     } catch (error) {
-      await reader.cancel(error.message).catch(() => {});
+      void reader.cancel(error.message).catch(() => {});
       throw error;
     }
 
@@ -623,7 +617,7 @@ export class KiroExecutor extends BaseExecutor {
       const kind = safeDiagnostics.terminal_provenance === "invalid_tool_call"
         ? "invalid_tool"
         : "retryable_stop";
-      return { kind, message: output.error?.message, diagnostics: safeDiagnostics };
+      return { kind, message: failure?.message, usage: failure?.usage, diagnostics: safeDiagnostics };
     }
     if (safeDiagnostics.stop_disposition === "terminal_incomplete" ||
         safeDiagnostics.stop_disposition === "terminal_refusal" ||
@@ -632,37 +626,36 @@ export class KiroExecutor extends BaseExecutor {
         ? "upstream_error"
         : safeDiagnostics.terminal_provenance === "integrity_buffer_exceeded"
           ? "terminal_stop"
-        : ["metadata_stop_reason", "message_stop_event"].includes(safeDiagnostics.terminal_provenance)
+        : ["metadata_stop_reason", "message_stop_event", "private_reasoning_only"].includes(safeDiagnostics.terminal_provenance)
           ? "terminal_stop"
           : "missing_terminal";
-      return { kind, message: output.error?.message, diagnostics: safeDiagnostics };
+      return { kind, message: failure?.message, usage: failure?.usage, diagnostics: safeDiagnostics };
     }
-    if (output.error) {
-      return { kind: "missing_terminal", message: output.error.message, diagnostics: safeDiagnostics };
-    }
-    if (!output.hasToolCalls) {
-      if (isEllipsisOnly(output.content) ||
-          (!output.content.trim() && isEllipsisOnly(output.reasoning))) {
+    if (contentLength <= KIRO_SHORT_FINAL_MAX_CHARS && safeDiagnostics.response_state !== "valid_tool" && safeDiagnostics.stop_disposition !== "length") {
+      const text = content.join("");
+      if (isEllipsisOnly(text) || (!text.trim() && reasoningLength <= KIRO_SHORT_FINAL_MAX_CHARS && isEllipsisOnly(reasoning.join("")))) {
         return { kind: "ellipsis", diagnostics: safeDiagnostics };
       }
-      if (isShortFutureAction(output.content)) {
+      if (isShortFutureAction(text)) {
         return { kind: "short_final", diagnostics: safeDiagnostics };
       }
     }
-    return { kind: "complete", bytes: concatChunks(chunks, totalBytes), diagnostics: safeDiagnostics };
+    return { kind: "complete", chunks, diagnostics: safeDiagnostics };
   }
 
   transformEventStreamToSSE(response, model, options = {}) {
-    const responseId = `chatcmpl-${Date.now()}`;
+    const responseId = `chatcmpl-${uuidv4()}`;
     const created = Math.floor(Date.now() / 1000);
     const capabilityModel = resolveKiroModel(model).upstream;
-    const contextWindow = getCapabilitiesForModel("kiro", capabilityModel).contextWindow || 200000;
+    const contextWindow = getCapabilitiesForModel("kiro", capabilityModel).contextWindow;
+    const filterText = createKiroTextFilter();
     const eventCounts = {};
     const state = {
       buffer: new Uint8Array(0),
       chunkIndex: 0,
       toolCounter: 0,
       tools: new Map(),
+      deferred: [],
       bufferedToolBytes: 0,
       hasText: false,
       hasReasoning: false,
@@ -674,11 +667,8 @@ export class KiroExecutor extends BaseExecutor {
       terminalProvenance: null,
       transportState: "consuming_response",
       totalContentLength: 0,
-      contextUsagePercentage: 0,
-      hasContextUsage: false,
-      hasMetering: false,
       usage: null,
-      inThinking: false,
+      sawAssistantContent: false,
       toolValidationError: null,
       validatedFrames: 0,
       finished: false
@@ -709,8 +699,9 @@ export class KiroExecutor extends BaseExecutor {
       ...(usage ? { usage } : {})
     })}\n\n`);
     const emitDelta = (controller, delta) => {
-      if (state.chunkIndex === 0) delta = { role: "assistant", ...delta };
+      if (state.chunkIndex === 0) delta = { role: ROLE.ASSISTANT, ...delta };
       state.chunkIndex++;
+      options.onDelta?.(delta);
       controller.enqueue(sseChunk(delta));
     };
     const fail = (controller, provenance, code, message, extra = {}) => {
@@ -721,8 +712,9 @@ export class KiroExecutor extends BaseExecutor {
         stop_disposition: extra.stop_disposition || "terminal_incomplete",
         ...extra
       });
-      options.onTerminalState?.(detail);
-      controller.enqueue(encodeSSEError(code, message, detail));
+      const usage = finishKiroUsage(state, contextWindow);
+      options.onTerminalState?.(detail, { message, usage });
+      controller.enqueue(encodeSSEError(code, message, detail, usage));
     };
     const assertToolBufferBound = () => {
       if (state.bufferedToolBytes <= (options.maxToolBytes || KIRO_REPAIR_BUFFER_MAX_BYTES / 2)) return;
@@ -730,20 +722,33 @@ export class KiroExecutor extends BaseExecutor {
       error.code = "KIRO_BUFFER_EXCEEDED";
       throw error;
     };
+    const emitText = (controller, content, reasoning = false) => {
+      if (!content) return;
+      const delta = reasoning ? { reasoning_content: content } : { content };
+      if (reasoning) state.hasReasoning = true;
+      else state.hasText = true;
+      state.totalContentLength += content.length;
+      if (!state.tools.size) return emitDelta(controller, delta);
+      // Tools are validated only at EOF. Later text must not overtake a
+      // tool opener, nor may it evade the bounded private buffer.
+      state.bufferedToolBytes += Buffer.byteLength(content) + 32;
+      assertToolBufferBound();
+      state.deferred.push({ delta });
+    };
     const appendToolInput = (tool, input) => {
       if (input === undefined) return;
       if (typeof input === "string") {
         if (tool.inputKind && tool.inputKind !== "string") throw new Error("Kiro tool input changed fragment type");
         tool.inputKind = "string";
         tool.inputChunks ||= [];
-        tool.inputChunks.push(input);
-        state.bufferedToolBytes += encoder.encode(input).byteLength;
+        if (input) tool.inputChunks.push(input);
+        state.bufferedToolBytes += Buffer.byteLength(input);
       } else if (input && typeof input === "object" && !Array.isArray(input)) {
         if (tool.inputKind && tool.inputKind !== "object") throw new Error("Kiro tool input changed fragment type");
         tool.inputKind = "object";
         state.bufferedToolBytes -= tool.inputBytes || 0;
         tool.inputObject = input;
-        tool.inputBytes = encoder.encode(JSON.stringify(input)).byteLength;
+        tool.inputBytes = Buffer.byteLength(JSON.stringify(input));
         state.bufferedToolBytes += tool.inputBytes;
       } else {
         throw new Error("Kiro tool input must be a JSON object");
@@ -761,10 +766,33 @@ export class KiroExecutor extends BaseExecutor {
         throw new Error(`Kiro tool input must be valid object JSON (${error.message})`);
       }
     };
-    const emitTools = (controller) => {
-      for (const tool of state.tools.values()) {
+    const collectTool = value => {
+      const id = value?.toolUseId ?? `call_${uuidv4()}`;
+      if (typeof id !== "string" || !id.trim()) throw new Error("Kiro toolUseEvent has an invalid toolUseId");
+      let tool = state.tools.get(id);
+      const name = value?.name == null && tool ? tool.name
+        : typeof value?.name === "string" ? value.name.trim() : "";
+      if (!name) throw new Error("Kiro toolUseEvent is missing a tool name");
+      if (!tool) {
+        tool = { id, name };
+        state.tools.set(id, tool);
+        state.deferred.push({ tool });
+        state.bufferedToolBytes += Buffer.byteLength(id) + Buffer.byteLength(name) + 32;
+        assertToolBufferBound();
+      } else if (tool.name !== name) {
+        throw new Error("Kiro tool name changed between fragments");
+      }
+      if (!tool.invalid) appendToolInput(tool, value.input);
+    };
+    const emitDeferred = (controller) => {
+      for (const { tool, delta } of state.deferred) {
+        if (delta) {
+          emitDelta(controller, delta);
+          continue;
+        }
+        if (tool.invalid) continue;
         // Validate per tool, not per turn: one unusable fragment used to throw out
-        // of emitTools and take every other complete tool call in the same turn
+        // of validation and take every other complete tool call in the same turn
         // with it, which the client saw as a turn that answered nothing.
         let input;
         try {
@@ -788,7 +816,7 @@ export class KiroExecutor extends BaseExecutor {
           tool_calls: [{
             index,
             id: tool.id,
-            type: "function",
+            type: OPENAI_BLOCK.FUNCTION,
             function: { name: tool.name, arguments: "" }
           }]
         });
@@ -804,10 +832,11 @@ export class KiroExecutor extends BaseExecutor {
         state.hasToolCalls = true;
       }
       state.tools.clear();
+      state.deferred.length = 0;
       state.bufferedToolBytes = 0;
       // A declared tool turn that emitted no usable call is only fatal when the
       // turn produced nothing else. Throwing unconditionally here escaped
-      // emitTools() with provenance "invalid_tool_call", which the integrity gate
+      // emitDeferred() with provenance "invalid_tool_call", which the integrity gate
       // re-derived into a repair retry -- discarding text the client had already
       // been promised.
       if (state.stopReason === "tool_use" && !state.hasToolCalls &&
@@ -831,80 +860,46 @@ export class KiroExecutor extends BaseExecutor {
       const eventType = event.headers[":event-type"] || "";
       const eventCountKey = KIRO_EVENT_TYPES.has(eventType) ? eventType : "other";
       eventCounts[eventCountKey] = (eventCounts[eventCountKey] || 0) + 1;
-      if (eventType === "assistantResponseEvent" && typeof event.payload?.content === "string") {
-        let content = event.payload.content;
-        if (state.inThinking) {
-          const end = content.indexOf("</thinking>");
-          if (end < 0) content = "";
-          else {
-            state.inThinking = false;
-            content = content.slice(end + 11).replace(/^\n/u, "");
-          }
-        } else {
-          const start = content.indexOf("<thinking>");
-          if (start >= 0) {
-            const end = content.indexOf("</thinking>", start + 10);
-            if (end < 0) {
-              state.inThinking = true;
-              content = content.slice(0, start);
-            } else {
-              content = content.slice(0, start) + content.slice(end + 11).replace(/^\n/u, "");
-            }
-          }
-        }
-        if (content || !state.hasReasoning) {
-          state.hasText ||= content.length > 0;
-          state.totalContentLength += content.length;
-          emitDelta(controller, { content });
+      const payload = event.payload?.[eventType] ?? event.payload;
+      if (eventType === "assistantResponseEvent" || eventType === "codeEvent") {
+        if (typeof payload?.content === "string" && payload.content) {
+          state.sawAssistantContent = true;
+          const content = filterText(payload.content);
+          if (eventType === "codeEvent" && content) state.hasCode = true;
+          emitText(controller, content);
         }
       } else if (eventType === "reasoningContentEvent") {
-        const value = event.payload?.reasoningContentEvent || event.payload || {};
-        const content = typeof value === "string" ? value : value.text || value.content || "";
-        if (content) {
-          state.hasReasoning = true;
-          state.totalContentLength += content.length;
-          emitDelta(controller, { reasoning_content: content });
-        }
-      } else if (eventType === "codeEvent" && typeof event.payload?.content === "string") {
-        state.hasCode = true;
-        state.totalContentLength += event.payload.content.length;
-        emitDelta(controller, { content: event.payload.content });
+        const content = typeof payload === "string" ? payload : payload?.text ?? payload?.content;
+        if (typeof content === "string") emitText(controller, content, true);
       } else if (eventType === "toolUseEvent") {
         state.sawToolUse = true;
-        const values = Array.isArray(event.payload) ? event.payload : [event.payload];
-        if (!values[0]) throw new Error("Kiro toolUseEvent is empty");
+        const values = Array.isArray(payload) ? payload : [payload];
+        if (!values.length) state.toolValidationError ||= "Kiro toolUseEvent is empty";
         for (const value of values) {
-          const name = typeof value?.name === "string" ? value.name.trim() : "";
-          if (!name) throw new Error("Kiro toolUseEvent is missing a tool name");
-          let id;
-          if (value.toolUseId == null) {
-            id = `call_${created}_${state.tools.size + 1}`;
-          } else if (typeof value.toolUseId !== "string" || !value.toolUseId.trim()) {
-            throw new Error("Kiro toolUseEvent has an invalid toolUseId");
-          } else {
-            id = value.toolUseId;
+          try {
+            collectTool(value);
+          } catch (error) {
+            if (error.code === "KIRO_BUFFER_EXCEEDED") throw error;
+            // Reject just this identity, including fragments collected before
+            // a conflicting name/type. Continue through siblings in the frame.
+            const tool = state.tools.get(value?.toolUseId);
+            if (tool) tool.invalid = true;
+            state.toolValidationError ||= error.message;
+            console.error(`[Kiro] tool fragment rejected, keeping ${state.tools.size} buffered tool(s): ${error.message}`);
           }
-          let tool = state.tools.get(id);
-          if (!tool) {
-            tool = { id, name };
-            state.tools.set(id, tool);
-            state.bufferedToolBytes += encoder.encode(id).byteLength + encoder.encode(name).byteLength + 32;
-            assertToolBufferBound();
-          } else if (tool.name !== name) {
-            throw new Error("Kiro tool name changed between fragments");
-          }
-          appendToolInput(tool, value.input);
         }
       } else if (eventType === "messageStopEvent") {
         state.explicitStop = true;
         const reason = normalizeStopReason(
-          event.payload?.stopReason ?? event.payload?.stop_reason
+          payload?.stopReason ?? payload?.stop_reason
         ) || (state.sawToolUse ? "tool_use" : "end_turn");
         const merged = mergeStopReason(state.stopReason, reason);
         if (merged !== state.stopReason) state.terminalProvenance = "message_stop_event";
         state.stopReason = merged;
       } else if (eventType === "metadataEvent" || eventType === "MetadataEvent") {
-        const metadata = event.payload?.metadataEvent || event.payload?.metadata || event.payload;
+        const metadata = payload?.metadataEvent || payload?.metadata || payload;
+        if (metadata?.usage) captureKiroUsage(state, "usageEvent", metadata.usage);
+        if (metadata?.metrics) captureKiroUsage(state, "metricsEvent", metadata.metrics);
         const reason = normalizeStopReason(metadata?.stopReason ?? metadata?.stop_reason);
         if (reason) {
           state.explicitStop = true;
@@ -912,30 +907,14 @@ export class KiroExecutor extends BaseExecutor {
           if (merged !== state.stopReason) state.terminalProvenance = "metadata_stop_reason";
           state.stopReason = merged;
         }
-      } else if (eventType === "contextUsageEvent") {
-        const percentage = Number(event.payload?.contextUsagePercentage);
-        if (Number.isFinite(percentage)) {
-          state.contextUsagePercentage = percentage;
-          state.hasContextUsage = true;
-        }
-      } else if (eventType === "meteringEvent") {
-        state.hasMetering = true;
-        const metering = event.payload?.meteringEvent || event.payload || {};
-        const credits = Number(metering.usage);
-        if (Number.isFinite(credits)) {
-          state.usage = {
-            ...(state.usage || {}),
-            kiro_credits: credits,
-            kiro_credit_unit: typeof metering.unit === "string" ? metering.unit : "credit"
-          };
-        }
-      } else if (eventType === "metricsEvent") {
-        const metrics = event.payload?.metricsEvent || event.payload || {};
-        state.usage = mergeKiroMetrics(state.usage, metrics);
+      } else if (eventType === "contextUsageEvent" || eventType === "meteringEvent" ||
+          eventType === "usageEvent" || eventType === "metricsEvent") {
+        captureKiroUsage(state, eventType, payload);
       }
       return true;
     };
-    const processBytes = (chunk, controller) => {
+    let ownedBuffer;
+    const appendBytes = (chunk, controller) => {
       const combinedLength = state.buffer.byteLength + chunk.byteLength;
       if (combinedLength > (options.maxRawBytes || EVENTSTREAM_MAX_MESSAGE_BYTES)) {
         fail(
@@ -946,15 +925,23 @@ export class KiroExecutor extends BaseExecutor {
         );
         return false;
       }
-      if (state.buffer.byteLength === 0) {
+      if (!state.buffer.byteLength) {
         state.buffer = chunk;
       } else {
-        const joined = new Uint8Array(combinedLength);
-        joined.set(state.buffer);
-        joined.set(chunk, state.buffer.byteLength);
-        state.buffer = joined;
+        // Only split frames need copying. Grow geometrically rather than
+        // reallocating the entire partial frame for every transport fragment.
+        if (!ownedBuffer || ownedBuffer.byteLength < combinedLength) {
+          const capacity = Math.min(options.maxRawBytes || EVENTSTREAM_MAX_MESSAGE_BYTES,
+            Math.max(combinedLength, state.buffer.byteLength * 2));
+          ownedBuffer = new Uint8Array(capacity);
+        }
+        if (state.buffer.buffer !== ownedBuffer.buffer || state.buffer.byteOffset) ownedBuffer.set(state.buffer);
+        ownedBuffer.set(chunk, state.buffer.byteLength);
+        state.buffer = ownedBuffer.subarray(0, combinedLength);
       }
-
+      return true;
+    };
+    const processBytes = (controller) => {
       while (state.buffer.byteLength >= 12) {
         const view = new DataView(state.buffer.buffer, state.buffer.byteOffset);
         if (view.getUint32(8, false) !== crc32(state.buffer.subarray(0, 8))) {
@@ -969,8 +956,8 @@ export class KiroExecutor extends BaseExecutor {
           return false;
         }
         if (state.buffer.byteLength < totalLength) break;
-        const frame = state.buffer.slice(0, totalLength);
-        state.buffer = state.buffer.slice(totalLength);
+        const frame = state.buffer.subarray(0, totalLength);
+        state.buffer = state.buffer.subarray(totalLength);
         let event;
         try {
           event = parseEventFrame(frame);
@@ -983,14 +970,7 @@ export class KiroExecutor extends BaseExecutor {
         try {
           if (!processEvent(event, controller)) return false;
         } catch (error) {
-          const bufferExceeded = error.code === "KIRO_BUFFER_EXCEEDED";
-          if (!bufferExceeded) {
-            // Keep whatever is already buffered: the rejected fragment belongs to
-            // one tool, and clearing the map dropped the complete calls too.
-            state.toolValidationError ||= error.message;
-            console.error(`[Kiro] tool fragment rejected, keeping ${state.tools.size} buffered tool(s): ${error.message}`);
-            continue;
-          }
+          if (error.code !== "KIRO_BUFFER_EXCEEDED") throw error;
           fail(
             controller,
             "integrity_buffer_exceeded",
@@ -1003,6 +983,7 @@ export class KiroExecutor extends BaseExecutor {
           );
           return false;
         }
+        if (controller.desiredSize <= 0) break;
       }
       return true;
     };
@@ -1019,13 +1000,14 @@ export class KiroExecutor extends BaseExecutor {
         return;
       }
       state.transportState = "clean_eof";
+      emitText(controller, filterText(null));
       const declaredDisposition = stopDisposition(state.stopReason, state.sawToolUse);
       // model_context_window_exceeded / max_tokens map to terminal_incomplete. When
       // they arrive after the model already streamed content, fail() threw away a
       // complete-enough answer; a truncated turn is what finish_reason "length" is
-      // for. chunkIndex > 0 means at least one delta already reached the client.
+      // for. Text following a still-buffered tool has not been enqueued yet.
       const declaredTruncatedAfterOutput = declaredDisposition === "terminal_incomplete" &&
-        KIRO_TRUNCATION_STOP_REASONS.has(state.stopReason) && state.chunkIndex > 0;
+        KIRO_TRUNCATION_STOP_REASONS.has(state.stopReason) && (state.hasText || state.hasReasoning);
       if (declaredTruncatedAfterOutput) {
         console.error(`[Kiro] truncated after ${state.chunkIndex} chunk(s) (stop_reason=${state.stopReason}); keeping output`);
       }
@@ -1047,7 +1029,7 @@ export class KiroExecutor extends BaseExecutor {
         return;
       }
       try {
-        emitTools(controller);
+        emitDeferred(controller);
       } catch (error) {
         fail(
           controller,
@@ -1058,7 +1040,7 @@ export class KiroExecutor extends BaseExecutor {
         );
         return;
       }
-      // Fail only when the turn has nothing usable left. emitTools() validates
+      // Fail only when the turn has nothing usable left. emitDeferred() validates
       // per tool and drops just the unusable ones, so this has to run AFTER it:
       // before, the rejected tool was still buffered and tools.size was never 0.
       // A turn that also produced text keeps that text -- the dropped call is
@@ -1079,7 +1061,7 @@ export class KiroExecutor extends BaseExecutor {
       if (!hasOutput && !state.explicitStop) {
         fail(
           controller,
-          "empty_response_eof",
+          state.sawAssistantContent ? "private_reasoning_only" : "empty_response_eof",
           "kiro_missing_terminal",
           "Kiro EventStream ended without model output",
           { transport_state: state.transportState }
@@ -1112,18 +1094,6 @@ export class KiroExecutor extends BaseExecutor {
         return;
       }
 
-      if (state.hasMetering && state.hasContextUsage && !state.usage?.prompt_tokens && !state.usage?.completion_tokens) {
-        const completion = state.totalContentLength
-          ? Math.max(1, Math.floor(state.totalContentLength / 4))
-          : 0;
-        const prompt = Math.floor(state.contextUsagePercentage * contextWindow / 100);
-        state.usage = {
-          ...(state.usage || {}),
-          prompt_tokens: prompt,
-          completion_tokens: completion,
-          total_tokens: prompt + completion
-        };
-      }
       const finishReason = truncatedAfterOutput
         ? "length"
         : state.hasToolCalls
@@ -1131,7 +1101,7 @@ export class KiroExecutor extends BaseExecutor {
           : disposition === "length"
             ? "length"
             : "stop";
-      controller.enqueue(sseChunk({}, finishReason, state.usage));
+      controller.enqueue(sseChunk({}, finishReason, finishKiroUsage(state, contextWindow)));
       controller.enqueue(encoder.encode(SSE_DONE));
       state.finished = true;
       options.onTerminalState?.(diagnostics({
@@ -1161,37 +1131,42 @@ export class KiroExecutor extends BaseExecutor {
 
     const reader = response.body.getReader();
     const stream = new ReadableStream({
-      start: async (controller) => {
+      async pull(controller) {
         try {
           while (!state.finished) {
-            const { done, value } = await reader.read();
-            if (done) break;
             const chunksBefore = state.chunkIndex;
             const framesBefore = state.validatedFrames;
-            if (!processBytes(value, controller)) {
-              await reader.cancel("invalid Kiro EventStream").catch(() => {});
-              break;
-            }
-            if (state.validatedFrames > framesBefore && state.chunkIndex === chunksBefore) {
+            if (!processBytes(controller)) break;
+            if (state.chunkIndex !== chunksBefore) return;
+            if (state.validatedFrames > framesBefore) {
               controller.enqueue(encoder.encode(": kiro-upstream\n\n"));
+              return;
             }
+            const { done, value } = await reader.read();
+            if (state.finished) return; // Cancelled while awaiting the upstream read.
+            if (done) {
+              finish(controller);
+              controller.close();
+              return;
+            }
+            if (!appendBytes(value, controller)) break;
           }
-          finish(controller);
-          controller.close();
         } catch (error) {
-          if (!state.finished) {
-            fail(
-              controller,
-              "upstream_read_error",
-              "kiro_missing_terminal",
-              error.message || "Kiro EventStream read failed",
-              { transport_state: "upstream_error" }
-            );
-          }
-          controller.close();
+          if (state.finished) return;
+          const exceeded = error.code === "KIRO_BUFFER_EXCEEDED";
+          fail(
+            controller,
+            exceeded ? "integrity_buffer_exceeded" : "upstream_read_error",
+            exceeded ? "kiro_integrity_buffer_exceeded" : "kiro_missing_terminal",
+            error.message || "Kiro EventStream read failed",
+            { transport_state: "upstream_error" }
+          );
         }
+        controller.close();
+        await reader.cancel("invalid Kiro EventStream").catch(() => {});
       },
       cancel(reason) {
+        state.finished = true;
         return reader.cancel(reason);
       }
     });

@@ -2,10 +2,13 @@ import { BaseExecutor } from "./base.js";
 import { PROVIDERS } from "../config/providers.js";
 import { GEMINI_CLI_API_CLIENT, geminiCLIUserAgent } from "../config/appConstants.js";
 import { refreshGoogleToken } from "../services/tokenRefresh/providers.js";
+import { permitsRefresh, refreshPolicy, validToken } from "../services/tokenRefresh/grant.js";
 import { readCloudCodeProjectId, requireCloudCodeProjectId } from "../utils/cloudCodeProject.js";
 import { FORMATS } from "../translator/formats.js";
 import { applyThinking, captureThinking, stripThinkingSuffix } from "../translator/concerns/thinkingUnified.js";
 import { validateGoogleThoughtSignatures } from "../translator/concerns/thoughtSignature.js";
+import { normalizeGoogleRequestAliases } from "../translator/formats/gemini.js";
+import { antigravityOutputConfig } from "../translator/concerns/structuredOutput.js";
 
 const GEMINI_CLI_REQUEST_BLACKLIST = [
   "output_config", "thinking", "reasoning_effort", "reasoning",
@@ -34,9 +37,11 @@ export class GeminiCLIExecutor extends BaseExecutor {
 
   transformRequest(model, body, stream, credentials) {
     // Cloud Code Assist wraps the Gemini payload: { project, model, request: <body> }
-    const wrapped = !!(body?.request && body.model);
+    body = normalizeGoogleRequestAliases(body, FORMATS.GEMINI_CLI);
+    const wrapped = !!body.request;
     const sourceRequest = wrapped ? body.request : body;
-    const wireModel = stripThinkingSuffix(wrapped ? body.model : model);
+    const wireModel = stripThinkingSuffix(wrapped && body.model ? body.model : model);
+    antigravityOutputConfig(body, wireModel);
     const compatibilityControls = GEMINI_CLI_REQUEST_BLACKLIST.some(field =>
       body?.[field] !== undefined || sourceRequest?.[field] !== undefined);
     const project = readCloudCodeProjectId(credentials);
@@ -68,10 +73,18 @@ export class GeminiCLIExecutor extends BaseExecutor {
     return super.execute(args);
   }
 
+  canRefreshCredentials(credentials) {
+    return !!permitsRefresh(credentials) && validToken(credentials.refreshToken);
+  }
+
   async refreshCredentials(credentials, log, proxyOptions = null, signal = null) {
+    signal?.throwIfAborted();
+    if (!this.canRefreshCredentials(credentials)) return null;
+    const projectId = credentials.projectId;
     const refreshed = await refreshGoogleToken(credentials.refreshToken, this.config.clientId,
-      this.config.clientSecret, log, proxyOptions, signal);
-    return refreshed ? { ...refreshed, projectId: credentials.projectId } : null;
+      this.config.clientSecret, log, refreshPolicy(credentials, proxyOptions), signal);
+    signal?.throwIfAborted();
+    return refreshed ? { ...refreshed, projectId } : null;
   }
 }
 

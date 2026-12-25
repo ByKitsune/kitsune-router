@@ -45,6 +45,28 @@ function stored() {
   return JSON.parse(adapter.get("SELECT data FROM settings WHERE id = 1")?.data || "{}");
 }
 
+describe("scheduled connection pauses (#5359)", () => {
+  it("preserves a pause across unrelated writes, validates calendar instants, and resumes without bypassing a disabled account", async () => {
+    const { PUT } = await import("@/app/api/providers/[id]/route.js");
+    const { id } = await db.createProviderConnection({ provider: "openai", name: "limited", authType: "apikey",
+      apiKey: "do-not-echo", isActive: false });
+    const save = changes => PUT(request(changes), { params: { id } });
+    const instant = "2096-02-29T04:31:00.000Z";
+    expect((await save({ pausedUntil: "2096-02-29T10:01:00+05:30" })).status).toBe(200);
+    for (const pausedUntil of [0, true, "", "2097-02-29T00:00:00Z", "2098-12-01T09:00:00", "2000-01-01T00:00:00Z"]) {
+      expect((await save({ pausedUntil })).status).toBe(400);
+    }
+    const edit = await save({ name: "updated" });
+    expect(await edit.json()).toMatchObject({ connection: { name: "updated", isActive: false, pausedUntil: instant } });
+    expect((await save({ pausedUntil: null, expectedPausedUntil: null })).status).toBe(409);
+    expect((await db.getProviderConnectionById(id)).pausedUntil).toBe(instant);
+    const resumed = await save({ pausedUntil: null, expectedPausedUntil: instant });
+    expect(resumed.status).toBe(200);
+    expect(await resumed.text()).not.toContain("do-not-echo");
+    expect(await db.getProviderConnectionById(id)).toMatchObject({ isActive: false, pausedUntil: null, apiKey: "do-not-echo" });
+  });
+});
+
 describe("provider thinking settings reach persistence", () => {
   it.each(["high", "off", "none", "auto", "ultra"])("persists %s rather than reporting success while dropping it", async mode => {
     const providerThinking = { antigravity: { mode }, codex: { mode: "medium" } };
@@ -97,7 +119,108 @@ describe("provider speed settings remain independent from reasoning", () => {
   });
 });
 
+describe("token saver workload rules", () => {
+  it("persists managed Headroom switches and rejects malformed updates without changing another saver", async () => {
+    const flags = { headroomCodeAware: true, headroomKompress: false, rtkEnabled: true };
+    expect((await route.PATCH(request(flags))).status).toBe(200);
+    expect(stored()).toMatchObject(flags);
+    expect((await (await route.GET()).json())).toMatchObject(flags);
+    for (const patch of [{ headroomCodeAware: 1 }, { headroomKompress: "false" }, { headroomEnabled: [] },
+      { headroomTimeoutMs: 0 }, { headroomTimeoutMs: 120001 }, { headroomTimeoutMs: "250" },
+      { pxpipeMinChars: 0 }, { pxpipeMinChars: 1.5 }, { pxpipeEnabled: "false" }]) {
+      expect((await route.PATCH(request({ ...patch, rtkEnabled: false }))).status).toBe(400);
+    }
+    expect(stored()).toMatchObject(flags);
+  });
+
+  it("tracks stable combo IDs across rename, removes deleted memberships and refuses stale edits atomically", async () => {
+    const first = await db.createCombo({ name: "interactive", models: ["openai/gpt-4o"] });
+    const second = await db.createCombo({ name: "api", models: ["openai/gpt-4o"] });
+    const media = await db.createCombo({ name: "voice", models: [], kind: "tts" });
+    const rule = { name: "structured", comboIds: [first.id, second.id], skip: ["caveman", "pxpipe"] };
+    const save = (rules, expected = []) => route.PATCH(request({ comboTokenSaverRules: rules, expectedComboTokenSaverRules: expected }));
+    expect((await save([rule])).status).toBe(200);
+    expect((await save([])).status).toBe(409);
+    expect((await save([{ ...rule, comboIds: [media.id] }], [rule])).status).toBe(409);
+    await db.updateCombo(first.id, { name: "renamed" });
+    expect((await db.getSettings()).comboTokenSaverRules).toEqual([rule]);
+    await db.deleteCombo(first.id);
+    const remaining = [{ ...rule, comboIds: [second.id] }];
+    expect((await db.getSettings()).comboTokenSaverRules).toEqual(remaining);
+    expect((await save([rule], remaining)).status).toBe(409);
+    await db.deleteCombo(second.id);
+    expect((await db.getSettings()).comboTokenSaverRules).toEqual([]);
+  });
+
+  it("rejects invalid, unsupported and ambiguous policies before persisting other settings", async () => {
+    const rule = { name: "structured", comboIds: ["one"], skip: ["pxpipe"] };
+    const before = stored();
+    for (const rules of [null, {}, [rule, rule], [{ ...rule, skip: [] }], [{ ...rule, skip: ["pxpipe", "pxpipe"] }],
+      [{ ...rule, skip: ["unknown"] }], [{ ...rule, skip: ["constructor"] }], [{ ...rule, name: "  " }],
+      [{ ...rule, comboIds: ["one", "one"] }], [{ ...rule, comboIds: [] }], [{ ...rule, extra: true }]]) {
+      const response = await route.PATCH(request({ comboTokenSaverRules: rules, rtkEnabled: false }));
+      expect(response.status).toBe(400);
+      expect(stored()).toEqual(before);
+    }
+  });
+});
+
 describe("account routing controls", () => {
+  it("saves an unchanged name for a numeric combo identity but still rejects a sibling's name (#4714)", async () => {
+    const { PUT } = await import("@/app/api/combos/[id]/route.js");
+    const row = await db.createCombo({ name: "numeric", models: ["openai/one", "openai/two"] });
+    await db.createCombo({ name: "sibling", models: [] });
+    adapter.run("UPDATE combos SET id = ? WHERE id = ?", [42, row.id]);
+    const update = name => PUT(request({ name, models: ["openai/two", "openai/one"] }), { params: { id: 42 } });
+    expect((await update("numeric")).status).toBe(200);
+    expect((await update("sibling")).status).toBe(400);
+    expect(await db.getComboById("42")).toMatchObject({ name: "numeric", models: ["openai/two", "openai/one"] });
+  });
+  it("renames nested members and operator settings atomically and refuses deleting a referenced route", async () => {
+    const { PUT, DELETE } = await import("@/app/api/combos/[id]/route.js");
+    const leaf = await db.createCombo({ name: "leaf", models: ["openai/leaf"] });
+    const parent = await db.createCombo({ name: "parent", models: ["leaf", "openai/leaf"] });
+    const context = { params: { id: leaf.id } };
+    const comboStrategies = { leaf: { fallbackStrategy: "round-robin" }, parent: { judgeModel: "leaf" } };
+    const comboAttemptBudget = { leaf: { maxAttempts: 3 } };
+    const capacityAdapter = { vision: [{ model: "leaf", enabled: false }], pdf: { enabled: true, models: ["leaf"] } };
+    await db.updateSettings({ comboStrategies, comboAttemptBudget, capacityAdapter });
+    expect((await PUT(request({ name: "changed" }), context)).status).toBe(200);
+    expect((await db.getComboById(parent.id)).models).toEqual(["changed", "openai/leaf"]);
+    const after = await db.getSettings();
+    expect(after.comboStrategies).toEqual({ changed: comboStrategies.leaf, parent: { judgeModel: "changed" } });
+    expect(after.comboAttemptBudget).toEqual({ changed: { maxAttempts: 3 } });
+    expect(after.capacityAdapter).toEqual({ vision: [{ model: "changed", enabled: false }], pdf: { enabled: true, models: ["changed"] } });
+    for (const stale of [{ comboStrategies: {}, expectedComboStrategies: comboStrategies },
+      { capacityAdapter: {}, expectedCapacityAdapter: capacityAdapter },
+      { comboAttemptBudget: {}, expectedComboAttemptBudget: comboAttemptBudget }]) {
+      expect((await route.PATCH(request(stale))).status).toBe(409);
+    }
+    expect((await DELETE(null, context)).status).toBe(409);
+    expect((await db.getComboById(leaf.id)).name).toBe("changed");
+    await db.updateCombo(parent.id, { models: ["openai/leaf"] });
+    expect((await DELETE(null, context)).status).toBe(409);
+    await db.updateSettings({ capacityAdapter: {}, comboStrategies: { changed: comboStrategies.leaf } });
+    expect((await DELETE(null, context)).status).toBe(200);
+    expect((await db.getSettings()).comboStrategies).toEqual({});
+    expect((await db.getSettings()).comboAttemptBudget).toEqual({});
+  });
+
+  it("does not overwrite existing name-scoped rules or mutate a parent on failed rename", async () => {
+    const { PUT } = await import("@/app/api/combos/[id]/route.js");
+    const { id } = await db.createCombo({ name: "first", models: ["openai/m"] });
+    const parent = await db.createCombo({ name: "parent", models: ["first"] });
+    await db.updateSettings({ comboAttemptBudget: { after: { retry: false } } });
+    const save = name => PUT(request({ name }), { params: { id } });
+    for (const name of ["", null, "constructor", "__proto__", ".", "..", 1, "unsafe/name"]) {
+      expect((await save(name)).status).toBe(400);
+    }
+    expect((await save("after")).status).toBe(409);
+    expect((await db.getComboById(parent.id)).models).toEqual(["first"]);
+    expect((await db.getComboById(id)).name).toBe("first");
+    expect((await db.getSettings()).comboAttemptBudget).toEqual({ after: { retry: false } });
+  });
+
   it("persists provider and combo budgets atomically and rejects ambiguous rules", async () => {
     const rules = { providerAttemptBudget: { gemini: { maxAttempts: 3, maxWindowMs: 30_000, retry: false } },
       comboAttemptBudget: { fast: { retry: { 502: { attempts: 0 } } } } };

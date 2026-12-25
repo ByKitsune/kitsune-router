@@ -3,12 +3,16 @@ import { withAccountLoad } from "../services/accountLoad.js";
 import { requiresOfficialAgent, officialAgentResponse } from "open-sse/services/antigravityAccess.js";
 import {
   getProviderCredentials,
+  revalidateAccountAdmission,
   markAccountUnavailable,
   clearAccountError,
   extractApiKey,
   isValidApiKey,
 } from "../services/auth.js";
 import { getSettings, getCombos, isApiKeyRequired } from "@/lib/localDb";
+import { enqueueRequestUsage } from "@/lib/usageDb.js";
+import { hasIncurredUsage } from "open-sse/utils/incurredUsage.js";
+import { isLocalRequest } from "@/dashboardGuard";
 import { AI_PROVIDERS, resolveProviderId } from "@/shared/constants/providers.js";
 import { handleSearchCore, getSearchAccountTransportFailure } from "open-sse/handlers/search/index.js";
 import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
@@ -22,19 +26,29 @@ import { withInferenceLimit } from "@/lib/rateLimit/inferenceLimit.js";
 import { withInferenceJsonBody } from "../utils/inferenceJson.js";
 import { getRetiredModelResponse } from "../utils/modelLifecycle.js";
 import { getAccountRoutingPolicy } from "open-sse/utils/accountTransport.js";
-import { verifyGoogleAccess, blockGoogleAccess } from "open-sse/services/projectId.js";
+import { verifyGoogleAccess, blockGoogleAccess, clearGoogleModelBackoff } from "open-sse/services/projectId.js";
+import { UPSTREAM_ACCOUNT_POLICY_DENIED } from "open-sse/config/errorConfig.js";
+import { ACCESS_DECISION, providerAccessDetails } from "open-sse/services/providerAccess.js";
+import { recordProviderAccessFailure } from "../services/providerAccessState.js";
 import { getModelUpstreamId } from "open-sse/config/providerModels.js";
 import { stripThinkingSuffix } from "open-sse/translator/concerns/thinkingUnified.js";
-const MAX_RESOURCE_FALLBACK_ATTEMPTS = 3;
 
-function localFailureResponse(status, message) {
-  const response = errorResponse(status, message);
+function localFailureResponse(status, message, diagnostics) {
+  const response = errorResponse(status, message, diagnostics);
   response.headers.set("x-should-retry", "false");
   return response;
 }
 
 function cancelledResponse() {
   return localFailureResponse(499, "Client closed request");
+}
+
+function logModelHold(credentials, hold) {
+  if (hold?.state !== "model_backoff") return;
+  log.warn("SEARCH", "Skipping a temporarily unavailable Google search model", {
+    account: redactAccountName(credentials.connectionName, credentials.connectionId),
+    reason: hold.reason, resetsAtMs: hold.resetsAtMs,
+  });
 }
 
 /**
@@ -76,8 +90,8 @@ export async function handleSearch(request) {
     // The UI sends `model` because the provider is the search model selector.
     const providerInput = body.provider || body.model;
     const query = body.query;
-    log.request("POST", `${url.pathname} | ${providerInput}`);
-    if (!providerInput || typeof providerInput !== "string") {
+    log.request("POST", url.pathname);
+    if (typeof providerInput !== "string" || !providerInput.trim()) {
       log.warn("SEARCH", "Missing provider/model");
       return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing required field: provider (or model)");
     }
@@ -99,7 +113,7 @@ export async function handleSearch(request) {
       return handleComboChat({
         body,
         models: comboModels,
-        handleSingleModel: (b, m) => handleSingleProviderSearch(b, m, request, apiKey, settings),
+        handleSingleModel: (b, m) => handleSingleProviderSearch(b, m, request, settings, apiKey),
         log,
         comboName: providerInput,
         comboStrategy,
@@ -108,11 +122,11 @@ export async function handleSearch(request) {
       });
     }
 
-    return handleSingleProviderSearch(body, providerInput, request, apiKey, settings);
+    return handleSingleProviderSearch(body, providerInput, request, settings, apiKey);
   }));
 }
 
-const handleSingleProviderSearch = withAccountLoad(async (accountLoad, body, providerInput, request, apiKey, settings) => {
+const handleSingleProviderSearch = withAccountLoad(async (accountLoad, body, providerInput, request, settings, apiKey) => {
   const query = body.query;
   if (typeof providerInput !== "string" || !providerInput.trim()) {
     return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid search provider/model selector");
@@ -143,7 +157,7 @@ const handleSingleProviderSearch = withAccountLoad(async (accountLoad, body, pro
   // Some clients send both fields with the same provider selector. That does
   // not select an upstream model named after the provider.
   if (requestedModel && resolveProviderId(requestedModel) === providerId) requestedModel = undefined;
-  const resolvedProvider = AI_PROVIDERS[providerId];
+  const resolvedProvider = Object.hasOwn(AI_PROVIDERS, providerId) ? AI_PROVIDERS[providerId] : null;
 
   if (!resolvedProvider) {
     log.warn("SEARCH", "Unknown provider", { provider: requestedProvider });
@@ -151,7 +165,7 @@ const handleSingleProviderSearch = withAccountLoad(async (accountLoad, body, pro
   }
 
   const providerConfig = resolvedProvider.searchConfig;
-  const supportsSearch = !!providerConfig || !!resolvedProvider.searchViaChat;
+  const supportsSearch = !!providerConfig || !!resolvedProvider.searchViaChat?.endpoint;
 
   if (!supportsSearch) {
     log.warn("SEARCH", "Provider does not support web search", { provider: providerId });
@@ -190,16 +204,21 @@ const handleSingleProviderSearch = withAccountLoad(async (accountLoad, body, pro
   if (resolvedProvider.noAuth) {
     if (nativeProfilesOnly()) return errorResponse(HTTP_STATUS.BAD_REQUEST, "A configured profile is required");
     log.info("AUTH", `\x1b[32m${providerId} no-auth mode\x1b[0m`);
+    // Virtual no-auth routing has no credential row. A configured pool or
+    // rotation plan still prohibits direct egress, including combo members.
+    const policy = settings.providerStrategies?.[providerId];
+    const rotating = policy?.rotateStrategy && policy.rotateStrategy !== "none";
     const result = await handleSearchCore({
       body: coreBody,
       provider: resolvedProvider,
       providerConfig,
       credentials: null,
+      proxyOptions: rotating ? { strictProxy: true } : policy,
+      trustedLocal: providerId === "searxng" && isLocalRequest(request),
       signal: request.signal,
       log
     });
     if (request.signal.aborted) return cancelledResponse();
-    if (result.success) return result.response;
     return result.response;
   }
 
@@ -207,7 +226,6 @@ const handleSingleProviderSearch = withAccountLoad(async (accountLoad, body, pro
   const excludeConnectionIds = new Set();
   let lastError = null;
   let lastStatus = null;
-  let resourceFailures = 0;
 
   // Credential fallback: some search providers reuse the API key of a related
   // chat provider (e.g. ollama-search reuses the `ollama` chat key, zai-search
@@ -220,13 +238,16 @@ const handleSingleProviderSearch = withAccountLoad(async (accountLoad, body, pro
   // the shared chat key (e.g. glm) offline for chat as well. Must be passed to
   // getProviderCredentials too, so the lock is read back under the same key.
   const searchLockKey = `websearch:${providerId}`;
+  const groundingModel = providerId === "antigravity" ? requestedModel || resolvedProvider.searchViaChat.defaultModel : null;
 
   while (true) {
     if (request.signal.aborted) return cancelledResponse();
     // Provider that actually owns the connection in use — differs from
     // providerId once we fall back, and error locks must be attributed to it.
     let credentialProviderId = providerId;
-    let credentials = await getProviderCredentials(providerId, excludeConnectionIds, searchLockKey, { accountLoad, signal: request.signal });
+    let credentials = await getProviderCredentials(providerId, excludeConnectionIds, groundingModel || searchLockKey, {
+      accountLoad, signal: request.signal, ...(groundingModel ? { lockModel: searchLockKey } : {}),
+    });
 
     // Fall back to the related chat provider's credentials when this search
     // provider has none of its own (one key, chat + search).
@@ -265,18 +286,21 @@ const handleSingleProviderSearch = withAccountLoad(async (accountLoad, body, pro
 
     let refreshedCredentials;
     try {
-      refreshedCredentials = await checkAndRefreshToken(providerId, credentials, { signal: request.signal });
+      refreshedCredentials = await checkAndRefreshToken(credentialProviderId, credentials, { signal: request.signal });
     } catch (error) {
       if (request.signal.aborted) return cancelledResponse();
+      const denied = providerAccessDetails(error?.[ACCESS_DECISION], credentialProviderId);
+      if (denied) return localFailureResponse(denied.status, denied.message, { code: denied.code });
       throw error;
     }
     if (request.signal.aborted) return cancelledResponse();
+    const writeFence = refreshedCredentials._writeFence && { ...refreshedCredentials._writeFence, signal: request.signal };
 
     let proxyOptions = null;
+    let access;
     if (providerId === "antigravity") {
-      const model = requestedModel || resolvedProvider.searchViaChat.defaultModel;
+      const model = groundingModel;
       proxyOptions = getAccountRoutingPolicy(refreshedCredentials);
-      let access;
       try {
         access = await verifyGoogleAccess({
           connectionId: credentials.connectionId, accessToken: refreshedCredentials.accessToken,
@@ -287,15 +311,29 @@ const handleSingleProviderSearch = withAccountLoad(async (accountLoad, body, pro
       } catch {
         if (request.signal.aborted) return cancelledResponse();
       }
+      if (request.signal.aborted) return cancelledResponse();
       if (!access?.eligible || !access.projectId) {
-        return localFailureResponse(access?.httpStatus || 503, "Google access for this search model could not be verified");
+        logModelHold(credentials, access);
+        if (access?.accountPolicyDenied) await recordProviderAccessFailure(credentials.connectionId, access.policyReason, writeFence);
+        return localFailureResponse(access?.httpStatus || 503, "Google access for this search model could not be verified",
+          access?.accountPolicyDenied ? { code: UPSTREAM_ACCOUNT_POLICY_DENIED } : undefined);
       }
-      // Search must use the OAuth token that was just checked even when
-      // an imported record also holds an unrelated API key.
-      refreshedCredentials = { ...refreshedCredentials, apiKey: null, projectId: access.projectId };
     }
+    if (credentials._healthWriteFence && !await revalidateAccountAdmission(credentials, refreshedCredentials, searchLockKey)) {
+      if (request.signal.aborted) return cancelledResponse();
+      excludeConnectionIds.add(credentials.connectionId);
+      continue;
+    }
+    // Grounding must use the verified OAuth token, not an unrelated imported
+    // API key. Only alter the transport copy, never the credential snapshot.
+    if (access) refreshedCredentials = { ...refreshedCredentials, apiKey: null, projectId: access.projectId };
+    // Dedicated search charges and credits are not text tokens. Only save
+    // observed LLM usage when grounding went through a generation endpoint.
+    let measured;
+    const started = Date.now();
     const result = await handleSearchCore({
       body: coreBody,
+      observeUsage: providerConfig ? undefined : tokens => { measured = tokens; },
       provider: resolvedProvider,
       providerConfig,
       proxyOptions,
@@ -304,12 +342,37 @@ const handleSingleProviderSearch = withAccountLoad(async (accountLoad, body, pro
       log
     });
 
-    if (request.signal.aborted) return cancelledResponse();
-    if (["antigravity", "gemini"].includes(providerId) && [401, 403].includes(result.status)) {
-      if (providerId === "antigravity" && result.status === 403) {
-        blockGoogleAccess(credentials.connectionId, refreshedCredentials.accessToken, providerId, proxyOptions);
+    if (measured && (hasIncurredUsage(measured) || measured.cost !== undefined || result.success)) {
+      try {
+        const receipt = await enqueueRequestUsage({
+          eventId: crypto.randomUUID(), timestamp: new Date(started).toISOString(),
+          endpoint: new URL(request.url).pathname, connectionId: credentials.connectionId, apiKey,
+          provider: providerId, model: requestedModel || resolvedProvider.searchViaChat.defaultModel, tokens: measured,
+          status: request.signal.aborted ? "aborted" : result.success ? "ok" : "error",
+        });
+        if (receipt?.accepted === false) throw new Error("Usage was not accepted");
+      } catch {
+        return localFailureResponse(503, "Usage accounting could not be accepted", { code: "usage_acceptance_failed" });
       }
-      return localFailureResponse(result.status, "Google denied search access");
+    }
+    if (request.signal.aborted) return cancelledResponse();
+    const { diagnostics } = result;
+    const policyReason = diagnostics?.[ACCESS_DECISION];
+    if (["antigravity", "gemini"].includes(providerId) && [401, 403].includes(result.status)) {
+      const policyDenied = diagnostics?.code === UPSTREAM_ACCOUNT_POLICY_DENIED && !!policyReason;
+      if (access && result.status === 403 && (policyDenied || !diagnostics?.requestScoped)) {
+        const hold = blockGoogleAccess(credentials.connectionId, refreshedCredentials.accessToken, providerId, proxyOptions, {
+          access, wireModel: access.wireModel, projectId: access.projectId, code: diagnostics?.code, policyReason,
+        });
+        logModelHold(credentials, hold);
+        if (policyDenied) await recordProviderAccessFailure(credentials.connectionId, policyReason, writeFence);
+      }
+      return localFailureResponse(result.status, "Google denied search access",
+        policyDenied ? { code: UPSTREAM_ACCOUNT_POLICY_DENIED } : undefined);
+    }
+    if (policyReason) {
+      await recordProviderAccessFailure(credentials.connectionId, policyReason, writeFence);
+      return localFailureResponse(result.status, diagnostics.message, { code: diagnostics.code });
     }
     if (providerId === "antigravity" && result.status === 404) {
       return localFailureResponse(404, "Google search model or project unavailable");
@@ -317,21 +380,15 @@ const handleSingleProviderSearch = withAccountLoad(async (accountLoad, body, pro
     if (result.localFailure) return result.response;
 
     if (result.success) {
+      if (access) clearGoogleModelBackoff(access);
       await clearAccountError(credentials.connectionId, credentials, searchLockKey);
       return result.response;
     }
 
     if (result.errorScope === "request") return result.response;
-    if (result.errorScope === "resource") {
-      resourceFailures++;
-      if (resourceFailures >= MAX_RESOURCE_FALLBACK_ATTEMPTS) return result.response;
-      excludeConnectionIds.add(credentials.connectionId);
-      lastError = result.error;
-      lastStatus = result.status;
-      continue;
-    }
 
-    const { shouldFallback } = await markAccountUnavailable(credentials.connectionId, result.status, result.error, credentialProviderId, searchLockKey);
+    const { shouldFallback } = await markAccountUnavailable(credentials.connectionId, result.status, result.error, credentialProviderId, searchLockKey,
+      ...(credentials._healthWriteFence ? [null, null, credentials._healthWriteFence] : []));
 
     if (shouldFallback) {
       log.warn("AUTH", `Account ${redactAccountName(credentials.connectionName, credentials.connectionId)} unavailable (${result.status}), trying fallback`);

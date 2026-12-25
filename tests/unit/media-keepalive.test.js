@@ -41,8 +41,10 @@ describe("withMediaKeepalive", () => {
     const slow = (async () => { await sleep(80); throw new Error("upstream exploded"); })();
     const result = await withMediaKeepalive(slow, { headersDelayMs: 20, intervalMs: 10 });
     const text = await result.text();
-    expect(JSON.parse(text)).toEqual({
-      error: { message: "upstream exploded", type: "server_error", code: "upstream_unavailable" },
+    expect(result.headers.get("x-should-retry")).toBe("false");
+    expect(text).not.toContain("upstream exploded");
+    expect(JSON.parse(text).error).toMatchObject({
+      message: "Upstream media generation failed", status: 502, type: "server_error", code: "upstream_unavailable",
     });
   });
 

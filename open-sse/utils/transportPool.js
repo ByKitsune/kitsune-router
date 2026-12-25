@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { UPSTREAM_TRANSPORT_CONFIG } from "../config/runtimeConfig.js";
+import { UpstreamHeadersTimeout } from "../config/accountTransport.js";
 import { createSocksConnect, isSocksProxyUrl } from "./socksProxy.js";
 
 const STATE_KEY = Symbol.for("kitsunerouter.upstream-transport.v1");
@@ -9,7 +10,7 @@ function transportError(message, code) {
 }
 
 function positiveInteger(value, name) {
-  if (!Number.isSafeInteger(value) || value <= 0) throw new TypeError(`Invalid upstream transport setting: ${name}`);
+  if (!Number.isSafeInteger(value) || value <= 0 || value > 2_147_483_647) throw new TypeError(`Invalid upstream transport setting: ${name}`);
   return value;
 }
 
@@ -17,17 +18,20 @@ function routeKey(kind, url = "") {
   return createHash("sha256").update(JSON.stringify([kind, url, "http1", "verified-tls"])).digest("hex");
 }
 
+const directRoute = Object.freeze({ kind: "direct", url: "", key: routeKey("direct") });
+
 export function createUpstreamTransportPool(config = {}) {
   const settings = { ...UPSTREAM_TRANSPORT_CONFIG, ...config };
   for (const [name, value] of Object.entries(settings)) positiveInteger(value, name);
   const routes = new Map();
   const entries = new Set();
+  const evicted = new Map();
   const excluded = new Set();
   const counters = {
     initializations: 0, created: 0, poolHits: 0, requests: 0, completed: 0,
     failed: 0, cancelled: 0, rejected: 0, queuedPeak: 0, queueWaitMs: 0,
     retired: 0, closed: 0, forced: 0, disposalErrors: 0, connectionsCreated: 0,
-    bypassRequests: 0,
+    bypassRequests: 0, headersTimedOut: 0,
   };
   let queued = 0;
   let sequence = 0;
@@ -78,6 +82,7 @@ export function createUpstreamTransportPool(config = {}) {
   function destroyEntry(entry, error) {
     if (entry.destroying) return;
     entry.destroying = true;
+    for (const dial of entry.dials.values()) dial.cancel(error);
     Promise.resolve().then(() => entry.raw.destroy(error)).then(
       () => finishDisposal(entry),
       () => { counters.disposalErrors++; entry.destroying = false; },
@@ -87,6 +92,7 @@ export function createUpstreamTransportPool(config = {}) {
   function disposeIfDrained(entry) {
     if (!entry.retired || entry.active || entry.queue.length || entry.disposing || entry.destroying) return;
     entry.disposing = true;
+    if (evicted.get(entry.identity) === entry) evicted.delete(entry.identity);
     Promise.resolve().then(() => entry.raw.close()).then(
       () => { if (!entry.destroying) finishDisposal(entry); },
       () => {
@@ -96,10 +102,13 @@ export function createUpstreamTransportPool(config = {}) {
     );
   }
 
-  function retire(entry) {
+  function retire(entry, allowReuse = false) {
     if (entry.retired) return;
     entry.retired = true;
     entry.route.origins.delete(entry.key);
+    // A still-live stream owns a lease even after LRU eviction. A returning
+    // route must share that boundary rather than opening a second pool.
+    if (allowReuse && entry.active) evicted.set(entry.identity, entry);
     counters.retired++;
     disposeIfDrained(entry);
   }
@@ -124,7 +133,7 @@ export function createUpstreamTransportPool(config = {}) {
       if (scoped.length >= settings.maxProxyRoutes) {
         const oldest = scoped[0];
         routes.delete(oldest.key);
-        for (const entry of oldest.origins.values()) retire(entry);
+        for (const entry of oldest.origins.values()) retire(entry, true);
       }
     }
     route = { ...spec, origins: new Map() };
@@ -132,18 +141,85 @@ export function createUpstreamTransportPool(config = {}) {
     return route;
   }
 
+  function releaseAcquisition(entry, reason) {
+    entry.demand--;
+    if (entry.demand === 0 && entry.dials.size) {
+      // All remaining handshakes lost their last waiter, possibly while
+      // another, still-live request was connecting alongside them.
+      const error = reason || transportError("Upstream connection cancelled", "ABORT_ERR");
+      for (const dial of entry.dials.values()) dial.cancel(error);
+    }
+  }
+
+  // Undici's request controller is handed over only once a socket is ready.
+  // Keep a handle during that gap, including the HTTP CONNECT exchange. A
+  // pending dial can serve any waiting request in this origin, not one caller.
+  function managedConnector(entry, connect, timeoutMs) {
+    return (options, callback) => {
+      const control = new AbortController();
+      let socket;
+      const dial = {
+        cancel(reason) {
+          if (control.signal.aborted) return;
+          control.abort(reason);
+          socket?.destroy?.(reason);
+          dial.tunnel?.destroy();
+          // Bun can close a TLS upgrade without emitting either an error
+          // or secureConnect. Settle the acquisition even in that case.
+          finish(reason);
+        },
+      };
+      const timer = setTimeout(() => dial.cancel(transportError("Upstream connection timed out", "UND_ERR_CONNECT_TIMEOUT")), timeoutMs);
+      timer.unref?.();
+      entry.dials.set(control.signal, dial);
+      const finish = (error, connected) => {
+        if (!entry.dials.delete(control.signal)) {
+          connected?.destroy();
+          return;
+        }
+        clearTimeout(timer);
+        if (control.signal.aborted) {
+          connected?.destroy();
+          callback(control.signal.reason);
+        } else callback(error, connected);
+      };
+      if (!entry.demand) {
+        finish(transportError("Upstream connection cancelled", "ABORT_ERR"));
+        return;
+      }
+      try {
+        socket = connect({ ...options, signal: control.signal }, finish);
+      } catch (error) {
+        finish(error);
+      }
+    };
+  }
+
   function createEntry(route, key) {
-    if (route.origins.size >= settings.maxOriginsPerRoute) retire(route.origins.values().next().value);
+    if (route.origins.size >= settings.maxOriginsPerRoute) retire(route.origins.values().next().value, true);
+    const identity = route.key + key;
+    const previous = evicted.get(identity);
+    if (previous) {
+      evicted.delete(identity);
+      previous.retired = false;
+      previous.route = route;
+      route.origins.set(key, previous);
+      counters.poolHits++;
+      return previous;
+    }
     if (entries.size >= settings.maxLivePools) {
-      const idle = [...entries].filter(entry => !entry.retired && entry.active === 0 && entry.queue.length === 0)
-        .sort((left, right) => left.lastUsed - right.lastUsed)[0];
+      let idle;
+      for (const candidate of entries) {
+        if (!candidate.retired && !candidate.active && !candidate.queue.length &&
+            (!idle || candidate.lastUsed < idle.lastUsed)) idle = candidate;
+      }
       if (idle) retire(idle);
       throw transportError("Upstream live pool limit reached", "UPSTREAM_POOL_LIMIT");
     }
     const entry = {
-      id: ++sequence, key, route, active: 0, queue: [], tasks: new Set(),
+      id: ++sequence, key, identity, route, active: 0, queue: [], tasks: new Set(), dials: new Map(),
       lastUsed: Date.now(), retired: false, disposing: false, destroying: false,
-      connections: settings.connectionsPerOrigin,
+      connections: settings.connectionsPerOrigin, acquiring: 0, demand: 0, maxConnecting: settings.maxConnectingPerOrigin,
     };
     entry.closed = new Promise(resolve => { entry.resolveClosed = resolve; });
     const options = {
@@ -158,7 +234,12 @@ export function createUpstreamTransportPool(config = {}) {
       keepAliveTimeout: Math.min(settings.keepAliveTimeoutMs, settings.keepAliveMaxTimeoutMs),
       keepAliveMaxTimeout: settings.keepAliveMaxTimeoutMs,
       factory(poolOrigin, poolOptions) {
-        const pool = new undici.Pool(poolOrigin, poolOptions);
+        const connect = poolOptions.connect ?? undici.buildConnector({
+          timeout: poolOptions.connectTimeout, allowH2: false, rejectUnauthorized: true,
+        });
+        const pool = new undici.Pool(poolOrigin, {
+          ...poolOptions, connect: managedConnector(entry, connect, poolOptions.connectTimeout),
+        });
         entry.pool = pool;
         pool.on("connect", () => { counters.connectionsCreated++; });
         return pool;
@@ -171,8 +252,28 @@ export function createUpstreamTransportPool(config = {}) {
         ? new undici.Agent({ ...options, connect: createSocksConnect(route.url, settings.connectTimeoutMs) })
         : new undici.ProxyAgent({
           ...options, uri: route.url, proxyTunnel: true,
+          proxyTls: { allowH2: false, rejectUnauthorized: true },
+          requestTls: { allowH2: false, rejectUnauthorized: true },
           clientFactory(proxyOrigin, proxyOptions) {
-            return new undici.Pool(proxyOrigin, { ...options, ...proxyOptions, factory: undefined });
+            const proxy = new undici.Pool(proxyOrigin, {
+              ...options, ...proxyOptions, factory: undefined, headersTimeout: options.connectTimeout,
+            });
+            return {
+              async connect(params) {
+                const result = await proxy.connect(params);
+                // CONNECT has detached the socket from its pool. Until TLS
+                // finishes, neither the proxy nor origin controller owns it.
+                const dial = entry.dials.get(params.signal);
+                if (params.signal?.aborted) {
+                  result.socket.destroy();
+                  params.signal.throwIfAborted();
+                }
+                if (dial && result.statusCode === 200) dial.tunnel = result.socket;
+                return result;
+              },
+              close: () => proxy.close(),
+              destroy: () => proxy.destroy(),
+            };
           },
         }))
       : new undici.Agent(options);
@@ -182,12 +283,25 @@ export function createUpstreamTransportPool(config = {}) {
     return entry;
   }
 
+  function canStart(entry) {
+    return entry.active < entry.connections && entry.acquiring < entry.maxConnecting;
+  }
+
+  function drainQueue(entry) {
+    while (!closing && canStart(entry) && entry.queue.length) startTask(entry, entry.queue.shift());
+  }
+
   function finishTask(entry, task, error) {
     if (task.done) return false;
     task.done = true;
     clearTimeout(task.headersTimer);
-    if (task.started) entry.active--;
-    else {
+    if (task.started) {
+      entry.active--;
+      if (!task.controller) {
+        entry.acquiring--;
+        if (!task.reason) releaseAcquisition(entry);
+      }
+    } else {
       const index = entry.queue.indexOf(task);
       if (index !== -1) { entry.queue.splice(index, 1); queued--; }
     }
@@ -196,7 +310,7 @@ export function createUpstreamTransportPool(config = {}) {
     if (error) counters.failed++;
     else counters.completed++;
     queueMicrotask(() => {
-      while (entry.active < entry.connections && entry.queue.length) startTask(entry, entry.queue.shift());
+      drainQueue(entry);
       disposeIfDrained(entry);
       scheduleIdleSweep();
     });
@@ -211,19 +325,21 @@ export function createUpstreamTransportPool(config = {}) {
     }
     task.started = true;
     entry.active++;
-    task.headersTimer = setTimeout(() => {
-      if (task.done || task.reason) return;
-      const error = transportError("Upstream response headers timed out", "UND_ERR_HEADERS_TIMEOUT");
-      task.reason = error;
-      if (task.controller) task.controller.abort(error);
-      else task.notifyError(null, error);
-    }, task.options.headersTimeout);
-    task.headersTimer.unref?.();
+    entry.acquiring++;
+    entry.demand++;
     try {
       entry.raw.dispatch(task.options, {
         onRequestStart(controller) {
+          // HTTP/1.1 calls this after the TCP/TLS/tunnel handshake and just
+          // before writing headers. A long-lived stream holds no dial slot.
+          entry.acquiring--;
           task.controller = controller;
           if (task.reason) controller.abort(task.reason);
+          else {
+            releaseAcquisition(entry);
+            if (task.delivery) task.delivery.started = true;
+            if (entry.queue.length && canStart(entry)) queueMicrotask(() => drainQueue(entry));
+          }
         },
         onResponseStart(controller, status, ...args) {
           if (status >= 200) clearTimeout(task.headersTimer);
@@ -250,7 +366,7 @@ export function createUpstreamTransportPool(config = {}) {
     }
   }
 
-  function dispatch(spec, options, handler) {
+  function dispatch(spec, options, handler, delivery) {
     let entry;
     try {
       sweepIdle();
@@ -263,7 +379,7 @@ export function createUpstreamTransportPool(config = {}) {
         route.origins.delete(key);
         route.origins.set(key, entry);
       } else entry = createEntry(route, key);
-      if (entry.active >= entry.connections && (entry.queue.length >= settings.maxQueuedPerOrigin || queued >= settings.maxQueuedTotal)) {
+      if ((!canStart(entry) || entry.queue.length) && (entry.queue.length >= settings.maxQueuedPerOrigin || queued >= settings.maxQueuedTotal)) {
         throw transportError("Upstream request queue limit reached", "UPSTREAM_QUEUE_LIMIT");
       }
     } catch (error) {
@@ -272,7 +388,7 @@ export function createUpstreamTransportPool(config = {}) {
       return false;
     }
     counters.requests++;
-    const task = { options, handler, started: false, done: false, controller: null, notified: false };
+    const task = { options, handler, delivery, started: false, done: false, controller: null, notified: false };
     task.notifyError = (controller, error) => {
       if (task.notified) return;
       task.notified = true;
@@ -287,22 +403,27 @@ export function createUpstreamTransportPool(config = {}) {
       abort(reason) {
         if (task.done || task.reason) return;
         task.reason = reason || new DOMException("Aborted", "AbortError");
-        counters.cancelled++;
+        if (task.reason instanceof UpstreamHeadersTimeout) counters.headersTimedOut++;
+        else counters.cancelled++;
         if (task.controller) task.controller.abort(task.reason);
         else {
           // A connecting Client has no request controller yet. Keep its lease
           // until onRequestStart/error so cancelled dials cannot grow its queue.
           if (!task.started) finishTask(entry, task, task.reason);
+          else releaseAcquisition(entry, task.reason);
           task.notifyError(controller, task.reason);
         }
       },
     };
     task.abort = controller.abort;
+    // Count queue time even on fetch paths without an executor deadline.
+    task.headersTimer = setTimeout(() => controller.abort(new UpstreamHeadersTimeout(options.headersTimeout)), options.headersTimeout);
+    task.headersTimer.unref?.();
     entry.tasks.add(task);
     try { handler.onRequestStart?.(controller, null); }
     catch (error) { controller.abort(error); }
     if (task.done) return false;
-    if (entry.active < entry.connections) startTask(entry, task);
+    if (canStart(entry) && !entry.queue.length) startTask(entry, task);
     else {
       task.queuedAt = Date.now();
       entry.queue.push(task);
@@ -312,26 +433,26 @@ export function createUpstreamTransportPool(config = {}) {
     return true;
   }
 
-  async function getDispatcher({ proxyUrl = null, relayUrl = null, headersTimeoutMs = null } = {}) {
+  async function getDispatcher({ proxyUrl = null, relayUrl = null, headersTimeoutMs = null, delivery = null } = {}) {
     if (closing) throw transportError("Upstream pools are closed", "UPSTREAM_POOL_CLOSED");
     if (headersTimeoutMs != null) positiveInteger(headersTimeoutMs, "headersTimeoutMs");
     await loadUndici();
     if (closing) throw transportError("Upstream pools are closed", "UPSTREAM_POOL_CLOSED");
     const kind = proxyUrl ? "proxy" : relayUrl ? "relay" : "direct";
     const url = proxyUrl || relayUrl || "";
-    const key = routeKey(kind, url);
-    if (kind === "direct" && defaultDispatcher && headersTimeoutMs == null) return defaultDispatcher;
-    const route = admitRoute({ kind, url, key });
-    const wrap = timeout => new undici.Dispatcher1Wrapper({
-      dispatch: (options, handler) => dispatch({ kind, url, key }, {
+    if (kind === "direct" && defaultDispatcher && headersTimeoutMs == null && !delivery) return defaultDispatcher;
+    const spec = kind === "direct" ? directRoute : { kind, url, key: routeKey(kind, url) };
+    const route = admitRoute(spec);
+    const wrap = (timeout, attempt) => new undici.Dispatcher1Wrapper({
+      dispatch: (options, handler) => dispatch(spec, {
         ...options, headersTimeout: timeout ?? settings.headersTimeoutMs, bodyTimeout: 0,
-      }, handler),
+      }, handler, attempt),
       close: () => close(),
       destroy: () => close({ timeoutMs: 0 }),
     });
     if (!route.dispatcher) route.dispatcher = wrap(null);
     if (kind === "direct") defaultDispatcher = route.dispatcher;
-    return headersTimeoutMs == null ? route.dispatcher : wrap(headersTimeoutMs);
+    return headersTimeoutMs == null && !delivery ? route.dispatcher : wrap(headersTimeoutMs, delivery);
   }
 
   function configure(patch) {
@@ -341,6 +462,7 @@ export function createUpstreamTransportPool(config = {}) {
       positiveInteger(value, name);
     }
     Object.assign(settings, patch);
+    evicted.clear();
     for (const entry of entries) retire(entry);
     const scoped = [...routes.values()].filter(route => route.kind !== "direct");
     while (scoped.length > settings.maxProxyRoutes) routes.delete(scoped.shift().key);
@@ -348,13 +470,28 @@ export function createUpstreamTransportPool(config = {}) {
     return { ...settings };
   }
 
-  function trackBypass(abort) {
+  function trackBypass(abort, origin) {
     if (closing) throw transportError("Upstream pools are closed", "UPSTREAM_POOL_CLOSED");
+    let active = 0;
+    let connecting = 0;
+    for (const request of excluded) {
+      if (request.origin !== origin) continue;
+      active++;
+      if (request.connecting) connecting++;
+    }
+    if (active >= settings.connectionsPerOrigin || connecting >= settings.maxConnectingPerOrigin ||
+        excluded.size >= settings.maxLivePools * settings.connectionsPerOrigin) {
+      counters.rejected++;
+      throw transportError("Upstream bypass capacity reached", "UPSTREAM_POOL_LIMIT");
+    }
     counters.bypassRequests++;
     let release;
-    const request = { abort, done: new Promise(resolve => { release = resolve; }) };
+    const request = { origin, abort, connecting: true, done: new Promise(resolve => { release = resolve; }) };
     excluded.add(request);
-    return () => { excluded.delete(request); release(); };
+    return {
+      connected() { request.connecting = false; },
+      release() { excluded.delete(request); release(); },
+    };
   }
 
   function stats() {
@@ -369,7 +506,7 @@ export function createUpstreamTransportPool(config = {}) {
       excluded: { mitmBypass: { pooled: false, reason: "single-use pinned DNS and hostname-verified TLS", active: excluded.size, requests: counters.bypassRequests } },
       pools: live.map(entry => ({
         id: entry.id, kind: entry.route.kind, retired: entry.retired, active: entry.active,
-        queued: entry.queue.length, connected: entry.pool?.stats?.connected || 0,
+        queued: entry.queue.length, connecting: entry.dials.size, connected: entry.pool?.stats?.connected || 0,
       })),
     };
   }
@@ -397,6 +534,7 @@ export function createUpstreamTransportPool(config = {}) {
         retire(entry);
       }
       routes.clear();
+      evicted.clear();
       const drained = Promise.all([...entries].map(entry => entry.closed).concat([...excluded].map(request => request.done)));
       // Reserve the final tenth of the caller's budget for forced socket cleanup.
       const timedOut = !await waitUntil(drained, deadline - Math.ceil(timeoutMs / 10));
@@ -423,4 +561,4 @@ export const getUpstreamDispatcher = options => pool.getDispatcher(options);
 export const configureUpstreamPools = settings => pool.configure(settings);
 export const getUpstreamPoolStats = () => pool.stats();
 export const closeUpstreamPools = options => pool.close(options);
-export const trackBypassRequest = abort => pool.trackBypass(abort);
+export const trackBypassRequest = (abort, origin) => pool.trackBypass(abort, origin);

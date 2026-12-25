@@ -1,133 +1,116 @@
-"use server";
-
 import { NextResponse } from "next/server";
-import { exec } from "child_process";
-import { promisify } from "util";
-import fs from "fs/promises";
-import path from "path";
-import os from "os";
+import os from "node:os";
+import path from "node:path";
+import { CliConfigError, configDirectory, configError, hasCliBinary, isRecord, readConfigFile, serializeConfig, writeConfigFiles } from "@/lib/cliTools/configFiles.js";
+import { checkEditorAuth, editorCredential, ownedEditorEndpoint, readEditorSelection, savedEditorUrl, validEditorModel, vsCodeUserFile } from "@/lib/cliTools/editorSettings.js";
+import { usableKey } from "@/lib/cliTools/gatewayKey.js";
+import { editJsonConfig, parseJsonConfig } from "@/lib/cliTools/jsonConfig.js";
 
-const execAsync = promisify(exec);
+const PROVIDER = "kilocode.customProvider";
+const MODEL = "kilocode.defaultModel";
 
-const getDataDir = () => path.join(os.homedir(), ".local", "share", "kilo");
-const getAuthPath = () => path.join(getDataDir(), "auth.json");
-const getVscodeSettingsPath = () => path.join(os.homedir(), ".config", "Code", "User", "settings.json");
-
-const checkInstalled = async () => {
-  try {
-    const isWindows = os.platform() === "win32";
-    const command = isWindows ? "where kilo" : "which kilo";
-    const env = isWindows
-      ? { ...process.env, PATH: `${process.env.APPDATA}\\npm;${process.env.PATH}` }
-      : process.env;
-    await execAsync(command, { windowsHide: true, env });
-    return true;
-  } catch {
-    try {
-      await fs.access(getAuthPath());
-      return true;
-    } catch {
-      return false;
+function withProfile(callback) {
+  const root = configDirectory("XDG_DATA_HOME", path.join(os.homedir(), ".local", "share"));
+  const file = path.join(root, "kilo", "auth.json");
+  return serializeConfig(file, async () => {
+    const [authFile, codeFile] = await Promise.all([readConfigFile(file), readConfigFile(vsCodeUserFile("settings.json"))]);
+    const authDoc = parseJsonConfig(authFile);
+    const codeDoc = parseJsonConfig(codeFile);
+    const auth = authDoc.config ?? {};
+    const names = ["openai-compatible", "kitsunerouter"].filter(name => Object.hasOwn(auth, name));
+    if (names.length > 1) throw new CliConfigError("Both Kilo providers are configured. Choose one provider in auth.json before editing.", 409);
+    const name = names[0] || "openai-compatible";
+    const entry = auth[name];
+    if (entry !== undefined && (!isRecord(entry) || (entry.type && entry.type !== "api-key")
+      || [entry.apiKey, entry.baseUrl, entry.baseURL, entry.model].some(value => value != null && typeof value !== "string")
+      || (entry.baseUrl !== undefined && entry.baseURL !== undefined && savedEditorUrl(entry.baseUrl) !== savedEditorUrl(entry.baseURL))
+      || entry.key || entry.token || entry.auth || entry.access || entry.refresh || entry.url || entry.endpoint)) {
+      throw new CliConfigError("Ambiguous or unsupported Kilo credentials in auth.json. Check the provider before editing.", 409);
     }
-  }
-};
-
-const readJson = async (filePath) => {
-  try {
-    const content = await fs.readFile(filePath, "utf-8");
-    // Tolerate JSONC (trailing commas) and treat unparseable files as "no config"
-    // rather than throwing a 500 that the UI misreads as "tool not installed".
-    const stripped = content.replace(/,(\s*[}\]])/g, "$1");
-    return JSON.parse(stripped);
-  } catch (error) {
-    return null;
-  }
-};
-
-const hasKitsuneRouterConfig = (auth) => {
-  if (!auth) return false;
-  const entry = auth["openai-compatible"] || auth["kitsunerouter"];
-  if (!entry) return false;
-  const baseUrl = entry.baseUrl || entry.baseURL || "";
-  return baseUrl.includes("localhost") || baseUrl.includes("127.0.0.1") || baseUrl.includes("kitsunerouter");
-};
+    if (entry) checkEditorAuth(entry.apiKey, entry.headers);
+    const currentUrl = savedEditorUrl(entry?.baseUrl ?? entry?.baseURL);
+    const owned = ownedEditorEndpoint(entry, currentUrl);
+    const code = codeDoc.config;
+    const extension = code?.[PROVIDER];
+    // A different VS Code provider, destination or key is a separate client,
+    // even when its display name happens to match this integration.
+    const paired = Boolean(owned && extension?.name === "Kitsune Router" && savedEditorUrl(extension.baseURL) === currentUrl
+      && usableKey(entry.apiKey) && extension.apiKey === entry.apiKey && Object.keys(extension).length === 3);
+    const canSyncExtension = Boolean(code && (paired || (extension === undefined && code[MODEL] === undefined)));
+    const save = (nextAuth, nextCode) => writeConfigFiles([
+      [authFile, editJsonConfig(authDoc, nextAuth)],
+      [codeFile, nextCode && editJsonConfig(codeDoc, nextCode)],
+    ]);
+    return callback({ auth, installed: authDoc.config !== null, name, entry, currentUrl, owned, code, paired, canSyncExtension, save });
+  });
+}
 
 export async function GET() {
   try {
-    const installed = await checkInstalled();
-    if (!installed) {
-      return NextResponse.json({ installed: false, settings: null, message: "Kilo Code CLI is not installed" });
-    }
-    const auth = await readJson(getAuthPath());
-    return NextResponse.json({
-      installed: true,
-      settings: { auth: auth ? Object.keys(auth) : [] },
-      hasKitsuneRouter: hasKitsuneRouterConfig(auth),
-      authPath: getAuthPath(),
+    const status = await withProfile(({ installed, entry, currentUrl, owned, paired, canSyncExtension }) => {
+      const currentModel = validEditorModel(entry?.model) ? entry.model : null;
+      const hasSavedCredential = Boolean(currentUrl && usableKey(entry.apiKey));
+      return {
+        installed: installed || hasCliBinary("kilo"), currentUrl, currentModel, hasSavedCredential,
+        hasKitsuneRouter: Boolean(owned && currentModel && hasSavedCredential), canReset: owned,
+        canSyncExtension, syncExtension: paired,
+      };
     });
+    return NextResponse.json(status, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
-    console.log("Error checking kilo settings:", error);
-    return NextResponse.json({ error: "Failed to check kilo settings" }, { status: 500 });
+    return configError(error, "Failed to check Kilo Code settings");
   }
 }
 
 export async function POST(request) {
   try {
-    const { baseUrl, apiKey, model } = await request.json();
-    if (!baseUrl || !apiKey || !model) {
-      return NextResponse.json({ error: "baseUrl, apiKey and model are required" }, { status: 400 });
+    const selection = await readEditorSelection(request);
+    if (selection.syncExtension !== undefined && typeof selection.syncExtension !== "boolean") {
+      throw new CliConfigError("Choose whether to update the Kilo Code extension.", 400);
     }
-
-    await fs.mkdir(getDataDir(), { recursive: true });
-
-    const normalizedBaseUrl = baseUrl.endsWith("/v1") ? baseUrl : `${baseUrl}/v1`;
-
-    const auth = (await readJson(getAuthPath())) || {};
-    auth["openai-compatible"] = {
-      type: "api-key",
-      apiKey,
-      baseUrl: normalizedBaseUrl,
-      model,
-    };
-    await fs.writeFile(getAuthPath(), JSON.stringify(auth, null, 2));
-
-    // Best-effort: update VS Code extension settings
-    try {
-      const vscode = (await readJson(getVscodeSettingsPath())) || {};
-      vscode["kilocode.customProvider"] = { name: "Kitsune Router", baseURL: normalizedBaseUrl, apiKey };
-      vscode["kilocode.defaultModel"] = model;
-      await fs.writeFile(getVscodeSettingsPath(), JSON.stringify(vscode, null, 2));
-    } catch { /* VS Code settings not writable */ }
-
-    return NextResponse.json({ success: true, message: "Kilo Code settings applied successfully!", authPath: getAuthPath() });
+    await withProfile(async ({ auth, name, entry, currentUrl, code, paired, canSyncExtension, save }) => {
+      if (entry && currentUrl !== selection.endpoint && (entry.baseUrl || entry.baseURL || usableKey(entry.apiKey) || entry.headers)) {
+        throw new CliConfigError("This Kilo provider belongs to another endpoint. Reset it or use a separate profile before switching.", 409);
+      }
+      const sync = selection.syncExtension ?? paired;
+      if (sync && (!canSyncExtension || (!paired && !selection.key))) {
+        throw new CliConfigError("Select a key and an unused Kilo extension profile before linking VS Code.", 409);
+      }
+      const apiKey = await editorCredential(selection, currentUrl, entry?.apiKey);
+      const [model] = selection.models;
+      const next = { ...entry, type: "api-key", apiKey, model };
+      if (next.baseURL !== undefined) next.baseURL = selection.endpoint;
+      if (next.baseUrl !== undefined || next.baseURL === undefined) next.baseUrl = selection.endpoint;
+      if (selection.key) next.kitsuneRouterEndpoint = selection.endpoint;
+      let nextCode;
+      if (sync) {
+        nextCode = { ...code, [PROVIDER]: { ...code[PROVIDER], name: "Kitsune Router", baseURL: selection.endpoint, apiKey } };
+        if (!paired || code[MODEL] === entry.model) nextCode[MODEL] = model;
+      }
+      await save({ ...auth, [name]: next }, nextCode);
+    });
+    return NextResponse.json({ success: true, message: "Kilo Code settings applied." });
   } catch (error) {
-    console.log("Error updating kilo settings:", error);
-    return NextResponse.json({ error: "Failed to update kilo settings" }, { status: 500 });
+    return configError(error, "Failed to update Kilo Code settings");
   }
 }
 
 export async function DELETE() {
   try {
-    const auth = await readJson(getAuthPath());
-    if (!auth) {
-      return NextResponse.json({ success: true, message: "No settings file to reset" });
-    }
-    delete auth["openai-compatible"];
-    delete auth["kitsunerouter"];
-    await fs.writeFile(getAuthPath(), JSON.stringify(auth, null, 2));
-
-    try {
-      const vscode = await readJson(getVscodeSettingsPath());
-      if (vscode) {
-        delete vscode["kilocode.customProvider"];
-        delete vscode["kilocode.defaultModel"];
-        await fs.writeFile(getVscodeSettingsPath(), JSON.stringify(vscode, null, 2));
+    await withProfile(async ({ auth, name, entry, owned, code, paired, save }) => {
+      if (!owned) return;
+      const next = { ...auth };
+      delete next[name];
+      let nextCode;
+      if (paired) {
+        nextCode = { ...code };
+        delete nextCode[PROVIDER];
+        if (nextCode[MODEL] === entry.model) delete nextCode[MODEL];
       }
-    } catch { /* ignore */ }
-
-    return NextResponse.json({ success: true, message: "Kitsune Router settings removed from Kilo Code" });
+      await save(next, nextCode);
+    });
+    return NextResponse.json({ success: true, message: "Kitsune Router settings removed from Kilo Code." });
   } catch (error) {
-    console.log("Error resetting kilo settings:", error);
-    return NextResponse.json({ error: "Failed to reset kilo settings" }, { status: 500 });
+    return configError(error, "Failed to reset Kilo Code settings");
   }
 }

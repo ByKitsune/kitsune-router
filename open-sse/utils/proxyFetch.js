@@ -1,9 +1,11 @@
 import { nativeProfilesOnly } from "../services/nativeProfileGuard.js";
 import { Readable } from "node:stream";
+import https from "node:https";
+import { isIP } from "node:net";
 import tls from "node:tls";
 import { MEMORY_CONFIG, UPSTREAM_TRANSPORT_CONFIG } from "../config/runtimeConfig.js";
 import { MANAGED_RELAY, ManagedRelayConfigurationError, unmarkedManagedRelayDenials, unwrapManagedRelay } from "../config/managedRelay.js";
-import { UPSTREAM_DELIVERY_UNCONFIRMED, UpstreamHeadersTimeout } from "../config/accountTransport.js";
+import { UPSTREAM_CAPACITY_ERRORS, UPSTREAM_DELIVERY_UNCONFIRMED, UpstreamHeadersTimeout, unconfirmedDelivery } from "../config/accountTransport.js";
 import { getUpstreamDispatcher, trackBypassRequest } from "./transportPool.js";
 
 export { closeUpstreamPools, configureUpstreamPools, getUpstreamPoolStats } from "./transportPool.js";
@@ -50,12 +52,6 @@ function normalizeString(value) {
 function throwIfCancelled(signal, error) {
   if (signal?.aborted) throw signal.reason ?? error ?? new DOMException("Aborted", "AbortError");
   if (error?.name === "AbortError" || error?.message === "aborted" || error?.code === "ABORT_ERR") throw error;
-}
-
-function unconfirmedDelivery() {
-  return Object.assign(new Error("[ProxyFetch] Upstream delivery is unconfirmed; replay refused"), {
-    code: UPSTREAM_DELIVERY_UNCONFIRMED,
-  });
 }
 
 async function resolveRealIP(hostname, signal) {
@@ -142,20 +138,16 @@ function normalizeProxyUrl(proxyUrl) {
 }
 
 export function resolveConnectionProxyUrl(targetUrl, proxyOptions) {
-  if (proxyOptions?.enabled !== true && proxyOptions?.connectionProxyEnabled !== true) return null;
+  if ((proxyOptions?.connectionProxyEnabled ?? proxyOptions?.enabled) !== true) return null;
   if (isLoopbackTarget(targetUrl)) return null;
-  const raw = normalizeString(proxyOptions?.url ?? proxyOptions?.connectionProxyUrl);
+  const raw = normalizeString(proxyOptions.connectionProxyUrl ?? proxyOptions.url);
   if (!raw) return null;
-  const noProxy = normalizeString(proxyOptions?.noProxy ?? proxyOptions?.connectionNoProxy);
+  const noProxy = normalizeString(proxyOptions.connectionNoProxy ?? proxyOptions.noProxy);
   if (noProxy && shouldBypassByNoProxy(targetUrl, noProxy)) return null;
   return normalizeProxyUrl(raw);
 }
 
-async function createBypassRequest(parsedUrl, realIP, options = {}) {
-  throwIfCancelled(options.signal);
-  const { default: https } = await import("node:https");
-  const { isIP } = await import("node:net");
-  throwIfCancelled(options.signal);
+async function createBypassRequest(parsedUrl, realIP, options = {}, slot) {
   return new Promise((resolve, reject) => {
     const hostname = parsedUrl.hostname.replace(/^\[|\]$/g, "");
     const port = parsedUrl.port ? Number(parsedUrl.port) : 443;
@@ -166,17 +158,18 @@ async function createBypassRequest(parsedUrl, realIP, options = {}) {
     let tlsConnected = false;
     let receivedHeaders = false;
     let finished = false;
-    let release;
+    let upload;
     let connectTimer;
     let deadlineTimer;
     const cleanup = () => {
       clearTimeout(connectTimer);
       clearTimeout(deadlineTimer);
       options.signal?.removeEventListener("abort", onAbort);
+      upload?.destroy();
       agent.destroy();
-      if (!socket || socket.closed) release?.();
+      if (!socket || socket.closed) slot?.release();
       else {
-        socket.once("close", () => release?.());
+        socket.once("close", () => slot.release());
         socket.destroy();
       }
     };
@@ -198,31 +191,44 @@ async function createBypassRequest(parsedUrl, realIP, options = {}) {
     };
     const onAbort = () => fail(options.signal.reason ?? new DOMException("Aborted", "AbortError"));
     try {
-      release = trackBypassRequest(fail);
+      slot ??= trackBypassRequest(fail, parsedUrl.origin);
       options.signal?.addEventListener("abort", onAbort, { once: true });
       if (options.signal?.aborted) { onAbort(); return; }
-      const timeoutMs = options.requestTimeoutMs ?? UPSTREAM_TRANSPORT_CONFIG.bypassRequestTimeoutMs;
-      deadlineTimer = setTimeout(() => fail(new Error("Bypass request deadline exceeded")), timeoutMs);
+      const timeoutMs = options.requestTimeoutMs ?? options.upstreamHeadersTimeoutMs ?? UPSTREAM_TRANSPORT_CONFIG.bypassRequestTimeoutMs;
+      deadlineTimer = setTimeout(() => fail(options.upstreamHeadersTimeoutMs
+        ? new UpstreamHeadersTimeout(timeoutMs) : new Error("Bypass request deadline exceeded")), timeoutMs);
       connectTimer = setTimeout(() => fail(new Error("Bypass TLS connect timed out")), UPSTREAM_TRANSPORT_CONFIG.connectTimeoutMs);
       agent.createConnection = () => {
         socket = tls.connect({
           host: realIP, port,
           ...(isIP(hostname) ? {} : { servername: hostname }),
           checkServerIdentity: (_host, cert) => tls.checkServerIdentity(hostname, cert),
-          ...(options.rejectUnauthorized === undefined ? {} : { rejectUnauthorized: options.rejectUnauthorized }),
+          rejectUnauthorized: true,
         });
         socket.once("secureConnect", () => {
           tlsConnected = true;
+          slot.connected();
           clearTimeout(connectTimer);
         });
         return socket;
       };
-      const headers = new Headers(options.headers);
+      const method = (options.method || "GET").toUpperCase();
+      let body = options.body;
+      let headers = new Headers(options.headers);
+      if (body != null && typeof body !== "string" && !Buffer.isBuffer(body)) {
+        // Keep a Request's native byte stream; JSON.stringify(stream) would
+        // silently replace the upload with an empty object.
+        const request = new Request(parsedUrl, { method, headers, body, duplex: "half" });
+        headers = new Headers(request.headers);
+        upload = Readable.fromWeb(request.body);
+        body = null;
+      }
+      headers.delete("proxy-authorization");
       headers.set("Host", parsedUrl.host);
       req = https.request({
         hostname, port, agent,
         path: parsedUrl.pathname + parsedUrl.search,
-        method: options.method || "POST",
+        method,
         headers: Object.fromEntries(headers),
       }, response => {
         res = response;
@@ -239,20 +245,21 @@ async function createBypassRequest(parsedUrl, realIP, options = {}) {
           else if (value != null) responseHeaders.set(name, String(value));
         }
         try {
-          const noBody = options.method === "HEAD" || [204, 205, 304].includes(res.statusCode);
+          const noBody = method === "HEAD" || [204, 205, 304].includes(res.statusCode);
           const result = new Response(noBody ? null : Readable.toWeb(res), {
             status: res.statusCode, statusText: res.statusMessage || "", headers: responseHeaders,
           });
           receivedHeaders = true;
+          // Executor callers own body watchdogs. The generic bypass path
+          // retains its independent, whole-operation deadline.
+          if (options.upstreamHeadersTimeoutMs) clearTimeout(deadlineTimer);
           if (noBody) res.resume();
           resolve(result);
         } catch (error) { fail(error); }
       });
       req.on("error", fail);
-      if (options.body != null) {
-        req.write(typeof options.body === "string" || Buffer.isBuffer(options.body) ? options.body : JSON.stringify(options.body));
-      }
-      req.end();
+      if (upload) upload.on("error", fail).pipe(req);
+      else req.end(body);
     } catch (error) { fail(error); }
   });
 }
@@ -277,7 +284,8 @@ function inheritRequestInit(input, options = {}) {
 async function fetchWithDispatcher(fetchImpl, input, options) {
   // Bun's native fetch ignores the Undici dispatcher option. Use the same
   // implementation that owns the proxy/tunnel and pinned connection pool.
-  if (!process.versions.bun || fetchImpl !== runtimeFetch || typeof runtimeFetch.preconnect !== "function") return fetchImpl(input, options);
+  if (!process.versions.bun || fetchImpl !== runtimeFetch ||
+      (typeof runtimeFetch.preconnect !== "function" && runtimeFetch.__nextPatched !== true)) return fetchImpl(input, options);
   const { fetch, FormData: UndiciFormData, Request: UndiciRequest } = await import("undici/index.js");
   const request = input instanceof Request && !(input instanceof UndiciRequest)
     ? new UndiciRequest(input.url, inheritRequestInit(input))
@@ -288,6 +296,27 @@ async function fetchWithDispatcher(fetchImpl, input, options) {
     return fetch(request, { ...options, body });
   }
   return fetch(request, options);
+}
+
+async function fetchPooled(fetchImpl, input, options, route) {
+  // A fetch rejection alone cannot tell a failed dial from a POST whose
+  // response went missing. Only the per-dispatch wire callback can do so.
+  const method = (options.method ?? input?.method ?? "GET").toUpperCase();
+  const delivery = readOnlyMethods.has(method) ? null : { started: false };
+  const dispatcher = await getUpstreamDispatcher({
+    ...route, headersTimeoutMs: options.upstreamHeadersTimeoutMs, delivery,
+  });
+  throwIfCancelled(options.signal);
+  try {
+    return await fetchWithDispatcher(fetchImpl, input, { ...options, dispatcher });
+  } catch (error) {
+    if (delivery?.started && (!options.signal?.aborted || options.signal.reason instanceof UpstreamHeadersTimeout)) {
+      throw unconfirmedDelivery();
+    }
+    throwIfCancelled(options.signal, error);
+    if (UPSTREAM_CAPACITY_ERRORS.has(error?.cause?.code)) throw error.cause;
+    throw error;
+  }
 }
 
 export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
@@ -310,12 +339,12 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
   const currentFetch = globalThis.fetch;
   const fetchImpl = currentFetch === fetchState.patched || currentFetch?.__nextPatched === true
     ? fetchState.original : currentFetch;
-  const enabled = proxyOptions?.enabled === true || proxyOptions?.connectionProxyEnabled === true;
+  const enabled = (proxyOptions?.connectionProxyEnabled ?? proxyOptions?.enabled) === true;
   const poolId = normalizeString(proxyOptions?.proxyPoolId ?? proxyOptions?.connectionProxyPoolId);
   const hasPool = !!poolId && poolId !== "__none__";
   const configuredRelayUrl = normalizeString(proxyOptions?.vercelRelayUrl);
   const hasConfiguredProxy = enabled || hasPool || !!configuredRelayUrl;
-  const noProxy = proxyOptions?.noProxy ?? proxyOptions?.connectionNoProxy;
+  const noProxy = proxyOptions?.connectionNoProxy ?? proxyOptions?.noProxy;
   const excluded = (!configuredRelayUrl && isLoopbackTarget(targetUrl)) ||
     (hasConfiguredProxy && shouldBypassByNoProxy(targetUrl, noProxy));
   const relayUrl = excluded ? "" : configuredRelayUrl;
@@ -359,10 +388,9 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
           if (grant) headers.set(MANAGED_RELAY.grantHeader, grant);
         }
       }
-      const dispatcher = await getUpstreamDispatcher({ relayUrl: new URL(relay.url).origin, headersTimeoutMs: options.upstreamHeadersTimeoutMs });
       throwIfCancelled(options.signal);
       sentMutation = !readOnlyMethods.has((init.method ?? "GET").toUpperCase());
-      let response = await fetchWithDispatcher(fetchImpl, relay.url, { ...init, headers, dispatcher, redirect: "error" });
+      let response = await fetchPooled(fetchImpl, relay.url, { ...init, headers, redirect: "error" }, { relayUrl: new URL(relay.url).origin });
       if (response.headers.has(MANAGED_RELAY.grantHeader)) {
         const responseHeaders = new Headers(response.headers);
         responseHeaders.delete(MANAGED_RELAY.grantHeader);
@@ -389,19 +417,21 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
       }
       return response;
     } catch (error) {
-      if (sentMutation && options.signal?.reason instanceof UpstreamHeadersTimeout) throw unconfirmedDelivery();
+      if (error?.code === UPSTREAM_DELIVERY_UNCONFIRMED) throw error;
+      // A replacement transport has no dispatcher callback proving whether
+      // its upload started. Never presume a timed-out mutation was unsent.
+      if (sentMutation && fetchImpl !== runtimeFetch && options.signal?.reason instanceof UpstreamHeadersTimeout) throw unconfirmedDelivery();
       throwIfCancelled(options.signal, error);
-      if (error?.code === UPSTREAM_DELIVERY_UNCONFIRMED || error instanceof ManagedRelayConfigurationError) throw error;
+      if (error instanceof ManagedRelayConfigurationError || UPSTREAM_CAPACITY_ERRORS.has(error?.code)) throw error;
       throw new Error(`[ProxyFetch] Relay required but failed${proxyOptions?.strictProxy === true ? " (strictProxy=true)" : ""}; direct egress is disabled`);
     }
   }
 
   if (proxyUrl) {
     try {
-      const dispatcher = await getUpstreamDispatcher({ proxyUrl, headersTimeoutMs: options.upstreamHeadersTimeoutMs });
-      throwIfCancelled(options.signal);
-      return await fetchWithDispatcher(fetchImpl, url, { ...options, dispatcher });
+      return await fetchPooled(fetchImpl, url, options, { proxyUrl });
     } catch (error) {
+      if (error?.code === UPSTREAM_DELIVERY_UNCONFIRMED || UPSTREAM_CAPACITY_ERRORS.has(error?.code)) throw error;
       throwIfCancelled(options.signal, error);
       throw new Error(`[ProxyFetch] Proxy required but failed${proxyOptions?.strictProxy === true ? " (strictProxy=true)" : ""}; direct egress is disabled`);
     }
@@ -415,28 +445,33 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
   if (shouldBypassMitmDns(targetUrl) && !isMitmBypassOnCooldown(targetUrl)) {
     const parsedUrl = new URL(targetUrl);
     const started = Date.now();
+    const shutdown = new AbortController();
+    const signal = options.signal ? AbortSignal.any([options.signal, shutdown.signal]) : shutdown.signal;
+    let slot = trackBypassRequest(reason => shutdown.abort(reason), parsedUrl.origin);
     try {
-      const realIP = await resolveRealIP(parsedUrl.hostname, options.signal);
-      throwIfCancelled(options.signal);
+      const realIP = await resolveRealIP(parsedUrl.hostname, signal);
+      throwIfCancelled(signal);
       if (realIP) {
-        const requestTimeoutMs = Math.max(1, UPSTREAM_TRANSPORT_CONFIG.bypassRequestTimeoutMs - (Date.now() - started));
-        const response = await createBypassRequest(parsedUrl, realIP, { ...options, requestTimeoutMs });
+        const init = typeof url?.url === "string" ? inheritRequestInit(url, options) : options;
+        const deadline = init.upstreamHeadersTimeoutMs ?? UPSTREAM_TRANSPORT_CONFIG.bypassRequestTimeoutMs;
+        const requestTimeoutMs = Math.max(1, deadline - (Date.now() - started));
+        const pending = createBypassRequest(parsedUrl, realIP, { ...init, requestTimeoutMs, signal }, slot);
+        slot = null;
+        const response = await pending;
         mitmBypassCooldown.delete(parsedUrl.hostname);
         return response;
       }
       markMitmBypassCooldown(parsedUrl.hostname);
     } catch (error) {
-      if (error?.code === UPSTREAM_DELIVERY_UNCONFIRMED && options.signal?.reason instanceof UpstreamHeadersTimeout) throw error;
-      throwIfCancelled(options.signal, error);
+      if (error?.code === UPSTREAM_DELIVERY_UNCONFIRMED && signal.reason instanceof UpstreamHeadersTimeout) throw error;
+      throwIfCancelled(signal, error);
       markMitmBypassCooldown(parsedUrl.hostname);
       if (error?.code === UPSTREAM_DELIVERY_UNCONFIRMED) throw error;
       console.warn(`[ProxyFetch] MITM bypass failed — skipping direct-IP attempts for ${Math.round(MITM_BYPASS_COOLDOWN_MS / 60000)}m on ${parsedUrl.hostname}`);
-    }
+    } finally { slot?.release(); }
   }
 
-  const dispatcher = await getUpstreamDispatcher({ headersTimeoutMs: options.upstreamHeadersTimeoutMs });
-  throwIfCancelled(options.signal);
-  return fetchWithDispatcher(fetchImpl, url, { ...options, dispatcher });
+  return fetchPooled(fetchImpl, url, options);
 }
 
 fetchState.implementation = proxyAwareFetch;

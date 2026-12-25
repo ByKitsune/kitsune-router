@@ -15,6 +15,7 @@ export function parseDataUri(url) {
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { Agent, fetch as undiciFetch } from "undici/index.js";
+import { readMediaBody } from "../../utils/mediaBody.js";
 import { MAX_IMAGE_BYTES, FETCH_TIMEOUT_MS, IMAGE_SIGNATURES, BLOCKED_HOSTS, BLOCKED_IMAGE_IPV4_RANGES, BLOCKED_IMAGE_IPV6_RANGES, IMAGE_EMBEDDED_IPV4_PREFIXES } from "../../config/mediaConfig.js";
 
 const ipv4Number = (ip) => ip.split(".").reduce((value, octet) => (value << 8n) | BigInt(octet), 0n);
@@ -49,6 +50,29 @@ function isPrivateIp(ip) {
   return inRanges(value, blockedV6);
 }
 
+function discardImageResponse(response) {
+  // An uncooperative origin must not delay rejection or hold a worker slot.
+  try { void response.body?.cancel().catch(() => {}); } catch { /* Already closed or locked. */ }
+}
+
+// DNS lookup cannot be interrupted. Also observe an HTTP operation that settles
+// after cancellation, releasing the late response without reading any bytes.
+function waitForImageIO(operation, signal, discard) {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+    Promise.resolve(operation).then(value => {
+      signal.removeEventListener("abort", abort);
+      if (signal.aborted) discard?.(value);
+      else resolve(value);
+    }, error => {
+      signal.removeEventListener("abort", abort);
+      reject(error);
+    });
+  });
+}
+
 // Resolve host once and return only public IPs (SSRF guard).
 // Rejects if any resolved record is private/reserved (defeats multi-A tricks).
 async function resolvePinnedIps(hostname, signal) {
@@ -56,21 +80,10 @@ async function resolvePinnedIps(hostname, signal) {
   if (!host || BLOCKED_HOSTS.has(host) || signal.aborted) return null;
   const family = isIP(host);
   if (family) return isPrivateIp(host) ? null : [{ address: host, family }];
-  let onAbort;
-  try {
-    const aborted = new Promise((_, reject) => {
-      onAbort = () => reject(signal.reason);
-      signal.addEventListener("abort", onAbort, { once: true });
-    });
-    const records = await Promise.race([lookup(hostname, { all: true }), aborted]);
-    if (signal.aborted || !Array.isArray(records) || !records.length ||
-        records.some((r) => isIP(r.address) !== r.family || isPrivateIp(r.address))) return null;
-    return records;
-  } catch {
-    return null;
-  } finally {
-    signal.removeEventListener("abort", onAbort);
-  }
+  const records = await waitForImageIO(lookup(hostname, { all: true }), signal);
+  if (signal.aborted || !Array.isArray(records) || !records.length ||
+      records.some((r) => isIP(r.address) !== r.family || isPrivateIp(r.address))) return null;
+  return records;
 }
 
 // Verify buffer magic bytes match a known image signature; return its mime or null.
@@ -101,13 +114,11 @@ export function detectImageMime(buf) {
  */
 export async function fetchImageAsBase64(imageUrl, options = {}) {
   const { signal, timeoutMs = FETCH_TIMEOUT_MS, maxBytes = MAX_IMAGE_BYTES } = options;
-  if (!imageUrl || (!imageUrl.startsWith("http://") && !imageUrl.startsWith("https://"))) {
-    return null;
-  }
+  if (signal?.aborted || typeof imageUrl !== "string" || !/^https?:\/\//i.test(imageUrl) ||
+      !Number.isSafeInteger(maxBytes) || maxBytes <= 0) return null;
 
-  let url;
-  try { url = new URL(imageUrl); } catch { return null; }
-  if (signal?.aborted) return null;
+  const url = URL.parse(imageUrl);
+  if (!url || url.username || url.password) return null;
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
@@ -128,26 +139,26 @@ export async function fetchImageAsBase64(imageUrl, options = {}) {
       },
     });
     // redirect:"manual" prevents a public URL redirecting to a private one (SSRF bypass).
-    const response = await undiciFetch(imageUrl, { signal: fetchSignal, redirect: "manual", dispatcher });
-    if (!response.ok || !response.body) return null;
-
-    // Stream-read with a hard byte cap to avoid loading huge payloads into memory.
-    const reader = response.body.getReader();
-    const chunks = [];
-    let total = 0;
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.length;
-      if (total > maxBytes) { try { await reader.cancel(); } catch { /* ignore */ } return null; }
-      chunks.push(value);
+    const response = await waitForImageIO(
+      undiciFetch(imageUrl, { signal: fetchSignal, redirect: "manual", dispatcher }),
+      fetchSignal, discardImageResponse,
+    );
+    if (fetchSignal.aborted || !response.ok || response.status === 206 || !response.body) {
+      discardImageResponse(response);
+      return null;
     }
 
-    const buf = Buffer.concat(chunks, total);
+    // Coalesce tiny chunks, enforce the decoded size and release the reader on
+    // every exit. The original DNS+HTTP timer remains live through the read.
+    const buf = await readMediaBody(response, { signal: fetchSignal, timeoutMs, maxBytes });
+    if (fetchSignal.aborted) return null;
+    const length = response.headers?.get("content-length");
+    const encoding = response.headers?.get("content-encoding");
+    if (length != null && (!encoding || encoding === "identity") && Number(length) !== buf.length) return null;
     const mimeType = detectImageMime(buf);
     if (!mimeType) return null; // not a recognized image — reject disguised payloads
 
-    return { url: `data:${mimeType};base64,${buf.toString("base64")}`, mimeType };
+    return { url: encodeDataUri(mimeType, buf.toString("base64")), mimeType };
   } catch {
     return null;
   } finally {

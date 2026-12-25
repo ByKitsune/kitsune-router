@@ -41,6 +41,7 @@ const child = spawn(process.execPath, runtimeArgs, {
     API_KEY_SECRET: randomBytes(32).toString("hex"),
     MACHINE_ID_SALT: randomBytes(32).toString("hex"),
     INITIAL_PASSWORD: UI_TEST_PASSWORD,
+    ENABLE_TRANSLATOR: "true",
     RUN_REAL: "0", RUN_E2E: "0", RUN_LIVE_TESTS: "0", AG_CACHE_TEST: "0",
     MODEL_CATALOG_SYNC: "off",
     DISABLE_BACKGROUND_TOKEN_REFRESH: "1",

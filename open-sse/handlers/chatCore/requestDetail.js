@@ -1,6 +1,7 @@
-import { saveRequestUsage, enqueueRequestUsage } from "@/lib/usageDb.js";
+import { saveRequestUsage, enqueueRequestUsage, saveRequestDetail } from "@/lib/usageDb.js";
 import { COLORS } from "../../utils/stream.js";
 import { canonicalizeUsage, extractUsage } from "../../utils/usageTracking.js";
+import { hasIncurredUsage } from "../../utils/incurredUsage.js";
 import { getServiceTierAccounting } from "../../providers/serviceTiers.js";
 
 const OPTIONAL_PARAMS = [
@@ -29,7 +30,7 @@ export function extractUsageFromResponse(responseBody) {
 
 export function buildRequestDetail(base, overrides = {}) {
   const serviceTier = getServiceTierAccounting(base.provider, base.serviceTier || { requestedServiceTier: base.request?.service_tier }, base.providerResponse);
-  const tokens = base.tokens || { prompt_tokens: 0, completion_tokens: 0 };
+  const tokens = base.tokens || { token_counts_missing: true };
   return {
     provider: base.provider || "unknown",
     model: base.model || "unknown",
@@ -50,11 +51,25 @@ export function buildRequestDetail(base, overrides = {}) {
   };
 }
 
+// A buffered failure has exactly one terminal detail. Keep request contents
+// out of the failed metadata path. A measured reply cannot be resubmitted.
+export function recordBufferedFailure(context, result, tokens, startedAt, endpoint) {
+  if (hasIncurredUsage(tokens)) result.response.headers.set("x-should-retry", "false");
+  const { provider, model, connectionId, serviceTier } = context;
+  const total = Date.now() - startedAt;
+  saveRequestDetail(buildRequestDetail({
+    provider, model, connectionId, serviceTier, tokens, status: "failed",
+    latency: { ttft: null, total }, response: { error: { code: result.diagnostics?.code } },
+  }, { endpoint: endpoint || null, httpStatus: result.status,
+    upstreamRequestId: result.diagnostics?.request_id })).catch(() => {});
+  return result;
+}
+
 // Build the "done" summary: duration, ttft, in/out tokens with cache breakdown
 export function formatDoneLine({ usage, latency }) {
   const u = usage || {};
-  const inTok = u.prompt_tokens ?? u.input_tokens ?? 0;
-  const outTok = u.completion_tokens ?? u.output_tokens ?? 0;
+  const inTok = u.prompt_tokens ?? u.input_tokens ?? "—";
+  const outTok = u.completion_tokens ?? u.output_tokens ?? "—";
   const cacheRead = u.cache_read_input_tokens ?? u.cached_tokens ?? u.prompt_tokens_details?.cached_tokens ?? 0;
   const cacheCreate = u.cache_creation_input_tokens ?? 0;
   let inStr = `IN ${inTok}`;
@@ -78,7 +93,7 @@ function persistUsageStats({ provider, model, tokens, connectionId, apiKey, endp
   const inTokens = normalized.prompt_tokens ?? 0;
   const outTokens = normalized.completion_tokens ?? 0;
 
-  if (inTokens === 0 && outTokens === 0 && normalized.cost === undefined && normalized.usage_invalid !== true && normalized.cache_write_invalid !== true) return;
+  if (inTokens === 0 && outTokens === 0 && normalized.cost === undefined && !hasIncurredUsage(normalized)) return;
 
   if (!silent) {
     const time = new Date().toLocaleTimeString("en-US", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });

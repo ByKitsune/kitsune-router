@@ -2,6 +2,8 @@ const api = require("../api/client");
 const { confirm, pause } = require("../utils/input");
 const { showStatus } = require("../utils/display");
 const { showMenuWithBack } = require("../utils/menuHelper");
+const { getEndpoint } = require("../utils/endpoint");
+const { endpointLabel } = require("../utils/format");
 
 // ANSI colors
 const COLORS = {
@@ -13,51 +15,46 @@ const COLORS = {
   cyan: "\x1b[36m"
 };
 
-const DEFAULT_PASSWORD = "12345678";
-
 /**
  * Show settings menu (tunnel + RTK + reset password)
+ * @param {number} port - Local server port
  * @param {Array<string>} breadcrumb - Breadcrumb path
  */
-async function showSettingsMenu(breadcrumb = []) {
+async function showSettingsMenu(port, breadcrumb = []) {
   await showMenuWithBack({
     title: "⚙️  Settings",
     breadcrumb,
     headerContent: async (data) => {
       const lines = [];
 
-      // Tunnel section
-      const tunnel = data?.tunnel || {};
-      if (tunnel.enabled && tunnel.publicUrl) {
-        lines.push(`  Endpoint: ${COLORS.green}${tunnel.publicUrl}/v1${COLORS.reset}`);
-        lines.push(`  Tunnel:   ${COLORS.green}ON${COLORS.reset} ${COLORS.dim}(${tunnel.shortId})${COLORS.reset}`);
-      } else {
-        lines.push(`  Endpoint: http://localhost:20128/v1`);
-        lines.push(`  Tunnel:   ${COLORS.red}OFF${COLORS.reset} ${COLORS.dim}(local only)${COLORS.reset}`);
-      }
+      const { endpoint } = data;
+      lines.push(`  Endpoint: ${endpoint.label}`);
+      const tunnelStatus = endpoint.error ? `${COLORS.red}Unavailable: ${endpoint.error}`
+        : endpoint.tunnelEnabled ? `${COLORS.green}ON` : `${COLORS.red}OFF`;
+      lines.push(`  Tunnel:   ${tunnelStatus}${COLORS.reset}`);
 
       // RTK section
       const rtkOn = data?.settings?.rtkEnabled !== false;
       lines.push(`  RTK:      ${rtkOn ? `${COLORS.green}ON${COLORS.reset}` : `${COLORS.red}OFF${COLORS.reset}`} ${COLORS.dim}(Token Saver)${COLORS.reset}`);
       const headroomOn = data?.settings?.headroomEnabled === true;
-      lines.push(`  Headroom: ${headroomOn ? `${COLORS.green}ON${COLORS.reset}` : `${COLORS.red}OFF${COLORS.reset}`} ${COLORS.dim}(${data?.settings?.headroomUrl || "http://localhost:8787"})${COLORS.reset}`);
+      lines.push(`  Headroom: ${headroomOn ? `${COLORS.green}ON${COLORS.reset}` : `${COLORS.red}OFF${COLORS.reset}`} ${COLORS.dim}(${endpointLabel(data.settings.headroomUrl || "http://localhost:8787")})${COLORS.reset}`);
 
       // Auth mode section
-      const authMode = data?.settings?.authMode || "password";
+      const authMode = ["password", "both", "sso", "oidc", "saml"].includes(data.settings.authMode)
+        ? data.settings.authMode : "unknown";
       const authColor = authMode === "password" ? COLORS.green : COLORS.yellow;
       lines.push(`  Auth:     ${authColor}${authMode.toUpperCase()}${COLORS.reset} ${COLORS.dim}(login mode)${COLORS.reset}`);
 
       return lines.join("\n");
     },
     refresh: async () => {
-      const [tunnelRes, settingsRes] = await Promise.all([
-        api.getTunnelStatus(),
-        api.getSettings()
-      ]);
-      return {
-        tunnel: tunnelRes.success ? (tunnelRes.data || {}) : {},
-        settings: settingsRes.success ? (settingsRes.data || {}) : {}
-      };
+      const [endpoint, result] = await Promise.all([getEndpoint(port), api.getSettings()]);
+      if (!result.success) {
+        showStatus(`Cannot load settings: ${result.error}`, "error");
+        await pause();
+        return null;
+      }
+      return { endpoint, settings: result.data };
     },
     items: [
       {
@@ -83,39 +80,19 @@ async function showSettingsMenu(breadcrumb = []) {
         action: async (d) => { await toggleHeadroom(d?.settings?.headroomEnabled === true); return true; }
       },
       {
-        label: "🔑 Reset Password to Default",
+        label: "🔑 Reset Dashboard Password",
         action: async () => { await resetPassword(); return true; }
       },
       {
-        label: (d) => {
-          const mode = d?.settings?.authMode || "password";
-          return mode === "password" ? "🔓 Reset Auth Mode (already password)" : `🔓 Reset Auth Mode to Password (current: ${mode})`;
-        },
-        action: async () => { await resetAuthMode(); return true; }
+        label: "Change sign-in mode (dashboard)",
+        action: async () => {
+          showStatus("Sign in and open /dashboard/profile → Single Sign-On (SSO) to change the sign-in mode.", "info");
+          await pause();
+          return true;
+        }
       }
     ]
   });
-}
-
-/**
- * Reset authMode to "password" via API. Used when OIDC is misconfigured
- * and user is locked out of dashboard. CLI bypasses auth via x-kitsune-router-cli-token.
- */
-async function resetAuthMode() {
-  const ok = await confirm("Reset auth mode to PASSWORD (disable OIDC)?");
-  if (!ok) {
-    showStatus("Cancelled", "info");
-    await pause();
-    return;
-  }
-
-  const result = await api.updateSettings({ authMode: "password" });
-  if (result.success) {
-    showStatus("Auth mode reset to password. OIDC disabled.", "success");
-  } else {
-    showStatus(`Failed: ${result.error}`, "error");
-  }
-  await pause();
 }
 
 /**
@@ -126,12 +103,7 @@ async function enableTunnel() {
   const result = await api.enableTunnel();
 
   if (result.success) {
-    const { publicUrl, shortId, alreadyRunning } = result.data || {};
-    if (alreadyRunning) {
-      showStatus(`Tunnel already running: ${publicUrl}`, "success");
-    } else {
-      showStatus(`Tunnel enabled: ${publicUrl} (${shortId})`, "success");
-    }
+    showStatus(result.data.alreadyRunning ? "Tunnel already running." : "Tunnel enabled.", "success");
   } else {
     showStatus(`Failed: ${result.error}`, "error");
   }
@@ -180,12 +152,8 @@ async function toggleHeadroom(currentlyOn) {
   await pause();
 }
 
-/**
- * Reset dashboard password to default via server API (writes the live SQLite DB).
- * After reset, user can log in with the default password "12345678".
- */
 async function resetPassword() {
-  const ok = await confirm(`Reset dashboard password to default "${DEFAULT_PASSWORD}"?`);
+  const ok = await confirm("Reset the dashboard password to the installation's initial value and sign out existing sessions?");
   if (!ok) {
     showStatus("Cancelled", "info");
     await pause();
@@ -194,7 +162,7 @@ async function resetPassword() {
 
   const result = await api.resetPassword();
   if (result.success) {
-    showStatus(`Password reset. Default: ${DEFAULT_PASSWORD}`, "success");
+    showStatus("Password reset. Use the installation's initial password to sign in.", "success");
   } else {
     showStatus(`Failed to reset password: ${result.error}`, "error");
   }

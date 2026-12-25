@@ -98,8 +98,8 @@ describe("Antigravity Image Adapter & Generation", () => {
     const body = {
       prompt: "Combine these two styles",
       images: [
-        "data:image/png;base64,ref1base64data",
-        "data:image/jpeg;base64,ref2base64data",
+        "data:image/png;base64,iVBORw0KGgo=",
+        "data:image/jpeg;base64,/9j/4AAQSkZJRg==",
       ],
     };
 
@@ -115,8 +115,8 @@ describe("Antigravity Image Adapter & Generation", () => {
 
     // 2 reference images + 1 prompt text part
     expect(parts).toHaveLength(3);
-    expect(parts[0].inlineData).toEqual({ mimeType: "image/png", data: "ref1base64data" });
-    expect(parts[1].inlineData).toEqual({ mimeType: "image/jpeg", data: "ref2base64data" });
+    expect(parts[0].inlineData).toEqual({ mimeType: "image/png", data: "iVBORw0KGgo=" });
+    expect(parts[1].inlineData).toEqual({ mimeType: "image/jpeg", data: "/9j/4AAQSkZJRg==" });
     expect(parts[2].text).toContain("Use all 2 attached reference images in the result.");
 
     // Normalizer handles snake_case inline_data as well

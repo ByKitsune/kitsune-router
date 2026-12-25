@@ -1,12 +1,20 @@
 import { register } from "../index.js";
 import { FORMATS } from "../formats.js";
 import { adjustMaxTokens, requiresMaxCompletionTokens } from "../formats/maxTokens.js";
+import { visibleResponseContent } from "../formats/responsesApi.js";
 import { encodeDataUri } from "../concerns/image.js";
-import { ROLE, OPENAI_BLOCK, CLAUDE_BLOCK, TOOL_ERROR_PREFIX } from "../schema/index.js";
+import { ROLE, OPENAI_BLOCK, CLAUDE_BLOCK, RESPONSES_ITEM, TOOL_ERROR_PREFIX } from "../schema/index.js";
 import { collapseTextParts } from "../concerns/message.js";
 import { splitToolResultContent } from "../concerns/multimodal.js";
+import { cleanClaudeBlocks, claudeToolInput } from "../concerns/claudeContent.js";
+import { bridgeToolResult, claudeToolBatch } from "../concerns/toolCall.js";
+import { claudeToolChoice, normalizeClaudeToolSchema } from "../concerns/claudeToolSchema.js";
 import { getCapabilitiesForModel } from "../../providers/capabilities.js";
 import { PROVIDERS } from "../../providers/index.js";
+
+function unsupported(param, message) {
+  throw Object.assign(new Error(message), { code: "unsupported_parameter", param });
+}
 
 function stripAnthropicBillingHeader(text) {
   if (typeof text !== "string") return "";
@@ -16,6 +24,20 @@ function stripAnthropicBillingHeader(text) {
 function collapseClaudeTextParts(parts, preserveCacheControl) {
   return preserveCacheControl && parts.some(part => Object.hasOwn(part, "cache_control"))
     ? parts : collapseTextParts(parts);
+}
+
+function instructionContent(content, preserveCache) {
+  if (typeof content === "string") return stripAnthropicBillingHeader(content);
+  const parts = [];
+  for (const block of Array.isArray(content) ? content : [content]) {
+    if (block?.type !== CLAUDE_BLOCK.TEXT) continue;
+    const text = stripAnthropicBillingHeader(block.text);
+    if (!text) continue;
+    parts.push({ type: OPENAI_BLOCK.TEXT, text,
+      ...(preserveCache && Object.hasOwn(block, "cache_control") ? { cache_control: block.cache_control } : {}),
+    });
+  }
+  return collapseClaudeTextParts(parts, preserveCache);
 }
 
 // Convert Claude request to OpenAI format
@@ -66,65 +88,52 @@ export function claudeToOpenAIRequest(model, body, stream, _credentials = null, 
     result.user = body.metadata.user_id;
   }
 
-  // System message
   if (body.system) {
-    const systemContent = Array.isArray(body.system)
-      ? collapseClaudeTextParts(body.system.map(block => ({
-        type: OPENAI_BLOCK.TEXT, text: stripAnthropicBillingHeader(block.text || ""),
-        ...(preserveCacheControl && Object.hasOwn(block, "cache_control") ? { cache_control: block.cache_control } : {}),
-      })).filter(block => block.text), preserveCacheControl)
-      : stripAnthropicBillingHeader(body.system);
-    
-    if (systemContent.length) {
-      result.messages.push({
-        role: ROLE.SYSTEM,
-        content: systemContent
-      });
-    }
+    const content = instructionContent(body.system, preserveCacheControl);
+    if (content.length) result.messages.push({ role: ROLE.SYSTEM, content });
   }
 
-  // Convert messages
-  if (body.messages && Array.isArray(body.messages)) {
-    for (let i = 0; i < body.messages.length; i++) {
-      const msg = body.messages[i];
-      const converted = convertClaudeMessage(msg, preserveCacheControl);
-      if (converted) {
-        // Handle array of messages (multiple tool results)
-        if (Array.isArray(converted)) {
-          result.messages.push(...converted);
-        } else {
-          result.messages.push(converted);
-        }
-      }
+  // A parallel batch can be split across mixed result/prose messages and
+  // instruction updates. Chat requires adjacent replies before that context.
+  if (Array.isArray(body.messages)) {
+    const batch = claudeToolBatch();
+    const append = (msg, param) => {
+      let followups;
+      if (msg.role === ROLE.ASSISTANT) batch.start(msg, param);
+      else if (msg.role === ROLE.TOOL) followups = batch.reply(msg.tool_call_id, param);
+      else if (batch.defer(msg)) return;
+      result.messages.push(msg);
+      if (followups) for (const followup of followups) result.messages.push(followup);
+    };
+    for (const [index, msg] of body.messages.entries()) {
+      const converted = convertClaudeMessage(msg, preserveCacheControl, index);
+      const param = `messages.${index}`;
+      if (Array.isArray(converted)) for (const item of converted) append(item, param);
+      else if (converted) append(converted, param);
+      else if (msg.role === ROLE.ASSISTANT) batch.start(msg, param);
     }
+    batch.finish();
   }
 
-  // Fix missing tool responses - OpenAI requires every tool_call to have a response.
-  // Local variant: scans contiguous tool replies + inserts "[No response received]"
-  // (the source-aware repair also checks contiguous results in concerns/toolCall).
-  fixMissingToolResponsesOpenAI(result.messages);
-
-  // Tools
-  if (body.tools && Array.isArray(body.tools)) {
-    result.tools = body.tools.map(tool => ({
-      type: OPENAI_BLOCK.FUNCTION,
-      function: {
-        name: tool.name,
-        description: String(tool.description || ""),
-        parameters: tool.input_schema || { type: "object", properties: {} },
-        // Preserve the caller's schema-enforcement choice; omitted stays omitted
-        // (9router #4607).
-        ...(typeof tool.strict === "boolean" ? { strict: tool.strict } : {})
-      }
-    }));
+  if (Array.isArray(body.tools)) {
+    result.tools = body.tools.map((raw, index) => {
+      const tool = normalizeClaudeToolSchema(raw, index);
+      return {
+        type: OPENAI_BLOCK.FUNCTION,
+        function: {
+          name: tool.name, description: String(tool.description || ""),
+          parameters: tool.input_schema ?? { type: "object", properties: {} },
+          ...(typeof tool.strict === "boolean" ? { strict: tool.strict } : {}),
+        },
+      };
+    });
   }
 
-  // Tool choice & parallel tool calls
-  if (body.tool_choice) {
-    result.tool_choice = convertToolChoice(body.tool_choice);
-    if (typeof body.tool_choice.disable_parallel_tool_use === "boolean") {
-      result.parallel_tool_calls = !body.tool_choice.disable_parallel_tool_use;
-    }
+  if (body.tool_choice != null || body.parallel_tool_calls != null) {
+    const choice = claudeToolChoice(body.tool_choice, body.parallel_tool_calls, result);
+    result.tool_choice = choice.type === "tool" ? { type: OPENAI_BLOCK.FUNCTION, function: { name: choice.name } }
+      : choice.type === "any" ? "required" : choice.type;
+    if (choice.disable_parallel_tool_use !== undefined) result.parallel_tool_calls = !choice.disable_parallel_tool_use;
   }
 
   if (body.reasoning_effort !== undefined) {
@@ -145,69 +154,47 @@ export function claudeToOpenAIRequest(model, body, stream, _credentials = null, 
   return result;
 }
 
-// Fix missing tool responses - add empty responses for tool_calls without responses
-function fixMissingToolResponsesOpenAI(messages) {
-  for (let i = 0; i < messages.length; i++) {
-    const msg = messages[i];
-    if (msg.role === ROLE.ASSISTANT && msg.tool_calls && msg.tool_calls.length > 0) {
-      const toolCallIds = msg.tool_calls.map(tc => tc.id);
-      
-      // Collect all tool response IDs that IMMEDIATELY follow this assistant message
-      const respondedIds = new Set();
-      let insertPosition = i + 1;
-      for (let j = i + 1; j < messages.length; j++) {
-        const nextMsg = messages[j];
-        if (nextMsg.role === ROLE.TOOL && nextMsg.tool_call_id) {
-          respondedIds.add(nextMsg.tool_call_id);
-          insertPosition = j + 1;
-        } else {
-          break;
-        }
-      }
-      
-      // Find missing responses and insert them
-      const missingIds = toolCallIds.filter(id => !respondedIds.has(id));
-      
-      if (missingIds.length > 0) {
-        const missingResponses = missingIds.map(id => ({
-          role: ROLE.TOOL,
-          tool_call_id: id,
-          content: "[No response received]"
-        }));
-        messages.splice(insertPosition, 0, ...missingResponses);
-        i = insertPosition + missingResponses.length - 1;
-      }
+function toolReply(block, id, param) {
+  const { content, is_error: failed } = bridgeToolResult(block, param);
+  const { text, media } = splitToolResultContent(content);
+  const output = failed && !text.startsWith(TOOL_ERROR_PREFIX) ? `${TOOL_ERROR_PREFIX}${text}` : text;
+  return {
+    role: ROLE.TOOL, tool_call_id: id,
+    // Keep media on its own result until the destination lowers the batch.
+    content: media.length ? [{ type: OPENAI_BLOCK.TEXT, text: output }, ...media] : output,
+    ...(failed || block.is_error === false ? { is_error: failed } : {}),
+  };
+}
+
+function assistantMessage(parts, calls, reasoning, preserveCache) {
+  const message = { role: ROLE.ASSISTANT };
+  if (parts.length) message.content = collapseClaudeTextParts(parts, preserveCache);
+  else if (!calls.length) message.content = "";
+  if (calls.length) message.tool_calls = calls;
+  if (reasoning.length) message.reasoning_content = reasoning.join("");
+  return message;
+}
+
+function convertClaudeMessage(msg, preserveCacheControl, messageIndex) {
+  const role = msg?.role;
+  const path = `messages.${messageIndex}`;
+  if (msg?.tool_calls?.length) {
+    unsupported(`${path}.tool_calls`, "Use assistant tool_use content blocks in Messages history, or send tool_calls to Chat Completions.");
+  }
+  if (role === ROLE.SYSTEM || role === ROLE.DEVELOPER) {
+    if (msg.clear_at != null && msg.clear_at !== "never") {
+      unsupported(`${path}.clear_at`, "This route cannot preserve turn-scoped system instructions. Use native Messages.");
     }
+    const content = instructionContent(msg.content, preserveCacheControl);
+    return content.length ? { role, content } : null;
   }
-}
-
-// Wrap mid-conversation system text so it ends as a user turn (avoids Anthropic prefill 400).
-// Uses <instructions> tags that Claude models treat as authoritative directives.
-function systemReminderText(content) {
-  const parts = Array.isArray(content)
-    ? content.filter(c => c?.type === CLAUDE_BLOCK.TEXT).map(c => c.text || "")
-    : [typeof content === "string" ? content : ""];
-  const text = parts.filter(Boolean).join("\n");
-  if (!text.trim()) return "";
-  return `<instructions>\n${text}\n</instructions>`;
-}
-
-// Convert single Claude message - returns single message or array of messages
-function convertClaudeMessage(msg, preserveCacheControl = false) {
-  // Some clients send content as a single block object; normalize to the
-  // one-element array every branch below (the system-reminder fold included)
-  // expects. Must run BEFORE the role branch: systemReminderText only reads
-  // arrays and strings, so a bare-object system turn was dropped outright.
+  if (role === ROLE.TOOL) return toolReply(msg, msg.tool_call_id, path);
+  if (role !== ROLE.USER && role !== ROLE.ASSISTANT) {
+    unsupported(`${path}.role`, "Supply a supported conversation role.");
+  }
   if (msg.content && typeof msg.content === "object" && !Array.isArray(msg.content)) {
-    msg.content = [msg.content];
+    msg = { ...msg, content: [msg.content] };
   }
-  // Mid-conversation system message -> user (per Anthropic placement rules)
-  if (msg.role === ROLE.SYSTEM) {
-    const text = systemReminderText(msg.content);
-    return text ? { role: ROLE.USER, content: text } : null;
-  }
-
-  const role = msg.role === ROLE.USER || msg.role === ROLE.TOOL ? ROLE.USER : ROLE.ASSISTANT;
   
   // Simple string content
   if (typeof msg.content === "string") {
@@ -216,12 +203,15 @@ function convertClaudeMessage(msg, preserveCacheControl = false) {
 
   // Array content
   if (Array.isArray(msg.content)) {
-    const parts = [];
-    const toolCalls = [];
-    const toolResults = [];
-    const reasoningChunks = [];
+    let parts = [];
+    let toolCalls = [];
+    let toolResults = [];
+    let reasoningChunks = [];
+    let serverCalls;
+    let history;
 
-    for (const block of msg.content) {
+    const param = `messages.${messageIndex}.content`;
+    for (const [index, block] of cleanClaudeBlocks(msg.content, param).entries()) {
       switch (block.type) {
         case CLAUDE_BLOCK.TEXT:
           parts.push({ type: OPENAI_BLOCK.TEXT, text: block.text,
@@ -260,39 +250,61 @@ function convertClaudeMessage(msg, preserveCacheControl = false) {
 
         case CLAUDE_BLOCK.TOOL_USE:
         case CLAUDE_BLOCK.SERVER_TOOL_USE:
+          if (role !== ROLE.ASSISTANT) unsupported(`${param}.${index}`, "Only an assistant can supply a tool call.");
+          if (typeof block.id !== "string" || !block.id.trim() || typeof block.name !== "string" || !block.name.trim()) {
+            unsupported(`${param}.${index}`, "A Claude tool call requires an identifier and name.");
+          }
+          if (block.type === CLAUDE_BLOCK.SERVER_TOOL_USE) (serverCalls ??= new Set()).add(block.id);
           toolCalls.push({
             id: block.id,
             type: OPENAI_BLOCK.FUNCTION,
             function: {
               name: block.name,
-              arguments: JSON.stringify(block.input || {})
+              arguments: JSON.stringify(claudeToolInput(block.input, `${param}.${index}.input`))
             }
           });
           break;
 
-        case CLAUDE_BLOCK.TOOL_RESULT:
         case CLAUDE_BLOCK.WEB_SEARCH_TOOL_RESULT:
-          const { text: resultContent, media: toolImages } = splitToolResultContent(block.content);
-          const resultText = block.is_error === true && !resultContent.startsWith(TOOL_ERROR_PREFIX) ? `${TOOL_ERROR_PREFIX}${resultContent}` : resultContent;
-          
-          toolResults.push({
-            role: ROLE.TOOL,
-            tool_call_id: block.tool_use_id,
-            // Keep media with its result until final wire lowering. Hoisting it
-            // here interrupts parallel replies and fabricates missing results.
-            content: toolImages.length ? [{ type: OPENAI_BLOCK.TEXT, text: resultText }, ...toolImages] : resultText,
-            ...(typeof block.is_error === "boolean" ? { is_error: block.is_error } : {}),
-          });
+        case CLAUDE_BLOCK.TOOL_SEARCH_TOOL_RESULT: {
+          if (!serverCalls?.delete(block.tool_use_id)) unsupported(`${param}.${index}`, "A server tool result requires its original server call.");
+          const content = visibleResponseContent(block.content);
+          toolResults.push(toolReply(content === block.content ? block : { ...block, content }, block.tool_use_id, `${param}.${index}`));
+          // A complete server-side step can be followed by another call or
+          // an assistant summary in the very same Messages content list.
+          if (!serverCalls.size && toolCalls.length === toolResults.length) {
+            (history ??= []).push(assistantMessage(parts, toolCalls, reasoningChunks, preserveCacheControl));
+            for (const result of toolResults) history.push(result);
+            parts = [];
+            toolCalls = [];
+            toolResults = [];
+            reasoningChunks = [];
+          }
+          break;
+        }
+
+        case CLAUDE_BLOCK.TOOL_RESULT:
+          if (role !== ROLE.USER) unsupported(`${param}.${index}`, "Only a user can supply a client tool result.");
+          toolResults.push(toolReply(block, block.tool_use_id, `${param}.${index}`));
           break;
 
         case CLAUDE_BLOCK.THINKING:
-          if (block.thinking && typeof block.thinking === "string") {
+          if (role === ROLE.ASSISTANT && block.thinking && typeof block.thinking === "string") {
             reasoningChunks.push(block.thinking);
           }
           break;
 
         case CLAUDE_BLOCK.REDACTED_THINKING:
-          // Redacted thinking is encrypted reasoning; omit without injecting placeholder notice into visible text
+        case RESPONSES_ITEM.ENCRYPTED_CONTENT:
+        case RESPONSES_ITEM.REASONING:
+        case RESPONSES_ITEM.REASONING_TEXT:
+          // Opaque continuity is not visible assistant or tool text.
+          break;
+
+        case RESPONSES_ITEM.REFUSAL:
+          if (role === ROLE.ASSISTANT && typeof block.refusal === "string" && block.refusal) {
+            parts.push({ type: OPENAI_BLOCK.TEXT, text: block.refusal });
+          }
           break;
 
         default:
@@ -311,66 +323,24 @@ function convertClaudeMessage(msg, preserveCacheControl = false) {
           break;
       }
     }
-    const reasoningContent = reasoningChunks.join("");
-
-    // If has tool results, return array of tool messages
-    if (toolResults.length > 0) {
-      if (parts.length > 0) {
-        return [...toolResults, { role: ROLE.USER, content: collapseClaudeTextParts(parts, preserveCacheControl) }];
-      }
-      return toolResults;
+    if (serverCalls?.size) unsupported(param, "This route requires each server call's original assistant-side result.");
+    if (role === ROLE.ASSISTANT) {
+      if (!parts.length && !toolCalls.length && !reasoningChunks.length && msg.content.length) return history ?? null;
+      const message = assistantMessage(parts, toolCalls, reasoningChunks, preserveCacheControl);
+      if (!history && !toolResults.length) return message;
+      (history ??= []).push(message);
+      for (const result of toolResults) history.push(result);
+      return history;
     }
-
-    // If has tool calls, return assistant message with tool_calls
-    if (toolCalls.length > 0) {
-      const result = { role: ROLE.ASSISTANT };
-      if (parts.length > 0) {
-        result.content = collapseClaudeTextParts(parts, preserveCacheControl);
-      }
-      result.tool_calls = toolCalls;
-      if (reasoningContent) {
-        result.reasoning_content = reasoningContent;
-      }
-      return result;
+    if (parts.length || !msg.content.length) {
+      const followup = { role, content: parts.length ? collapseClaudeTextParts(parts, preserveCacheControl) : "" };
+      if (!toolResults.length) return followup;
+      toolResults.push(followup);
     }
-
-    // Return content
-    if (parts.length > 0) {
-      const result = {
-        role,
-        content: collapseClaudeTextParts(parts, preserveCacheControl)
-      };
-      if (reasoningContent && role === ROLE.ASSISTANT) {
-        result.reasoning_content = reasoningContent;
-      }
-      return result;
-    }
-    
-    // Empty content array or thinking-only assistant message
-    if (msg.content.length === 0 || (reasoningContent && role === ROLE.ASSISTANT)) {
-      const result = { role, content: "" };
-      if (reasoningContent && role === ROLE.ASSISTANT) {
-        result.reasoning_content = reasoningContent;
-      }
-      return result;
-    }
+    return toolResults;
   }
 
   return null;
-}
-
-// Convert tool choice
-function convertToolChoice(choice) {
-  if (!choice) return "auto";
-  if (typeof choice === "string") return choice;
-  
-  switch (choice.type) {
-    case "auto": return "auto";
-    case "any": return "required";
-    case "none": return "none";
-    case "tool": return { type: OPENAI_BLOCK.FUNCTION, function: { name: choice.name } };
-    default: return "auto";
-  }
 }
 
 // Register

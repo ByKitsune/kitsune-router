@@ -109,6 +109,74 @@ beforeEach(() => {
   fixture.dispatch.mockImplementation(async ({ body }) => ({ success: true, response: Response.json(body) }));
 });
 
+describe("request diagnostics across admission and dispatch", () => {
+  it("reports a chat crash with the server ID, not the caller ID, exception text or body", async () => {
+    const sink = vi.spyOn(console, "error").mockImplementation(() => {});
+    fixture.dispatch.mockRejectedValueOnce(new TypeError("provider-canary\\nprompt-canary"));
+    try {
+      const response = await handleChat(request(JSON.stringify({ model: "codex/test", input: "prompt-canary" }), undefined,
+        { headers: { "x-request-id": "caller-canary" } }));
+      expect(response.status).toBe(500);
+      const id = response.headers.get("x-request-id");
+      expect(id).toBeTruthy();
+      const payload = await response.json();
+      expect(payload.error.request_id).toBe(id);
+      const log = sink.mock.calls.flat().join(" ");
+      expect(log).toContain(`[request_id=${id}]`);
+      expect(log).toContain("TypeError");
+      expect(log + JSON.stringify(payload)).not.toContain("canary");
+    } finally { sink.mockRestore(); }
+  });
+
+  it("preserves the same diagnostic contract when Responses fails before admission", async () => {
+    const translator = await import("open-sse/translator/index.js");
+    const init = vi.spyOn(translator, "initTranslators").mockRejectedValueOnce(new Error("private-init-canary"));
+    const sink = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { POST } = await import("@/app/api/v1/responses/route.js");
+      const response = await POST(request("{}"));
+      const { error } = await response.json();
+      expect(response.status).toBe(500);
+      expect(response.headers.get("x-request-id")).toBe(error.request_id);
+      const message = sink.mock.calls.flat().join(" ");
+      expect(message).toContain(`[request_id=${error.request_id}]`);
+      expect(message + JSON.stringify(error)).not.toContain("private-init-canary");
+    } finally { init.mockRestore(); sink.mockRestore(); }
+  });
+
+  it("isolates concurrent logical requests across awaits and nested fallback", async () => {
+    const { requestLogContext } = await import("open-sse/utils/requestLogContext.js");
+    const gate = Promise.withResolvers();
+    const inside = Promise.withResolvers();
+    const observed = [];
+    fixture.combos.mockImplementation(async name => name === "main" ? ["pool", "codex/backup"] : name === "pool" ? ["codex/first"] : null);
+    fixture.modelInfo.mockImplementation(async name => name === "pool" ? { provider: null } : { provider: "codex", model: name.split("/").at(-1) });
+    fixture.dispatch.mockImplementation(async ({ modelInfo }) => {
+      if (modelInfo.model === "first") { inside.resolve(); await gate.promise; }
+      observed.push({ model: modelInfo.model, ...requestLogContext.getStore() });
+      return modelInfo.model === "first"
+        ? { localRoutingFailure: true, success: false, status: 404, response: Response.json({ error: { message: "missing" } }, { status: 404 }) }
+        : { success: true, response: Response.json({ answer: "ok" }) };
+    });
+    const send = model => handleChat(request(JSON.stringify({ model, input: "test" }), undefined, { headers: { "x-request-id": "not-trusted" } }));
+    const nested = send("main");
+    await inside.promise;
+    const direct = await send("codex/direct");
+    gate.resolve();
+    const answer = await nested;
+    const id = answer.headers.get("x-request-id");
+    const other = direct.headers.get("x-request-id");
+    expect(id).not.toBe("not-trusted");
+    expect(other).not.toBe(id);
+    expect(observed).toEqual([
+      expect.objectContaining({ requestId: other, attempt: 1, model: "direct" }),
+      { requestId: id, attempt: 1, comboPath: ["main", "pool"], model: "first" },
+      { requestId: id, attempt: 2, comboPath: ["main"], model: "backup" },
+    ]);
+    expect(requestLogContext.getStore()).toBeUndefined();
+  });
+});
+
 describe("shared chat fusion signal handoff", () => {
   it.each([false, true])("scopes each panel to its timeout while preserving caller metadata (late combo=%s)", async late => {
     const models = ["codex/panel-a", "codex/panel-b", "codex/straggler"];

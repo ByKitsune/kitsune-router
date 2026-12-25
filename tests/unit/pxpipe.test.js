@@ -52,7 +52,7 @@ describe("compressWithPxpipe gates", () => {
     const { body, summary } = await compressWithPxpipe(claudeBody(), {
       enabled: true, format: "claude", minChars: 1000, transform: appliedTransform(compressed),
     });
-    expect(body).toEqual(compressed);
+    expect(body).toEqual({ ...compressed, max_tokens: 100 });
     expect(summary.applied).toBe(true);
     expect(summary.imageCount).toBe(2);
     expect(summary.tokensBeforeEst).toBeGreaterThan(summary.tokensAfterEst);
@@ -76,7 +76,7 @@ describe("compressWithPxpipe gates", () => {
     });
     expect(body).toBeNull();
     expect(summary.reason).toBe("transform_error");
-    expect(summary.detail).toBe("boom");
+    expect(summary).not.toHaveProperty("detail");
   });
 
   it("fails open on timeout", async () => {
@@ -86,6 +86,54 @@ describe("compressWithPxpipe gates", () => {
     });
     expect(body).toBeNull();
     expect(summary.reason).toBe("timeout");
+  });
+
+  it("stops waiting on cancellation and never accepts a late transform", async () => {
+    const controller = new AbortController();
+    const source = claudeBody();
+    const transform = vi.fn(() => new Promise(() => {}));
+    const pending = compressWithPxpipe(source, {
+      enabled: true, format: "claude", signal: controller.signal, transform,
+    });
+    controller.abort(new Error("request cancelled"));
+    await expect(pending).resolves.toMatchObject({ body: null, summary: { reason: "cancelled" } });
+    await expect(compressWithPxpipe(source, {
+      enabled: true, format: "claude", signal: controller.signal, transform,
+    })).resolves.toMatchObject({ body: null, summary: { reason: "cancelled" } });
+    expect(transform).toHaveBeenCalledOnce();
+    expect(source).toEqual(claudeBody());
+  });
+
+  it("rejects an applied transform that drops tool errors or the Claude identity prefix", async () => {
+    const source = { ...claudeBody(), system: "You are Claude Code, Anthropic's official CLI for Claude." };
+    source.messages.push({ role: "user", content: [{ type: "tool_result", tool_use_id: "one", is_error: true, content: "trace" }] });
+    for (const field of ["system", "messages"]) {
+      const changed = structuredClone(source);
+      if (field === "system") changed.system = "replace identity";
+      else changed.messages[1].content[0].content = "omitted";
+      const result = await compressWithPxpipe(source, {
+        enabled: true, format: "claude", transform: appliedTransform(changed),
+      });
+      expect(result).toMatchObject({ body: null, summary: { reason: "invalid_history", applied: false } });
+    }
+  });
+
+  it("allows additional rendered images but requires existing nested tool media to survive in order", async () => {
+    const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "original" } };
+    const source = { ...claudeBody(), messages: [{ role: "user", content: [
+      { type: "tool_result", tool_use_id: "read", content: [image, { type: "text", text: bigText }] },
+    ] }] };
+    const render = async preserve => {
+      const changed = structuredClone(source);
+      changed.messages[0].content[0].content = [
+        ...(preserve ? [image] : []), { type: "image", source: { ...image.source, data: "generated" } },
+      ];
+      return compressWithPxpipe(source, { enabled: true, format: "claude", transform: appliedTransform(changed) });
+    };
+    await expect(render(false)).resolves.toMatchObject({ body: null, summary: { reason: "invalid_history" } });
+    const { body } = await render(true);
+    expect(body.messages[0].content[0].content.map(block => block.source.data)).toEqual(["original", "generated"]);
+    expect(source.messages[0].content[0].content[1].text).toBe(bigText);
   });
 
   it("does not log skipped requests as savings", () => {

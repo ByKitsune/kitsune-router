@@ -1,4 +1,5 @@
-export const fmt = (n) => new Intl.NumberFormat().format(n || 0);
+const exactNumbers = new Intl.NumberFormat();
+export const fmt = (n) => exactNumbers.format(n || 0);
 
 // Compact form (en-US: K/M/B/T) for wide token counts so values never overflow
 // narrow cards/tables; pair with title={fmt(n)} or a tooltip for the exact value.

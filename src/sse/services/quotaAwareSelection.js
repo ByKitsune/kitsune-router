@@ -140,16 +140,23 @@ function fractionFromQuota(quota) {
 export function normalizeQuotasToSnapshot(providerId, usage, model = null, now = null) {
   const quotas = usage?.quotas || {};
   const { entries, sessionKey } = applicableQuotas(providerId, quotas, model);
-  const [primaryKey, primary] = (quotas[sessionKey] ? [sessionKey, quotas[sessionKey]] : entries[0]) || [null, null];
-  const remainingFraction = fractionFromQuota(primary);
+  // GLM's interval is dynamic (e.g. "Session (5h)") and may follow the
+  // weekly row. A reset window no longer proves either exhaustion or surplus.
+  const sessionBlocking = SESSION_WINDOW_BLOCKING_PROVIDERS.has(providerId);
+  let primaryKey = null;
+  let primary = null;
   let blockingExhausted = false;
   let blockingResetAt = null;
   for (const [name, quota] of entries) {
-    const blocking = SESSION_WINDOW_BLOCKING_PROVIDERS.has(providerId) || isBlockingQuotaName(name, sessionKey);
-    if (!blocking || !isQuotaExhausted(quota)) continue;
-    const resetAt = quota?.resetAt || null;
+    if (!quota) continue;
+    const resetAt = quota.resetAt || null;
     const resetMs = Date.parse(resetAt);
     if (now !== null && Number.isFinite(resetMs) && resetMs <= now) continue;
+    if (!primary || name === sessionKey || (sessionBlocking && /^session \(\d+h\)$/i.test(name))) {
+      primaryKey = name;
+      primary = quota;
+    }
+    if ((!sessionBlocking && !isBlockingQuotaName(name, sessionKey)) || !isQuotaExhausted(quota)) continue;
     blockingExhausted = true;
     // All exhausted windows must reset before this account is selectable.
     if (!Number.isFinite(resetMs)) continue;
@@ -157,6 +164,7 @@ export function normalizeQuotasToSnapshot(providerId, usage, model = null, now =
       blockingResetAt = resetAt;
     }
   }
+  const remainingFraction = fractionFromQuota(primary);
   return {
     remainingFraction,
     remaining: toFiniteNumber(primary?.remaining),
@@ -218,6 +226,11 @@ export function createQuotaSnapshotCache({
   function set(connectionId, snap) {
     syncGeneration();
     values.set(connectionId, snap);
+    // Recovery can publish a newer observation while an older overlapping
+    // advisory read is still settling. Neither its success nor its failure
+    // owns this value any more.
+    const active = inflight.get(connectionId);
+    if (active) active.superseded = true;
   }
 
   function getInFlight(connectionId) {
@@ -247,11 +260,13 @@ export function createQuotaSnapshotCache({
         // The fetcher closes over credentials that an import may have replaced.
         // Discard it instead of publishing or retrying with those credentials.
         if (version !== syncGeneration()) return null;
+        if (pending.superseded) return ttlMs === 0 ? null : get(connectionId);
         const stored = { ...snap, fetchedAt: snap.fetchedAt ?? now(), stale: false };
         values.set(connectionId, stored);
         return stored;
       } catch (err) {
         if (version !== syncGeneration()) return null;
+        if (pending.superseded) return ttlMs === 0 ? null : get(connectionId);
         // A zero-TTL value is only a witness for overlapping selectors.
         // A failed recheck invalidates that witness, even after a clock rewind.
         if (ttlMs === 0) values.delete(connectionId);

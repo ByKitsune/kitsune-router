@@ -8,6 +8,10 @@ const state = globalThis[Symbol.for("kitsunerouter.accountLoad.v1")] ??= {
   generation: null, active: new Map(), recent: new Map(), sequence: 0,
 };
 
+// SQLite timestamps have millisecond resolution. The immediate predecessor
+// breaks ties without inventing a future lastUsedAt or storing request IDs.
+state.rotation ??= new Map();
+
 function currentState() {
   const generation = getDbImportGeneration();
   if (state.generation !== generation) {
@@ -16,6 +20,7 @@ function currentState() {
     // decrement a new connection that reused its ID after an import.
     state.active = new Map();
     state.recent.clear();
+    state.rotation.clear();
     state.sequence = 0;
   }
   return state;
@@ -46,6 +51,39 @@ export function leastBusyAccounts(provider, candidates, rotateTies) {
     available.push(account);
   }
   return available;
+}
+
+// The selector lock covers candidate ordering and the subsequent DB write.
+// On equal times use the cyclic successor; sorting by timestamp alone can
+// repeatedly select the first row during a fast burst with a fixed clock.
+export function chooseRoundRobin(provider, candidates, stickyLimit) {
+  const { rotation } = currentState();
+  const last = rotation.get(provider);
+  const cursor = last ? candidates.findIndex(row => row.id === last.id && row.lastUsedAt === last.at) : -1;
+  let recent;
+  let oldest;
+  let oldestTime = Infinity;
+  let newestTime = -Infinity;
+  for (let i = 1; i <= candidates.length; i++) {
+    const index = (cursor + i) % candidates.length;
+    const row = candidates[index];
+    const time = row.lastUsedAt ? Date.parse(row.lastUsedAt) : NaN;
+    const used = Number.isFinite(time) ? time : -Infinity;
+    if (used < oldestTime || (used === -Infinity && (row.priority ?? Infinity) < (oldest.priority ?? Infinity))) {
+      oldest = row;
+      oldestTime = used;
+    }
+    if (used > newestTime || (index === cursor && used === newestTime)) {
+      recent = row;
+      newestTime = used;
+    }
+  }
+  const sticky = recent && (recent.consecutiveUseCount || 0) < stickyLimit;
+  const connection = sticky ? recent : oldest;
+  const lastUsedAt = new Date().toISOString();
+  const consecutiveUseCount = sticky ? (connection.consecutiveUseCount || 0) + 1 : 1;
+  setBounded(rotation, provider, { id: connection.id, at: lastUsedAt }, CACHE_LIMITS.providerMutexes);
+  return { connection, lastUsedAt, consecutiveUseCount };
 }
 
 function reserve(provider, id, signal, rotateTies) {

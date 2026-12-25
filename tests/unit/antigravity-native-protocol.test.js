@@ -93,10 +93,13 @@ describe("native Antigravity thought replay", () => {
     ]);
   });
 
-  it("rejects malformed signatures at their original position before dropping empty parts", async () => {
+  it.each(["thought_signature", "thoughtSignature"])("rejects malformed %s at its original position before dropping empty parts", async field => {
     await expect(wire([{ role: "model", parts: [
-      { text: "" }, { thought: true, thought_signature: "not*base64" },
-    ] }])).rejects.toMatchObject({ code: "invalid_thought_signature", param: "contents[0].parts[1].thoughtSignature" });
+      { text: "" }, { thought: true, [field]: "not*base64" },
+    ] }])).rejects.toMatchObject({
+      code: "invalid_thought_signature", param: `request.contents[0].parts[1].${field}`,
+      message: expect.not.stringContaining("not*base64"),
+    });
   });
 
   it.each(["gemini-3.8-flash-high", "gpt-oss-120b-medium", "gemini-3.1-flash-image"])(
@@ -124,13 +127,19 @@ describe("Antigravity protocol and capability alignment", () => {
     ];
     const upstream = new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""));
     const stream = createSSEStream({ provider: "antigravity", targetFormat: FORMATS.ANTIGRAVITY,
-      sourceFormat: FORMATS.OPENAI, onStreamComplete: complete });
+      sourceFormat: FORMATS.OPENAI, body: { stream_options: { include_usage: true } }, onStreamComplete: complete });
     const wire = await new Response(upstream.body.pipeThrough(stream)).text();
-    expect(wire).toContain("upstream_account_policy_denied");
-    expect(wire).not.toMatch(/private-fixture|unexpected data after denial/);
+    const frames = wire.split("\n").filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6)));
+    const usage = { prompt_tokens: 3, completion_tokens: 0, total_tokens: 3 };
+    expect(frames).toMatchObject([{ error: { code: "upstream_account_policy_denied", type: "permission_error" }, usage }]);
+    expect(wire).not.toMatch(/TOS_VIOLATION|providerAccessFailure|policyReason|noReplay|private-fixture|unexpected data after denial/);
     expect(complete).toHaveBeenCalledOnce();
-    expect(complete.mock.calls[0][1]).toMatchObject({ prompt_tokens: 3, completion_tokens: 0 });
-    expect(complete.mock.calls[0][3]).toMatchObject({ failed: true, status: 403, errorCode: "upstream_account_policy_denied" });
+    const [, tokens, , outcome] = complete.mock.calls[0];
+    expect(tokens).toMatchObject(usage);
+    expect(outcome).toMatchObject({
+      failed: true, status: 403, errorCode: "upstream_account_policy_denied", providerAccessFailure: "TOS_VIOLATION",
+    });
+    expect(outcome.requestScoped).not.toBe(true);
   });
 
   it.each([{}, { promptTokenCount: 0, candidatesTokenCount: 0, totalTokenCount: 0 }])(

@@ -1,4 +1,5 @@
-// Generic fallback: collapse consecutive duplicate lines + blank-line dedupe + hard line cap
+// Generic output may be a log, a stack trace or source code. Never discard
+// unique lines just because a captured tool result exceeds the summary cap.
 import { DEDUP_LINE_MAX } from "../constants.js";
 
 export function dedupLog(input) {
@@ -16,9 +17,9 @@ export function dedupLog(input) {
 
   for (const line of lines) {
     if (line.trim() === "") {
+      flushRun();
       if (blankStreak < 1) out.push(line);
       blankStreak += 1;
-      flushRun();
       prev = null;
       runCount = 0;
       continue;
@@ -32,10 +33,7 @@ export function dedupLog(input) {
     out.push(line);
     prev = line;
     runCount = 1;
-    if (out.length >= DEDUP_LINE_MAX) {
-      out.push(`... (truncated at ${DEDUP_LINE_MAX} lines)`);
-      return out.join("\n");
-    }
+    if (out.length > DEDUP_LINE_MAX) return input;
   }
   flushRun();
   return out.join("\n");

@@ -2,11 +2,13 @@ import { ROLE, CLAUDE_BLOCK, OPENAI_BLOCK, RESPONSES_ITEM } from "../schema/inde
 import { normalizeMediaPart, isExplicitToolMediaPart, isGoogleInlineTextPart } from "./multimodal.js";
 import { FORMATS } from "../formats.js";
 import { parseDataUri } from "./image.js";
+import { isGpt63AstraModel } from "../../config/models.js";
+import { stripThinkingSuffix } from "./thinkingUnified.js";
 
 // Only protocol content containers are traversed. Tool arguments, JSON results,
 // annotations and strings are data, even when they look like media blocks.
 export function visitRequestMedia(body, visit) {
-  const parts = (content, path, struct = false, toolResult = false) => {
+  const parts = (content, path, struct = false, toolResult = false, message = null) => {
     if (!Array.isArray(content)) {
       if (content && typeof content === "object") parts([content], path, struct, toolResult);
       return;
@@ -14,7 +16,7 @@ export function visitRequestMedia(body, visit) {
     for (const [index, part] of content.entries()) {
       if (!part || typeof part !== "object" || (struct && !isExplicitToolMediaPart(part))) continue;
       const location = `${path}.${index}`;
-      visit(part, location, toolResult);
+      visit(part, location, toolResult, message);
       if (part.type === CLAUDE_BLOCK.TOOL_RESULT) parts(part.content, `${location}.content`, false, true);
       if (part.type === RESPONSES_ITEM.FUNCTION_CALL_OUTPUT || part.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL_OUTPUT) {
         parts(part.output, `${location}.output`, false, true);
@@ -32,7 +34,7 @@ export function visitRequestMedia(body, visit) {
   for (const key of ["messages", "input"]) {
     if (!Array.isArray(body?.[key])) continue;
     for (const [index, message] of body[key].entries()) {
-      parts(message?.content, `${key}.${index}.content`, false, message?.role === ROLE.TOOL);
+      parts(message?.content, `${key}.${index}.content`, false, message?.role === ROLE.TOOL, message);
       if (message?.type === RESPONSES_ITEM.FUNCTION_CALL_OUTPUT || message?.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL_OUTPUT) {
         parts(message.output, `${key}.${index}.output`, false, true);
       }
@@ -81,18 +83,40 @@ export function rejectClaudeAudio(body) {
   });
 }
 
-export function rejectUnsupportedTranslationMedia(body, sourceFormat, targetFormat) {
-  if (sourceFormat === targetFormat && targetFormat !== FORMATS.OPENAI) return;
+export function isCodexAudioRoute(provider, model) {
+  return (provider === "codex" || provider === "cx") && isGpt63AstraModel(stripThinkingSuffix(model));
+}
+
+// Only this Chat shape has an evidenced Codex mapping. In particular a URL,
+// file ID or malformed payload must not be silently replaced by another field.
+export function isInlineChatWav(part) {
+  const audio = part?.input_audio;
+  return part?.type === OPENAI_BLOCK.INPUT_AUDIO && audio?.format === "wav"
+    && typeof audio.data === "string" && audio.data.length % 4 === 0
+    && Object.keys(part).every(key => key === "type" || key === "input_audio")
+    && Object.keys(audio).every(key => key === "data" || key === "format")
+    && /^[A-Za-z0-9+/]+={0,2}$/.test(audio.data);
+}
+
+export function rejectUnsupportedTranslationMedia(body, sourceFormat, targetFormat, provider, model, capabilities) {
   const google = [FORMATS.GEMINI, FORMATS.GEMINI_CLI, FORMATS.VERTEX, FORMATS.ANTIGRAVITY];
   const responses = [FORMATS.OPENAI_RESPONSES, FORMATS.OPENAI_RESPONSE, FORMATS.CODEX];
-  visitRequestMedia(body, (part, path, toolResult) => {
+  const codex = (provider === "codex" || provider === "cx") && responses.includes(targetFormat);
+  const nativeCodex = codex && responses.includes(sourceFormat);
+  if (!nativeCodex && sourceFormat === targetFormat && targetFormat !== FORMATS.OPENAI) return;
+  visitRequestMedia(body, (part, path, toolResult, message) => {
     if (!toolResult && sourceFormat !== FORMATS.VERTEX && google.includes(sourceFormat) && isGoogleInlineTextPart(part)) return;
     const native = part.inlineData || part.inline_data || part.fileData || part.file_data;
     const mime = native?.mimeType || native?.mime_type;
     let unsupported = typeof mime === "string" && !mime.toLowerCase().startsWith("image/") && google.includes(sourceFormat);
     const audio = [OPENAI_BLOCK.INPUT_AUDIO, OPENAI_BLOCK.AUDIO_URL].includes(part.type);
     const video = [OPENAI_BLOCK.INPUT_VIDEO, OPENAI_BLOCK.VIDEO_URL].includes(part.type);
-    if ((audio || video) && (targetFormat === FORMATS.CLAUDE || responses.includes(targetFormat))) unsupported = true;
+    if (nativeCodex && !video && !(audio && capabilities?.audioInput === false)) return;
+    if ((audio || video) && (targetFormat === FORMATS.CLAUDE || responses.includes(targetFormat))) {
+      unsupported = !(codex && sourceFormat === FORMATS.OPENAI && !Object.hasOwn(body, "input")
+        && message?.role === ROLE.USER && capabilities?.audioInput !== false
+        && isCodexAudioRoute(provider, model) && isInlineChatWav(part));
+    }
     if ((audio || video) && toolResult) unsupported = true;
     if ((google.includes(targetFormat) || targetFormat === FORMATS.CLAUDE) && (part.file?.file_id || (part.type === RESPONSES_ITEM.INPUT_FILE && part.file_id))) unsupported = true;
     if (targetFormat === FORMATS.CLAUDE && [OPENAI_BLOCK.FILE, RESPONSES_ITEM.INPUT_FILE].includes(part.type)) {

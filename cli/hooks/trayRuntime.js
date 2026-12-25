@@ -6,7 +6,7 @@
 // We use the maintained `systray2` fork. The original `systray@1.0.5` package
 // bundles a 2017 x86_64 Go binary whose Mach-O headers are rejected by modern
 // dyld (macOS 14+), so the tray silently fails to register on Apple Silicon.
-const { spawnSync } = require("child_process");
+const { spawn } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 const { getRuntimeDir, getRuntimeNodeModules, retainRuntimeDependency, runRuntimeInstall, summarizeNpmError } = require("./sqliteRuntime");
@@ -59,24 +59,33 @@ function chmodSystrayBin({ silent = false } = {}) {
   }
 }
 
-function ensureRuntimeDir() {
-  const dir = getRuntimeDir();
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-  const pkgPath = path.join(dir, "package.json");
-  if (!fs.existsSync(pkgPath)) {
-    fs.writeFileSync(pkgPath, JSON.stringify({
-      name: "kitsune-router-runtime",
-      version: "1.0.0",
-      private: true
-    }, null, 2));
-  }
-  return dir;
+// Postinstall remains synchronous. During a launch, a missing optional tray
+// must not block signal delivery or prevent the gateway from serving.
+function installDuringLaunch(runtime, signal) {
+  return new Promise(resolve => {
+    const installer = spawn(runtime.command, ["--no-env-file", "install", "--production", "--ignore-scripts"], {
+      cwd: getRuntimeDir(), stdio: "ignore", windowsHide: true,
+    });
+    const cancel = () => installer.kill("SIGKILL");
+    const timer = setTimeout(cancel, 120000);
+    const done = code => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", cancel);
+      installer.off("error", failed);
+      installer.off("exit", done);
+      resolve(code === 0 && !signal.aborted);
+    };
+    const failed = () => done(1);
+    installer.once("error", failed);
+    installer.once("exit", done);
+    signal.addEventListener("abort", cancel, { once: true });
+  });
 }
 
-function installTrayDependencies(pkgs, { silent = false } = {}) {
-  const cwd = ensureRuntimeDir();
+function installTrayDependencies({ silent }) {
+  const cwd = getRuntimeDir();
   if (!silent) console.log("⏳ Installing system tray (first run)...");
-  const res = runRuntimeInstall({ cwd, pkgs, extraArgs: ["--save-optional", "--save-exact"], timeout: 120000 });
+  const res = runRuntimeInstall({ cwd, timeout: 120000 });
   if (!res.ok && !silent) {
     const reason = summarizeNpmError(res.stderr);
     console.warn("⚠️  System tray install failed — tray disabled");
@@ -89,7 +98,11 @@ function installTrayDependencies(pkgs, { silent = false } = {}) {
 
 // Public: ensure systray2 is installed on macOS/Linux only.
 // Windows skips entirely (uses PowerShell tray).
-function ensureTrayRuntime({ silent = false } = {}) {
+function ensureTrayRuntime({ silent = false, signal, runtime } = {}) {
+  if (signal?.aborted || !["win32", "darwin", "linux"].includes(process.platform) ||
+      (signal && process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY)) {
+    return { systray: false, skipped: true };
+  }
   // Always evict the legacy `systray` package — its binary is broken on
   // modern macOS and an AV false-positive on Windows.
   cleanupLegacySystray({ silent });
@@ -103,11 +116,14 @@ function ensureTrayRuntime({ silent = false } = {}) {
     if (!silent) console.log("✅ System tray ready");
     return { systray: true };
   }
-  const ok = installTrayDependencies([`${SYSTRAY_PKG}@${SYSTRAY_VERSION}`], { silent });
-  if (ok) chmodSystrayBin({ silent });
-  const systray = ok && hasSystray();
-  if (ok && !systray && !silent) console.warn("⚠️  System tray unavailable — tray disabled");
-  return { systray };
+  const complete = ok => {
+    const systray = ok && hasSystray();
+    if (systray) chmodSystrayBin({ silent });
+    if (ok && !systray && !silent) console.warn("⚠️  System tray unavailable — tray disabled");
+    return { systray };
+  };
+  if (signal) return installDuringLaunch(runtime, signal).then(complete);
+  return complete(installTrayDependencies({ silent }));
 }
 
 module.exports = { ensureTrayRuntime };

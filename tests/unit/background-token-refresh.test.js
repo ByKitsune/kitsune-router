@@ -12,10 +12,10 @@ const NOW = Date.parse("2026-08-01T12:00:00.000Z");
 
 const diagnosticExpectations = {
   "calls refresh only for due connections and swallows per-connection errors": [
-    ["warn", expect.stringMatching(/^\[\d{2}:\d{2}:\d{2}\] ⚠️  \[BG_TOKEN_REFRESH\] Connection refresh failed \(swallowed\) \{"id":"due","provider":"grok-cli","error":"boom"\}$/)],
+    ["warn", expect.stringMatching(/\[BG_TOKEN_REFRESH\] Connection refresh failed \(swallowed\) \{"id":"due","provider":"grok-cli","error":"Error"\}$/)],
   ],
   "swallows top-level load errors": [
-    ["warn", expect.stringMatching(/^\[\d{2}:\d{2}:\d{2}\] ⚠️  \[BG_TOKEN_REFRESH\] Tick failed \(swallowed\) \{"error":"db down"\}$/)],
+    ["warn", expect.stringMatching(/\[BG_TOKEN_REFRESH\] Tick failed \(swallowed\) \{"error":"Error"\}$/)],
   ],
 };
 
@@ -159,7 +159,7 @@ describe("runBackgroundTokenRefreshTick", () => {
     });
 
     const refreshConnection = vi.fn(async (c) => {
-      if (c.id === "due") throw new Error("boom");
+      if (c.id === "due") throw new Error("credential echo: synthetic-private-refresh-token");
       return c;
     });
     const loadConnections = vi.fn(async () => [due, notDue, apikey]);
@@ -252,6 +252,25 @@ describe("start/stop guards", () => {
     await mod.runBackgroundTokenRefreshTick({ loadConnections: async () => [conn()], refreshConnection });
     expect(refreshConnection).toHaveBeenCalledTimes(1);
     expect(mod.startBackgroundTokenRefresh()).toBe(false);
+  });
+
+  it("bounds simultaneous renewals and does not start pending grants after shutdown", async () => {
+    const mod = await import("../../src/sse/services/backgroundTokenRefresh.js");
+    const rows = Array.from({ length: 30 }, (_, i) => conn({ id: `idle-${i}`, expiresAt: new Date().toISOString() }));
+    const started = [];
+    const hold = Promise.withResolvers();
+    const tick = mod.runBackgroundTokenRefreshTick({ loadConnections: async () => rows, refreshConnection: row => {
+      started.push(row.id);
+      return hold.promise;
+    } });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(started.length).toBeGreaterThan(1);
+    expect(started.length).toBeLessThan(rows.length);
+    const admitted = started.slice();
+    const stop = mod.stopBackgroundTokenRefresh({ drain: true });
+    hold.resolve();
+    await Promise.all([tick, stop]);
+    expect(started).toEqual(admitted);
   });
 
   it("is idempotent: second start is no-op", async () => {

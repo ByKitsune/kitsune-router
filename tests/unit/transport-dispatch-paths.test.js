@@ -276,7 +276,7 @@ describe("selected account policy reaches owned executor exceptions", () => {
         res.end(JSON.stringify({ models: catalogCount === 1 ? [] : [{ id: "grok-fixture", provider: "xai" }] }));
       } else if (++completionCount === 1) {
         res.writeHead(401);
-        res.write("expired-body-never-ends");
+        res.end(JSON.stringify({ error: { message: "Expired token" } }));
       } else res.end(`${JSON.stringify({ event: { choices: [{ index: 0, delta: { content: "zed-relay" }, finish_reason: "stop" }] } })}\n[DONE]\n`);
     });
     vi.stubEnv("HTTPS_PROXY", "http://127.0.0.1:9");
@@ -307,6 +307,104 @@ describe("selected account policy reaches owned executor exceptions", () => {
     ctrl.abort(reason);
     await failure;
     expect(selected.requests).toHaveLength(1);
+  });
+
+  it.each(["disconnect", "headers timeout"])("does not replay a written POST on an ambiguous %s", async mode => {
+    const paths = [];
+    const target = await serve(async (req, res) => {
+      for await (const _chunk of req) { /* accept the request before failing */ }
+      paths.push(req.url);
+      if (paths.length > 1) res.end("replayed");
+      else if (mode === "disconnect") req.socket.destroy();
+    });
+    const executor = new BaseExecutor("fixture", {
+      baseUrls: [`${target.url}/generation`, `${target.url}/fallback`], timeoutMs: 150,
+      retry: { 502: { attempts: 1, delayMs: 0 } },
+    });
+    await expect(executor.execute(args())).rejects.toMatchObject({ code: "UPSTREAM_DELIVERY_UNCONFIRMED" });
+    expect(paths).toEqual(["/generation"]);
+    await until(() => transport.getUpstreamPoolStats().active === 0);
+  });
+
+  it("retains a direct executor caller's account policy across a retry and never borrows a changed relay", async () => {
+    const direct = await serve((_req, res) => res.end("direct leak"));
+    const replacement = await relay((_request, res) => res.end("wrong account"));
+    const credentials = { apiKey: "fixture", providerSpecificData: {} };
+    const selected = await relay((_request, res) => {
+      credentials.providerSpecificData.vercelRelayUrl = replacement.url;
+      if (selected.requests.length === 1) res.writeHead(503).end("temporarily unavailable");
+      else res.end("right account");
+    });
+    credentials.providerSpecificData = { vercelRelayUrl: selected.url, strictProxy: true };
+    const executor = new BaseExecutor("fixture", { baseUrl: `${direct.url}/chat`, retry: { 503: { attempts: 1, delayMs: 0 } } });
+    const result = await executor.execute({ ...args(), credentials });
+    expect(await result.response.text()).toBe("right account");
+    expect(selected.requests).toHaveLength(2);
+    expect(replacement.requests).toEqual([]);
+    await expect(executor.execute({ ...args(), credentials: { providerSpecificData: { strictProxy: true } } }))
+      .rejects.toThrow("strictProxy=true");
+  });
+
+  it("keeps caller identity and proxy credentials out of compatible origin headers", async () => {
+    const { DefaultExecutor } = await import("../../open-sse/executors/default.js");
+    const seen = [];
+    const target = await serve((req, res) => { seen.push(req.headers); res.end("ok"); });
+    const executor = new DefaultExecutor("openai-compatible-chat-transport-fixture");
+    const result = await executor.execute({ ...args(), credentials: {
+      apiKey: "upstream-fixture", providerSpecificData: { baseUrl: `${target.url}/v1` },
+      rawHeaders: { "User-Agent": "untrusted-caller", "Proxy-Authorization": "private-fixture", Authorization: "client-key" },
+    } });
+    expect(await result.response.text()).toBe("ok");
+    expect(seen).toHaveLength(1);
+    expect(seen[0].authorization).toBe("Bearer upstream-fixture");
+    expect(seen[0]["user-agent"]).not.toContain("untrusted-caller");
+    expect(seen[0]["proxy-authorization"]).toBeUndefined();
+  });
+
+  it("a stalled active stream releases its real connection and does not re-enter transport", async () => {
+    const { createStreamController, pipeWithDisconnect } = await import("../../open-sse/utils/streamHandler.js");
+    const held = [];
+    const fixture = await serve((_req, res) => {
+      held.push(res);
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write("data: first\n\n");
+    });
+    const executor = new BaseExecutor("fixture", { baseUrls: [fixture.url, `${fixture.url}/alternate`] });
+    const errors = [];
+    const controller = createStreamController({ onError: error => errors.push(error), log: { errorLine: vi.fn() } });
+    const { response } = await executor.execute({ ...args(), body: { stream: true }, stream: true, signal: controller.signal });
+    const stream = pipeWithDisconnect(response, new TransformStream(), controller, null, 75, 1000, 0);
+    expect(await new Response(stream).text()).toBe("data: first\n\n");
+    expect(errors).toHaveLength(1);
+    expect(errors[0].message).toContain("stream stall timeout");
+    expect(held).toHaveLength(1);
+    await until(() => held[0].destroyed && transport.getUpstreamPoolStats().active === 0);
+  });
+
+  it("does not retry local queue rejection as a provider 502", async () => {
+    let held;
+    const visits = [];
+    const target = await serve((req, res) => {
+      visits.push(req.url);
+      if (req.url === "/held") { held = res; res.write("held"); } else res.end("next");
+    });
+    const settings = transport.getUpstreamPoolStats().settings;
+    transport.configureUpstreamPools({ connectionsPerOrigin: 1, maxQueuedPerOrigin: 1 });
+    try {
+      const first = await transport.proxyAwareFetch(`${target.url}/held`);
+      const queued = transport.proxyAwareFetch(`${target.url}/next`);
+      await until(() => transport.getUpstreamPoolStats().queued === 1);
+      const before = transport.getUpstreamPoolStats().rejected;
+      const executor = new BaseExecutor("fixture", {
+        baseUrls: [`${target.url}/over`, `${target.url}/replayed`], retry: { 502: { attempts: 1, delayMs: 0 } },
+      });
+      await expect(executor.execute(args())).rejects.toMatchObject({ code: "UPSTREAM_QUEUE_LIMIT" });
+      expect(transport.getUpstreamPoolStats().rejected - before).toBe(1);
+      held.end();
+      await first.text();
+      expect(await (await queued).text()).toBe("next");
+      expect(visits).toEqual(["/held", "/next"]);
+    } finally { transport.configureUpstreamPools(settings); }
   });
 
   it("cancels a rejected BaseExecutor body before retry or fallback so a one-connection pool cannot wedge", async () => {

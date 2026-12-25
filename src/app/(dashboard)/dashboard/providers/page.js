@@ -2,7 +2,14 @@
 
 import withRuntimeI18nPage from "@/i18n/withRuntimeI18nPage";
 
-import { useState, useEffect } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { translate } from "@/i18n/runtime";
+import { setRowsActive } from "@/shared/hooks/useVisibleSelection.js";
+import { getConnectionHoldStatus, getStatusVariant } from "@/shared/utils/connectionStatus";
+import { isConnectionPaused } from "@/shared/utils/quotaCaps.js";
+import { UPSTREAM_ACCOUNT_POLICY_DENIED } from "open-sse/config/errorConfig.js";
+import { cooldownDeadline } from "./[id]/CooldownTimer";
+import { CONNECTIONS_PER_PAGE } from "./useConnectionMove";
 import { ProviderPageHeader, ProviderLoadingState } from "./components/ProviderWorkspace";
 import PropTypes from "prop-types";
 import {
@@ -10,14 +17,15 @@ import {
   Badge,
   Button,
   Toggle,
+  Modal,
 } from "@/shared/components";
 import ProviderIcon from "@/shared/components/ProviderIcon";
 import { getProviderIconSrc } from "@/shared/utils/providerIcon";
-import { OAUTH_PROVIDERS, APIKEY_PROVIDERS } from "@/shared/constants/config";
 import {
+  OAUTH_PROVIDERS,
+  APIKEY_PROVIDERS,
   FREE_PROVIDERS,
   FREE_TIER_PROVIDERS,
-  WEB_COOKIE_PROVIDERS,
   OPENAI_COMPATIBLE_PREFIX,
   ANTHROPIC_COMPATIBLE_PREFIX,
 } from "@/shared/constants/providers";
@@ -25,34 +33,24 @@ import Link from "next/link";
 import { getErrorCode, getRelativeTime } from "@/shared/utils";
 import { useNotificationStore } from "@/store/notificationStore";
 import { useHeaderSearchStore } from "@/store/headerSearchStore";
-import ModelAvailabilityBadge from "./components/ModelAvailabilityBadge";
 import AddCompatibleModal from "./components/AddCompatibleModal";
 import OfficialProvider from "./components/OfficialProvider";
 import { STATUS_FILTER_OPTIONS, matchesStatusFilter, orderProviderCards } from "./utils";
 
-function getStatusDisplay(connected, error, errorCode) {
-  const parts = [];
-  if (connected > 0) {
-    parts.push(
-      <Badge key="connected" variant="success" size="sm" dot>
-        {connected} Connected
-      </Badge>,
-    );
-  }
-  if (error > 0) {
-    const errText = errorCode
-      ? `${error} Error (${errorCode})`
-      : `${error} Error`;
-    parts.push(
-      <Badge key="error" variant="error" size="sm" dot>
-        {errText}
-      </Badge>,
-    );
-  }
-  if (parts.length === 0) {
-    return <span className="text-text-muted">No connections</span>;
-  }
-  return parts;
+function getStatusDisplay(stats) {
+  if (!stats.total) return <span className="text-text-muted">No connections</span>;
+  const { connected, error, errorCode, restricted, reauth, paused, unknown, disabled } = stats;
+  return (
+    <>
+      {connected > 0 && <Badge variant="success" size="sm" dot>{connected} Connected</Badge>}
+      {error > 0 && <Badge variant="error" size="sm" dot>{errorCode ? `${error} Error (${errorCode})` : `${error} Error`}</Badge>}
+      {restricted > 0 && <Badge variant="error" size="sm" dot>{translate("{count} restricted", { count: restricted })}</Badge>}
+      {reauth > 0 && <Badge variant="error" size="sm" dot>{translate("Sign-in required: {count}", { count: reauth })}</Badge>}
+      {paused > 0 && <Badge variant="warning" size="sm">{translate("{count} paused", { count: paused })}</Badge>}
+      {unknown > 0 && <Badge variant="default" size="sm">{translate("{count} unverified", { count: unknown })}</Badge>}
+      {disabled > 0 && <Badge variant="default" size="sm">{disabled === stats.total ? "Disabled" : translate("{count} disabled", { count: disabled })}</Badge>}
+    </>
+  );
 }
 
 function getConnectionErrorTag(connection) {
@@ -99,6 +97,68 @@ function getConnectionErrorTag(connection) {
 
 const APIKEY_INITIAL_VISIBLE = 20;
 
+const llmEntries = providers => Object.entries(providers).filter(([, info]) =>
+  !info.hidden && (!info.serviceKinds || info.serviceKinds.includes("llm")));
+const apiKeyEntries = llmEntries(APIKEY_PROVIDERS);
+const catalogGroups = [
+  { id: "oauth", section: "oauth-providers", label: "OAuth", title: "OAuth Providers", testLabel: "Test all OAuth connections", entries: Object.entries(OAUTH_PROVIDERS) },
+  { id: "free", section: "free-providers", label: "Free Tier Providers", testLabel: "Test all Free provider connections", entries: [...Object.entries(FREE_PROVIDERS), ...llmEntries(FREE_TIER_PROVIDERS)] },
+  { id: "apikey", section: "api-key-providers", label: "API Key Providers", testLabel: "Test all API Key connections", entries: apiKeyEntries },
+];
+
+const EMPTY_STATS = { total: 0, connected: 0, error: 0, restricted: 0, reauth: 0, unknown: 0, paused: 0, disabled: 0, canEnable: false, enabled: 0 };
+
+// Registry categories identify providers, not credential types. A legacy
+// api_key, cookie or dual-auth account appears on the same card as in detail.
+function librarySnapshot(connections, now) {
+  const stats = new Map();
+  let nextExpiry = Infinity;
+  for (const row of connections) {
+    let group = stats.get(row.provider);
+    if (!group) {
+      group = { ...EMPTY_STATS, allDisabled: true };
+      stats.set(row.provider, group);
+    }
+    group.total++;
+    const hold = getConnectionHoldStatus(row);
+    if (row.isActive !== false) group.allDisabled = false;
+    else if (!hold) group.canEnable = true;
+    if (hold === "needs_reauth") group.reauth++;
+    else if (hold) group.restricted++;
+    else if (row.isActive === false) group.disabled++;
+    else if (isConnectionPaused(row, now)) {
+      group.paused++;
+      nextExpiry = Math.min(nextExpiry, Date.parse(row.pausedUntil));
+    } else {
+      group.enabled++;
+      let status = row.testStatus;
+      if (status === "unavailable") {
+        const deadline = cooldownDeadline(row, now);
+        if (deadline === 0) status = "active";
+        else if (deadline) nextExpiry = Math.min(nextExpiry, deadline);
+      }
+      const variant = getStatusVariant(true, status);
+      if (variant === "success") group.connected++;
+      else if (variant === "error") {
+        group.error++;
+        const errorAt = Date.parse(row.lastErrorAt) || 0;
+        if (group.error === 1 || errorAt > group.errorAt) {
+          group.errorAt = errorAt;
+          group.errorCode = getConnectionErrorTag(row);
+          group.errorTime = errorAt ? getRelativeTime(row.lastErrorAt) : null;
+        }
+      } else group.unknown++;
+    }
+  }
+  return { stats, nextExpiry };
+}
+
+function resultStatus(row) {
+  if (row.skipped) return "skipped";
+  if (row.inconclusive) return "inconclusive";
+  return row.valid === true ? "passed" : "failed";
+}
+
 function ProvidersPage() {
   const [connections, setConnections] = useState([]);
   const [providerNodes, setProviderNodes] = useState([]);
@@ -111,7 +171,23 @@ function ProvidersPage() {
   const [testResults, setTestResults] = useState(null);
   const [statusFilter, setStatusFilter] = useState("all");
   const [category, setCategory] = useState("all");
-  const notify = useNotificationStore();
+  const [pendingProvider, setPendingProvider] = useState(null);
+  const [connectionsFailed, setConnectionsFailed] = useState(false);
+  const [nodesFailed, setNodesFailed] = useState(false);
+  const [updateError, setUpdateError] = useState("");
+  const [now, setNow] = useState(() => Date.now());
+  const session = useRef(null);
+  const statusRef = useRef(null);
+  const restoreFocus = useRef(null);
+  const busy = !!testingMode || !!pendingProvider;
+  useEffect(() => {
+    if (busy || testResults || !restoreFocus.current) return;
+    const trigger = restoreFocus.current;
+    restoreFocus.current = null;
+    if (document.activeElement === document.body) {
+      (trigger.isConnected && !trigger.disabled ? trigger : statusRef.current)?.focus();
+    }
+  }, [busy, testResults]);
   const searchQuery = useHeaderSearchStore((s) => s.query);
   const registerSearch = useHeaderSearchStore((s) => s.register);
   const unregisterSearch = useHeaderSearchStore((s) => s.unregister);
@@ -121,232 +197,141 @@ function ProvidersPage() {
     return () => unregisterSearch();
   }, [registerSearch, unregisterSearch]);
 
-  const matchSearch = (name) => {
-    if (!searchQuery.trim()) return true;
-    if (!name) return false;
-    return name.toLowerCase().includes(searchQuery.trim().toLowerCase());
-  };
-
-  useEffect(() => {
-    const fetchData = async () => {
-      try {
-        const [connectionsRes, nodesRes] = await Promise.all([
-          fetch("/api/providers"),
-          fetch("/api/provider-nodes"),
-        ]);
-        const connectionsData = await connectionsRes.json();
-        const nodesData = await nodesRes.json();
-        if (connectionsRes.ok)
-          setConnections(connectionsData.connections || []);
-        if (nodesRes.ok) setProviderNodes(nodesData.nodes || []);
-      } catch (error) {
-        console.log("Error fetching data:", error);
-      } finally {
-        setLoading(false);
-      }
-    };
-    fetchData();
+  const readConnections = useCallback((signal, denials) => {
+    return fetch("/api/providers", { cache: "no-store", signal })
+      .then(response => response.ok ? response.json() : null)
+      .then(data => {
+        if (signal.aborted) return;
+        if (!Array.isArray(data?.connections)) {
+          setConnectionsFailed(true);
+          return;
+        }
+        // A read-only probe may report a confirmed policy denial without writing
+        // health. Only project it onto the same observed account, never a new key.
+        const rows = denials?.size ? data.connections.map(row => {
+          const observed = denials.get(row.id);
+          return observed && observed.provider === row.provider && observed.updatedAt === row.updatedAt
+            ? { ...row, testStatus: "restricted" } : row;
+        }) : data.connections;
+        setNow(Date.now());
+        setConnections(rows);
+        setConnectionsFailed(false);
+      })
+      .catch(() => { if (!signal.aborted) setConnectionsFailed(true); });
   }, []);
 
-  // Group once per render. Filtering, ordering and rendering must all see
-  // the same health snapshot, including providers with two login methods.
-  const byProvider = new Map();
-  for (const connection of connections) {
-    if (!byProvider.has(connection.provider)) byProvider.set(connection.provider, []);
-    byProvider.get(connection.provider).push(connection);
-  }
-  const statsByProvider = new Map();
-  const [now, setNow] = useState(() => Date.now());
+  const refresh = useCallback(signal => {
+    const nodes = fetch("/api/provider-nodes", { cache: "no-store", signal })
+      .then(response => response.ok ? response.json() : null)
+      .then(data => {
+        if (signal.aborted) return;
+        if (Array.isArray(data?.nodes)) setProviderNodes(data.nodes);
+        setNodesFailed(!Array.isArray(data?.nodes));
+      })
+      .catch(() => { if (!signal.aborted) setNodesFailed(true); });
+    return Promise.all([readConnections(signal), nodes]).then(() => {
+      if (!signal.aborted) setLoading(false);
+    });
+  }, [readConnections]);
+
   useEffect(() => {
-    // Refresh the ranking when a model lock expires, without polling.
-    let nextExpiry = Infinity;
-    for (const connection of connections) {
-      if (connection.testStatus !== "unavailable") continue;
-      for (const [key, value] of Object.entries(connection)) {
-        if (!key.startsWith("modelLock_") || !value) continue;
-        const expiry = new Date(value).getTime();
-        if (expiry > now && expiry < nextExpiry) nextExpiry = expiry;
-      }
-    }
+    const controller = new AbortController();
+    session.current = controller;
+    refresh(controller.signal);
+    return () => controller.abort();
+  }, [refresh]);
+
+  const { stats, nextExpiry } = useMemo(() => librarySnapshot(connections, now), [connections, now]);
+  useEffect(() => {
     if (!Number.isFinite(nextExpiry)) return;
     const delay = Math.min(2147483647, Math.max(1, nextExpiry - Date.now()));
     const timer = setTimeout(() => setNow(Date.now()), delay);
     return () => clearTimeout(timer);
-  }, [connections, now]);
+  }, [nextExpiry, now]);
 
-  const getProviderStats = (providerId, authType) => {
-    const authTypes = Array.isArray(authType) ? authType : [authType];
-    const scope = JSON.stringify([providerId, authTypes]);
-    if (statsByProvider.has(scope)) return statsByProvider.get(scope);
-    const providerConnections = (byProvider.get(providerId) || []).filter(
-      (c) => authTypes.includes(c.authType),
-    );
+  const handleToggleProvider = useCallback(async (providerId, isActive) => {
+    const targets = connections.filter(row => row.provider === providerId &&
+      (isActive ? row.isActive === false && !getConnectionHoldStatus(row) : row.isActive !== false));
+    if (!targets.length) return;
+    const { signal } = session.current;
+    restoreFocus.current = document.activeElement;
+    setPendingProvider(providerId);
+    setUpdateError("");
+    const { updated, failed } = await setRowsActive("providers", targets, isActive, signal);
+    if (signal.aborted) return;
+    if (updated.size) setConnections(prev => prev.map(row => updated.has(row.id) ? { ...row, isActive } : row));
+    if (failed.size) setUpdateError(translate("Connections updated: {updated}. Failed: {failed}.", { updated: updated.size, failed: failed.size }));
+    setPendingProvider(null);
+  }, [connections]);
 
-    const getEffectiveStatus = (conn) => {
-      const isCooldown = Object.entries(conn).some(
-        ([k, v]) =>
-          k.startsWith("modelLock_") && v && new Date(v).getTime() > now,
-      );
-      return conn.testStatus === "unavailable" && !isCooldown
-        ? "active"
-        : conn.testStatus;
-    };
-
-    const connected = providerConnections.filter((c) => {
-      const status = getEffectiveStatus(c);
-      return c.isActive !== false && (status === "active" || status === "success");
-    }).length;
-
-    const errorConns = providerConnections.filter((c) => {
-      const status = getEffectiveStatus(c);
-      return (
-        status === "error" || status === "expired" || status === "unavailable"
-      );
-    });
-
-    const error = errorConns.length;
-    const total = providerConnections.length;
-    const allDisabled =
-      total > 0 && providerConnections.every((c) => c.isActive === false);
-
-    const latestError = errorConns.sort(
-      (a, b) => new Date(b.lastErrorAt || 0) - new Date(a.lastErrorAt || 0),
-    )[0];
-    const errorCode = latestError ? getConnectionErrorTag(latestError) : null;
-    const errorTime = latestError?.lastErrorAt
-      ? getRelativeTime(latestError.lastErrorAt)
-      : null;
-
-    const stats = { connected, error, total, errorCode, errorTime, allDisabled };
-    statsByProvider.set(scope, stats);
-    return stats;
-  };
-
-  const matchStatus = (stats, isNoAuth) =>
-    matchesStatusFilter(statusFilter, stats, isNoAuth);
-
-  // Toggle all connections for a provider on/off. authType may be a single
-  // string or an array (kiro counts oauth + api_key/apikey together).
-  const handleToggleProvider = async (providerId, authType, newActive) => {
-    const authTypes = Array.isArray(authType) ? authType : [authType];
-    const matches = (c) =>
-      c.provider === providerId && authTypes.includes(c.authType);
-    const providerConns = connections.filter(matches);
-    setConnections((prev) =>
-      prev.map((c) => (matches(c) ? { ...c, isActive: newActive } : c)),
-    );
-    await Promise.allSettled(
-      providerConns.map((c) =>
-        fetch(`/api/providers/${c.id}`, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ isActive: newActive }),
-        }),
-      ),
-    );
-  };
-
-  const handleBatchTest = async (mode, providerId = null) => {
-    if (testingMode) return;
-    setTestingMode(mode === "provider" ? providerId : mode);
-    setTestResults(null);
+  const handleBatchTest = async mode => {
+    if (busy || connectionsFailed) return;
+    const { signal } = session.current;
+    restoreFocus.current = document.activeElement;
+    setTestingMode(mode);
+    setUpdateError("");
     try {
       const res = await fetch("/api/providers/test-batch", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode, providerId }),
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode }), signal,
       });
-      const data = await res.json();
-      setTestResults(data);
-      if (data.summary) {
-        const { passed, failed, total } = data.summary;
-        if (failed === 0) notify.success(`All ${total} tests passed`);
-        else notify.warning(`${passed}/${total} passed, ${failed} failed`);
+      const data = res.ok ? await res.json() : null;
+      if (signal.aborted) return;
+      if (!Array.isArray(data?.results)) throw new Error();
+      const summary = { passed: 0, failed: 0, skipped: 0, inconclusive: 0 };
+      const denied = new Set();
+      for (const result of data.results) {
+        summary[resultStatus(result)]++;
+        if (result.code === UPSTREAM_ACCOUNT_POLICY_DENIED) denied.add(result.connectionId);
       }
-    } catch (error) {
-      setTestResults({ error: "Test request failed" });
-      notify.error("Provider test failed");
+      const denials = new Map();
+      if (denied.size) for (const row of connections) {
+        if (denied.has(row.id)) denials.set(row.id, row);
+      }
+      setTestResults({ results: data.results, mode, summary });
+      await readConnections(signal, denials);
+    } catch {
+      if (!signal.aborted) {
+        setTestResults({ error: "Test request failed" });
+        useNotificationStore.getState().error("Provider test failed");
+      }
     } finally {
-      setTestingMode(null);
+      if (!signal.aborted) setTestingMode(null);
     }
   };
-
-  const compatibleProviders = providerNodes
-    .filter((node) => node.type === "openai-compatible")
-    .map((node) => ({
-      id: node.id,
-      name: node.name || "OpenAI Compatible",
-      color: "#10A37F",
-      textIcon: "OC",
-      apiType: node.apiType,
-    }))
-    .filter(
-      (p) => matchSearch(p.name) && matchStatus(getProviderStats(p.id, "apikey")),
-    );
-
-  const anthropicCompatibleProviders = providerNodes
-    .filter((node) => node.type === "anthropic-compatible")
-    .map((node) => ({
-      id: node.id,
-      name: node.name || "Anthropic Compatible",
-      color: "#D97757",
-      textIcon: "AC",
-    }))
-    .filter(
-      (p) => matchSearch(p.name) && matchStatus(getProviderStats(p.id, "apikey")),
-    );
-
-  // Dual-auth providers (oauth + apikey) store API keys as authType "apikey"
-  // (and sometimes "api_key"). Card stats must count both so totals match detail.
-  // kiro has no authModes in registry but accepts both (headless uses "api_key").
-  const dualAuthTypes = (info, key) => {
-    if (key === "kiro") return ["oauth", "apikey", "api_key"];
-    const modes = info?.authModes;
-    // Free-tier and API-key providers default to supporting apikey even when the
-    // registry entry omits authModes (e.g. cloudflare-ai, byteplus, ollama,
-    // vertex) — otherwise their apikey connections are invisible on the grid card.
-    if (!Array.isArray(modes)) {
-      return key in FREE_TIER_PROVIDERS || key in APIKEY_PROVIDERS
-        ? ["oauth", "apikey", "api_key"]
-        : "oauth";
-    }
-    if (!modes.includes("apikey")) return "oauth";
-    return ["oauth", "apikey", "api_key"];
-  };
-
-  const cardStats = (key, info) => getProviderStats(key, dualAuthTypes(info, key));
-  const matchingEntries = (providers, llmOnly = false) => Object.entries(providers).filter(
-    ([key, info]) => !info.hidden && matchSearch(info.name) &&
-      (!llmOnly || (info.serviceKinds ?? ["llm"]).includes("llm")) &&
-      matchStatus(cardStats(key, info), info.noAuth),
-  );
-  const oauthEntries = orderProviderCards(matchingEntries(OAUTH_PROVIDERS), cardStats);
-  const freeEntries = matchingEntries(FREE_PROVIDERS);
-  const freeTierEntries = matchingEntries(FREE_TIER_PROVIDERS, true);
-  const sortedFreeEntries = orderProviderCards([...freeEntries, ...freeTierEntries], cardStats);
-  const apikeyEntries = orderProviderCards(matchingEntries(APIKEY_PROVIDERS, true), cardStats);
-  const sortedCompatible = orderProviderCards(
-    [...compatibleProviders, ...anthropicCompatibleProviders].map(info => [info.id, info]),
-    key => getProviderStats(key, "apikey"),
-  ).map(([, info]) => info);
-  const isApikeySearching = !!searchQuery.trim() || statusFilter !== "all";
-  const visibleApikeyEntries =
-    isApikeySearching || showAllApikey
-      ? apikeyEntries
-      : apikeyEntries.slice(0, APIKEY_INITIAL_VISIBLE);
-  const hiddenApikeyCount = apikeyEntries.length - APIKEY_INITIAL_VISIBLE;
 
   if (loading) return <ProviderLoadingState />;
 
+  const search = searchQuery.trim().toLowerCase();
+  const cardStats = key => stats.get(key) || EMPTY_STATS;
+  const match = ([key, info]) => {
+    if (info.hidden || (search && ![info.name, key, info.alias].some(text => text?.toLowerCase().includes(search)))) return false;
+    if (connectionsFailed) return true;
+    const health = cardStats(key);
+    if (statusFilter === "paused") return health.paused > 0;
+    if (statusFilter === "restricted") return health.restricted > 0 || health.reauth > 0;
+    if (statusFilter === "active" && !info.noAuth && !health.enabled) return false;
+    return matchesStatusFilter(statusFilter, health, info.noAuth);
+  };
+  const custom = [];
+  for (const node of providerNodes) {
+    if (node.type === "openai-compatible") {
+      custom.push([node.id, { id: node.id, name: node.name || "OpenAI Compatible", color: "#10A37F", textIcon: "OC", apiType: node.apiType }]);
+    } else if (node.type === "anthropic-compatible") {
+      custom.push([node.id, { id: node.id, name: node.name || "Anthropic Compatible", color: "#D97757", textIcon: "AC" }]);
+    }
+  }
+  const groups = [
+    { id: "custom", section: "custom-providers", label: "Custom endpoints", entries: custom },
+    ...catalogGroups,
+  ].map(group => ({ ...group, entries: group.entries.filter(match) }));
+  const total = groups.reduce((count, group) => count + group.entries.length, 0);
   const categories = [
-    { id: "all", label: "All", count: oauthEntries.length + freeEntries.length + freeTierEntries.length + apikeyEntries.length + compatibleProviders.length + anthropicCompatibleProviders.length },
-    { id: "oauth", label: "OAuth", count: oauthEntries.length },
-    { id: "free", label: "Free Tier Providers", count: freeEntries.length + freeTierEntries.length },
-    { id: "apikey", label: "API Key Providers", count: apikeyEntries.length },
-    { id: "custom", label: "Custom endpoints", count: compatibleProviders.length + anthropicCompatibleProviders.length },
+    { id: "all", label: "All", count: total },
+    ...groups.map(({ id, label, entries }) => ({ id, label, count: entries.length })),
   ];
   const hasAnyResult = categories.find(item => item.id === category)?.count > 0;
-  const showCategory = id => category === "all" || category === id;
+  const filtering = !!search || statusFilter !== "all";
 
   return (
     <div className="provider-workspace provider-library-workspace">
@@ -356,9 +341,9 @@ function ProvidersPage() {
         title="Providers"
         description="Connect the providers you choose. Keep accounts, compatible endpoints, and connection controls together in one place."
         metrics={[
-          { label: "Saved connections", value: connections.length },
-          { label: "Custom endpoints", value: providerNodes.length },
-          { label: "API key providers", value: Object.keys(APIKEY_PROVIDERS).length },
+          { label: "Saved connections", value: connectionsFailed ? "—" : connections.length },
+          { label: "Custom endpoints", value: nodesFailed ? "—" : providerNodes.length },
+          { label: "API key providers", value: apiKeyEntries.length },
         ]}
         actions={<>
           <Button size="sm" icon="add" onClick={() => setShowAddCompatibleModal(true)}>Add OpenAI Compatible</Button>
@@ -366,223 +351,72 @@ function ProvidersPage() {
         </>}
       />
       <OfficialProvider />
+      {(connectionsFailed || nodesFailed) && (
+        <div role="alert" className="flex flex-wrap items-center gap-3 text-sm text-red-600 dark:text-red-400">
+          {connectionsFailed && <span>Could not load saved connections.</span>}
+          {nodesFailed && <span>Could not load custom endpoints.</span>}
+          <Button size="sm" variant="secondary" disabled={busy} onClick={() => { setLoading(true); refresh(session.current.signal); }}>Retry</Button>
+        </div>
+      )}
+      {updateError && <p role="alert" className="text-sm text-red-600 dark:text-red-400">{updateError}</p>}
       <div className="provider-toolbar">
         <div className="provider-categories" role="group" aria-label="Provider library">
           {categories.map(item => <button key={item.id} type="button" aria-pressed={category === item.id} onClick={() => setCategory(item.id)}>
             {item.label}<span>{item.count}</span>
           </button>)}
         </div>
-        <select value={statusFilter} onChange={event => setStatusFilter(event.target.value)} aria-label="Filter providers by connection status">
+        <select ref={statusRef} value={connectionsFailed ? "all" : statusFilter} disabled={connectionsFailed} onChange={event => setStatusFilter(event.target.value)} aria-label="Filter providers by connection status">
           {STATUS_FILTER_OPTIONS.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
+          <option value="paused">Paused</option>
+          <option value="restricted">Restricted or needs sign-in</option>
         </select>
       </div>
 
-      {!hasAnyResult && category !== "custom" && (
+      {!hasAnyResult && !(category === "custom" && nodesFailed) && (
         <div className="provider-empty-state">
-          <span className="material-symbols-outlined text-[32px] text-text-muted mb-2">
-            search_off
-          </span>
+          <span aria-hidden="true" className="material-symbols-outlined text-[32px] text-text-muted mb-2">search_off</span>
           <p className="text-text-muted text-sm">
-            No providers match your search or filters
+            {category === "custom" && !custom.length ? "No custom providers — use buttons above to add OpenAI/Anthropic compatible endpoints" : "No providers match your search or filters"}
           </p>
         </div>
       )}
 
-      {/* Custom Providers (OpenAI/Anthropic Compatible) — dynamic */}
-      {showCategory("custom") && (category === "custom" || compatibleProviders.length + anthropicCompatibleProviders.length > 0) && <section id="custom-providers" className="provider-catalog-section">
-        <div className="provider-section-header">
-          <h2>Custom endpoints</h2>
-          <span className="text-xs tabular-nums text-text-muted">{compatibleProviders.length + anthropicCompatibleProviders.length}</span>
-        </div>
-        {compatibleProviders.length === 0 &&
-        anthropicCompatibleProviders.length === 0 ? (
-          <div className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-dashed border-border bg-surface px-5 py-8 text-center text-sm leading-6 text-text-muted sm:flex-row">
-            <span className="material-symbols-outlined text-[18px]">extension</span>
-            <span>No custom providers — use buttons above to add OpenAI/Anthropic compatible endpoints</span>
-          </div>
-        ) : (
-          <div className="provider-card-grid">
-            {sortedCompatible.map(
-              (info) => (
-                <ApiKeyProviderCard
-                  key={info.id}
-                  providerId={info.id}
-                  provider={info}
-                  stats={getProviderStats(info.id, "apikey")}
-                  authType="compatible"
-                  onToggle={(active) =>
-                    handleToggleProvider(info.id, "apikey", active)
-                  }
-                />
-              ),
+      {groups.map(group => {
+        if ((!group.entries.length) || (category !== "all" && category !== group.id)) return null;
+        const ordered = orderProviderCards(group.entries, cardStats);
+        const collapsed = group.id === "apikey" && !filtering && !showAllApikey && ordered.length > APIKEY_INITIAL_VISIBLE;
+        const visible = collapsed ? ordered.slice(0, APIKEY_INITIAL_VISIBLE) : ordered;
+        const canTest = group.testLabel && !connectionsFailed &&
+          ordered.some(([key, info]) => !info.noAuth && cardStats(key).enabled > 0);
+        return (
+          <section key={group.id} id={group.section} className="provider-catalog-section">
+            <div className="provider-section-header">
+              <h2>{group.title || group.label}</h2>
+              {group.testLabel ? (
+                <Button size="sm" variant="secondary" icon="play_arrow" loading={testingMode === group.id}
+                  disabled={busy || !canTest || filtering} onClick={() => handleBatchTest(group.id)}
+                  title={filtering ? "Clear filters to test the whole group." : group.testLabel} aria-label={group.testLabel}>
+                  {testingMode === group.id ? "Testing..." : "Test All"}
+                </Button>
+              ) : <span className="text-xs tabular-nums text-text-muted">{visible.length}</span>}
+            </div>
+            <div className="provider-card-grid">
+              {visible.map(([key, info]) => (
+                <ProviderLibraryCard key={key} providerId={key} provider={info} stats={cardStats(key)}
+                  category={group.id} onToggle={stats.has(key) ? handleToggleProvider : undefined}
+                  disabled={busy && stats.has(key)} unavailable={connectionsFailed} />
+              ))}
+            </div>
+            {collapsed && (
+              <button onClick={() => setShowAllApikey(true)}
+                className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-primary/40 px-3 py-2.5 text-sm font-medium text-primary transition-colors hover:border-primary hover:bg-primary/5">
+                <span aria-hidden="true" className="material-symbols-outlined text-[16px]">expand_more</span>
+                Show all {ordered.length} providers
+              </button>
             )}
-          </div>
-        )}
-      </section>}
-
-      {/* OAuth Providers */}
-      {showCategory("oauth") && oauthEntries.length > 0 && (
-      <section id="oauth-providers" className="provider-catalog-section">
-        <div className="provider-section-header">
-          <h2 className="text-lg sm:text-xl font-semibold flex items-center gap-2 leading-tight">
-            OAuth Providers
-          </h2>
-          <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:items-center">
-            <ModelAvailabilityBadge />
-            <button
-              onClick={() => handleBatchTest("oauth")}
-              disabled={!!testingMode}
-              className={`flex w-full items-center justify-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors sm:w-auto sm:py-1.5 ${
-                testingMode === "oauth"
-                  ? "bg-primary/20 border-primary/40 text-primary animate-pulse"
-                  : "bg-bg border-border text-text-muted hover:text-text-main hover:border-primary/40"
-              }`}
-              title="Test all OAuth connections"
-              aria-label="Test all OAuth connections"
-            >
-              <span
-                className={`material-symbols-outlined text-[14px]${testingMode === "oauth" ? " animate-spin" : ""}`}
-              >
-                play_arrow
-              </span>
-              {testingMode === "oauth" ? "Testing..." : "Test All"}
-            </button>
-          </div>
-        </div>
-        <div className="provider-card-grid">
-          {oauthEntries.map(([key, info]) => {
-            const authTypes = dualAuthTypes(info, key);
-            return (
-              <ProviderCard
-                key={key}
-                providerId={key}
-                provider={info}
-                stats={getProviderStats(key, authTypes)}
-                authType="oauth"
-                onToggle={(active) => handleToggleProvider(key, authTypes, active)}
-              />
-            );
-          })}
-        </div>
-      </section>
-      )}
-
-      {/* Free Tier Providers */}
-      {showCategory("free") && (freeEntries.length > 0 || freeTierEntries.length > 0) && (
-      <section id="free-providers" className="provider-catalog-section">
-        <div className="provider-section-header">
-          <h2 className="text-lg sm:text-xl font-semibold flex items-center gap-2 leading-tight">
-            Free Tier Providers
-          </h2>
-          <button
-            onClick={() => handleBatchTest("free")}
-            disabled={!!testingMode}
-            className={`flex w-full items-center justify-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors sm:w-auto sm:py-1.5 ${
-              testingMode === "free"
-                ? "bg-primary/20 border-primary/40 text-primary animate-pulse"
-                : "bg-bg border-border text-text-muted hover:text-text-main hover:border-primary/40"
-            }`}
-            title="Test all Free connections"
-            aria-label="Test all Free provider connections"
-          >
-            <span
-              className={`material-symbols-outlined text-[14px]${testingMode === "free" ? " animate-spin" : ""}`}
-            >
-              play_arrow
-            </span>
-            {testingMode === "free" ? "Testing..." : "Test All"}
-          </button>
-        </div>
-        <div className="provider-card-grid">
-          {sortedFreeEntries.map(([key, info]) => {
-            const freeAuthTypes = dualAuthTypes(info, key);
-            const isFree = Object.hasOwn(FREE_PROVIDERS, key);
-            const ProviderTile = isFree ? ProviderCard : ApiKeyProviderCard;
-            return (
-              <ProviderTile
-                key={key}
-                providerId={key}
-                provider={info}
-                stats={cardStats(key, info)}
-                authType={isFree ? "free" : Array.isArray(freeAuthTypes) ? (freeAuthTypes[0] ?? "apikey") : freeAuthTypes}
-                onToggle={(active) => handleToggleProvider(key, freeAuthTypes, active)}
-              />
-            );
-          })}
-        </div>
-      </section>
-      )}
-
-      {/* API Key Providers — fixed list */}
-      {showCategory("apikey") && apikeyEntries.length > 0 && (
-      <section id="api-key-providers" className="provider-catalog-section">
-        <div className="provider-section-header">
-          <h2 className="text-lg sm:text-xl font-semibold flex items-center gap-2 leading-tight">
-            API Key Providers{" "}
-          </h2>
-          <button
-            onClick={() => handleBatchTest("apikey")}
-            disabled={!!testingMode}
-            className={`flex w-full items-center justify-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors sm:w-auto sm:py-1.5 ${
-              testingMode === "apikey"
-                ? "bg-primary/20 border-primary/40 text-primary animate-pulse"
-                : "bg-bg border-border text-text-muted hover:text-text-main hover:border-primary/40"
-            }`}
-            title="Test all API Key connections"
-            aria-label="Test all API Key connections"
-          >
-            <span
-              className={`material-symbols-outlined text-[14px]${testingMode === "apikey" ? " animate-spin" : ""}`}
-            >
-              play_arrow
-            </span>
-            {testingMode === "apikey" ? "Testing..." : "Test All"}
-          </button>
-        </div>
-        <div className="provider-card-grid">
-          {visibleApikeyEntries.map(([key, info]) => (
-            <ApiKeyProviderCard
-              key={key}
-              providerId={key}
-              provider={info}
-              stats={cardStats(key, info)}
-              authType="apikey"
-              onToggle={(active) => handleToggleProvider(key, dualAuthTypes(info, key), active)}
-            />
-          ))}
-        </div>
-        {!isApikeySearching && !showAllApikey && hiddenApikeyCount > 0 && (
-          <button
-            onClick={() => setShowAllApikey(true)}
-            className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-primary/40 px-3 py-2.5 text-sm font-medium text-primary transition-colors hover:border-primary hover:bg-primary/5"
-          >
-            <span className="material-symbols-outlined text-[16px]">expand_more</span>
-            Show all {apikeyEntries.length} providers
-          </button>
-        )}
-      </section>
-      )}
-
-      {/* Web Cookie Providers — use browser subscription cookie instead of API key */}
-      {/* <div className="flex flex-col gap-4">
-        <div className="flex items-center justify-between">
-          <h2 className="text-xl font-semibold flex items-center gap-2">
-            Web Cookie Providers{" "}
-          </h2>
-        </div>
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-          {Object.entries(WEB_COOKIE_PROVIDERS).map(([key, info]) => (
-            <ApiKeyProviderCard
-              key={key}
-              providerId={key}
-              provider={info}
-              stats={getProviderStats(key, "apikey")}
-              authType="apikey"
-              onToggle={(active) => handleToggleProvider(key, "apikey", active)}
-            />
-          ))}
-        </div>
-      </div> */}
+          </section>
+        );
+      })}
 
       <AddCompatibleModal
         variant="openai"
@@ -603,96 +437,65 @@ function ProvidersPage() {
         }}
       />
 
-      {/* Test Results Modal */}
-      {testResults && (
-        <div
-          className="fixed inset-0 z-50 flex items-start justify-center px-3 pt-[6vh] sm:pt-[10vh]"
-          onClick={() => setTestResults(null)}
-        >
-          <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" />
-          <div
-            className="relative bg-surface border border-border rounded-xl w-full max-w-[600px] max-h-[86vh] sm:max-h-[80vh] overflow-y-auto shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="sticky top-0 z-10 flex items-center justify-between px-5 py-3 border-b border-border bg-surface/95 backdrop-blur-sm rounded-t-xl">
-              <h3 className="font-semibold">Test Results</h3>
-              <button
-                onClick={() => setTestResults(null)}
-                className="p-1 rounded-lg hover:bg-bg text-text-muted hover:text-text-main transition-colors"
-                aria-label="Close test results"
-              >
-                <span className="material-symbols-outlined text-lg">close</span>
-              </button>
-            </div>
-            <div className="p-5">
-              <ProviderTestResultsView results={testResults} />
-            </div>
-          </div>
-        </div>
-      )}
+      <Modal isOpen={!!testResults} onClose={() => setTestResults(null)} title="Test Results" size="xl">
+        {testResults && <ProviderTestResultsView results={testResults} />}
+      </Modal>
     </div>
   );
 }
 
-function ProviderCard({ providerId, provider, stats, authType, onToggle }) {
-  return <ProviderLibraryCard providerId={providerId} provider={provider} stats={stats} authType={authType} onToggle={onToggle} ready={!!provider.noAuth} iconSrc={getProviderIconSrc(provider.id)} />;
-}
-
-function ApiKeyProviderCard({ providerId, provider, stats, authType, onToggle }) {
+const ProviderLibraryCard = memo(function ProviderLibraryCard({ providerId, provider, stats, category, onToggle, disabled, unavailable }) {
   const isCompatible = providerId.startsWith(OPENAI_COMPATIBLE_PREFIX);
   const isAnthropicCompatible = providerId.startsWith(ANTHROPIC_COMPATIBLE_PREFIX);
   const iconSrc = isCompatible && provider.apiType
     ? provider.apiType === "responses" ? "/providers/oai-r.png" : "/providers/oai-cc.png"
     : isAnthropicCompatible ? "/providers/anthropic-m.png" : getProviderIconSrc(provider.id);
   const protocol = isCompatible ? provider.apiType === "responses" ? "Responses" : "Chat" : isAnthropicCompatible ? "Messages" : null;
-  return <ProviderLibraryCard providerId={providerId} provider={provider} stats={stats} authType={authType} onToggle={onToggle} iconSrc={iconSrc} protocol={protocol} />;
-}
-
-function ProviderLibraryCard({ providerId, provider, stats, authType, onToggle, iconSrc, ready = false, protocol }) {
-  const { connected, error, errorCode, errorTime, allDisabled } = stats;
-  const authLabels = { free: "Free", oauth: "OAuth", apikey: "API Key", compatible: "Compatible" };
+  const { errorTime, allDisabled } = stats;
+  const kind = protocol || (provider.noAuth || Object.hasOwn(FREE_PROVIDERS, providerId) ? "Free"
+    : category === "oauth" || provider.hasOAuth || provider.authType === "oauth" ? "OAuth" : "API Key");
   return (
     <Card padding="none" className={`provider-library-card ${allDisabled ? "opacity-70" : ""}`}>
       <div className="provider-card-row">
-        <Link href={`/dashboard/providers/${providerId}`} className="provider-card-link group">
+        <Link href={`/dashboard/providers/${encodeURIComponent(providerId)}`} prefetch={false} className="provider-card-link group">
           <div className="provider-card-logo" style={{ backgroundColor: provider.color?.length > 7 ? provider.color : `${provider.color || "#888888"}15` }}>
             <ProviderIcon src={iconSrc} alt={provider.name} size={32} className="max-h-8 max-w-8 rounded-lg object-contain" fallbackText={provider.textIcon || provider.id.slice(0, 2).toUpperCase()} fallbackColor={provider.color} />
           </div>
           <div className="min-w-0 flex-1">
-            <h3 className="provider-card-name">{provider.name}</h3>
+            <h3 data-i18n-skip className="provider-card-name">{provider.name}</h3>
             <div className="provider-card-status">
               {provider.official && <Badge variant="primary" size="sm" icon="verified">Official</Badge>}
-              {allDisabled ? <Badge variant="default" size="sm">Disabled</Badge>
-                : ready ? <Badge variant="success" size="sm" dot>Ready</Badge>
-                  : getStatusDisplay(connected, error, errorCode)}
-              {errorTime && !allDisabled && <span className="text-text-muted">{errorTime}</span>}
+              {provider.noAuth ? <Badge variant="success" size="sm" dot>Ready</Badge>
+                : unavailable ? <Badge variant="default" size="sm">Unknown</Badge> : getStatusDisplay(stats)}
+              {errorTime && !unavailable && <span className="text-text-muted">{errorTime}</span>}
             </div>
             <div className="provider-card-kind">
-              {protocol || authLabels[authType] || "API Key"}
+              {kind}
               <span aria-hidden="true" className="material-symbols-outlined text-[13px] opacity-50 transition-colors group-hover:text-primary">arrow_forward</span>
             </div>
           </div>
         </Link>
-        {stats.total > 0 && <div className="provider-card-toggle">
-          <Toggle size="sm" checked={!allDisabled} onChange={active => onToggle(active)} aria-label={`${allDisabled ? "Enable provider" : "Disable provider"}: ${provider.name}`} />
+        {!provider.noAuth && !unavailable && stats.total > 0 && <div className="provider-card-toggle">
+          <Toggle size="sm" checked={!allDisabled} disabled={disabled || (allDisabled && !stats.canEnable)}
+            onChange={active => onToggle(providerId, active)} aria-label={`${allDisabled ? "Enable provider" : "Disable provider"}: ${provider.name}`} />
         </div>}
       </div>
     </Card>
   );
-}
+});
 
-const providerCardPropTypes = {
+ProviderLibraryCard.propTypes = {
   providerId: PropTypes.string.isRequired,
   provider: PropTypes.object.isRequired,
   stats: PropTypes.object.isRequired,
-  authType: PropTypes.string,
+  category: PropTypes.string.isRequired,
   onToggle: PropTypes.func,
+  disabled: PropTypes.bool,
+  unavailable: PropTypes.bool,
 };
-ProviderCard.propTypes = providerCardPropTypes;
-ApiKeyProviderCard.propTypes = providerCardPropTypes;
-ProviderLibraryCard.propTypes = { ...providerCardPropTypes, iconSrc: PropTypes.string, ready: PropTypes.bool, protocol: PropTypes.string };
 
 function ProviderTestResultsView({ results }) {
+  const [page, setPage] = useState(0);
   if (results.error && !results.results) {
     return (
       <div className="text-center py-6">
@@ -706,6 +509,8 @@ function ProviderTestResultsView({ results }) {
 
   const { summary, mode } = results;
   const items = results.results || [];
+  const start = page * CONNECTIONS_PER_PAGE;
+  const end = Math.min(start + CONNECTIONS_PER_PAGE, items.length);
   const modeLabel =
     {
       oauth: "OAuth",
@@ -717,56 +522,38 @@ function ProviderTestResultsView({ results }) {
 
   return (
     <div className="flex min-w-0 flex-col gap-3">
-      {summary && (
-        <div className="flex flex-wrap items-center gap-2 text-xs mb-1 sm:gap-3">
+      {items.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 text-xs">
           <span className="text-text-muted">{modeLabel} Test</span>
-          <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-400 font-medium">
-            {summary.passed} passed
-          </span>
-          {summary.failed > 0 && (
-            <span className="px-2 py-0.5 rounded bg-red-500/15 text-red-400 font-medium">
-              {summary.failed} failed
-            </span>
+          {summary.passed > 0 && <Badge variant="success">{translate("{count} passed", { count: summary.passed })}</Badge>}
+          {summary.failed > 0 && <Badge variant="error">{translate("{count} failed", { count: summary.failed })}</Badge>}
+          {summary.inconclusive > 0 && <Badge variant="warning">{translate("{count} inconclusive", { count: summary.inconclusive })}</Badge>}
+          {summary.skipped > 0 && <Badge>{translate("{count} skipped", { count: summary.skipped })}</Badge>}
+          {items.length > CONNECTIONS_PER_PAGE && (
+            <div className="ml-auto flex items-center">
+              <span className="pr-2 tabular-nums" aria-live="polite">{start + 1}–{end} / {items.length}</span>
+              <Button variant="ghost" size="sm" icon="chevron_left" aria-label="Previous page" disabled={!page} onClick={() => setPage(page - 1)} />
+              <Button variant="ghost" size="sm" icon="chevron_right" aria-label="Next page" disabled={end === items.length} onClick={() => setPage(page + 1)} />
+            </div>
           )}
-          <span className="text-text-muted sm:ml-auto">
-            {summary.total} tested
-          </span>
         </div>
       )}
-      {items.map((r, i) => (
-        <div
-          key={r.connectionId || i}
-          className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg bg-black/[0.03] px-3 py-2 text-xs dark:bg-white/[0.03] sm:flex-nowrap"
-        >
-          <span
-            className={`material-symbols-outlined text-[16px] ${r.valid ? "text-emerald-500" : "text-red-500"}`}
-          >
-            {r.valid ? "check_circle" : "error"}
-          </span>
-          <div className="min-w-0 flex-[1_1_160px]">
-            <span className="block truncate font-medium sm:inline">
-              {r.connectionName}
-            </span>
-            <span className="block truncate text-text-muted sm:ml-1.5 sm:inline">
-              ({r.provider})
-            </span>
+      {items.slice(start, end).map(r => {
+        const status = resultStatus(r);
+        const variant = { passed: "success", failed: "error", skipped: "default", inconclusive: "warning" }[status];
+        return (
+          <div key={r.connectionId} className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg bg-surface-2 px-3 py-2 text-xs sm:flex-nowrap">
+            <div data-i18n-skip className="min-w-0 flex-[1_1_160px]">
+              <span className="block truncate font-medium">{r.connectionName}</span>
+              <span className="block truncate text-text-muted">{r.provider}</span>
+            </div>
+            {status !== "skipped" && Number.isFinite(r.latencyMs) && <span className="text-text-muted tabular-nums">{r.latencyMs} ms</span>}
+            <Badge variant={variant} size="sm">
+              {r.code === UPSTREAM_ACCOUNT_POLICY_DENIED ? "restricted" : status === "failed" ? r.diagnosis?.type || "failed" : status}
+            </Badge>
           </div>
-          {r.latencyMs !== undefined && (
-            <span className="shrink-0 text-text-muted font-mono tabular-nums">
-              {r.latencyMs}ms
-            </span>
-          )}
-          <span
-            className={`shrink-0 text-[10px] uppercase font-bold px-1.5 py-0.5 rounded ${
-              r.valid
-                ? "bg-emerald-500/15 text-emerald-400"
-                : "bg-red-500/15 text-red-400"
-            }`}
-          >
-            {r.valid ? "OK" : r.diagnosis?.type || "ERROR"}
-          </span>
-        </div>
-      ))}
+        );
+      })}
       {items.length === 0 && (
         <div className="text-center py-4 text-text-muted text-sm">
           No active connections found for this group.
@@ -781,9 +568,10 @@ ProviderTestResultsView.propTypes = {
     mode: PropTypes.string,
     results: PropTypes.array,
     summary: PropTypes.shape({
-      total: PropTypes.number,
       passed: PropTypes.number,
       failed: PropTypes.number,
+      inconclusive: PropTypes.number,
+      skipped: PropTypes.number,
     }),
     error: PropTypes.string,
   }).isRequired,

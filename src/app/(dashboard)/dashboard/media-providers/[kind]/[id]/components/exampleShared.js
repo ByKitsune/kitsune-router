@@ -1,11 +1,37 @@
 "use client";
 
+import { useState } from "react";
+
+// A removed choice must not silently turn the next Run into a different
+// model's request. Manual entry is only enabled by the relevant example.
+export function useExampleModel(catalog, manual = false) {
+  const [choice, setChoice] = useState(null);
+  const rows = catalog?.rows || [];
+  const selectedModel = choice === null ? rows[0]?.id || ""
+    : choice.manual === manual && (manual || rows.some(row => row.id === choice.value)) ? choice.value : "";
+  const setSelectedModel = value => setChoice({ value, manual });
+  const id = selectedModel.trim();
+  const modelFull = id && catalog?.selectable(id) ? `${catalog.displayAlias}/${id}` : "";
+  return { selectedModel, setSelectedModel, modelFull };
+}
+
 export function Row({ label, children }) {
   return (
     <div className="flex min-w-0 flex-col gap-1.5 sm:flex-row sm:items-center sm:gap-3">
       <span className="w-full text-xs font-medium text-text-muted sm:w-20 sm:shrink-0">{label}</span>
       <div className="w-full min-w-0 flex-1">{children}</div>
     </div>
+  );
+}
+
+export function ExampleKeyRow() {
+  return (
+    <Row label="API Key">
+      <div className="flex flex-wrap items-center gap-2 text-xs text-text-muted">
+        <code className="rounded bg-sidebar px-2 py-1 text-text-main">YOUR_KEY</code>
+        <span>Run uses the first active gateway key, if available.</span>
+      </div>
+    </Row>
   );
 }
 
@@ -17,7 +43,7 @@ export const KIND_EXAMPLE_CONFIG = {
     bodyKey: "query",
     defaultResponse: `{\n  "results": [\n    { "title": "...", "url": "...", "snippet": "..." }\n  ]\n}`,
     extraFields: [
-      { key: "search_type", label: "Type", type: "select", default: "web", options: ["web", "news"] },
+      { key: "search_type", label: "Type", type: "select", default: "web", options: ["web"] },
       { key: "max_results", label: "Max results", type: "number", default: 5, min: 1, max: 100 },
       { key: "country", label: "Country", type: "text", default: "" },
       { key: "language", label: "Language", type: "text", default: "" },
@@ -30,7 +56,7 @@ export const KIND_EXAMPLE_CONFIG = {
     bodyKey: "url",
     defaultResponse: `{\n  "content": "...",\n  "title": "...",\n  "url": "..."\n}`,
     extraFields: [
-      { key: "format", label: "Format", type: "select", default: "markdown", options: ["markdown", "text", "html"] },
+      { key: "format", label: "Format", type: "select", default: "markdown", options: ["markdown"] },
       { key: "max_characters", label: "Max chars", type: "number", default: 0, min: 0 },
     ],
   },
@@ -55,9 +81,8 @@ export const KIND_EXAMPLE_CONFIG = {
     inputLabel: "Image URL",
     inputPlaceholder: "https://example.com/image.png",
     defaultInput: "https://upload.wikimedia.org/wikipedia/commons/thumb/3/3a/Cat03.jpg/1200px-Cat03.jpg",
-    bodyKey: "url",
-    extraBody: { prompt: "Describe this image in detail" },
-    defaultResponse: `{\n  "text": "A cat sitting on a windowsill...",\n  "model": "..."\n}`,
+    prompt: "Describe this image in detail",
+    defaultResponse: `{\n  "choices": [{ "message": { "content": "A cat sitting on a windowsill..." } }],\n  "model": "..."\n}`,
   },
   video: {
     inputLabel: "Prompt",

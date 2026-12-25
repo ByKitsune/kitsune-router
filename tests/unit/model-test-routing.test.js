@@ -1,9 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
+  auth: vi.fn(),
   getApiKeys: vi.fn(),
   getConsistentMachineId: vi.fn(),
 }));
+
+vi.mock("@/dashboardGuard", () => ({ hasValidCliToken: async () => false, isAuthenticated: mocks.auth }));
 
 vi.mock("@/lib/localDb", () => ({
   getApiKeys: mocks.getApiKeys,
@@ -29,6 +32,7 @@ const originalFetch = global.fetch;
 describe("model test route kind routing", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.auth.mockResolvedValue(true);
     mocks.getApiKeys.mockResolvedValue([{ key: "sk-internal", isActive: true }]);
     mocks.getConsistentMachineId.mockResolvedValue("cli-token");
     global.fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({
@@ -42,6 +46,31 @@ describe("model test route kind routing", () => {
 
   afterEach(() => {
     global.fetch = originalFetch;
+  });
+
+  it("requires dashboard authorization before looking up internal keys or issuing a paid model test", async () => {
+    const { POST } = await import("../../src/app/api/models/test/route.js");
+    mocks.auth.mockResolvedValue(false);
+    const res = await POST(new Request("http://localhost/api/models/test", { method: "POST", body: JSON.stringify({ model: "openai/test" }) }));
+    expect(res.status).toBe(401);
+    expect(mocks.getApiKeys).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["llm", { choices: [{ message: { content: " " } }] }, 502],
+    ["llm", { error: { status: "PERMISSION_DENIED", message: "private detail" } }, 403],
+    ["embedding", { data: [{ embedding: [] }] }, 502],
+    ["embedding", { data: [{ embedding: [null] }] }, 502],
+    ["image", { data: [{}] }, 502],
+    ["stt", { text: "sample", error: { code: 429, message: "private detail" } }, 429],
+  ])("requires useful %s output and does not reflect in-band errors", async (kind, body, status) => {
+    const { POST } = await import("../../src/app/api/models/test/route.js");
+    fetch.mockResolvedValueOnce(Response.json(body));
+    const res = await POST(new Request("http://localhost/api/models/test", { method: "POST", body: JSON.stringify({ model: "openai/test", kind }) }));
+    const data = await res.json();
+    expect(data).toMatchObject({ ok: false, status });
+    expect(JSON.stringify(data)).not.toContain("private detail");
   });
 
   it("routes image model tests to /api/v1/images/generations", async () => {
@@ -189,6 +218,7 @@ describe("model test route kind routing", () => {
 
     expect(body.ok).toBe(false);
     expect(body.status).toBe(502);
-    expect(body.error).toBe("HTTP 502: bad upstream");
+    expect(body.error).toContain("HTTP 502");
+    expect(body.error).not.toContain("bad upstream");
   });
 });

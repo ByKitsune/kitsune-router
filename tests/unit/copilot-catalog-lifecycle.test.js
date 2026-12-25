@@ -188,6 +188,47 @@ describe("Copilot catalog resource lifecycle", () => {
     expect(proxyAwareFetch).toHaveBeenCalledTimes(1);
   });
 
+  it("preserves a top-level service token and rejects a partial or truncated body without poisoning its catalog", async () => {
+    const credentials = { ...account(), copilotToken: "current-service-token" };
+    const data = { data: [{ id: "early", capabilities: { type: "chat" } }] };
+    for (const response of [
+      Response.json(data, { status: 206 }),
+      Response.json(data, { headers: { "content-range": "bytes 0-4/9" } }),
+      Response.json(data, { headers: { "content-length": "9999" } }),
+      Response.json({ ...data, next_page_token: "page-2" }),
+    ]) {
+      proxyAwareFetch.mockResolvedValueOnce(response);
+      expect(await resolveCopilotModels(credentials, { allowRefresh: false })).toBeNull();
+    }
+    const result = await resolveCopilotModels(credentials, { allowRefresh: false });
+    expect(result.models[0].id).toBe("available-model");
+    expect(proxyAwareFetch.mock.calls.every(([, init]) => init.headers.Authorization === "Bearer current-service-token")).toBe(true);
+    expect(refreshCopilotToken).not.toHaveBeenCalled();
+  });
+
+  it("never refreshes a policy rejection or publishes stale credentials after an unsuccessful commit", async () => {
+    proxyAwareFetch.mockResolvedValueOnce(new Response(null, { status: 403 }));
+    expect(await resolveCopilotModels(account())).toBeNull();
+    expect(refreshCopilotToken).not.toHaveBeenCalled();
+    proxyAwareFetch.mockResolvedValueOnce(new Response(null, { status: 401 }));
+    refreshCopilotToken.mockResolvedValueOnce({ token: "uncommitted", expiresAt: 1234 });
+    const onCredentialsRefreshed = vi.fn(async () => false);
+    expect(await resolveCopilotModels(account(), { onCredentialsRefreshed })).toBeNull();
+    expect(onCredentialsRefreshed).toHaveBeenCalledOnce();
+    expect(proxyAwareFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not log credentialed network failures or refresh on a passive read", async () => {
+    const log = { warn: vi.fn() };
+    proxyAwareFetch.mockRejectedValueOnce(new TypeError("synthetic-private-response"));
+    expect(await resolveCopilotModels(account(), { log, allowRefresh: false })).toBeNull();
+    expect(log.warn).toHaveBeenCalledOnce();
+    expect(JSON.stringify(log.warn.mock.calls)).not.toContain("synthetic-private-response");
+    proxyAwareFetch.mockResolvedValueOnce(new Response(null, { status: 401 }));
+    expect(await resolveCopilotModels(account(), { log, allowRefresh: false })).toBeNull();
+    expect(refreshCopilotToken).not.toHaveBeenCalled();
+  });
+
   it("preserves a single successful refresh and current account-authorized native IDs", async () => {
     proxyAwareFetch.mockResolvedValueOnce(new Response(null, { status: 401 }));
     proxyAwareFetch.mockImplementation(async () => json("gpt-5.5"));

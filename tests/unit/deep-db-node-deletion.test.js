@@ -121,6 +121,51 @@ describe("compatible-node deletion owns one atomic database change", () => {
     expect((await api.getCustomModels()).map(row => row.providerAlias)).toEqual([`${target.prefix}-other`]);
   });
 
+  it("deletes exact public and stable declarations, exclusions and node settings without disturbing sibling policy", async () => {
+    const target = await node("anthropic-compatible-chat-owned", "Team", "anthropic-compatible");
+    const sibling = await node("anthropic-compatible-chat-owned-extra", "team", "anthropic-compatible");
+    for (const owner of [target.id, target.prefix, sibling.id, sibling.prefix, `${target.prefix}|other`]) {
+      await api.addCustomModel({ providerAlias: owner, id: "ns/model|v2", caps: { vision: true } });
+      await api.disableModels(owner, ["blocked"]);
+    }
+    const policy = { [target.id]: { mode: "auto" }, [sibling.id]: { mode: "keep" } };
+    await api.updateSettings({ providerThinking: policy, providerServiceTier: policy, providerStrategies: policy });
+    await api.getSettings();
+    await api.getCustomModels();
+    db.exec("CREATE TRIGGER fail_last BEFORE DELETE ON providerNodes BEGIN SELECT RAISE(ABORT, 'owner still in use'); END");
+    await expect(api.deleteProviderNode(target.id)).rejects.toThrow("owner still in use");
+    expect((await api.getCustomModels()).map(row => row.providerAlias)).toContain(target.prefix);
+    expect(await api.getDisabledModels()).toMatchObject({ [target.id]: ["blocked"], [target.prefix]: ["blocked"] });
+    expect((await api.getSettings()).providerStrategies).toEqual(policy);
+    db.exec("DROP TRIGGER fail_last");
+    await api.deleteProviderNode(target.id);
+    const retained = [sibling.id, sibling.prefix, `${target.prefix}|other`].sort();
+    expect((await api.getCustomModels()).map(row => row.providerAlias).sort()).toEqual(retained);
+    expect(Object.keys(await api.getDisabledModels()).sort()).toEqual(retained);
+    const settings = await api.getSettings();
+    for (const key of ["providerThinking", "providerServiceTier", "providerStrategies"]) {
+      expect(settings[key]).toEqual({ [sibling.id]: { mode: "keep" } });
+    }
+  });
+
+  it("never adopts a native ID, shared prefix, orphan account label or reserved declaration during cleanup", async () => {
+    const native = await connection("openai");
+    const imported = await node("openai", "native-collision");
+    const shared = await node("openai-compatible-chat-first", "shared");
+    await node("anthropic-compatible-second", "shared", "anthropic-compatible");
+    const orphan = await node("custom-embedding-orphan", "also-in-use", "custom-embedding");
+    await api.createProviderConnection({ provider: "orphan-account", authType: "apikey", name: "Orphan", isActive: false,
+      providerSpecificData: { prefix: orphan.prefix } });
+    for (const owner of [imported.id, shared.prefix, orphan.prefix]) {
+      await api.addCustomModel({ providerAlias: owner, id: "retained" });
+      await api.disableModels(owner, ["retained"]);
+    }
+    for (const target of [imported, shared, orphan]) await api.deleteProviderNode(target.id);
+    expect(await api.getProviderConnectionById(native.id)).toMatchObject({ provider: "openai" });
+    expect((await api.getCustomModels()).map(row => row.providerAlias).sort()).toEqual(["also-in-use", "openai", "shared"]);
+    expect(Object.keys(await api.getDisabledModels()).sort()).toEqual(["also-in-use", "openai", "shared"]);
+  });
+
   it("returns null for a missing node without deleting dangling or unrelated stored records", async () => {
     const provider = "openai-compatible-chat-missing";
     const account = await connection(provider);
@@ -303,6 +348,107 @@ describe("provider-node endpoint changes remain atomic across the account pool",
     expect(await api.getProviderConnectionById(accounts[0].id)).not.toBeNull();
   });
 
+  it("rolls back a prefix migration with the last account, then folds old policy into the ID on success", async () => {
+    const { target, accounts } = await pool();
+    const first = accounts[0];
+    await api.updateProviderConnection(first.id, { isActive: false, providerSpecificData: {
+      ...first.providerSpecificData, enabledModels: ["owned/native", "owned/vendor/selected", "owned-other/kept"],
+    } });
+    for (const owner of [target.id, target.prefix]) {
+      await api.addCustomModel({ providerAlias: owner, id: "duplicate", caps: { vision: true } });
+      await api.disableModels(owner, ["both", owner]);
+    }
+    await api.addCustomModel({ providerAlias: target.prefix, id: "owned/native", caps: { vision: true } });
+    await api.addCustomModel({ providerAlias: target.prefix, id: "vendor/key|parts", type: "embedding" });
+    const { getDeclaredModelCaps } = await import("open-sse/providers/declaredCaps.js");
+    expect(await getDeclaredModelCaps(target.prefix, "owned/native")).toMatchObject({ vision: true });
+    const warm = await api.getProviderConnections({ provider: target.id });
+    db.exec("CREATE TRIGGER fail_last BEFORE UPDATE ON providerConnections WHEN OLD.name='two' BEGIN SELECT RAISE(ABORT, 'last account'); END");
+    await expect(api.updateProviderNode(target.id, changes)).rejects.toThrow("last account");
+    expect(await api.getProviderConnections({ provider: target.id })).toBe(warm);
+    expect(await api.getDisabledModels()).toMatchObject({ [target.prefix]: ["both", target.prefix] });
+    expect(await getDeclaredModelCaps(target.prefix, "owned/native")).toMatchObject({ vision: true });
+    db.exec("DROP TRIGGER fail_last");
+    const { PATCH } = await import("@/app/api/provider-nodes/[id]/route.js");
+    const response = await PATCH(new Request("http://localhost/api/provider-nodes/owned", {
+      method: "PATCH", body: JSON.stringify({ prefix: changes.prefix }),
+    }), { params: { id: target.id } });
+    expect(await response.json()).toMatchObject({ node: { prefix: changes.prefix } });
+    expect(await api.getDisabledModels()).toEqual({ [target.id]: ["both", target.id, target.prefix] });
+    expect((await api.getCustomModels()).map(row => row.id).sort()).toEqual(["duplicate", "owned/native", "vendor/key|parts"]);
+    expect(await getDeclaredModelCaps(target.prefix, "owned/native")).toBeUndefined();
+    expect(await getDeclaredModelCaps(target.id, "owned/native")).toMatchObject({ vision: true });
+    expect(await api.deleteCustomModel({ providerAlias: target.id, id: "vendor/key|parts", type: "embedding" })).toBe(true);
+    expect(await api.getProviderConnectionById(first.id)).toMatchObject({
+      isActive: false, apiKey: first.apiKey, providerSpecificData: {
+        prefix: changes.prefix, connectionProxyEnabled: true, connectionProxyUrl: first.providerSpecificData.connectionProxyUrl,
+        enabledModels: ["owned/native", `${target.id}/vendor/selected`, "owned-other/kept"],
+      },
+    });
+    await api.deleteProviderNode(target.id);
+    expect((await api.exportDb()).customModels).toEqual([]);
+    expect(await api.getDisabledModels()).toEqual({});
+  });
+
+  it("does not overwrite differing stable model metadata while migrating its prefix", async () => {
+    const { target } = await pool();
+    for (const owner of [target.id, target.prefix]) {
+      await api.addCustomModel({ providerAlias: owner, id: "reader", caps: { vision: owner === target.id } });
+    }
+    const before = await api.exportDb();
+    const { PATCH } = await import("@/app/api/provider-nodes/[id]/route.js");
+    const response = await PATCH(new Request("http://localhost/api/provider-nodes/owned", {
+      method: "PATCH", body: JSON.stringify({ prefix: changes.prefix }),
+    }), { params: { id: target.id } });
+    expect(response.status).toBe(409);
+    const after = await api.exportDb();
+    expect(after.customModels).toEqual(before.customModels);
+    expect(after.providerConnections).toEqual(before.providerConnections);
+    expect(after.providerNodes).toEqual(before.providerNodes);
+  });
+
+  it("rejects a stale editor, an endpoint/API race and delayed account results across an A-B-A edit", async () => {
+    const { target } = await pool();
+    const { PATCH } = await import("@/app/api/provider-nodes/[id]/route.js");
+    const patch = (body, whileReading) => {
+      const request = new Request("http://localhost/api/provider-nodes/owned", { method: "PATCH", body: JSON.stringify(body) });
+      const read = request.json.bind(request);
+      if (whileReading) vi.spyOn(request, "json").mockImplementation(async () => { await whileReading(); return read(); });
+      return PATCH(request, { params: { id: target.id } });
+    };
+    const concurrent = await patch({ baseUrl: "https://stale.invalid/v1/chat/completions" },
+      () => api.updateProviderNode(target.id, { apiType: "responses" }));
+    expect(concurrent.status).toBe(409);
+    expect(await concurrent.json()).toMatchObject({ code: "STALE_PROVIDER_NODE" });
+    expect((await patch({ name: "outdated", updatedAt: target.updatedAt })).status).toBe(409);
+    expect((await patch({ name: "merged" }, () => api.updateProviderNode(target.id, { forceStream: true }))).status).toBe(200);
+    expect(await api.getProviderNodeById(target.id)).toMatchObject({
+      baseUrl: target.baseUrl, name: "merged", apiType: "responses", forceStream: true,
+    });
+    const before = (await api.getProviderConnections({ provider: target.id }))[0];
+    const stale = await api.getProviderConnectionById(before.id);
+    expect((await patch({ baseUrl: changes.baseUrl })).status).toBe(200);
+    expect((await patch({ baseUrl: target.baseUrl })).status).toBe(200);
+    expect((await api.getProviderConnectionById(before.id)).providerSpecificData).toEqual(stale.providerSpecificData);
+    await expect(api.updateProviderConnection(before.id, { testStatus: "error" }, { expected: stale._writeFence }))
+      .rejects.toMatchObject({ code: "STALE_CONNECTION_WRITE" });
+  });
+
+  it("refuses late edits after an identical-looking import changed account ownership", async () => {
+    const { target } = await pool();
+    const snapshot = await api.exportDb();
+    snapshot.providerConnections[0].apiKey = "synthetic-new-registration";
+    const { PATCH } = await import("@/app/api/provider-nodes/[id]/route.js");
+    const request = new Request("http://localhost/api/provider-nodes/owned", { method: "PATCH" });
+    vi.spyOn(request, "json").mockImplementation(async () => {
+      await api.importDb(snapshot);
+      return { baseUrl: changes.baseUrl };
+    });
+    expect((await PATCH(request, { params: { id: target.id } })).status).toBe(409);
+    expect((await api.getProviderNodeById(target.id)).baseUrl).toBe(target.baseUrl);
+    expect((await api.getProviderConnectionById(snapshot.providerConnections[0].id)).apiKey).toBe("synthetic-new-registration");
+  });
+
   it("keeps the API update atomic when a later account update is rejected", async () => {
     const { target, accounts } = await pool();
     db.exec("CREATE TRIGGER synthetic_refuse_endpoint BEFORE UPDATE ON providerConnections WHEN OLD.name='two' BEGIN SELECT RAISE(ABORT, 'synthetic endpoint constraint'); END");
@@ -317,7 +463,7 @@ describe("provider-node endpoint changes remain atomic across the account pool",
 describe("provider node routing prefixes (#6224)", () => {
   function request(prefix, type = "openai-compatible", method = "POST") {
     return new Request("http://localhost/api/provider-nodes", {
-      method, body: JSON.stringify({ name: "Local", prefix, type, apiType: "chat", baseUrl: "https://example.invalid/v1" }),
+      method, body: JSON.stringify({ name: "Local", prefix, type, ...(type === "openai-compatible" && { apiType: "chat" }), baseUrl: "https://example.invalid/v1" }),
     });
   }
 
@@ -326,7 +472,7 @@ describe("provider node routing prefixes (#6224)", () => {
     for (const prefix of ["tokenrouter", " tr ", "hf", "el", "cc"]) {
       expect((await POST(request(prefix))).status, prefix).toBe(409);
     }
-    for (const prefix of [4, "foo/bar", "foo bar", "foo\nbar", "..", "constructor"]) {
+    for (const prefix of [4, "foo/bar", "foo bar", "foo\nbar", "..", "constructor", "toString", "prototype", "__proto__", "foo|bar", "foo%2fbar", "a\u200Bb"]) {
       expect((await POST(request(prefix))).status, prefix).toBe(400);
     }
     expect(await api.getProviderNodes()).toEqual([]);
@@ -340,6 +486,58 @@ describe("provider node routing prefixes (#6224)", () => {
     const nodes = await api.getProviderNodes();
     expect(nodes).toHaveLength(1);
     expect((await POST(request(nodes[0].id))).status).toBe(409);
+  });
+
+  it("will not silently adopt unowned saved declarations, exclusions or inactive account prefixes", async () => {
+    const { POST } = await import("@/app/api/provider-nodes/route.js");
+    await api.addCustomModel({ providerAlias: "old-models", id: "retained" });
+    await api.disableModels("old-policy", ["*"]);
+    await api.createProviderConnection({ provider: "other-account", name: "Inactive", isActive: false,
+      providerSpecificData: { prefix: "old-account" } });
+    for (const prefix of ["old-models", "old-policy", "old-account", "openai-compatible-chat-orphan", "custom-embedding-missing"]) {
+      expect((await POST(request(prefix))).status, prefix).toBe(409);
+    }
+    expect((await POST(request("old-models-two"))).status).toBe(201);
+  });
+
+  it("does not persist explicit nulls, partially apply invalid edits, or disclose imported headers and URL credentials", async () => {
+    const { GET, POST } = await import("@/app/api/provider-nodes/route.js");
+    const { PATCH } = await import("@/app/api/provider-nodes/[id]/route.js");
+    const target = await node();
+    const send = (method, values) => new Request("http://localhost/api/provider-nodes", { method, body: JSON.stringify(values) });
+    for (const field of ["name", "prefix", "type", "apiType", "baseUrl", "forceStream"]) {
+      expect((await POST(send("POST", { name: "Test", prefix: "other", apiType: "chat", [field]: null }))).status).toBe(400);
+      expect((await PATCH(send("PATCH", { name: "not saved", [field]: null }), { params: { id: target.id } })).status).toBe(400);
+    }
+    for (const fields of [{ headers: { custom: "discard" } }, { type: "anthropic-compatible" }, { updatedAt: null }, { proxyPoolId: null }]) {
+      expect((await PATCH(send("PATCH", { name: "not saved", ...fields }), { params: { id: target.id } })).status).toBe(400);
+    }
+    expect(await api.getProviderNodeById(target.id)).toMatchObject(target);
+    db.run("UPDATE providerNodes SET data = ? WHERE id = ?", [JSON.stringify({
+      prefix: target.prefix, apiType: "chat", baseUrl: "https://invalid.example/v1?token=private-value",
+      apiKey: "private-value", headers: { authorization: "private-value" },
+    }), target.id]);
+    const response = await GET();
+    const { nodes } = await response.json();
+    expect(nodes).toMatchObject([{ id: target.id, prefix: target.prefix, baseUrl: "" }]);
+    expect(JSON.stringify(nodes)).not.toContain("private-value");
+    const edited = await PATCH(send("PATCH", { name: "renamed" }), { params: { id: target.id } });
+    expect(edited.status).toBe(400);
+    const repaired = await PATCH(send("PATCH", { baseUrl: "https://example.invalid/api/chat/completions/" }), { params: { id: target.id } });
+    expect(await repaired.json()).toMatchObject({ node: { name: target.name, baseUrl: "https://example.invalid/api" } });
+  });
+
+  it("protects the admin paths from unauthenticated and proxy-spoofed callers even with local login disabled", async () => {
+    vi.stubEnv("KITSUNE_ROUTER_PEER_TOKEN", "synthetic-peer-proof");
+    await api.updateSettings({ requireLogin: false });
+    const { proxy } = await import("@/dashboardGuard");
+    const peer = { host: "localhost", "x-kitsune-router-real-ip": "127.0.0.1", "x-kitsune-router-peer-token": "synthetic-peer-proof" };
+    for (const pathname of ["/api/provider-nodes", "/api/provider-nodes/validate", "/api/provider-nodes/fixture"]) {
+      const guarded = headers => proxy({ headers: new Headers(headers), nextUrl: { pathname } });
+      expect((await guarded({ host: "localhost" })).status).toBe(401);
+      expect((await guarded({ ...peer, "x-kitsune-router-via-proxy": "1" })).status).toBe(401);
+      expect((await guarded(peer)).status).toBe(200);
+    }
   });
 
   it("can repair a legacy collision but cannot reassign it or touch the other node", async () => {

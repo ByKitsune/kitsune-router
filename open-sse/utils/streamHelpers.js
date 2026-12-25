@@ -1,4 +1,5 @@
-import { FORMATS } from "../translator/formats.js";
+import { FORMATS, isGoogleFormat } from "../translator/formats.js";
+import { googleResponseEnvelope } from "../translator/concerns/googleResponse.js";
 import { extractReasoningText } from "../translator/concerns/reasoning.js";
 import { CLAUDE_BLOCK, RESPONSES_ITEM } from "../translator/schema/index.js";
 import { geminiFunctionCall } from "../translator/concerns/geminiToolIds.js";
@@ -74,11 +75,16 @@ export function hasSemanticContent(chunk, eventName = null) {
       (nonEmptyText(chunk.delta?.text) || nonEmptyText(chunk.delta?.thinking) || nonEmptyText(chunk.delta?.partial_json))) return true;
   if (chunk.content_block?.type === CLAUDE_BLOCK.TOOL_USE && nonEmptyText(chunk.content_block.name)) return true;
 
-  const parts = (chunk.candidates || chunk.response?.candidates)?.[0]?.content?.parts;
-  if (Array.isArray(parts) && parts.some((part) => nonEmptyText(part?.text) || nonEmptyText(geminiFunctionCall(part)?.name))) return true;
+  const candidates = Array.isArray(chunk.response?.candidates) ? chunk.response.candidates : chunk.candidates;
+  if (Array.isArray(candidates) && candidates.some(candidate => {
+    const parts = candidate?.content?.parts;
+    return Array.isArray(parts) && parts.some(part => nonEmptyText(part?.text) || nonEmptyText(part?.thoughtText ?? part?.thought_text) ||
+      nonEmptyText(geminiFunctionCall(part)?.name) || nonEmptyText((part?.inlineData ?? part?.inline_data)?.data) ||
+      nonEmptyText(part?.fileData?.fileUri ?? part?.file_data?.file_uri));
+  })) return true;
   if (nonEmptyText(chunk.message?.content) || nonEmptyText(chunk.message?.thinking)) return true;
 
-  const type = eventName || chunk.type || chunk.event;
+  const type = chunk.type || eventName || chunk.event;
   if (type === "response.output_item.added" &&
       (chunk.item?.type === RESPONSES_ITEM.FUNCTION_CALL || chunk.item?.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL) &&
       nonEmptyText(chunk.item.name)) return true;
@@ -108,6 +114,10 @@ export function normalizeResponseIdentity(value, requestedModel = null, state = 
     if (typeof requestedModel === "string" && requestedModel) set(payload, "model", requestedModel);
   } else if (typeof requestedModel === "string" && requestedModel) {
     const response = payload.response || payload.message || payload;
+    if (Array.isArray(response.candidates) || response.modelVersion !== undefined || response.model_version !== undefined) {
+      if (response.model_version !== undefined) set(response, "model_version", requestedModel);
+      if (response.modelVersion !== undefined || response.model_version === undefined) set(response, "modelVersion", requestedModel);
+    }
     if (response.object === "response" || response.type === "message" || (payload.response && typeof payload.type === "string" && payload.type.startsWith("response.")) || payload.type === "message_start") {
       set(response, "model", requestedModel);
     }
@@ -147,18 +157,15 @@ export function formatSSE(data, sourceFormat) {
   if (data === null || data === undefined) return "data: null\n\n";
   if (data?.done === true && Object.keys(data).length === 1) return "data: [DONE]\n\n";
 
-  // OpenAI Responses API format
-  if (data && data.event && data.data) {
-    const cleanedEventData = cleanUsagePayload(data.data);
-    return `event: ${data.event}\ndata: ${JSON.stringify(cleanedEventData)}\n\n`;
+  const wrapped = data.event && data.data;
+  let payload = cleanUsagePayload(wrapped || data);
+  if (isGoogleFormat(sourceFormat) && (payload.candidates || payload.usageMetadata || payload.response?.candidates || payload.response?.usageMetadata)) {
+    payload = googleResponseEnvelope(payload, sourceFormat);
   }
-
-  data = cleanUsagePayload(data);
-
-  // Claude format
-  if (sourceFormat === FORMATS.CLAUDE && data && data.type) {
-    return `event: ${data.type}\ndata: ${JSON.stringify(data)}\n\n`;
-  }
-
-  return `data: ${JSON.stringify(data)}\n\n`;
+  // GenerateContent clients accept data fields, not named SSE events. Never
+  // interpolate an upstream JSON string containing a line break into a field.
+  const event = sourceFormat === FORMATS.GEMINI ? null
+    : wrapped ? payload.type || data.event : sourceFormat === FORMATS.CLAUDE ? payload.type : null;
+  const header = typeof event === "string" && event && !/[\r\n\0]/.test(event) ? `event: ${event}\n` : "";
+  return `${header}data: ${JSON.stringify(payload)}\n\n`;
 }

@@ -10,6 +10,19 @@ const fixture = vi.hoisted(() => ({
 }));
 
 vi.mock("fs/promises", () => ({ default: fixture.fs }));
+
+// Observe authorization at the same file seam as the Windows profile. The
+// settings writer's real path, size and snapshot checks have separate fixtures.
+vi.mock("@/lib/cliTools/configFiles.js", async original => ({
+  ...await original(),
+  async readConfigFile(file) {
+    try { return { file, content: await fixture.fs.readFile(file), stat: {} }; }
+    catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      return { file, content: null, stat: null };
+    }
+  },
+}));
 vi.mock("os", async (importOriginal) => {
   const actual = await importOriginal();
   const overrides = { platform: () => "win32", homedir: () => "C:/fixture-home" };
@@ -89,6 +102,7 @@ describe("CLI status host-secret boundary", () => {
   it("limits overview data when called without trusted local context", async () => {
     const response = await allStatuses(request({}, "GET", "all-statuses"));
     expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
     const data = await response.json();
     expect(data.claude).toMatchObject({ installed: true, hasKitsuneRouter: true });
     expect(data.cowork).toEqual({ error: "Local only: CLI token required" });

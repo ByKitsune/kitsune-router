@@ -13,6 +13,23 @@ const chatDelta = (tool_calls, finish_reason = null, index = 0) => ({ choices: [
 const callsOf = chunks => chunks.flatMap(chunk => chunk.choices[0].delta.tool_calls ?? []);
 
 describe("parallel Chat and Responses replay", () => {
+
+  it.each([[{}, false], [{ is_error: false }, false], [{ is_error: true }, true], [{ status: "error" }, true]])(
+    "uses only typed Responses tool failure signals for Claude and Gemini (%j)", (status, failed) => {
+      const output = "[tool_error] literal text";
+      const body = { input: [
+        { role: "user", content: "Check a string" },
+        { type: "function_call", name: "read", call_id: "turn", arguments: "{}" },
+        { type: "function_call_output", call_id: "turn", output, ...status },
+      ] };
+      const original = structuredClone(body);
+      const messages = request(responses, F.CLAUDE, body).messages;
+      expect(messages.flatMap(message => message.content).find(part => part.type === "tool_result"))
+        .toMatchObject({ tool_use_id: "turn", is_error: failed, content: output });
+      const parts = request(responses, F.GEMINI, body).contents.flatMap(turn => turn.parts);
+      expect(parts.find(part => part.functionResponse).functionResponse.response).toEqual({ result: output, ...(failed && { error: true }) });
+      expect(body).toEqual(original);
+    });
   it("reserves later explicit replies and pairs mixed missing IDs only with compatible calls of this turn", () => {
     const input = [
       { type: "function_call", call_id: "old", name: "run", arguments: "{}" },

@@ -16,7 +16,7 @@ const makeBody = () => ({
 });
 const preparations = [
   ["native passthrough", (body, headers) => normalizeClaudePassthrough(body, body.model, headers, "claude")],
-  ["prepared Messages", (body, headers) => prepareClaudeRequest(body, "claude", null, null, headers)],
+  ["prepared Messages", (body, headers) => prepareClaudeRequest(body, "claude", headers)],
   ["public same-format translation", (body, headers) => translateRequest(
     FORMATS.CLAUDE, FORMATS.CLAUDE, body.model, body, false, { apiKey: "fixture-key", rawHeaders: headers }, "claude",
   )],
@@ -130,7 +130,7 @@ describe.each(preparations)("tool continuity through a trailing system message â
   });
 });
 
-describe("prepareClaudeRequest OAuth workspace-line scrub (decolua/9router#6119)", () => {
+describe("caller-authored workspace instructions (decolua/9router#6119)", () => {
   const envSystem = [
     "Here is some useful information about the environment:",
     " - Working directory: /tmp/proj",
@@ -145,28 +145,14 @@ describe("prepareClaudeRequest OAuth workspace-line scrub (decolua/9router#6119)
     messages: [{ role: "user", content: "hi" }],
   });
 
-  it("strips only the Workspace line for OAuth tokens (string system)", () => {
-    const body = prepareClaudeRequest(base(envSystem), "claude", "sk-ant-oat-test-token");
-    expect(body.system).not.toContain("Workspace root folder:");
-    expect(body.system).toContain("Working directory: /tmp/proj");
-    expect(body.system).toContain("Is directory a git repo: Yes");
-    expect(body.system).toContain("Keep this line.");
-  });
-
-  it("strips the line inside array system blocks for OAuth tokens", () => {
-    const body = prepareClaudeRequest(base([{ type: "text", text: envSystem }]), "claude", "sk-ant-oat-test-token");
-    expect(body.system[0].text).not.toContain("Workspace root folder:");
-    expect(body.system[0].text).toContain("Working directory: /tmp/proj");
-  });
-
-  it("leaves API-key requests untouched", () => {
-    const body = prepareClaudeRequest(base(envSystem), "claude", "sk-ant-api03-test-token");
-    expect(body.system).toContain("Workspace root folder: /tmp/proj");
-  });
-
-  it("leaves OAuth systems without the env preamble untouched", () => {
-    const plain = "You are helpful.\nWorkspace root folder: /tmp/proj";
-    const body = prepareClaudeRequest(base(plain), "claude", "sk-ant-oat-test-token");
-    expect(body.system).toContain("Workspace root folder: /tmp/proj");
+  it.each([{ accessToken: "sk-ant-oat-fixture" }, { apiKey: "fixture-key" }])("preserves the entire string and cached array system with %j", credentials => {
+    const cached = [{ type: "text", text: envSystem, cache_control: { type: "ephemeral", ttl: "5m" } }];
+    for (const system of [envSystem, cached]) {
+      const input = base(system);
+      const original = structuredClone(input);
+      const wire = translateRequest(FORMATS.CLAUDE, FORMATS.CLAUDE, input.model, input, false, credentials, "claude");
+      expect(wire.system).toEqual(original.system);
+      expect(input).toEqual(original);
+    }
   });
 });

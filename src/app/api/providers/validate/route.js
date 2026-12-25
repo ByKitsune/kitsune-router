@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { readRequestJson, RequestBodyError } from "@/shared/utils/requestJson.js";
 import { getProviderNodeById } from "@/models";
 import { isOpenAICompatibleProvider, isAnthropicCompatibleProvider, isCustomEmbeddingProvider, AI_PROVIDERS } from "@/shared/constants/providers";
 import { getDefaultModel, getProviderModels } from "open-sse/config/providerModels.js";
@@ -12,8 +13,9 @@ import { proxyAwareFetch } from "open-sse/utils/proxyFetch.js";
 import { normalizeProviderNodeBaseUrl, PROVIDER_NODE_URL_ERROR } from "open-sse/utils/providerNodeUrl.js";
 import { validateFalApiKey } from "open-sse/services/falValidation.js";
 import { validateTokenRouterKey } from "open-sse/services/tokenRouterValidation.js";
-import { validateAssemblyAiKey } from "@/lib/network/assemblyAiValidation.js";
+import { validateAudioKey } from "@/lib/network/audioKeyValidation.js";
 import { validateOpenCodeKey } from "open-sse/services/opencodeValidation.js";
+import { validateVertexConnection } from "open-sse/services/vertexProject.js";
 import { KITSUNE_API_USER_AGENT, PUBLIC_API_ORIGINS } from "open-sse/config/clientVersions.js";
 
 // Probe a webSearch/webFetch provider using its searchConfig/fetchConfig.
@@ -105,7 +107,12 @@ async function probeMediaProvider(provider, apiKey, providerSpecificData, fetch)
 // POST /api/providers/validate - Validate API key with provider
 export async function POST(request) {
   try {
-    const body = await request.json();
+    // Provider selection itself lives in this JSON. Bound the outer envelope
+    // before parsing a nested credential document or consulting a proxy pool.
+    const body = await readRequestJson(request, 1024 * 1024);
+    if (!body || typeof body !== "object" || Array.isArray(body) || typeof body.provider !== "string") {
+      return NextResponse.json({ error: "Provider and API key required" }, { status: 400 });
+    }
     const provider = normalizeProviderId(body.provider);
     const { apiKey, providerSpecificData } = body;
 
@@ -273,9 +280,9 @@ export async function POST(request) {
         });
       }
 
-      if (provider === "assemblyai") {
-        const { valid, error } = await validateAssemblyAiKey(apiKey, proxyOptions, validationSignal);
-        return NextResponse.json({ valid, error }, { headers: { "Cache-Control": "no-store" } });
+      if (["assemblyai", "deepgram", "elevenlabs"].includes(provider)) {
+        const result = await validateAudioKey(provider, apiKey, proxyOptions, validationSignal);
+        return NextResponse.json(result, { headers: { "Cache-Control": "no-store" } });
       }
 
       // Generic probe for webSearch/webFetch providers (config-driven)
@@ -479,13 +486,6 @@ export async function POST(request) {
           break;
         }
 
-        case "deepgram": {
-          const res = await fetch("https://api.deepgram.com/v1/projects", {
-            headers: { "Authorization": `Token ${apiKey}` },
-          });
-          isValid = res.ok;
-          break;
-        }
 
         case "blackbox": {
           const res = await fetch("https://api.blackbox.ai/chat/completions", {
@@ -505,35 +505,10 @@ export async function POST(request) {
           break;
         }
 
-        case "vertex": {
-          // Raw key: probe global endpoint (always 404 for unknown model, never 401)
-          // SA JSON: attempt token mint via JWT assertion
-          const saJson = (() => { try { const p = JSON.parse(apiKey); return p.type === "service_account" ? p : null; } catch { return null; } })();
-          if (saJson) {
-            // Validate SA JSON has required fields
-            isValid = !!(saJson.client_email && saJson.private_key && saJson.project_id);
-          } else {
-            // Raw key: probe Vertex — 404 means key is valid (model just doesn't exist), 401 means invalid key
-            const probeRes = await fetch(
-              `https://aiplatform.googleapis.com/v1/publishers/google/models/__probe__:generateContent?key=${apiKey}`,
-              { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }
-            );
-            isValid = probeRes.status !== 401 && probeRes.status !== 403;
-          }
-          break;
-        }
-
+        case "vertex":
         case "vertex-partner": {
-          const saJson = (() => { try { const p = JSON.parse(apiKey); return p.type === "service_account" ? p : null; } catch { return null; } })();
-          if (saJson) {
-            isValid = !!(saJson.client_email && saJson.private_key && saJson.project_id);
-          } else {
-            const probeRes = await fetch(
-              `https://aiplatform.googleapis.com/v1/publishers/google/models/__probe__:generateContent?key=${apiKey}`,
-              { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }
-            );
-            isValid = probeRes.status !== 401 && probeRes.status !== 403;
-          }
+          isValid = await validateVertexConnection(provider, apiKey, providerSpecificData, proxyOptions, validationSignal);
+          if (!isValid) error = "Vertex credential verification failed. Check the credential, project, location and proxy.";
           break;
         }
 
@@ -691,7 +666,9 @@ export async function POST(request) {
       error: isValid ? null : (error || "Invalid API key"),
     });
   } catch (error) {
-    console.log("Error validating API key:", error);
+    if (error instanceof RequestBodyError) {
+      return NextResponse.json({ valid: false, error: error.message }, { status: error.status });
+    }
     return NextResponse.json({ error: "Validation failed" }, { status: 500 });
   }
 }

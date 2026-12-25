@@ -490,8 +490,8 @@ describe("TTS account transport", () => {
     const result = await handleTtsCore({ provider: "cartesia", model: "sonic-3.6/synthetic", input: "fixture", credentials: credentials({}) });
     const reader = result.response.body.getReader();
     expect(Buffer.from((await reader.read()).value)).toEqual(audio);
-    source.error(new Error("synthetic audio interrupted after prefix"));
-    await expect(reader.read()).rejects.toThrow("synthetic audio interrupted after prefix");
+    source.error(new Error("synthetic private upstream diagnostic after prefix"));
+    await expect(reader.read()).rejects.toMatchObject({ code: "invalid_media_body", message: "Incomplete TTS audio stream" });
     reader.releaseLock();
     expect(upstream.body.locked).toBe(false);
   });

@@ -1,7 +1,8 @@
 import { readModelCatalogResponse } from "open-sse/utils/modelCatalog.js";
+import { readOAuthGrantBody } from "open-sse/utils/oauthDiagnostics.js";
+import { validToken } from "open-sse/services/tokenRefresh/grant.js";
 
 const XAI_DISCOVERY_MAX_BYTES = 64 * 1024;
-const XAI_TOKEN_MAX_BYTES = 128 * 1024;
 
 export function validateXaiOAuthEndpoint(rawUrl, field) {
   if (typeof rawUrl !== "string" || !rawUrl.trim()) throw new Error(`xai discovery ${field} is empty`);
@@ -42,9 +43,12 @@ export async function requestXaiDiscovery(fetcher, config, signal, proxyOptions)
 
 export async function readXaiTokenResponse(response, signal) {
   try {
-    return await readModelCatalogResponse(response, signal, { remaining: XAI_TOKEN_MAX_BYTES });
+    const data = await readOAuthGrantBody(response, signal);
+    if (data.error == null && data.error_code == null && validToken(data.access_token)
+      && (data.refresh_token == null || validToken(data.refresh_token))
+      && (data.token_type === undefined || (typeof data.token_type === "string" && data.token_type.toLowerCase() === "bearer"))) return data;
   } catch {
     signal.throwIfAborted();
-    throw new Error("Invalid xAI token endpoint response");
   }
+  throw new Error("Invalid xAI token endpoint response");
 }

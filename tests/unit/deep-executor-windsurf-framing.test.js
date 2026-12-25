@@ -21,7 +21,13 @@ async function translated(chunks) {
   const source = new Response(new ReadableStream({
     start(controller) { for (const chunk of chunks) controller.enqueue(chunk); controller.close(); },
   }));
-  const text = await new WindsurfExecutor().transformToSSE(source, "synthetic-windsurf-model").text();
+  const response = await new WindsurfExecutor().transformToSSE(source, "synthetic-windsurf-model");
+  const text = await response.text();
+  if (!response.ok) {
+    expect(response.status).toBe(502);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    return { text, events: [JSON.parse(text)] };
+  }
   return { text, events: text.split("\n").filter(line => line.startsWith("data: ") && line !== "data: [DONE]")
     .map(line => JSON.parse(line.slice(6))) };
 }
@@ -39,7 +45,7 @@ describe("Windsurf gRPC-web transport EOF integrity", () => {
     const { text, events } = await translated([new Uint8Array(bytes)]);
     expect(events.some(event => event.error?.message.includes("Incomplete gRPC-web frame"))).toBe(true);
     expect(successfulFinishes(events)).toEqual([]);
-    expect(text.match(/data: \[DONE\]/g)).toHaveLength(1);
+    expect(text).not.toContain("[DONE]");
   });
 
   it("preserves already-emitted text but reports a truncated later frame instead of success", async () => {

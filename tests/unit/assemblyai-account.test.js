@@ -36,7 +36,7 @@ afterEach(() => {
 });
 
 describe("AssemblyAI account admission (#5795)", () => {
-  it.each([[200, null], [401, "Invalid API key"], [403, "Invalid API key"], [429, "rate limited"], [503, "HTTP 503"], [302, "HTTP 302"]])(
+  it.each([[200, null], [401, "Invalid API key"], [403, "denied read access"], [429, "rate limited"], [503, "HTTP 503"], [302, "HTTP 302"]])(
     "runs a read-only authenticated probe when adding and testing an account (%i)", async (status, error) => {
       const cancel = vi.fn();
       io.proxy.mockImplementation(async () => new Response(new ReadableStream({
@@ -59,11 +59,36 @@ describe("AssemblyAI account admission (#5795)", () => {
       }
       expect(cancel).toHaveBeenCalledTimes(2);
       expect(io.direct).not.toHaveBeenCalled();
-      if ([200, 401, 403].includes(status)) {
-        expect(io.update).toHaveBeenCalledWith(io.saved.id, expect.objectContaining({ testStatus: status === 200 ? "active" : "error" }));
+      if ([200, 401].includes(status)) {
+        expect(io.update).toHaveBeenCalledWith(io.saved.id, expect.objectContaining({ testStatus: status === 200 ? "active" : "error" }),
+          expect.objectContaining({ expectedValues: expect.any(Object) }));
       } else expect(io.update).not.toHaveBeenCalled();
     },
   );
+
+  it.each([
+    ["elevenlabs", "https://api.elevenlabs.io/v1/user", "xi-api-key", ""],
+    ["deepgram", "https://api.deepgram.com/v1/projects", "Authorization", "Token "],
+  ])("refuses to bill %s validation or infer bad inference credentials from denied read access", async (provider, target, header, prefix) => {
+    const cancel = vi.fn();
+    io.proxy.mockImplementation(async () => new Response(new ReadableStream({ cancel }), { status: 403 }));
+    const saved = { ...io.saved, provider, apiKey: "fixture-read-key" };
+    const request = new Request("http://localhost/api/providers/validate", { method: "POST",
+      body: JSON.stringify({ ...saved, providerSpecificData: { baseUrl: "https://untrusted.invalid" } }),
+    });
+    const { testApiKeyConnection } = await import("@/app/api/providers/[id]/test/testUtils.js");
+    for (const result of [await (await validate(request)).json(), await testApiKeyConnection(saved, relay)]) {
+      expect(result).toMatchObject({ valid: false, inconclusive: true, error: expect.stringContaining("denied read access") });
+    }
+    expect(cancel).toHaveBeenCalledTimes(2);
+    for (const [url, init, proxy] of io.proxy.mock.calls) {
+      expect(url).toBe(target);
+      expect(init).toMatchObject({ method: "GET", redirect: "error", headers: { [header]: `${prefix}fixture-read-key` } });
+      expect(init.body).toBeUndefined();
+      expect(proxy).toBe(relay);
+    }
+    expect(io.direct).not.toHaveBeenCalled();
+  });
 
   it("pins direct probes and never rewrites an unavailable relay to the direct target", async () => {
     io.resolve.mockResolvedValueOnce({});

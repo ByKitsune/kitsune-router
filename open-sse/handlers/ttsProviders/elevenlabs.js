@@ -1,8 +1,12 @@
 // ElevenLabs TTS — voice id with optional model_id prefix
-import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
-import { discardTtsBody, getTtsTransport, readTtsBuffer, readTtsJson, streamingTtsAudio } from "./_base.js";
-import { createErrorResult } from "../../utils/error.js";
+import { discardTtsBody, getTtsTransport, readTtsJson, responseToBase64 } from "./_base.js";
+import { audioRejection } from "../audioTransport.js";
+import { invalidSpeech } from "./parameters.js";
+import { PROVIDER_MEDIA } from "../../providers/index.js";
+
+// Use the provider's ordinary MP3 default and avoid gated 44.1 kHz WAV/PCM.
+const OUTPUT_FORMATS = { mp3: "mp3_44100_128", pcm: "pcm_24000", wav: "wav_24000", opus: "opus_48000_128" };
 
 const VOICES_TTL = 24 * 60 * 60 * 1000;
 const _voicesCache = new Map(); // by API key
@@ -34,38 +38,27 @@ export default {
   async synthesize(text, model, credentials, responseFormat, options = {}) {
     const { fetch, signal } = getTtsTransport(credentials, options);
     if (!credentials?.apiKey) throw new Error("ElevenLabs API key required");
-    let modelId = "eleven_flash_v2_5";
-    let voiceId = model;
-    if (model && model.includes("/")) [modelId, voiceId] = model.split("/");
-    else if (/^eleven_/.test(model || "") && typeof options.voice === "string" && options.voice.trim()) {
-      modelId = model;
-      voiceId = options.voice.trim();
-    }
-
-    const res = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`, {
+    const [name, pathVoice] = model.split("/");
+    const explicit = pathVoice !== undefined || name.startsWith("eleven_");
+    const modelId = explicit ? name : "eleven_flash_v2_5";
+    if (options.audio) options.audio.model = modelId;
+    const voiceId = pathVoice ?? (explicit ? options.voice?.trim() : name);
+    if (!voiceId || !/^[A-Za-z0-9_-]+$/.test(voiceId)) return invalidSpeech("Select an ElevenLabs voice ID", "voice");
+    const format = responseFormat === "json" ? "mp3" : responseFormat ?? "mp3";
+    if (!Object.hasOwn(OUTPUT_FORMATS, format)) return invalidSpeech("Unsupported ElevenLabs audio format", "response_format");
+    const url = new URL(`${PROVIDER_MEDIA.elevenlabs.ttsConfig.baseUrl}/${encodeURIComponent(voiceId)}`);
+    if (format !== "mp3") url.searchParams.set("output_format", OUTPUT_FORMATS[format]);
+    const res = await fetch(url.toString(), {
       signal,
       method: "POST",
       headers: { "xi-api-key": credentials.apiKey, "Content-Type": "application/json" },
       body: JSON.stringify({
         text,
         model_id: modelId,
-        voice_settings: { stability: 0.5, similarity_boost: 0.75 },
+        ...options.elevenLabs,
       }),
     });
-    if (!res.ok) {
-      if ([400, 404, 422].includes(res.status)) {
-        discardTtsBody(res);
-        return { ...createErrorResult(400, "ElevenLabs rejected the requested speech parameters"), localFailure: true };
-      }
-      const err = await readTtsJson(res, signal).catch(() => { signal?.throwIfAborted(); return {}; });
-      throw new Error(err?.detail?.message || `ElevenLabs TTS failed: ${res.status}`);
-    }
-    if (responseFormat && responseFormat !== "json") {
-      const streaming = await streamingTtsAudio(res, "mp3", signal, 1024);
-      if (streaming) return streaming;
-    }
-    const buf = await readTtsBuffer(res, signal);
-    if (buf.byteLength < 1024) throw new Error("ElevenLabs TTS returned empty audio");
-    return { base64: Buffer.from(buf).toString("base64"), format: "mp3" };
+    if (!res.ok) return audioRejection(res, "ElevenLabs", options);
+    return responseToBase64(res, format, signal, responseFormat, format === "mp3" ? 1024 : 1, options.audio);
   },
 };

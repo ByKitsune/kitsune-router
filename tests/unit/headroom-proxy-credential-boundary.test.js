@@ -5,7 +5,7 @@ const fixture = vi.hoisted(() => ({ settings: {}, fetch: vi.fn() }));
 vi.mock("@/lib/localDb", () => ({ getSettings: async () => fixture.settings }));
 vi.mock("@/lib/headroom/detect", () => ({ DEFAULT_HEADROOM_URL: "http://127.0.0.1:8787" }));
 
-import { GET, forwardedHeaders } from "../../src/app/api/headroom/proxy/[...path]/route.js";
+import { GET } from "../../src/app/api/headroom/proxy/[...path]/route.js";
 
 const credentials = {
   "x-kitsune-router-peer-token": "synthetic-router-peer-secret",
@@ -33,7 +33,7 @@ afterEach(() => { vi.unstubAllGlobals(); });
 function request() {
   return new NextRequest("http://localhost:20128/api/headroom/proxy/stats?period=24h", { headers: {
     ...credentials, ...apiCredentials, accept: "application/json", "x-request-id": "synthetic-request-id",
-    "user-agent": "synthetic-ui-client", connection: "keep-alive",
+    "user-agent": "synthetic-ui-client", connection: "keep-alive, range", range: "bytes=1-10",
   } });
 }
 
@@ -51,25 +51,14 @@ async function dispatch(target) {
 }
 
 describe("Headroom reverse-proxy credential boundary", () => {
-  it("does not disclose router/CLI credentials or gateway API-key aliases to the configured remote service", async () => {
-    // The proxy now refuses non-loopback targets, so exercise the credential
-    // boundary directly on a non-loopback URL rather than through the route.
-    const headers = forwardedHeaders(request(), new URL("https://compressor.example.invalid:8787"));
-    for (const name of [...Object.keys(credentials), ...Object.keys(apiCredentials)]) {
-      expect(headers.has(name), name).toBe(false);
-    }
-    expect(headers.get("accept")).toBe("application/json");
-    expect(headers.get("x-request-id")).toBe("synthetic-request-id");
-    expect(headers.get("user-agent")).toBe("synthetic-ui-client");
-    expect(headers.has("connection")).toBe(false);
-    expect(headers.has("host")).toBe(false);
-  });
-
   it.each(["http://127.0.0.1:8787", "http://localhost:8787", "http://[::1]:8787"])(
-    "keeps the existing loopback auth forwarding policy at %s while removing router-private proof headers", async target => {
+    "isolates router and viewer credentials even for a loopback compressor at %s", async target => {
       const headers = await dispatch(target);
-      for (const name of Object.keys(credentials)) expect(headers.has(name), name).toBe(false);
-      for (const [name, value] of Object.entries(apiCredentials)) expect(headers.get(name)).toBe(value);
+      for (const name of [...Object.keys(credentials), ...Object.keys(apiCredentials), "range", "connection", "host"]) {
+        expect(headers.has(name), name).toBe(false);
+      }
+      expect(headers.get("accept")).toBe("application/json");
+      expect(headers.get("user-agent")).toBe("synthetic-ui-client");
       expect(headers.get("x-request-id")).toBe("synthetic-request-id");
     },
   );
@@ -98,6 +87,53 @@ describe("Headroom proxy target boundary", () => {
 });
 
 describe("Headroom dashboard links", () => {
+  it("keeps local redirects under the mount and refuses cross-origin locations, credentials and cookies", async () => {
+    fixture.settings = { headroomUrl: "http://127.0.0.1:8787/service" };
+    const proxy = location => {
+      fixture.fetch.mockResolvedValueOnce(new Response(null, { status: 303, headers: {
+        location, "set-cookie": "auth_token=untrusted", "x-kitsune-router-password": "secret",
+      } }));
+      return GET(request(), { params: { path: ["dashboard"] } });
+    };
+    const redirected = await proxy("/service/dashboard/settings?tab=profile");
+    expect(redirected.headers.get("location")).toBe("/api/headroom/proxy/dashboard/settings?tab=profile");
+    expect(redirected.headers.has("set-cookie")).toBe(false);
+    expect(redirected.headers.has("x-kitsune-router-password")).toBe(false);
+    for (const address of ["//unrelated.example/dashboard", "/other/dashboard", "http://user@127.0.0.1:8787/service/dashboard"]) {
+      const response = await proxy(address);
+      expect(response.status).toBe(502);
+      expect(response.headers.has("location")).toBe(false);
+    }
+    expect(fixture.fetch).toHaveBeenCalledTimes(4);
+  });
+
+  it("cancels oversized HTML instead of proxying partial content or leaving the stream alive", async () => {
+    fixture.settings = {};
+    const cancel = vi.fn();
+    fixture.fetch.mockResolvedValueOnce(new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new Uint8Array(2 * 1024 * 1024 + 1)); }, cancel,
+    }), { headers: { "content-type": "text/html" } }));
+    const response = await GET(request(), { params: { path: ["dashboard"] } });
+    expect(response.status).toBe(502);
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it("cancels a pending HTML body on browser disconnect", async () => {
+    fixture.settings = {};
+    const abort = new AbortController();
+    const client = new NextRequest(request(), { signal: abort.signal });
+    const ready = Promise.withResolvers();
+    const cancel = vi.fn();
+    fixture.fetch.mockResolvedValueOnce(new Response(new ReadableStream({
+      pull() { ready.resolve(); }, cancel,
+    }, { highWaterMark: 0 }), { headers: { "content-type": "text/html" } }));
+    const pending = GET(client, { params: { path: ["dashboard"] } });
+    await ready.promise;
+    abort.abort();
+    expect((await pending).status).toBe(499);
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
   it.each([
     [["dashboard"], "/dashboard/settings"],
     [["dashboard", "settings"], "/dashboard"],
@@ -106,7 +142,7 @@ describe("Headroom dashboard links", () => {
     fixture.fetch.mockResolvedValueOnce(new Response(
       `<a href="${href}">Headroom</a><form action='/dashboard/settings'></form><img src=/icon.png>
       <a href="//static.example.invalid/a">CDN</a><a href="relative">Relative</a>
-      <script>fetch("/stats-history"); fetch('/transformations/feed')</script>`,
+      <img src="/api/headroom/proxy/icon.png"><script>fetch("/stats-history"); fetch('/transformations/feed'); new EventSource('/transformations/feed?live=1')</script>`,
       {
         headers: {
           "content-type": "text/html",
@@ -126,6 +162,8 @@ describe("Headroom dashboard links", () => {
     expect(html).toContain('href="relative"');
     expect(html).toContain('fetch("/api/headroom/proxy/stats-history")');
     expect(html).toContain("fetch('/api/headroom/proxy/transformations/feed')");
+    expect(html).toContain("EventSource('/api/headroom/proxy/transformations/feed?live=1')");
+    expect(html).not.toContain("/api/headroom/proxy/api/headroom/proxy");
     expect(response.headers.has("content-length")).toBe(false);
     expect(response.headers.has("content-encoding")).toBe(false);
     expect(response.headers.has("etag")).toBe(false);

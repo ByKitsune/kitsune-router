@@ -1,10 +1,8 @@
-import open from "open";
 import { OAuthService } from "./oauth.js";
 import crypto from "crypto";
 import { XAI_CONFIG, XAI_PKCE_VERIFIER_BYTES } from "../constants/xai.js";
-import { startLocalServer } from "../utils/server.js";
 import { generateCodeVerifier, generateCodeChallenge, generateState } from "../utils/pkce.js";
-import { spinner as createSpinner } from "../utils/ui.js";
+import { spinner as createSpinner, browserLogin, loginFailure } from "../utils/ui.js";
 import { createRefreshOperation, getRefreshProxyKey, waitForRefresh } from "open-sse/services/tokenRefresh/dedup.js";
 import { FETCH_CONNECT_TIMEOUT_MS } from "open-sse/config/runtimeConfig.js";
 import { CACHE_LIMITS, setBounded } from "open-sse/utils/boundedCache.js";
@@ -186,45 +184,17 @@ export class XaiService extends OAuthService {
       const { authorizeUrl, tokenUrl } = await discoverEndpoints();
 
       spinner.text = `Starting local server on port ${XAI_CONFIG.loopbackPort}...`;
-      let callbackParams = null;
-      const { port, close } = await startLocalServer((params) => {
-        callbackParams = params;
-      }, XAI_CONFIG.loopbackPort);
-      const redirectUri = `http://127.0.0.1:${port}${XAI_CONFIG.callbackPath}`;
-      spinner.succeed(`Local server started on port ${port}`);
-
       const codeVerifier = generateCodeVerifier(XAI_PKCE_VERIFIER_BYTES);
       const codeChallenge = generateCodeChallenge(codeVerifier);
       const state = generateState();
-      const authUrl = this.buildXaiAuthUrl(redirectUri, state, codeChallenge, authorizeUrl);
-
-      console.log("\nOpening browser for xAI authentication...");
-      console.log(`If browser doesn't open, visit:\n${authUrl}\n`);
-      await open(authUrl);
-
-      spinner.start("Waiting for xAI authorization...");
-      await new Promise((resolve, reject) => {
-        const timeout = setTimeout(() => reject(new Error("Authentication timeout (5 minutes)")), 300000);
-        const iv = setInterval(() => {
-          if (callbackParams) {
-            clearInterval(iv);
-            clearTimeout(timeout);
-            resolve();
-          }
-        }, 100);
+      const { code, redirectUri } = await browserLogin(spinner, {
+        provider: "xai", state, host: "127.0.0.1", fixedPort: XAI_CONFIG.loopbackPort, path: XAI_CONFIG.callbackPath,
+        buildAuthUrl: uri => this.buildXaiAuthUrl(uri, state, codeChallenge, authorizeUrl),
       });
-      close();
-
-      if (callbackParams.error) {
-        throw new Error(callbackParams.error_description || callbackParams.error);
-      }
-      if (!callbackParams.code) throw new Error("No authorization code received");
-      if (callbackParams.state !== state) throw new Error("Invalid state parameter");
-
       spinner.start("Exchanging code for tokens...");
       const tokens = await this.exchangeXaiCode({
         tokenUrl,
-        code: callbackParams.code,
+        code,
         redirectUri,
         codeVerifier,
       });
@@ -233,8 +203,7 @@ export class XaiService extends OAuthService {
       spinner.succeed("xAI connected successfully!");
       return { tokens, email };
     } catch (error) {
-      spinner.fail(`Failed: ${error.message}`);
-      throw error;
+      throw loginFailure(spinner, error);
     }
   }
 }

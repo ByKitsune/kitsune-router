@@ -50,6 +50,31 @@ afterEach(async () => {
 });
 
 describe("isolated native usage ledger", () => {
+  it("retains missing token dimensions, corrected charges and cache lifetimes across native ledger reopen", async () => {
+    register();
+    install();
+    const partial = entry({ tokens: { total_tokens: 13, token_counts_partial: true, cost: 0, debug: secret } });
+    await repo.enqueueRequestUsage(partial);
+    close();
+    install();
+    await repo.enqueueRequestUsage(entry({ tokens: { prompt_tokens: 100, completion_tokens: 9, cached_tokens: 0,
+      cache_write_tokens: 12, cache_write_30m_tokens: 2, cache_write_12h_tokens: 10, cost: 0.005 } }));
+    await repo.enqueueRequestUsage(partial);
+    close();
+    commands.withSnapshot(file, handle => {
+      const rows = handle.query("SELECT tokens, cost FROM usageHistory ORDER BY id").all();
+      expect(rows).toHaveLength(2);
+      expect(JSON.parse(rows[0].tokens)).toEqual({ total_tokens: 13, token_counts_partial: true, cost: 0 });
+      expect(rows[0].cost).toBeNull();
+      expect(JSON.parse(rows[1].tokens)).toMatchObject({ cache_write_tokens: 12, cache_write_30m_tokens: 2, cache_write_12h_tokens: 10, cost: 0.005 });
+      const day = JSON.parse(handle.query("SELECT data FROM usageDaily").get().data);
+      for (const group of [day, day.byProvider[provider], ...Object.values(day.byEndpoint)]) {
+        expect(group).toMatchObject({ requests: 2, promptTokens: 100, completionTokens: 9, cost: null,
+          tokenCoverage: { prompt: 1, completion: 1, cached: 1, total: 0, remainder: 13 } });
+      }
+    });
+    expect(readFileSync(file).includes(secret)).toBe(false);
+  });
   it("commits an overlapping burst without profile data and deduplicates across restart", async () => {
     register();
     install();
@@ -74,6 +99,35 @@ describe("isolated native usage ledger", () => {
       const day = JSON.parse(handle.query("SELECT data FROM usageDaily").get().data);
       expect(day).toMatchObject({ requests: 80, promptTokens: 240, completionTokens: 160, cachedTokens: 80 });
       expect(handle.query("SELECT value FROM _meta WHERE key='totalRequestsLifetime'").get().value).toBe("80");
+    });
+    expect(readFileSync(file).includes(secret)).toBe(false);
+  });
+
+  it("keeps measured file audio units and charges separate from text quotes and private provider data", async () => {
+    register();
+    install();
+    await repo.enqueueRequestUsage(entry({ endpoint: "/v1/audio/transcriptions", tokens: {
+      audio_pricing_unavailable: true, prompt_tokens: 12, completion_tokens: 0, total_tokens: 12, cost: 0,
+      prompt_tokens_details: { audio_tokens: 9, text_tokens: 3, other: secret },
+      audio_duration_seconds: 3.4, usage_seconds: 4, input: secret, characters: secret,
+    } }));
+    await repo.enqueueRequestUsage(entry({ endpoint: "/api/v1/audio/speech", tokens: {
+      audio_pricing_unavailable: true, token_counts_missing: true, character_cost: 3.5, usage_characters: 12,
+      usage_voice_count: 1, audio_duration_ms: 501, cost: 0.025, voice: secret,
+    } }));
+    close();
+    commands.withSnapshot(file, handle => {
+      const [transcript, speech] = handle.query("SELECT tokens, cost FROM usageHistory ORDER BY id").all();
+      expect(transcript.cost).toBeNull();
+      expect(JSON.parse(transcript.tokens)).toMatchObject({
+        audio_pricing_unavailable: true, prompt_tokens: 12, completion_tokens: 0, cost: 0,
+        prompt_tokens_details: { audio_tokens: 9, text_tokens: 3 }, audio_duration_seconds: 3.4, usage_seconds: 4,
+      });
+      expect(speech.cost).toBeNull();
+      expect(JSON.parse(speech.tokens)).toEqual({
+        audio_pricing_unavailable: true, token_counts_missing: true, character_cost: 3.5, usage_characters: 12,
+        usage_voice_count: 1, audio_duration_ms: 501, cost: 0.025,
+      });
     });
     expect(readFileSync(file).includes(secret)).toBe(false);
   });

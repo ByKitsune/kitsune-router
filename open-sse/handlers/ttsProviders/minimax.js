@@ -1,5 +1,7 @@
 import { Buffer } from "node:buffer";
-import { readTtsText } from "./_base.js";
+import { readTtsJson } from "./_base.js";
+import { audioRejection } from "../audioTransport.js";
+import { MediaBodyError } from "../../utils/mediaBody.js";
 
 function hexToBase64(audioHex) {
   const clean = typeof audioHex === "string" ? audioHex.trim() : "";
@@ -11,7 +13,7 @@ function hexToBase64(audioHex) {
 }
 
 // MiniMax T2A HTTP: returns hex-encoded audio in non-streaming mode.
-export default async function minimaxTts({ baseUrl, apiKey, text, modelId, voiceId, fetch = globalThis.fetch, signal }) {
+export default async function minimaxTts({ baseUrl, apiKey, text, modelId, voiceId, fetch = globalThis.fetch, signal, audio }) {
   const res = await fetch(baseUrl, {
     signal,
     method: "POST",
@@ -37,23 +39,13 @@ export default async function minimaxTts({ baseUrl, apiKey, text, modelId, voice
     }),
   });
 
-  const rawText = await readTtsText(res, signal);
-  let data = {};
-  if (rawText) {
-    try { data = JSON.parse(rawText); } catch { data = {}; }
-  }
-
+  if (!res.ok) return audioRejection(res, "MiniMax Speech", { signal, audio });
+  const data = await readTtsJson(res, signal, audio);
   const baseResp = data.base_resp || data.baseResp || {};
   const statusCode = Number(baseResp.status_code ?? baseResp.statusCode ?? 0);
-  const statusMessage = baseResp.status_msg || baseResp.statusMsg || data.message || "";
-
-  if (!res.ok) {
-    throw new Error(statusMessage || rawText || `MiniMax TTS error (${res.status})`);
-  }
   if (statusCode !== 0) {
-    throw new Error(statusMessage || "MiniMax TTS upstream error");
+    throw new MediaBodyError("invalid_media_body", statusCode === 1008 ? "MiniMax TTS: insufficient quota" : "MiniMax TTS upstream error");
   }
-
   return {
     base64: hexToBase64(data.data?.audio),
     format: data.extra_info?.audio_format || data.extraInfo?.audioFormat || "mp3",

@@ -1,16 +1,18 @@
 import { AttemptWindowExpired, checkAttemptWindow } from "../services/attemptBudget.js";
 import { OPENAI_BLOCK } from "../translator/schema/index.js";
 import { detectFormat, getTargetFormat, resolveTransport, isOpenAICompatible } from "../services/provider.js";
+import { resolveCopilotWire, validateCopilotRequest } from "../services/copilotWire.js";
 import { readNativeOpenCodeHeaders } from "../utils/opencodeClientHeaders.js";
 import { rejectGoKimiDeferredTools, translateRequest } from "../translator/index.js";
 import { claude56Family } from "../translator/concerns/claude56.js";
 import { applyThinking, extractThinking, parseSuffix, stripThinkingSuffix } from "../translator/concerns/thinkingUnified.js";
-import { FORMATS } from "../translator/formats.js";
+import { FORMATS, isGoogleFormat } from "../translator/formats.js";
+import { bindRequestLogContext } from "../utils/requestLogContext.js";
 import { normalizeClaudePassthrough, anchorClaudeCache, clampClaudeOutputTokens, usesCallerClaudeCache } from "../translator/formats/claude.js";
 import { hasClaudeToolAllowlist } from "../translator/concerns/claudeToolAllowlist.js";
 import { createStreamController } from "../utils/streamHandler.js";
 import { discardAccountResponse, getAccountRoutingPolicy, isAccountRoutingFailure } from "../utils/accountTransport.js";
-import { UPSTREAM_DELIVERY_UNCONFIRMED } from "../config/accountTransport.js";
+import { retryVetoed, UPSTREAM_CAPACITY_ERRORS, UPSTREAM_DELIVERY_UNCONFIRMED, UpstreamHeadersTimeout } from "../config/accountTransport.js";
 import { ManagedRelayConfigurationError, unmarkedManagedRelayDenials } from "../config/managedRelay.js";
 import { safeRefreshErrorType } from "../utils/oauthDiagnostics.js";
 import { refreshWithRetry } from "../services/tokenRefresh.js";
@@ -48,17 +50,26 @@ import { normalizeToolSchemasForProvider } from "../utils/toolSchemaCompatibilit
 import { parseTimeMs } from "../services/oauthCredentialManager.js";
 import { redactAccountName } from "@/shared/utils/accountRedaction.js";
 import { cloneRequestBody } from "../utils/requestBody.js";
-import { normalizeGeminiContents, normalizeGeminiToolResultMedia } from "../translator/formats/gemini.js";
+import { normalizeGeminiContents, normalizeGeminiToolResultMedia, normalizeGoogleRequestAliases } from "../translator/formats/gemini.js";
+import { needsGoogleThinkingNormalization, normalizeGoogleThinkingAliases } from "../translator/concerns/googleThinking.js";
 import { isGemini4Model, isGpt63AstraModel } from "../config/models.js";
 import { validateSupportedParams } from "../translator/concerns/paramSupport.js";
 import { getGeminiServiceTierSelection, getServiceTierAccounting, prepareServiceTierRequest } from "../providers/serviceTiers.js";
-import { rejectUnsupportedDocuments } from "../translator/concerns/requestMedia.js";
+import { rejectUnsupportedDocuments, rejectUnsupportedTranslationMedia } from "../translator/concerns/requestMedia.js";
+import { hasIncurredUsage } from "../utils/incurredUsage.js";
+import { refreshAccessDecision } from "../services/providerAccess.js";
 import { getThinkingContext, setThinkingContext } from "../translator/concerns/thinking.js";
 import { startRequestPhase } from "../utils/requestTiming.js";
-import { REQUEST_SAFETY_ERROR_CODES, REQUEST_SAFETY_ERROR_MESSAGES, UPSTREAM_ACCOUNT_POLICY_DENIED } from "../config/errorConfig.js";
+import { IMAGE_PREFETCH_FAILURE, REQUEST_SAFETY_ERROR_CODES, REQUEST_SAFETY_ERROR_MESSAGES, UPSTREAM_ACCOUNT_POLICY_DENIED } from "../config/errorConfig.js";
+
+function localCapacityFailure(error) {
+  return error?.code !== UPSTREAM_DELIVERY_UNCONFIRMED &&
+    (UPSTREAM_CAPACITY_ERRORS.has(error?.code) || UPSTREAM_CAPACITY_ERRORS.has(error?.cause?.code));
+}
 
 function routingFailureMessage(error) {
   if (error instanceof ManagedRelayConfigurationError) return error.publicMessage;
+  if (localCapacityFailure(error)) return "The router is at capacity. Please try again shortly.";
   return error?.code === UPSTREAM_DELIVERY_UNCONFIRMED
     ? "The upstream may have accepted this request. Delivery could not be confirmed."
     : "Account routing configuration failed";
@@ -72,15 +83,15 @@ function attemptWindowFailure() {
 
 export function createChatRoutingFailure(error) {
   const uncertain = error?.code === UPSTREAM_DELIVERY_UNCONFIRMED;
+  const busy = localCapacityFailure(error);
   const message = routingFailureMessage(error);
-  const result = createErrorResult(HTTP_STATUS.BAD_GATEWAY, uncertain || error instanceof ManagedRelayConfigurationError ? message : `${message}; contact the administrator`, undefined, {
-    code: uncertain ? "upstream_delivery_unconfirmed" : "routing_configuration_error",
-  });
+  const result = createErrorResult(busy ? HTTP_STATUS.SERVICE_UNAVAILABLE : HTTP_STATUS.BAD_GATEWAY,
+    uncertain || busy || error instanceof ManagedRelayConfigurationError ? message : `${message}; contact the administrator`,
+    undefined, { code: uncertain ? "upstream_delivery_unconfirmed" : busy ? "upstream_capacity_unavailable" : "routing_configuration_error" });
   result.response.headers.set("x-should-retry", "false");
   return { ...result, localRoutingFailure: true };
 }
 
-const GOOGLE_WIRE_FORMATS = new Set([FORMATS.GEMINI, FORMATS.GEMINI_CLI, FORMATS.VERTEX, FORMATS.ANTIGRAVITY]);
 
 /**
  * Core chat handler - shared between SSE and Worker
@@ -110,6 +121,11 @@ export function stripContinuityFields(body) {
 }
 
 function requestParameterError(error) {
+  if (error?.code === IMAGE_PREFETCH_FAILURE.code) {
+    return createErrorResult(HTTP_STATUS.BAD_REQUEST, IMAGE_PREFETCH_FAILURE.message, undefined, {
+      type: "invalid_request_error", code: error.code, param: error.param,
+    });
+  }
   if (!REQUEST_SAFETY_ERROR_CODES.has(error?.code) && !["invalid_thinking_budget", "invalid_output_budget", "unsupported_parameter", "invalid_service_tier", "unsupported_service_tier"].includes(error?.code)) return null;
   return createErrorResult(HTTP_STATUS.BAD_REQUEST, REQUEST_SAFETY_ERROR_MESSAGES[error.code] || error.message, undefined, {
     type: "invalid_request_error", code: error.code, param: error.param,
@@ -162,7 +178,14 @@ function permanentDenialEvidence(status, responseBody, diagnostics) {
   return isPermanentAuthDenial(status, unquoted);
 }
 
-export async function handleChatCore({ attemptBudget, body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, onStreamOpen, onStreamFailed, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, sourceBody, providerThinking, providerServiceTier, clientSignal, proxyOptions: selectedProxyOptions = null }) {
+export async function handleChatCore({
+  attemptBudget, checkAdmission, body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess,
+  onDisconnect, onStreamOpen, onStreamFailed, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming,
+  rtkEnabled, headroomEnabled, headroomUrl, headroomTrustedLocal = false, headroomCompressUserMessages, headroomTimeoutMs,
+  cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, pxpipeEnabled, pxpipeMinChars,
+  pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, sourceBody, providerThinking,
+  providerServiceTier, clientSignal, proxyOptions: selectedProxyOptions = null,
+}) {
   const { provider, model } = modelInfo;
   const requestStartTime = Date.now();
   // Stable per-session color so all lines of one CLI conversation share a tag
@@ -176,6 +199,8 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
   const reqTag = log?.tagForSession ? log.tagForSession(sessionSeed) : (log?.nextTag ? log.nextTag() : "");
 
   const sourceFormat = sourceFormatOverride || detectFormat(body);
+  // Converters can drop extension fields; they cannot grant host filesystem scope.
+  const originalBody = provider === "devin-cli" ? sourceBody ?? clientRawRequest?.body ?? body : undefined;
   const preparationDone = startRequestPhase("request_prepare");
 
   // Each account/model attempt owns its mutations; retries keep the source history.
@@ -225,7 +250,23 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
   // whose wire format has no supported transport (for example MiniMax-M3:
   // OpenAI clients should stay on /chat/completions; other clients can fall
   // back to its declared Claude target).
-  const targetFormat = useTransport?.format || modelTargetFormat || getTargetFormat(provider, credentials);
+  // Resolve both facts once. A concurrent discovery must not switch the
+  // endpoint or re-interpret an already translated request on auth renewal.
+  const copilot = provider === "github" ? resolveCopilotWire(model, sourceFormat, credentials, selectedProxyOptions) : null;
+  const targetFormat = copilot?.format || useTransport?.format || modelTargetFormat || getTargetFormat(provider, credentials);
+  const googleSource = isGoogleFormat(sourceFormat);
+  // Admit native and translated requests through the same alias rules before
+  // any default can mask an explicit false, zero, or alternate spelling.
+  if (googleSource || isGoogleFormat(targetFormat)) {
+    try {
+      normalizeGoogleThinkingAliases(body);
+      if (googleSource) body = normalizeGoogleRequestAliases(body, targetFormat);
+    } catch (error) {
+      const invalidRequest = requestParameterError(error);
+      if (invalidRequest) return invalidRequest;
+      throw error;
+    }
+  }
   // A model-level translation target needs its matching endpoint as well.
   // Provider-default targets already use the executor's default transport.
   const targetTransport = goTransportWithCaller(provider,
@@ -241,6 +282,7 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
   // on/off → extended type (body.thinking), none/low/medium/high → effort type (body.reasoning_effort)
   const useProviderThinking = providerThinking?.mode && providerThinking.mode !== "auto" && !extractThinking(body);
   if (useProviderThinking) {
+    const sourceContext = getThinkingContext(body);
     const mode = providerThinking.mode;
     if (mode === "on" && !body.thinking) {
       log?.debug?.("THINK", "Applying provider thinking configuration");
@@ -251,7 +293,7 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
     } else if (!body.reasoning_effort) {
       body = { ...body, reasoning_effort: mode };
     }
-    setThinkingContext(body, { providerDefault: true, explicitBudget: false });
+    setThinkingContext(body, { ...sourceContext, providerDefault: true, explicitBudget: false });
   }
 
   const upstreamModel = getModelUpstreamId(alias, model, extractThinking(body));
@@ -278,8 +320,8 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
   // DeepSeek-TUI: interactive TUI panel sends stream:true and needs SSE.
   // Non-interactive mode (-p flag) sends without stream and can't parse SSE.
   // Only force non-streaming when client didn't explicitly request it.
-  const detectedTool = detectClientTool(clientRawRequest?.headers || {}, body);
-  if (detectedTool === "deepseek-tui" && body.stream !== true && !forceNodeStream) stream = false;
+  const clientTool = detectClientTool(clientRawRequest?.headers || {}, body);
+  if (clientTool === "deepseek-tui" && body.stream !== true && !forceNodeStream) stream = false;
 
   // Check client Accept header preference for non-streaming requests
   // This fixes AI SDK compatibility where clients send Accept: application/json
@@ -296,10 +338,9 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
   log?.debug?.("FORMAT", `${sourceFormat} → ${targetFormat} | stream=${stream}`);
 
   // Native CLI headers only enable passthrough when the actual wire format matches.
-  const clientTool = detectClientTool(clientRawRequest?.headers || {}, body);
   const responsesWire = (sourceFormat === FORMATS.OPENAI_RESPONSES || sourceFormat === FORMATS.CODEX) &&
     (targetFormat === FORMATS.OPENAI_RESPONSES || targetFormat === FORMATS.CODEX);
-  const googleWire = GOOGLE_WIRE_FORMATS.has(sourceFormat) && GOOGLE_WIRE_FORMATS.has(targetFormat);
+  const googleWire = googleSource && isGoogleFormat(targetFormat);
   const passthrough = isNativePassthrough(clientTool, provider) && (sourceFormat === targetFormat || responsesWire || googleWire);
 
   // Expose raw client headers to translators/executors for session-id resolution
@@ -307,28 +348,31 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
 
   try {
     validateSupportedParams(provider, upstreamModel, body, targetFormat, model, { sourceFormat, providerThinkingInjected: useProviderThinking });
+    // Pivots defer media until all parallel replies are present. Native
+    // Google lowering can also reject conflicting signature aliases.
+    if (googleSource && (passthrough || sourceFormat === targetFormat)) normalizeGeminiToolResultMedia(body);
   } catch (error) {
     const invalidRequest = requestParameterError(error);
     if (invalidRequest) return invalidRequest;
     throw error;
   }
 
-  // Legacy tool arrays must become typed media even on native Google passthrough.
-  if (GOOGLE_WIRE_FORMATS.has(sourceFormat)) normalizeGeminiToolResultMedia(body);
-
   // Documents must never disappear into an omitted-file placeholder, including
   // native passthrough. Reject unsupported routes before any billable dispatch.
   const capabilityModel = stripThinkingSuffix(model);
   const declared = await getDeclaredModelCaps(provider, capabilityModel);
-  let capabilities = withDeclaredCapabilities(getCapabilitiesForModel(provider, capabilityModel), declared, provider, capabilityModel);
+  const baseline = getCapabilitiesForModel(provider, capabilityModel);
+  let capabilities = withDeclaredCapabilities(copilot?.capabilities ? { ...baseline, ...copilot.capabilities } : baseline,
+    declared, provider, capabilityModel);
   // An unlisted compatible Chat model can accept native audio even when
   // there is no catalog entry (#6244). Preserve its input instead of silently
   // turning the request into text. An explicit operator denial is terminal.
-  const directAudio = sourceFormat === FORMATS.OPENAI && targetFormat === FORMATS.OPENAI
-    && Array.isArray(body.messages) && body.messages.some(message => Array.isArray(message?.content)
-      && message.content.some(block => block?.type === OPENAI_BLOCK.INPUT_AUDIO))
-    && isOpenAICompatible(provider);
-  if (directAudio) {
+  const codexResponses = provider === "codex" && (targetFormat === FORMATS.CODEX || targetFormat === FORMATS.OPENAI_RESPONSES);
+  const directAudio = sourceFormat === FORMATS.OPENAI &&
+    (codexResponses || (targetFormat === FORMATS.OPENAI && isOpenAICompatible(provider))) &&
+    Array.isArray(body.messages) && body.messages.some(message => Array.isArray(message?.content)
+      && message.content.some(block => block?.type === OPENAI_BLOCK.INPUT_AUDIO));
+  if (directAudio && !codexResponses) {
     if (declared?.audioInput === false) {
       return requestParameterError({ code: "unsupported_parameter", param: "messages",
         message: "Audio input is disabled for this custom model. Review its capabilities before sending audio." });
@@ -337,7 +381,13 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
   }
   let hasDocuments;
   try {
+    if (copilot) validateCopilotRequest(copilot, body, stream);
     hasDocuments = rejectUnsupportedDocuments(body, capabilities);
+    // Validate the unstripped source. A lossy modality downgrade must not
+    // convert an unsupported Codex attachment into a text-only paid request.
+    if (codexResponses && (sourceFormat === FORMATS.OPENAI || responsesWire)) {
+      rejectUnsupportedTranslationMedia(body, sourceFormat, targetFormat, provider, upstreamModel, capabilities);
+    }
   } catch (error) {
     const invalidRequest = requestParameterError(error);
     if (invalidRequest) return invalidRequest;
@@ -378,9 +428,14 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
   // media block from a body the client sent in the provider's OWN native format
   // would silently alter a request the gateway promised to pass through.
   try {
-    const n = await prefetchRemoteImages(body, sourceFormat, targetFormat, { signal: clientSignal });
+    const n = await prefetchRemoteImages(body, sourceFormat, targetFormat, { signal: clientSignal, required: true });
     if (n > 0) log?.debug?.("MODALITY", `prefetched ${n} remote image(s) for ${targetFormat}`);
-  } catch (e) { log?.warn?.("MODALITY", `image prefetch failed: ${e.message}`); }
+  } catch (error) {
+    if (clientSignal?.aborted) return createErrorResult(499, "Client closed request");
+    const rejected = requestParameterError(error);
+    if (rejected) return rejected;
+    throw error;
+  }
   if (clientSignal?.aborted) return createErrorResult(499, "Client closed request");
 
   let translatedBody;
@@ -396,9 +451,10 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
     // Gateway defaults, suffixes and compatibility controls still need the
     // destination's native schema when the caller uses Messages passthrough.
     const claudeReasoningAlias = targetFormat === FORMATS.CLAUDE && (provider === "claude" || provider === "anthropic") &&
-      (body.reasoning_effort !== undefined || body.reasoning !== undefined);
+      (body.reasoning_effort !== undefined || body.reasoning !== undefined || body.thinking?.type === "auto");
     try {
-      if (parseSuffix(upstreamModel).override || useProviderThinking || claudeReasoningAlias) {
+      if (parseSuffix(upstreamModel).override || useProviderThinking || claudeReasoningAlias ||
+        (googleWire && needsGoogleThinkingNormalization(body))) {
         applyThinking(targetFormat, upstreamModel, translatedBody, provider);
       }
       if (claudeReasoningAlias) {
@@ -417,7 +473,7 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
     }
   } else {
     try {
-      translatedBody = translateRequest(sourceFormat, targetFormat, upstreamModel, body, stream, credentials, provider, reqLogger, stripList, connectionId, clientTool, capabilities, { ownership: "owned", preserveCallerCache });
+      translatedBody = translateRequest(sourceFormat, targetFormat, upstreamModel, body, stream, credentials, provider, reqLogger, stripList, connectionId, clientTool, capabilities, { ownership: "owned", preserveCallerCache, googleNormalized: true });
     } catch (error) {
       const invalidRequest = requestParameterError(error);
       if (invalidRequest) return invalidRequest;
@@ -450,7 +506,7 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
 
   // Same-format and native passthrough bypass the request translators. Normalize
   // their actual outbound Parts too, without inventing a native tool result.
-  if (GOOGLE_WIRE_FORMATS.has(targetFormat) && isGemini4Model(upstreamModel)) {
+  if (isGoogleFormat(targetFormat) && isGemini4Model(upstreamModel)) {
     const request = translatedBody.request || translatedBody;
     if (Array.isArray(request.contents)) {
       request.contents = normalizeGeminiContents(request.contents, upstreamModel, { ensureUserTurns: false });
@@ -499,7 +555,7 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
   }
 
   // TTS models don't support tool messages/function calling
-  if (getModelType(alias, model) === "tts" && translatedBody.messages) {
+  if (modelType === "tts" && translatedBody.messages) {
     translatedBody.messages = translatedBody.messages.filter((msg) => msg.role !== "tool");
     delete translatedBody.tools;
   }
@@ -518,20 +574,26 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
   const tokenSaverEnabled = clientRawRequest?.headers?.[TOKEN_SAVER_HEADER]?.toLowerCase() !== "off";
 
   // RTK: compress tool_result content
-  const rtkStats = compressMessages(translatedBody, tokenSaverEnabled && rtkEnabled);
-  const rtkLine = formatRtkLog(rtkStats);
+  const rtkLine = tokenSaverEnabled && rtkEnabled ? formatRtkLog(compressMessages(translatedBody, true)) : null;
 
-  // Headroom: optional external proxy compression; fail open if proxy is absent.
-  const headroomDiagnostics = {};
-  const headroomStats = await compressWithHeadroom(translatedBody, { enabled: tokenSaverEnabled && headroomEnabled, url: headroomUrl, model: upstreamModel, format: finalFormat, compressUserMessages: headroomCompressUserMessages, timeoutMs: headroomTimeoutMs, diagnostics: headroomDiagnostics });
-  const headroomLine = formatHeadroomLog(headroomStats);
-  const headroomSizeLine = formatHeadroomSizeLog(headroomDiagnostics);
-  if (headroomLine) {
-    log?.info?.("HEADROOM", `${headroomLine}${headroomSizeLine ? ` | ${headroomSizeLine}` : ""}`);
-    if (isHeadroomPhantomSavings(headroomStats, headroomDiagnostics)) {
-      log?.warn?.("HEADROOM", `reported token delta, but outbound JSON shrank <5%; provider may bill near-original payload | ${formatHeadroomSizeLog(headroomDiagnostics)}`);
+  // Headroom: no async boundary or diagnostics allocation when disabled.
+  if (tokenSaverEnabled && headroomEnabled) {
+    const diagnostics = {};
+    const stats = await compressWithHeadroom(translatedBody, {
+      enabled: true, url: headroomUrl, model: upstreamModel, format: finalFormat, signal: clientSignal, trustedLocal: headroomTrustedLocal,
+      compressUserMessages: headroomCompressUserMessages, timeoutMs: headroomTimeoutMs, diagnostics,
+    });
+    const line = formatHeadroomLog(stats);
+    if (line) {
+      const size = formatHeadroomSizeLog(diagnostics);
+      log?.info?.("HEADROOM", `${line}${size ? ` | ${size}` : ""}`);
+      if (isHeadroomPhantomSavings(stats, diagnostics)) {
+        log?.warn?.("HEADROOM", `reported token delta, but outbound JSON shrank <5%; provider may bill near-original payload | ${size}`);
+      }
+    } else {
+      log?.warn?.("HEADROOM", `skipped: ${diagnostics.reason || "compression unavailable"}${diagnostics.endpoint ? ` (${diagnostics.endpoint})` : ""}`);
     }
-  } else if (tokenSaverEnabled && headroomEnabled) log?.warn?.("HEADROOM", `skipped: ${headroomDiagnostics.reason || "compression unavailable"}${headroomDiagnostics.endpoint ? ` (${headroomDiagnostics.endpoint})` : ""}`);
+  }
 
   // Token-saver flags accumulator for the single "⚙" log line below.
   const xf = rtkLine ? [rtkLine] : [];
@@ -550,10 +612,10 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
 
   // PXPIPE: image bulky context (Claude-format bodies only), last saver before dispatch
   let pxpipeSummary = null;
-  if (pxpipeEnabled) {
+  if (tokenSaverEnabled && pxpipeEnabled) {
     const pxpipeResult = await compressWithPxpipe(translatedBody, {
       enabled: true, format: finalFormat, model: upstreamModel,
-      minChars: pxpipeMinChars, timeoutMs: pxpipeTimeoutMs, transform: pxpipeTransform,
+      minChars: pxpipeMinChars, timeoutMs: pxpipeTimeoutMs, transform: pxpipeTransform, signal: clientSignal,
     });
     pxpipeSummary = pxpipeResult.summary;
     if (pxpipeResult.body) translatedBody = pxpipeResult.body;
@@ -575,9 +637,18 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
   if (attemptBudget?.expired()) return attemptWindowFailure();
 
   if (modelInfo.verifiedGoogleModel && translatedBody.model !== modelInfo.verifiedGoogleModel) {
-    const failure = createErrorResult(403, "Google model changed after access verification");
-    failure.response.headers.set("x-should-retry", "false");
-    return failure;
+    // No upstream call was made. A local binding mismatch cannot establish
+    // an upstream denial or start a cooldown for the verified model.
+    return createErrorResult(403, "Google model changed after access verification", null,
+      { requestScoped: true, noReplay: true });
+  }
+  // Discovery, remote media and compression may have outlived the selected
+  // credentials. A stale admission is local: no request, billing or cooldown.
+  if (checkAdmission) {
+    const admitted = await checkAdmission();
+    if (clientSignal?.aborted) return createErrorResult(499, "Client closed request");
+    if (attemptBudget?.expired()) return attemptWindowFailure();
+    if (!admitted) return { success: false, staleAdmission: true };
   }
   const executor = getExecutor(provider);
   let usageEventId = crypto.randomUUID();
@@ -631,13 +702,30 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
   // Execute request
   let providerResponse, providerUrl, providerHeaders, finalBody;
   let skipAccountRetry = false;
+  // Some adapters must read native events before they can return a Response.
+  // If they lose the handoff, no normal body consumer can see the receipt.
+  let preflightUsage;
+  const onUsageObserved = provider === "trae" || provider === "windsurf" || provider === "devin-cli"
+    ? usage => { preflightUsage = usage; } : undefined;
+  const failedPreflight = async aborted => {
+    pendingAttempt?.finish(true);
+    discardAccountResponse(providerResponse);
+    streamController.handleComplete();
+    try {
+      await acceptUsageRecord({ provider, model, connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp,
+        endpoint: clientRawRequest?.endpoint, tokens: preflightUsage, status: aborted ? "aborted" : "error", silent: true, serviceTier });
+    } catch (error) {
+      return createErrorResult(503, error.message, null, { code: error.code, noReplay: true });
+    }
+    return createErrorResult(aborted ? 499 : 502, aborted ? "Client closed request" : "Provider response interrupted after work began", null, { noReplay: true });
+  };
   // Most executors return their registry format. Cursor AgentService is an
   // exception: it is decoded by the executor into OpenAI-compatible output.
   let providerResponseFormat = targetFormat;
   const upstreamHeadersDone = startRequestPhase("upstream_headers");
   try {
     checkAttemptWindow(attemptBudget, streamController.signal);
-    const result = await executor.execute({ attemptBudget, model, body: translatedBody, stream, sourceFormat, clientWantsStream,
+    const result = await executor.execute({ attemptBudget, checkAdmission, model, body: translatedBody, stream, sourceFormat, targetFormat, clientWantsStream, copilot, originalBody, onUsageObserved,
       credentials, signal: streamController.signal, log, proxyOptions });
     providerResponse = result.response;
     skipAccountRetry = result.skipAccountRetry === true;
@@ -650,18 +738,27 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
   } catch (error) {
     const invalidRequest = requestParameterError(error);
     const cancelled = clientSignal?.aborted || streamController.signal?.aborted || error.name === "AbortError";
+    if (preflightUsage) return failedPreflight(cancelled);
     if (!cancelled && error instanceof AttemptWindowExpired) {
       streamController.handleComplete();
       return attemptWindowFailure();
     }
-    const routingFailure = isAccountRoutingFailure(error) || error?.code === "ACCOUNT_REDIRECT_REFUSED";
-    const status = cancelled ? 499 : invalidRequest ? HTTP_STATUS.BAD_REQUEST : HTTP_STATUS.BAD_GATEWAY;
+    if (!cancelled && error?.code === "STALE_CONNECTION_WRITE") {
+      streamController.handleComplete();
+      return { ...createErrorResult(503, "The selected connection changed before dispatch", null, { noReplay: true }), credentialsSuperseded: true };
+    }
+    const busy = localCapacityFailure(error);
+    const routingFailure = busy || isAccountRoutingFailure(error) || error?.code === "ACCOUNT_REDIRECT_REFUSED" ||
+      error?.code === UPSTREAM_DELIVERY_UNCONFIRMED;
+    const headerTimeout = !routingFailure && (error instanceof UpstreamHeadersTimeout ||
+      error?.code === "UND_ERR_HEADERS_TIMEOUT" || error?.cause?.code === "UND_ERR_HEADERS_TIMEOUT");
+    const status = cancelled ? 499 : invalidRequest ? HTTP_STATUS.BAD_REQUEST
+      : busy ? HTTP_STATUS.SERVICE_UNAVAILABLE : headerTimeout ? HTTP_STATUS.GATEWAY_TIMEOUT : HTTP_STATUS.BAD_GATEWAY;
     pendingAttempt?.finish(true);
     appendRequestLog({ model, provider, connectionId, status: `FAILED ${status}` }).catch(() => { });
     saveRequestDetail(buildRequestDetail({
       provider, model, connectionId,
       latency: { ttft: 0, total: Date.now() - requestStartTime },
-      tokens: { prompt_tokens: 0, completion_tokens: 0 },
       request: extractRequestConfig(body, stream),
       providerRequest: translatedBody || null,
       response: { error: routingFailure ? routingFailureMessage(error) : error.message || String(error), status, thinking: null },
@@ -679,19 +776,17 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
       return createChatRoutingFailure(error);
     }
     if (invalidRequest) return invalidRequest;
-    const errMsg = formatProviderError(error, provider, model, HTTP_STATUS.BAD_GATEWAY);
     if (log?.errorLine) {
-      log.errorLine(reqTag, "✗", `ERROR 502 · ${provider}/${model} · ${Date.now() - requestStartTime}ms\n    ${errMsg}${error.stack ? `\n    ${error.stack}` : ""}`);
+      log.errorLine(reqTag, "✗", `ERROR ${status} · ${provider}/${model} · ${Date.now() - requestStartTime}ms · ${headerTimeout ? "header timeout" : safeRefreshErrorType(error)}`);
     }
-    return createErrorResult(HTTP_STATUS.BAD_GATEWAY, errMsg);
+    if (headerTimeout) return createErrorResult(status, "Timed out waiting for upstream response headers", undefined, {
+      code: "upstream_headers_timeout", type: "timeout_error",
+    });
+    return createErrorResult(status, formatProviderError(error, provider, model, status));
   } finally { upstreamHeadersDone(); }
 
-  // Handle 401/403 - try token refresh (skip for noAuth providers).
-  // Permanent org-policy denials (Anthropic `oauth_not_allowed_for_organization`)
-  // can never be healed by refresh: skip the refresh+retry entirely so one
-  // denied credential doesn't burn refresh budget and lock every sibling
-  // account in turn. The normal error path below still locks this account
-  // (terminal, extended cooldown) and falls back once to the next account.
+  // Only an eligible credential can renew on an authentication error.
+  // A confirmed policy restriction stops the request before sibling selection.
   let providerErrorDiagnostics = null;
   let incurredUsage = null;
   let errorServiceTier = serviceTier;
@@ -708,21 +803,22 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
   };
   const readProviderError = () => parseUpstreamError(providerResponse, executor, (responseBody, capture) => {
     accountingUncertain = capture.uncertain;
-    incurredUsage = extractUsageFromResponse(responseBody);
+    incurredUsage = extractUsageFromResponse(responseBody) || preflightUsage;
     errorServiceTier = getServiceTierAccounting(provider, responseServiceTier(), responseBody);
     permanentDenial = permanentDenialEvidence(providerResponse.status, responseBody);
   }, { signal: streamController.signal });
   // A terminal upstream response (including a gateway behind a compatible
   // endpoint) must not be replayed by refresh, account or combo fallback.
-  const upstreamNoRetry = () => providerResponse.headers?.get?.("x-should-retry") === "false";
+  const upstreamNoRetry = () => retryVetoed(providerResponse) || hasIncurredUsage(preflightUsage);
   if (!executor.noAuth && (providerResponse.status === HTTP_STATUS.UNAUTHORIZED || providerResponse.status === HTTP_STATUS.FORBIDDEN) && !upstreamNoRetry()) {
     providerErrorDiagnostics = await readProviderError();
     // A Google authorization denial is not a request to try another identity.
     // Refresh expired OAuth before dispatch. Do not replay a rejected prompt.
-    permanentDenial ||= ["antigravity", "gemini-cli", "gemini"].includes(provider) ||
+    permanentDenial ||= providerErrorDiagnostics.noReplay === true || providerErrorDiagnostics.requestScoped === true ||
+      ["antigravity", "gemini-cli", "gemini"].includes(provider) ||
       Boolean(providerErrorDiagnostics.claudeAccessFailure) || providerErrorDiagnostics.code === UPSTREAM_ACCOUNT_POLICY_DENIED ||
       permanentDenialEvidence(providerResponse.status, null, providerErrorDiagnostics);
-    const alreadyIncurred = incurredUsage && (incurredUsage.prompt_tokens > 0 || incurredUsage.completion_tokens > 0 || incurredUsage.cost > 0 || incurredUsage.usage_invalid || incurredUsage.cache_write_invalid);
+    const alreadyIncurred = hasIncurredUsage(incurredUsage);
     const knownQuota = providerErrorDiagnostics.googleQuota === true ||
       (provider === "codex" && !!codexQuotaCode(providerErrorDiagnostics));
     const claudeForbidden = provider === "claude" && providerResponse.status === HTTP_STATUS.FORBIDDEN;
@@ -735,7 +831,7 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
     const noRefreshMaterial = typeof executor.canRefreshCredentials === "function"
       ? !executor.canRefreshCredentials(credentials)
       : false;
-    if (permanentDenial || alreadyIncurred || accountingUncertain || knownQuota || claudeForbidden || noRefreshMaterial) {
+    if (permanentDenial || alreadyIncurred || accountingUncertain || upstreamNoRetry() || knownQuota || claudeForbidden || noRefreshMaterial) {
       if (log?.line) log.line(reqTag, "⛔", `${accountingUncertain ? "ACCOUNTING UNCERTAIN" : noRefreshMaterial ? "NO REFRESH MATERIAL" : permanentDenial || claudeForbidden ? "UPSTREAM ACCESS DENIAL" : knownQuota ? "UPSTREAM QUOTA DEADLINE" : "INCURRED USAGE"} · ${provider}/${model} · skipping token refresh`);
     } else {
     try {
@@ -744,6 +840,10 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
       // refreshWithRetry's 2nd/3rd attempt reuses the already-consumed RT →
       // invalid_grant → auth_failed retryable=false.
       const newCredentials = await refreshWithRetry(async () => {
+        if (checkAdmission && !await checkAdmission()) {
+          throw Object.assign(new Error("The selected connection changed before refresh"), { code: "STALE_CONNECTION_WRITE" });
+        }
+        checkAttemptWindow(attemptBudget, streamController.signal);
         const result = await executor.refreshCredentials(credentials, log, proxyOptions, streamController.signal);
         if (result?.refreshToken && result.refreshToken !== credentials.refreshToken) {
           if (result.accessToken) credentials.accessToken = result.accessToken;
@@ -751,8 +851,11 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
         }
         return result;
       }, provider === "claude" ? 1 : 3, log, streamController.signal, attemptBudget);
+      const grantFailure = refreshAccessDecision(provider, newCredentials);
       if (provider === "claude" && newCredentials?.claudeAccessFailure) {
         claudeRefreshFailure = newCredentials.claudeAccessFailure;
+      } else if (grantFailure) {
+        providerErrorDiagnostics = { ...grantFailure, statusCode: grantFailure.status, request_id: providerErrorDiagnostics.request_id };
       } else if (newCredentials?.accessToken || newCredentials?.copilotToken) {
         if (log?.line) log.line(reqTag, "🔑", `TOKEN REFRESHED · ${provider}/${model}`);
         const previousSpecific = credentials.providerSpecificData;
@@ -768,10 +871,11 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
           }
         }
         try {
+          preflightUsage = null;
           usageEventId = crypto.randomUUID();
           usageTimestamp = new Date().toISOString();
           checkAttemptWindow(attemptBudget, streamController.signal);
-          const retryResult = await executor.execute({ attemptBudget, model, body: translatedBody, stream, sourceFormat, clientWantsStream,
+          const retryResult = await executor.execute({ attemptBudget, checkAdmission, model, body: translatedBody, stream, sourceFormat, targetFormat, clientWantsStream, copilot, originalBody, onUsageObserved,
             credentials, signal: streamController.signal, log, proxyOptions });
           providerResponse = retryResult.response;
           skipAccountRetry = retryResult.skipAccountRetry === true;
@@ -784,8 +888,10 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
           finalBody = retryResult.transformedBody ?? finalBody;
           providerResponseFormat = retryResult.responseFormat || targetFormat;
         } catch (error) {
+          if (preflightUsage) return failedPreflight(clientSignal?.aborted || streamController.signal?.aborted || error?.name === "AbortError");
           if (clientSignal?.aborted || streamController.signal?.aborted || error?.name === "AbortError"
-            || error instanceof AttemptWindowExpired || isAccountRoutingFailure(error) || error?.code === "ACCOUNT_REDIRECT_REFUSED") throw error;
+            || error instanceof AttemptWindowExpired || isAccountRoutingFailure(error) || error?.code === "ACCOUNT_REDIRECT_REFUSED"
+            || error?.code === "STALE_CONNECTION_WRITE") throw error;
           log?.warn?.("TOKEN", `${provider.toUpperCase()} | retry after refresh failed`);
         }
       } else {
@@ -821,6 +927,7 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
   // A refresh/refresh-retry catch must not turn caller cancellation back into
   // the original 401/403 and cool down or rotate a healthy account.
   if (providerResponse.ok && (clientSignal?.aborted || streamController.signal?.aborted)) {
+    if (preflightUsage) return failedPreflight(true);
     streamController.handleComplete();
     discardAccountResponse(providerResponse);
     return createErrorResult(499, "Client closed request");
@@ -863,21 +970,21 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
       provider, model, connectionId,
       ...(["gemini", "anthropic"].includes(provider) && { serviceTier: errorServiceTier }),
       latency: { ttft: 0, total: Date.now() - requestStartTime },
-      tokens: incurredUsage || { prompt_tokens: 0, completion_tokens: 0 },
+      tokens: incurredUsage,
       request: extractRequestConfig(body, stream),
       providerRequest: finalBody || translatedBody || null,
       response: { error: message, status: statusCode, thinking: null },
       pxpipe: pxpipeSummary,
       status: "error"
-    })).catch(() => { });
+    }, { httpStatus: statusCode, upstreamRequestId: diagnostics.request_id })).catch(() => { });
 
     const errMsg = formatProviderError(new Error(message), provider, model, statusCode);
     if (log?.errorLine) {
       let detail = providerUrl ? `\n    URL: ${providerUrl}` : "";
-      if (statusCode === 403 && message === "HTTP 403" && unmarkedManagedRelayDenials.has(providerResponse)) {
+      const unreadBody = unreadErrorBodyShape(providerResponse);
+      if (statusCode === 403 && unreadBody && unmarkedManagedRelayDenials.has(providerResponse)) {
         detail = "\n    The managed relay returned HTTP 403 with no local rejection marker. Check relay deployment access and provider model access.";
       }
-      const unreadBody = unreadErrorBodyShape(providerResponse);
       if (unreadBody) detail += `\n    Upstream error body has no readable message: ${unreadBody}`;
       log.errorLine(reqTag, "✗", `ERROR ${statusCode} · ${provider}/${model} · ${Date.now() - requestStartTime}ms${detail}\n    ${errMsg}`);
     }
@@ -886,7 +993,7 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
     const result = createErrorResult(statusCode, errMsg, resetsAtMs, anthropicResetAtMs === null
       ? diagnostics : { ...diagnostics, anthropicResetAtMs });
     if (skipAccountRetry) result.skipAccountRetry = true;
-    if (upstreamNoRetry()) result.response.headers.set("x-should-retry", "false");
+    if (upstreamNoRetry() || hasIncurredUsage(incurredUsage)) result.response.headers.set("x-should-retry", "false");
     if (["antigravity", "gemini-cli", "gemini"].includes(provider) &&
         [HTTP_STATUS.UNAUTHORIZED, HTTP_STATUS.FORBIDDEN].includes(result.status)) {
       result.response.headers.set("x-should-retry", "false");
@@ -905,7 +1012,10 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
   const sharedCtx = { onActivity: pendingAttempt?.touch, provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, serviceTier: responseServiceTier(), usageEventId, usageTimestamp, pxpipe: pxpipeSummary, reqTag, log };
   const appendLog = (extra) => appendRequestLog({ model, provider, connectionId, ...extra }).catch(() => { });
   const finishBufferedResult = result => {
-    if (result.success !== false) return result;
+    if (result.success !== false) {
+      result.contextWindow = capabilities.contextWindow;
+      return result;
+    }
     if (provider !== "codex") {
       // A failed conversion after HTTP success may already have incurred
       // generation. Don't replay it through another account or combo seat.
@@ -945,7 +1055,7 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
   if (!stream || (!clientWantsStream && providerRequiresStreaming)) {
     try {
       const result = await handleNonStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, reqLogger, toolNameMap, customToolNames, appendLog, signal: streamController.signal });
-      if (result.response?.headers?.get("x-should-retry") === "false") return result;
+      if (retryVetoed(result.response)) return result;
       if (clientSignal?.aborted || streamController.signal?.aborted) return createErrorResult(499, "Client closed request");
       return finishBufferedResult(result);
     } catch (error) {
@@ -955,15 +1065,17 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
   }
 
   // Streaming response
-  const { onStreamComplete: recordCompletion, onStreamAborted, streamDetailId } = buildOnStreamComplete({ ...sharedCtx, onStreamFailed });
-  const onStreamComplete = (...args) => {
+  const { onStreamComplete: recordCompletion, onStreamAborted: recordAbort, streamDetailId } = buildOnStreamComplete({ ...sharedCtx, onStreamFailed });
+  const onStreamAborted = bindRequestLogContext(recordAbort);
+  const onStreamComplete = bindRequestLogContext((...args) => {
     pendingAttempt?.finish();
     return recordCompletion(...args);
-  };
+  });
   const result = await handleStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, userAgent, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, onStreamAborted, streamDetailId });
   if ((forceNodeStream && !result.success) || upstreamNoRetry()) result.response.headers.set("x-should-retry", "false");
   // Transfer ownership only for a live body. Setup errors and a stream
   // which already ended are released by the caller's normal finally path.
+  if (result.success) result.contextWindow = capabilities.contextWindow;
   if (result.success && onStreamOpen && streamController.isConnected()) closeAccountStream = onStreamOpen();
   return result;
 }

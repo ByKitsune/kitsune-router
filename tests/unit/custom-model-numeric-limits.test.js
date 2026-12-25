@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { modelCapabilityPatch } from "@/shared/utils/providerCustomModels.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const saved = vi.hoisted(() => ({ rows: [], invalidate: vi.fn() }));
@@ -15,6 +15,13 @@ const base = { providerAlias: "private-node", id: "vendor/model", type: "llm" };
 async function post(fields) { return POST({ json: async () => ({ ...base, ...fields }) }); }
 
 describe("custom model explicit token limits", () => {
+  it("stores a native model discriminator separately from the custom service kind", async () => {
+    expect((await post({ kind: "stt", type: "model", caps: { audioInput: true } })).status).toBe(200);
+    expect((await (await GET()).json()).models[0]).toMatchObject({ type: "stt", caps: { audioInput: true } });
+    expect((await post({ type: "embedding", kind: "stt" })).status).toBe(400);
+    expect((await post({ id: "ambiguous|row" })).status).toBe(400);
+  });
+
   it("preserves separate total context, maximum input and output within caps", async () => {
     const caps = { contextWindow: 1050000, maxInput: 922000, maxOutput: 128000, vision: false };
     expect((await post({ caps })).status).toBe(200);
@@ -39,16 +46,23 @@ describe("custom model explicit token limits", () => {
     expect(saved.rows[0].caps).toEqual({ contextWindow: 300000, maxOutput: 8000 });
   });
 
-  it("dashboard modal exposes numeric limit inputs wired to caps (decolua/9router#6044)", () => {
-    const modal = readFileSync(new URL("../../src/app/(dashboard)/dashboard/providers/[id]/AddCustomModelModal.js", import.meta.url), "utf8");
-    for (const key of ["contextWindow", "maxInput", "maxOutput"]) {
-      expect(modal, key).toContain(`key: "${key}"`);
+  it("saves only edited declarations, preserving independent limits and intentional false values", async () => {
+    const initial = { contextWindow: 1000000, maxOutput: 128000, vision: true, audioInput: false, unlisted: true };
+    const patch = modelCapabilityPatch(initial, {
+      ...initial, contextWindow: "", maxInput: "900000", audioInput: null, vision: false, unlisted: false,
+    }, base.providerAlias, base.id);
+    expect((await post(patch)).status).toBe(200);
+    expect(saved.rows[0].caps).toEqual({ maxInput: 900000, vision: false });
+    expect(saved.rows[0].resetCaps.sort()).toEqual(["audioInput", "contextWindow", "unlisted"]);
+    expect(modelCapabilityPatch({}, { reasoning: true }, base.providerAlias, base.id).caps).toEqual({ reasoning: true });
+  });
+
+  it("does not silently clear malformed limits or let an editor advertise more than the gateway permits", () => {
+    for (const input of ["0", "2.5", "Infinity", "-42", "9007199254740993"]) {
+      expect(modelCapabilityPatch({}, { maxInput: input }, base.providerAlias, base.id).error).toMatch(/positive whole/);
     }
-    expect(modal).toContain('value={caps[key] ?? ""}');
-    // Save path coerces typed strings and drops blanks/invalid values rather
-    // than deriving limits from one another.
-    expect(modal).toContain("Number.isSafeInteger(value) && value > 0");
-    expect(modal).toContain("delete saveCaps[key]");
+    expect(modelCapabilityPatch({}, { maxOutput: "500000" }, "cmc", "MiniMaxAI/MiniMax-M3").error).toMatch(/gateway limit/);
+    expect(modelCapabilityPatch({}, { maxOutput: "500000" }, base.providerAlias, base.id).caps).toEqual({ maxOutput: 500000 });
   });
 
   it("preserves an explicit unlisted opt-in and drops unlisted:false (CLIProxyAPI#8945)", async () => {

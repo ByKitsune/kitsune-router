@@ -1,12 +1,12 @@
 "use client";
 
 import withRuntimeI18nPage from "@/i18n/withRuntimeI18nPage";
-
 import "../profile/operations.css";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Card, Button } from "@/shared/components";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
+import { FORMATS } from "open-sse/translator/formats.js";
 import dynamic from "next/dynamic";
 
 const Editor = dynamic(async () => {
@@ -30,299 +30,335 @@ const Editor = dynamic(async () => {
   return MonacoEditor;
 }, { ssr: false });
 
-// 7 steps matching requestLogger files exactly
-const STEPS = [
-  { id: 1, label: "Client Request",         file: "1_req_client.json",  lang: "json", desc: "Raw request from client" },
-  { id: 2, label: "Source Body",            file: "2_req_source.json",  lang: "json", desc: "After initial conversion" },
-  { id: 3, label: "OpenAI Intermediate",    file: "3_req_openai.json",  lang: "json", desc: "source → openai" },
-  { id: 4, label: "Target Request",         file: "4_req_target.json",  lang: "json", desc: "openai → target + URL + headers" },
-  { id: 5, label: "Provider Response",      file: "5_res_provider.txt", lang: "text", desc: "Raw SSE from provider" },
-  { id: 6, label: "OpenAI Response",        file: "6_res_openai.txt",   lang: "text", desc: "target → openai (response)" },
-  { id: 7, label: "Client Response",        file: "7_res_client.txt",   lang: "text", desc: "Final response to client" },
-];
-
-const EDITOR_OPTIONS = {
-  minimap: { enabled: false },
-  fontSize: 12,
-  lineNumbers: "on",
-  scrollBeyondLastLine: false,
-  wordWrap: "on",
-  automaticLayout: true,
+const OPTIONS = {
+  minimap: { enabled: false }, fontSize: 12, scrollBeyondLastLine: false,
+  wordWrap: "on", automaticLayout: true, links: false, wordBasedSuggestions: "off",
 };
+const STEPS = [
+  { id: 1, label: "Client Request", file: "1_req_client.json", action: "Extract source" },
+  { id: 2, label: "Source Body", file: "2_req_source.json", action: "To OpenAI" },
+  { id: 3, label: "OpenAI Intermediate", file: "3_req_openai.json", action: "Build target" },
+  { id: 4, label: "Target Request", file: "4_req_target.json", action: "Send" },
+  { id: 5, label: "Provider Response", file: "5_res_provider.txt", action: "To OpenAI" },
+  { id: 6, label: "OpenAI Response", file: "6_res_openai.txt", action: "To client" },
+  { id: 7, label: "Client Response", file: "7_res_client.txt" },
+].map(step => ({ ...step, options: { ...OPTIONS, ariaLabel: step.label } }));
+const FORMATS_BY_NAME = {
+  [FORMATS.OPENAI]: "OpenAI Chat",
+  [FORMATS.OPENAI_RESPONSES]: "OpenAI Responses",
+  [FORMATS.CLAUDE]: "Claude Messages",
+  [FORMATS.GEMINI]: "Gemini",
+};
+const MAX_BYTES = 4 * 1024 * 1024;
+const SIZE_ERROR = "Each stage and request must fit within 4 MiB.";
+const JSON_ERROR = "Enter a valid JSON object.";
+const RESPONSE_ERROR = "Use a complete, successful JSON or SSE response in the selected format.";
+
+// Only these local messages may be displayed. Never echo a parser exception,
+// upstream error body or failed diagnostic back into the dashboard.
+class WorkbenchError extends Error {}
+const fits = text => text.length <= MAX_BYTES && (text.length <= MAX_BYTES / 3 || new Blob([text]).size <= MAX_BYTES);
+const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
+
+function parseObject(text) {
+  let value;
+  try { value = JSON.parse(text); } catch { throw new WorkbenchError(JSON_ERROR); }
+  if (!record(value)) throw new WorkbenchError(JSON_ERROR);
+  return value;
+}
+
+// Bound indentation before allocating it: even a small, deeply nested file
+// can produce hundreds of megabytes of whitespace when pretty-printed.
+function indentBudget(value, remaining, depth = 0) {
+  if (!value || typeof value !== "object") return remaining;
+  if (depth > 128) return -1;
+  for (const key in value) {
+    remaining = indentBudget(value[key], remaining - 2 * depth - 4, depth + 1);
+    if (remaining < 0) return -1;
+  }
+  return remaining - 2 * depth - 1;
+}
+
+function displayJson(value, requireFormatting = false) {
+  const compact = JSON.stringify(value);
+  const bytes = compact.length < 64 * 1024 ? compact.length * 3 : new Blob([compact]).size;
+  if (bytes > MAX_BYTES) throw new WorkbenchError(SIZE_ERROR);
+  if (indentBudget(value, MAX_BYTES - bytes) >= 0) return JSON.stringify(value, null, 2);
+  if (requireFormatting) throw new WorkbenchError(SIZE_ERROR);
+  return compact;
+}
+
+async function readText(stream, signal) {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const parts = [], blocks = [];
+  let bytes = 0;
+  const cancel = () => { reader.cancel().catch(() => {}); };
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    while (true) {
+      signal.throwIfAborted();
+      const { value, done } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > MAX_BYTES) throw new WorkbenchError(SIZE_ERROR);
+      parts.push(decoder.decode(value, { stream: true }));
+      if (parts.length === 1024) { blocks.push(parts.join("")); parts.length = 0; }
+    }
+    signal.throwIfAborted();
+    parts.push(decoder.decode());
+    blocks.push(parts.join(""));
+    return blocks.join("");
+  } catch (error) {
+    cancel();
+    throw error;
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    reader.releaseLock();
+  }
+}
+
+async function post(step, body, signal) {
+  const send = step === 4;
+  const payload = JSON.stringify(send ? body : { step, body });
+  if (!fits(payload)) throw new WorkbenchError(SIZE_ERROR);
+  const response = await fetch(send ? "/api/translator/send" : "/api/translator/translate", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: payload, signal, redirect: "error",
+  });
+  if (!response.ok) {
+    response.body?.cancel().catch(() => {});
+    if (response.status === 413) throw new WorkbenchError(SIZE_ERROR);
+    if (response.status === 401 || response.status === 403) throw new WorkbenchError("Access denied. Check your session and provider policy.");
+    if (send) throw new WorkbenchError("Send failed. Check provider activity and usage before sending again.");
+    throw new WorkbenchError(step >= 5 ? RESPONSE_ERROR : "Check the request format, provider and model. Not all routes support previews.");
+  }
+  const text = await readText(response.body, signal);
+  if (send) {
+    if (!text.trim()) throw new WorkbenchError("The provider returned an empty response.");
+    return text;
+  }
+  const data = JSON.parse(text);
+  if (!data?.success || !record(data.result)) throw new WorkbenchError("The preview was not available.");
+  return data.result;
+}
+
+async function advance(id, content, meta, format, signal) {
+  if (id >= 5) {
+    const result = await post(id, { text: content, format, model: meta?.model }, signal);
+    return { text: result.text ?? displayJson(result.body) };
+  }
+  const envelope = parseObject(content);
+  const body = Object.hasOwn(envelope, "body") ? envelope.body : envelope;
+  if (!record(body)) throw new WorkbenchError(JSON_ERROR);
+  if (id <= 2) {
+    // Preserve an endpoint's dialect, not log URLs, query strings or headers.
+    const endpoint = typeof envelope.endpoint === "string" && envelope.endpoint.match(/\/v1\/(?:messages|responses|chat\/completions)(?=[?#]|$)/)?.[0];
+    const source = endpoint ? { endpoint, body } : body;
+    const result = await post(id, source, signal);
+    if (id === 1) return { text: displayJson(source), meta: result };
+    const { provider, model } = result.meta;
+    return { text: displayJson({ provider, model, body: result.body }), meta: result.meta };
+  }
+  // Old intermediate files contain just a Chat body. Resolve their model
+  // only on this explicit action, never against the previous request's route.
+  let model = envelope.model ?? body.model;
+  let provider = envelope.provider;
+  if (id === 3 && !provider && typeof model === "string") {
+    ({ model, provider } = await post(1, body, signal));
+  }
+  if (typeof provider !== "string" || !provider.trim() || typeof model !== "string" || !model.trim() || (id === 4 && body === envelope)) {
+    throw new WorkbenchError("Use a JSON envelope with provider, model and body.");
+  }
+  const payload = { provider, model, body };
+  if (id === 4 && body.stream === undefined && envelope.stream !== undefined) {
+    if (typeof envelope.stream !== "boolean") throw new WorkbenchError("Stream must be true or false.");
+    payload.stream = envelope.stream;
+  }
+  const result = await post(id, payload, signal);
+  return { text: id === 4 ? result : displayJson(result) };
+}
+
+function download(step, text) {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([text], { type: step.id <= 4 ? "application/json" : "text/plain;charset=utf-8" }));
+  link.download = step.file;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 0);
+}
 
 function TranslatorPage() {
   const [contents, setContents] = useState({});
-  const [expanded, setExpanded] = useState({ 1: true });
-  const [loading, setLoading] = useState({});
-  // Detected from step 1: { provider, model, sourceFormat, targetFormat }
+  const [expanded, setExpanded] = useState(1);
   const [meta, setMeta] = useState(null);
+  const [formats, setFormats] = useState({});
+  const [busy, setBusy] = useState(null);
+  const [error, setError] = useState(null);
+  const active = useRef(null);
+  const editor = useRef(null);
+  const { copy, copied } = useCopyToClipboard();
 
-  const setLoad = (key, val) => setLoading(prev => ({ ...prev, [key]: val }));
-  const setContent = (id, val) => setContents(prev => ({ ...prev, [id]: val }));
-  const toggle = (id) => setExpanded(prev => ({ ...prev, [id]: !prev[id] }));
+  useEffect(() => () => {
+    active.current?.abort();
+    active.current = null;
+  }, []);
 
-  const openNext = (nextId) => setExpanded(prev => {
-    const next = {};
-    STEPS.forEach(s => { next[s.id] = false; });
-    next[nextId] = true;
-    return next;
-  });
+  function stop() {
+    active.current?.abort();
+    active.current = null;
+    setBusy(null);
+  }
 
-  // Load file from logs/translator/
-  const handleLoad = async (stepId) => {
-    const step = STEPS.find(s => s.id === stepId);
-    setLoad(`load-${stepId}`, true);
-    try {
-      const res = await fetch(`/api/translator/load?file=${step.file}`);
-      const data = await res.json();
-      if (data.success) {
-        setContent(stepId, data.content);
-        if (stepId === 1) await detectMeta(data.content);
-      } else {
-        alert(data.error || "File not found");
-      }
-    } catch (e) {
-      alert(e.message);
+  function put(id, text, nextMeta) {
+    if (!fits(text)) throw new WorkbenchError(SIZE_ERROR);
+    setContents(previous => {
+      const next = { ...previous, [id]: text };
+      for (let later = id + 1; later <= STEPS.length; later++) delete next[later];
+      return next;
+    });
+    if (id <= 4) {
+      setMeta(nextMeta ?? null);
+      setFormats({ 5: nextMeta?.targetFormat, 6: nextMeta?.sourceFormat });
     }
-    setLoad(`load-${stepId}`, false);
-  };
+  }
 
-  // Step 1: detect provider/format from model field
-  const detectMeta = async (rawContent) => {
+  function edit(id, text) {
+    if (text === (contents[id] ?? "")) return;
+    stop();
     try {
-      const body = typeof rawContent === "string" ? JSON.parse(rawContent) : rawContent;
-      const res = await fetch("/api/translator/translate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ step: 1, body })
-      });
-      const data = await res.json();
-      if (data.success) setMeta(data.result);
-    } catch { /* ignore */ }
-  };
+      put(id, text);
+      setError(null);
+    } catch {
+      editor.current?.setValue(contents[id] ?? "");
+      setError({ id, message: SIZE_ERROR });
+    }
+  }
 
-  const save = (file, content) => fetch("/api/translator/save", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ file, content })
-  }).catch(() => {});
-
-  // Step 1 → Step 3: source → OpenAI intermediate
-  const handleToOpenAI = async () => {
-    setLoad("toOpenAI", true);
+  async function run(id, file) {
+    if (file) stop();
+    if (active.current) return;
+    const controller = new AbortController();
+    active.current = controller;
+    setError(null);
+    setBusy({ id, file: !!file });
     try {
-      const raw = contents[1];
-      const body = JSON.parse(raw);
-      // Save input: 1_req_client.json + 2_req_source.json (body only)
-      save("1_req_client.json", raw);
-      save("2_req_source.json", JSON.stringify({ timestamp: new Date().toISOString(), headers: {}, body: body.body || body }, null, 2));
-
-      const res = await fetch("/api/translator/translate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ step: 2, body })
-      });
-      const data = await res.json();
-      if (!data.success) { alert(data.error); return; }
-      const str = JSON.stringify(data.result.body, null, 2);
-      setContent(3, str);
-      openNext(3);
-    } catch (e) { alert(e.message); }
-    setLoad("toOpenAI", false);
-  };
-
-  // Step 3 → Step 4: OpenAI → target + build URL/headers
-  const handleToTarget = async () => {
-    setLoad("toTarget", true);
-    try {
-      const raw = contents[3];
-      const openaiBody = JSON.parse(raw);
-      // Save input: 3_req_openai.json
-      save("3_req_openai.json", raw);
-
-      const res = await fetch("/api/translator/translate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ step: 3, body: { ...openaiBody, provider: meta?.provider, model: meta?.model } })
-      });
-      const data = await res.json();
-      if (!data.success) { alert(data.error); return; }
-      // Embed provider + model so Send works even without meta
-      const step4Content = { ...data.result, provider: meta?.provider, model: meta?.model };
-      setContent(4, JSON.stringify(step4Content, null, 2));
-      openNext(4);
-    } catch (e) { alert(e.message); }
-    setLoad("toTarget", false);
-  };
-
-  // Step 4 → Step 5: send to provider via executor
-  const handleSend = async () => {
-    setLoad("send", true);
-    try {
-      const raw = contents[4];
-      const step4 = JSON.parse(raw);
-      // Save input: 4_req_target.json
-      save("4_req_target.json", raw);
-
-      // Read provider/model from step4 content (embedded during build), fallback to meta
-      const provider = step4.provider || meta?.provider;
-      const model = step4.model || meta?.model;
-
-      if (!provider || !model) {
-        alert("Missing provider or model. Please run step 1 first to detect them.");
-        return;
-      }
-
-      const res = await fetch("/api/translator/send", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ provider, model, body: step4.body || step4 })
-      });
-
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ error: res.statusText }));
-        alert(err.error || "Send failed");
-        return;
-      }
-
-      // Accumulate streaming response
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let full = "";
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        full += decoder.decode(value, { stream: true });
-      }
-
-      setContent(5, full);
-      openNext(5);
-
-      // Save to logs/translator/5_res_provider.txt
-      await fetch("/api/translator/save", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ file: "5_res_provider.txt", content: full })
-      });
-    } catch (e) {
-      alert(e.message);
+      if (file?.size > MAX_BYTES) throw new WorkbenchError(SIZE_ERROR);
+      // A failed rerun must not leave the previous, apparently current result
+      // available to Send. Failed imports, on the other hand, preserve drafts.
+      if (!file) put(id, contents[id], id <= 2 ? null : meta);
+      const result = file ? { text: await readText(file.stream(), controller.signal) }
+        : await advance(id, contents[id], meta, formats[id], controller.signal);
+      if (active.current !== controller) return;
+      const destination = file ? id : id + 1;
+      put(destination, result.text, file ? null : result.meta ?? meta);
+      setExpanded(destination);
+      document.getElementById(`translator-button-${destination}`)?.focus();
+    } catch (cause) {
+      if (active.current !== controller) return;
+      const fallback = file ? "Could not read this file as UTF-8." : "The response could not be read completely. Check the connection.";
+      setError({ id, message: cause instanceof WorkbenchError ? cause.message : fallback });
     } finally {
-      setLoad("send", false);
+      if (active.current === controller) {
+        active.current = null;
+        setBusy(null);
+      }
     }
-  };
-
-  const { copy } = useCopyToClipboard();
-
-  const handleCopy = async (id) => {
-    if (!contents[id]) return;
-    copy(contents[id], `translator-step-${id}`);
-  };
-
-  const handleFormat = (id) => {
-    try {
-      const obj = JSON.parse(contents[id]);
-      setContent(id, JSON.stringify(obj, null, 2));
-    } catch { /* not JSON, skip */ }
-  };
-
-  // Render action button per step
-  const getAction = (stepId) => {
-    if (stepId === 1) return <Button size="sm" icon="arrow_forward" loading={loading["toOpenAI"]} onClick={handleToOpenAI}>→ OpenAI</Button>;
-    if (stepId === 3) return <Button size="sm" icon="arrow_forward" loading={loading["toTarget"]} onClick={handleToTarget}>→ Target</Button>;
-    if (stepId === 4) return <Button size="sm" icon="send" loading={loading["send"]} onClick={handleSend}>Send</Button>;
-    return null;
-  };
+  }
 
   return (
     <div className="operations-page">
-      {/* Header */}
       <div className="operations-heading operations-heading-row">
         <div>
-          <p className="mb-2 text-[11px] font-semibold uppercase tracking-[0.18em] text-primary">Developer workspace</p>
-          <h1 className="text-2xl font-semibold tracking-[-0.045em] text-text-main sm:text-3xl">Follow every transformation</h1>
-          <p className="text-sm text-text-muted mt-1">Replay request flow — matches log files</p>
+          <h1 className="text-2xl font-semibold text-text-main sm:text-3xl">Follow every transformation</h1>
+          <p className="text-sm text-text-muted">Load a file or paste a request. Previews run on the router without provider credentials. Only Send contacts a provider.</p>
+          <p className="mt-1 text-sm text-text-muted">Drafts stay in this tab. Editing or rerunning a stage clears later stages. Keep downloads private. Limit: 4 MiB per stage and request.</p>
         </div>
         {meta && (
-          <div className="flex min-w-0 flex-wrap items-center gap-2 xl:max-w-lg xl:justify-end">
-            <MetaBadge label="src" value={meta.sourceFormat} color="blue" />
-            <span className="material-symbols-outlined text-text-muted text-[14px]">arrow_forward</span>
-            <MetaBadge label="dst" value={meta.targetFormat} color="orange" />
-            <MetaBadge label="provider" value={meta.provider} color="green" />
-            <MetaBadge label="model" value={meta.model} color="purple" />
+          <div translate="no" className="flex min-w-0 max-w-full flex-col gap-1 break-all font-mono text-sm">
+            <span className="text-text-main">{meta.provider}/{meta.model}</span>
+            <span className="text-text-muted">{meta.sourceFormat} → {meta.targetFormat}</span>
           </div>
         )}
       </div>
-
-      {STEPS.map((step) => {
-        const action = getAction(step.id);
-        const isExpanded = !!expanded[step.id];
-        const content = contents[step.id] || "";
-
+      {STEPS.map(step => {
+        const { id, label } = step;
+        const open = expanded === id;
+        const content = contents[id] ?? "";
+        const chooseFormat = id === 5 || id === 6;
+        const format = Object.hasOwn(FORMATS_BY_NAME, formats[id]) ? formats[id] : "";
         return (
-          <Card key={step.id} padding="none" className="operations-stage min-w-0 overflow-hidden">
-            <div className="space-y-4 p-4 sm:p-6">
-              {/* Step header */}
-              <div className="flex min-w-0 flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                <button type="button" onClick={() => toggle(step.id)} aria-expanded={isExpanded} aria-controls={`translator-stage-${step.id}`} className="group flex min-h-11 min-w-0 flex-1 flex-wrap items-center gap-3 text-left">
-                  <span className="material-symbols-outlined text-[20px] text-text-muted group-hover:text-primary transition-colors">
-                    {isExpanded ? "expand_more" : "chevron_right"}
-                  </span>
-                  <span className="operations-stage-number">{step.id}</span>
-                  <h3 className="text-sm font-semibold text-text-main">{step.label}</h3>
-                  <span className="hidden min-w-0 truncate font-mono text-xs text-text-muted/60 md:inline">{step.file}</span>
-                  {content && <span className="text-xs text-green-500">({content.length} chars)</span>}
+          <Card key={id} padding="none" className="operations-stage min-w-0 overflow-hidden">
+            <div className="space-y-3 p-4 sm:p-5">
+              <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                <button type="button" id={`translator-button-${id}`} onClick={() => setExpanded(open ? null : id)} aria-expanded={open} aria-controls={`translator-stage-${id}`} className="flex min-h-11 min-w-0 flex-1 flex-wrap items-center gap-2 text-left">
+                  <span aria-hidden="true" className="material-symbols-outlined text-[20px] text-text-muted">{open ? "expand_more" : "chevron_right"}</span>
+                  <span className="operations-stage-number">{id}</span>
+                  <span className="text-sm font-semibold text-text-main">{label}</span>
+                  <span translate="no" className="break-all font-mono text-xs text-text-muted">{step.file}</span>
+                  {content && <span aria-hidden="true" className="material-symbols-outlined text-[18px] text-primary">description</span>}
                 </button>
-                {!isExpanded && (
-                  <div className="flex gap-1 shrink-0">
-                    <Button aria-label={`Load ${step.label}`} size="sm" variant="ghost" icon="folder_open" loading={loading[`load-${step.id}`]} onClick={() => handleLoad(step.id)} />
-                    {action}
-                  </div>
+                {busy?.id === id && <Button size="sm" icon="stop" variant="danger" onClick={() => {
+                  stop();
+                  if (id === 4 && !busy.file) setError({ id, message: "Stopped. The provider may still charge for accepted work." });
+                }}>Stop</Button>}
+              </div>
+              <div id={`translator-stage-${id}`} hidden={!open} className="space-y-3">
+                {open && (
+                  <>
+                    {id === 4 && <p className="text-sm text-text-muted">Only provider, model, body and stream mode are sent. The executor supplies the final URL, headers and credentials.</p>}
+                    {chooseFormat && <p className="text-sm text-text-muted">Preview complete JSON or SSE responses. Only OpenAI Chat preserves multiple choices. Other formats can still be downloaded.</p>}
+                    {chooseFormat && (
+                      <label className="flex min-w-0 flex-wrap items-center gap-2 text-sm text-text-main">
+                        {id === 5 ? "Provider format" : "Client format"}
+                        <select className="min-h-10 max-w-full rounded-lg border border-border bg-surface px-2" value={format} onChange={event => {
+                          stop();
+                          setError(null);
+                          put(id, content);
+                          setFormats({ ...formats, [id]: event.target.value });
+                        }}>
+                          <option value="">Select format</option>
+                          {Object.entries(FORMATS_BY_NAME).map(([value, name]) => <option key={value} value={value}>{name}</option>)}
+                        </select>
+                      </label>
+                    )}
+                    <div data-i18n-skip translate="no" className="min-w-0 overflow-hidden rounded-lg border border-border-subtle">
+                      <Editor height="min(400px, 52vh)" defaultLanguage={id <= 4 ? "json" : "plaintext"} value={content}
+                        onMount={instance => { editor.current = instance; }} saveViewState={false}
+                        onChange={value => edit(id, value ?? "")} theme="vs-dark" options={step.options} />
+                    </div>
+                    <div className="operations-toolbar">
+                      <div className="flex flex-wrap gap-2">
+                        <input hidden type="file" id={`translator-file-${id}`} aria-label={`Load ${label}`} accept=".json,.txt" onChange={event => {
+                          const file = event.target.files?.[0];
+                          event.target.value = "";
+                          if (file) run(id, file);
+                        }} />
+                        <Button size="sm" variant="outline" icon="folder_open" loading={busy?.id === id && busy.file} onClick={() => document.getElementById(`translator-file-${id}`).click()}>Load</Button>
+                        <Button size="sm" variant="outline" icon="download" disabled={!content} onClick={() => download(step, content)}>Download</Button>
+                        <Button size="sm" variant="outline" icon="content_copy" disabled={!content} onClick={() => copy(content, id)}>{copied === id ? "Copied" : "Copy"}</Button>
+                        {id <= 4 && <Button size="sm" variant="outline" icon="data_object" disabled={!content || !!busy} onClick={() => {
+                          try {
+                            setContents({ ...contents, [id]: displayJson(parseObject(content), true) });
+                            setError(null);
+                          } catch (cause) { setError({ id, message: cause instanceof WorkbenchError ? cause.message : JSON_ERROR }); }
+                        }}>Format</Button>}
+                      </div>
+                      {step.action && (
+                        <div className="flex min-w-0 flex-wrap items-center gap-2">
+                          {id === 4 && <span id="translator-charge" className="text-sm font-medium text-text-main">Send uses an active provider and may incur charges.</span>}
+                          <Button size="sm" icon={id === 4 ? "send" : "arrow_forward"} aria-describedby={id === 4 ? "translator-charge" : undefined}
+                            loading={busy?.id === id && !busy.file} disabled={!content || !!busy || (chooseFormat && !format)} onClick={() => run(id)}>{step.action}</Button>
+                        </div>
+                      )}
+                    </div>
+                  </>
                 )}
               </div>
-
-              {/* Expanded content */}
-              {isExpanded && (
-                <div id={`translator-stage-${step.id}`} className="space-y-4">
-                  <div className="min-w-0 overflow-hidden rounded-lg border border-border-subtle">
-                    <Editor
-                      height="400px"
-                      defaultLanguage={step.lang === "text" ? "plaintext" : "json"}
-                      value={content}
-                      onChange={(v) => {
-                        setContent(step.id, v || "");
-                        if (step.id === 1) detectMeta(v || "");
-                      }}
-                      theme="vs-dark"
-                      options={EDITOR_OPTIONS}
-                    />
-                  </div>
-                  <div className="flex gap-2 flex-wrap">
-                    <Button size="sm" variant="outline" icon="folder_open" loading={loading[`load-${step.id}`]} onClick={() => handleLoad(step.id)}>Load</Button>
-                    <Button size="sm" variant="outline" icon="data_object" onClick={() => handleFormat(step.id)}>Format</Button>
-                    <Button size="sm" variant="outline" icon="content_copy" onClick={() => handleCopy(step.id)}>Copy</Button>
-                    {action}
-                  </div>
-                </div>
-              )}
+              {error?.id === id && <p role="alert" className="text-sm text-red-600 dark:text-red-400">{error.message}</p>}
             </div>
           </Card>
         );
       })}
     </div>
-  );
-}
-
-function MetaBadge({ label, value, color }) {
-  const colors = {
-    blue: "bg-blue-500/10 text-blue-500",
-    orange: "bg-orange-500/10 text-orange-500",
-    green: "bg-green-500/10 text-green-500",
-    purple: "bg-purple-500/10 text-purple-500",
-  };
-  return (
-    <span className={`inline-flex min-w-0 max-w-full items-center gap-1 break-all rounded-lg px-2.5 py-1.5 font-mono text-xs ${colors[color]}`}>
-      <span className="text-text-muted/70 font-sans text-[10px]">{label}:</span>{value}
-    </span>
   );
 }
 

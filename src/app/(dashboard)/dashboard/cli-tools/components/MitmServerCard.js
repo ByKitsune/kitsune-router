@@ -2,6 +2,8 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { Card, Button, Badge, Input } from "@/shared/components";
+import { isLiteralKey } from "@/lib/cliTools/keySyntax.js";
+import ApiKeySelect from "./ApiKeySelect";
 
 const DEFAULT_MITM_ROUTER_BASE = "http://localhost:20128";
 
@@ -9,12 +11,12 @@ const DEFAULT_MITM_ROUTER_BASE = "http://localhost:20128";
  * Shared MITM infrastructure card — manages SSL cert + server start/stop.
  * DNS per-tool is handled separately in MitmToolCard.
  */
-export default function MitmServerCard({ apiKeys, cloudEnabled, onStatusChange }) {
+export default function MitmServerCard({ apiKeys, onStatusChange }) {
   const [status, setStatus] = useState(null);
   const [loading, setLoading] = useState(false);
   const [showPasswordModal, setShowPasswordModal] = useState(false);
   const [sudoPassword, setSudoPassword] = useState("");
-  const [selectedApiKey, setSelectedApiKey] = useState(() => apiKeys?.[0]?.key || "");
+  const [selectedApiKey, setSelectedApiKey] = useState("");
   const [pendingAction, setPendingAction] = useState(null);
   const [modalError, setModalError] = useState(null);
   const [actionError, setActionError] = useState(null);
@@ -35,6 +37,7 @@ export default function MitmServerCard({ apiKeys, cloudEnabled, onStatusChange }
         setStatus(data);
         if (data.mitmRouterBaseUrl) {
           setMitmRouterBaseUrl(data.mitmRouterBaseUrl);
+          setSelectedApiKey("");
         }
         onStatusChange?.(data);
       }
@@ -74,14 +77,15 @@ export default function MitmServerCard({ apiKeys, cloudEnabled, onStatusChange }
           body: JSON.stringify({ action: "trust-cert", sudoPassword: password }),
         });
       } else if (action === "start") {
-        const keyToUse = selectedApiKey?.trim()
-          || (apiKeys?.length > 0 ? apiKeys[0].key : null)
-          || (!cloudEnabled ? "sk_kitsunerouter" : null);
+        if (!isLiteralKey(selectedApiKey)) {
+          setActionError("Select a valid gateway key for this endpoint.");
+          return;
+        }
         res = await fetch("/api/cli-tools/antigravity-mitm", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            apiKey: keyToUse,
+            apiKey: selectedApiKey,
             sudoPassword: password,
             mitmRouterBaseUrl: mitmRouterBaseUrl.trim() || DEFAULT_MITM_ROUTER_BASE,
             forceKillPort443,
@@ -180,7 +184,8 @@ export default function MitmServerCard({ apiKeys, cloudEnabled, onStatusChange }
               <input
                 type="text"
                 value={mitmRouterBaseUrl}
-                onChange={(e) => setMitmRouterBaseUrl(e.target.value)}
+                aria-label="Kitsune Router Base URL"
+                onChange={(e) => { setMitmRouterBaseUrl(e.target.value); setSelectedApiKey(""); }}
                 placeholder={DEFAULT_MITM_ROUTER_BASE}
                 disabled={isRunning}
                 className="flex-1 min-w-0 px-2 py-1.5 bg-surface rounded border border-border text-xs text-text-main focus:outline-none focus:ring-1 focus:ring-primary/50 disabled:opacity-50"
@@ -190,21 +195,7 @@ export default function MitmServerCard({ apiKeys, cloudEnabled, onStatusChange }
               <div className="grid gap-1 sm:grid-cols-[8rem_auto_1fr] sm:items-center sm:gap-2">
                 <span className="text-xs font-semibold text-text-main sm:text-right sm:text-sm">API Key</span>
                 <span className="material-symbols-outlined hidden text-text-muted text-[14px] sm:inline">arrow_forward</span>
-                <input
-                  type="text"
-                  list="mitm-api-keys"
-                  value={selectedApiKey}
-                  onChange={(e) => setSelectedApiKey(e.target.value)}
-                  placeholder={cloudEnabled ? "Enter or pick API key" : "sk_kitsunerouter (default)"}
-                  className="flex-1 min-w-0 px-2 py-1.5 bg-surface rounded border border-border text-xs text-text-main focus:outline-none focus:ring-1 focus:ring-primary/50"
-                />
-                {apiKeys?.length > 0 && (
-                  <datalist id="mitm-api-keys">
-                    {apiKeys.map((key) => (
-                      <option key={key.id} value={key.key}>{key.name || key.key}</option>
-                    ))}
-                  </datalist>
-                )}
+                <ApiKeySelect key={mitmRouterBaseUrl} value={selectedApiKey} onChange={setSelectedApiKey} apiKeys={apiKeys} autoSelectFirst={false} />
               </div>
             )}
           </div>
@@ -233,7 +224,7 @@ export default function MitmServerCard({ apiKeys, cloudEnabled, onStatusChange }
             ) : (
               <button
                 onClick={() => handleAction("start")}
-                disabled={loading || !status || (serverIsWindows && !isAdmin)}
+                disabled={loading || !status || !isLiteralKey(selectedApiKey) || (serverIsWindows && !isAdmin)}
                 title={serverIsWindows && !isAdmin ? "Administrator required" : undefined}
                 className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-primary/30 bg-primary/10 px-4 py-2 text-xs font-medium text-primary transition-colors hover:bg-primary/20 disabled:opacity-50 sm:w-auto sm:py-1.5"
               >

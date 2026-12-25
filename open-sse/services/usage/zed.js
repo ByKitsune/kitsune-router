@@ -7,7 +7,8 @@
  */
 
 import { fetchZedAuthenticatedUser } from "../../shared/zedAuth.js";
-import { parseResetTime, toFiniteNumber } from "./shared.js";
+import { UPSTREAM_QUOTA_TIMEOUT_MS } from "../../config/runtimeConfig.js";
+import { parseResetTime } from "./shared.js";
 
 /** Map plan_v3 ids to dashboard labels (CodexBar-compatible). */
 export function formatZedPlanLabel(rawPlan) {
@@ -33,81 +34,28 @@ export function formatZedPlanLabel(rawPlan) {
   }
 }
 
-/**
- * Parse Zed UsageLimit JSON: "unlimited", a number, or { limited: N }.
- */
-export function parseZedUsageLimit(limit) {
-  if (limit == null) return { unlimited: false, total: 0 };
+function count(value) {
+  if (typeof value === "string" && /^\d+$/.test(value.trim())) value = Number(value);
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
 
-  if (limit === "unlimited" || limit?.unlimited === true) {
+/** A missing/malformed limit is neither a zero allocation nor unlimited. */
+export function parseZedUsageLimit(limit) {
+  if ((typeof limit === "string" && limit.trim() === "unlimited") || limit?.unlimited === true) {
     return { unlimited: true, total: 0 };
   }
-
-  if (typeof limit === "number" && Number.isFinite(limit)) {
-    return { unlimited: false, total: Math.max(0, limit) };
-  }
-
-  if (typeof limit === "string") {
-    const trimmed = limit.trim();
-    if (trimmed === "unlimited") return { unlimited: true, total: 0 };
-    const parsed = Number(trimmed);
-    if (Number.isFinite(parsed)) return { unlimited: false, total: Math.max(0, parsed) };
-  }
-
-  const limited = limit.limited ?? limit.Limited;
-  if (typeof limited === "number" && Number.isFinite(limited)) {
-    return { unlimited: false, total: Math.max(0, limited) };
-  }
-
-  return { unlimited: false, total: 0 };
+  return { unlimited: false, total: count(limit?.limited ?? limit?.Limited ?? limit) };
 }
 
-/** limit `{ limited: 0 }` on Pro/Student means token billing, not a 0-cap request quota. */
-export function isZedTokenBillingModelRequestsLimit(limitRaw) {
-  const info = parseZedUsageLimit(limitRaw);
-  return !info.unlimited && info.total === 0;
-}
-
-function makeZedQuotaRow(name, usedRaw, limitRaw, resetAt = null) {
-  const used = Math.max(0, toFiniteNumber(usedRaw, 0));
-  const limitInfo = parseZedUsageLimit(limitRaw);
-
-  if (limitInfo.unlimited) {
-    return {
-      used,
-      total: 0,
-      remainingPercentage: 100,
-      resetAt: resetAt || null,
-      unlimited: true,
-    };
+function addBucket(quotas, name, bucket, resetAt) {
+  if (!bucket || typeof bucket !== "object") return;
+  const { unlimited, total } = parseZedUsageLimit(bucket.limit);
+  const used = count(bucket.used);
+  if (unlimited) {
+    quotas[name] = { used, total, remainingPercentage: 100, resetAt, unlimited };
+  } else if (total > 0 && used !== null) {
+    quotas[name] = { used, total, remainingPercentage: Math.max(0, total - used) / total * 100, resetAt, unlimited };
   }
-
-  const total = limitInfo.total;
-  if (total <= 0) {
-    return {
-      used,
-      total: 0,
-      remainingPercentage: 0,
-      resetAt: resetAt || null,
-      unlimited: false,
-    };
-  }
-
-  const clampedUsed = Math.min(used, total);
-  const remaining = Math.max(0, total - clampedUsed);
-  return {
-    used: clampedUsed,
-    total,
-    remainingPercentage: (remaining / total) * 100,
-    resetAt: resetAt || null,
-    unlimited: false,
-  };
-}
-
-function usageBucketLimit(bucket) {
-  if (!bucket || typeof bucket !== "object") return null;
-  if (bucket.limit != null) return bucket.limit;
-  return bucket;
 }
 
 /**
@@ -126,58 +74,31 @@ export function parseZedAuthenticatedUserUsage(userInfo) {
   const usage = plan.usage || {};
 
   const editPredictions = usage.edit_predictions || usage.editPredictions;
-  if (editPredictions) {
-    quotas["Edit Predictions"] = makeZedQuotaRow(
-      "Edit Predictions",
-      editPredictions.used,
-      editPredictions.limit,
-      resetAt,
-    );
-  }
-
   const modelRequests = usage.model_requests || usage.modelRequests;
-  if (modelRequests) {
-    const limitRaw =
-      modelRequests.limit != null
-        ? modelRequests.limit
-        : usageBucketLimit(modelRequests)?.limit;
-    const limitInfo = parseZedUsageLimit(limitRaw);
-    // Token-billed plans report model_requests.limit=0 — not a request quota.
-    if (limitInfo.unlimited || limitInfo.total > 0) {
-      quotas["Hosted Model Requests"] = makeZedQuotaRow(
-        "Hosted Model Requests",
-        modelRequests.used,
-        limitRaw,
-        resetAt,
-      );
-    }
-  }
+  addBucket(quotas, "Edit Predictions", editPredictions, resetAt);
+  addBucket(quotas, "Hosted Model Requests", modelRequests, resetAt);
 
-  const tokenBillingNote =
-    modelRequests &&
-    isZedTokenBillingModelRequestsLimit(
-      modelRequests.limit ?? usageBucketLimit(modelRequests)?.limit,
-    )
-      ? "Hosted AI models are billed per token (not request count). Edit Predictions are tracked below. Token spend is on dashboard.zed.dev."
-      : null;
-
-  let planLabel = formatZedPlanLabel(planId);
-  if (plan.trial_started_at || plan.trialStartedAt) {
-    if (!/trial/i.test(planLabel)) planLabel = `${planLabel} (Trial active)`;
-  }
-
-  let message = tokenBillingNote;
-  if (plan.has_overdue_invoices || plan.hasOverdueInvoices) {
+  // https://zed.dev/docs/account/plans-and-pricing — Free excludes hosted
+  // inference. A zero request counter on a paid plan is not a token budget.
+  const id = typeof planId === "string" ? planId.trim().toLowerCase() : "";
+  const hasOverdueInvoices = plan.has_overdue_invoices === true || plan.hasOverdueInvoices === true;
+  let message = null;
+  if (hasOverdueInvoices) {
     message = "This Zed account has overdue invoices. Usage may be blocked until billing is resolved.";
+  } else if (id === "zed_free") {
+    message = "Zed Free does not include hosted models or Edit Predictions.";
+  } else if (["zed_pro", "zed_student", "zed_business", "zed_pro_trial"].includes(id)
+      && parseZedUsageLimit(modelRequests?.limit).total === 0 && !quotas["Hosted Model Requests"]) {
+    message = "Zed bills hosted models by token. Check token usage at dashboard.zed.dev.";
   }
 
   return {
-    plan: planLabel,
+    plan: formatZedPlanLabel(id),
     quotas,
     message,
-    hasOverdueInvoices: !!(plan.has_overdue_invoices || plan.hasOverdueInvoices),
+    hasOverdueInvoices,
     trialStarted: !!(plan.trial_started_at || plan.trialStartedAt),
-    planId: planId || null,
+    planId: id || null,
     resetAt,
   };
 }
@@ -208,7 +129,9 @@ export async function getZedUsage(
   };
 
   try {
-    const userInfo = await fetchZedAuthenticatedUser(credentials, { proxyOptions });
+    const signal = AbortSignal.timeout(UPSTREAM_QUOTA_TIMEOUT_MS);
+    const userInfo = await fetchZedAuthenticatedUser(credentials, { proxyOptions, signal });
+    signal.throwIfAborted();
     return parseZedAuthenticatedUserUsage(userInfo);
   } catch (error) {
     const status = error?.status;
@@ -217,6 +140,6 @@ export async function getZedUsage(
         message: "Zed authentication failed. Sign in again from the dashboard or Zed editor.",
       };
     }
-    return { message: `Zed error: ${error.message || "Failed to fetch quota"}` };
+    return { message: "Unable to load Zed usage." };
   }
 }

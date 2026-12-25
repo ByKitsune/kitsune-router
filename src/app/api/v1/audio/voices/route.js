@@ -1,6 +1,9 @@
 import { AI_PROVIDERS } from "@/shared/constants/providers";
 import { listGenericTtsVoices, listStoredTtsVoices } from "@/sse/services/ttsVoices.js";
 import { API_CORS_HEADERS } from "@/shared/utils/cors.js";
+import { getSettings, isApiKeyRequired } from "@/lib/localDb";
+import { extractApiKey, isValidApiKey } from "@/sse/services/auth.js";
+import { errorResponse } from "open-sse/utils/error.js";
 
 const VOICE_LOADERS = {
   elevenlabs: listStoredTtsVoices,
@@ -20,24 +23,26 @@ export async function OPTIONS() {
 // Returns OpenAI-style list with each voice's full model id ready for /v1/audio/speech
 export async function GET(request) {
   try {
+    request.signal?.throwIfAborted();
+    const settings = await getSettings();
+    request.signal?.throwIfAborted();
+    if (isApiKeyRequired(settings)) {
+      const key = extractApiKey(request);
+      const valid = key && await isValidApiKey(key);
+      request.signal?.throwIfAborted();
+      if (!valid) return errorResponse(401, key ? "Invalid API key" : "Missing API key");
+    }
     const { searchParams } = new URL(request.url);
     const provider = searchParams.get("provider");
     const lang = searchParams.get("lang");
 
     if (!Object.hasOwn(VOICE_LOADERS, provider)) {
-      return Response.json(
-        { error: { message: `provider must be one of: ${Object.keys(VOICE_LOADERS).join(", ")}`, type: "invalid_request_error" } },
-        { status: 400, headers: { "Access-Control-Allow-Origin": "*" } },
-      );
+      return errorResponse(400, `provider must be one of: ${Object.keys(VOICE_LOADERS).join(", ")}`, { param: "provider" });
     }
 
     const { data, status, error } = await VOICE_LOADERS[provider](provider, { lang, signal: request.signal });
-    if (error) {
-      return Response.json(
-        { error: { message: error, type: "server_error" } },
-        { status, headers: { "Access-Control-Allow-Origin": "*" } },
-      );
-    }
+    request.signal?.throwIfAborted();
+    if (error) return errorResponse(status, error);
 
     // Voice service shape: { voices } when lang filter, else { byLang, languages }.
     const rawVoices = lang
@@ -55,12 +60,10 @@ export async function GET(request) {
     }));
 
     return Response.json({ object: "list", data: data_out }, {
-      headers: { "Access-Control-Allow-Origin": "*" },
+      headers: { "Access-Control-Allow-Origin": "*", "Cache-Control": "private, no-store" },
     });
   } catch {
-    return Response.json(
-      { error: { message: "Failed to fetch voices", type: "server_error" } },
-      { status: 502, headers: { "Access-Control-Allow-Origin": "*" } },
-    );
+    if (request.signal?.aborted) return errorResponse(499, "Client closed request");
+    return errorResponse(502, "Failed to fetch voices");
   }
 }

@@ -1,5 +1,3 @@
-"use server";
-
 import { NextResponse } from "next/server";
 import { GET as claudeGet } from "../claude-settings/route";
 import { GET as codexGet } from "../codex-settings/route";
@@ -43,11 +41,11 @@ export async function GET(request, context) {
           return [toolId, { error: res.status === 403 ? "Local only: CLI token required" : "Status unavailable" }];
         }
         const data = await res.json();
-        return [toolId, { installed: !!data.installed, hasKitsuneRouter: !!data.hasKitsuneRouter }];
+        return [toolId, { installed: data.installed === true, hasKitsuneRouter: data.hasKitsuneRouter === true }];
       } catch {
-        return [toolId, null];
+        return [toolId, { error: "Status unavailable" }];
       }
     })
   );
-  return NextResponse.json(Object.fromEntries(entries));
+  return NextResponse.json(Object.fromEntries(entries), { headers: { "Cache-Control": "no-store" } });
 }

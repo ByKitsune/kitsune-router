@@ -14,28 +14,28 @@ function combinedSchema(count = 2000) {
 }
 
 describe("Gemini allOf required-field merging", () => {
-  it("preserves first appearance, top-level duplicates and later property precedence", () => {
+  it("retains first appearance and intersecting constraints without duplicate requirements", () => {
     const schema = {
-      type: "object", properties: { outside: { type: "boolean" }, a: { type: "string" } }, required: ["outside", "a", "a"],
+      type: "object", properties: { outside: { type: "boolean" }, a: { type: "number", minimum: 2 } }, required: ["outside", "a", "a"],
       allOf: [
         { properties: { a: { type: "number" }, b: { type: "boolean" } }, required: ["b", "a", "b"] },
         { properties: { a: { type: "integer" }, c: { type: "string" } }, required: ["c", "b"] },
       ],
     };
     const cleaned = cleanJSONSchemaForAntigravity(schema);
-    expect(cleaned.required).toEqual(["outside", "a", "a", "b", "a", "c"]);
-    expect(cleaned.properties).toEqual({ outside: { type: "boolean" }, a: { type: "integer" }, b: { type: "boolean" }, c: { type: "string" } });
+    expect(cleaned.required).toEqual(["outside", "a", "b", "c"]);
+    expect(cleaned.properties).toEqual({ outside: { type: "boolean" }, a: { type: "integer", minimum: 2 }, b: { type: "boolean" }, c: { type: "string" } });
     expect(cleaned).not.toHaveProperty("allOf");
   });
 
-  it("retains the original membership comparison semantics without rewriting retained values", () => {
-    const schema = { type: "object", allOf: [
-      { properties: { NaN: { type: "number" }, 0: { type: "string" } }, required: [NaN, -0, NaN, 0] },
+  it("does not promote non-string values to property names on the serialized wire", () => {
+    const parameters = { type: "object", allOf: [
+      { properties: { null: { type: "number" }, 0: { type: "string" }, required: { type: "boolean" } },
+        required: [null, 0, "required", "0", "required"] },
     ] };
-    const cleaned = cleanJSONSchemaForAntigravity(schema);
-    expect(cleaned.required).toHaveLength(2);
-    expect(Number.isNaN(cleaned.required[0])).toBe(true);
-    expect(Object.is(cleaned.required[1], -0)).toBe(true);
+    const body = { messages: [{ role: "user", content: "Inspect" }], tools: [{ type: "function", function: { name: "inspect", parameters } }] };
+    const wire = translateRequest(FORMATS.OPENAI, FORMATS.GEMINI_CLI, "gemini-2.5-flash", body, false);
+    expect(wire.request.tools[0].functionDeclarations[0].parameters.required).toEqual(["required", "0"]);
   });
 
   it("does bounded membership work when a large schema merges distinct required fields", () => {

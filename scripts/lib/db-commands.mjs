@@ -172,6 +172,21 @@ function aggregate(day, event) {
     check(object(row) && object(row.costCoverage));
     add(row, "requests", 1);
     for (const [field, token] of Object.entries(tokens)) add(row, field, event.tokens[token] ?? 0);
+    // Compatibility columns retain their numeric subtotals. Match dashboard
+    // coverage so a partial report cannot turn an unknown dimension into 0.
+    const t = event.tokens;
+    if (!event.rustStore && (t.token_counts_partial || t.token_counts_missing)) {
+      const coverage = row.tokenCoverage ??= { prompt: 0, completion: 0, cached: 0, total: 0, remainder: 0 };
+      if (t.prompt_tokens == null) add(coverage, "prompt", 1);
+      if (t.completion_tokens == null) add(coverage, "completion", 1);
+      if (t.cached_tokens == null) add(coverage, "cached", 1);
+      if (t.total_tokens == null) add(coverage, "total", 1);
+      else {
+        const remainder = coverage.remainder + t.total_tokens - (t.prompt_tokens ?? 0) - (t.completion_tokens ?? 0);
+        check(Number.isSafeInteger(coverage.remainder) && Number.isSafeInteger(remainder));
+        coverage.remainder = remainder;
+      }
+    }
     for (const field of costs) {
       const tracked = row.costCoverage[coverage(field)];
       check(object(tracked));
@@ -357,11 +372,31 @@ function openLedger(path) {
 const tokenFields = [
   "prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens", "reasoning_tokens",
   "cache_creation_input_tokens", "cache_creation_5m_tokens", "cache_creation_1h_tokens", "cache_write_tokens",
+  "cache_write_30m_tokens", "cache_write_12h_tokens", "tool_use_prompt_token_count",
 ];
 const qualityFlags = ["usage_invalid", "cache_write_invalid", "token_counts_missing", "token_counts_partial"];
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const staticEndpoint = /^\/(?:api\/)?v1(?:beta)?\/(?:chat\/completions|messages|responses(?:\/compact)?|embeddings|images\/(?:generations|edits)|audio\/(?:transcriptions|speech)|videos|search|fetch)$/;
 const amount = n => Number.isFinite(n) && n >= 0 ? n : null;
+
+// A recorded-audio meter is not a text tariff. Retain only known numeric
+// dimensions; never copy the native usage object, transcript or voice metadata.
+function copyAudioMeasurements(target, raw) {
+  target.audio_pricing_unavailable = true;
+  for (const key of ["cost", "character_cost", "audio_duration_seconds", "usage_seconds"]) {
+    const value = amount(raw[key]);
+    if (value !== null) target[key] = value;
+  }
+  for (const key of ["characters", "processed_characters", "usage_characters", "usage_voice_count", "audio_duration_ms", "audio_channels"]) {
+    if (Number.isSafeInteger(raw[key]) && raw[key] >= 0) target[key] = raw[key];
+  }
+  for (const key of ["prompt_tokens_details", "completion_tokens_details"]) {
+    for (const metric of ["audio_tokens", "text_tokens"]) {
+      const n = raw[key]?.[metric];
+      if (Number.isSafeInteger(n) && n >= 0) (target[key] ??= {})[metric] = n;
+    }
+  }
+}
 
 function safeLedgerEvent(snapshot, allowed) {
   const { provider, connectionId, eventId, timestamp, dateKey } = snapshot;
@@ -376,8 +411,13 @@ function safeLedgerEvent(snapshot, allowed) {
     if (Number.isSafeInteger(n) && n >= 0) t[key] = n;
     else if (n !== undefined) t.usage_invalid = true;
   }
+  const reported = amount(snapshot.canonicalTokens?.cost);
+  if (reported !== null) t.cost = reported;
   for (const key of [...qualityFlags, "estimated"]) {
     if (snapshot.canonicalTokens?.[key] === true || snapshot.tokens?.[key] === true) t[key] = true;
+  }
+  if (snapshot.tokens?.audio_pricing_unavailable === true && /^\/(?:api\/)?v1\/audio\/(?:speech|transcriptions)$/.test(endpoint)) {
+    copyAudioMeasurements(t, snapshot.tokens);
   }
   const event = {
     eventId: uuid.test(eventId) ? eventId : createHash("sha256").update(eventId).digest("hex"),

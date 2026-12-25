@@ -53,6 +53,12 @@ export function getScopedCache(db, name, { maxEntries = 256, maxBytes = 8 * 1024
     return snapshot;
   };
   const cache = {
+    // Passive readers may use an already-published snapshot, but must not
+    // start or join a loader. Validate against the original writer's scopes.
+    peek(descriptor) {
+      const entry = entries.get(keyFor(descriptor));
+      if (entry && entry.revision === readScopeRevision(db, entry.scopes) && entry.expiresAt > Date.now()) return entry.value;
+    },
     async get(descriptor, scopes, load, { retain = () => true } = {}) {
       const key = keyFor(descriptor);
       for (;;) {
@@ -120,6 +126,12 @@ export function getScopedCache(db, name, { maxEntries = 256, maxBytes = 8 * 1024
 
 export function invalidateScopedCaches(db, scopes) {
   for (const cache of registry.adapters.get(db)?.values() || []) cache.invalidate(scopes);
+}
+
+// Registration and removal follow the adapter lifetime, including across
+// separate route bundles sharing the same process registry.
+export function hasScopedCache(name) {
+  return !!registry.metrics?.get(name)?.size;
 }
 
 export function getDbCacheMetrics() {

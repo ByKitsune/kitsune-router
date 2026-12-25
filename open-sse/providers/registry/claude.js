@@ -40,9 +40,6 @@ export default {
         },
       },
     },
-    quirks: {
-      cloakToolsOnOAuth: true,
-    },
     auth: {
       apiKey: {
         header: "x-api-key",

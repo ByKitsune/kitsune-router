@@ -1,17 +1,19 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { BaseExecutor } from "./base.js";
-import { PROVIDERS, PROVIDER_OAUTH } from "../config/providers.js";
+import { PROVIDERS } from "../config/providers.js";
 import { ANTHROPIC_API_VERSION, ANTHROPIC_MESSAGES_API_VERSIONS, selectAnthropicBeta, parseRejectedAnthropicBetaFlags, parseAnthropicBetaFlags, requiredAnthropicBetaFlags } from "../providers/shared.js";
 import { resolveOpenAICompatibleApiType } from "../services/provider.js";
-import { OAUTH_ENDPOINTS, buildKimiHeaders } from "../config/appConstants.js";
+import { buildKimiHeaders } from "../config/appConstants.js";
 import { buildClineHeaders } from "../shared/clineAuth.js";
 import { applyCommandCodeProviderSession } from "../shared/commandCodeHeaders.js";
-import { discardAccountResponse, fetchWithAccountPolicy, isAccountRoutingFailure } from "../utils/accountTransport.js";
-import { readClaudeOAuthError, safeRefreshErrorType } from "../utils/oauthDiagnostics.js";
+import { discardAccountResponse } from "../utils/accountTransport.js";
+import { refreshProviderCredentials } from "../services/oauthCredentialManager.js";
+import { permitsRefresh, validToken } from "../services/tokenRefresh/grant.js";
+import { inspectRetryResponse } from "../utils/retryResponse.js";
 import { isAnthropicMessages } from "../utils/anthropicRateLimits.js";
 import { injectReasoningContent } from "../utils/reasoningContentInjector.js";
 import { HTTP_STATUS } from "../config/runtimeConfig.js";
-import { KIRO_CLI_USER_AGENT, KITSUNE_API_USER_AGENT, PUBLIC_API_ORIGINS } from "../config/clientVersions.js";
+import { KITSUNE_API_USER_AGENT, PUBLIC_API_ORIGINS } from "../config/clientVersions.js";
 import { CLAUDE_FEATURE_BETAS } from "../config/claudeBetaCapabilities.js";
 import { allowsClaudeManualInterleaving, getThinkingContext, setThinkingContext, reconcileClaudeThinkingBudget } from "../translator/concerns/thinking.js";
 import { setBounded, CACHE_LIMITS } from "../utils/boundedCache.js";
@@ -34,10 +36,11 @@ const rejectedBetaByConnection = new Map();
 // never share a denylist entry.
 function betaDenylistKey(credentials) {
   if (!credentials) return null;
-  return credentials.connectionId
-    || credentials.apiKey
-    || credentials.accessToken
-    || null;
+  const token = credentials.apiKey || credentials.accessToken;
+  // A replacement under the same ID must not inherit a previous key's
+  // rejected capabilities. Never retain the raw key in this process cache.
+  if (typeof token !== "string" || !token) return null;
+  return `${credentials.connectionId || ""}:${createHash("sha256").update(token).digest("hex")}`;
 }
 
 // Flags already rejected for this connection (never null, so callers can pass
@@ -62,15 +65,15 @@ const AUTH_DESCRIPTORS = Object.fromEntries(
     .map(([id, t]) => [id, t.auth])
 );
 
-// Apply a token to a header per scheme (matches legacy: combined always sets, even when undefined).
 function setAuth(headers, spec, token) {
+  if (token == null || token === "") return;
+  if (typeof token !== "string" || /[\x00-\x1f\x7f]/.test(token)) throw new Error("[ProxyFetch] Invalid upstream credential");
   headers[spec.header] = spec.scheme === "bearer" ? `Bearer ${token}` : token;
 }
 
 // Resolve auth onto headers from a descriptor.
 function applyAuth(headers, desc, credentials) {
   if (desc.combined) {
-    // combined providers always set the header (legacy behavior, incl. noAuth → "Bearer undefined")
     setAuth(headers, desc, credentials.apiKey || credentials.accessToken);
     if (desc.anthropicVersion && !headers["anthropic-version"]) headers["anthropic-version"] = ANTHROPIC_API_VERSION;
     return;
@@ -97,31 +100,13 @@ const HEADER_HOOKS = {
   kilocodeOrg: (h, c) => { if (c.providerSpecificData?.orgId) h["X-Kilocode-OrganizationID"] = c.providerSpecificData.orgId; },
 };
 
-// Config-driven OAuth refresh grants — derived from registry oauth.refresh.
-// Providers with a bespoke refresher in refreshCredentials() below (the
-// rest go through REFRESH_GRANTS). Mirrors the refreshers map keys.
-const DEFAULT_REFRESHABLE_PROVIDERS = new Set(["iflow", "kiro", "cline", "clinepass", "kimi", "kimi-coding", "kilocode"]);
-
-const REFRESH_GRANTS = Object.fromEntries(
-  Object.entries(PROVIDER_OAUTH)
-    .filter(([, o]) => o.refresh)
-    .map(([id, o]) => {
-      const tokenUrl = o.tokenUrl;
-      const encoding = o.refresh.encoding;
-      const extraParams = o.refresh.scope ? { scope: o.refresh.scope } : {};
-      return [id, {
-        encoding,
-        url: () => tokenUrl,
-        params: (ex) => id === "gemini"
-          ? { client_id: ex.config.clientId, client_secret: ex.config.clientSecret, ...extraParams }
-          : { client_id: o.clientId, ...extraParams },
-      }];
-    })
-);
+// These clients share the same bounded grant and single-flight as scheduled
+// refresh. A device flow without a refresh grant must not enter the retry loop.
+const DEFAULT_REFRESHABLE_PROVIDERS = new Set(["claude", "codex", "iflow", "kiro", "cline", "clinepass", "kimi", "kimi-coding"]);
 
 export class DefaultExecutor extends BaseExecutor {
   constructor(provider) {
-    super(provider, PROVIDERS[provider] || PROVIDERS.openai);
+    super(provider, Object.hasOwn(PROVIDERS, provider) ? PROVIDERS[provider] : {});
     this.compatible = provider?.startsWith?.("openai-compatible-") || provider?.startsWith?.("anthropic-compatible-");
   }
 
@@ -218,7 +203,11 @@ export class DefaultExecutor extends BaseExecutor {
     if (rt?.baseUrl) {
       return rt.urlSuffix ? `${rt.baseUrl}${rt.urlSuffix}` : rt.baseUrl;
     }
-    if (this.compatible) return super.buildUrl(model, stream, urlIndex, credentials);
+    if (this.compatible) {
+      if (!credentials?.providerSpecificData?.baseUrl) throw new Error("[ProxyFetch] Missing compatible provider Base URL");
+      return super.buildUrl(model, stream, urlIndex, credentials);
+    }
+    if (!this.config.baseUrl) throw new Error("[ProxyFetch] Provider has no registered inference endpoint");
     // urlSuffix (e.g. ?beta=true) declared per-provider in registry
     if (this.config.urlSuffix) {
       return `${this.config.baseUrl}${this.config.urlSuffix}`;
@@ -408,12 +397,16 @@ export class DefaultExecutor extends BaseExecutor {
       if (!isAnthropicMessages(new URL(result.url))) return result;
     } catch { return result; }
 
+    if (options.transport || result.skipAccountRetry) return result;
     let bodyText;
     try {
-      bodyText = await result.response.clone().text();
-    } catch {
-      return result;
+      bodyText = await inspectRetryResponse(result.response, this.provider, options.signal);
+      options.signal?.throwIfAborted();
+    } catch (error) {
+      discardAccountResponse(result.response);
+      throw error;
     }
+    if (bodyText === null || options.attemptBudget?.expired()) return result;
     const rejected = parseRejectedAnthropicBetaFlags(bodyText);
     if (rejected.length === 0) return result;
 
@@ -428,153 +421,15 @@ export class DefaultExecutor extends BaseExecutor {
     return super.execute(options);
   }
 
-  // Generic OAuth refresh for the common {grant_type, refresh_token, client_id[, ...]} shape.
-  // grant = REFRESH_GRANTS[provider]; client creds resolved from PROVIDERS or this.config.
-  refreshFromGrant(credentials, proxyOptions, signal) {
-    const grant = REFRESH_GRANTS[this.provider];
-    const params = { grant_type: "refresh_token", refresh_token: credentials.refreshToken, ...grant.params(this) };
-    return grant.encoding === "json"
-      ? this.refreshWithJSON(grant.url(), params, proxyOptions, signal)
-      : this.refreshWithForm(grant.url(), params, proxyOptions, signal);
-  }
-
   canRefreshCredentials(credentials) {
-    if (!credentials?.refreshToken) return false;
-    return Boolean(REFRESH_GRANTS[this.provider]) || DEFAULT_REFRESHABLE_PROVIDERS.has(this.provider);
+    return DEFAULT_REFRESHABLE_PROVIDERS.has(this.provider) && !!permitsRefresh(credentials) && validToken(credentials.refreshToken);
   }
 
   async refreshCredentials(credentials, log, proxyOptions = null, signal = null) {
     signal?.throwIfAborted();
-    if (!credentials.refreshToken) return null;
-
-    const refreshers = {
-      claude: () => this.refreshFromGrant(credentials, proxyOptions, signal),
-      codex: () => this.refreshFromGrant(credentials, proxyOptions, signal),
-      iflow: () => this.refreshIflow(credentials.refreshToken, proxyOptions, signal),
-      gemini: () => this.refreshFromGrant(credentials, proxyOptions, signal),
-      kiro: () => this.refreshKiro(credentials.refreshToken, proxyOptions, signal),
-      cline: () => this.refreshCline(credentials.refreshToken, proxyOptions, signal),
-      clinepass: () => this.refreshCline(credentials.refreshToken, proxyOptions, signal),
-      kimi: () => this.refreshKimi(credentials, proxyOptions, signal),
-      "kimi-coding": () => this.refreshKimi(credentials, proxyOptions, signal),
-      kilocode: () => this.refreshKilocode(credentials.refreshToken, proxyOptions, signal)
-    };
-
-    const refresher = refreshers[this.provider];
-    if (!refresher) return null;
-
-    try {
-      const result = await refresher();
-      signal?.throwIfAborted();
-      if (result?.accessToken || result?.apiKey) log?.info?.("TOKEN", `${this.provider} refreshed`);
-      return result;
-    } catch (error) {
-      signal?.throwIfAborted();
-      if (isAccountRoutingFailure(error) || error?.code === "ACCOUNT_REDIRECT_REFUSED") throw error;
-      log?.error?.("TOKEN", `${this.provider} refresh error: ${safeRefreshErrorType(error)}`);
-      return null;
-    }
-  }
-
-  async refreshWithJSON(url, body, proxyOptions = null, signal = null) {
-    const response = await fetchWithAccountPolicy(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "Accept": "application/json" },
-      body: JSON.stringify(body),
-      signal,
-    }, proxyOptions);
-    if (!response.ok) {
-      if (this.provider === "claude" && url === REFRESH_GRANTS.claude.url() && response.status === HTTP_STATUS.BAD_REQUEST) {
-        const failure = await readClaudeOAuthError(response, signal);
-        return failure?.claudeAccessFailure ? { claudeAccessFailure: failure.claudeAccessFailure } : null;
-      }
-      discardAccountResponse(response);
-      return null;
-    }
-    const tokens = await response.json();
-    return { accessToken: tokens.access_token, refreshToken: tokens.refresh_token || body.refresh_token, expiresIn: tokens.expires_in };
-  }
-
-  async refreshWithForm(url, params, proxyOptions = null, signal = null) {
-    const response = await fetchWithAccountPolicy(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json" },
-      body: new URLSearchParams(params),
-      signal,
-    }, proxyOptions);
-    if (!response.ok) { discardAccountResponse(response); return null; }
-    const tokens = await response.json();
-    return { accessToken: tokens.access_token, refreshToken: tokens.refresh_token || params.refresh_token, expiresIn: tokens.expires_in };
-  }
-
-  async refreshIflow(refreshToken, proxyOptions = null, signal = null) {
-    const basicAuth = btoa(`${PROVIDERS.iflow.clientId}:${PROVIDERS.iflow.clientSecret}`);
-    const response = await fetchWithAccountPolicy(OAUTH_ENDPOINTS.iflow.token, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json", "Authorization": `Basic ${basicAuth}` },
-      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: refreshToken, client_id: PROVIDERS.iflow.clientId, client_secret: PROVIDERS.iflow.clientSecret }),
-      signal,
-    }, proxyOptions);
-    if (!response.ok) { discardAccountResponse(response); return null; }
-    const tokens = await response.json();
-    return { accessToken: tokens.access_token, refreshToken: tokens.refresh_token || refreshToken, expiresIn: tokens.expires_in };
-  }
-
-  async refreshKiro(refreshToken, proxyOptions = null, signal = null) {
-    const response = await fetchWithAccountPolicy(PROVIDERS.kiro.tokenUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "Accept": "application/json", "User-Agent": KIRO_CLI_USER_AGENT },
-      body: JSON.stringify({ refreshToken }),
-      signal,
-    }, proxyOptions);
-    if (!response.ok) { discardAccountResponse(response); return null; }
-    const tokens = await response.json();
-    return { accessToken: tokens.accessToken, refreshToken: tokens.refreshToken || refreshToken, expiresIn: tokens.expiresIn };
-  }
-
-  async refreshCline(refreshToken, proxyOptions = null, signal = null) {
-    const response = await fetchWithAccountPolicy(PROVIDERS.cline.refreshUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "Accept": "application/json" },
-      body: JSON.stringify({ refreshToken, grantType: "refresh_token", clientType: "extension" }),
-      signal,
-    }, proxyOptions);
-    if (!response.ok) { discardAccountResponse(response); return null; }
-    const payload = await response.json();
-    const data = payload?.data || payload;
-    const expiresAtIso = data?.expiresAt;
-    const expiresIn = expiresAtIso ? Math.max(1, Math.floor((new Date(expiresAtIso).getTime() - Date.now()) / 1000)) : undefined;
-    let accessToken = data?.accessToken;
-    if (accessToken && !accessToken.startsWith("workos:")) {
-      accessToken = `workos:${accessToken}`;
-    }
-    return { accessToken, refreshToken: data?.refreshToken || refreshToken, expiresIn };
-  }
-
-  // CLIProxyAPI DeviceFlowClient.RefreshToken — form body + X-Msh-* headers + stable device_id
-  async refreshKimi(credentials, proxyOptions = null, signal = null) {
-    const refreshToken = credentials.refreshToken;
-    const cfg = PROVIDERS.kimi || PROVIDERS["kimi-coding"];
-    if (!cfg?.refreshUrl || !cfg?.clientId) return null;
-    const kimiHeaders = buildKimiHeaders(credentials?.providerSpecificData?.deviceId);
-    const response = await fetchWithAccountPolicy(cfg.refreshUrl, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-        "Accept": "application/json",
-        ...kimiHeaders
-      },
-      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: refreshToken, client_id: cfg.clientId }),
-      signal,
-    }, proxyOptions);
-    if (!response.ok) { discardAccountResponse(response); return null; }
-    const tokens = await response.json();
-    return { accessToken: tokens.access_token, refreshToken: tokens.refresh_token || refreshToken, expiresIn: tokens.expires_in };
-  }
-
-  async refreshKilocode(refreshToken, proxyOptions = null) {
-    // Kilocode uses device code flow, no refresh token support
-    return null;
+    if (!this.canRefreshCredentials(credentials)) return null;
+    const provider = this.provider === "clinepass" ? "cline" : this.provider;
+    return refreshProviderCredentials(provider, credentials, log, proxyOptions, signal);
   }
 }
 

@@ -9,9 +9,12 @@ vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
 
 const { BaseExecutor } = await import("../../open-sse/executors/base.js");
 const { AntigravityExecutor } = await import("../../open-sse/executors/antigravity.js");
+const { DefaultExecutor } = await import("../../open-sse/executors/default.js");
+const { MAX_UPSTREAM_ACCOUNTING_BYTES } = await import("../../open-sse/utils/error.js");
+const { retryVetoResponses } = await import("../../open-sse/config/accountTransport.js");
 
 function res(status) {
-  return { status, headers: { get: () => "" } };
+  return new Response(null, { status });
 }
 
 function makeExec(config) {
@@ -31,7 +34,17 @@ describe("BaseExecutor.execute — retry by status (config-driven)", () => {
     const out = await ex.execute({ model: "m", body: {}, stream: false, credentials: creds });
     expect(out.response.status).toBe(503);
     expect(out.response.headers.get("retry-after")).toBe("60");
+    expect(retryVetoResponses.has(out.response)).toBe(false);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("checks account eligibility again before spending a retry", async () => {
+    const ex = makeExec({ baseUrl: "https://example.invalid", retry: { 502: { attempts: 1, delayMs: 0 } } });
+    let active = true;
+    fetchMock.mockImplementationOnce(async () => { active = false; return res(502); }).mockResolvedValue(res(200));
+    await expect(ex.execute({ model: "m", body: {}, credentials: creds, checkAdmission: async () => active }))
+      .rejects.toMatchObject({ code: "STALE_CONNECTION_WRITE" });
+    expect(fetchMock).toHaveBeenCalledOnce();
   });
 
   it("retries 502 `attempts` times then succeeds", async () => {
@@ -84,6 +97,97 @@ describe("BaseExecutor.execute — baseUrls fallback", () => {
     expect(out.response.status).toBe(200);
     expect(out.url).toBe("https://b/api");
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("an HTTP error can still be an incurred submission", () => {
+  it.each([
+    [503, { usage: { input_tokens: 27, output_tokens: 0 } }],
+    [502, { response: { usage: { cost: 0.07 } } }],
+    [429, { usageMetadata: { promptTokenCount: 23 } }],
+    [504, { usage: { total_tokens: "2" } }],
+    [503, { usage_metadata: { tool_use_prompt_token_count: 35 } }],
+    [502, { usageMetadata: { toolUsePromptTokenCount: 6 } }],
+    [503, { usage: { outputTokenDetails: { reasoningTokens: 14 } } }],
+    [502, { usage: { input_tokens_details: { cache_write_tokens_details: { ttl_30m_tokens: 28 } } } }],
+    [502, { usage: { cache_creation: { ephemeral_1h_input_tokens: 50 } } }],
+    [503, { usage: { cache_write_12h_tokens: 30 } }],
+    [503, { x_groq: { usage: { prompt_tokens: 7 } } }],
+    [502, { choices: [{ message: { role: "assistant", content: "accepted" } }] }],
+    [503, { response: { output: [{ type: "function_call", name: "sent" }] } }],
+    [429, { usage: { prompt_tokens_details: { cached_tokens: 9 }, prompt_tokens: 0 } }],
+  ])("returns HTTP %i and its unmodified accounting body before any retry or URL change: %j", async (status, evidence) => {
+    const executor = makeExec({ baseUrls: ["https://first.invalid", "https://next.invalid"], retry: { [status]: { attempts: status === 429 ? 0 : 2, delayMs: 0 } } });
+    const text = JSON.stringify({ error: { message: "overloaded" }, diagnostic: "x".repeat(10000), ...evidence });
+    const response = new Response(text, { status, headers: { "content-type": "application/json", "x-request-id": "one-attempt" } });
+    fetchMock.mockResolvedValueOnce(response).mockResolvedValueOnce(res(200));
+    const result = await executor.execute({ model: "fixture", body: {}, credentials: creds });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(result.response).toBe(response);
+    expect(result.skipAccountRetry).toBe(true);
+    expect(retryVetoResponses.has(result.response)).toBe(true);
+    expect(Object.fromEntries(result.response.headers)).toEqual({ "content-type": "application/json", "x-request-id": "one-attempt" });
+    expect(await result.response.text()).toBe(text);
+  });
+
+  it.each([
+    '{"usage":{"input_tokens":20}',
+    JSON.stringify({ error: "retry", detail: "x".repeat(MAX_UPSTREAM_ACCOUNTING_BYTES), usage: { cost: 1 } }),
+  ])("does not replay an incomplete or oversized accounting document", async text => {
+    const executor = makeExec({ baseUrl: "https://first.invalid", retry: { 503: { attempts: 1, delayMs: 0 } } });
+    fetchMock.mockResolvedValueOnce(new Response(text, { status: 503 })).mockResolvedValueOnce(res(200));
+    const result = await executor.execute({ model: "fixture", body: {}, credentials: creds });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(retryVetoResponses.has(result.response)).toBe(true);
+    expect(await result.response.text()).toBe(text);
+  });
+
+  it("still retries a complete transient rejection with a zero accounting snapshot and quoted tokens", async () => {
+    const executor = makeExec({ baseUrl: "https://first.invalid", retry: { 503: { attempts: 1, delayMs: 0 } } });
+    fetchMock.mockResolvedValueOnce(Response.json({
+      error: { message: 'overload: example {\"usage\":{\"input_tokens\":30}}' },
+      usage: { prompt_tokens: 0, completion_tokens: 0, cost: 0 },
+    }, { status: 503 })).mockResolvedValueOnce(res(200));
+    const result = await executor.execute({ model: "fixture", body: {}, credentials: creds });
+    expect(result.response.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["usage", "explicit veto"])("preserves the Claude beta rejection and does not poison future requests after %s", async variant => {
+    const model = "claude-sonnet-4.5";
+    const beta = "interleaved-thinking-2025-05-14";
+    const rejection = { error: { message: `Unexpected value(s) \`${beta}\` for the \`anthropic-beta\` header` } };
+    if (variant === "usage") rejection.usage = { input_tokens: 4, output_tokens: 1 };
+    const executor = new DefaultExecutor("claude");
+    const request = {
+      model, credentials: { ...creds, connectionId: `accounting-${variant}` }, stream: false,
+      body: { model, messages: [{ role: "user", content: "fixture" }], max_tokens: 4096,
+        tools: [{ name: "probe", input_schema: { type: "object" } }], thinking: { type: "enabled", budget_tokens: 1024 } },
+    };
+    fetchMock.mockResolvedValueOnce(Response.json(rejection, {
+      status: 400, headers: variant === "explicit veto" ? { "x-should-retry": "false" } : {},
+    })).mockResolvedValueOnce(res(200));
+    const result = await executor.execute(request);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(await result.response.json()).toEqual(rejection);
+    await executor.execute(request);
+    for (const [, init] of fetchMock.mock.calls) expect(new Headers(init.headers).get("anthropic-beta")).toContain(beta);
+  });
+
+  it("cancels a held JSON inspection and upstream body on an ordinary caller abort", async () => {
+    const controller = new AbortController();
+    const reason = new Error("caller cancelled during accounting inspection");
+    const cancel = vi.fn();
+    const body = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('{"usage":')); }, cancel });
+    const executor = makeExec({ baseUrls: ["https://first.invalid", "https://second.invalid"] });
+    fetchMock.mockResolvedValueOnce(new Response(body, { status: 429, headers: { "content-type": "application/json" } }));
+    const request = executor.execute({ model: "fixture", body: {}, credentials: creds, signal: controller.signal });
+    const failure = expect(request).rejects.toBe(reason);
+    await new Promise(resolve => setImmediate(resolve));
+    controller.abort(reason);
+    await failure;
+    await vi.waitFor(() => expect(cancel).toHaveBeenCalledOnce());
+    expect(fetchMock).toHaveBeenCalledOnce();
   });
 });
 

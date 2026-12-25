@@ -2,11 +2,10 @@ import { googleLoadedProject, googleOnboardingTier } from "open-sse/services/goo
 import googleProfile from "../providers/antigravity.js";
 import { generatePKCE } from "../utils/pkce.js";
 import { googleOAuthRiskAccepted } from "open-sse/services/antigravityAccess.js";
-import open from "open";
 import { ANTIGRAVITY_CONFIG, getOAuthClientMetadata } from "../constants/oauth.js";
 import { getServerCredentials } from "../config/index.js";
-import { startLocalServer, waitForCallbackParams } from "../utils/server.js";
-import { spinner as createSpinner } from "../utils/ui.js";
+import { spinner as createSpinner, browserLogin, loginFailure } from "../utils/ui.js";
+import { cancelGoogleSignIn } from "../utils/googlePkce.js";
 
 /**
  * Antigravity OAuth Service
@@ -185,47 +184,22 @@ export class AntigravityService {
     try {
       spinner.text = "Starting local server...";
 
-      // Start local server for callback
-      let callbackParams = null;
-      const { port, close } = await startLocalServer((params) => {
-        callbackParams = params;
-      });
-
-      const redirectUri = `http://localhost:${port}/callback`;
-      spinner.succeed(`Local server started on port ${port}`);
-
-      // Generate state
       const { state, codeChallenge, codeVerifier } = generatePKCE();
-
-      // Build authorization URL
-      const authUrl = this.buildAuthUrl(redirectUri, state, codeChallenge);
-
-      console.log("\nOpening browser for Antigravity authentication...");
-      console.log(`If browser doesn't open, visit:\n${authUrl}\n`);
-
-      // Open browser
-      await open(authUrl);
-
-      // Wait for callback
-      spinner.start("Waiting for Antigravity authorization...");
+      let redirectUri;
+      let tokens;
       try {
-        await waitForCallbackParams(() => callbackParams);
+        const { code } = await browserLogin(spinner, {
+          provider: "antigravity", state,
+          buildAuthUrl: uri => {
+            redirectUri = uri;
+            return this.buildAuthUrl(uri, state, codeChallenge);
+          },
+        });
+        spinner.start("Exchanging code for tokens...");
+        tokens = await this.exchangeCode(code, redirectUri, codeVerifier, state);
       } finally {
-        close();
+        cancelGoogleSignIn(this.config, redirectUri, codeVerifier, state);
       }
-
-      if (callbackParams.error) {
-        throw new Error(callbackParams.error_description || callbackParams.error);
-      }
-
-      if (!callbackParams.code) {
-        throw new Error("No authorization code received");
-      }
-
-      spinner.start("Exchanging code for tokens...");
-
-      // Exchange code for tokens
-      const tokens = await this.exchangeCode(callbackParams.code, redirectUri, codeVerifier, callbackParams.state);
 
       spinner.text = "Fetching user info...";
 
@@ -252,8 +226,7 @@ export class AntigravityService {
       spinner.succeed(`Antigravity connected successfully! (${userInfo.email}, Project: ${finalProjectId})`);
       return true;
     } catch (error) {
-      spinner.fail(`Failed: ${error.message}`);
-      throw error;
+      throw loginFailure(spinner, error);
     }
   }
 }

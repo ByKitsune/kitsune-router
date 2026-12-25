@@ -208,7 +208,7 @@ function stubNativeFrames(executor, frames) {
   executor.openAgentHttp2Stream = (url) => {
     sent.push({ url, frames: [] });
     return {
-      responseHeaders: Promise.resolve({ ":status": 200 }),
+      responseHeaders: Promise.resolve({ ":status": 200, "connect-content-encoding": "gzip" }),
       write(frame) { sent.at(-1).frames.push(Buffer.from(frame)); },
       end() {}, close() {},
       async read() { return queue.length ? { done: false, value: queue.shift() } : { done: true }; },
@@ -348,6 +348,41 @@ describe("Cursor security regression boundaries", () => {
 });
 
 describe("Cursor native MCP handoff and transport policy", () => {
+  it.each([
+    ["missing every announced call", [TWO_CALLS, AGENT_SUCCESS]],
+    ["premature turn end", [TWO_CALLS, MCP_FIRST, TURN_ENDED, END_SUCCESS]],
+    ["conflicting call identity", [TWO_CALLS, MCP_FIRST, Buffer.concat([
+      Buffer.from(MCP_SECOND.toString("hex").replace("49442d38", "49442d37"), "hex"), MCP_SECOND,
+    ])]],
+    ["truncated final call", [TWO_CALLS, MCP_FIRST, MCP_SECOND.subarray(0, -1)]],
+    ["terminal failure", [TWO_CALLS, MCP_FIRST, connectTerminal('{"error":{"code":"permission_denied"}}')]],
+  ])("does not expose an executable partial batch on %s", async (reason, frames) => {
+    for (const stream of [false, true]) {
+      const executor = new CursorExecutor();
+      const sent = stubNativeFrames(executor, frames);
+      const body = { tools: tools(), messages: [{ role: "user", content: "Capture both screens." }] };
+      const { response } = await executor.execute({ model: MODEL, body, stream, credentials });
+      const events = stream ? parseNativeSse(await response.text()) : [await response.json()];
+      expect(events.at(-1).error).toMatchObject(reason === "terminal failure"
+        ? { code: "permission_denied", status: 403 } : { code: "protocol_error", status: 502 });
+      expect(JSON.stringify(events)).not.toContain('"tool_calls"');
+      expect(sent).toHaveLength(1);
+      expect(sent[0].frames).toHaveLength(1);
+    }
+  });
+
+  it("preserves MCP ordering across duplicate deliveries, split calls and interleaved text", async () => {
+    const executor = new CursorExecutor();
+    stubNativeFrames(executor, [TWO_CALLS, MCP_FIRST, MCP_FIRST, AGENT_OK, MCP_SECOND.subarray(0, 4), MCP_SECOND.subarray(4)]);
+    const body = { tools: tools(), messages: [{ role: "user", content: "Capture both screens." }] };
+    const { response } = await executor.execute({ model: MODEL, body, stream: true, credentials });
+    const events = parseNativeSse(await response.text());
+    const choices = events.map(event => event.choices[0]);
+    expect(choices.map(choice => choice.delta.tool_calls?.[0]?.id || choice.delta.content || choice.finish_reason))
+      .toEqual(["call_Original_ID-7", "ok", "call_Original_ID-8", "tool_calls"]);
+    expect(choices.flatMap(choice => choice.delta.tool_calls || []).map(call => call.index)).toEqual([0, 1]);
+  });
+
   it.each([false, true])("hands native parallel MCP calls to the client with original IDs (stream=%s)", async (stream) => {
     const executor = new CursorExecutor();
     const written = [];
@@ -459,7 +494,7 @@ describe("Cursor native MCP handoff and transport policy", () => {
       return { responseHeaders: Promise.resolve({ ":status": 200 }), write() {}, end() {}, close() {}, async read() {
         if (read) return { done: true };
         read = true;
-        return { done: false, value: END_SUCCESS };
+        return { done: false, value: AGENT_SUCCESS };
       } };
     };
     if (kind === "environment") {
@@ -548,6 +583,34 @@ describe("Cursor vision at the actual upstream protobuf boundary", () => {
     expect(wire.current.images.map((image) => image.data)).toEqual([Buffer.from(RED_PNG, "base64")]);
     expect(wire.current.text).toBe("");
     expectNoImageProse(wire);
+  });
+
+  it("keeps inline calls between their surrounding text blocks and resolves reused IDs in conversation order", async () => {
+    const body = { messages: [
+      { role: "user", content: "Compare two rounds." },
+      { role: "assistant", content: [
+        { type: "text", text: "First" },
+        { type: "tool_use", name: "first_tool", id: "same", input: { turn: 1 } },
+        { type: "text", text: "after" },
+      ] },
+      { role: "user", content: [
+        { type: "text", text: "Now continue." },
+        { type: "tool_result", tool_use_id: "same", content: [{ text: "first", value: 1 }] },
+      ] },
+      { role: "assistant", content: null, tool_calls: [{ id: "same", type: "function", function: { name: "second_tool", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "same", content: "second" },
+    ] };
+    const before = structuredClone(body);
+    const wire = await dispatch(body, { integrated: true });
+    expect(wire.history[1].content).toEqual([
+      { type: "text", text: "First" },
+      { type: "tool_call", id: "same", name: "first_tool", arguments: '{"turn":1}' },
+      { type: "text", text: "after" },
+    ]);
+    expect(wire.history[2]).toEqual({ role: "tool", id: "same", name: "first_tool", content: [{ type: "text", text: '{"text":"first","value":1}' }] });
+    expect(wire.current.text).toBe("Now continue.");
+    expect(wire.trailing[1]).toMatchObject({ role: "tool", id: "same", name: "second_tool" });
+    expect(body).toEqual(before);
   });
 
   it("preserves user images in native typed history across later turns", async () => {

@@ -64,10 +64,13 @@ export async function listGenericTtsVoices(provider, { lang, apiKey, signal } = 
         langName: displayName(LANGUAGE_NAMES, code), gender: voice.Gender,
       };
     });
-    if (lang) voices = voices.filter(voice => voice.lang === lang);
+    if (lang) {
+      const requested = lang.replace("_", "-").toLowerCase();
+      voices = voices.filter(voice => voice.lang.toLowerCase() === requested || voice.locale.toLowerCase() === requested);
+    }
     return { data: { voices, ...groupVoices(voices) } };
   } catch (error) {
-    return voiceError(error, signal, error?.message || "Failed to fetch voices");
+    return voiceError(error, signal, "Failed to fetch voices");
   }
 }
 

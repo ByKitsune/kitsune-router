@@ -131,10 +131,10 @@ describe("executor response cleanup never waits for upstream cancellation acknow
     network.fetch.mockImplementation((_url, options) => new Promise(resolve => {
       options.signal.addEventListener("abort", () => resolve(late.response), { once: true });
     }));
-    const outcome = execute(executor({ timeoutMs: 10 }));
+    const outcome = execute(executor({ timeoutMs: 10, retry: { 502: { attempts: 1, delayMs: 0 } } }));
     try {
       const completed = await bounded(outcome);
-      expect(completed.error?.message).toBe("fetch connect timeout");
+      expect(completed.error).toMatchObject({ code: "UPSTREAM_DELIVERY_UNCONFIRMED" });
       expect(late.cancel).toHaveBeenCalledTimes(1);
       expect(network.fetch).toHaveBeenCalledTimes(1);
     } finally {

@@ -1,4 +1,6 @@
 import { buildModelsList } from "../route.js";
+import { findAdvertisedModel } from "../providerScope.js";
+import { getCachedPublicModels } from "@/lib/modelsResponseCache.js";
 import { API_CORS_HEADERS } from "@/shared/utils/cors.js";
 import { errorResponse } from "open-sse/utils/error.js";
 
@@ -45,25 +47,20 @@ export async function GET(_request, { params }) {
   try {
     const { model } = await params;
     const path = Array.isArray(model) ? model : [model];
-    const identifier = path.filter(Boolean).map(decodeURIComponent).join("/");
-    const rawIdentifier = path.filter(Boolean).join("/");
-    const kindFilter = path.length === 1 ? KIND_SLUG_MAP[path[0]] : null;
+    // Next has already decoded each path component. A literal percent in
+    // a native ID is data, not a second URL-encoded routing directive.
+    const identifier = path.filter(Boolean).join("/");
+    const kindFilter = path.length === 1 && Object.hasOwn(KIND_SLUG_MAP, path[0]) ? KIND_SLUG_MAP[path[0]] : null;
 
     if (kindFilter) {
       const data = await buildModelsList(kindFilter);
       return json({ object: "list", data });
     }
 
-    // Match LLM and multimodal catalog exposed by GET /v1/models. A catch-all
-    // parameter is required because provider-prefixed IDs contain slashes (e.g. cc/claude-sonnet-5).
-    const models = await buildModelsList(ALL_KINDS);
-    const matchedModel = models.find(
-      (candidate) =>
-        candidate.id === identifier ||
-        candidate.id === rawIdentifier ||
-        candidate.fullModel === identifier ||
-        candidate.model === identifier
-    );
+    // A warm chat entry already includes the selected account's metadata.
+    // On a miss, only the requested provider or combo may need live I/O.
+    const matchedModel = identifier && (findAdvertisedModel(await getCachedPublicModels(), identifier)
+      || findAdvertisedModel(await buildModelsList(ALL_KINDS, Date.now(), identifier), identifier));
 
     if (!matchedModel) {
       return errorResponse(404, "The requested model is not advertised. Select a model from /v1/models or check your custom declaration.", { code: "model_not_found" });

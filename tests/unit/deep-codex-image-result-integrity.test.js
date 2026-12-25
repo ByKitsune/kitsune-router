@@ -28,6 +28,35 @@ describe("Codex native image result and terminal accounting integrity", () => {
     expect(fetch).toHaveBeenCalledOnce();
   });
 
+  it("delivers a measured image total without inventing a split or retaining private receipt fields", async () => {
+    const response = Response.json({ ...payload(), usage: { total_tokens: 42, providerNotes: "private" } });
+    vi.spyOn(proxyFetch, "proxyAwareFetch").mockResolvedValueOnce(response);
+    const onUsage = vi.fn();
+    const result = await invoke({ binaryOutput: true, onUsage });
+    expect(result.response.headers.get("x-usage-total-tokens")).toBe("42");
+    expect(result.response.headers.has("x-usage-prompt-tokens")).toBe(false);
+    expect(result.response.headers.has("x-usage-completion-tokens")).toBe(false);
+    expect(onUsage).toHaveBeenCalledExactlyOnceWith({ total_tokens: 42, token_counts_partial: true }, { status: "success" });
+  });
+
+  it.each(["application/json", "text/event-stream"])("quarantines confirmed Codex denials even on a committed %s image request", async type => {
+    const error = { code: "workspace_deactivated", message: "fixture-private-review-url" };
+    const value = { error, usage: { ...rawUsage, diagnostics: "private receipt data" } };
+    const source = type === "application/json" ? Response.json(value)
+      : new Response("event: response.failed\ndata: " + JSON.stringify({ response: value }) + "\n\n", { headers: { "content-type": type } });
+    const fetch = vi.spyOn(proxyFetch, "proxyAwareFetch").mockResolvedValueOnce(source);
+    const onAccessDenied = vi.fn(), onUsage = vi.fn(), onRequestSuccess = vi.fn();
+    const result = await invoke({ streamToClient: true, onAccessDenied, onUsage, onRequestSuccess });
+    const text = await result.response.text();
+    expect(text).toContain("event: error");
+    expect(text).not.toMatch(/private|event: done|workspace_deactivated/);
+    expect(onAccessDenied).toHaveBeenCalledExactlyOnceWith("account_deactivated");
+    expect(onUsage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ total_tokens: 8 }), { status: "error" });
+    expect(JSON.stringify(onUsage.mock.calls)).not.toContain("private");
+    expect(onRequestSuccess).not.toHaveBeenCalled();
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
   it("does not add binary token-count headers for absent or invalid usage", async () => {
     const fetch = vi.spyOn(proxyFetch, "proxyAwareFetch")
       .mockResolvedValueOnce(Response.json({ ...payload(), usage: undefined }))

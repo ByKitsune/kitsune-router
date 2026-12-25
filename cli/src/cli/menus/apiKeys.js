@@ -1,55 +1,14 @@
 const api = require("../api/client");
 const { prompt, confirm, pause } = require("../utils/input");
-const { clearScreen, showStatus, showHeader } = require("../utils/display");
-const { maskKey, formatDate, getRelativeTime } = require("../utils/format");
+const { clearScreen, showStatus } = require("../utils/display");
+const { maskKey, formatDate, terminalText } = require("../utils/format");
 const { showMenuWithBack } = require("../utils/menuHelper");
 const { copyToClipboard } = require("../utils/clipboard");
 const { getEndpoint } = require("../utils/endpoint");
 
-/**
- * Display API keys list with formatted output
- * @param {Array} keys - Array of API key objects
- * @param {number} port - Server port
- */
-function displayApiKeys(keys, port) {
-  console.log("┌─────────────────────────────────────────────────────────┐");
-  console.log("│  🔑 API Keys Management                                 │");
-  console.log("├─────────────────────────────────────────────────────────┤");
-  // Note: This function is legacy, endpoint shown in menu header instead
-  console.log("│                                                          │");
-  
-  if (keys.length === 0) {
-    console.log("│  No API keys found.                                     │");
-  } else {
-    console.log(`│  Your API Keys (${keys.length}):${" ".repeat(42 - String(keys.length).length)}│`);
-    
-    keys.forEach((key, index) => {
-      console.log("│                                                          │");
-      console.log(`│  ${index + 1}. ${key.name}${" ".repeat(52 - String(index + 1).length - key.name.length)}│`);
-      
-      const maskedKey = maskKey(key.key);
-      console.log(`│     Key: ${maskedKey}${" ".repeat(47 - maskedKey.length)}│`);
-      
-      const created = formatDate(key.createdAt);
-      console.log(`│     Created: ${created}${" ".repeat(43 - created.length)}│`);
-      
-      if (key.lastUsedAt) {
-        const lastUsed = getRelativeTime(key.lastUsedAt);
-        console.log(`│     Last used: ${lastUsed}${" ".repeat(41 - lastUsed.length)}│`);
-      } else {
-        console.log("│     Last used: Never                                    │");
-      }
-    });
-  }
-  
-  console.log("│                                                          │");
-  console.log("│  Actions:                                               │");
-  console.log("│  1. Create New API Key                                  │");
-  console.log("│  2. View Full Key (by number)                           │");
-  console.log("│  3. Copy Key to Clipboard (by number)                   │");
-  console.log("│  4. Delete Key (by number)                              │");
-  console.log("│  0. ← Back to Main Menu                                 │");
-  console.log("└─────────────────────────────────────────────────────────┘");
+function keyName(record) {
+  const name = terminalText(record.name);
+  return name && typeof record.key === "string" && !name.includes(record.key) ? name : "API key";
 }
 
 /**
@@ -77,43 +36,14 @@ async function handleCreateKey() {
   }
   
   console.log("\n✅ API Key created successfully!");
-  console.log("\n⚠️  IMPORTANT: Save this key now. You won't be able to see it again!");
-  console.log(`\nKey: ${result.data.key}`);
-  console.log(`Name: ${result.data.name}`);
-  console.log(`ID: ${result.data.id}`);
+  console.log("Store it securely. You can copy it again from API Keys.");
+  console.log(`\nKey: ${maskKey(result.data.key)}`);
+  console.log(`Name: ${keyName(result.data)}`);
   
   const shouldCopy = await confirm("\nCopy key to clipboard?");
-  if (shouldCopy) {
-    if (copyToClipboard(result.data.key)) {
-      showStatus("Key copied to clipboard!", "success");
-    } else {
-      showStatus("Failed to copy to clipboard", "error");
-    }
-  }
-  
-  await pause();
+  if (shouldCopy) await handleCopyKey(result.data);
+  else await pause();
   return true;
-}
-
-/**
- * Handle viewing full API key
- * @param {Object} key - API key object
- */
-async function handleViewFullKey(key) {
-  console.log("\n🔍 Full API Key");
-  console.log("─".repeat(30));
-  console.log(`Name: ${key.name}`);
-  console.log(`Key: ${key.key}`);
-  console.log(`ID: ${key.id}`);
-  console.log(`Created: ${formatDate(key.createdAt)}`);
-  
-  if (key.lastUsedAt) {
-    console.log(`Last used: ${getRelativeTime(key.lastUsedAt)}`);
-  } else {
-    console.log("Last used: Never");
-  }
-  
-  await pause();
 }
 
 /**
@@ -121,8 +51,8 @@ async function handleViewFullKey(key) {
  * @param {Object} key - API key object
  */
 async function handleCopyKey(key) {
-  if (copyToClipboard(key.key)) {
-    showStatus(`Key "${key.name}" copied to clipboard!`, "success");
+  if (typeof key.key === "string" && key.key && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(key.key) && copyToClipboard(key.key)) {
+    showStatus(`Key "${keyName(key)}" copied to clipboard!`, "success");
   } else {
     showStatus("Failed to copy to clipboard", "error");
   }
@@ -135,7 +65,7 @@ async function handleCopyKey(key) {
  * @returns {Promise<boolean>} Success status
  */
 async function handleDeleteKey(key) {
-  console.log(`\n⚠️  Delete API Key: ${key.name}`);
+  console.log(`\n⚠️  Delete API Key: ${keyName(key)}`);
   console.log("─".repeat(30));
   console.log(`Key: ${maskKey(key.key)}`);
   console.log(`Created: ${formatDate(key.createdAt)}`);
@@ -168,11 +98,12 @@ async function handleDeleteKey(key) {
  * @param {Array<string>} breadcrumb - Breadcrumb path
  */
 async function showKeyActions(key, port, breadcrumb = []) {
-  const { endpoint } = await getEndpoint(port);
+  const { label } = await getEndpoint(port);
+  const name = keyName(key);
   await showMenuWithBack({
-    title: `🔑 ${key.name}`,
-    breadcrumb: [...breadcrumb, key.name],
-    headerContent: `Name: ${key.name}\nKey: ${key.key}\nEndpoint: ${endpoint}`,
+    title: `🔑 ${name}`,
+    breadcrumb: [...breadcrumb, name],
+    headerContent: `Name: ${name}\nKey: ${maskKey(key.key)}\nEndpoint: ${label}`,
     items: [
       {
         label: "Copy to Clipboard",
@@ -200,11 +131,11 @@ async function showKeyActions(key, port, breadcrumb = []) {
 async function showApiKeysMenu(port, breadcrumb = []) {
   const { showListMenu } = require("../utils/menuHelper");
   
-  const { endpoint } = await getEndpoint(port);
+  const { label } = await getEndpoint(port);
   await showListMenu({
     title: "🔑 API Keys Management",
     breadcrumb,
-    headerContent: `Endpoint: ${endpoint}`,
+    headerContent: `Endpoint: ${label}`,
     fetchItems: async () => {
       const result = await api.getApiKeys();
       if (!result.success) {
@@ -215,7 +146,7 @@ async function showApiKeysMenu(port, breadcrumb = []) {
       }
       return { items: result.data.keys || [] };
     },
-    formatItem: (key) => `${key.name} (${maskKey(key.key)})`,
+    formatItem: (key) => `${keyName(key)} (${maskKey(key.key)})${key.isActive ? "" : " — inactive"}`,
     onSelect: async (key) => {
       await showKeyActions(key, port, breadcrumb);
     },

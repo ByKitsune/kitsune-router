@@ -220,6 +220,25 @@ describe("Claude subscription limits through the public Messages route", () => {
     expect((await db.getProviderConnectionById(first.id))[lock]).toBeFalsy();
   });
 
+  it.each([
+    "Third-party apps now draw from your extra usage, not your plan limits. Add more at claude.ai/settings/usage and keep going.",
+    "Third-party apps now draw from extra usage, not plan limits. Ask your workspace admin to add more and keep going.",
+  ])("stops a third-party policy notice without changing either account: %s", async message => {
+    reject(400, { type: "invalid_request_error", message }, { "retry-after": "3600" });
+    const result = await request();
+    expect(result.status).toBe(403);
+    expect(result.headers.get("x-should-retry")).toBe("false");
+    expect(result.headers.get("retry-after")).toBeNull();
+    expect((await result.json()).error).toMatchObject({ code: "upstream_request_refused", message: "The upstream provider refused this request." });
+    expect(attempts).toEqual([["Bearer synthetic-oauth-first", fable]]);
+    for (const account of [first, second]) {
+      const current = await db.getProviderConnectionById(account.id);
+      expect(current.isActive).toBe(true);
+      expect(current.testStatus).toBe(account.testStatus);
+      expect(current[lock] || current.modelLock___all || current.claudeAccessFailure || current.lastError).toBeFalsy();
+    }
+  });
+
   it("honors a Claude organization denial rather than using a sibling account", async () => {
     reject(403, { ...extra, type: "permission_error", code: "oauth_org_not_allowed" }, { "retry-after": "90" });
     const result = await request();

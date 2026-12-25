@@ -2,8 +2,9 @@
 
 // Max bytes accepted from a remote image fetch (reject larger to prevent memory DoS).
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10MB
-// Per generation: bound both live downloads and the decoded references retained
-// until submission. These are gateway resource limits, not model entitlements.
+// Per generation or chat remote-image prefetch. Count each occurrence (not
+// just distinct URLs) against the byte limit before expanding images on wire.
+// These are gateway resource limits, not model entitlements.
 export const IMAGE_REFERENCE_CONCURRENCY = 3;
 export const MAX_IMAGE_REFERENCES = 16;
 export const MAX_IMAGE_REFERENCE_BYTES = 32 * 1024 * 1024;
@@ -13,8 +14,19 @@ export const MAX_INLINE_TEXT_BYTES = 1024 * 1024;
 // still use the smaller MAX_IMAGE_BYTES guard.
 export const MAX_IMAGE_RESPONSE_BYTES = 64 * 1024 * 1024;
 export const IMAGE_RESPONSE_BODY_TIMEOUT_MS = 120000;
+// One wall-clock budget for admission, reference preparation and every attempt.
+export const IMAGE_REQUEST_TIMEOUT_MS = 5 * 60 * 1000;
+export const IMAGE_CANCEL_GRACE_MS = 150;
+export const CLOUDFLARE_FIXED_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell";
+export const CLOUDFLARE_MULTIPART_IMAGE_MODELS = new Set([
+  "@cf/black-forest-labs/flux-2-dev",
+  "@cf/black-forest-labs/flux-2-klein-4b",
+  "@cf/black-forest-labs/flux-2-klein-9b",
+]);
 export const MAX_AUDIO_UPLOAD_BYTES = 32 * 1024 * 1024;
 export const MAX_TRANSCRIPTION_RESPONSE_BYTES = 8 * 1024 * 1024;
+// JSON search results and extracted web documents, measured after decoding.
+export const WEB_RESPONSE_MAX_BYTES = 8 * 1024 * 1024;
 export const MAX_BUFFERED_TTS_BYTES = 64 * 1024 * 1024;
 export const OPENAI_SPEECH_MIME_TYPES = Object.freeze({
   mp3: "audio/mpeg", opus: "audio/opus", aac: "audio/aac", flac: "audio/flac", wav: "audio/wav", pcm: "audio/pcm",
@@ -22,7 +34,9 @@ export const OPENAI_SPEECH_MIME_TYPES = Object.freeze({
 export const AUDIO_RESPONSE_BODY_TIMEOUT_MS = 120000;
 export const MEDIA_ERROR_BODY_TIMEOUT_MS = 10000;
 export const IMAGE_RESPONSE_CHUNK_BATCH = 256;
-export const IMAGE_BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+// Check the block length separately: repeating groups can overflow the regexp
+// stack on a multi-megabyte upload.
+export const IMAGE_BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
 export const MAX_OPENAI_IMAGE_COUNT = 10;
 export const IMAGE_OUTPUT_MIME_TYPES = {
   png: "image/png", jpeg: "image/jpeg", jpg: "image/jpeg", webp: "image/webp", gif: "image/gif",

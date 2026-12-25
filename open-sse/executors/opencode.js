@@ -5,6 +5,7 @@ import { BaseExecutor } from "./base.js";
 import { PROVIDERS } from "../config/providers.js";
 import { getThinkingLevels } from "../providers/thinkingLevels.js";
 import { injectReasoningContent } from "../utils/reasoningContentInjector.js";
+import { retryVetoResponses } from "../config/accountTransport.js";
 
 const publishedResponsesModels = new Set(openCodeZenCatalog.models
   .filter(model => model.targetFormat === "openai-responses" && isFreeOpenCodeModel(model))
@@ -61,6 +62,17 @@ function normalizeOpencodeReasoning(model, body) {
 export class OpenCodeExecutor extends BaseExecutor {
   constructor() {
     super("opencode", PROVIDERS.opencode);
+  }
+
+  async execute(options) {
+    // The free service's refusal is not a prompt to try a different identity.
+    // Preserve the original envelope for typed quota and access diagnostics.
+    const result = await super.execute({ ...options, body: { ...options.body } });
+    if ([400, 401, 403].includes(result.response.status)) {
+      retryVetoResponses.add(result.response);
+      result.skipAccountRetry = true;
+    }
+    return result;
   }
 
   transformRequest(model, body) {

@@ -46,7 +46,7 @@ export function autoDetectFilter(text) {
   const lines = head.split("\n");
   // Inspect the numbered gutter before interpreting source code as command
   // output. The filter itself applies the line-count limit to the complete text.
-  if (READ_NUMBERED_LINE_RE.test(firstTrimmed) && isLineNumbered(lines)) return readNumbered;
+  if (READ_NUMBERED_LINE_RE.test(firstTrimmed) || isLineNumbered(lines)) return readNumbered;
 
   // ── Upstream pipe_cmd.rs chain (order-sensitive, synced v0.45.x) ──
 
@@ -74,9 +74,10 @@ export function autoDetectFilter(text) {
   // grep/rg: lines matching file:number:content
   const nonEmpty = lines.filter((l) => l.trim().length > 0);
 
-  // Rust grep rule: first 5 non-empty lines, ANY matches "file:number:content"
-  const first5 = nonEmpty.slice(0, 5);
-  if (first5.some(parseGrepLine)) return grep;
+  // Do not let a timestamp or an isolated stack frame claim an entire log.
+  // Ignore the cut-off final sample line; the compressor checks the full input.
+  const complete = text.length > head.length && !head.endsWith("\n") ? nonEmpty.slice(0, -1) : nonEmpty;
+  if (complete.length && complete.every(parseGrepLine)) return grep;
 
   if (head.includes("\"testResults\"") || head.includes("\"numTotalTests\"")) return vitest;
 
@@ -89,7 +90,7 @@ export function autoDetectFilter(text) {
   let pathLikeLines = 0;
   for (const l of nonEmpty) {
     const t = l.trim();
-    if (!t.includes(":") && (t.startsWith(".") || t.startsWith("/") || t.includes("/"))) pathLikeLines++;
+    if (!t.includes(":") && !t.startsWith("//") && /^(?:\.{1,2}\/|\/|[^\s/]+\/)\S/.test(t)) pathLikeLines++;
   }
   if (nonEmpty.length >= 3 && pathLikeLines === nonEmpty.length) return find;
 

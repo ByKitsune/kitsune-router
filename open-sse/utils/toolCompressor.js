@@ -40,7 +40,7 @@ export function compressSingleToolName(name) {
     return name;
   }
   const hash = crypto.createHash("md5").update(name).digest("hex").slice(0, 8);
-  return `${name.slice(0, 55)}_${hash}`;
+  return `${name.slice(0, 55).replace(/[^A-Za-z0-9_-]/g, "_")}_${hash}`;
 }
 
 /**
@@ -55,9 +55,11 @@ export function compressToolNames(sourceFormat, body) {
     || (sourceFormat === FORMATS.OPENAI && Object.hasOwn(body, "input"));
   const tools = Array.isArray(body.tools) ? body.tools : [];
   const input = isResponses && Array.isArray(body.input) ? body.input : [];
-  const declarations = [...tools];
+  let declarations = tools;
   for (const item of input) {
-    if (item?.type === RESPONSES_ITEM.ADDITIONAL_TOOLS && Array.isArray(item.tools)) declarations.push(...item.tools);
+    if (item?.type !== RESPONSES_ITEM.ADDITIONAL_TOOLS || !Array.isArray(item.tools)) continue;
+    if (declarations === tools) declarations = tools.slice();
+    for (const tool of item.tools) declarations.push(tool);
   }
   if (!declarations.length) return { body, toolNameMap: null };
 
@@ -88,6 +90,15 @@ export function compressToolNames(sourceFormat, body) {
   // A namespace-local tool may legitimately have the same spelling as a global
   // tool. Reserve those names without flattening or rewriting their scope.
   const nested = declarations.filter(tool => tool?.type === RESPONSES_TOOL.NAMESPACE);
+  // A historical search result can mention a declaration by its real name,
+  // but cannot introduce a new alias or capture a generated one.
+  for (const item of input) {
+    if (item?.type !== RESPONSES_ITEM.TOOL_SEARCH_OUTPUT || !Array.isArray(item.tools)) continue;
+    for (const tool of item.tools) {
+      if (tool?.type === RESPONSES_TOOL.NAMESPACE) nested.push(tool);
+      else usedNames.add(getToolName(tool));
+    }
+  }
   while (nested.length) {
     const namespace = nested.pop();
     for (const tool of Array.isArray(namespace.tools) ? namespace.tools : []) {
@@ -197,7 +208,8 @@ export function compressToolNames(sourceFormat, body) {
   let newInput = body.input;
   if (isResponses && Array.isArray(body.input)) {
     newInput = body.input.map(item => {
-      if (item?.type === RESPONSES_ITEM.ADDITIONAL_TOOLS && Array.isArray(item.tools)) {
+      if ((item?.type === RESPONSES_ITEM.ADDITIONAL_TOOLS || item?.type === RESPONSES_ITEM.TOOL_SEARCH_OUTPUT)
+          && Array.isArray(item.tools)) {
         const renamed = item.tools.map(renameTool);
         return renamed.some((tool, index) => tool !== item.tools[index]) ? { ...item, tools: renamed } : item;
       }

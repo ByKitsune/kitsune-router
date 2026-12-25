@@ -45,6 +45,32 @@ describe("native Ollama cached input (9router #4604)", () => {
     expect(calculateCostFromTokens(usage, rates)).toBeNull();
   });
 
+  it("retains numeric-string cache counters on the raw accounting paths, including measured zero", () => {
+    const report = { done: true, prompt_eval_count: "8", eval_count: "0", prompt_eval_cached_count: "6" };
+    expect(extractUsageFromResponse(report)).toMatchObject({ prompt_tokens: 8, completion_tokens: 0, cached_tokens: 6, total_tokens: 8 });
+    expect(extractUsageFromResponse({ ...report, prompt_eval_count: "bad" }).usage_invalid).toBe(true);
+    expect(extractUsageFromResponse({ ...report, prompt_eval_count: null }).usage_invalid).toBe(true);
+  });
+
+  it.each([
+    [{ eval_count: "4" }, "completion_tokens", 4, "prompt_tokens"],
+    [{ prompt_eval_count: "9" }, "prompt_tokens", 9, "completion_tokens"],
+  ])("does not price an incomplete native count %j as a full generation", (counters, present, count, missing) => {
+    const report = { done: true, ...counters, message: { content: "generated" } };
+    for (const usage of [extractUsageFromResponse(report), ollamaToOpenAIResponse(report, {}).usage, ollamaBodyToOpenAI(report).usage]) {
+      expect(usage).toMatchObject({ [present]: count, token_counts_partial: true });
+      expect(usage).not.toHaveProperty(missing);
+      expect(usage).not.toHaveProperty("total_tokens");
+      expect(calculateCostFromTokens(usage, rates)).toBeNull();
+    }
+  });
+
+  it("does not infer a zero tariff from a provider charge without token counts", () => {
+    const tokens = canonicalizeUsage({ cost: 0.15 });
+    expect(tokens).toEqual({ cost: 0.15, token_counts_missing: true });
+    expect(calculateCostFromTokens(tokens, rates)).toBeNull();
+  });
+
   it("ignores a non-final chunk's provisional usage counters", () => {
     expect(extractUsage({ ...final, done: false })).toBeNull();
   });

@@ -3,6 +3,7 @@ import {
   KIRO_TOOL_ID_MAX_LENGTH,
   KIRO_TOOL_NAME_MAX_LENGTH,
 } from "../../config/kiroConstants.js";
+import { cloneRequestBody as clone } from "../../utils/requestBody.js";
 
 const TOOL_ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
 
@@ -21,10 +22,6 @@ export function kiroEmptyUserContent(hasToolResults) {
 }
 const TOOL_NAME_PATTERN = /[^a-zA-Z0-9_-]/g;
 
-function clone(value) {
-  return value == null ? value : JSON.parse(JSON.stringify(value));
-}
-
 function text(value) {
   if (typeof value === "string") return value;
   if (value == null) return "";
@@ -41,15 +38,17 @@ function appendText(target, extra) {
 }
 
 function trimCodePoints(value, limit) {
-  return [...String(value || "")].slice(0, limit).join("");
+  if (value.length <= limit) return value;
+  let offset = 0;
+  for (let i = 0; i < limit && offset < value.length; i++) offset += value.codePointAt(offset) > 0xffff ? 2 : 1;
+  return value.slice(0, offset);
 }
 
-function uniqueName(rawName, index, usedNames) {
-  const cleaned = String(rawName || "")
-    .trim()
-    .replace(TOOL_NAME_PATTERN, "_")
-    .replace(/^_+|_+$/g, "");
-  const base = trimCodePoints(cleaned || `tool_${index + 1}`, KIRO_TOOL_NAME_MAX_LENGTH);
+function uniqueName(rawName, usedNames) {
+  // Valid names are reserved before allocating aliases. Otherwise a sanitized
+  // name can capture another declared tool on a second restoration pass.
+  if (rawName.length <= KIRO_TOOL_NAME_MAX_LENGTH && TOOL_ID_PATTERN.test(rawName)) return rawName;
+  const base = rawName.trim().replace(TOOL_NAME_PATTERN, "_").slice(0, KIRO_TOOL_NAME_MAX_LENGTH);
   let candidate = base;
   let suffix = 2;
   while (usedNames.has(candidate)) {
@@ -78,116 +77,50 @@ const UNSUPPORTED_KIRO_KEYWORDS = new Set([
   "unevaluatedItems",
 ]);
 
-function mergeAllOf(obj) {
-  if (!obj || typeof obj !== "object") return;
-  if (Array.isArray(obj.allOf) && obj.allOf.length > 0) {
-    const merged = {};
-    for (const sub of obj.allOf) {
-      if (sub && typeof sub === "object") {
-        mergeAllOf(sub);
-        if (sub.properties && typeof sub.properties === "object") {
-          merged.properties = { ...(merged.properties || {}), ...sub.properties };
-        }
-        if (Array.isArray(sub.required)) {
-          merged.required = [...(merged.required || []), ...sub.required];
-        }
-        if (sub.type && !merged.type) {
-          merged.type = sub.type;
-        }
-        for (const [k, v] of Object.entries(sub)) {
-          if (!["properties", "required", "type", "allOf"].includes(k) && !(k in merged)) {
-            merged[k] = v;
-          }
-        }
-      }
-    }
-    delete obj.allOf;
-    if (merged.properties) obj.properties = { ...(obj.properties || {}), ...merged.properties };
-    if (merged.required) obj.required = [...(obj.required || []), ...merged.required];
-    if (merged.type && !obj.type) obj.type = merged.type;
-    for (const [k, v] of Object.entries(merged)) {
-      if (!(k in obj)) obj[k] = v;
+// Traverse only schema positions. Map keys (including "additionalProperties"
+// and "__proto__") and literal data in enums/extensions are not keywords.
+const SCHEMA_MAPS = new Set(["properties", "patternProperties", "dependentSchemas", "dependencies"]);
+const SUBSCHEMAS = new Set(["items", "prefixItems", "additionalItems", "contains", "propertyNames", "not", "if", "then", "else"]);
+
+function cleanSchemaValue(schema) {
+  if (Array.isArray(schema)) return schema.map(cleanSchemaValue);
+  if (!schema || typeof schema !== "object") return schema;
+  let result = {};
+  for (const [key, child] of Object.entries(schema)) {
+    if (UNSUPPORTED_KIRO_KEYWORDS.has(key) || key === "allOf" || key === "anyOf" || key === "oneOf") continue;
+    if (key === "required" && Array.isArray(child) && !child.length) continue;
+    if (SCHEMA_MAPS.has(key) && child && typeof child === "object" && !Array.isArray(child)) {
+      result[key] = Object.fromEntries(Object.entries(child).map(([name, value]) => [name, cleanSchemaValue(value)]));
+    } else if (SUBSCHEMAS.has(key)) {
+      result[key] = cleanSchemaValue(child);
+    } else if (key === "type" && Array.isArray(child)) {
+      result.type = child.find(type => type !== "null") ?? "string";
+    } else if (key !== "__proto__") {
+      result[key] = clone(child);
     }
   }
-  for (const v of Object.values(obj)) {
-    if (v && typeof v === "object") mergeAllOf(v);
-  }
-}
-
-function selectBestSchema(schemas) {
-  if (!Array.isArray(schemas) || schemas.length === 0) return 0;
-  for (let i = 0; i < schemas.length; i++) {
-    if (schemas[i]?.type && schemas[i].type !== "null") return i;
-  }
-  return 0;
-}
-
-function flattenAnyOfOneOf(obj) {
-  if (!obj || typeof obj !== "object") return;
-  if (Array.isArray(obj.anyOf) && obj.anyOf.length > 0) {
-    const nonNull = obj.anyOf.filter(s => s && s.type !== "null");
-    if (nonNull.length > 0) {
-      const selected = nonNull[selectBestSchema(nonNull)];
-      delete obj.anyOf;
-      Object.assign(obj, selected);
-    } else {
-      delete obj.anyOf;
+  if (Array.isArray(schema.allOf)) {
+    for (const branch of schema.allOf) {
+      if (!branch || typeof branch !== "object") continue;
+      const part = cleanSchemaValue(branch);
+      const properties = part.properties && { ...result.properties, ...part.properties };
+      const required = Array.isArray(part.required) && [...(result.required || []), ...part.required];
+      result = { ...part, ...result };
+      if (properties) result.properties = properties;
+      if (required) result.required = required;
     }
   }
-  if (Array.isArray(obj.oneOf) && obj.oneOf.length > 0) {
-    const nonNull = obj.oneOf.filter(s => s && s.type !== "null");
-    if (nonNull.length > 0) {
-      const selected = nonNull[selectBestSchema(nonNull)];
-      delete obj.oneOf;
-      Object.assign(obj, selected);
-    } else {
-      delete obj.oneOf;
-    }
+  for (const choices of [schema.anyOf, schema.oneOf]) {
+    if (!Array.isArray(choices)) continue;
+    const selected = choices.find(item => item?.type && item.type !== "null")
+      ?? choices.find(item => item && item.type !== "null");
+    if (selected) result = { ...result, ...cleanSchemaValue(selected) };
   }
-  for (const v of Object.values(obj)) {
-    if (v && typeof v === "object") flattenAnyOfOneOf(v);
-  }
-}
-
-function flattenTypeArrays(obj) {
-  if (!obj || typeof obj !== "object") return;
-  if (Array.isArray(obj.type)) {
-    const nonNull = obj.type.filter(t => t !== "null");
-    obj.type = nonNull.length > 0 ? nonNull[0] : "string";
-  }
-  for (const v of Object.values(obj)) {
-    if (v && typeof v === "object") flattenTypeArrays(v);
-  }
-}
-
-function cleanSchemaValue(value) {
-  if (Array.isArray(value)) return value.map(cleanSchemaValue);
-  if (!value || typeof value !== "object") return value;
-
-  // Keys of a properties map are user-specified names, even when the
-  // name is also a JSON Schema keyword (9router #6133).
-  const entries = [];
-  for (const [key, child] of Object.entries(value)) {
-    if (UNSUPPORTED_KIRO_KEYWORDS.has(key)) continue;
-    if (key === "required" && Array.isArray(child) && child.length === 0) continue;
-    if (key === "properties" && child && typeof child === "object" && !Array.isArray(child)) {
-      entries.push([key, Object.fromEntries(Object.entries(child).map(
-        ([name, schema]) => [name, cleanSchemaValue(schema)]
-      ))]);
-    } else {
-      entries.push([key, cleanSchemaValue(child)]);
-    }
-  }
-  return Object.fromEntries(entries);
+  return result;
 }
 
 function normalizeRootSchema(schema) {
-  const cloned = schema && typeof schema === "object" ? clone(schema) : {};
-  mergeAllOf(cloned);
-  flattenAnyOfOneOf(cloned);
-  flattenTypeArrays(cloned);
-
-  const cleaned = cleanSchemaValue(cloned);
+  const cleaned = schema && typeof schema === "object" && !Array.isArray(schema) ? cleanSchemaValue(schema) : {};
   cleaned.type = "object";
   if (!cleaned.properties || typeof cleaned.properties !== "object" || Array.isArray(cleaned.properties)) {
     cleaned.properties = {};
@@ -206,15 +139,20 @@ export function normalizeKiroToolSpecs(tools) {
   const specs = [];
   const nameMap = new Map();
   const usedNames = new Set();
+  if (!Array.isArray(tools)) return { specs, nameMap };
+  for (const tool of tools) {
+    const name = tool?.function?.name ?? tool?.name;
+    if (typeof name === "string" && name.length <= KIRO_TOOL_NAME_MAX_LENGTH && TOOL_ID_PATTERN.test(name)) usedNames.add(name);
+  }
 
-  for (const [index, tool] of (Array.isArray(tools) ? tools : []).entries()) {
+  for (const tool of tools) {
     if (!tool || typeof tool !== "object") continue;
     const rawName = tool.function?.name ?? tool.name;
     if (typeof rawName !== "string" || !rawName.trim()) continue;
 
     // A repeated definition with the same source name describes the same tool.
     if (nameMap.has(rawName)) continue;
-    const name = uniqueName(rawName, index, usedNames);
+    const name = uniqueName(rawName, usedNames);
     nameMap.set(rawName, name);
 
     const rawDescription = tool.function?.description ?? tool.description ?? `Tool: ${rawName}`;
@@ -236,7 +174,7 @@ export function normalizeKiroToolSpecs(tools) {
 }
 
 function toolCallText(toolUse) {
-  return `[Tool call: ${toolUse?.name || "unknown"}(${text(toolUse?.input || {})})]`;
+  return `[Tool call: ${toolUse?.name || "unknown"}(${text(toolUse?.input ?? {})})]`;
 }
 
 function toolResultText(toolResult) {
@@ -326,17 +264,18 @@ function reserveToolId(value, turnIndex, callIndex, name, usedIds) {
     KIRO_TOOL_ID_MAX_LENGTH
   );
   let candidate = base;
-  let suffix = 2;
+  let suffix = usedIds.get(base) ?? 2;
   while (usedIds.has(candidate)) {
     const tail = `_${suffix++}`;
     candidate = `${base.slice(0, KIRO_TOOL_ID_MAX_LENGTH - tail.length)}${tail}`;
   }
-  usedIds.add(candidate);
+  usedIds.set(base, suffix);
+  if (candidate !== base) usedIds.set(candidate, 2);
   return candidate;
 }
 
 function normalizeToolInput(input) {
-  if (input && typeof input === "object" && !Array.isArray(input)) return clone(input);
+  if (input && typeof input === "object" && !Array.isArray(input)) return input;
   if (typeof input === "string") {
     try {
       const parsed = JSON.parse(input);
@@ -349,13 +288,18 @@ function normalizeToolInput(input) {
 }
 
 function normalizeToolResult(result) {
-  const content = Array.isArray(result?.content)
-    ? result.content.map((part) => ({ text: text(part?.text ?? part) }))
-    : [{ text: text(result?.content) }];
+  const parts = Array.isArray(result?.content) ? result.content : [result?.content];
+  const content = [];
+  for (const part of parts) {
+    const value = text(part && typeof part === "object" && Object.hasOwn(part, "text") ? part.text : part);
+    if (value.trim()) content.push({ text: value });
+  }
+  // An actual empty or image-only result is not a missing result. Preserve
+  // its ID and error status without sending an empty Kiro text member.
   return {
     toolUseId: rawId(result?.toolUseId),
     status: result?.status === "error" ? "error" : "success",
-    content: content.length > 0 ? content : [{ text: "" }],
+    content: content.length ? content : [{ text: "[No text output]" }],
   };
 }
 
@@ -389,19 +333,22 @@ function reconcileToolPair(assistant, user, turnIndex, nameMap, specNames, usedI
   const callQueues = new Map();
   const callRecords = calls.map((call, callIndex) => {
     const key = rawId(call?.toolUseId);
-    const mappedName = nameMap.get(call?.name) || call?.name;
+    // An undeclared historical name must not capture another tool's wire alias.
+    const mappedName = nameMap.size ? nameMap.get(call?.name) : call?.name;
     const input = normalizeToolInput(call?.input);
     const record = { call, callIndex, key, mappedName, input, result: null };
-    const queue = callQueues.get(key) || [];
-    queue.push(record);
-    callQueues.set(key, queue);
+    if (key.trim()) {
+      let queue = callQueues.get(key);
+      if (!queue) callQueues.set(key, queue = { records: [], next: 0 });
+      queue.records.push(record);
+    }
     return record;
   });
 
   const orphanResults = [];
   for (const result of results) {
-    const queue = callQueues.get(rawId(result.toolUseId));
-    const record = queue?.find((candidate) => !candidate.result);
+    const queue = callQueues.get(result.toolUseId);
+    const record = queue?.records[queue.next++];
     if (record) record.result = result;
     else orphanResults.push(result);
   }
@@ -412,7 +359,7 @@ function reconcileToolPair(assistant, user, turnIndex, nameMap, specNames, usedI
     const hasSpec = typeof record.mappedName === "string" && specNames.has(record.mappedName);
     const valid = !!record.result && hasSpec && record.input !== null;
     if (!valid) {
-      appendText(assistant, toolCallText({ name: record.mappedName, input: record.call?.input }));
+      appendText(assistant, toolCallText({ name: record.call?.name, input: record.call?.input }));
       repairs.missingResults += record.result ? 0 : 1;
       repairs.invalidToolUses += hasSpec && record.input !== null ? 0 : 1;
       if (record.result) {
@@ -464,9 +411,8 @@ export function validateKiroConversation(history, currentMessage, toolSpecs = []
     if (!isUser) {
       const calls = turns[index].assistantResponseMessage?.toolUses || [];
       const results = turns[index + 1]?.userInputMessage?.userInputMessageContext?.toolResults || [];
-      const callIds = calls.map((call) => call.toolUseId);
-      const resultIds = results.map((result) => result.toolUseId);
-      if (calls.length !== results.length || callIds.some((id) => !resultIds.includes(id))) {
+      const resultIds = new Set(results.map((result) => result.toolUseId));
+      if (calls.length !== results.length || calls.some((call) => !resultIds.has(call.toolUseId))) {
         errors.push(`pair:${index}`);
       }
       for (const call of calls) {
@@ -517,7 +463,7 @@ export function canonicalizeKiroConversation({
   const turns = normalizeTurns(history, currentMessage, modelId);
   const repairs = { missingResults: 0, orphanResults: 0, invalidToolUses: 0 };
   const specNames = new Set(toolSpecs.map((spec) => spec?.toolSpecification?.name).filter(Boolean));
-  const usedIds = new Set();
+  const usedIds = new Map();
 
   for (let index = 0; index < turns.length; index += 2) {
     const user = turns[index].userInputMessage;

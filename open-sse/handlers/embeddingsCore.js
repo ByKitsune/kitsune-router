@@ -1,285 +1,127 @@
-import { createErrorResult, formatProviderError, MAX_UPSTREAM_ERROR_BYTES, parseUpstreamError, parseUpstreamErrorBody } from "../utils/error.js";
-import { HTTP_STATUS, FETCH_CONNECT_TIMEOUT_MS } from "../config/runtimeConfig.js";
+import { HTTP_STATUS, FETCH_CONNECT_TIMEOUT_MS, UPSTREAM_JSON_MAX_BYTES } from "../config/runtimeConfig.js";
+import { hasExplicitVeto, retryVetoed } from "../config/accountTransport.js";
 import { getExecutor } from "../executors/index.js";
-import { refreshWithRetry } from "../services/tokenRefresh.js";
-import { isRequestValidationError } from "../services/accountFallback.js";
 import { getEmbeddingAdapter } from "./embeddingProviders/index.js";
 import { proxyAwareFetch } from "../utils/proxyFetch.js";
+import { discardAccountResponse, getAccountRoutingPolicy } from "../utils/accountTransport.js";
+import { providerMeasurements, providerRejection, readProviderDocument, renewForRetry, terminalFailure } from "./embeddingVideoResponse.js";
 
-// Only a naturally closed body can supply usage. In particular, reader.cancel()
-// also resolves pending reads with done:true, which must not be treated as EOF.
-async function readResponseBody(response, signal, maxBytes = Infinity) {
-  const reader = response.body?.getReader();
-  if (!reader) return { text: "", complete: true };
-  const decoder = new TextDecoder();
-  const chunks = [];
-  let length = 0;
-  let completed = false;
-  let naturallyClosed = false;
-  let cancelled = false;
-  // A closed reader has delivered all queued bytes. Record the observation only
-  // before abort/cancel; a later fulfillment may have been caused by cancel().
-  void reader.closed.then(() => {
-    if (!signal.aborted && !cancelled) naturallyClosed = true;
-  }, () => {});
-  const cancel = reason => {
-    if (cancelled) return;
-    cancelled = true;
-    // Cancellation closes the reader immediately; do not wait for an upstream
-    // source's potentially stalled cancellation acknowledgment.
-    try { void reader.cancel(reason).catch(() => {}); } catch {}
-  };
-  const onAbort = () => { if (!naturallyClosed) cancel(signal.reason); };
-  signal.addEventListener("abort", onAbort, { once: true });
-  try {
-    if (signal.aborted) onAbort();
-    while (!signal.aborted || naturallyClosed) {
-      const { done, value } = await reader.read();
-      if (done) {
-        completed = !cancelled && (!signal.aborted || naturallyClosed);
-        break;
-      }
-      if (signal.aborted && !naturallyClosed) break;
-      const remaining = maxBytes - length;
-      const piece = value.byteLength > remaining ? value.subarray(0, remaining) : value;
-      chunks.push(decoder.decode(piece, { stream: true }));
-      length += piece.byteLength;
-      if (length >= maxBytes) {
-        completed = value.byteLength <= remaining && naturallyClosed;
-        break;
-      }
+function validVectors(result, input, encoding) {
+  const rows = result?.data ?? result?.embeddings;
+  const expected = Array.isArray(input) && typeof input[0] !== "number" ? input.length : 1;
+  if (!Array.isArray(rows) || !rows.length || rows.length !== expected) return false;
+  let width;
+  const indexes = new Set();
+  for (const row of rows) {
+    const vector = result.data ? row?.embedding : row;
+    if (row?.index !== undefined) {
+      if (!Number.isInteger(row.index) || row.index < 0 || row.index >= expected || indexes.has(row.index)) return false;
+      indexes.add(row.index);
     }
-  } catch {
-    // A broken or interrupted body is never complete, even if its prefix is JSON.
-  } finally {
-    signal.removeEventListener("abort", onAbort);
-    if (!completed) cancel();
-    reader.releaseLock();
+    if (typeof vector === "string") {
+      if (encoding !== "base64" || !vector.length || vector.length % 4 !== 0 || !/^[a-zA-Z0-9+/]+={0,2}$/.test(vector)) return false;
+    } else if (!Array.isArray(vector) || !vector.length || !vector.every(Number.isFinite)) return false;
+    if (width !== undefined && vector.length !== width) return false;
+    width = vector.length;
   }
-  chunks.push(decoder.decode());
-  return { text: chunks.join(""), complete: completed };
+  return indexes.size === 0 || indexes.size === expected;
 }
 
-async function readResponseJson(response, signal) {
-  const { text, complete } = await readResponseBody(response, signal);
-  if (!complete) {
-    signal.throwIfAborted();
-    throw new Error("Incomplete upstream response");
-  }
-  return JSON.parse(text);
-}
-
-/**
- * Core embeddings handler — orchestrator only. Provider-specific URL/headers/body/normalize
- * live in `./embeddingProviders/{id}.js`.
- *
- * @returns {Promise<{ success: boolean, response: Response, status?: number, error?: string }>}
- */
+/** Provider URL, headers and normalization live in embeddingProviders/. */
 export async function handleEmbeddingsCore({
-  body,
-  modelInfo,
-  credentials,
-  log,
-  onCredentialsRefreshed,
-  onRequestSuccess,
-  clientSignal,
+  body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess,
+  beforeRefresh, clientSignal, proxyOptions,
 }) {
   const { provider, model } = modelInfo;
-  let measured = null;
-  let attemptSignal;
-  const cancelled = () => ({ ...createErrorResult(499, "Client closed request"), usage: measured });
-  const timedOut = () => ({ ...createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Upstream response timed out"), usage: measured });
-  const parseError = async response => {
-    const { text, complete } = await readResponseBody(response, attemptSignal, MAX_UPSTREAM_ERROR_BYTES);
-    if (complete) {
-      try { measured = JSON.parse(text)?.usage || null; } catch {}
-    }
-    return parseUpstreamError(new Response(text, { status: response.status, statusText: response.statusText, headers: response.headers }));
-  };
+  let usage = null;
+  const cancelled = () => terminalFailure(499, "Client closed request", usage);
+  const timedOut = () => terminalFailure(HTTP_STATUS.BAD_GATEWAY, "Upstream response timed out", usage);
   if (clientSignal?.aborted) return cancelled();
-
-  // Validate input
   const input = body.input;
-  if (!input) {
-    return createErrorResult(HTTP_STATUS.BAD_REQUEST, "Missing required field: input");
+  if (!input) return terminalFailure(400, "Missing required field: input");
+  if (typeof input !== "string" && (!Array.isArray(input) || !input.length)) {
+    return terminalFailure(400, "input must be a string or array with at least one item");
   }
-  if (typeof input !== "string" && !Array.isArray(input)) {
-    return createErrorResult(HTTP_STATUS.BAD_REQUEST, "input must be a string or array of strings");
-  }
-
   const adapter = getEmbeddingAdapter(provider);
-  if (!adapter) {
-    return createErrorResult(
-      HTTP_STATUS.BAD_REQUEST,
-      `Provider '${provider}' does not support embeddings.`
-    );
-  }
+  if (!adapter) return terminalFailure(400, "This model does not support embeddings.");
 
+  // Pin the URL and serialized payload before sending any credentials. A
+  // refresh may change authentication, never the approved origin or input.
   const ctx = { input, model };
-  // buildUrl/buildHeaders/buildBody were called bare. An adapter that rejects a
-  // misconfigured connection — selfhosted-embedding throws when no baseUrl is set
-  // rather than silently falling back to api.openai.com — would have escaped this
-  // function uncaught, surfacing as a 500 or a request that never settles. A
-  // configuration mistake is a 400 with the reason in it.
-  let url, headers, requestBody;
+  let url, headers, payload;
   try {
     url = adapter.buildUrl(model, credentials, ctx);
     headers = adapter.buildHeaders(credentials, ctx);
-    requestBody = adapter.buildBody(model, {
-      input,
-      encoding_format: body.encoding_format || "float",
-      dimensions: body.dimensions,
-    });
+    payload = JSON.stringify(adapter.buildBody(model, {
+      input, encoding_format: body.encoding_format || "float", dimensions: body.dimensions,
+    }));
   } catch (error) {
-    log?.debug?.("EMBEDDINGS", `Request build failed: ${error.message}`);
-    return {
-      ...createErrorResult(HTTP_STATUS.BAD_REQUEST, `[${provider}/${model}] ${error.message}`),
-      ...(error?.isConfigError === true ? { localFailure: true } : {}),
-    };
+    const message = error?.isConfigError ? error.message : "Invalid embedding request or endpoint";
+    return { ...terminalFailure(400, message), localFailure: true };
   }
 
-  log?.debug?.("EMBEDDINGS", `${provider.toUpperCase()} | ${model} | input_type=${Array.isArray(input) ? `array[${input.length}]` : "string"}`);
-
-  const proxyOptions = {
-    connectionProxyEnabled: credentials?.providerSpecificData?.connectionProxyEnabled === true,
-    connectionProxyUrl: credentials?.providerSpecificData?.connectionProxyUrl || "",
-    connectionNoProxy: credentials?.providerSpecificData?.connectionNoProxy || "",
-    vercelRelayUrl: credentials?.providerSpecificData?.vercelRelayUrl || "",
-    strictProxy: credentials?.providerSpecificData?.strictProxy === true,
-  };
-  // Preserve the existing response deadline on every attempt, including the
-  // post-refresh retry. Caller cancellation also covers body consumption.
-  const fetchAttempt = async (target, requestHeaders) => {
-    clientSignal?.throwIfAborted();
-    const deadline = AbortSignal.timeout(FETCH_CONNECT_TIMEOUT_MS);
-    const signal = clientSignal ? AbortSignal.any([clientSignal, deadline]) : deadline;
-    attemptSignal = signal;
-    const response = await proxyAwareFetch(target, {
-      method: "POST",
-      headers: requestHeaders,
-      body: JSON.stringify(requestBody),
-      signal,
-      // Only opt in to the restrictive redirect policy. Do not let an adapter
-      // replace the caller signal, headers, payload, method or transport.
-      ...(adapter.requestOptions?.redirect === "error" ? { redirect: "error" } : {}),
-    }, proxyOptions);
-    // A mocked or custom transport may return a redirect despite redirect:error.
-    if (adapter.requestOptions?.redirect === "error" && response.status >= 300 && response.status < 400) {
-      void response.body?.cancel().catch(() => {});
+  const policy = proxyOptions ?? getAccountRoutingPolicy(credentials);
+  let active = credentials;
+  const deadline = AbortSignal.timeout(FETCH_CONNECT_TIMEOUT_MS);
+  const signal = clientSignal ? AbortSignal.any([clientSignal, deadline]) : deadline;
+  let retried = false;
+  let upstream, document;
+  while (true) {
+    try {
       signal.throwIfAborted();
-      throw new Error("Upstream redirect refused");
-    }
-    return response;
-  };
-  const fetchError = (error) => {
-    if (clientSignal?.aborted) return cancelled();
-    const errMsg = formatProviderError(error, provider, model, HTTP_STATUS.BAD_GATEWAY);
-    log?.debug?.("EMBEDDINGS", `Fetch error: ${errMsg}`);
-    return createErrorResult(HTTP_STATUS.BAD_GATEWAY, errMsg);
-  };
-  let providerResponse;
-  try {
-    providerResponse = await fetchAttempt(url, headers);
-  } catch (error) {
-    return fetchError(error);
-  }
-  if (clientSignal?.aborted) {
-    void providerResponse.body?.cancel().catch(() => {});
-    return cancelled();
-  }
-  const executor = getExecutor(provider);
-  let diagnostics;
-  if (!executor?.noAuth && [HTTP_STATUS.UNAUTHORIZED, HTTP_STATUS.FORBIDDEN].includes(providerResponse.status)) {
-    diagnostics = await parseError(providerResponse);
-    if (clientSignal?.aborted) return cancelled();
-    if (attemptSignal.aborted) return timedOut();
-    const prompt = measured?.prompt_tokens ?? measured?.input_tokens;
-    const incurred = Number.isSafeInteger(prompt) && prompt > 0 && measured?.total_tokens === prompt;
-    const refreshable = typeof executor.canRefreshCredentials === "function"
-      ? executor.canRefreshCredentials(credentials)
-      : true;
-    if (!incurred && refreshable) {
-      let newCredentials;
-      try {
-        newCredentials = await refreshWithRetry(
-          () => executor.refreshCredentials(credentials, log, proxyOptions, clientSignal), 3, log, clientSignal,
-        );
-        if (newCredentials?.accessToken || newCredentials?.apiKey) {
-          if (onCredentialsRefreshed) await onCredentialsRefreshed(newCredentials);
-          clientSignal?.throwIfAborted();
-          Object.assign(credentials, newCredentials);
-          providerResponse = await fetchAttempt(adapter.buildUrl(model, credentials, ctx), adapter.buildHeaders(credentials, ctx));
-          diagnostics = null;
-        }
-      } catch (error) {
-        if (error?.code === "STALE_CONNECTION_WRITE") {
-          return { ...createErrorResult(503, "Credentials changed during refresh", null, { code: error.code }), localFailure: true, usage: measured };
-        }
-        return fetchError(error);
+      upstream = await proxyAwareFetch(url, { method: "POST", headers, body: payload, signal, redirect: "error" }, policy);
+      if (signal.aborted || (upstream.status >= 300 && upstream.status < 400)) {
+        discardAccountResponse(upstream);
+        signal.throwIfAborted();
+        return terminalFailure(502, "Embedding provider redirect refused");
       }
+      document = await readProviderDocument(upstream, signal, UPSTREAM_JSON_MAX_BYTES);
+      usage = providerMeasurements(document?.body, provider);
+      signal.throwIfAborted();
+      const failure = providerRejection(upstream, document, provider, usage, active);
+      if (!failure) break;
+      if (retried || !failure.allowRefresh) return failure;
+      const executor = getExecutor(provider);
+      if (!executor || executor.noAuth || executor.canRefreshCredentials?.(credentials) === false) return failure;
+      const renewed = await renewForRetry({ provider, credentials, signal, beforeRefresh, onCredentialsRefreshed },
+        () => executor.refreshCredentials(credentials, log, policy, signal));
+      signal.throwIfAborted();
+      if (!renewed?.credentials) return renewed ?? failure;
+      active = renewed.credentials;
+      const nextHeaders = adapter.buildHeaders(active, ctx);
+      if (nextHeaders.Authorization === headers.Authorization && nextHeaders["x-goog-api-key"] === headers["x-goog-api-key"]) return failure;
+      headers = nextHeaders;
+      retried = true;
+      continue;
+    } catch (error) {
+      if (clientSignal?.aborted) return cancelled();
+      if (signal.aborted || error?.name === "TimeoutError") return timedOut();
+      // Never return raw fetch diagnostics: they may carry proxy credentials.
+      const reason = error?.message === "ECONNREFUSED" ? " (ECONNREFUSED)"
+        : error?.message?.startsWith("[ProxyFetch]") && policy.strictProxy ? " (strictProxy=true)" : "";
+      return terminalFailure(502, `Embedding provider request failed${reason}`, usage);
     }
-  }
-  if (!providerResponse.ok) {
-    const { statusCode, message } = diagnostics || await parseError(providerResponse);
-    if (clientSignal?.aborted) return cancelled();
-    if (attemptSignal.aborted) return timedOut();
-    return { ...createErrorResult(statusCode, formatProviderError(new Error(message), provider, model, statusCode)), usage: measured };
   }
 
-  let responseBody;
-  try {
-    responseBody = await readResponseJson(providerResponse, attemptSignal);
-    measured = responseBody?.usage || null;
-  } catch {
-    if (clientSignal?.aborted) return cancelled();
-    if (attemptSignal.aborted) return timedOut();
-    return createErrorResult(HTTP_STATUS.BAD_GATEWAY, `Invalid JSON response from ${provider}`);
-  }
-  if (clientSignal?.aborted) return cancelled();
-  if (attemptSignal.aborted) return timedOut();
   let normalized;
   try {
-    normalized = adapter.normalize(responseBody, model);
-  } catch (error) {
-    if (clientSignal?.aborted) return cancelled();
-    // A 200 response may still contain an upstream error object. Preserve its
-    // safe typed diagnostics rather than treating it as embeddings or losing
-    // actionable fields. The parser applies the same redaction as HTTP errors.
-    let diagnostics = {};
-    if (responseBody?.error != null) {
-      try {
-        const text = JSON.stringify({ error: responseBody.error });
-        if (text.length <= MAX_UPSTREAM_ERROR_BYTES && new TextEncoder().encode(text).byteLength <= MAX_UPSTREAM_ERROR_BYTES) {
-          diagnostics = parseUpstreamErrorBody(providerResponse, text);
-        }
-      } catch { /* Fall back to the adapter error. */ }
-    }
-    const failure = new Error(diagnostics.message || error?.message || "Invalid upstream embedding response");
-    // A typed/request-scoped validation failure must not cool down the account
-    // just because the upstream incorrectly sent it with HTTP 200.
-    const validation = isRequestValidationError(HTTP_STATUS.BAD_REQUEST, failure.message, diagnostics);
-    const status = validation ? HTTP_STATUS.BAD_REQUEST : HTTP_STATUS.BAD_GATEWAY;
-    return {
-      ...createErrorResult(status, formatProviderError(failure, provider, model, status), null, diagnostics),
-      ...(validation ? { localFailure: true } : {}),
-      usage: measured,
-    };
+    normalized = adapter.normalize(document.body, model);
+  } catch {
+    return terminalFailure(502, "Invalid embedding response", usage);
   }
-  measured = normalized.usage || measured;
   if (clientSignal?.aborted) return cancelled();
-  if (attemptSignal.aborted) return timedOut();
+  if (signal.aborted) return timedOut();
+  if (!validVectors(normalized, input, body.encoding_format)) return terminalFailure(502, "Invalid or incomplete embedding vectors", usage);
+  if (usage) normalized.usage = usage;
+  else delete normalized.usage;
   if (onRequestSuccess) await onRequestSuccess();
   if (clientSignal?.aborted) return cancelled();
-  log?.debug?.("EMBEDDINGS", `Success | usage=${JSON.stringify(normalized.usage || {})}`);
-
+  if (signal.aborted) return timedOut();
   return {
-    success: true,
-    usage: normalized.usage || null,
-    response: new Response(JSON.stringify(normalized), {
-      headers: {
-        "Content-Type": "application/json",
-        "Access-Control-Allow-Origin": "*",
-      },
-    }),
+    success: true, usage,
+    response: Response.json(normalized, { headers: {
+      "Access-Control-Allow-Origin": "*",
+      ...((retryVetoed(upstream) || hasExplicitVeto(document.body)) && { "x-should-retry": "false" }),
+    } }),
   };
 }

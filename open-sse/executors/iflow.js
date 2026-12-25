@@ -99,8 +99,10 @@ export class IFlowExecutor extends BaseExecutor {
    */
   transformRequest(model, body, stream, credentials) {
     // Inject stream_options for streaming requests to get usage data
-    if (stream && body.messages && !body.stream_options) {
-      body.stream_options = { include_usage: true };
+    const options = body?.stream_options;
+    if (stream && Array.isArray(body?.messages) && (options == null ||
+        (typeof options === "object" && !Array.isArray(options) && options.include_usage === undefined))) {
+      return { ...body, stream_options: { ...options, include_usage: true } };
     }
     return body;
   }

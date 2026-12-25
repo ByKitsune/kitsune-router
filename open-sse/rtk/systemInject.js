@@ -1,312 +1,113 @@
-// Shared system-prompt injector: appends an instruction into the system message of
-// the final request body, dispatching by format so it works for translated and
-// native-passthrough flows. Used by caveman.js and ponytail.js.
-
-import { FORMATS } from "../translator/formats.js";
+// Add gateway instructions only to the final provider's instruction channel.
+import { FORMATS, isGoogleFormat } from "../translator/formats.js";
 import { CLAUDE_SYSTEM_PROMPT } from "../config/appConstants.js";
-import { OPENAI_BLOCK, CLAUDE_BLOCK, RESPONSES_ITEM } from "../translator/schema/blocks.js";
-import { ROLE } from "../translator/schema/roles.js";
+import { OPENAI_BLOCK, CLAUDE_BLOCK, RESPONSES_ITEM, ROLE } from "../translator/schema/index.js";
 
 const SEP = "\n\n";
 
-export function injectSystemPrompt(body, format, prompt) {
-  try {
-    if (!body || !prompt) return;
-    if (typeof body !== "object") return;
-
-    // Kiro wire shape is unique (conversationState/systemPrompt) — handle directly.
-    if (isKiroBody(body) || format === FORMATS.KIRO) {
-      injectKiroSystem(body, prompt);
-      return;
-    }
-
-    // Claude keeps system instructions in the top-level `system` field. Its
-    // messages array contains only user/assistant turns, so never treat it as
-    // an OpenAI Chat body even when `messages` is also present.
-    if (format === FORMATS.CLAUDE) {
-      injectClaudeSystem(body, prompt);
-      return;
-    }
-
-    // Dispatch by actual wire shape for the remaining formats.
-    // instructions string takes precedence; messages[] means Chat; input[] means Responses.
-    if (typeof body.instructions === "string") {
-      injectInstructionsSystem(body, prompt);
-      return;
-    }
-    if (Array.isArray(body.messages)) {
-      injectChatSystem(body, prompt);
-      return;
-    }
-    if (Array.isArray(body.input)) {
-      // Responses input[]: empty array already normalized elsewhere; string stays untouched here
-      injectResponsesInputSystem(body, prompt);
-      return;
-    }
-    if (typeof body.input === "string") {
-      // string input must stay untouched
-      return;
-    }
-
-    // Fallback: use format label for Gemini/Claude when no openai-shaped array present.
-    switch (format) {
-      case FORMATS.CLAUDE:
-        injectClaudeSystem(body, prompt);
-        return;
-      case FORMATS.GEMINI:
-      case FORMATS.GEMINI_CLI:
-      case FORMATS.VERTEX:
-      case FORMATS.ANTIGRAVITY:
-        injectGeminiSystem(body, prompt);
-        return;
-      default:
-        // OpenAI-shaped but no array (e.g. empty body) — no-op
-        return;
-    }
-  } catch (_) {
-    // fail-open
+// Prompts may themselves have paragraph breaks. Splitting on SEP would miss
+// those prompts after the first append, especially when both savers are active.
+function hasPrompt(text, prompt) {
+  if (typeof text !== "string") return false;
+  let from = 0;
+  for (;;) {
+    const start = text.indexOf(prompt, from);
+    if (start < 0) return false;
+    const end = start + prompt.length;
+    if ((start === 0 || (start >= SEP.length && text.startsWith(SEP, start - SEP.length)))
+      && (end === text.length || text.startsWith(SEP, end))) return true;
+    from = start + 1;
   }
 }
 
-function isKiroBody(body) {
-  if (!body || typeof body !== "object") return false;
-  const cs = body.conversationState;
-  if (!cs || typeof cs !== "object") return false;
-  const historyTurn = Array.isArray(cs.history)
-    && cs.history.some(it => it && (it.userInputMessage || it.assistantResponseMessage));
-  return historyTurn || !!(cs.currentMessage && cs.currentMessage.userInputMessage);
+function appendText(target, key, prompt) {
+  const current = target[key];
+  if (current == null || current === "") target[key] = prompt;
+  else if (typeof current === "string" && !hasPrompt(current, prompt)) target[key] = `${current}${SEP}${prompt}`;
 }
 
-// Exact idempotency: prompt present as its own SEP-delimited segment (or the
-// whole string), not as a substring of unrelated text.
-function hasPrompt(haystack, prompt) {
-  if (!haystack || typeof haystack !== "string") return false;
-  if (haystack === prompt) return true;
-  return haystack.split(SEP).includes(prompt);
+function injectMessage(body, prompt, responses) {
+  const key = responses ? "input" : "messages";
+  const items = body[key];
+  const type = responses ? RESPONSES_ITEM.INPUT_TEXT : OPENAI_BLOCK.TEXT;
+  let target;
+  for (const item of items) {
+    if (!item || (item.role !== ROLE.SYSTEM && item.role !== ROLE.DEVELOPER)) continue;
+    // Responses additional_tools and other continuity items can have a
+    // developer role without being messages. They cannot carry content.
+    if (responses && item.type !== undefined && item.type !== RESPONSES_ITEM.MESSAGE) continue;
+    const content = item.content;
+    if (Array.isArray(content)) {
+      if (content.some(part => part?.type === type && hasPrompt(part.text, prompt))) return;
+    } else if (hasPrompt(content, prompt)) return;
+    target ??= item;
+  }
+  if (!target) {
+    const message = responses
+      ? { type: RESPONSES_ITEM.MESSAGE, role: ROLE.SYSTEM, content: [{ type, text: prompt }] }
+      : { role: ROLE.SYSTEM, content: prompt };
+    body[key] = [message, ...items];
+  } else if (Array.isArray(target.content)) {
+    target.content.push({ type, text: prompt });
+  } else if (target.content == null && responses) {
+    target.content = [{ type, text: prompt }];
+  } else appendText(target, "content", prompt);
 }
 
-function dedupStringAppend(curr, prompt) {
-  if (!curr) return prompt;
-  if (hasPrompt(curr, prompt)) return curr;
-  return `${curr}${SEP}${prompt}`;
+function injectClaude(body, prompt) {
+  const system = body.system;
+  if (!Array.isArray(system)) return appendText(body, "system", prompt);
+  let lastCache = -1;
+  let protectedEnd = -1;
+  for (let i = 0; i < system.length; i++) {
+    const block = system[i];
+    if (block?.cache_control) lastCache = i;
+    if (typeof block?.text !== "string") continue;
+    if (hasPrompt(block.text, prompt)) return;
+    if (block.text.startsWith(CLAUDE_SYSTEM_PROMPT) || /^x-anthropic-billing-header:/i.test(block.text)) protectedEnd = i;
+  }
+  // Prefer the final cache boundary, but never insert before the identity
+  // prefix. Appending in that case also keeps Caveman before Ponytail.
+  const block = { type: CLAUDE_BLOCK.TEXT, text: prompt };
+  if (lastCache <= protectedEnd) system.push(block);
+  else body.system = system.toSpliced(lastCache, 0, block);
 }
 
-// ---- OpenAI instructions string ----
-function injectInstructionsSystem(body, prompt) {
+function injectGemini(body, prompt) {
+  const target = body.request ?? body;
+  if (typeof target !== "object" || Array.isArray(target)) return;
+  const key = Object.hasOwn(target, "system_instruction") ? "system_instruction" : "systemInstruction";
+  const system = target[key];
+  if (system == null) target[key] = { parts: [{ text: prompt }] };
+  else if (typeof system === "string") appendText(target, key, prompt);
+  else if (Array.isArray(system.parts) && !system.parts.some(part => hasPrompt(part?.text, prompt))) {
+    system.parts.push({ text: prompt });
+  }
+}
+
+function injectKiro(state, prompt) {
+  // Kiro mirrors the system prefix into the first user turn. Its native API
+  // rejects a top-level systemPrompt, including on retries.
+  const entry = Array.isArray(state?.history) && state.history.find(turn => turn?.userInputMessage);
+  const target = entry?.userInputMessage ?? state?.currentMessage?.userInputMessage;
+  if (target) appendText(target, "content", prompt);
+}
+
+export function injectSystemPrompt(body, format, prompt) {
+  if (!body || typeof body !== "object" || Array.isArray(body) || typeof prompt !== "string" || !prompt) return;
   try {
-    const curr = body.instructions;
-    if (typeof curr !== "string") return;
-    if (hasPrompt(curr, prompt)) return;
-    const next = curr ? `${curr}${SEP}${prompt}` : prompt;
-    try { body.instructions = next; } catch (_) { /* frozen/proxy fail-open */ }
-  } catch (_) {}
-}
-
-// ---- Chat messages[] ----
-function injectChatSystem(body, prompt) {
-  try {
-    const arr = body.messages;
-    if (!Array.isArray(arr)) return;
-    // Exact idempotency: scan existing system/developer content for full prompt
-    if (containsPromptInMessages(arr, prompt)) return;
-    let idx = -1;
-    try { idx = arr.findIndex((m) => m && (m.role === ROLE.SYSTEM || m.role === ROLE.DEVELOPER)); } catch (_) { return; }
-    if (idx >= 0) {
-      appendToChatMessage(arr[idx], prompt);
-    } else {
-      // create typed system message at index 0; fail-open on frozen/proxy
-      try { arr.unshift({ role: ROLE.SYSTEM, content: prompt }); } catch (_) {}
+    if (format === FORMATS.CLAUDE) return injectClaude(body, prompt);
+    if (format === FORMATS.COMMANDCODE && body.params) return appendText(body.params, "system", prompt);
+    if (format === FORMATS.KIRO || body.conversationState) return injectKiro(body.conversationState, prompt);
+    if (isGoogleFormat(format)) return injectGemini(body, prompt);
+    if (typeof body.instructions === "string") return appendText(body, "instructions", prompt);
+    if (Array.isArray(body.input) && (format === FORMATS.CODEX || format === FORMATS.OPENAI_RESPONSES
+      || !Array.isArray(body.messages))) return injectMessage(body, prompt, true);
+    if (Array.isArray(body.messages)) return injectMessage(body, prompt, false);
+    if (typeof body.input === "string" && (format === FORMATS.OPENAI_RESPONSES || format === FORMATS.CODEX)) {
+      appendText(body, "instructions", prompt);
     }
-  } catch (_) {}
-}
-
-function containsPromptInMessages(arr, prompt) {
-  try {
-    for (const m of arr) {
-      if (!m || (m.role !== ROLE.SYSTEM && m.role !== ROLE.DEVELOPER)) continue;
-      const c = m.content;
-      if (typeof c === "string" && hasPrompt(c, prompt)) return true;
-      if (Array.isArray(c)) {
-        for (const part of c) {
-          if (part && typeof part.text === "string" && hasPrompt(part.text, prompt)) return true;
-        }
-      }
-    }
-  } catch (_) {}
-  return false;
-}
-
-function appendToChatMessage(msg, prompt) {
-  try {
-    if (!msg || typeof msg !== "object") return;
-    const c = msg.content;
-    if (typeof c === "string") {
-      const next = dedupStringAppend(c, prompt);
-      if (next === c) return;
-      // avoid partial mutation: try assignment, bail if setter throws
-      try { msg.content = next; } catch (_) {}
-      return;
-    }
-    if (Array.isArray(c)) {
-      // already deduped at message level; but guard block-level too
-      try {
-        if (c.some((b) => b && b.text === prompt)) return;
-      } catch (_) {}
-      try { c.push({ type: OPENAI_BLOCK.TEXT, text: prompt }); } catch (_) {}
-      return;
-    }
-    try { msg.content = prompt; } catch (_) {}
-  } catch (_) {}
-}
-
-// A Responses input[] message item may omit `type`: the field defaults to
-// "message" and native clients leave it off. codex.js, grok-cli.js and
-// headroom.js already read an absent type as a message; this file did not, so a
-// system item written that way was skipped and a second one prepended beside it.
-function isMessageItem(item) {
-  return !!item && (!item.type || item.type === RESPONSES_ITEM.MESSAGE);
-}
-
-// ---- Responses input[] ----
-function injectResponsesInputSystem(body, prompt) {
-  try {
-    const arr = body.input;
-    if (!Array.isArray(arr)) return;
-    // instructions already handled above
-    if (containsPromptInResponsesInput(arr, prompt)) return;
-    // find system/developer message items only (type absent or "message")
-    let idx = -1;
-    try {
-      idx = arr.findIndex((m) => isMessageItem(m) && (m.role === ROLE.SYSTEM || m.role === ROLE.DEVELOPER));
-    } catch (_) { return; }
-    if (idx >= 0) {
-      appendToResponsesMessage(arr[idx], prompt);
-    } else {
-      const msg = { type: RESPONSES_ITEM.MESSAGE, role: ROLE.SYSTEM, content: [{ type: RESPONSES_ITEM.INPUT_TEXT, text: prompt }] };
-      try { arr.unshift(msg); } catch (_) {}
-    }
-  } catch (_) {}
-}
-
-function containsPromptInResponsesInput(arr, prompt) {
-  try {
-    for (const item of arr) {
-      if (!isMessageItem(item)) continue;
-      if (item.role !== ROLE.SYSTEM && item.role !== ROLE.DEVELOPER) continue;
-      const c = item.content;
-      if (typeof c === "string" && hasPrompt(c, prompt)) return true;
-      if (Array.isArray(c)) {
-        for (const part of c) {
-          if (part && typeof part.text === "string" && hasPrompt(part.text, prompt)) return true;
-        }
-      }
-    }
-  } catch (_) {}
-  return false;
-}
-
-function appendToResponsesMessage(msg, prompt) {
-  try {
-    if (!msg || typeof msg !== "object") return;
-    const c = msg.content;
-    if (typeof c === "string") {
-      const next = dedupStringAppend(c, prompt);
-      if (next === c) return;
-      try { msg.content = next; } catch (_) {}
-      return;
-    }
-    if (Array.isArray(c)) {
-      try { if (c.some((b) => b && b.text === prompt)) return; } catch (_) {}
-      try { c.push({ type: RESPONSES_ITEM.INPUT_TEXT, text: prompt }); } catch (_) {}
-      return;
-    }
-    try { msg.content = [{ type: RESPONSES_ITEM.INPUT_TEXT, text: prompt }]; } catch (_) {}
-  } catch (_) {}
-}
-
-// ---- Claude ----
-function injectClaudeSystem(body, prompt) {
-  try {
-    const sys = body.system;
-    if (typeof sys === "string") {
-      if (hasPrompt(sys, prompt)) return;
-      const next = sys.length > 0 ? `${sys}${SEP}${prompt}` : prompt;
-      try { body.system = next; } catch (_) {}
-      return;
-    }
-    if (Array.isArray(sys)) {
-      try { if (sys.some((b) => b && b.text === prompt)) return; } catch (_) {}
-      const block = { type: CLAUDE_BLOCK.TEXT, text: prompt };
-      let lastCacheIdx = -1;
-      try {
-        for (let i = sys.length - 1; i >= 0; i--) {
-          if (sys[i]?.cache_control) { lastCacheIdx = i; break; }
-        }
-      } catch (_) {}
-      let insertAt = lastCacheIdx >= 0 ? lastCacheIdx : sys.length;
-      // Claude OAuth nodes require the Claude Code identity at system[0].
-      // Keep it first when the only cached system block is that identity.
-      try {
-        if (typeof sys[insertAt]?.text === "string"
-          && sys[insertAt].text.startsWith(CLAUDE_SYSTEM_PROMPT)) insertAt += 1;
-      } catch (_) {}
-      try { sys.splice(insertAt, 0, block); } catch (_) {}
-      return;
-    }
-    // absent/null
-    try { body.system = prompt; } catch (_) {}
-  } catch (_) {}
-}
-
-// ---- Gemini ----
-function injectGeminiSystem(body, prompt) {
-  try {
-    let target = body;
-    try {
-      if (body.request && typeof body.request === "object") target = body.request;
-    } catch (_) {}
-    let useSnake = false;
-    try { useSnake = Object.prototype.hasOwnProperty.call(target, "system_instruction"); } catch (_) {}
-    const key = useSnake ? "system_instruction" : "systemInstruction";
-    let sys;
-    try { sys = target[key]; } catch (_) { sys = undefined; }
-    if (sys && Array.isArray(sys.parts)) {
-      try { if (sys.parts.some((p) => p && p.text === prompt)) return; } catch (_) {}
-      try { sys.parts.push({ text: prompt }); } catch (_) {}
-      return;
-    }
-    try { target[key] = { parts: [{ text: prompt }] }; } catch (_) {}
-  } catch (_) {}
-}
-
-// ---- Kiro ----
-// The prompt is appended to the first user turn's content — the same place the
-// Kiro translator already mirrors the system text via its contentPrefix.
-//
-// A top-level `systemPrompt` is deliberately NOT written: the kiro.dev gateway
-// answers any body carrying that field with
-//   400 {"message":"Improperly formed request.","reason":"REQUEST_BODY_INVALID"}
-// The translator stopped emitting it in v0.5.59, but this injector kept adding
-// it back, so every kr/ model failed whenever an RTK prompt (caveman, ponytail)
-// was active.
-function injectKiroSystem(body, prompt) {
-  try {
-    const cs = body.conversationState;
-    let targetMsg = null;
-    const hist = Array.isArray(cs?.history) ? cs.history : null;
-    if (hist) {
-      for (const item of hist) {
-        if (item && item.userInputMessage) { targetMsg = item.userInputMessage; break; }
-      }
-    }
-    if (!targetMsg && cs?.currentMessage?.userInputMessage) {
-      targetMsg = cs.currentMessage.userInputMessage;
-    }
-    if (!targetMsg) return;
-
-    const content = typeof targetMsg.content === "string" ? targetMsg.content : "";
-    const next = dedupStringAppend(content, prompt);
-    if (next === content) return; // already injected — idempotent across retries
-    try { targetMsg.content = next; } catch (_) { /* frozen/proxy fail-open */ }
-  } catch (_) {}
+  } catch {
+    // A malformed or read-only destination must not fail provider dispatch.
+  }
 }

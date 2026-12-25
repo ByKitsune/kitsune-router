@@ -15,6 +15,10 @@
  */
 import { register } from "../index.js";
 import { FORMATS } from "../formats.js";
+import { CLAUDE_BLOCK, ROLE } from "../schema/index.js";
+import { fromOpenAIFinish } from "../concerns/finishReason.js";
+import { extractReasoningText } from "../concerns/reasoning.js";
+import { toClaudeUsage } from "../concerns/usage.js";
 
 function stopThinkingBlock(state, results) {
   if (!state.thinkingBlockStarted) return;
@@ -29,17 +33,43 @@ function stopTextBlock(state, results) {
   state.textBlockStarted = false;
 }
 
-function convertFinishReason(reason) {
-  switch (reason) {
-    case "stop":
-      return "end_turn";
-    case "length":
-      return "max_tokens";
-    case "tool_calls":
-      return "tool_use";
-    default:
-      return "end_turn";
+function claudeUsage(usage) {
+  // Both spellings are inclusive Chat input. Messages reports the uncached
+  // portion separately, just like the gateway's non-streaming converter.
+  const cached = usage?.cache_read_input_tokens ?? usage?.prompt_tokens_details?.cached_tokens;
+  const creation = usage?.cache_creation_input_tokens ?? usage?.prompt_tokens_details?.cache_creation_tokens;
+  const result = toClaudeUsage(cached !== undefined && usage.cached_tokens === undefined
+    ? { ...usage, cached_tokens: cached } : usage, FORMATS.OPENAI);
+  if (cached === 0) result.cache_read_input_tokens = 0;
+  if (creation === 0) result.cache_creation_input_tokens = 0;
+  return result;
+}
+
+function startTool(state, tool, results) {
+  tool.blockIndex = state.nextBlockIndex++;
+  results.push({
+    type: "content_block_start",
+    index: tool.blockIndex,
+    content_block: { type: CLAUDE_BLOCK.TOOL_USE, id: tool.id, name: tool.name, input: {} },
+  });
+}
+
+// Parallel Chat calls can interleave fragments. Messages requires each block
+// to be closed before the next one starts, including a later text block.
+function flushTools(state, results) {
+  if (!state.kiroTools?.size) return;
+  for (const tool of state.kiroTools.values()) {
+    if (tool.blockIndex === undefined) startTool(state, tool, results);
+    if (tool.args.length) {
+      results.push({
+        type: "content_block_delta",
+        index: tool.blockIndex,
+        delta: { type: "input_json_delta", partial_json: tool.args.join("") },
+      });
+    }
+    results.push({ type: "content_block_stop", index: tool.blockIndex });
   }
+  state.kiroTools.clear();
 }
 
 /**
@@ -60,31 +90,12 @@ export function kiroToClaudeResponse(chunk, state) {
     }
   }
 
-  if (!data || !data.choices?.[0]) return null;
-
+  if (!data || state.kiroStopped) return null;
+  if (data.usage && typeof data.usage === "object") state.usage = claudeUsage(data.usage);
+  const choice = data.choices?.[0];
+  if (!choice) return null;
   const results = [];
-  const choice = data.choices[0];
   const delta = choice.delta || {};
-
-  // Track usage if present on the chunk.
-  if (data.usage && typeof data.usage === "object") {
-    const promptTokens =
-      typeof data.usage.prompt_tokens === "number" ? data.usage.prompt_tokens : 0;
-    const outputTokens =
-      typeof data.usage.completion_tokens === "number"
-        ? data.usage.completion_tokens
-        : 0;
-    state.usage = { input_tokens: promptTokens, output_tokens: outputTokens };
-    // Claude clients read cache_read/cache_creation to price a turn and to size
-    // their prompt cache. Both spellings are accepted because the Kiro executor
-    // emits the Chat shape and passthrough responses use the nested details form.
-    const cacheRead = data.usage.cache_read_input_tokens
-      ?? data.usage.prompt_tokens_details?.cached_tokens;
-    const cacheCreation = data.usage.cache_creation_input_tokens
-      ?? data.usage.prompt_tokens_details?.cache_creation_tokens;
-    if (typeof cacheRead === "number") state.usage.cache_read_input_tokens = cacheRead;
-    if (typeof cacheCreation === "number") state.usage.cache_creation_input_tokens = cacheCreation;
-  }
 
   // First chunk → emit message_start.
   if (!state.messageStartSent) {
@@ -99,7 +110,7 @@ export function kiroToClaudeResponse(chunk, state) {
       message: {
         id: state.messageId,
         type: "message",
-        role: "assistant",
+        role: ROLE.ASSISTANT,
         model: state.model,
         content: [],
         stop_reason: null,
@@ -110,7 +121,8 @@ export function kiroToClaudeResponse(chunk, state) {
   }
 
   // Reasoning / thinking content (Kiro reasoningContentEvent → reasoning_content).
-  const reasoningContent = delta.reasoning_content || delta.reasoning;
+  const reasoningContent = extractReasoningText(delta);
+  if (reasoningContent || delta.content) flushTools(state, results);
   if (reasoningContent) {
     stopTextBlock(state, results);
     if (!state.thinkingBlockStarted) {
@@ -119,7 +131,7 @@ export function kiroToClaudeResponse(chunk, state) {
       results.push({
         type: "content_block_start",
         index: state.thinkingBlockIndex,
-        content_block: { type: "thinking", thinking: "" },
+        content_block: { type: CLAUDE_BLOCK.THINKING, thinking: "" },
       });
     }
     results.push({
@@ -139,7 +151,7 @@ export function kiroToClaudeResponse(chunk, state) {
       results.push({
         type: "content_block_start",
         index: state.textBlockIndex,
-        content_block: { type: "text", text: "" },
+        content_block: { type: CLAUDE_BLOCK.TEXT, text: "" },
       });
     }
     results.push({
@@ -149,70 +161,33 @@ export function kiroToClaudeResponse(chunk, state) {
     });
   }
 
-  // Tool calls.
-  if (delta.tool_calls) {
-    if (!state.toolCalls) state.toolCalls = new Map();
-    if (!state.toolArgBuffers) state.toolArgBuffers = new Map();
+  if (delta.tool_calls?.length) {
+    const tools = state.kiroTools ??= new Map();
     for (const tc of delta.tool_calls) {
-      const idx = tc.index ?? 0;
-      if (tc.id) {
+      const index = tc.index ?? 0;
+      let tool = tools.get(index);
+      if (!tool && tc.id) {
         stopThinkingBlock(state, results);
         stopTextBlock(state, results);
-        const toolBlockIndex = state.nextBlockIndex++;
-        const rawToolName = tc.function?.name || "";
-        const toolName = state?.toolNameMap?.get(rawToolName) ?? rawToolName;
-        state.toolCalls.set(idx, {
-          id: tc.id,
-          name: toolName,
-          blockIndex: toolBlockIndex,
-        });
-        results.push({
-          type: "content_block_start",
-          index: toolBlockIndex,
-          content_block: {
-            type: "tool_use",
-            id: tc.id,
-            name: toolName,
-            input: {},
-          },
-        });
+        const rawName = tc.function?.name || "";
+        tool = { id: tc.id, name: state.toolNameMap?.get(rawName) ?? rawName, args: [] };
+        if (!tools.size) startTool(state, tool, results);
+        tools.set(index, tool);
       }
-      if (tc.function?.arguments) {
-        const toolInfo = state.toolCalls.get(idx);
-        if (toolInfo) {
-          state.toolArgBuffers.set(
-            idx,
-            (state.toolArgBuffers.get(idx) || "") + tc.function.arguments
-          );
-        }
-      }
+      if (tool && tc.function?.arguments) tool.args.push(tc.function.arguments);
     }
   }
 
-  // Finish.
   if (choice.finish_reason) {
     stopThinkingBlock(state, results);
     stopTextBlock(state, results);
-
-    if (state.toolCalls) {
-      for (const [idx, toolInfo] of state.toolCalls) {
-        const buffered = state.toolArgBuffers?.get(idx);
-        if (buffered) {
-          results.push({
-            type: "content_block_delta",
-            index: toolInfo.blockIndex,
-            delta: { type: "input_json_delta", partial_json: buffered },
-          });
-        }
-        results.push({ type: "content_block_stop", index: toolInfo.blockIndex });
-      }
-    }
-
+    flushTools(state, results);
+    state.kiroStopped = true;
     state.finishReason = choice.finish_reason;
     const finalUsage = state.usage || { input_tokens: 0, output_tokens: 0 };
     results.push({
       type: "message_delta",
-      delta: { stop_reason: convertFinishReason(choice.finish_reason) },
+      delta: { stop_reason: fromOpenAIFinish(choice.finish_reason, FORMATS.CLAUDE) },
       usage: finalUsage,
     });
     results.push({ type: "message_stop" });
@@ -231,8 +206,10 @@ export function kiroToClaudeNonStreaming(data) {
   const choice = data?.choices?.[0];
   const message = choice?.message || {};
 
+  const thinking = extractReasoningText(message);
+  if (thinking) content.push({ type: CLAUDE_BLOCK.THINKING, thinking });
   if (message.content) {
-    content.push({ type: "text", text: message.content });
+    content.push({ type: CLAUDE_BLOCK.TEXT, text: message.content });
   }
   if (Array.isArray(message.tool_calls)) {
     for (const tc of message.tool_calls) {
@@ -246,8 +223,8 @@ export function kiroToClaudeNonStreaming(data) {
         input = {};
       }
       content.push({
-        type: "tool_use",
-        id: tc.id || `toolu_${Date.now()}`,
+        type: CLAUDE_BLOCK.TOOL_USE,
+        id: tc.id || `toolu_${crypto.randomUUID()}`,
         name: (data?.toolNameMap || data?._toolNameMap)?.get?.(tc.function?.name || "") ?? tc.function?.name ?? "",
         input,
       });
@@ -258,21 +235,11 @@ export function kiroToClaudeNonStreaming(data) {
   return {
     id: `msg_${Date.now()}`,
     type: "message",
-    role: "assistant",
+    role: ROLE.ASSISTANT,
     content,
-    model: data?.model || "kiro",
-    stop_reason: convertFinishReason(choice?.finish_reason || "stop"),
-    usage: {
-      input_tokens: usage.prompt_tokens || 0,
-      output_tokens: usage.completion_tokens || 0,
-      // Same cache preservation as the streaming path above.
-      ...(typeof (usage.cache_read_input_tokens ?? usage.prompt_tokens_details?.cached_tokens) === "number"
-        ? { cache_read_input_tokens: usage.cache_read_input_tokens ?? usage.prompt_tokens_details.cached_tokens }
-        : {}),
-      ...(typeof (usage.cache_creation_input_tokens ?? usage.prompt_tokens_details?.cache_creation_tokens) === "number"
-        ? { cache_creation_input_tokens: usage.cache_creation_input_tokens ?? usage.prompt_tokens_details.cache_creation_tokens }
-        : {}),
-    },
+    model: data?.model || FORMATS.KIRO,
+    stop_reason: fromOpenAIFinish(choice?.finish_reason, FORMATS.CLAUDE),
+    usage: claudeUsage(usage),
   };
 }
 

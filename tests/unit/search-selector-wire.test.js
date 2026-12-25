@@ -8,8 +8,10 @@ const mocks = vi.hoisted(() => ({
   clearAccountError: vi.fn(),
   getSettings: vi.fn(),
   getCombos: vi.fn(),
-  logWarn: vi.fn(),
+  updateProviderConnection: vi.fn(),
+  logWarn: vi.fn(), record: vi.fn(),
 }));
+vi.mock("@/lib/usageDb.js", () => ({ enqueueRequestUsage: mocks.record }));
 vi.mock("@/sse/services/auth.js", () => ({
   getProviderCredentials: mocks.getProviderCredentials,
   markAccountUnavailable: mocks.markAccountUnavailable,
@@ -20,6 +22,7 @@ vi.mock("@/sse/services/auth.js", () => ({
 vi.mock("@/lib/localDb", () => ({
   getSettings: mocks.getSettings,
   getCombos: mocks.getCombos,
+  updateProviderConnection: mocks.updateProviderConnection,
   isApiKeyRequired: () => false,
 }));
 vi.mock("@/sse/services/tokenRefresh.js", () => ({
@@ -57,16 +60,34 @@ beforeAll(async () => {
     if (req.url.endsWith(":fetchAvailableModels")) {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({models:{"gemini-2.5-flash":{}, "gemini-3.8-flash-medium":{},
-        "gemini-pro-agent":{}, "fixture-ag-not-found":{}, "fixture-ag-denied":{}}}));
+        "gemini-pro-agent":{}, "fixture-ag-not-found":{}, "fixture-ag-denied":{},
+        "fixture-ag-policy":{}, "fixture-ag-client":{}}}));
       return;
     }
     wire.push({ path: req.url, body, target: req.headers["x-fixture-target"] });
+    if (body.model === "fixture-ag-policy" || body.model === "fixture-ag-client") {
+      const denied = body.model === "fixture-ag-policy";
+      res.writeHead(body.request.contents[0].parts[0].text === "in-band" ? 200 : 403, { "Content-Type": "application/json" });
+      res.end(JSON.stringify([{ error: {
+        code: 403, status: "PERMISSION_DENIED", message: "private upstream denial",
+        details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", domain: "cloudcode-pa.googleapis.com",
+          reason: denied ? "WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT" : "UNSUPPORTED_CLIENT" }],
+      } }]));
+      return;
+    }
     if (body.model === "fixture-ag-denied") {
       res.writeHead(403);
       res.end("private denial");
       return;
     }
     const model = /\/models\/([^:]+):generateContent/.exec(req.url)?.[1] || body.model;
+    if (model === "fixture-paid-rejection") {
+      res.writeHead(503, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "temporarily unavailable" },
+        usageMetadata: { promptTokenCount: 8, cachedContentTokenCount: 2, thoughtsTokenCount: 3, candidatesTokenCount: 1, totalTokenCount: 12 } }));
+      return;
+    }
+
     const invalidModel = ["gemini", "antigravity", "ag", "fixture-invalid-model"].includes(model);
     if (model === "fixture-ag-not-found") {
       res.writeHead(404, { "Content-Type": "application/json" });
@@ -99,6 +120,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   wire.length = 0;
   mocks.getSettings.mockResolvedValue({});
+  mocks.record.mockResolvedValue({ accepted: true });
   mocks.getCombos.mockResolvedValue([]);
   mocks.getProviderCredentials.mockImplementation(async (_provider, excluded) => excluded.size ? null : {
     apiKey: "fixture-not-a-secret", accessToken: "fixture-not-a-secret", projectId: "fixture-project",
@@ -122,6 +144,35 @@ afterEach(() => {
 });
 
 describe("search selector reaches the final upstream wire", () => {
+
+  it("records a grounded aggregate without inventing costs, splits or repeating a charged search", async () => {
+    const response = await handleSearch(request({ model: "gemini" }));
+    expect(response.status).toBe(200);
+    expect((await response.json()).usage).toEqual({ queries_used: 1, search_cost_usd: null, llm_tokens: 12 });
+    expect(mocks.record).toHaveBeenCalledOnce();
+    const entry = mocks.record.mock.calls[0][0];
+    expect(entry).toMatchObject({ provider: "gemini", endpoint: "/v1/search", status: "ok", connectionId: "fixture-connection" });
+    expect(entry.tokens).toEqual({ total_tokens: 12, token_counts_partial: true });
+    expect(JSON.stringify(entry)).not.toContain("fixture query");
+  });
+
+  it("vetoes fallback for a metered failure and for an unacknowledged search receipt", async () => {
+    mocks.getCombos.mockResolvedValue([{ name: "metered", models: ["gemini/fixture-paid-rejection", "gemini"] }]);
+    const response = await handleSearch(request({ model: "metered" }));
+    expect(response.status).toBe(503);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(wire).toHaveLength(1);
+    expect(mocks.record).toHaveBeenCalledOnce();
+    expect(mocks.record.mock.calls[0][0]).toMatchObject({ status: "error", tokens: { total_tokens: 12, prompt_tokens: 8,
+      completion_tokens: 4, cached_tokens: 2, reasoning_tokens: 3 } });
+    mocks.record.mockResolvedValueOnce({ accepted: false });
+    const rejected = await handleSearch(request({ model: "gemini" }));
+    expect(rejected.status).toBe(503);
+    expect((await rejected.json()).error.code).toBe("usage_acceptance_failed");
+    expect(wire).toHaveLength(2);
+    expect(mocks.markAccountUnavailable).not.toHaveBeenCalled();
+    expect(mocks.clearAccountError).not.toHaveBeenCalled();
+  });
   it.each([{ model: "minimax/search" }, { provider: "minimax", model: "MiniMax-M4" }])(
     "rejects the retired MiniMax search adapter before credential selection for %j", async selector => {
       const response = await handleSearch(request(selector));
@@ -229,14 +280,54 @@ describe("search selector reaches the final upstream wire", () => {
     expect(mocks.getProviderCredentials).toHaveBeenCalledTimes(1);
   });
 
-  it("stops a combo and subsequent dispatch on a non-JSON 403", async () => {
+  it("stops a combo on a non-JSON 403 and backs off only the denied model", async () => {
     mocks.getCombos.mockResolvedValue([{name:"blocked",models:["ag/fixture-ag-denied","gemini"]}]);
     const response = await handleSearch(request({model:"blocked"}));
     expect(response.status).toBe(403);
     expect(await response.text()).not.toContain("private denial");
     expect(mocks.getProviderCredentials).toHaveBeenCalledTimes(1);
-    expect((await handleSearch(request({model:"antigravity"}))).status).toBe(403);
+    expect((await handleSearch(request({ model: "ag/fixture-ag-denied" }))).status).toBe(403);
     expect(wire).toHaveLength(1);
+    expect(mocks.logWarn).toHaveBeenCalledWith("SEARCH", expect.any(String), expect.objectContaining({
+      reason: "upstream_403", resetsAtMs: expect.any(Number),
+    }));
+    expect(JSON.stringify(mocks.logWarn.mock.calls)).not.toContain("private denial");
+    expect((await handleSearch(request({ model: "antigravity" }))).status).toBe(200);
+    expect(wire.map(entry => entry.body.model)).toEqual(["fixture-ag-denied", "gemini-2.5-flash"]);
+    expect(mocks.markAccountUnavailable).not.toHaveBeenCalled();
+  });
+
+  it.each(["http", "in-band"])("keeps a typed %s policy denial credential-wide and terminal", async query => {
+    mocks.getCombos.mockResolvedValue([{ name: "denied", models: ["ag/fixture-ag-policy", "gemini"] }]);
+    const expected = { connection: { id: "fixture-connection", provider: "antigravity" }, importRevision: 42 };
+    const selected = { apiKey: "unrelated", accessToken: "fixture-not-a-secret", projectId: "fixture-project",
+      connectionId: "fixture-connection", connectionName: "fixture-account" };
+    Object.defineProperty(selected, "_writeFence", { value: expected });
+    mocks.getProviderCredentials.mockResolvedValueOnce(selected);
+    mocks.updateProviderConnection.mockResolvedValueOnce(true);
+    const original = request({ model: "denied", query });
+    const response = await handleSearch(original);
+    expect(response.status).toBe(403);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    const body = await response.json();
+    expect(body.error.code).toBe("upstream_account_policy_denied");
+    expect(JSON.stringify(body)).not.toContain("private upstream denial");
+    expect(mocks.updateProviderConnection).toHaveBeenCalledExactlyOnceWith("fixture-connection", expect.objectContaining({
+      providerAccessFailure: "WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT", isActive: false, testStatus: "restricted",
+    }), expect.objectContaining({ expected: { ...expected, signal: original.signal } }));
+    expect(selected.apiKey).toBe("unrelated");
+    expect((await handleSearch(request({ model: "ag/gemini-pro-agent" }))).status).toBe(403);
+    expect(wire).toHaveLength(1);
+    expect(mocks.markAccountUnavailable).not.toHaveBeenCalled();
+  });
+
+  it.each(["http", "in-band"])("does not cache a request-only %s client refusal", async query => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await handleSearch(request({ model: "ag/fixture-ag-client", query }));
+      expect(response.status).toBe(403);
+      expect(response.headers.get("x-should-retry")).toBe("false");
+    }
+    expect(wire).toHaveLength(2);
     expect(mocks.markAccountUnavailable).not.toHaveBeenCalled();
   });
 

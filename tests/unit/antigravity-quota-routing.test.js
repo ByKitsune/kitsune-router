@@ -164,7 +164,7 @@ describe("Antigravity quota-aware routing", () => {
 
     expect(mocks.getAntigravityUsage).toHaveBeenCalledWith("token", {}, expect.objectContaining({
       strictProxy: true,
-    }));
+    }), expect.objectContaining({ connectionId: "ag-strict-proxy", signal: expect.any(AbortSignal) }));
   });
 
   it("keeps known cache when quota endpoint returns an error payload", async () => {

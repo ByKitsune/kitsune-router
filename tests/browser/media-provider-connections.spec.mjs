@@ -175,3 +175,112 @@ test("a conflicting move refreshes the changed order without replaying or moving
   await expect(card.getByRole("alert")).toHaveCount(0);
   expect(operations[1].body.move.neighborId).toBe("media-39");
 });
+
+test("media selection is page-local and a failed disable remains selected without changing hidden accounts", async ({ page }) => {
+  const { card, button, row, accounts, operations, errors } = await openPool(page, 42);
+  await card.getByRole("checkbox", { name: "Select page" }).check();
+  await expect(button("Enable Selected")).toBeDisabled();
+  await button("Next page").press("Enter");
+  await expect(button("Disable Selected")).toHaveCount(0);
+  const failed = [];
+  await page.route("**/api/providers/media-42", route => {
+    failed.push(route.request().postDataJSON());
+    return route.fulfill({ status: 409, json: { error: "Changed account" } });
+  });
+  await card.getByRole("checkbox", { name: "Select Account 41" }).press("Space");
+  await card.getByRole("checkbox", { name: "Select Account 42" }).press("Shift+Space");
+  await button("Disable Selected").press("Enter");
+  await expect(card.getByRole("alert")).toHaveText("Connections updated: 1. Failed: 1.");
+  await expect(row(41).getByRole("switch")).toHaveAttribute("aria-checked", "false");
+  await expect(row(42).getByRole("switch")).toHaveAttribute("aria-checked", "true");
+  await expect(card.getByRole("checkbox", { name: "Select Account 42" })).toBeChecked();
+  await expect(card.getByRole("checkbox", { name: "Select Account 41" })).not.toBeChecked();
+  await card.getByRole("combobox", { name: "Filter connections by status" }).selectOption("disabled");
+  await expect(button("Disable Selected")).toHaveCount(0);
+  await expect(row(41).getByRole("button", { name: "Move up" })).toBeDisabled();
+  await expect(row(42)).toHaveCount(0);
+  await card.getByRole("searchbox", { name: "Search connections" }).fill("Account 42");
+  await expect(card.getByText("No connections match your filters.")).toBeVisible();
+  await button("Clear filters").tap();
+  await expect(row(1)).toBeVisible();
+  expect(accounts.filter(account => !account.isActive).map(account => account.id)).toEqual(["media-41"]);
+  expect(operations).toEqual([{ method: "PUT", path: "/api/providers/media-41", body: { isActive: false } }]);
+  expect(failed).toEqual([{ isActive: false }]);
+  expect(errors).toEqual([]);
+});
+
+test("held accounts cannot be reactivated individually or as part of a media selection", async ({ page }) => {
+  const { card, button, row, accounts, operations } = await openPool(page, 2);
+  Object.assign(accounts[0], { isActive: false, testStatus: "needs_reauth" });
+  Object.assign(accounts[1], { isActive: false, providerAccessFailure: "account_suspended" });
+  await page.reload();
+  for (const number of [1, 2]) {
+    await expect(row(number).getByRole("switch")).toBeDisabled();
+    await card.getByRole("checkbox", { name: `Select Account ${number}`, exact: true }).check();
+  }
+  await expect(button("Enable Selected")).toBeDisabled();
+  await expect(row(1)).toContainText("Reconnect with a new credential.");
+  expect(operations).toEqual([]);
+});
+
+test("media account pauses expire separately from manual disablement and failed saves preserve the draft", async ({ page }) => {
+  await page.clock.install();
+  const { card, row, accounts, operations } = await openPool(page, 2);
+  const until = new Date(Date.now() + 120_000).toISOString();
+  accounts[0].pausedUntil = until;
+  await page.reload();
+  const pause = row(1).getByText(/Paused until/);
+  await expect(pause).toBeVisible();
+  await expect(pause.locator("time")).toHaveAttribute("datetime", until);
+  await expect(row(1).getByRole("switch")).toHaveAttribute("aria-checked", "true");
+  await row(1).getByRole("switch").tap();
+  await expect(row(1).getByText("disabled", { exact: true })).toBeVisible();
+  await expect(pause).toBeVisible();
+  await page.clock.fastForward(130_000);
+  await expect(pause).toHaveCount(0);
+  await expect(row(1).getByRole("switch")).toHaveAttribute("aria-checked", "false");
+  expect(operations).toEqual([{ method: "PUT", path: "/api/providers/media-1", body: { isActive: false } }]);
+  await page.route("**/api/providers/media-1", route => route.fulfill({ status: 409, json: { error: "private response" } }));
+  await row(1).getByRole("button", { name: "Edit", exact: true }).tap();
+  const editor = page.getByRole("dialog", { name: "Edit Connection", exact: true });
+  await editor.getByLabel("Name", { exact: true }).fill("Not yet saved");
+  await editor.getByRole("button", { name: "Save", exact: true }).tap();
+  await expect(editor.getByRole("alert")).toContainText("Connection not saved");
+  await expect(editor.getByLabel("Name", { exact: true })).toHaveValue("Not yet saved");
+  await expect(card.getByText("private response")).toHaveCount(0);
+});
+
+test("media Add clears closed credentials and validates only the current endpoint and pool", async ({ page }) => {
+  const { card, button } = await openPool(page, 1);
+  const checks = [];
+  await page.route("**/api/proxy-pools?*", route => route.fulfill({ json: { proxyPools: [
+    { id: "p1", name: "Fixture proxy", isActive: true, proxyUrl: "http://proxy.invalid:8080" },
+  ] } }));
+  await page.route("**/api/providers/validate", route => {
+    checks.push(route.request().postDataJSON());
+    return route.fulfill({ json: { valid: true } });
+  });
+  await page.reload();
+  await expect(card.getByRole("switch", { name: "Account 1" })).toBeVisible();
+  await button("Add").tap();
+  const dialog = page.getByRole("dialog", { name: /^Add .*API Key$/ });
+  const key = dialog.getByLabel("API Key", { exact: true });
+  const pool = dialog.getByLabel("Proxy Pool", { exact: true });
+  await key.fill("synthetic-credential");
+  await dialog.getByLabel("Base URL", { exact: true }).fill("https://speech.invalid/transcribe");
+  await pool.selectOption("p1");
+  await dialog.getByRole("button", { name: "Check", exact: true }).tap();
+  await expect(dialog.getByText("Valid", { exact: true })).toBeVisible();
+  await pool.selectOption("__none__");
+  await expect(dialog.getByText("Valid", { exact: true })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(dialog).not.toBeVisible();
+  await button("Add").tap();
+  await expect(key).toHaveValue("");
+  await expect(pool).toHaveValue("__none__");
+  await expect(dialog.getByLabel("Base URL", { exact: true })).toHaveValue("");
+  expect(checks).toEqual([{
+    provider, apiKey: "synthetic-credential", proxyPoolId: "p1",
+    providerSpecificData: { baseUrl: "https://speech.invalid/transcribe" },
+  }]);
+});

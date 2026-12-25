@@ -24,6 +24,7 @@ import TraeExecutor from "./trae.js";
 import ZedExecutor from "./zed.js";
 import WindsurfExecutor from "./windsurf.js";
 import { DefaultExecutor } from "./default.js";
+import { CACHE_LIMITS, setBounded } from "../utils/boundedCache.js";
 import { DevinCliExecutor } from "./devin-cli.js";
 
 const executors = {
@@ -63,13 +64,16 @@ const executors = {
 const defaultCache = new Map();
 
 export function getExecutor(provider) {
-  if (executors[provider]) return executors[provider];
-  if (!defaultCache.has(provider)) defaultCache.set(provider, new DefaultExecutor(provider));
-  return defaultCache.get(provider);
+  if (Object.hasOwn(executors, provider)) return executors[provider];
+  const current = defaultCache.get(provider);
+  if (current) return current;
+  const executor = new DefaultExecutor(provider);
+  setBounded(defaultCache, provider, executor, CACHE_LIMITS.providerMutexes);
+  return executor;
 }
 
 export function hasSpecializedExecutor(provider) {
-  return !!executors[provider];
+  return Object.hasOwn(executors, provider);
 }
 
 export { BaseExecutor } from "./base.js";

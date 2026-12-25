@@ -17,16 +17,7 @@ import { fetchImageAsBase64 } from "../../open-sse/translator/concerns/image.js"
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 function mockFetchOnce(bytes, ok = true) {
-  const body = {
-    getReader() {
-      let sent = false;
-      return {
-        read: async () => sent ? { done: true } : (sent = true, { done: false, value: new Uint8Array(bytes) }),
-        cancel: async () => {},
-      };
-    },
-  };
-  fetchMock.mockResolvedValueOnce({ ok, body });
+  fetchMock.mockResolvedValueOnce(new Response(bytes, { status: ok ? 200 : 404 }));
 }
 
 beforeEach(() => {
@@ -41,6 +32,12 @@ describe("fetchImageAsBase64 hardening", () => {
   it("rejects non-http url", async () => {
     expect(await fetchImageAsBase64("ftp://x/y.png")).toBeNull();
     expect(await fetchImageAsBase64("data:image/png;base64,xx")).toBeNull();
+  });
+
+  it("rejects credential-bearing image URLs before DNS or HTTP", async () => {
+    expect(await fetchImageAsBase64("https://fixture:private@images.example/a.png")).toBeNull();
+    expect(lookupMock).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("SSRF: rejects private IP (10.x)", async () => {
@@ -264,6 +261,63 @@ describe("fetchImageAsBase64 hardening", () => {
     expect(r).not.toBeNull();
     expect(r.mimeType).toBe("image/png");
     expect(r.url.startsWith("data:image/png;base64,")).toBe(true);
+  });
+
+  it.each([
+    ["complete", { "content-length": String(PNG.length) }, true],
+    ["truncated", { "content-length": String(PNG.length + 1) }, false],
+    ["decoded by fetch", { "content-length": "42", "content-encoding": "gzip" }, true],
+  ])("checks %s image bytes across split signature chunks and releases the reader", async (_name, headers, valid) => {
+    const response = new Response(new ReadableStream({ start(controller) {
+      for (const byte of PNG) controller.enqueue(Uint8Array.of(byte));
+      controller.close();
+    } }), { headers });
+    fetchMock.mockResolvedValueOnce(response);
+    const result = await fetchImageAsBase64("https://images.example/a.png", { maxBytes: PNG.length });
+    expect(result).toEqual(valid ? { mimeType: "image/png", url: `data:image/png;base64,${PNG.toString("base64")}` } : null);
+    expect(response.body.locked).toBe(false);
+    expect(dispatchers[0].dispatcher.destroyed).toBe(true);
+  });
+
+  it.each([
+    ["redirect", 302, { location: "https://other.example/path" }],
+    ["HTTP error", 404, {}],
+    ["partial content", 206, { "content-range": "bytes 0-7/80" }],
+    ["declared overflow", 200, { "content-length": "80" }],
+    ["decoded overflow", 200, { "content-encoding": "gzip", "content-length": "3" }],
+  ])("discards a %s body even when cancellation never settles", async (_name, status, headers) => {
+    const cancel = vi.fn(() => new Promise(() => {}));
+    const response = new Response(new ReadableStream({ start(controller) {
+      controller.enqueue(PNG);
+      controller.enqueue(Uint8Array.of(1));
+    }, cancel }), { status, headers });
+    fetchMock.mockResolvedValueOnce(response);
+    expect(await fetchImageAsBase64("https://images.example/a.png", { maxBytes: PNG.length })).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(response.body.locked).toBe(false);
+    expect(dispatchers[0].dispatcher.destroyed).toBe(true);
+  });
+
+  it.each(["caller", "deadline"])("settles a stalled body on %s cancellation without accepting the valid prefix", async cause => {
+    vi.useFakeTimers();
+    const cancel = vi.fn(() => new Promise(() => {}));
+    const response = new Response(new ReadableStream({ start(controller) { controller.enqueue(PNG); }, cancel }));
+    fetchMock.mockResolvedValueOnce(response);
+    const controller = new AbortController();
+    let outcome;
+    const operation = fetchImageAsBase64("https://images.example/a.png", { signal: controller.signal, timeoutMs: 40 })
+      .then(value => { outcome = value; });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(response.body.locked).toBe(true);
+    if (cause === "caller") controller.abort(new Error("caller left"));
+    await vi.advanceTimersByTimeAsync(cause === "caller" ? 0 : 40);
+    expect(outcome).toBeNull();
+    await operation;
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(response.body.locked).toBe(false);
+    expect(dispatchers[0].dispatcher.destroyed).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("rejects disguised non-image payload (magic byte mismatch)", async () => {

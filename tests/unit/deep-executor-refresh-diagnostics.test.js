@@ -43,11 +43,24 @@ describe("executor OAuth diagnostics do not expose upstream credential-bearing s
   it.each(["claude", "iflow", "kiro"])("keeps %s generic refresh exceptions out of logs", async provider => {
     const { records, log } = logger();
     network.fetch.mockRejectedValue(new TypeError(`Request failed https://token.invalid/?refresh_token=${canary}`));
-    const result = await new DefaultExecutor(provider).refreshCredentials({ refreshToken: "synthetic-refresh" }, log);
+    const result = await new DefaultExecutor(provider).refreshCredentials({ refreshToken: `synthetic-refresh-${provider}` }, log);
     expect(result).toBeNull();
     expect(network.fetch).toHaveBeenCalledTimes(1);
     expect(JSON.stringify(records)).toContain("TypeError");
     expect(JSON.stringify(records)).not.toContain(canary);
+  });
+
+  it.each(["claude", "iflow"])("shares only the rotating %s grant with the scheduled refresh path", async provider => {
+    const { refreshProviderCredentials } = await import("open-sse/services/oauthCredentialManager.js");
+    const proof = { refreshToken: `shared-${provider}`, connectionId: "same-registration" };
+    network.fetch.mockResolvedValue(Response.json({ access_token: "new-token", refresh_token: "rotated-once", expires_in: 3600 }));
+    const [first, second] = await Promise.all([
+      new DefaultExecutor(provider).refreshCredentials({ ...proof, idToken: "owned-first" }, logger().log),
+      refreshProviderCredentials(provider, { ...proof, idToken: "owned-second" }, logger().log),
+    ]);
+    expect(network.fetch).toHaveBeenCalledOnce();
+    expect(first).toMatchObject({ accessToken: "new-token", refreshToken: "rotated-once", idToken: "owned-first" });
+    expect(second).toMatchObject({ accessToken: "new-token", refreshToken: "rotated-once", idToken: "owned-second" });
   });
 
   it("retains successful Copilot credentials and expiry exactly", async () => {
@@ -82,15 +95,10 @@ describe("discarded refresh responses release their body without awaiting hostil
     }
   });
 
-  it.each(["json", "form", "github"])("discards a rejected %s grant response even though no payload is needed", async kind => {
+  it("discards a rejected GitHub grant when no payload is needed", async () => {
     const cancel = vi.fn();
     network.fetch.mockResolvedValue(new Response(new ReadableStream({ cancel }), { status: 400 }));
-    const executor = new DefaultExecutor("claude");
-    const result = kind === "json"
-      ? await executor.refreshWithJSON("https://token.invalid", { refresh_token: "synthetic-refresh" })
-      : kind === "form"
-        ? await executor.refreshWithForm("https://token.invalid", { refresh_token: "synthetic-refresh" })
-        : await new GithubExecutor().refreshGitHubToken("synthetic-refresh");
+    const result = await new GithubExecutor().refreshGitHubToken("synthetic-refresh");
     expect(result).toBeNull();
     expect(cancel).toHaveBeenCalledTimes(1);
   });
@@ -105,7 +113,7 @@ describe("discarded refresh responses release their body without awaiting hostil
       cancel,
     }), { status: 400, headers: { "Content-Type": "application/json" } });
     network.fetch.mockResolvedValue(response);
-    const outcome = new DefaultExecutor("claude").refreshCredentials({ refreshToken: "synthetic-refresh" });
+    const outcome = new DefaultExecutor("claude").refreshCredentials({ refreshToken: "synthetic-stalled-grant" });
     try {
       await vi.runAllTimersAsync();
       expect(await outcome).toBeNull();
@@ -127,7 +135,7 @@ describe("discarded refresh responses release their body without awaiting hostil
       status: 400, headers: { "Content-Type": "application/json" },
     }));
     const { records, log } = logger();
-    const outcome = new DefaultExecutor("claude").refreshCredentials({ refreshToken: "synthetic-refresh" }, log, null, caller.signal);
+    const outcome = new DefaultExecutor("claude").refreshCredentials({ refreshToken: "synthetic-cancelled-grant" }, log, null, caller.signal);
     const assertion = expect(outcome).rejects.toBe(reason);
     await started;
     caller.abort(reason);

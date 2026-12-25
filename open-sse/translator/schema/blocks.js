@@ -33,6 +33,7 @@ export const CLAUDE_BLOCK = {
   THINKING: "thinking",
   REDACTED_THINKING: "redacted_thinking",
   SERVER_TOOL_USE: "server_tool_use",
+  SEARCH_RESULT: "search_result",
   WEB_SEARCH_TOOL_RESULT: "web_search_tool_result",
   CONTAINER_UPLOAD: "container_upload",
 };
@@ -45,6 +46,8 @@ export const TOOL_ERROR_PREFIX = "[tool_error] ";
 // OpenAI Responses API item types.
 export const RESPONSES_ITEM = {
   MESSAGE: "message",
+  AGENT_MESSAGE: "agent_message",
+  ENCRYPTED_CONTENT: "encrypted_content",
   FUNCTION_CALL: "function_call",
   FUNCTION_CALL_OUTPUT: "function_call_output",
   CUSTOM_TOOL_CALL: "custom_tool_call",

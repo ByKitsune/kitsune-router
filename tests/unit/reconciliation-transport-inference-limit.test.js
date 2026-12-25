@@ -7,7 +7,7 @@ const expectedDiagnosticsByTest = {
   "embeddings shared inference admission > charges once across account fallback and attaches the shared advisory headers": {
     "warn": [
       [
-        "[00:00:00] ⚠️  [AUTH] Account acc_20e7ebad unavailable (503), trying fallback"
+        "[00:00:00] ⚠️  [AUTH] Account acc_20e7ebad unavailable (429), trying fallback"
       ]
     ]
   },
@@ -52,6 +52,7 @@ const state = vi.hoisted(() => {
   return { valid: true, accounts: [], health: [], embeddings: 0, native: 0, chat: 0 };
 });
 vi.mock("@/lib/localDb", () => ({ getSettings: async () => ({ requireApiKey: true }), isApiKeyRequired: s => s.requireApiKey }));
+vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledModels: async () => ({}) }));
 vi.mock("@/sse/services/auth.js", () => ({
   extractApiKey: request => request.headers.get("authorization")?.slice(7),
   isValidApiKey: async () => state.valid,
@@ -68,7 +69,7 @@ vi.mock("@/lib/usageDb.js", () => ({ saveRequestUsage: async () => {} }));
 vi.mock("open-sse/handlers/embeddingsCore.js", () => ({ handleEmbeddingsCore: async () => {
   state.embeddings++;
   return state.embeddings === 1
-    ? { success: false, status: 503, error: "temporary", response: Response.json({}, { status: 503 }) }
+    ? { success: false, status: 429, allowAccountFallback: true, error: "Quota exhausted", response: Response.json({ error: { code: "quota_exceeded" } }, { status: 429 }) }
     : { success: true, response: Response.json({ data: [] }) };
 } }));
 vi.mock("open-sse/translator/index.js", () => ({ initTranslators: async () => {} }));
@@ -128,6 +129,11 @@ describe.each(endpoints)("$name shared inference admission", endpoint => {
     const response = await endpoint.call();
     expect(response.status).toBe(429);
     expect(response.headers.get("retry-after")).toBeTruthy();
+    if (endpoint.name === "native Gemini TTS") {
+      expect((await response.json()).error).toMatchObject({
+        code: 429, status: "RESOURCE_EXHAUSTED", request_id: response.headers.get("x-request-id"),
+      });
+    }
     expect(state.accounts).toEqual([]);
     expect(state.health).toEqual([]);
     expect(state.embeddings + state.native).toBe(0);

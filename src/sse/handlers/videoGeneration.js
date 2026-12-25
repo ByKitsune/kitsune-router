@@ -1,17 +1,12 @@
+import { createHash } from "node:crypto";
 import { withAccountLoad } from "../services/accountLoad.js";
-import {
-  getProviderCredentials,
-  markAccountUnavailable,
-  clearAccountError,
-  extractApiKey,
-  isValidApiKey,
-} from "../services/auth.js";
+import { getProviderCredentials, clearAccountError, extractApiKey, isValidApiKey } from "../services/auth.js";
 import { getSettings, isApiKeyRequired } from "@/lib/localDb";
 import { getModelInfo } from "../services/model.js";
-import { handleVideoProxyCore, getVideoConfig, sanitizeSecrets } from "open-sse/handlers/videoCore.js";
+import { handleVideoProxyCore, getVideoConfig, validVideoId } from "open-sse/handlers/videoCore.js";
 import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
-import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
-import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
+import { getAccountRoutingPolicy } from "open-sse/utils/accountTransport.js";
+import { CACHE_LIMITS, setBounded } from "open-sse/utils/boundedCache.js";
 import * as log from "../utils/logger.js";
 import { publicMessage } from "open-sse/utils/clientErrors.js";
 import { withInferenceLimit } from "@/lib/rateLimit/inferenceLimit.js";
@@ -20,307 +15,189 @@ import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy.js";
 import { REQUEST_BODY_LIMITS } from "@/shared/constants/requestBodyConfig.js";
 import { MediaBodyError, readMediaBody } from "open-sse/utils/mediaBody.js";
 import { withMediaKeepalive } from "./mediaKeepalive.js";
+import { acceptMeasurements, cancelledResponse, quotaFallback, runAccountAttempt, terminalResponse } from "./embeddingVideoAttempt.js";
 
-// Video generation is xAI-only today; requests without a provider prefix
-// (bare model id, or multipart bodies we deliberately don't parse) land here.
 const DEFAULT_VIDEO_PROVIDER = "xai";
+const VIDEO_LOCK = "__video__";
 
-// Creation POSTs are billable jobs — only rotate to another account for
-// errors that upstream rejects BEFORE creating a job (auth/quota). A 5xx may
-// have created the job, so it is returned to the caller instead of re-sent.
-const CREATE_ROTATION_STATUSES = new Set([
-  HTTP_STATUS.UNAUTHORIZED,
-  HTTP_STATUS.FORBIDDEN,
-  HTTP_STATUS.RATE_LIMITED,
-]);
-
-const cancelledResponse = () => errorResponse(499, "Client closed request");
+// Fast clients can echo the connection header across workers. A slow response
+// has already committed its headers before the job ID exists, so also pin it
+// locally across Next route bundles. Never retain the API key or actual job ID.
+const jobs = globalThis[Symbol.for("kitsunerouter.videoJobs.v1")] ??= new Map();
+const digest = (...parts) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+const bindingKey = id => digest(DEFAULT_VIDEO_PROVIDER, id);
 
 async function videoRoutingPolicy(credentials) {
-  const resolved = await resolveConnectionProxyConfig(credentials.providerSpecificData || {});
-  // Snapshot only the transport fields; neither refresh metadata nor later
-  // dashboard changes may change the egress route halfway through one attempt.
-  return Object.freeze({
-    connectionProxyEnabled: resolved.connectionProxyEnabled === true,
-    connectionProxyUrl: resolved.connectionProxyUrl,
-    connectionNoProxy: resolved.connectionNoProxy,
-    proxyPoolId: resolved.proxyPoolId,
-    strictProxy: resolved.strictProxy === true,
-    vercelRelayUrl: resolved.vercelRelayUrl,
-  });
+  const data = credentials.providerSpecificData;
+  // Normal selection already resolved the pool. Standalone selections can
+  // still carry an unresolved pool; never drop its strict policy.
+  if (data?.proxyPoolId && !Object.hasOwn(data, "connectionProxyPoolId")) {
+    return getAccountRoutingPolicy(credentials, await resolveConnectionProxyConfig(data));
+  }
+  return getAccountRoutingPolicy(credentials);
 }
 
-async function requireValidApiKey(request) {
+async function authorize(request, run) {
+  if (request.signal.aborted) return cancelledResponse();
   const apiKey = extractApiKey(request);
   const settings = await getSettings();
+  if (request.signal.aborted) return cancelledResponse();
   if (isApiKeyRequired(settings)) {
-    if (!apiKey) return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Missing API key");
+    if (!apiKey) return errorResponse(401, "Missing API key");
     const valid = await isValidApiKey(apiKey);
-    if (!valid) return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Invalid API key");
+    if (request.signal.aborted) return cancelledResponse();
+    if (!valid) return errorResponse(401, "Invalid API key");
   }
-  return null;
+  return withInferenceLimit(request, apiKey, () => run(apiKey));
 }
 
-/**
- * Read the request body once, byte-preserving.
- * JSON bodies are additionally parsed so the `model` provider prefix can be
- * resolved (and stripped) — everything else is forwarded exactly as received.
- */
+// Keep multipart boundaries and JSON whitespace intact unless the model
+// prefix has to be stripped. A damaged upload must not start a paid job.
 async function readForwardableBody(request) {
   const contentType = request.headers.get("content-type") || "";
-  const bytes = "body" in request ? await readMediaBody(request, {
+  const bytes = await readMediaBody(request, {
     signal: request.signal, maxBytes: REQUEST_BODY_LIMITS.maxWireBytes, timeoutMs: REQUEST_BODY_LIMITS.timeoutMs,
-  }) : null;
-  if (contentType.includes("application/json")) {
-    const raw = bytes ? new TextDecoder().decode(bytes) : await request.text();
-    let parsed;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      return { error: errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid JSON body") };
-    }
+  });
+  const length = request.headers.get("content-length");
+  if (length != null && Number(length) !== bytes.length) return { error: errorResponse(400, "Incomplete video request") };
+  if (!/^application\/json(?:\s*;|$)/i.test(contentType)) return { raw: bytes, parsed: null, contentType };
+  try {
+    const raw = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { error: errorResponse(400, "Expected a JSON object") };
     return { raw, parsed, contentType };
+  } catch {
+    return { error: errorResponse(400, "Invalid JSON body") };
   }
-  // Multipart (or any other content type): forward the exact bytes — parsing
-  // and re-encoding FormData would change the multipart boundary.
-  const buf = bytes ?? Buffer.from(await request.arrayBuffer());
-  return { raw: buf, parsed: null, contentType };
 }
 
-async function resolveVideoProvider(parsedBody) {
-  if (!parsedBody?.model) return { provider: DEFAULT_VIDEO_PROVIDER, model: null };
-
-  const modelStr = String(parsedBody.model);
-  const modelInfo = await getModelInfo(modelStr);
-  if (!modelInfo.provider) {
-    return { error: errorResponse(HTTP_STATUS.BAD_REQUEST, "Combos are not supported for video generation") };
-  }
-  if (!getVideoConfig(modelInfo.provider)) {
-    // Bare model ids (no explicit "provider/" prefix) fall back to the default
-    // video provider — the prefix-less inference targets chat providers only.
-    if (!modelStr.includes("/")) {
-      return { provider: DEFAULT_VIDEO_PROVIDER, model: modelStr };
-    }
-    log.warn("VIDEO", `Provider ${modelInfo.provider} does not support video generation`);
-    return { error: errorResponse(HTTP_STATUS.BAD_REQUEST, publicMessage("provider_unsupported_modality")) };
-  }
-  return { provider: modelInfo.provider, model: modelInfo.model };
+async function resolveVideoProvider(parsed) {
+  if (parsed?.model == null) return { provider: DEFAULT_VIDEO_PROVIDER, model: null };
+  if (typeof parsed.model !== "string" || !parsed.model.trim()) return { error: errorResponse(400, "Invalid model") };
+  const info = await getModelInfo(parsed.model);
+  if (!info.provider) return { error: errorResponse(400, "Combos are not supported for video generation") };
+  if (getVideoConfig(info.provider)) return { provider: info.provider, model: info.model };
+  if (!parsed.model.includes("/")) return { provider: DEFAULT_VIDEO_PROVIDER, model: parsed.model };
+  return { error: errorResponse(400, publicMessage("provider_unsupported_modality")) };
 }
 
 function withConnectionHeader(response, connectionId) {
   if (!connectionId) return response;
-  const headers = new Headers(response.headers);
-  // Video jobs are account-bound upstream — clients echo this back as
-  // `x-connection-id` on GET polls so the same account is used.
-  headers.set("x-kitsune-router-connection-id", String(connectionId));
-  return new Response(response.body, { status: response.status, headers });
+  response.headers.set("x-kitsune-router-connection-id", String(connectionId));
+  response.headers.append("Access-Control-Expose-Headers", "x-kitsune-router-connection-id, x-should-retry");
+  return response;
 }
 
-/**
- * POST /v1/videos/{generations|edits|extensions} — async job creation proxy.
- */
+function unavailable(selected) {
+  return selected?.allRateLimited
+    ? unavailableResponse(Number(selected.lastErrorCode) || 503, publicMessage("all_accounts_unavailable"), selected.retryAfter, selected.retryAfterHuman)
+    : errorResponse(400, publicMessage("no_credentials"));
+}
+
+async function videoAttempt(selected, { provider, model, signal, apiKey, endpoint, binding, ...options }) {
+  const proxyOptions = await videoRoutingPolicy(selected);
+  if (signal.aborted) return { response: cancelledResponse() };
+  const timestamp = binding?.timestamp ?? new Date().toISOString();
+  const result = await runAccountAttempt(selected, { provider, model, signal, proxyOptions },
+    account => handleVideoProxyCore({ ...account, ...options, provider, signal, log }));
+  const { connectionId, _healthWriteFence: fence } = selected;
+  if (!options.requestId && result.success && result.jobId) {
+    setBounded(jobs, bindingKey(result.jobId), {
+      connectionId, model, endpoint, timestamp, client: apiKey ? digest(apiKey) : null,
+      importRevision: fence?.importRevision, epoch: fence?.connection?.credentialEpoch,
+    }, CACHE_LIMITS.usageCache);
+  }
+  // A poll is an observation of the same job, not another inference. The
+  // outbox's unique event ID deduplicates concurrent, late or repeated polls.
+  const accountingError = await acceptMeasurements(result, {
+    provider, model: binding?.model ?? result.model ?? (options.requestId ? null : model), connectionId, apiKey,
+    endpoint: binding?.endpoint ?? endpoint, timestamp, signal,
+    eventId: result.usage && result.jobId ? `video:${digest(provider, connectionId, result.jobId)}` : undefined,
+  });
+  if (accountingError) return { response: accountingError };
+  if (signal.aborted || result.status === 499) return { response: cancelledResponse() };
+  if (result.success) {
+    if (!result.jobFailed) await clearAccountError(connectionId, selected, model);
+    if (signal.aborted) return { response: cancelledResponse() };
+    result.response = withConnectionHeader(result.response, connectionId);
+  }
+  return result;
+}
+
+/** POST /v1/videos/{generations|edits|extensions} */
 export async function handleVideoCreate(request, action) {
-  // Job creation is normally fast, but slow upstreams must not hit proxy
-  // idle timeouts with zero bytes sent (decolua/9router#6032).
-  return withMediaKeepalive(handleVideoCreateInner(request, action));
-}
-
-async function handleVideoCreateInner(request, action) {
-  if (request.signal.aborted) return cancelledResponse();
-  const authError = await requireValidApiKey(request);
-  if (request.signal.aborted) return cancelledResponse();
-  if (authError) return authError;
-
-  return withInferenceLimit(request, extractApiKey(request), () => handleVideoCreateAuthorized(request, action));
-}
-
-const handleVideoCreateAuthorized = withAccountLoad(async (accountLoad, request, action) => {
-  if (request.signal.aborted) return cancelledResponse();
-  let bodyInfo;
-  try { bodyInfo = await readForwardableBody(request); }
-  catch (error) {
+  return authorize(request, async apiKey => {
     if (request.signal.aborted) return cancelledResponse();
-    if (error instanceof MediaBodyError) {
+    let body;
+    try { body = await readForwardableBody(request); }
+    catch (error) {
+      if (request.signal.aborted) return cancelledResponse();
+      if (!(error instanceof MediaBodyError)) throw error;
       const status = error.code === "media_body_timeout" ? 408 : error.code === "media_body_too_large" ? 413 : 400;
       return errorResponse(status, error.message);
     }
-    throw error;
-  }
-  if (request.signal.aborted) return cancelledResponse();
-  if (bodyInfo.error) return bodyInfo.error;
+    if (request.signal.aborted) return cancelledResponse();
+    if (body.error) return body.error;
+    const resolved = await resolveVideoProvider(body.parsed);
+    if (request.signal.aborted) return cancelledResponse();
+    if (resolved.error) return resolved.error;
+    const { provider, model } = resolved;
+    const retirement = getRetiredModelResponse(provider, model, "video");
+    if (retirement) return retirement;
+    const rawBody = body.parsed && model && body.parsed.model !== model ? JSON.stringify({ ...body.parsed, model }) : body.raw;
+    const delivery = new AbortController();
+    const signal = AbortSignal.any([request.signal, delivery.signal]);
+    return withMediaKeepalive(createJob({
+      provider, model, action, rawBody, contentType: body.contentType || null, signal, apiKey,
+      endpoint: new URL(request.url).pathname, idempotencyKey: request.headers.get("idempotency-key"),
+    }, request.headers.get("x-connection-id")), { onCancel: reason => delivery.abort(reason) });
+  });
+}
 
-  const resolved = await resolveVideoProvider(bodyInfo.parsed);
-  if (request.signal.aborted) return cancelledResponse();
-  if (resolved.error) return resolved.error;
-  const { provider, model } = resolved;
-  const retirement = getRetiredModelResponse(provider, model, "video");
-  if (retirement) return retirement;
-
-  // Strip the provider prefix (e.g. "xai/grok-imagine-video") before forwarding;
-  // otherwise forward the original bytes untouched.
-  let forwardBody = bodyInfo.raw;
-  if (bodyInfo.parsed && model && bodyInfo.parsed.model !== model) {
-    forwardBody = JSON.stringify({ ...bodyInfo.parsed, model });
-  }
-
-  const preferredConnectionId = request.headers.get("x-connection-id") || null;
-  const idempotencyKey = request.headers.get("idempotency-key") || null;
-
-  const excludeConnectionIds = new Set();
-  let lastError = null;
-  let lastStatus = null;
-
+const createJob = withAccountLoad(async (accountLoad, options, preferredConnectionId) => {
+  const { provider, model, signal } = options;
+  const excluded = new Set();
+  let lastRejection;
   while (true) {
-    if (request.signal.aborted) return cancelledResponse();
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { accountLoad, preferredConnectionId, signal: request.signal });
-    if (request.signal.aborted) return cancelledResponse();
-
-    if (!credentials || credentials.allRateLimited) {
-      if (credentials?.allRateLimited) {
-        const errorMsg = lastError || credentials.lastError || "Unavailable";
-        const status = lastStatus || Number(credentials.lastErrorCode) || HTTP_STATUS.SERVICE_UNAVAILABLE;
-        return unavailableResponse(status, `[${provider}/${model || "video"}] ${errorMsg}`, credentials.retryAfter, credentials.retryAfterHuman);
-      }
-      if (excludeConnectionIds.size === 0) {
-        return errorResponse(HTTP_STATUS.BAD_REQUEST, publicMessage("no_credentials"));
-      }
-      return errorResponse(lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable");
+    if (signal.aborted) return cancelledResponse();
+    const selected = await getProviderCredentials(provider, excluded, model, { accountLoad, preferredConnectionId, signal });
+    if (signal.aborted) return cancelledResponse();
+    if (!selected || selected.allRateLimited) return lastRejection ?? unavailable(selected);
+    const result = await videoAttempt(selected, options);
+    if (result.success || !await quotaFallback(result, selected, provider, model)) {
+      return signal.aborted ? cancelledResponse() : result.response;
     }
-
-    const proxyOptions = await videoRoutingPolicy(credentials);
-    if (request.signal.aborted) return cancelledResponse();
-    let refreshedCredentials;
-    try { refreshedCredentials = await checkAndRefreshToken(provider, credentials, { signal: request.signal, proxyOptions }); }
-    catch (error) {
-      if (request.signal.aborted) return cancelledResponse();
-      throw error;
-    }
-    if (request.signal.aborted) return cancelledResponse();
-
-    const result = await handleVideoProxyCore({
-      provider,
-      action,
-      rawBody: forwardBody,
-      contentType: bodyInfo.contentType || null,
-      idempotencyKey,
-      credentials: refreshedCredentials,
-      proxyOptions,
-      signal: request.signal,
-      log,
-      onCredentialsRefreshed: async (newCreds) => {
-        await updateProviderCredentials(credentials.connectionId, {
-          accessToken: newCreds.accessToken,
-          refreshToken: newCreds.refreshToken,
-          providerSpecificData: newCreds.providerSpecificData,
-          testStatus: "active",
-        });
-      },
-    });
-
-    if (request.signal.aborted || result.status === 499) return cancelledResponse();
-    if (result.localFailure) return result.response;
-
-    if (result.success) {
-      await clearAccountError(credentials.connectionId, credentials, model);
-      if (request.signal.aborted) return cancelledResponse();
-      log.info("VIDEO", `${provider.toUpperCase()} | ${action} accepted (connection ${credentials.connectionId})`);
-      return withConnectionHeader(result.response, credentials.connectionId);
-    }
-
-    // Record the failure (dashboard shows lastError/errorCode → user sees re-auth is needed)
-    const { shouldFallback } = await markAccountUnavailable(
-      credentials.connectionId, result.status, sanitizeSecrets(result.error, refreshedCredentials), provider, model
-    );
-    if (request.signal.aborted) return cancelledResponse();
-
-    if (shouldFallback && CREATE_ROTATION_STATUSES.has(result.status)) {
-      excludeConnectionIds.add(credentials.connectionId);
-      lastError = result.error;
-      lastStatus = result.status;
-      continue;
-    }
-
-    return result.response;
+    excluded.add(selected.connectionId);
+    lastRejection = result.response;
   }
 });
 
-/**
- * GET /v1/videos/{request_id} — poll job status.
- * Jobs are account-bound upstream, so no cross-account rotation here: the
- * caller pins the creating account via `x-connection-id` (returned on create).
- */
+/** GET /v1/videos/{request_id} — never rotate a poll to another account. */
 export async function handleVideoGet(request, requestId) {
-  if (request.signal.aborted) return cancelledResponse();
-  const authError = await requireValidApiKey(request);
-  if (request.signal.aborted) return cancelledResponse();
-  if (authError) return authError;
-
-  // Polling dispatches upstream with account credentials too; it shares the same
-  // inbound budget, while passive model/voice catalogs remain outside it.
-  return withInferenceLimit(request, extractApiKey(request), () => handleVideoGetAuthorized(request, requestId));
+  return authorize(request, apiKey => pollJob(request, requestId, apiKey));
 }
 
-const handleVideoGetAuthorized = withAccountLoad(async (accountLoad, request, requestId) => {
-  if (request.signal.aborted) return cancelledResponse();
-  if (!requestId) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing video request id");
-
+const pollJob = withAccountLoad(async (accountLoad, request, requestId, apiKey) => {
+  const { signal } = request;
+  if (signal.aborted) return cancelledResponse();
+  if (!validVideoId(requestId)) return errorResponse(400, "Invalid video request id");
   const provider = DEFAULT_VIDEO_PROVIDER;
-  const preferredConnectionId = request.headers.get("x-connection-id") || null;
-
-  const credentials = await getProviderCredentials(provider, null, null, { accountLoad, preferredConnectionId, signal: request.signal });
-  if (request.signal.aborted) return cancelledResponse();
-  if (!credentials || credentials.allRateLimited) {
-    return errorResponse(HTTP_STATUS.BAD_REQUEST, publicMessage("no_credentials"));
-  }
-
-  const proxyOptions = await videoRoutingPolicy(credentials);
-  if (request.signal.aborted) return cancelledResponse();
-  let refreshedCredentials;
-  try { refreshedCredentials = await checkAndRefreshToken(provider, credentials, { signal: request.signal, proxyOptions }); }
-  catch (error) {
-    if (request.signal.aborted) return cancelledResponse();
-    throw error;
-  }
-  if (request.signal.aborted) return cancelledResponse();
-
-  const result = await handleVideoProxyCore({
-    provider,
-    requestId,
-    credentials: refreshedCredentials,
-    proxyOptions,
-    signal: request.signal,
-    log,
-    onCredentialsRefreshed: async (newCreds) => {
-      await updateProviderCredentials(credentials.connectionId, {
-        accessToken: newCreds.accessToken,
-        refreshToken: newCreds.refreshToken,
-        providerSpecificData: newCreds.providerSpecificData,
-        testStatus: "active",
-      });
-    },
+  const binding = jobs.get(bindingKey(requestId));
+  const requested = request.headers.get("x-connection-id");
+  const preferredConnectionId = binding?.connectionId ?? requested;
+  const mismatch = () => terminalResponse(409, "The creating video connection is unavailable");
+  if (binding && ((requested && requested !== binding.connectionId) || binding.client !== (apiKey ? digest(apiKey) : null))) return mismatch();
+  const selected = await getProviderCredentials(provider, null, binding?.model ?? null, {
+    accountLoad, preferredConnectionId, requiredConnectionId: preferredConnectionId, signal, lockModel: VIDEO_LOCK,
   });
-
-  if (request.signal.aborted || result.status === 499) return cancelledResponse();
-  if (result.localFailure) return result.response;
-
-  if (result.success) {
-    await clearAccountError(credentials.connectionId, credentials, "__video__");
-    if (request.signal.aborted) return cancelledResponse();
-    return withConnectionHeader(result.response, credentials.connectionId);
+  if (signal.aborted) return cancelledResponse();
+  if (!selected || selected.allRateLimited) return unavailable(selected);
+  if ((preferredConnectionId && preferredConnectionId !== selected.connectionId) || (binding &&
+      (binding.importRevision !== selected._healthWriteFence?.importRevision || binding.epoch !== selected._healthWriteFence?.connection?.credentialEpoch))) {
+    return mismatch();
   }
-
-  // Issue #4009: Do not lock the whole account on client polling errors (e.g. 404 for an
-  // unknown/expired video id, or 400 bad request). Scope any real lock to video ("__video__")
-  // so failed video polling does not take down chat, embeddings, or image models.
-  const LOCKABLE_POLL_STATUSES = new Set([401, 403, 429]);
-  if (LOCKABLE_POLL_STATUSES.has(result.status) || result.status >= 500) {
-    await markAccountUnavailable(
-      credentials.connectionId,
-      result.status,
-      sanitizeSecrets(result.error, refreshedCredentials),
-      provider,
-      "__video__"
-    );
-  }
-  return result.response;
+  const result = await videoAttempt(selected, { provider, requestId, model: VIDEO_LOCK, signal, apiKey, endpoint: "/v1/videos/[id]", binding });
+  // A quota lock belongs to polling only, not every model of the account.
+  if (!result.success) await quotaFallback(result, selected, provider, VIDEO_LOCK);
+  return signal.aborted ? cancelledResponse() : result.response;
 });

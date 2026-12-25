@@ -193,7 +193,7 @@
   "Checking OpenCode CLI...": "در حال بررسی OpenCode CLI...",
   "Checking jcode CLI...": "در حال بررسی jcode CLI...",
   "Checking...": "در حال بررسی...",
-  "Choose API Provider → Ollama": "ارائه‌دهنده API را انتخاب کنید → Ollama",
+  "Choose API Provider → OpenAI Compatible": "ارائه‌دهنده API را انتخاب کنید → OpenAI Compatible",
   "Choose how to authenticate with GitLab Duo:": "نحوه احراز هویت با GitLab Duo را انتخاب کنید:",
   "Choose your authentication method:": "روش احراز هویت خود را انتخاب کنید:",
   "Claude": "Claude",

@@ -66,13 +66,13 @@ afterEach(() => {
 import { getEventListeners } from "node:events";
 
 const io = vi.hoisted(() => ({
-  eligibility: vi.fn(), blockGoogle: vi.fn(),
+  eligibility: vi.fn(), blockGoogle: vi.fn(), admission: vi.fn(),
   credentials: vi.fn(), markUnavailable: vi.fn(), clearError: vi.fn(), refresh: vi.fn(),
   update: vi.fn(), proactive: vi.fn(), execute: vi.fn(), latest: vi.fn(), accountUpdate: vi.fn(),
   usage: vi.fn(async () => ({ accepted: true })),
 }));
 vi.mock("@/sse/services/auth.js", () => ({
-  getProviderCredentials: io.credentials, markAccountUnavailable: io.markUnavailable,
+  getProviderCredentials: io.credentials, revalidateAccountAdmission: io.admission, markAccountUnavailable: io.markUnavailable,
   clearAccountError: io.clearError, extractApiKey: () => null, isValidApiKey: async () => false,
 }));
 vi.mock("@/sse/services/tokenRefresh.js", () => ({ checkAndRefreshToken: io.proactive, updateProviderCredentials: io.update }));
@@ -84,7 +84,7 @@ vi.mock("@/lib/localDb", () => ({
 }));
 vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledByProvider: async () => [] }));
 vi.mock("open-sse/services/projectId.js", () => ({
-  verifyGoogleAccess: io.eligibility, blockGoogleAccess: io.blockGoogle,
+  verifyGoogleAccess: io.eligibility, blockGoogleAccess: io.blockGoogle, clearGoogleModelBackoff: vi.fn(),
 }));
 vi.mock("open-sse/providers/declaredCaps.js", () => ({ getDeclaredModelCaps: async () => undefined }));
 vi.mock("@/lib/usageDb.js", () => ({
@@ -124,6 +124,7 @@ function credential() {
 beforeEach(() => {
   vi.clearAllMocks();
   io.credentials.mockResolvedValue(credential());
+  io.admission.mockReset().mockResolvedValue(true);
   io.proactive.mockImplementation(async (_provider, selected) => selected);
   io.update.mockResolvedValue(true);
   io.accountUpdate.mockResolvedValue(true);
@@ -148,10 +149,7 @@ describe("routed credential persistence fences", () => {
     expect(io.execute).toHaveBeenCalledOnce();
     expect(io.credentials).toHaveBeenCalledOnce();
     expect(io.markUnavailable).not.toHaveBeenCalled();
-    expect(io.accountUpdate).toHaveBeenCalledWith("account", expect.objectContaining({
-      testStatus: "unavailable", modelLock___all: expect.any(String), lastError: "Claude refused this request.",
-    }), expect.objectContaining({ expected: expect.any(Object) }));
-    expect(io.accountUpdate.mock.calls[0][1]).not.toHaveProperty("isActive");
+    expect(io.accountUpdate).not.toHaveBeenCalled();
   });
 
   it.each([[false, false], [false, true], [true, false], [true, true]])("honors a typed Claude denial under HTTP 200 for caller stream=%s upstream SSE=%s", async (stream, isSSE) => {
@@ -208,8 +206,14 @@ describe("routed credential persistence fences", () => {
   });
   it("returns a typed Antigravity policy denial before refresh or selecting another account", async () => {
     const model = "gemini-3.8-flash";
-    io.credentials.mockResolvedValue({ ...credential(), provider: "antigravity", projectId: "test-project" });
-    io.eligibility.mockResolvedValueOnce({ eligible: true, projectId: "test-project", tierId: "test-tier" });
+    const selected = { ...credential(), provider: "antigravity", projectId: "test-project" };
+    const expected = { importRevision: "1", connection: structuredClone(selected) };
+    Object.defineProperty(selected, "_writeFence", { value: expected });
+    io.credentials.mockResolvedValue(selected);
+    const wireModel = "gemini-3.8-flash-medium";
+    const access = { eligible: true, wireModel, projectId: "test-project", tierId: "test-tier" };
+    io.eligibility.mockResolvedValueOnce(access);
+    io.blockGoogle.mockReturnValueOnce({ httpStatus: 403, state: "restricted" });
     io.markUnavailable.mockResolvedValue({ shouldFallback: true });
     io.execute.mockResolvedValueOnce({
       ...result(), response: Response.json({ response: { error: {
@@ -224,8 +228,13 @@ describe("routed credential persistence fences", () => {
         model: `antigravity/${model}`, stream: false, messages: [{ role: "user", content: "fixture" }],
       }),
     }));
-    expect(io.eligibility).toHaveBeenCalledWith(expect.objectContaining({ provider: "antigravity", projectId: "test-project" }));
+    expect(io.eligibility).toHaveBeenCalledWith(expect.objectContaining({ provider: "antigravity", projectId: "test-project", wireModel }));
     expect(io.blockGoogle).toHaveBeenCalledOnce();
+    expect(io.blockGoogle.mock.calls[0][4]).toMatchObject({ access, wireModel, code: "upstream_account_policy_denied",
+      policyReason: "WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT" });
+    expect(io.accountUpdate).toHaveBeenCalledWith("account",
+      expect.objectContaining({ testStatus: "restricted", errorCode: 403 }), expect.objectContaining({ expected: expect.objectContaining({ ...expected, signal: expect.any(AbortSignal) }) }));
+    expect(JSON.stringify(io.accountUpdate.mock.calls[0][1])).not.toContain("private-id");
     expect(response.status).toBe(403);
     expect(response.headers.get("x-should-retry")).toBe("false");
     const body = await response.json();
@@ -235,6 +244,67 @@ describe("routed credential persistence fences", () => {
     expect(io.credentials).toHaveBeenCalledOnce();
     expect(io.refresh).not.toHaveBeenCalled();
     expect(io.markUnavailable).not.toHaveBeenCalled();
+  });
+
+  it("rejects a mismatched Google preflight before dispatch without inventing a provider hold", async () => {
+    io.credentials.mockResolvedValue({ ...credential(), provider: "antigravity", projectId: "bound" });
+    io.eligibility.mockResolvedValueOnce({ eligible: true, wireModel: "unrelated", projectId: "bound" });
+    const response = await handleChat(new Request("http://127.0.0.1:20128/v1/chat/completions", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({
+        model: "ag/gemini-3.8-flash", stream: false, messages: [{ role: "user", content: "fixture" }],
+      }),
+    }));
+    expect(response.status).toBe(403);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(io.execute).not.toHaveBeenCalled();
+    expect(io.blockGoogle).not.toHaveBeenCalled();
+    expect(io.accountUpdate).not.toHaveBeenCalled();
+    expect(io.markUnavailable).not.toHaveBeenCalled();
+  });
+
+  it.each(["http", "json", "sse"])("persists a Codex workspace restriction from %s without exposing upstream metadata or replaying", async mode => {
+    const selected = { ...credential(), provider: "codex" };
+    const expected = { connection: structuredClone(selected), importRevision: "1" };
+    Object.defineProperty(selected, "_writeFence", { value: expected });
+    io.credentials.mockResolvedValue(selected);
+    const error = { code: "workspace_deactivated", message: "private-workspace-reason" };
+    const data = { object: "response", status: "failed", error, usage: { input_tokens: 7, output_tokens: 0, total_tokens: 7 } };
+    const upstream = mode === "sse" ? new Response(`event: response.failed\ndata: ${JSON.stringify({ type: "response.failed", response: data })}\n\n`,
+      { headers: { "content-type": "text/event-stream" } }) : Response.json(data, { status: mode === "json" ? 200 : 403 });
+    io.execute.mockResolvedValueOnce({ ...result(), response: upstream });
+    const response = await handleChat(new Request("http://localhost/v1/responses", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "cx/gpt-6.2-sol", input: "synthetic", stream: mode === "sse" }),
+    }));
+    const text = await response.text();
+    expect(text).not.toMatch(/private-workspace|providerAccessFailure|noReplay/);
+    expect(text).toContain("upstream_account_restricted");
+    expect(io.execute).toHaveBeenCalledOnce();
+    expect(io.credentials).toHaveBeenCalledOnce();
+    expect(io.refresh).not.toHaveBeenCalled();
+    expect(io.accountUpdate).toHaveBeenCalledWith("account",
+      expect.objectContaining({ testStatus: "restricted", isActive: false, providerAccessFailure: "account_deactivated" }),
+      expect.objectContaining({ expected: expect.objectContaining({ ...expected, signal: expect.any(AbortSignal) }) }));
+    expect(io.usage).toHaveBeenCalledOnce();
+    expect(io.usage.mock.calls[0][0].tokens).toMatchObject({ prompt_tokens: 7, completion_tokens: 0 });
+  });
+
+  it("does not turn a terminal Codex refresh error into a second grant or account retry", async () => {
+    const selected = { ...credential(), provider: "codex" };
+    Object.defineProperty(selected, "_writeFence", { value: { connection: structuredClone(selected), importRevision: "1" } });
+    io.credentials.mockResolvedValue(selected);
+    io.refresh.mockResolvedValueOnce({ error: "unrecoverable_refresh_error", code: "invalid_refresh_token" });
+    io.execute.mockResolvedValueOnce(result(401));
+    const response = await handleChat(new Request("http://localhost/v1/responses", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "cx/gpt-6.2-sol", input: "test", stream: false }),
+    }));
+    expect(response.status).toBe(401);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(io.credentials).toHaveBeenCalledOnce();
+    expect(io.execute).toHaveBeenCalledOnce();
+    expect(io.refresh).toHaveBeenCalledOnce();
+    expect(io.accountUpdate.mock.calls[0][1]).toMatchObject({ isActive: false, testStatus: "needs_reauth" });
   });
 
   it("honors a typed Google 403 quota deadline without refreshing or replaying inference", async () => {
@@ -258,7 +328,9 @@ describe("routed credential persistence fences", () => {
     expect(response.headers.get("retry-after")).toBe("37");
     expect(io.execute).toHaveBeenCalledOnce();
     expect(io.refresh).not.toHaveBeenCalled();
-    expect(io.markUnavailable).toHaveBeenCalledWith("account", 429, expect.objectContaining({ googleQuota: true }), "gemini-cli", model, expect.any(Number), null);
+    expect(io.markUnavailable.mock.calls[0].slice(0, 6)).toEqual([
+      "account", 429, expect.objectContaining({ googleQuota: true }), "gemini-cli", model, expect.any(Number),
+    ]);
   });
 
   it("merges a reactive metadata patch without losing OAuth or strict proxy fields", async () => {
@@ -393,13 +465,13 @@ describe("routed credential persistence fences", () => {
     const privateDetail = "private-account-detail".repeat(600);
     io.execute.mockResolvedValueOnce({ ...result(), response: Response.json({ error: { message: privateDetail, details: { secret: privateDetail } }, usage: { input_tokens: 2, output_tokens: 3 } }, { status }) });
     const response = await handleChat(request());
-    expect(response.status).toBe(status === 500 ? 200 : status);
-    const payload = await response.text();
-    expect(payload).not.toContain("private-account-detail");
-    expect(io.execute).toHaveBeenCalledTimes(status === 500 ? 2 : 1); expect(io.refresh).not.toHaveBeenCalled();
-    expect(io.usage).toHaveBeenCalledTimes(status === 500 ? 2 : 1);
+    expect(response.status).toBe(status);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(await response.text()).not.toContain("private-account-detail");
+    expect(io.execute).toHaveBeenCalledOnce();
+    expect(io.refresh).not.toHaveBeenCalled();
+    expect(io.usage).toHaveBeenCalledOnce();
     expect(io.usage.mock.calls[0][0].tokens).toMatchObject({ prompt_tokens: 2, completion_tokens: 3 });
-    if (status === 500) expect(io.usage.mock.calls[0][0].eventId).not.toBe(io.usage.mock.calls[1][0].eventId);
   });
 
   it.each([401, 403, 500])("stops retry and account mutation when HTTP %s accounting exceeds its bounded capture", async status => {
@@ -440,6 +512,21 @@ describe("routed credential persistence fences", () => {
     expect(io.refresh).toHaveBeenCalledOnce(); expect(io.execute).toHaveBeenCalledTimes(2);
   });
 
+  it.each([
+    { usage: { outputTokenDetails: { reasoningTokens: 6 } } },
+    { response: { output: [{ type: "function_call", name: "submitted" }] } },
+  ])("never refreshes or resubmits a 401 with native work evidence %#", async evidence => {
+    io.execute.mockResolvedValueOnce({ ...result(), response: Response.json({
+      ...evidence, error: { message: "Please authenticate again" },
+    }, { status: 401 }) });
+    const reply = await handleChat(request());
+    expect(reply.status).toBe(401);
+    expect(reply.headers.get("x-should-retry")).toBe("false");
+    expect(io.execute).toHaveBeenCalledOnce();
+    expect(io.refresh).not.toHaveBeenCalled();
+    expect(io.markUnavailable).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])("accepts known auth-error usage before cancellation and preserves failed ACK priority (reject=%s)", async reject => {
     const abort = new AbortController();
     const text = JSON.stringify({ error: { message: "Unauthorized" }, usage: { input_tokens: 2, output_tokens: 3 } });
@@ -477,6 +564,61 @@ describe("routed credential persistence fences", () => {
     expect(io.execute).toHaveBeenCalledOnce(); expect(io.refresh).not.toHaveBeenCalled();
     expect(cancel).toHaveBeenCalledOnce(); expect(stream.locked).toBe(false);
     expect(getEventListeners(client.signal, "abort")).toHaveLength(0);
+  });
+
+  it("reselects before dispatch when a selected credential changes during preparation", async () => {
+    const selected = credential();
+    Object.defineProperty(selected, "_healthWriteFence", { value: {} });
+    io.credentials.mockResolvedValueOnce(selected).mockResolvedValueOnce({ ...credential(), id: "next", connectionId: "next" });
+    io.admission.mockResolvedValueOnce(false);
+    const response = await handleChat(request());
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(io.execute).toHaveBeenCalledOnce();
+    expect(io.execute.mock.calls[0][0].credentials.connectionId).toBe("next");
+    expect(io.markUnavailable).not.toHaveBeenCalled();
+    expect(io.usage).toHaveBeenCalledOnce();
+  });
+
+  it("stops a rejected grant before renewal if the selected account changed after the first dispatch", async () => {
+    const selected = credential();
+    Object.defineProperty(selected, "_healthWriteFence", { value: {} });
+    io.credentials.mockResolvedValueOnce(selected);
+    io.admission.mockImplementation(async () => !io.execute.mock.calls.length);
+    io.execute.mockResolvedValueOnce(result(401));
+    const response = await handleChat(request());
+    expect(response.status).toBe(503);
+    expect(io.refresh).not.toHaveBeenCalled();
+    expect(io.update).not.toHaveBeenCalled();
+    expect(io.markUnavailable).not.toHaveBeenCalled();
+    expect(io.execute).toHaveBeenCalledOnce();
+  });
+
+  it("does not replay or mark a changed account after a successful reactive credential write", async () => {
+    const selected = credential();
+    Object.defineProperty(selected, "_healthWriteFence", { value: {} });
+    io.credentials.mockResolvedValueOnce(selected);
+    io.admission.mockImplementation(async () => !io.update.mock.calls.length);
+    io.execute.mockResolvedValueOnce(result(401));
+    const response = await handleChat(request());
+    expect(response.status).toBe(503);
+    expect(io.update).toHaveBeenCalledOnce();
+    expect(io.execute).toHaveBeenCalledOnce();
+    expect(io.markUnavailable).not.toHaveBeenCalled();
+    expect(io.usage).not.toHaveBeenCalled();
+  });
+
+  it("does not replay a rejected generation with a provider charge and no token counters", async () => {
+    io.execute.mockResolvedValueOnce({ ...result(), response: Response.json({
+      error: { message: "temporary overload" }, usage: { cost: 0.125 },
+    }, { status: 503 }) });
+    const response = await handleChat(request());
+    expect(response.status).toBe(503);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(io.execute).toHaveBeenCalledOnce();
+    expect(io.markUnavailable).not.toHaveBeenCalled();
+    expect(io.usage).toHaveBeenCalledOnce();
+    expect(io.usage.mock.calls[0][0].tokens.cost).toBe(0.125);
   });
 
   it("reselects after a stale proactive snapshot without writing account health", async () => {

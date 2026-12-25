@@ -118,9 +118,6 @@
       "X-Stainless-Os": "Linux",
       "X-Stainless-Timeout": "600"
     },
-    "quirks": {
-      "cloakToolsOnOAuth": true
-    },
     "auth": {
       "apiKey": {
         "header": "x-api-key",

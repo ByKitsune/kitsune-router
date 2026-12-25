@@ -4,6 +4,9 @@ import { KITSUNE_API_USER_AGENT } from "../../config/clientVersions.js";
 const BASE = "https://generativelanguage.googleapis.com/v1beta";
 
 function modelPath(model) {
+  if (typeof model !== "string" || !/^(?:models\/)?[a-z0-9][a-z0-9_.-]*$/i.test(model)) {
+    throw Object.assign(new Error("Invalid embedding model"), { isConfigError: true });
+  }
   return model.startsWith("models/") ? model : `models/${model}`;
 }
 
@@ -22,17 +25,20 @@ export default {
     const outputDimensionality = Number(dimensions);
     const hasOutputDimensionality = Number.isFinite(outputDimensionality) && outputDimensionality > 0;
     if (Array.isArray(input)) {
+      if (!input.every(text => typeof text === "string")) {
+        throw Object.assign(new Error("This embedding model requires text inputs"), { isConfigError: true });
+      }
       return {
         requests: input.map((text) => ({
           model: m,
-          content: { parts: [{ text: String(text) }] },
+          content: { parts: [{ text }] },
           ...(hasOutputDimensionality ? { outputDimensionality } : {}),
         })),
       };
     }
     return {
       model: m,
-      content: { parts: [{ text: String(input) }] },
+      content: { parts: [{ text: input }] },
       ...(hasOutputDimensionality ? { outputDimensionality } : {}),
     };
   },
@@ -43,7 +49,7 @@ export default {
       items = responseBody.embeddings.map((emb, idx) => ({
         object: "embedding",
         index: idx,
-        embedding: emb.values || [],
+        embedding: emb?.values,
       }));
     } else if (responseBody.embedding?.values) {
       items = [{ object: "embedding", index: 0, embedding: responseBody.embedding.values }];
@@ -52,7 +58,6 @@ export default {
       object: "list",
       data: items,
       model,
-      usage: { prompt_tokens: 0, total_tokens: 0 },
     };
   },
 };

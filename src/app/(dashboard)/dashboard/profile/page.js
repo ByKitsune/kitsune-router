@@ -11,6 +11,7 @@ import { Card, Button, Toggle, Input, Select } from "@/shared/components";
 import Modal, { ConfirmModal } from "@/shared/components/Modal";
 import LanguageSwitcher from "@/shared/components/LanguageSwitcher";
 import { useTheme } from "@/shared/hooks/useTheme";
+import { useGatewayShutdown } from "@/shared/hooks/useGatewayShutdown.js";
 import { cn } from "@/shared/utils/cn";
 import { APP_CONFIG } from "@/shared/constants/config";
 import { onLocaleChange } from "@/i18n/runtime";
@@ -25,7 +26,7 @@ function ProfilePage() {
   const locale = useSyncExternalStore(onLocaleChange, readDisplayLocale, () => "en");
   const [langOpen, setLangOpen] = useState(false);
   const [shutdownOpen, setShutdownOpen] = useState(false);
-  const [isShuttingDown, setIsShuttingDown] = useState(false);
+  const shutdown = useGatewayShutdown();
   const [settings, setSettings] = useState({ fallbackStrategy: "auto" });
   const currentAuth = resolveDashboardAuthMode(settings);
   const [loading, setLoading] = useState(true);
@@ -729,17 +730,6 @@ function ProfilePage() {
     setDbAuth({ open: false, mode: "", password: "", apiKey: "" });
     if (mode === "export") await handleExportDatabase(password, apiKey.trim());
     else if (mode === "import") await runImportDatabase(password, apiKey.trim());
-  };
-
-  const handleShutdown = async () => {
-    setIsShuttingDown(true);
-    try {
-      await fetch("/api/version/shutdown", { method: "POST" });
-    } catch (e) {
-      // Expected to fail as server shuts down; ignore error
-    }
-    setIsShuttingDown(false);
-    setShutdownOpen(false);
   };
 
   const handleLogout = async () => {
@@ -1622,7 +1612,7 @@ function ProfilePage() {
             variant="outline"
             fullWidth
             icon="power_settings_new"
-            onClick={() => setShutdownOpen(true)}
+            onClick={() => { shutdown.reset(); setShutdownOpen(true); }}
             className="text-red-500 border-red-200 hover:bg-red-50 hover:border-red-300"
           >
             Shutdown
@@ -1653,13 +1643,15 @@ function ProfilePage() {
       <ConfirmModal
         isOpen={shutdownOpen}
         onClose={() => setShutdownOpen(false)}
-        onConfirm={handleShutdown}
+        onConfirm={async () => { if (await shutdown.request()) setShutdownOpen(false); }}
         title="Close Proxy"
-        message="Are you sure you want to close the proxy server?"
+        message={<>Are you sure you want to close the proxy server?
+          {shutdown.error && <span className="mt-2 block text-red-500" role="alert">{shutdown.error}</span>}
+        </>}
         confirmText="Close"
         cancelText="Cancel"
         variant="danger"
-        loading={isShuttingDown}
+        loading={shutdown.pending}
       />
 
       <Modal

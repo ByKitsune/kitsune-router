@@ -537,6 +537,8 @@ dialog::backdrop { backdrop-filter: blur(6px); }
   to { opacity: 1; transform: translateY(0); }
 }
 .workspace-enter { animation: workspace-enter 220ms cubic-bezier(.22, 1, .36, 1) both; }
+/* A retained translateY(0) makes fixed dialogs follow the scrolled page. */
+.dashboard-shell .workspace-enter { animation-fill-mode: backwards; }
 @media (prefers-reduced-motion: reduce) {
   .workspace-enter { animation: none; }
 }

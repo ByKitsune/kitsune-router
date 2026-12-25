@@ -5,7 +5,7 @@ import { advanceDbImportGeneration } from "./helpers/importGeneration.js";
 import { invalidateApiKeyCache } from "./repos/apiKeysRepo.js";
 import { invalidateConnectionCache } from "./repos/connectionsRepo.js";
 import { invalidatePricingCache } from "./repos/pricingRepo.js";
-import { invalidateSettingsCache } from "./repos/settingsRepo.js";
+import { checkComboSaverRules, invalidateSettingsCache } from "./repos/settingsRepo.js";
 import { invalidateObservabilityConfigCache } from "./repos/requestDetailsRepo.js";
 import { rotateDashboardSessionEpoch } from "./repos/dashboardSessionsRepo.js";
 import { invalidateUsageConnectionCache } from "./repos/usageRepo.js";
@@ -173,6 +173,7 @@ export async function importDb(payload) {
         [c.id, c.name, c.kind || null, stringifyJson(c.models || []), c.createdAt || new Date().toISOString(), c.updatedAt || new Date().toISOString()]
       );
     }
+    checkComboSaverRules(db, payload.settings?.comboTokenSaverRules);
     for (const [a, m] of Object.entries(payload.modelAliases || {})) {
       db.run(`INSERT OR REPLACE INTO kv(scope, key, value) VALUES('modelAliases', ?, ?)`, [a, stringifyJson(m)]);
     }

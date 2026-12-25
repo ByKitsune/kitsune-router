@@ -40,8 +40,18 @@ function fixturePlugin(state) {
     entry: `import React, { useState } from "react";
       import { createRoot } from "react-dom/client";
       import UsageStats from "@/shared/components/UsageStats.js";
+      import KeyUsageSummary from "@/app/(dashboard)/dashboard/endpoint/components/KeyUsageSummary.js";
       function App() {
         const [period, setPeriod] = useState("today");
+        if (location.search === "?summary") {
+          return React.createElement(KeyUsageSummary, { row: {
+            lastUsed: "2026-12-25T12:00:00Z",
+            today: { requests: 1, promptTokens: 0, completionTokens: 0, cost: 0 },
+            "30d": { requests: 2, promptTokens: null, completionTokens: null, totalTokens: 72, cost: null },
+            all: { requests: 3, promptTokens: null, completionTokens: 10, totalTokens: null, cost: null,
+              costCoverage: { totalCost: { knownCost: 0.75, unknownRequests: 2 } } },
+          } });
+        }
         return React.createElement(React.Fragment, null,
           React.createElement("button", { onClick: () => setPeriod("today") }, "Today"),
           React.createElement("button", { onClick: () => setPeriod("7d") }, "7D"),
@@ -52,9 +62,21 @@ function fixturePlugin(state) {
     // This Vite fixture has no Next router. Keep Link's actual anchor and href
     // behavior instead of loading Next's framework-bound CommonJS client entry.
     link: `import React from "react"; export default function Link({ href, children, ...props }) { return React.createElement("a", { ...props, href }, children); }`,
-    dynamic: `import React from "react"; export default () => function Topology() { return React.createElement("div", null, "Synthetic topology"); };`,
-    topology: `export default function Topology() { return null; }`,
-    providers: `export const AI_PROVIDERS = {}; export const FREE_PROVIDERS = {};`,
+    dynamic: `import React from "react"; export default load => {
+      const Panel = React.lazy(load);
+      return props => React.createElement(React.Suspense, null, React.createElement(Panel, props));
+    };`,
+    image: `import React from "react"; export default function Image({ alt, src, onError }) {
+      return React.createElement("img", { alt, src, onError });
+    }`,
+    providers: `export const FREE_PROVIDERS = {
+      opencode: { id: "opencode", name: "OpenCode Free", noAuth: true },
+      hidden: { id: "hidden", name: "Hidden", noAuth: true, hidden: true },
+      media: { id: "media", name: "Speech", noAuth: true, serviceKinds: ["tts"] },
+    };
+    export const AI_PROVIDERS = FREE_PROVIDERS;
+    export const isOpenAICompatibleProvider = id => id.startsWith("openai-compatible-");
+    export const isAnthropicCompatibleProvider = id => id.startsWith("anthropic-compatible-");`,
     recharts: `import React from "react"; import * as Charts from "recharts";
       export const ResponsiveContainer = Charts.ResponsiveContainer;
       export const AreaChart = ({data, ...props}) => React.createElement("div", {"data-testid":"usage-chart", "data-tokens": data.reduce((n, x) => n + x.tokens, 0)}, React.createElement(Charts.AreaChart, {data, ...props}));
@@ -72,7 +94,7 @@ function fixturePlugin(state) {
       if (id === "next/dynamic") return virtual + "dynamic";
       if (id === "recharts" && importer !== virtual + "recharts") return virtual + "recharts";
       if (id === "@/shared/constants/providers") return virtual + "providers";
-      if (id === "@/app/(dashboard)/dashboard/usage/components/ProviderTopology") return virtual + "topology";
+      if (id === "next/image") return virtual + "image";
       if (id.startsWith("@/")) {
         const target = join(sourceRoot, id.slice(2));
         return existsSync(target) ? target : existsSync(`${target}.js`) ? `${target}.js` : target;
@@ -99,7 +121,10 @@ function fixturePlugin(state) {
         }
         if (url.pathname === "/api/providers" || url.pathname === "/api/provider-nodes") {
           res.setHeader("Content-Type", "application/json");
-          res.end(url.pathname.endsWith("provider-nodes") ? '{"nodes":[]}' : '{"connections":[]}');
+          res.end(JSON.stringify(url.pathname.endsWith("provider-nodes")
+            ? { nodes: [{ id: "openai-compatible-fixture", name: "Team endpoint", apiType: "responses" }] }
+            : { connections: [{ provider: "openai-compatible-fixture", providerSpecificData: { apiType: "chat" } },
+              { provider: "openai-compatible-fixture" }, { provider: "disabled", isActive: false }] }));
           return;
         }
         if (url.pathname === "/api/usage/stream") {
@@ -179,13 +204,13 @@ browserDescribe("usage dashboard in a synthetic browser fixture", { timeout: 15_
     await symlink(realpathSync(join(root, "node_modules")), join(directory, "node_modules"), "dir");
     state = { streams: new Set() };
     server = await createServer({
-      root: directory, configFile: false, cacheDir: join(directory, "vite-cache"),
+      root: directory, configFile: false, cacheDir: join(directory, "vite-cache"), publicDir: join(root, "public"),
       logLevel: "error", plugins: [fixturePlugin(state)],
       resolve: { dedupe: ["react", "react-dom"] },
       server: { host: "127.0.0.1", port: 0, fs: { allow: [root, directory, realpathSync(join(root, "node_modules"))] } },
       // Explicit optimization keeps CommonJS transitive dependencies usable in
       // the browser when discovery is disabled for this isolated fixture.
-      optimizeDeps: { noDiscovery: true, include: ["react", "react/jsx-runtime", "react-dom/client", "prop-types", "recharts", "motion/react", "@radix-ui/react-tooltip"] },
+      optimizeDeps: { noDiscovery: true, include: ["react", "react/jsx-runtime", "react-dom/client", "prop-types", "recharts", "motion/react", "@radix-ui/react-tooltip", "@xyflow/react"] },
     });
     await server.listen();
     browser = await playwright.chromium.launch({
@@ -231,6 +256,67 @@ browserDescribe("usage dashboard in a synthetic browser fixture", { timeout: 15_
     await expect.poll(() => requests("stats", "today")).toBeGreaterThanOrEqual(2);
     await expect.poll(() => requests("chart", "today")).toBeGreaterThanOrEqual(2);
   };
+
+  it("shows per-request cache reads, measured zeroes and unknown splits as live updates arrive", async () => {
+    await waitForInitialRefresh();
+    const timestamp = new Date().toISOString();
+    const hit = { id: 1, model: "cache-hit", provider: "fixture", timestamp, promptTokens: 100, cachedTokens: 85,
+      completionTokens: 12, totalTokens: 112, keyName: "Team", keyId: "alpha", reportedCost: 0.125 };
+    const partial = { id: 2, model: "total-only", provider: "fixture", timestamp, promptTokens: null, cachedTokens: null,
+      completionTokens: null, totalTokens: 72 };
+    const empty = { id: 3, model: "empty", provider: "fixture", timestamp, promptTokens: 0, completionTokens: 0, cachedTokens: 0 };
+    emitSnapshot({ recentRequests: [partial, hit, empty] });
+    const row = model => page.locator(".usage-request-row").filter({ hasText: model });
+    await expect.poll(() => row("cache-hit").innerText()).toContain("Cached: 85 · 85%");
+    expect(await row("cache-hit").innerText()).toContain("API key: Team");
+    await row("cache-hit").getByText("85%", { exact: false }).hover();
+    await expect.poll(() => page.getByRole("tooltip").textContent()).toContain("Provider-reported cost: 0.125");
+    const unavailable = await row("total-only").innerText();
+    expect(unavailable).toContain("Total tokens: 72");
+    expect(unavailable).toContain("— ↑");
+    expect(unavailable).toContain("— ↓");
+    expect(await row("empty").innerText()).toContain("0 ↑");
+    expect(await row("empty").innerText()).not.toMatch(/NaN|Infinity/);
+    emitSnapshot({ recentRequests: [{ ...hit, cachedTokens: 200 }] });
+    await expect.poll(() => row("cache-hit").innerText()).toContain("Cached: 200 · 100%");
+  });
+
+  it("keeps aggregate-only totals across groups and shows only used free providers for the displayed period", async () => {
+    const map = page.getByRole("region", { name: "Routing map" });
+    await expect.poll(() => map.locator(".topology-provider").count()).toBe(1);
+    expect(await map.innerText()).toContain("Team endpoint");
+    // The node's Responses protocol wins over the connection's stale chat hint.
+    const icon = map.locator(".topology-provider-icon img");
+    await expect.poll(() => icon.evaluate(image => image.naturalWidth)).toBeGreaterThan(0);
+    expect(await icon.getAttribute("src")).toBe("/providers/oai-r.png");
+    const common = { rawModel: "shared", requests: 1, cost: null };
+    state.statsOverrides["7d"] = {
+      ...mockData(2), totalTokens: 82, totalPromptTokens: null, totalCompletionTokens: null, totalCachedTokens: null,
+      byProvider: { opencode: { requests: 1 }, media: { requests: 2 }, hidden: { requests: 3 } },
+      byModel: {
+        a: { ...common, provider: "opencode", promptTokens: 7, completionTokens: 3, cachedTokens: 0 },
+        b: { ...common, provider: "fixture", promptTokens: null, completionTokens: null, cachedTokens: null, totalTokens: 72 },
+      },
+    };
+    await page.getByRole("button", { name: "7D", exact: true }).click();
+    await expect.poll(() => map.locator(".topology-provider").count()).toBe(2);
+    expect(await map.innerText()).toContain("OpenCode Free");
+    expect(await page.locator(".usage-metrics").innerText()).toContain("82");
+    await page.locator(".usage-analysis > div").getByRole("button", { name: "Tokens", exact: true }).last().click();
+    const cells = page.getByRole("table", { name: "Usage breakdown table" }).locator(".group-summary td");
+    await expect.poll(async () => (await cells.allTextContents()).slice(-4)).toEqual(["Not specified", "Not specified", "Not specified", "82"]);
+    await page.getByRole("button", { name: "Today", exact: true }).click();
+    await expect.poll(() => map.locator(".topology-provider").count()).toBe(1);
+    expect(await map.innerText()).not.toContain("OpenCode Free");
+  });
+
+  it("distinguishes zero, total-only and missing counts in the Endpoint key summary", async () => {
+    await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/?summary`);
+    const tokens = page.getByRole("table", { name: "Usage by period" }).locator("tbody td:nth-child(3)");
+    await expect.poll(() => tokens.allTextContents()).toEqual(["0", "72", "Not specified"]);
+    const cost = page.getByRole("row", { name: /All time/ }).locator("td").last();
+    expect(await cost.textContent()).toContain("$0.75 known subtotal 2 unpriced");
+  });
 
   it("compares recorded usage with a separate current-rate estimate for the selected period", async () => {
     const card = page.getByRole("region", { name: "Usage at current rates" });

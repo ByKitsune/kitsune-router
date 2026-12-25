@@ -230,7 +230,7 @@ export const CLI_TOOLS = {
     configType: "guide",
     guideSteps: [
       { step: 1, title: "Open Settings", desc: "Go to Roo Settings panel" },
-      { step: 2, title: "Select Provider", desc: "Choose API Provider → Ollama" },
+      { step: 2, title: "Select Provider", desc: "Choose API Provider → OpenAI Compatible" },
       { step: 3, title: "Base URL", value: "{{baseUrl}}", copyable: true },
       { step: 4, title: "API Key", type: "apiKeySelector" },
       { step: 5, title: "Select Model", type: "modelSelector" },
@@ -282,9 +282,9 @@ export const CLI_TOOLS = {
     ],
     codeBlock: {
       language: "bash",
-      code: `export OPENAI_API_KEY="{{apiKey}}"
-export OPENAI_BASE_URL="{{baseUrl}}"
-amp --model "{{model}}"
+      code: `export OPENAI_API_KEY={{apiKey}}
+export OPENAI_BASE_URL={{baseUrl}}
+amp --model {{model}}
 # Example shorthand aliases you can map locally:
 # g25p -> gemini/gemini-2.5-pro
 # cs45 -> cc/claude-sonnet-4-5-20250929`,
@@ -329,12 +329,12 @@ amp --model "{{model}}"
   "security": {
     "auth": {
       "selectedType": "openai",
-      "apiKey": "{{apiKey}}",
-      "baseUrl": "{{baseUrl}}"
+      "apiKey": {{apiKey}},
+      "baseUrl": {{baseUrl}}
     }
   },
   "model": {
-    "name": "{{model}}"
+    "name": {{model}}
   }
 }`,
     },
@@ -420,13 +420,13 @@ amp --model "{{model}}"
     configType: "guide",
     installUrl: "https://cli.devin.ai",
     notes: [
-      { type: "info", text: "This is a local dependency, not a routed CLI. The Devin CLI provider spawns `devin acp --agent-type summarizer` and relays its output." },
-      { type: "warning", text: "Install the Devin CLI and run `devin auth login` — without it, the provider returns a spawn error on first request." },
+      { type: "info", text: "Devin is a host dependency, not a provider enabled by installation. Its local agent route is hidden by default." },
+      { type: "warning", text: "Local agents can access host files and commands. A workspace is not a sandbox." },
     ],
     guideSteps: [
       { step: 1, title: "Install Devin CLI", desc: "Install via the official installer at cli.devin.ai.", docsUrl: "https://cli.devin.ai" },
       { step: 2, title: "Authenticate", desc: "Log in once so the binary stores its own credentials." },
-      { step: 3, title: "Use the provider", desc: "Pick any Devin CLI model under the Providers tab — no API key field needed." },
+      { step: 3, title: "Workspace", desc: "If your deployment uses the local agent, set KITSUNE_ROUTER_DEVIN_WORKSPACE to an approved absolute directory and review its permissions." },
     ],
     codeBlock: {
       language: "bash",
@@ -511,10 +511,13 @@ export const getProviderModelsForMapping = (providers) => {
   return result;
 };
 
-// JSON strings are valid YAML double-quoted scalars. Substitute once so
-// user-selected model IDs and API keys are always literal values.
-export function renderCliGuideTemplate(text, values, yamlScalars = false) {
-  return text.replace(/\{\{(baseUrl|apiKey|model)\}\}/g, (_, key) =>
-    yamlScalars ? JSON.stringify(values[key]) : values[key]
-  );
+// A template slot represents a whole scalar, not the inside of a string.
+// Substitute only trusted templates, once. JSON strings are valid YAML scalars.
+export function renderCliGuideTemplate(text, values, language) {
+  return text.replace(/\{\{(baseUrl|apiKey|model)\}\}/g, (_, key) => {
+    const value = values[key];
+    if (language === "json" || language === "yaml") return JSON.stringify(value);
+    if (language === "bash") return "'" + value.replaceAll("'", "'\"'\"'") + "'";
+    return value;
+  });
 }

@@ -2,9 +2,10 @@
  * GitHub Copilot usage handler
  */
 
-import { proxyAwareFetch } from "../../utils/proxyFetch.js";
 import { PROVIDER_OAUTH } from "../../providers/index.js";
-import { U, parseResetTime } from "./shared.js";
+import { UPSTREAM_QUOTA_TIMEOUT_MS } from "../../config/runtimeConfig.js";
+import { fetchQuotaJson, U, parseResetTime } from "./shared.js";
+import { refreshPolicy, validToken } from "../tokenRefresh/grant.js";
 import {
   VSCODE_VERSION,
   COPILOT_CHAT_VERSION,
@@ -20,18 +21,40 @@ const GITHUB_CONFIG = {
   editorPluginVersion: `copilot-chat/${COPILOT_CHAT_VERSION}`,
 };
 
-/**
- * GitHub Copilot Usage
- * Uses GitHub accessToken (not copilotToken) to call copilot_internal/user API
- */
-export async function getGitHubUsage(accessToken, providerSpecificData, proxyOptions = null) {
-  try {
-    if (!accessToken) {
-      throw new Error("No GitHub access token available. Please re-authorize the connection.");
-    }
+function counter(value) {
+  if (typeof value === "string" && /^\d+(?:\.\d+)?$/.test(value)) value = Number(value);
+  return Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER ? value : undefined;
+}
 
-    // copilot_internal/user API requires GitHub OAuth token, not copilotToken
-    const response = await proxyAwareFetch(U("github").url, {
+// VS Code parseQuotas: legacy limited_user_quotas are *remaining*, not used.
+// https://github.com/microsoft/vscode/blob/main/src/vs/workbench/services/chat/common/chatEntitlementService.ts
+function quotaRow(snapshot, resetAt) {
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return null;
+  const unlimited = snapshot.unlimited === true;
+  const total = counter(snapshot.entitlement);
+  const remaining = counter(snapshot.quota_remaining ?? snapshot.remaining);
+  const percentage = counter(snapshot.percent_remaining);
+  const used = counter(snapshot.credits_used) ?? (remaining <= total ? total - remaining : undefined);
+  if (!unlimited && (total === 0 || (used === undefined && !(percentage <= 100)))) return null;
+  return {
+    unlimited, resetAt: parseResetTime(snapshot.quota_reset_at) ?? resetAt,
+    ...(total !== undefined ? { total } : {}),
+    ...(used !== undefined ? { used } : {}),
+    ...(remaining !== undefined ? { remaining } : {}),
+    ...(percentage <= 100 ? { remainingPercentage: percentage } : {}),
+  };
+}
+
+export async function getGitHubUsage(accessToken, providerSpecificData, proxyOptions = null, callerSignal = null) {
+  callerSignal?.throwIfAborted();
+  if (!validToken(accessToken)) return { message: "No GitHub access token available. Please re-authorize the connection." };
+  const deadline = AbortSignal.timeout(UPSTREAM_QUOTA_TIMEOUT_MS);
+  const signal = callerSignal ? AbortSignal.any([callerSignal, deadline]) : deadline;
+  let result;
+  try {
+    // This endpoint requires the GitHub OAuth access token, not the service token.
+    result = await fetchQuotaJson(U("github").url, {
+      signal,
       headers: {
         "Authorization": `token ${accessToken}`,
         "Accept": "application/json",
@@ -40,69 +63,35 @@ export async function getGitHubUsage(accessToken, providerSpecificData, proxyOpt
         "Editor-Version": GITHUB_CONFIG.editorVersion,
         "Editor-Plugin-Version": GITHUB_CONFIG.editorPluginVersion,
       },
-    }, proxyOptions);
-
-    if (!response.ok) {
-      const error = await response.text();
-      throw new Error(`GitHub API error: ${error}`);
-    }
-
-    const data = await response.json();
-
-    // Handle different response formats (paid vs free)
-    if (data.quota_snapshots) {
-      // Paid plan format
-      const snapshots = data.quota_snapshots;
-      const resetAt = parseResetTime(data.quota_reset_date);
-
-      return {
-        plan: data.copilot_plan,
-        resetDate: data.quota_reset_date,
-        quotas: {
-          chat: { ...formatGitHubQuotaSnapshot(snapshots.chat), resetAt },
-          completions: { ...formatGitHubQuotaSnapshot(snapshots.completions), resetAt },
-          premium_interactions: { ...formatGitHubQuotaSnapshot(snapshots.premium_interactions), resetAt },
-        },
-      };
-    } else if (data.monthly_quotas || data.limited_user_quotas) {
-      // Free/limited plan format
-      const monthlyQuotas = data.monthly_quotas || {};
-      const usedQuotas = data.limited_user_quotas || {};
-      const resetAt = parseResetTime(data.limited_user_reset_date);
-
-      return {
-        plan: data.copilot_plan || data.access_type_sku,
-        resetDate: data.limited_user_reset_date,
-        quotas: {
-          chat: {
-            used: usedQuotas.chat || 0,
-            total: monthlyQuotas.chat || 0,
-            unlimited: false,
-            resetAt,
-          },
-          completions: {
-            used: usedQuotas.completions || 0,
-            total: monthlyQuotas.completions || 0,
-            unlimited: false,
-            resetAt,
-          },
-        },
-      };
-    }
-
-    return { message: "GitHub Copilot connected. Unable to parse quota data." };
-  } catch (error) {
-    throw new Error(`Failed to fetch GitHub usage: ${error.message}`);
+    }, refreshPolicy({ providerSpecificData }, proxyOptions));
+  } catch {
+    callerSignal?.throwIfAborted();
+    return { message: "GitHub Copilot quota is currently unavailable." };
   }
-}
+  callerSignal?.throwIfAborted();
+  const { data, status } = result;
+  if (!data || data.error) {
+    if (status === 401) return { httpStatus: 401, message: "GitHub authorization expired (401)." };
+    return { message: status === 403 ? "GitHub Copilot quota access was denied." : "GitHub Copilot quota is currently unavailable." };
+  }
 
-function formatGitHubQuotaSnapshot(quota) {
-  if (!quota) return { used: 0, total: 0, unlimited: true };
-
+  const resetAt = parseResetTime(data.quota_reset_date_utc) ?? parseResetTime(data.quota_reset_date)
+    ?? parseResetTime(data.limited_user_reset_date);
+  const quotas = {};
+  for (const key of ["chat", "completions", "premium_interactions"]) {
+    const snapshot = quotaRow(data.quota_snapshots?.[key], resetAt);
+    if (snapshot) quotas[key] = snapshot;
+    else if (key !== "premium_interactions") {
+      const legacy = quotaRow({
+        entitlement: data.monthly_quotas?.[key], remaining: data.limited_user_quotas?.[key],
+      }, resetAt);
+      if (legacy) quotas[key] = legacy;
+    }
+  }
+  if (!Object.keys(quotas).length) return { message: "GitHub Copilot did not report quota counters." };
+  const plan = data.copilot_plan || data.access_type_sku;
   return {
-    used: quota.entitlement - quota.remaining,
-    total: quota.entitlement,
-    remaining: quota.remaining,
-    unlimited: quota.unlimited || false,
+    ...(typeof plan === "string" && /^[\w .+-]{1,80}$/.test(plan) && !plan.includes(accessToken) ? { plan } : {}),
+    resetDate: resetAt, quotas,
   };
 }

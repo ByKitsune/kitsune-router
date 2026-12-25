@@ -12,6 +12,7 @@ vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
 const encoder = new TextEncoder();
 const openStreams = [];
 const nativeStreaming = { sourceFormat: FORMATS.OPENAI_RESPONSES, clientWantsStream: true };
+const opening = { response: { id: "resp_opening", status: "in_progress", output: [], usage: null } };
 
 function frame(type, fields = {}, newline = "\n") {
   return `event: ${type}${newline}data: ${JSON.stringify({ type, ...fields })}${newline}${newline}`;
@@ -35,6 +36,7 @@ function upstream(prefix = "", contentType = "text/event-stream", acknowledgeCan
     response: new Response(body, { headers: { "Content-Type": contentType } }),
     cancel,
     enqueue(value) { controller.enqueue(typeof value === "string" ? encoder.encode(value) : value); },
+    fail(error) { closed = true; controller.error(error); },
     close() {
       if (!closed) {
         closed = true;
@@ -154,6 +156,264 @@ describe("Codex preheader SSE inspection", () => {
     expect(response.status).toBe(200);
     expect(await response.text()).toBe(wire);
     expect(proxyAwareFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([nativeStreaming, { sourceFormat: FORMATS.OPENAI }])(
+    "distinguishes a buffered bootstrap billing rejection from an accepted $sourceFormat generation", async options => {
+      const source = upstream(frame("response.created", opening));
+      source.enqueue(frame("response.in_progress", opening));
+      source.enqueue(frame("error", { error: { code: "billing_hard_limit_reached", type: "insufficient_quota" } }));
+      vi.mocked(proxyAwareFetch).mockResolvedValueOnce(source.response);
+      const result = await execute(new CodexExecutor(), undefined, options);
+      expect(result.response.status).toBe(402);
+      expect((await result.response.json()).error.code).toBe("billing_hard_limit_reached");
+      expect(result.skipAccountRetry).toBe(true);
+      expect(proxyAwareFetch).toHaveBeenCalledOnce();
+      expect(source.cancel).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("releases an empty native handshake without waiting for a later rejection", async () => {
+    const prefix = frame("response.created", opening);
+    const source = upstream(prefix);
+    vi.mocked(proxyAwareFetch).mockResolvedValueOnce(source.response);
+    let result;
+    const request = execute(new CodexExecutor(), undefined, nativeStreaming).then(value => { result = value; });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(result?.response.status).toBe(200);
+    const late = frame("error", { error: { code: "credit_balance_exhausted" } });
+    source.enqueue(late);
+    source.close();
+    await request;
+    expect(await result.response.text()).toBe(prefix + late);
+    expect(proxyAwareFetch).toHaveBeenCalledOnce();
+  });
+
+  it("recognizes a fragmented data-only queue prelude and typeless error with nested retry hints", async () => {
+    const source = upstream(frame("response.created", opening, "\r\n") + ": keep-alive\r");
+    source.response.headers.set("Retry-After", "15");
+    vi.mocked(proxyAwareFetch).mockResolvedValueOnce(source.response);
+    const request = execute();
+    await vi.advanceTimersByTimeAsync(450);
+    const suffix = encoder.encode('\n\r\ndata: {"type":"keepalive"}\r\n \t\r\n'
+      + 'data: {"type":"response.metadata","note":"等待"}\r\nevent: error\r\n'
+      + 'data: {"error":{"code":"server_is_overloaded","message":"Busy",\r\n'
+      + 'data: "headers":{"ReTrY-AfTeR-mS":"344100","private":"not-for-client"}}}\r\n\r\n');
+    for (const byte of suffix) source.enqueue(Uint8Array.of(byte));
+    const result = await request;
+    expect(result.response.status).toBe(503);
+    expect(result.skipAccountRetry).toBe(true);
+    expect(result.response.headers.get("Retry-After")).toBe("345");
+    expect(await result.response.json()).toEqual({ error: { message: "Busy", type: "server_error", code: "service_unavailable" } });
+    expect(source.cancel).toHaveBeenCalledOnce();
+    expect(proxyAwareFetch).toHaveBeenCalledOnce();
+  });
+
+  it("matches the complete overload diagnostic, not text embedded in an unrelated refusal", async () => {
+    const message = "Our servers are currently overloaded. Please try again later.";
+    const exact = upstream(frame("response.failed", { response: { error: { message } } }));
+    const nearMiss = frame("error", { error: { message: `Rejected text: "${message}"` } });
+    const other = upstream(nearMiss);
+    other.close();
+    vi.mocked(proxyAwareFetch).mockResolvedValueOnce(exact.response).mockResolvedValueOnce(other.response);
+    const first = await execute();
+    expect(first.response.status).toBe(503);
+    expect((await first.response.json()).error.message).toBe(message);
+    expect(await (await execute()).response.text()).toBe(nearMiss);
+    expect(proxyAwareFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["unknown output", frame("response.future.delta", { delta: "new data" })],
+    ["nonempty whitespace text", frame("response.output_text.delta", { delta: " " })],
+    ["hosted tool activity", frame("response.web_search_call.searching", { item_id: "search" })],
+    ["partial image", frame("response.image_generation_call.partial_image", { partial_image_b64: "aQ==" })],
+    ["generated reasoning opener", frame("response.output_item.added", { item: { type: "reasoning", summary: [{ text: "generated" }] } })],
+    ["unreadable frame", 'data: {"type":"response.output_text.delta"\n\n'],
+    ["cancelled response", frame("response.cancelled")],
+    ["sentinel", "data:[DONE]\n\n"],
+  ])("never resends or swallows %s before a retryable error", async (_name, output) => {
+    const wire = output + frame("error", { error: { code: "credit_balance_exhausted" } });
+    const source = upstream(wire);
+    source.close();
+    vi.mocked(proxyAwareFetch).mockResolvedValueOnce(source.response);
+    const { response } = await execute();
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe(wire);
+    expect(proxyAwareFetch).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    [{ code: "account_deactivated", type: "usage_limit_reached" }, "account_deactivated", "account_deactivated"],
+    [{ code: "workspace_deactivated" }, "workspace_deactivated", "account_deactivated"],
+    [{ code: "account_suspended" }, "account_suspended", "account_suspended"],
+    [{ code: "unsupported_country_region_territory" }, "unsupported_country_region_territory", undefined],
+    [{ type: "forbidden_error", message: "This account only allows Codex official clients" }, "official_client_required", undefined],
+    [{ code: "content_policy_violation" }, "content_policy_violation", undefined],
+    [{ code: "abuse_detected" }, "abuse_detected", undefined],
+  ])("passes only verified native access evidence from an SSE %j to Core", async (error, code, reason) => {
+    const source = upstream(frame("error", { error: {
+      message: "private address", providerAccessFailure: "account_suspended", resets_in_seconds: 100,
+      headers: { "retry-after": "315" }, ...error,
+    } }));
+    vi.mocked(proxyAwareFetch).mockResolvedValueOnce(source.response);
+    const executor = new CodexExecutor();
+    const result = await execute(executor, undefined, nativeStreaming);
+    expect(result.response.status).toBe(403);
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    expect(result.response.headers.has("retry-after")).toBe(false);
+    const body = await result.response.clone().json();
+    expect(body.error.code).toBe(code);
+    expect(JSON.stringify(body)).not.toMatch(/private|providerAccessFailure|official clients|resets_in_seconds/);
+    const parsed = await parseUpstreamError(result.response, executor);
+    expect(parsed.statusCode).toBe(403);
+    expect(parsed.code).toBe(reason ? "upstream_account_restricted" : "upstream_request_blocked");
+    expect(parsed.noReplay).toBe(true);
+    expect(parsed.providerAccessFailure).toBe(reason);
+    expect(proxyAwareFetch).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["invalid_value", { code: "invalid_value", type: "usage_limit_reached",
+      param: "input", message: "Audio input is not supported by this model." }],
+    ["cyber_policy", { code: "cyber_policy", type: "invalid_request", message: "Policy refusal" }],
+  ])("preserves a %s request rejection rather than cooling the account", async (code, error) => {
+    const source = upstream(frame("response.failed", { response: { status: "failed", error } }));
+    source.response.headers.set("Retry-After", "120");
+    vi.mocked(proxyAwareFetch).mockResolvedValueOnce(source.response);
+    const { response } = await execute();
+    expect(response.status).toBe(400);
+    expect(response.headers.has("retry-after")).toBe(false);
+    if (code === "cyber_policy") expect(response.headers.get("x-should-retry")).toBe("false");
+    expect((await response.json()).error).toMatchObject({ code, ...(error.param && { param: error.param }) });
+    expect(proxyAwareFetch).toHaveBeenCalledOnce();
+  });
+
+  it("does not turn a quoted refusal or untrusted access marker into a ban", async () => {
+    const source = upstream(frame("error", { error: { code: "invalid_parameter", providerAccessFailure: "account_deactivated",
+      message: 'Invalid value "This account only allows Codex official clients"', details: [{ code: "account_suspended" }] } }));
+    vi.mocked(proxyAwareFetch).mockResolvedValueOnce(source.response);
+    const executor = new CodexExecutor();
+    const { response } = await execute(executor);
+    const parsed = await parseUpstreamError(response, executor);
+    expect(parsed).toMatchObject({ statusCode: 400, code: "invalid_parameter" });
+    expect(parsed.providerAccessFailure).toBeUndefined();
+  });
+
+  it.each([
+    { retryable: false }, { headers: { "X-Should-Retry": "FALSE" } },
+  ])("passes explicit embedded retry veto %j through the pre-admission boundary", async fields => {
+    const source = upstream(frame("error", { error: { code: "server_is_overloaded", message: "Busy", ...fields } }));
+    source.response.headers.set("retry-after", "210");
+    vi.mocked(proxyAwareFetch).mockResolvedValueOnce(source.response);
+    const { response } = await execute();
+    expect(response.status).toBe(503);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(response.headers.has("retry-after")).toBe(false);
+    expect(proxyAwareFetch).toHaveBeenCalledOnce();
+  });
+
+  it("does not promote a retryable error on a partial response or an invalid UTF-8 frame", async () => {
+    const text = frame("error", { error: { code: "insufficient_quota", message: "declined" } });
+    const wire = encoder.encode(text);
+    const damaged = wire.slice();
+    damaged[text.indexOf("declined")] = 0xff;
+    for (const [bytes, headers] of [[wire, { "Content-Length": String(wire.length + 1) }], [damaged, {}]]) {
+      vi.mocked(proxyAwareFetch).mockResolvedValueOnce(new Response(bytes, {
+        headers: { "content-type": "text/event-stream", ...headers },
+      }));
+      const { response } = await execute();
+      expect(response.status).toBe(200);
+      expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+    }
+    expect(proxyAwareFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("never discards already queued metered work in a matching response.failed tail", async () => {
+    const error = { type: "insufficient_quota", code: "credit_balance_exhausted" };
+    const first = frame("response.created", opening) + frame("error", { error });
+    const last = frame("response.failed", {
+      response: { id: opening.response.id, status: "failed", error, usage: { input_tokens: 19, output_tokens: 7 } },
+    });
+    const source = upstream(first);
+    source.enqueue(last);
+    source.close();
+    vi.mocked(proxyAwareFetch).mockResolvedValueOnce(source.response);
+    const { response } = await execute();
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe(first + last);
+    expect(proxyAwareFetch).toHaveBeenCalledOnce();
+  });
+
+  it("bounds an oversized prefix without classifying an error beyond the 256 KiB peek", async () => {
+    const wire = `:${" ".repeat(256 * 1024)}\n\n` + frame("error", { error: { code: "insufficient_quota" } });
+    const source = upstream(wire);
+    source.close();
+    vi.mocked(proxyAwareFetch).mockResolvedValueOnce(source.response);
+    const { response } = await execute();
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe(wire);
+    expect(proxyAwareFetch).toHaveBeenCalledOnce();
+  });
+
+  it("preserves a broken upstream read after a handshake rather than repeating the POST", async () => {
+    const prefix = frame("response.created", opening);
+    const source = upstream(prefix);
+    vi.mocked(proxyAwareFetch).mockResolvedValueOnce(source.response);
+    const pending = execute();
+    await vi.advanceTimersByTimeAsync(0);
+    const disconnect = new Error("synthetic upstream disconnected");
+    source.fail(disconnect);
+    const { response } = await pending;
+    const reader = response.body.getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe(prefix);
+    await expect(reader.read()).rejects.toBe(disconnect);
+    expect(proxyAwareFetch).toHaveBeenCalledOnce();
+    expect(source.response.body.locked).toBe(false);
+  });
+
+  it("hands off a stalled split prelude at one second, preserving the pending read and later abort", async () => {
+    const source = upstream("event: response.metadata\r");
+    vi.mocked(proxyAwareFetch).mockResolvedValueOnce(source.response);
+    const abort = new AbortController();
+    let response;
+    const request = execute(new CodexExecutor(), abort.signal).then(value => { response = value.response; });
+    await vi.advanceTimersByTimeAsync(999);
+    expect(response).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    await request;
+    const reader = response.body.getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe("event: response.metadata\r");
+    const continuation = '\ndata: {"type":"response.metadata"}\r\n\r\n';
+    source.enqueue(continuation);
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe(continuation);
+    const tail = reader.read();
+    abort.abort(new Error("offline caller left"));
+    await expect(tail).rejects.toBe(abort.signal.reason);
+    expect(source.cancel).toHaveBeenCalledExactlyOnceWith(abort.signal.reason);
+    expect(proxyAwareFetch).toHaveBeenCalledOnce();
+  });
+
+  it("keeps HTTP and in-band reset epochs in their native units and rejects impossible epochs", async () => {
+    const now = 1_900_000_000_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      for (const resets_at of [now / 1000 + 60, now + 60_000, Number.MAX_SAFE_INTEGER]) {
+        const error = { type: "usage_limit_reached", resets_at, resets_in_seconds: 20, headers: { "retry-after-ms": "30500" } };
+        const source = upstream(frame("error", { error }));
+        vi.mocked(proxyAwareFetch).mockResolvedValueOnce(source.response);
+        const executor = new CodexExecutor();
+        const { response } = await execute(executor);
+        const expected = resets_at === Number.MAX_SAFE_INTEGER ? 31 : 60;
+        expect(response.headers.get("retry-after")).toBe(String(expected));
+        const parsed = await parseUpstreamError(response, executor);
+        expect(parsed).toMatchObject({ code: "usage_limit_reached", statusCode: 429, resetsAtMs: now + expected * 1000 });
+        const raw = await parseUpstreamError(Response.json({ error }, { status: 400 }), executor);
+        expect(raw).toMatchObject({ code: "usage_limit_reached", statusCode: 429, resetsAtMs: now + (expected === 31 ? 30_500 : 60_000) });
+      }
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("does not treat a Responses JSON caller as a native streaming client", async () => {
@@ -490,10 +750,11 @@ describe("Codex preheader SSE inspection", () => {
   });
 
   it.each([
-    ["translated streaming", {}],
-    ["native Responses streaming", nativeStreaming],
-  ])("falls back to the next account for a completely empty 200 stream (%s; decolua/9router#6031)", async (_name, options) => {
-    const source = upstream("");
+    ["translated streaming", {}, ""],
+    ["native Responses streaming", nativeStreaming, ""],
+    ["only whitespace and queue comments", {}, " \t\r\n\r\n: keep-alive\r\n\r\n"],
+  ])("falls back to the next account for a completely empty 200 stream (%s; decolua/9router#6031)", async (_name, options, wire) => {
+    const source = upstream(wire);
     source.close();
     vi.mocked(proxyAwareFetch).mockResolvedValueOnce(source.response);
     const { response } = await execute(new CodexExecutor(), undefined, options);

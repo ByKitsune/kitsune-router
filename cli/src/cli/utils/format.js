@@ -12,17 +12,25 @@ function truncate(text, maxLength) {
 }
 
 /**
- * Mask API key showing only first and last characters
- * @param {string} key - API key to mask
- * @returns {string} Masked key
+ * Never render short or unusual credentials, or reveal the machine prefix.
  */
 function maskKey(key) {
-  if (!key || key.length < 8) {
-    return "***";
-  }
-  const firstChars = key.substring(0, 4);
-  const lastChars = key.substring(key.length - 4);
-  return `${firstChars}${"*".repeat(key.length - 8)}${lastChars}`;
+  return typeof key === "string" && /^[a-z0-9_-]{16,4096}$/i.test(key) ? `****${key.slice(-4)}` : "****";
+}
+
+// API names and configured models are terminal data, never formatting codes.
+function terminalText(value) {
+  return typeof value === "string" ? truncate(value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " "), 160) : "";
+}
+
+// Custom URLs can carry secrets in the authority, subdomain, path or query.
+// Status screens only need the transport and whether the tool points here.
+function endpointLabel(value) {
+  if (typeof value !== "string" || !URL.canParse(value)) return "Unavailable";
+  const url = new URL(value);
+  if (!["http:", "https:"].includes(url.protocol)) return "Unavailable";
+  if (["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) return url.origin;
+  return url.protocol === "https:" ? "Remote (HTTPS)" : "Remote (HTTP)";
 }
 
 /**
@@ -118,6 +126,8 @@ function getRelativeTime(date) {
 module.exports = {
   truncate,
   maskKey,
+  terminalText,
+  endpointLabel,
   formatDate,
   formatNumber,
   formatBytes,

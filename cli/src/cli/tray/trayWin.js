@@ -4,13 +4,11 @@ const readline = require("readline");
 
 // PowerShell-based tray for Windows (AV-safe, zero binary deps)
 
-let psProcess = null;
-
 /**
- * Send JSON command to PowerShell tray process via stdin
+ * Send JSON command to this controller's own PowerShell process.
  */
-function sendCommand(cmd, child = psProcess) {
-  if (child && child.stdin.writable) {
+function sendCommand(cmd, child) {
+  if (child.stdin.writable && !child.stdin.destroyed && child.exitCode == null && child.signalCode == null) {
     child.stdin.write(`${JSON.stringify(cmd)}\n`, "utf8");
   }
 }
@@ -23,15 +21,15 @@ function sendCommand(cmd, child = psProcess) {
  */
 function initWinTray(options) {
   const { iconPath, tooltip, items, onClick } = options;
-  const clickHandler = onClick;
+  let child;
 
   const scriptPath = path.join(__dirname, "tray.ps1");
 
   try {
-    psProcess = spawn(
+    child = spawn(
       "powershell.exe",
       [
-        "-NoProfile",
+        "-NoProfile", "-NonInteractive", "-STA",
         "-ExecutionPolicy", "Bypass",
         "-WindowStyle", "Hidden",
         "-InputFormat", "Text",
@@ -46,8 +44,8 @@ function initWinTray(options) {
     return null;
   }
 
-  const child = psProcess;
   let killPromise = null;
+  let ready = false;
   let settled = false, resolveReady, rejectReady;
   const readiness = new Promise((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
   // A caller may only use the legacy controller methods; keep a native startup
@@ -57,15 +55,17 @@ function initWinTray(options) {
   const rl = readline.createInterface({ input: child.stdout });
   rl.on("line", (line) => {
     try {
-      const evt = JSON.parse(line);
-      if (!settled && (evt.type === "started" || evt.type === "ready")) {
+      const evt = JSON.parse(line.trim());
+      if (killPromise) return;
+      if (!settled && evt.type === "ready") {
+        ready = true;
         settled = true;
         resolveReady();
       } else if (evt.type === "error") {
         fail(new Error(evt.message || "Windows tray startup failed"));
       }
-      if (evt.type === "click" && clickHandler) {
-        clickHandler(evt.index);
+      if (ready && evt.type === "click" && Number.isInteger(evt.index) && items[evt.index]?.enabled) {
+        onClick?.(evt.index);
       }
     } catch (e) {}
   });
@@ -74,15 +74,20 @@ function initWinTray(options) {
   child.once("exit", (code, signal) => {
     fail(new Error(`Windows tray process exited before startup (${signal || code})`));
     rl.close();
-    if (psProcess === child) psProcess = null;
   });
   child.stdin.on("error", fail);
-  child.stderr.on("data", () => {});
+  child.stdout.on("error", fail);
+  rl.on("error", fail);
+  rl.once("close", () => fail(new Error("Windows tray output closed before startup")));
+  child.stderr.on("error", fail);
+  child.stderr.resume();
 
   // Send initial menu items
   items.forEach((item, index) => {
     sendCommand({ action: "add-item", index, title: item.title, enabled: item.enabled }, child);
   });
+  // Wait for the UI thread to process the actual menu, not just process boot.
+  sendCommand({ action: "ready" }, child);
 
   return {
     ready() { return readiness; },
@@ -95,6 +100,7 @@ function initWinTray(options) {
     },
     kill() {
       if (killPromise) return killPromise;
+      fail(new Error("Windows tray startup cancelled"));
       killPromise = new Promise(resolve => {
         let done = false, termTimer, deadline;
         const finish = () => {
@@ -102,13 +108,14 @@ function initWinTray(options) {
           done = true;
           clearTimeout(termTimer); clearTimeout(deadline);
           child.off("exit", finish);
+          child.off("close", finish);
           rl.close();
-          if (psProcess === child) psProcess = null;
           resolve();
         };
         if (child.exitCode != null || child.signalCode != null) { finish(); return; }
         child.once("exit", finish);
-        try { sendCommand({ action: "kill" }, child); } catch {}
+        child.once("close", finish);
+        try { sendCommand({ action: "kill" }, child); child.stdin.end(); } catch {}
         if (done) return;
         termTimer = setTimeout(() => {
           if (!child.killed && child.exitCode == null && child.signalCode == null) {

@@ -1,9 +1,6 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
 
-const proxyAwareFetch = vi.fn(async (url) => ({
-  ok: true,
-  status: 200,
-  json: async () => url.includes(":loadCodeAssist")
+const proxyAwareFetch = vi.fn(async (url) => Response.json(url.includes(":loadCodeAssist")
     ? { cloudaicompanionProject: "project-1", currentTier: { name: "Pro" } }
     : {
         models: {
@@ -29,9 +26,7 @@ const proxyAwareFetch = vi.fn(async (url) => ({
             quotaInfo: { remainingFraction: 0.5 },
           },
         },
-      },
-  text: async () => "{}",
-}));
+      }));
 
 vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
   proxyAwareFetch,

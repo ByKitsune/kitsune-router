@@ -1,60 +1,9 @@
-import { DefaultExecutor } from "./default.js";
+import { CODEBUDDY_INTL } from "../config/codebuddy.js";
+import { CodeBuddyChatExecutor } from "./codebuddy.js";
 
-/**
- * CodeBuddyIntlExecutor — talks to https://www.codebuddy.ai/v2/chat/completions
- *
- * Same OpenAI-compatible-but-stream-only gateway behavior as codebuddy-cn:
- * non-stream requests are rejected, and reasoning is surfaced only when the
- * request carries the IDE's OpenAI-style reasoning params. Force stream and
- * mirror reasoning_summary exactly like CodeBuddyExecutor.
- */
-export class CodeBuddyIntlExecutor extends DefaultExecutor {
+export class CodeBuddyIntlExecutor extends CodeBuddyChatExecutor {
   constructor() {
-    super("codebuddy-intl");
-  }
-
-  transformRequest(model, body, stream, credentials) {
-    const transformed = super.transformRequest(model, body, stream, credentials);
-    transformed.stream = true;
-
-    const eff = transformed.reasoning_effort;
-    if (eff === "none" || eff === "off") {
-      delete transformed.reasoning_effort;
-    } else if (eff) {
-      transformed.reasoning_summary = "auto";
-    }
-
-    // CodeBuddy rejects plain OpenAI shape (11101 invalid request): needs a
-    // leading system prompt + user content as typed blocks, not a bare string.
-    const source = Array.isArray(transformed.messages) ? transformed.messages : [];
-    const userSystemPrompts = [];
-    for (const message of source) {
-      if (message && ["system", "developer"].includes(message.role)) {
-        const contentStr = typeof message.content === "string"
-          ? message.content
-          : Array.isArray(message.content)
-            ? message.content.map(b => (b && typeof b.text === "string" ? b.text : "")).join("\n")
-            : "";
-        if (contentStr.trim()) userSystemPrompts.push(contentStr.trim());
-      }
-    }
-
-    const basePrompt = "You are CodeBuddy Code.";
-    const combinedSystemPrompt = userSystemPrompts.length > 0
-      ? `${basePrompt}\n\n${userSystemPrompts.join("\n\n")}`
-      : basePrompt;
-
-    transformed.messages = [{ role: "system", content: combinedSystemPrompt }];
-    for (const message of source) {
-      if (!message || typeof message !== "object" || ["system", "developer"].includes(message.role)) continue;
-      if (message.role === "user" && typeof message.content === "string") {
-        transformed.messages.push({ ...message, content: [{ type: "text", text: message.content }] });
-      } else {
-        transformed.messages.push({ ...message });
-      }
-    }
-
-    return transformed;
+    super(CODEBUDDY_INTL);
   }
 }
 

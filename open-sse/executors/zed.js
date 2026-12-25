@@ -21,6 +21,16 @@ import {
 } from "../config/clientVersions.js";
 import { FORMATS } from "../translator/formats.js";
 import { initState } from "../translator/index.js";
+import { ensureToolCallIds } from "../translator/concerns/toolCall.js";
+import { filterToOpenAIFormat } from "../translator/formats/openai.js";
+import { extractResponseError } from "../translator/concerns/responseError.js";
+import { geminiGenerationFailure } from "../translator/concerns/finishReason.js";
+import { extractUsage, normalizeUsage } from "../utils/usageTracking.js";
+import { hasResponseWork } from "../utils/incurredUsage.js";
+import { sanitizeClientError } from "../utils/clientErrors.js";
+import { checkAttemptWindow } from "../services/attemptBudget.js";
+import { getAccountRoutingPolicy, isAccountRoutingFailure } from "../utils/accountTransport.js";
+import { wrapChatEnvelopeStream } from "./chatEnvelopeStream.js";
 import { openaiToClaudeRequest } from "../translator/request/openai-to-claude.js";
 import { openaiToGeminiRequest } from "../translator/request/openai-to-gemini.js";
 import { openaiToOpenAIResponsesRequest } from "../translator/request/openai-responses.js";
@@ -56,7 +66,12 @@ function normalizeZedProvider(value, model) {
 
 function buildProviderRequest(provider, model, body, stream, credentials) {
   if (provider === ZED_PROVIDER.anthropic) {
-    return openaiToClaudeRequest(model, body, true);
+    const request = openaiToClaudeRequest(model, body, true);
+    // Normalize the ID alphabet only after choosing Messages; the Chat
+    // pivot must not change opaque IDs for other catalog destinations.
+    ensureToolCallIds(request);
+    delete request._toolNameMap;
+    return request;
   }
   if (provider === ZED_PROVIDER.google) {
     return openaiToGeminiRequest(model, body, true);
@@ -64,8 +79,9 @@ function buildProviderRequest(provider, model, body, stream, credentials) {
   if (provider === ZED_PROVIDER.openai) {
     return openaiToOpenAIResponsesRequest(model, body, true, credentials);
   }
-  // xAI is OpenAI-shaped — forward as-is.
-  return { ...(body || {}), model, stream: stream !== false };
+  // xAI is the one final Chat wire. Lower any typed tool flags/media that
+  // were retained for the other catalog destinations.
+  return filterToOpenAIFormat({ ...body, model, stream: stream !== false });
 }
 
 function initProviderState(provider, model) {
@@ -84,128 +100,64 @@ function convertProviderEvent(provider, event, state) {
   return event;
 }
 
-function createErrorChunk(model, message) {
-  return {
-    id: `chatcmpl-zed-error-${Date.now()}`,
-    object: "chat.completion.chunk",
-    created: Math.floor(Date.now() / 1000),
-    model,
-    choices: [
-      { index: 0, delta: { content: `[Zed error] ${message}` }, finish_reason: "stop" },
-    ],
-  };
-}
-
-function enqueueSseObject(controller, encoder, chunk) {
-  if (!chunk) return;
-  const items = Array.isArray(chunk) ? chunk : [chunk];
-  for (const item of items) {
-    if (!item) continue;
-    controller.enqueue(encoder.encode(`data: ${JSON.stringify(item)}\n\n`));
-  }
-}
-
-function unwrapZedLine(line) {
-  let text = line.replace(/\r$/, "").trim();
-  if (!text) return null;
-  if (text.startsWith("data:")) text = text.slice(5).trimStart();
-  if (text === "[DONE]") return { done: true };
-  try {
-    const parsed = JSON.parse(text);
-    if (parsed && Object.prototype.hasOwnProperty.call(parsed, "event")) {
-      return { event: parsed.event };
-    }
-    if (parsed && Object.prototype.hasOwnProperty.call(parsed, "status")) {
-      return { status: parsed.status };
-    }
-    return { event: parsed };
-  } catch {
-    return null;
-  }
-}
-
-function normalizeStatus(status) {
-  if (!status) return null;
-  if (typeof status === "string") return { type: status };
-  if (typeof status === "object") {
-    const key = Object.keys(status)[0];
-    if (key && typeof status[key] === "object") return { type: key, ...status[key] };
-    return status;
-  }
-  return null;
-}
-
-function wrapZedCompletionStream(response, provider, model) {
-  if (!response.ok || !response.body) return response;
-
-  const decoder = new TextDecoder();
-  const encoder = new TextEncoder();
+function wrapZedCompletionStream(response, provider, model, signal) {
   const state = initProviderState(provider, model);
-  let buffer = "";
-  let done = false;
+  state.model = model;
+  let pendingStop;
+  const usage = () => normalizeUsage(state.usage);
+  const mode = response.headers.get("content-type")?.toLowerCase().includes("text/event-stream") ? "sse" : "ndjson";
 
-  const finish = (controller) => {
-    if (done) return;
-    const finalChunk = convertProviderEvent(provider, null, state);
-    enqueueSseObject(controller, encoder, finalChunk);
-    controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-    done = true;
-  };
+  function rejected(failure, source) {
+    const { status } = failure;
+    const error = sanitizeClientError(failure.error, { status });
+    const tokens = extractUsage(source) || usage();
+    return { failure: { status, payload: tokens ? { error, usage: tokens } : { error },
+      noRetry: hasResponseWork(source) } };
+  }
 
-  const processLine = (line, controller) => {
-    if (done) return;
-    const payload = unwrapZedLine(line);
-    if (!payload) return;
-    if (payload.done) {
-      finish(controller);
-      return;
+  function decode({ data, event: eventName }) {
+    let text = data.trim();
+    if (mode === "ndjson") {
+      if (text.startsWith(":") || text.startsWith("event:")) return null;
+      if (text.startsWith("data:")) text = text.slice(5).trimStart();
     }
-    if (payload.status) {
-      const status = normalizeStatus(payload.status);
-      if (status?.type === "failed" || status?.failed) {
-        const failed = status.failed || status;
-        const message = String(failed.message || failed.error || failed.code || "request failed");
-        enqueueSseObject(controller, encoder, createErrorChunk(model, message));
-        finish(controller);
-      } else if (status?.type === "stream_ended" || status === "stream_ended") {
-        finish(controller);
+    if (text === "[DONE]") return { done: true, body: pendingStop };
+    let envelope;
+    try { envelope = JSON.parse(text); } catch { throw new Error("Malformed completion stream"); }
+    if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) throw new Error("Invalid completion envelope");
+    if (envelope.status != null && !envelope.type && !envelope.event) {
+      const status = envelope.status;
+      const type = typeof status === "string" ? status : status.type ?? Object.keys(status)[0];
+      if (type === "stream_ended") return { done: true, body: pendingStop };
+      if (type === "failed" || status.failed || envelope.error) {
+        const detail = status.failed ?? status;
+        const cause = detail.error ?? envelope.error ?? detail;
+        const error = typeof cause === "object" ? cause : { message: cause };
+        const native = { error: { ...error, status: error.status ?? detail.status ?? detail.status_code ?? envelope.status_code },
+          usage: detail.usage ?? error.usage ?? envelope.usage };
+        return rejected(extractResponseError(native), native);
       }
-      return;
+      return null;
     }
-    const converted = convertProviderEvent(provider, payload.event, state);
-    enqueueSseObject(controller, encoder, converted);
-  };
-
-  const transformed = response.body.pipeThrough(
-    new TransformStream({
-      transform(chunk, controller) {
-        buffer += decoder.decode(chunk, { stream: true });
-        let nl;
-        while ((nl = buffer.indexOf("\n")) !== -1) {
-          const line = buffer.slice(0, nl);
-          buffer = buffer.slice(nl + 1);
-          processLine(line, controller);
-        }
-      },
-      flush(controller) {
-        buffer += decoder.decode();
-        if (buffer) {
-          processLine(buffer, controller);
-          buffer = "";
-        }
-        finish(controller);
-      },
-    }),
-  );
-
-  return new Response(transformed, {
-    status: response.status,
-    statusText: response.statusText,
-    headers: {
-      "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache",
-    },
-  });
+    const event = Object.hasOwn(envelope, "event") ? envelope.event : envelope;
+    if (!event || typeof event !== "object" || Array.isArray(event)) throw new Error("Invalid provider event");
+    if (!event.type && eventName) event.type = eventName;
+    const failure = extractResponseError(event) || (provider === ZED_PROVIDER.google && geminiGenerationFailure(event));
+    if (failure) return rejected(failure, event);
+    let body = convertProviderEvent(provider, event, state);
+    if (provider === ZED_PROVIDER.anthropic) {
+      // message_delta's stop is provisional until message_stop or an
+      // explicit outer terminal. A later status failure must win.
+      if (event.type === "message_delta" && body?.at(-1)?.choices?.[0]?.finish_reason) pendingStop = body.pop();
+      if (event.type === "message_stop" && pendingStop) {
+        body = body ? [...body, pendingStop] : pendingStop;
+        pendingStop = null;
+      }
+    }
+    if (!body || (Array.isArray(body) && !body.length)) return null;
+    return { body };
+  }
+  return wrapChatEnvelopeStream(response, signal, { mode, decode, usage });
 }
 
 class ZedExecutor extends BaseExecutor {
@@ -230,15 +182,17 @@ class ZedExecutor extends BaseExecutor {
       return { raw, provider: normalizeZedProvider(raw?.provider, model) };
     } catch (error) {
       signal?.throwIfAborted();
-      const message = error instanceof Error ? error.message : String(error);
-      log?.warn?.("ZED", `model catalog unavailable, inferring provider for ${model}: ${message}`);
+      if (isAccountRoutingFailure(error)) throw error;
+      log?.warn?.("ZED", "Model catalog unavailable, inferring provider from the requested model.");
       return { raw: null, provider: normalizeZedProvider(null, model) };
     }
   }
 
-  async execute({ model, body, stream, credentials, signal, log, proxyOptions = null }) {
+  async execute({ model, body, stream, credentials, signal, log, proxyOptions = null, attemptBudget }) {
+    checkAttemptWindow(attemptBudget, signal);
+    proxyOptions ??= getAccountRoutingPolicy(credentials);
     const { provider } = await this.resolveModel(model, credentials, signal, log, proxyOptions);
-    signal?.throwIfAborted();
+    checkAttemptWindow(attemptBudget, signal);
     const providerRequest = buildProviderRequest(provider, model, body, stream, credentials);
     const bodyRecord = body || {};
     const payload = {
@@ -251,6 +205,7 @@ class ZedExecutor extends BaseExecutor {
 
     const response = await zedLlmFetch(credentials, "/completions", {
       config: this.config,
+      attemptBudget,
       signal,
       proxyOptions,
       fetchOptions: {
@@ -267,37 +222,22 @@ class ZedExecutor extends BaseExecutor {
       },
     });
 
-    const wrapped = response.ok ? wrapZedCompletionStream(response, provider, model) : response;
+    const wrapped = response.ok ? await wrapZedCompletionStream(response, provider, model, signal) : response;
     return {
       response: wrapped,
+      responseFormat: FORMATS.OPENAI,
       url: `${this.config?.llmBaseUrl || "https://cloud.zed.dev"}/completions`,
       headers: { "Content-Type": "application/json", Authorization: "Bearer <zed-llm-token>" },
       transformedBody: payload,
     };
   }
 
-  parseError(response, bodyText) {
-    let parsed = null;
-    try {
-      parsed = JSON.parse(bodyText || "{}");
-    } catch {
-      parsed = null;
+  parseError(response, bodyText, generic) {
+    const parsed = super.parseError(response, bodyText, generic);
+    if (parsed.code === "trial_blocked") {
+      parsed.message = "Trial access is blocked upstream. Check the account's trial or billing status.";
     }
-
-    const errorObj = parsed?.error || undefined;
-    const code = parsed?.code || errorObj?.code || "";
-    const rawMessage =
-      parsed?.message || errorObj?.message || bodyText || response.statusText;
-    if (code === "trial_blocked") {
-      return {
-        status: response.status,
-        message: `Zed trial access is blocked upstream. The account can list hosted models, but Zed is refusing completions until trial/billing access is enabled or unblocked. Zed says: ${rawMessage}`,
-      };
-    }
-    if (code) {
-      return { status: response.status, message: `Zed ${code}: ${rawMessage}` };
-    }
-    return { status: response.status, message: rawMessage || `Zed upstream error: ${response.status}` };
+    return parsed;
   }
 
   canRefreshCredentials() {

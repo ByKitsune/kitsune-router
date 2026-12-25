@@ -19,10 +19,12 @@ const details = [
   detail("estimated", { prompt_tokens: 55, cached_tokens: 0, cache_creation_input_tokens: 0, completion_tokens: 8, estimated: true }),
   ...[
     ["object", { answer: "structured fixture", count: 0 }],
-    ["array", [{ type: "text", text: "<img src=x onerror=alert(1)>" }]],
-    ["empty", ""],
-    ["scalar-zero", 0],
-  ].map(([id, content]) => ({ ...detail(id, {}), response: { content } })),
+    ["array", [{ type: "thinking", thinking: "private thought", signature: "private signature" }, { type: "text", text: "<img src=x onerror=alert(1)>" }]],
+    ["scalar", "private answer"],
+  ].map(([id, content]) => ({
+    ...detail(id, {}), request: { prompt: "private prompt" }, providerRequest: { body: "private body" },
+    providerResponse: { raw: "private result" }, response: { content, thinking: { type: "thinking", thinking: "private thought" } },
+  })),
 ];
 
 test.beforeEach(async ({ page }) => {
@@ -99,21 +101,17 @@ test("request detail dialog contains keyboard focus and fits the phone viewport"
   await expect(trigger).toBeFocused();
 });
 
-test("saved structured responses render as escaped JSON while empty and zero remain distinct", async ({ page }) => {
+test("even legacy responses with structured thinking never put private payloads into the drawer", async ({ page }) => {
   const failures = [];
   page.on("pageerror", error => failures.push(error.message));
   await page.goto("/dashboard/usage?tab=details");
-  const drawer = page.locator(".slide-in-right");
-  for (const [id, expected] of [
-    ["object", JSON.stringify({ answer: "structured fixture", count: 0 }, null, 2)],
-    ["array", JSON.stringify([{ type: "text", text: "<img src=x onerror=alert(1)>" }], null, 2)],
-    ["empty", ""],
-    ["scalar-zero", "0"],
-  ]) {
+  const drawer = page.getByRole("dialog", { name: "Request Details" });
+  for (const id of ["object", "array", "scalar"]) {
     const row = page.getByRole("row").filter({ has: page.getByText(`accuracy-${id}`, { exact: true }) });
     await row.getByRole("button", { name: "Detail", exact: true }).click();
-    await expect(drawer).toBeVisible();
-    await expect(drawer.locator("pre").last()).toHaveText(expected);
+    await expect(drawer.getByText(`accuracy-${id}`, { exact: true })).toBeVisible();
+    await expect(drawer.getByText("Content redacted", { exact: true })).toBeVisible();
+    expect(await drawer.innerHTML()).not.toMatch(/private |structured fixture|onerror/);
     await expect(drawer.locator("img")).toHaveCount(0);
     await page.keyboard.press("Escape");
     await expect(drawer).not.toBeVisible();

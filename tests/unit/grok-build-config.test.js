@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { parseTOML } from "confbox";
 import {
   applyGrokBuildConfig,
   getGrokSubagentSlot,
@@ -165,6 +166,32 @@ describe("grokBuildConfig", () => {
     expect(parsed.model.model).toBe("gemini/gemini-3.1-pro");
     expect(parsed.subagentMappings.explore).toBe("kitsunerouter-explore");
     expect(parsed.subagentModels.explore.model).toBe("gemini/gemini-3-flash");
+  });
+
+  it("round-trips quoted defaults, replacement tokens and comments without interpreting the credential as a replacement pattern", () => {
+    const config = `# local preferences
+[models] # keep
+default = 'agent"one' # my default
+[subagents.models]
+explore = 'inspect$&'
+[model.other]
+api_key = "unrelated-secret"
+`;
+    const selection = { ...APPLY_INPUT, apiKey: 'fixture-"$&-$1-$`', model: "alias/$&" };
+    const applied = applyGrokBuildConfig(applyGrokBuildConfig(config, APPLY_INPUT), selection);
+    expect(parseTOML(applied).model.kitsunerouter).toMatchObject({ api_key: selection.apiKey, model: selection.model });
+    const reset = resetGrokBuildConfig(applied);
+    expect(parseTOML(reset)).toEqual(parseTOML(config));
+    expect(reset).toContain("# my default");
+    expect(reset).toContain("[models] # keep");
+    expect(reset).not.toContain(selection.apiKey);
+  });
+
+  it("restores an absent default and does not remove independent subagent settings", () => {
+    const before = `[model.kitsunerouter-explore]\nname = "custom"\napi_key = "separate-key"\n`;
+    const applied = applyGrokBuildConfig(before, { ...APPLY_INPUT, subagentModels: {} });
+    expect(parseTOML(applied).model["kitsunerouter-explore"].api_key).toBe("separate-key");
+    expect(parseTOML(resetGrokBuildConfig(applied))).toEqual(parseTOML(before));
   });
 
   it("returns stable slot names only for supported subagent types", () => {

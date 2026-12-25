@@ -80,6 +80,47 @@ describe("normalizeToolSchemasForProvider", () => {
     expect(normalized[0].function.parameters.properties.pattern).toEqual({ type: "string" });
   });
 
+  it("distinguishes nested schema maps and tuples from literal data and unrelated tools", () => {
+    const literal = { pattern: "[", properties: { pattern: { pattern: "(" } } };
+    const bad = { type: "string", pattern: "[" };
+    const parameters = {
+      type: "object", properties: { ["__proto__"]: bad, pattern: { default: literal }, required: { enum: [literal] } },
+      $defs: { properties: bad }, definitions: { required: bad }, patternProperties: { properties: bad },
+      dependencies: { pattern: ["name"], properties: bad }, dependentSchemas: { pattern: bad },
+      prefixItems: [{ if: bad, then: { items: [bad] } }], additionalProperties: bad,
+      examples: [literal], const: literal, "x-vendor": literal,
+    };
+    const original = structuredClone(parameters);
+    const tools = [
+      { type: "web_search" }, { type: "function", function: { name: "no_args" } },
+      { type: "function", function: { name: "inspect", parameters } },
+    ];
+    const result = normalizeToolSchemasForProvider("openrouter", tools);
+    const out = result[2].function.parameters;
+    const valid = { type: "string" };
+    expect(out).toEqual({
+      ...original,
+      properties: { ["__proto__"]: valid, pattern: { default: literal }, required: { enum: [literal] } },
+      $defs: { properties: valid }, definitions: { required: valid }, patternProperties: { properties: valid },
+      dependencies: { pattern: ["name"], properties: valid }, dependentSchemas: { pattern: valid },
+      prefixItems: [{ if: valid, then: { items: [valid] } }], additionalProperties: valid,
+    });
+    expect(Object.hasOwn(out.properties, "__proto__")).toBe(true);
+    expect(result[0]).toBe(tools[0]);
+    expect(result[1]).toBe(tools[1]);
+    expect(parameters).toEqual(original);
+  });
+
+  it("preserves a valid deeply nested schema without recursively rewriting or copying data", () => {
+    const literal = { pattern: "(" };
+    let schema = { type: "string", pattern: "^[a-z]+$", examples: [literal] };
+    for (let i = 0; i < 4000; i++) schema = { type: "array", items: schema };
+    const tools = [{ type: "function", function: { name: "nested", parameters: schema } }];
+    const debug = vi.fn();
+    expect(normalizeToolSchemasForProvider("openrouter", tools, { debug })).toBe(tools);
+    expect(debug).not.toHaveBeenCalled();
+  });
+
   it("does not modify schemas for other providers", () => {
     expect(normalizeToolSchemasForProvider("groq", tools)).toBe(tools);
   });

@@ -249,6 +249,7 @@ describe("official Anthropic API-key rate-limit headers on Messages", () => {
     expect(result.headers.get("anthropic-workspace-id")).toBeNull();
     expect(result.headers.get("set-cookie")).toBeNull();
     expect(attempts()).toEqual([["account-a", model], ["account-b", model]]);
+    expect(io.enqueue).not.toHaveBeenCalled();
 
     const later = await messagesPost(request(`anthropic/${model}`));
     expect(later.status).toBe(429);
@@ -349,7 +350,6 @@ describe.each(["forced SSE", "non-stream SSE", "non-stream JSON"])("public Claud
     [{ type: "overloaded_error", code: "native_code", status: 529 }, "overloaded_error"],
   ])("maps %j at the final client boundary", async (diagnostic, type) => {
     const provider = path === "forced SSE" ? "codex" : "deepseek";
-    if (provider !== "codex" && diagnostic.status !== 400) diagnostics.expectError(`❌ ${provider} [${diagnostic.status}]: Failure Bearer synthetic-secret private@example.test (${diagnostic.code})`);
     const route = provider === "codex" ? `cx/${firstModel}` : "deepseek/deepseek-flash";
     io.connections = [connection("account-a", provider)];
     const error = { ...diagnostic, message: "Failure Bearer synthetic-secret private@example.test", debug: "private-debug" };
@@ -368,13 +368,13 @@ describe.each(["forced SSE", "non-stream SSE", "non-stream JSON"])("public Claud
     expect(body.error).toMatchObject({ type, code: diagnostic.code, request_id: requestId });
     if (diagnostic.param) expect(body.error.param).toBe(diagnostic.param);
     for (const secret of ["synthetic-secret", "private@example.test", "private-debug"]) expect(JSON.stringify(body)).not.toContain(secret);
-    if (provider === "codex") {
-      expect(io.execute).toHaveBeenCalledOnce();
-      expect(result.headers.get("x-should-retry")).toBe("false");
-      noHealthWrites();
-    }
-    expect(io.enqueue).toHaveBeenCalledTimes(provider !== "codex" && [500, 502].includes(diagnostic.status) ? 2 : 1);
-    for (const [entry] of io.enqueue.mock.calls) expect(entry.tokens).toMatchObject({ prompt_tokens: 11, completion_tokens: 2 });
+    // The receipt proves work was incurred even when the provider reports
+    // an otherwise retryable error. No format conversion can undo that work.
+    expect(io.execute).toHaveBeenCalledOnce();
+    expect(result.headers.get("x-should-retry")).toBe("false");
+    noHealthWrites();
+    expect(io.enqueue).toHaveBeenCalledOnce();
+    expect(io.enqueue.mock.calls[0][0].tokens).toMatchObject({ prompt_tokens: 11, completion_tokens: 2 });
   });
 
   it("keeps rejected usage acceptance terminal and does not lock an account", async () => {
@@ -416,7 +416,6 @@ describe("public endpoint and native error type preservation", () => {
   });
 
   it("keeps the documented native Anthropic type", async () => {
-    diagnostics.expectError("❌ claude [529]: Native failure (native_code)");
     io.connections = [connection("account-a", "claude")];
     io.execute.mockImplementation(async () => ({
       response: Response.json({ type: "error", error: { type: "overloaded_error", code: "native_code", status: 529, message: "Native failure" },
@@ -426,7 +425,10 @@ describe("public endpoint and native error type preservation", () => {
     const result = await messagesPost(request("cc/claude-sonnet-5-5"));
     expect(result.status).toBe(529);
     expect((await result.json()).error).toMatchObject({ type: "overloaded_error", code: "native_code", request_id: result.headers.get("x-request-id") });
+    expect(result.headers.get("x-should-retry")).toBe("false");
+    expect(io.execute).toHaveBeenCalledOnce();
     expect(io.enqueue).toHaveBeenCalledOnce();
+    noHealthWrites();
   });
 
   it.each([
@@ -434,10 +436,11 @@ describe("public endpoint and native error type preservation", () => {
     ["/v1/responses", "server_error"],
   ])("uses the endpoint format for an error before body decoding on %s", async (endpoint, type) => {
     const failure = new Error("synthetic settings failure");
-    diagnostics.expectError(expect.stringContaining(failure.stack));
+    diagnostics.expectError(expect.stringMatching(/^\[request_id=[\w.:-]+\] \[CHAT\] unhandled failure: Error/));
     io.getSettings.mockRejectedValueOnce(failure);
     const result = await (endpoint === "/v1/messages" ? messagesPost : responsesPost)(request(`cx/${firstModel}`, endpoint));
-    expect(diagnostics.error).toHaveBeenCalledExactlyOnceWith(`[${result.headers.get("x-request-id")}] ${failure.stack}`);
+    expect(diagnostics.error).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(`[request_id=${result.headers.get("x-request-id")}]`));
+    expect(diagnostics.error.mock.calls[0][0]).not.toContain(failure.message);
     expect(result.status).toBe(500);
     expect((await result.json()).error).toMatchObject({ type, code: "internal_server_error", request_id: result.headers.get("x-request-id") });
     expect(io.execute).not.toHaveBeenCalled();

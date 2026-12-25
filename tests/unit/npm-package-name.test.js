@@ -130,7 +130,7 @@ describe("no advertised command names the unclaimed package", () => {
 });
 
 describe("source never reintroduces the bare name", () => {
-  it("the updater builds bunx args from the constant", () => {
+  it("the updater requests the shared scoped package name", () => {
     const source = read("src/lib/appUpdater.js");
     expect(source).toMatch(/UPDATER_CONFIG\.npmPackageName/);
     expect(source).not.toMatch(BARE_INSTALL);

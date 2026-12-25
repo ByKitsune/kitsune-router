@@ -4,13 +4,17 @@ import { responsesToolIdentity } from "../concerns/responsesNamespaces.js";
  * Converts streaming chunks from Chat Completions to Responses API events
  */
 import { register } from "../index.js";
-import { FORMATS } from "../formats.js";
+import { FORMATS, isGoogleFormat } from "../formats.js";
+import { responsesAnnotations } from "../concerns/googleGrounding.js";
+import { googleTimestamp } from "../concerns/googleResponse.js";
 import { buildChunk } from "../concerns/chunk.js";
-import { getOpenAICacheWriteUsage, toOpenAIUsage } from "../concerns/usage.js";
+import { reportedUsageCost, toOpenAIUsage } from "../concerns/usage.js";
+import { isCount, toResponsesUsage } from "../concerns/responsesUsage.js";
+import { safeParseJSON } from "../concerns/json.js";
 import { fallbackToolCallId } from "../concerns/toolCall.js";
 import { reasoningDelta, extractReasoningText, extractResponsesReasoningText, captureResponsesReasoning } from "../concerns/reasoning.js";
-import { responsesSchemaError } from "../concerns/finishReason.js";
-import { captureResponsesText } from "../concerns/responsesText.js";
+import { CLAUDE_REFUSAL_ERROR, responsesIncompleteReason, responsesMessagePhase, responsesSchemaError } from "../concerns/finishReason.js";
+import { captureResponsesText, chatTextFields } from "../concerns/responsesText.js";
 import { ROLE, OPENAI_BLOCK, RESPONSES_ITEM, OPENAI_FINISH, MODEL_FALLBACK } from "../schema/index.js";
 import { isCompleteToolName } from "../../utils/toolCompressor.js";
 import { extractResponseError, responseErrorToClient } from "../concerns/responseError.js";
@@ -18,44 +22,6 @@ import { getResponseServiceTier } from "../../providers/serviceTiers.js";
 import { normalizeResponseIdentity } from "../../utils/streamHelpers.js";
 import { SSE_LIMITS } from "../../utils/sse.js";
 
-/**
- * Translate OpenAI chunk to Responses API events
- * @returns {Array} Array of events with { event, data } structure
- */
-function toResponsesUsage(usage, allowZero = false) {
-  if (!usage || typeof usage !== "object") return null;
-
-  const inputTokens = [usage.input_tokens, usage.prompt_tokens].find(Number.isInteger);
-  const outputTokens = [usage.output_tokens, usage.completion_tokens].find(Number.isInteger);
-  // Some upstreams attach zeroed placeholders to every chunk. Wait for real counts
-  // so response.completed cannot freeze the placeholder before the usage trailer.
-  if (inputTokens === undefined || outputTokens === undefined || (!allowZero && inputTokens + outputTokens <= 0)) {
-    return null;
-  }
-  const responseUsage = {
-    input_tokens: inputTokens,
-    output_tokens: outputTokens,
-    total_tokens: inputTokens + outputTokens
-  };
-  const cachedTokens = [usage.input_tokens_details?.cached_tokens, usage.prompt_tokens_details?.cached_tokens].find(Number.isInteger);
-  const reasoningTokens = [usage.output_tokens_details?.reasoning_tokens, usage.completion_tokens_details?.reasoning_tokens].find(Number.isInteger);
-  if (Number.isInteger(cachedTokens)) responseUsage.input_tokens_details = { cached_tokens: cachedTokens };
-  if (Number.isInteger(reasoningTokens)) responseUsage.output_tokens_details = { reasoning_tokens: reasoningTokens };
-  const writes = getOpenAICacheWriteUsage(usage);
-  if (writes) {
-    const details = responseUsage.input_tokens_details ||= {};
-    details.cache_write_tokens = writes.total;
-    if (writes.thirtyMinute !== undefined || writes.twelveHour !== undefined) {
-      details.cache_write_tokens_details = {
-        ...(writes.thirtyMinute === undefined ? {} : { ttl_30m_tokens: writes.thirtyMinute }),
-        ...(writes.twelveHour === undefined ? {} : { ttl_12h_tokens: writes.twelveHour }),
-      };
-    }
-    if (writes.invalid) responseUsage.cache_write_invalid = true;
-  }
-
-  return responseUsage;
-}
 
 export function openaiToOpenAIResponsesResponse(chunk, state = {}) {
   state.seq ??= 0;
@@ -75,12 +41,11 @@ export function openaiToOpenAIResponsesResponse(chunk, state = {}) {
 
   // Capture usage before the choices guard: OpenAI may send it in a trailer
   // whose choices array is empty.
-  const responseUsage = toResponsesUsage(chunk.usage, Array.isArray(chunk.choices) && chunk.choices.length === 0);
-  const latestUsage = toResponsesUsage(chunk.usage, true);
-  if (latestUsage) state.responsesUsage = latestUsage;
+  const responseUsage = toResponsesUsage(chunk.usage);
+  if (responseUsage) state.responsesUsage = responseUsage;
 
-  if (!chunk.choices?.length || state.completionPending) {
-    return state.completionPending && state.responsesUsage ? flushEvents(state) : [];
+  if (!chunk.choices?.length || (state.completionPending && !state.waitingForToolArgs)) {
+    return state.completionPending && responseUsage ? flushEvents(state) : [];
   }
 
   const events = [];
@@ -94,11 +59,24 @@ export function openaiToOpenAIResponsesResponse(chunk, state = {}) {
   const choice = chunk.choices[0];
   const idx = choice.index || 0;
   const delta = choice.delta || {};
+  if (isGoogleFormat(state.targetFormat) && delta.annotations?.length) state.geminiAnnotations = delta.annotations;
+
+  if (state.waitingForToolArgs) {
+    // Some compatible providers repeat finish_reason on every continuation.
+    // Wait for the trailer/flush instead of reparsing a growing input each time.
+    if (responsesIncompleteReason(choice.finish_reason)) state.responsesFinishReason = choice.finish_reason;
+    for (const tc of delta.tool_calls || []) emitToolCall(state, emit, tc);
+    startReadyTools(state, emit);
+    return events;
+  }
 
   // Emit initial events
   if (!state.started) {
     state.started = true;
-    state.responseId = chunk.id ? `resp_${chunk.id}` : state.responseId;
+    if (isGoogleFormat(state.targetFormat)) {
+      if (chunk.id) state.responseId = `resp_${chunk.id.replace(/^chatcmpl-/, "")}`;
+      if (chunk.created != null) state.created = chunk.created;
+    } else if (chunk.id) state.responseId = `resp_${chunk.id}`;
     
     emit("response.created", {
       type: "response.created",
@@ -131,51 +109,49 @@ export function openaiToOpenAIResponsesResponse(chunk, state = {}) {
     emitReasoningDelta(state, emit, reasoningText);
   }
 
-  // Handle text content
-  if (delta.content) {
-    let content = delta.content;
+  const phase = responsesMessagePhase(delta.phase);
+  if (phase) {
+    state.msgPhases ??= {};
+    if (state.msgPhases[idx] && state.msgPhases[idx] !== phase) closeMessage(state, emit, idx);
+    state.msgPhases[idx] = phase;
+  }
 
-    // Reasoning arrived via reasoning_content (not inline <think> tags) and now
-    // normal text begins → the reasoning section is over. Close it here on the
-    // state transition, so consumers get an explicit "reasoning ended" event
-    // before the first output_text.delta (#454) without translators having to
-    // inject literal tag markers into content.
-    if (state.reasoningId && !state.reasoningDone && !state.inThinking) {
-      closeReasoning(state, emit);
-    }
-
-    if (content.includes("<think>")) {
-      state.inThinking = true;
-      content = content.replace("<think>", "");
-      startReasoning(state, emit, idx);
-    }
-
-    if (content.includes("</think>")) {
-      const parts = content.split("</think>");
-      const thinkPart = parts[0];
-      const textPart = parts.slice(1).join("</think>");
-      if (thinkPart) emitReasoningDelta(state, emit, thinkPart);
-      closeReasoning(state, emit);
-      state.inThinking = false;
-      content = textPart;
-    }
-
-    if (state.inThinking && content) {
-      emitReasoningDelta(state, emit, content);
-    } else if (content) {
-      emitTextContent(state, emit, idx, content);
+  const { content, refusal } = chatTextFields(delta);
+  if (typeof content === "string" && content) {
+    // Literal inline tags may share one delta with a preamble and answer.
+    // Only the text between the tags belongs in the reasoning item.
+    let cursor = 0;
+    while (cursor < content.length) {
+      const tag = state.inThinking ? "</think>" : "<think>";
+      const end = content.indexOf(tag, cursor);
+      const text = content.slice(cursor, end < 0 ? undefined : end);
+      if (state.inThinking) {
+        emitReasoningDelta(state, emit, text);
+      } else if (text) {
+        closeReasoning(state, emit);
+        closeMessage(state, emit, `refusal_${idx}`);
+        emitTextContent(state, emit, idx, text);
+      }
+      if (end < 0) break;
+      if (state.inThinking) closeReasoning(state, emit);
+      else startReasoning(state, emit, idx);
+      state.inThinking = !state.inThinking;
+      cursor = end + tag.length;
     }
   }
-  if (typeof delta.refusal === "string" && delta.refusal) {
+  if (typeof refusal === "string" && refusal) {
     closeReasoning(state, emit);
-    emitTextContent(state, emit, `refusal_${idx}`, delta.refusal, true);
+    state.inThinking = false;
+    closeMessage(state, emit, idx);
+    emitTextContent(state, emit, `refusal_${idx}`, refusal, true);
   }
 
   // Handle tool_calls (empty array is truthy; require a real call)
   if (delta.tool_calls && delta.tool_calls.length) {
     closeReasoning(state, emit);
     state.inThinking = false;
-    closeMessage(state, emit, idx);
+    closeMessage(state, emit, idx, OPENAI_FINISH.TOOL_CALLS);
+    closeMessage(state, emit, `refusal_${idx}`);
     for (const tc of delta.tool_calls) emitToolCall(state, emit, tc);
     startReadyTools(state, emit);
   }
@@ -185,24 +161,31 @@ export function openaiToOpenAIResponsesResponse(chunk, state = {}) {
     state.responsesFinishReason = choice.finish_reason;
     state.responsesSchemaError = responsesSchemaError(choice.finish_reason);
     if (!state.responsesSchemaError) {
-      for (const i in state.msgItemAdded) closeMessage(state, emit, i);
+      for (const i in state.msgItemAdded) closeMessage(state, emit, i, choice.finish_reason);
       closeReasoning(state, emit);
       startReadyTools(state, emit, true);
       if (state.responseCalls) for (const tool of state.responseCalls.values()) closeToolCall(state, emit, tool);
     }
     // Every leg receives EOF, so pivots can wait for a separate usage trailer too.
-    if (responseUsage) sendCompleted(state, emit);
+    if (responseUsage?.total_tokens > 0 && !state.waitingForToolArgs) sendCompleted(state, emit);
     else state.completionPending = true;
   }
 
   return events;
 }
 
-// Helper functions
+function nextOutputIndex(state) {
+  const index = state.nextOutputIndex ?? 0;
+  if (index >= SSE_LIMITS.outputItems) throw new RangeError("Upstream Responses output exceeds limit");
+  state.nextOutputIndex = index + 1;
+  return index;
+}
+
 function startReasoning(state, emit, idx) {
   if (!state.reasoningId || state.reasoningDone) {
-    state.reasoningIndex = state.nextOutputIndex ?? 0;
-    state.nextOutputIndex = state.reasoningIndex + 1;
+    closeMessage(state, emit, idx);
+    closeMessage(state, emit, `refusal_${idx}`);
+    state.reasoningIndex = nextOutputIndex(state);
     state.reasoningId = `rs_${state.responseId}_${state.reasoningIndex}`;
     state.reasoningDone = false;
     state.reasoningBuf = [];
@@ -279,8 +262,7 @@ function closeReasoning(state, emit) {
 function emitTextContent(state, emit, idx, content, refusal = false) {
   state.msgOutputIndexes ??= {};
   if (!state.msgItemAdded[idx] || state.msgItemDone[idx]) {
-    state.msgOutputIndexes[idx] = state.nextOutputIndex ?? 0;
-    state.nextOutputIndex = state.msgOutputIndexes[idx] + 1;
+    state.msgOutputIndexes[idx] = nextOutputIndex(state);
     state.msgItemAdded[idx] = true;
     state.msgItemDone[idx] = false;
     state.msgContentAdded[idx] = false;
@@ -292,7 +274,8 @@ function emitTextContent(state, emit, idx, content, refusal = false) {
     emit("response.output_item.added", {
       type: "response.output_item.added",
       output_index: state.msgOutputIndexes[idx],
-      item: { id: msgId, type: RESPONSES_ITEM.MESSAGE, status: "in_progress", content: [], role: ROLE.ASSISTANT }
+      item: { id: msgId, type: RESPONSES_ITEM.MESSAGE, status: "in_progress", content: [], role: ROLE.ASSISTANT,
+        ...(state.msgPhases?.[idx] ? { phase: state.msgPhases[idx] } : {}) }
     });
   }
 
@@ -321,7 +304,7 @@ function emitTextContent(state, emit, idx, content, refusal = false) {
   (state.msgTextBuf[idx] ??= []).push(content);
 }
 
-function closeMessage(state, emit, idx) {
+function closeMessage(state, emit, idx, finishReason) {
   if (state.msgItemAdded[idx] && !state.msgItemDone[idx]) {
     state.msgItemDone[idx] = true;
     const fullText = Array.isArray(state.msgTextBuf[idx]) ? state.msgTextBuf[idx].join("") : state.msgTextBuf[idx] || "";
@@ -331,8 +314,18 @@ function closeMessage(state, emit, idx) {
 
     const refusal = state.msgRefusal?.[idx];
     const event = refusal ? "response.refusal.done" : "response.output_text.done";
+    const annotations = responsesAnnotations(state.geminiAnnotations, state.geminiTextOffset ?? 0, fullText.length);
+    if (!refusal && isGoogleFormat(state.targetFormat)) {
+      state.geminiTextOffset = (state.geminiTextOffset || 0) + fullText.length;
+      for (const [index, annotation] of annotations.entries()) {
+        emit("response.output_text.annotation.added", {
+          type: "response.output_text.annotation.added", item_id: msgId, output_index: outputIndex, content_index: 0,
+          annotation_index: index, annotation,
+        });
+      }
+    }
     const part = refusal ? { type: RESPONSES_ITEM.REFUSAL, refusal: fullText }
-      : { type: RESPONSES_ITEM.OUTPUT_TEXT, annotations: [], logprobs: [], text: fullText };
+      : { type: RESPONSES_ITEM.OUTPUT_TEXT, annotations, logprobs: [], text: fullText };
     emit(event, {
       type: event, item_id: msgId, output_index: outputIndex, content_index: 0,
       ...(refusal ? { refusal: fullText } : { text: fullText, logprobs: [] })
@@ -340,8 +333,11 @@ function closeMessage(state, emit, idx) {
     emit("response.content_part.done", {
       type: "response.content_part.done", item_id: msgId, output_index: outputIndex, content_index: 0, part
     });
+    const phase = !refusal && responsesMessagePhase(state.msgPhases?.[idx], finishReason);
+    if (state.msgPhases) delete state.msgPhases[idx];
     const item = {
-      id: msgId, type: RESPONSES_ITEM.MESSAGE, status: "completed", content: [part], role: ROLE.ASSISTANT
+      id: msgId, type: RESPONSES_ITEM.MESSAGE, status: "completed", content: [part], role: ROLE.ASSISTANT,
+      ...(phase ? { phase } : {}),
     };
 
     emit("response.output_item.done", {
@@ -352,15 +348,6 @@ function closeMessage(state, emit, idx) {
 
     recordCompletedOutputItem(state, outputIndex, item);
   }
-}
-
-function extractCustomToolInput(argumentsText) {
-  if (typeof argumentsText !== "string") return "";
-  try {
-    const parsed = JSON.parse(argumentsText);
-    if (parsed && typeof parsed === "object" && typeof parsed.input === "string") return parsed.input;
-  } catch { /* incomplete or raw freeform input */ }
-  return argumentsText;
 }
 
 function emitArguments(emit, tool, delta) {
@@ -379,9 +366,17 @@ function startReadyTools(state, emit, finishing = false) {
   while (state.nextResponseStart < pending.length) {
     const tool = pending[state.nextResponseStart];
     if (!finishing && (!tool.id || !tool.ready)) break;
+    if (finishing && !state.waitingForToolArgs && !responsesIncompleteReason(state.responsesFinishReason) &&
+        (!tool.id || !isCompleteToolName(state, tool.name, true))) {
+      // A premature finish must not publish an ambiguous prefix or retire a
+      // nameless opener. A later name fragment can still resolve the call.
+      state.waitingForToolArgs = true;
+      break;
+    }
     state.nextResponseStart++;
     if (!tool.id || !tool.name) continue;
     tool.started = true;
+    tool.outputIndex = nextOutputIndex(state);
     tool.name = state.toolNameMap?.get(tool.name) || tool.name;
     tool.custom = state.customToolNames?.has(tool.name);
     const { custom, id, outputIndex } = tool;
@@ -406,13 +401,12 @@ function emitToolCall(state, emit, tc) {
   let tool = calls.get(idx);
   if (!tool) {
     if (calls.size >= SSE_LIMITS.outputItems) throw new RangeError("Upstream tool count exceeds limit");
-    const outputIndex = state.nextOutputIndex ?? 0;
-    state.nextOutputIndex = outputIndex + 1;
-    tool = { outputIndex, name: "", args: [], started: false };
+    tool = { name: "", args: [], started: false };
     calls.set(idx, tool);
     (state.pendingResponseStarts ??= []).push(tool);
     state.nextResponseStart ??= 0;
   }
+  if (!tool.args) return; // Never emit a delta after a completed sibling call.
   const args = tc.function?.arguments;
   if (args) {
     tool.args.push(args);
@@ -425,12 +419,22 @@ function emitToolCall(state, emit, tc) {
   }
 }
 
-function closeToolCall(state, emit, tool) {
-  if (!tool.started) return;
+function closeToolCall(state, emit, tool, final = false) {
+  if (!tool.started || !tool.args) return;
   const { custom, id, outputIndex } = tool;
-  const args = tool.args.length ? tool.args.join("") : "{}";
+  const args = tool.args.length ? tool.args.join("") : "";
+  const incomplete = responsesIncompleteReason(state.responsesFinishReason);
+  // A finish on a partial JSON object is not a tool boundary. This also
+  // covers a custom declaration lowered to Chat's JSON input envelope.
+  const checkBoundary = !final && !incomplete && (!state.targetFormat || state.targetFormat === FORMATS.OPENAI);
+  const parsed = custom || checkBoundary ? safeParseJSON(args, undefined) : undefined;
+  if (checkBoundary && parsed === undefined) {
+    state.waitingForToolArgs = true;
+    return;
+  }
   tool.args = null;
-  const input = custom ? extractCustomToolInput(args) : null;
+  const input = typeof parsed?.input === "string" ? parsed.input : args;
+  const argumentsText = args || (incomplete ? "" : "{}");
   const itemId = `${custom ? "ctc" : "fc"}_${id}`;
   if (custom) {
     emit("response.custom_tool_call_input.delta", {
@@ -441,23 +445,17 @@ function closeToolCall(state, emit, tool) {
     });
   } else {
     emit("response.function_call_arguments.done", {
-      type: "response.function_call_arguments.done", item_id: itemId, output_index: outputIndex, arguments: args
+      type: "response.function_call_arguments.done", item_id: itemId, output_index: outputIndex, arguments: argumentsText
     });
   }
   const item = {
     id: itemId, type: custom ? RESPONSES_ITEM.CUSTOM_TOOL_CALL : RESPONSES_ITEM.FUNCTION_CALL,
-    status: incompleteReason(state) ? "incomplete" : "completed",
-    ...(custom ? { input } : { arguments: args }),
+    status: incomplete ? "incomplete" : "completed",
+    ...(custom ? { input } : { arguments: argumentsText }),
     call_id: id, ...responsesToolIdentity(state.toolNameMap, tool.name)
   };
   emit("response.output_item.done", { type: "response.output_item.done", output_index: outputIndex, item });
   recordCompletedOutputItem(state, outputIndex, item);
-}
-
-function incompleteReason(state) {
-  if (state.responsesFinishReason === OPENAI_FINISH.LENGTH) return "max_output_tokens";
-  if (state.responsesFinishReason === OPENAI_FINISH.CONTENT_FILTER) return OPENAI_FINISH.CONTENT_FILTER;
-  return null;
 }
 
 // response.completed carries the finished Response object, so response.output has
@@ -487,7 +485,7 @@ function collectCompletedOutputItems(state) {
 function sendCompleted(state, emit) {
   if (!state.completedSent) {
     state.completedSent = true;
-    const incomplete = incompleteReason(state);
+    const incomplete = responsesIncompleteReason(state.responsesFinishReason);
     const error = state.responsesSchemaError ?? null;
     const event = error ? "response.failed" : incomplete ? "response.incomplete" : "response.completed";
     emit(event, {
@@ -499,7 +497,7 @@ function sendCompleted(state, emit) {
         status: error ? "failed" : incomplete ? "incomplete" : "completed",
         ...(incomplete ? { incomplete_details: { reason: incomplete } } : {}),
         background: false,
-        error,
+        error: incomplete === OPENAI_FINISH.CONTENT_FILTER ? state[CLAUDE_REFUSAL_ERROR] ?? null : error,
         output: error ? [] : collectCompletedOutputItems(state),
         ...(state.serviceTier ? { service_tier: state.serviceTier } : {}),
         ...(state.responsesUsage ? { usage: state.responsesUsage } : {})
@@ -518,8 +516,11 @@ function flushEvents(state) {
     events.push({ event: eventType, data });
   };
 
+  if (state.waitingForToolArgs) {
+    startReadyTools(state, emit, true);
+    for (const tool of state.responseCalls.values()) closeToolCall(state, emit, tool, true);
+  }
   sendCompleted(state, emit);
-  
   return events;
 }
 
@@ -640,8 +641,8 @@ export function openaiResponsesToOpenAIResponse(chunk, state) {
   if (!chunk || state.finishReasonSent) return null;
 
   // Handle different event types from Responses API
-  const eventType = chunk.type || chunk.event;
   const data = chunk.data || chunk;
+  const eventType = data.type || chunk.event;
   state.serviceTier = getResponseServiceTier(data) ?? state.serviceTier;
 
   // Initialize state
@@ -653,6 +654,11 @@ export function openaiResponsesToOpenAIResponse(chunk, state) {
   }
 
   const terminalEvent = ["response.completed", "response.done", "response.incomplete"].includes(eventType);
+  if (isGoogleFormat(state.sourceFormat) && (eventType === "response.created" || terminalEvent)) {
+    const response = data.response;
+    if (typeof response?.id === "string" && response.id) state.googleResponseId ||= response.id;
+    if (!response?.id || response.id === state.googleResponseId) state.googleCreateTime ??= googleTimestamp(response?.created_at);
+  }
   const reasoning = terminalEvent ? "" : captureResponsesReasoning(chunk, state);
   const reasoningChunk = reasoning ? buildChunk(
     { id: state.chatId, created: state.created, model: state.model || MODEL_FALLBACK },
@@ -750,25 +756,23 @@ export function openaiResponsesToOpenAIResponse(chunk, state) {
  * provider that only speaks the Responses transport (e.g. OpenCode zen muse)
  * and the upstream answered non-streaming.
  */
-export function openaiResponsesObjectToCompletion(body) {
+export function openaiResponsesObjectToCompletion(body, clientFormat = FORMATS.OPENAI) {
   if (!body || typeof body !== "object" || body.object !== "response") return body;
   const output = Array.isArray(body.output) ? body.output : [];
 
-  let content = "";
-  let reasoning = "";
-  const toolCalls = [];
-  let refusal = "";
+  const content = [], reasoning = [], toolCalls = [], refusal = [];
 
   for (const item of output) {
     if (item?.type === RESPONSES_ITEM.MESSAGE && Array.isArray(item.content)) {
       for (const part of item.content) {
         if (part?.type === RESPONSES_ITEM.OUTPUT_TEXT && typeof part.text === "string") {
-          content += part.text;
+          content.push(part.text);
         }
-        if (part?.type === RESPONSES_ITEM.REFUSAL && typeof part.refusal === "string") refusal += part.refusal;
+        if (part?.type === RESPONSES_ITEM.REFUSAL && typeof part.refusal === "string") refusal.push(part.refusal);
       }
     } else if (item?.type === RESPONSES_ITEM.REASONING) {
-      reasoning += extractResponsesReasoningText(item);
+      const text = extractResponsesReasoningText(item);
+      if (text) reasoning.push(text);
     } else if (item?.type === RESPONSES_ITEM.FUNCTION_CALL || item?.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL) {
       toolCalls.push({
         id: item.call_id || item.id || fallbackToolCallId(toolCalls.length),
@@ -783,9 +787,9 @@ export function openaiResponsesObjectToCompletion(body) {
     }
   }
 
-  const message = { role: ROLE.ASSISTANT, content };
-  if (reasoning) message.reasoning_content = reasoning;
-  if (refusal) message.refusal = refusal;
+  const message = { role: ROLE.ASSISTANT, content: content.join("") };
+  if (reasoning.length) message.reasoning_content = reasoning.join("");
+  if (refusal.length) message.refusal = refusal.join("");
   if (toolCalls.length > 0) message.tool_calls = toolCalls;
 
   const usageIn = body.usage?.input_tokens;
@@ -793,7 +797,7 @@ export function openaiResponsesObjectToCompletion(body) {
   const completion = {
     id: body.id || `chatcmpl-${Date.now()}`,
     object: "chat.completion",
-    created: Math.floor(Date.now() / 1000),
+    created: body.created_at ?? Math.floor(Date.now() / 1000),
     model: body.model,
     ...(getResponseServiceTier(body) ? { service_tier: body.service_tier } : {}),
     choices: [{
@@ -802,16 +806,26 @@ export function openaiResponsesObjectToCompletion(body) {
       finish_reason: responsesFinishReason(body, toolCalls.length > 0),
     }],
   };
-  if (usageIn != null || usageOut != null) {
+  if (usageIn != null || usageOut != null || body.usage?.total_tokens != null) {
+    const raw = body.usage;
+    const cost = reportedUsageCost(raw);
     completion.usage = {
-      prompt_tokens: usageIn || 0,
-      completion_tokens: usageOut || 0,
-      total_tokens: body.usage?.total_tokens ?? (usageIn || 0) + (usageOut || 0),
-      ...(body.usage?.input_tokens_details ? { prompt_tokens_details: body.usage.input_tokens_details } : {}),
-      ...(body.usage?.output_tokens_details ? { completion_tokens_details: body.usage.output_tokens_details } : {}),
+      ...(usageIn != null ? { prompt_tokens: usageIn } : {}),
+      ...(usageOut != null ? { completion_tokens: usageOut } : {}),
+      ...(raw.total_tokens != null ? { total_tokens: raw.total_tokens } :
+        isCount(usageIn) && isCount(usageOut) ? { total_tokens: usageIn + usageOut } : {}),
+      ...(raw.input_tokens_details ? { prompt_tokens_details: raw.input_tokens_details } : {}),
+      ...(raw.output_tokens_details ? { completion_tokens_details: raw.output_tokens_details } : {}),
+      ...(cost !== undefined ? { cost } : {}),
+      ...(raw.estimated === true ? { estimated: true } : {}),
+      ...(raw.usage_invalid === true ? { usage_invalid: true } : {}),
+      ...(raw.cache_write_invalid === true ? { cache_write_invalid: true } : {}),
     };
   }
-  normalizeResponseIdentity(completion);
+  if (isGoogleFormat(clientFormat)) {
+    completion.created = body.created_at;
+    if (typeof body.id !== "string" || !body.id) delete completion.id;
+  } else normalizeResponseIdentity(completion);
   return completion;
 }
 

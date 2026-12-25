@@ -3,6 +3,10 @@ import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { readScopeRevision } from "../helpers/scopedCache.js";
 import { REQUEST_DETAIL_QUERY_LIMITS } from "open-sse/config/logging.js";
 import { reportedUsageCost } from "open-sse/translator/concerns/usage.js";
+import { requestLogContext } from "open-sse/utils/requestLogContext.js";
+import { isSensitiveLogKey } from "open-sse/utils/logSanitizer.js";
+import { redactClientDiagnostic } from "open-sse/utils/clientErrors.js";
+import { REQUEST_DETAIL_TOKEN_FIELDS, validDetailCount } from "@/shared/constants/requestDetailTokens.js";
 
 const DEFAULT_MAX_RECORDS = 200;
 const DEFAULT_BATCH_SIZE = 20;
@@ -101,40 +105,95 @@ function queueFor(db) {
 
 function sanitizeHeaders(headers) {
   if (!headers || typeof headers !== "object") return {};
-  const sensitive = /authorization|api.?key|cookie|token|credential|secret|relay[-_]?grant|provider[-_]?seed|password|passwd/i;
-  return Object.fromEntries(Object.entries(headers).filter(([key]) => !sensitive.test(key)));
+  return Object.fromEntries(Object.entries(headers).filter(([key]) => !isSensitiveLogKey(key)));
 }
 
-function metadataMap(value) {
+const detailCounters = [
+  ...Object.values(REQUEST_DETAIL_TOKEN_FIELDS).flat(), "cache_creation_5m_tokens",
+  "cache_creation_1h_tokens", "cache_write_tokens", "cache_write_30m_tokens", "cache_write_12h_tokens",
+  "prompt_cache_hit_tokens", "prompt_cache_miss_tokens",
+];
+
+function tokenMetadata(value) {
   const out = {};
-  for (const [key, item] of Object.entries(value || {}).slice(0, 80)) {
-    if (key.length <= 80 && /token|estimated|invalid|tier|ttft|total|duration|ms|enabled|saved|ratio/i.test(key)
-      && (typeof item === "boolean" || Number.isFinite(item) || item === null || (typeof item === "string" && item.length <= 80 && /tier/i.test(key)))) {
-      out[key] = item;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return out;
+  for (const field of detailCounters) {
+    const count = value[field];
+    if (count === undefined) continue;
+    if (count === null || validDetailCount(count)) out[field] = count === null ? null : Number(count);
+    else {
+      // Keep the field present so a malformed primary value cannot promote
+      // a stale secondary alias. Never store untrusted strings as counters.
+      out[field] = null;
+      out.usage_invalid = true;
     }
+  }
+  for (const field of ["estimated", "usage_invalid", "cache_write_invalid", "token_counts_missing", "token_counts_partial"]) {
+    if (value[field] === true) out[field] = true;
+  }
+  for (const field of ["requestedServiceTier", "actualServiceTier", "serviceTierCostStatus"]) {
+    const tier = value[field];
+    if (tier === null || (typeof tier === "string" && /^[a-z_0-9-]{1,40}$/i.test(tier) && redactClientDiagnostic(tier) === tier)) {
+      out[field] = tier;
+    }
+  }
+  const cost = reportedUsageCost(value);
+  if (cost !== undefined) out.cost = cost;
+  return out;
+}
+
+function measurements(value, keys) {
+  const out = {};
+  if (value) for (const key of keys) {
+    if (value[key] === null || Number.isFinite(value[key])) out[key] = value[key];
   }
   return out;
 }
 
-function projectDetail(detail) {
-  const text = value => typeof value === "string" ? value.slice(0, 200) : null;
-  const timestamp = text(detail.timestamp) || new Date().toISOString();
+const REQUEST_ID = /^[A-Za-z0-9._:-]{1,128}$/;
+
+function routeMetadata(context) {
+  if (typeof context?.requestId !== "string" || !REQUEST_ID.test(context.requestId) ||
+    redactClientDiagnostic(context.requestId) !== context.requestId) return undefined;
+  const result = { requestId: context.requestId };
+  if (Number.isSafeInteger(context.attempt) && context.attempt > 0) result.attempt = context.attempt;
+  if (Array.isArray(context.comboPath) && context.comboPath.length) {
+    result.comboPath = context.comboPath.slice(0, 24).map(name =>
+      typeof name === "string" && name.length <= 128 && redactClientDiagnostic(name) === name ? name : "[redacted]");
+  }
+  return result;
+}
+
+function projectDetail(detail, context = requestLogContext.getStore(), historical = false) {
+  const text = value => typeof value === "string" ? redactClientDiagnostic(value.slice(0, 200)) : null;
+  const timestamp = text(detail.timestamp) || (historical ? null : new Date().toISOString());
   const redact = value => value == null ? {} : { redacted: true };
-  const cost = reportedUsageCost(detail.tokens);
-  const tokens = metadataMap(detail.tokens);
-  if (cost !== undefined) tokens.cost = cost;
+  const tokens = tokenMetadata(detail.tokens);
+  const latency = measurements(detail.latency, ["ttft", "total", "requestPrepareMs", "upstreamHeadersMs"]);
+  if (!historical && context?.latency) Object.assign(latency, context.latency);
   return {
-    id: text(detail.id) || `${timestamp}-${Math.random().toString(36).slice(2, 10)}`,
+    id: text(detail.id) || (historical ? null : `${timestamp}-${Math.random().toString(36).slice(2, 10)}`),
+    ...routeMetadata(context),
+    ...(Number.isInteger(detail.httpStatus) && detail.httpStatus >= 100 && detail.httpStatus <= 599 && { httpStatus: detail.httpStatus }),
+    ...(typeof detail.upstreamRequestId === "string" && REQUEST_ID.test(detail.upstreamRequestId)
+      && text(detail.upstreamRequestId) === detail.upstreamRequestId && { upstreamRequestId: detail.upstreamRequestId }),
     timestamp, provider: text(detail.provider), model: text(detail.model), connectionId: text(detail.connectionId), status: text(detail.status),
-    latency: metadataMap(detail.latency), tokens,
+    latency, tokens,
     request: redact(detail.request), providerRequest: redact(detail.providerRequest), providerResponse: redact(detail.providerResponse), response: redact(detail.response),
     ...(detail.pxpipe ? { pxpipe: {
-      ...metadataMap(detail.pxpipe),
+      ...measurements(detail.pxpipe, ["tokensBeforeEst", "tokensAfterEst", "savedPct", "durationMs", "ratio"]),
       ...(typeof detail.pxpipe.applied === "boolean" ? { applied: detail.pxpipe.applied } : {}),
       ...(Number.isFinite(detail.pxpipe.imageCount) ? { imageCount: detail.pxpipe.imageCount } : {}),
       ...(typeof detail.pxpipe.reason === "string" && /^[a-z_]{1,60}$/.test(detail.pxpipe.reason) ? { reason: detail.pxpipe.reason } : {}),
     } } : {}),
   };
+}
+
+// Imports may predate metadata-only storage. Do not copy extra fields or
+// synthesize an identity/timestamp for an incomplete historical record.
+export function publicRequestDetail(detail) {
+  if (!detail || typeof detail !== "object" || Array.isArray(detail)) return {};
+  return projectDetail(detail, detail, true);
 }
 
 export const __test__ = { sanitizeHeaders, projectDetail };
@@ -246,6 +305,9 @@ export function normalizeRequestDetailFilter(filter = {}) {
   const pageSize = integer(filter.pageSize, REQUEST_DETAIL_QUERY_LIMITS.defaultPageSize, "PageSize", REQUEST_DETAIL_QUERY_LIMITS.maxPageSize);
   if (!Number.isSafeInteger((page - 1) * pageSize)) throw invalidDetailFilter("Page offset exceeds the supported range");
   const normalized = { ...filter, page, pageSize };
+  if (filter.requestId != null && (typeof filter.requestId !== "string" || !REQUEST_ID.test(filter.requestId))) {
+    throw invalidDetailFilter("Invalid request ID");
+  }
   normalized.nonZero = filter.nonZero === true || filter.nonZero === "1" || filter.nonZero === "true";
   for (const name of ["startDate", "endDate"]) {
     if (!filter[name]) continue;
@@ -259,6 +321,19 @@ export function normalizeRequestDetailFilter(filter = {}) {
   return normalized;
 }
 
+// The field names below are constants, not query parameters. Use json_type
+// for precedence: SQL coalesce would let a stale alias override explicit null.
+const selectedCounters = Object.values(REQUEST_DETAIL_TOKEN_FIELDS).map(fields =>
+  `CASE ${fields.map(field => `WHEN json_type(data, '$.tokens.${field}') IS NOT NULL THEN '${field}'`).join(" ")} END`);
+const nonZeroCounter = `CASE WHEN json_valid(data) THEN EXISTS (
+  SELECT 1 FROM json_each(data, '$.tokens') AS counter
+  WHERE counter.key IN (${selectedCounters.join(", ")})
+    AND (counter.type IN ('integer', 'real') OR
+      (counter.type = 'text' AND trim(counter.value) NOT GLOB '*[^0-9]*'))
+    AND CAST(counter.value AS NUMERIC) BETWEEN 1 AND 9007199254740991
+    AND CAST(counter.value AS NUMERIC) = CAST(counter.value AS INTEGER)
+) ELSE 0 END`;
+
 export async function getRequestDetails(filter = {}) {
   filter = normalizeRequestDetailFilter(filter);
   const db = await getAdapter();
@@ -269,37 +344,47 @@ export async function getRequestDetails(filter = {}) {
   if (filter.model) { conds.push("model = ?"); params.push(filter.model); }
   if (filter.connectionId) { conds.push("connectionId = ?"); params.push(filter.connectionId); }
   if (filter.status) { conds.push("status = ?"); params.push(filter.status); }
+  if (filter.requestId) {
+    conds.push("CASE WHEN json_valid(data) THEN json_extract(data, '$.requestId') END = ?");
+    params.push(filter.requestId);
+  }
   if (filter.startDate) { conds.push("timestamp >= ?"); params.push(filter.startDate); }
   if (filter.endDate) { conds.push("timestamp <= ?"); params.push(filter.endDate); }
-  if (filter.nonZero) {
-    // Server-side "only non-zero" filter over the same token fields the
-    // details tab displays (requestDetailUsage TOKEN_FIELDS aliases).
-    // CAST guards numeric strings stored by older writers. Pagination is
-    // server-side, so this must live in SQL, not as a client filter.
-    const fields = ["prompt_tokens", "input_tokens", "promptTokenCount", "cached_tokens",
-      "cache_read_input_tokens", "cachedContentTokenCount", "cache_creation_input_tokens",
-      "completion_tokens", "output_tokens", "candidatesTokenCount"];
-    conds.push(`(${fields.map((field) => `CAST(json_extract(data, '$.tokens.${field}') AS INTEGER) > 0`).join(" OR ")})`);
-  }
-
-  const where = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
-  const cntRow = db.get(`SELECT COUNT(*) as c FROM requestDetails ${where}`, params);
-  const totalItems = cntRow ? cntRow.c : 0;
+  const scope = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
+  // Count the selected scope and its metered subset in one pass. Avoid
+  // parsing any JSON for an ordinary unfiltered count.
+  const count = filter.nonZero ? `COUNT(*) FILTER (WHERE ${nonZeroCounter}) AS c, COUNT(*) AS beforeTokens` : "COUNT(*) AS c";
+  const cntRow = db.get(`SELECT ${count} FROM requestDetails ${scope}`, params);
+  const totalItems = cntRow.c;
+  const where = filter.nonZero ? `${scope} ${scope ? "AND" : "WHERE"} ${nonZeroCounter}` : scope;
 
   const { page, pageSize } = filter;
   const totalPages = Math.ceil(totalItems / pageSize);
   const offset = (page - 1) * pageSize;
 
   const rows = db.all(
-    `SELECT data FROM requestDetails ${where} ORDER BY timestamp DESC LIMIT ? OFFSET ?`,
+    `SELECT data FROM requestDetails ${where} ORDER BY timestamp DESC, rowid DESC LIMIT ? OFFSET ?`,
     [...params, pageSize, offset]
   );
   const details = rows.map((r) => parseJson(r.data, {}));
 
   return {
     details,
-    pagination: { page, pageSize, totalItems, totalPages, hasNext: page < totalPages, hasPrev: page > 1 },
+    pagination: { page, pageSize, totalItems, totalPages, hasNext: page < totalPages, hasPrev: page > 1,
+      ...(filter.nonZero && { beforeTokens: cntRow.beforeTokens }) },
   };
+}
+
+// Suggestions are a bounded projection of recorded IDs, not the live model
+// catalog. An unavailable/retired model must remain findable in history.
+export async function getRecordedModels(provider = "", contains = "") {
+  const db = await getAdapter();
+  const params = [];
+  let where = "typeof(model) = 'text' AND length(model) BETWEEN 1 AND 200";
+  if (provider) { where += " AND provider = ?"; params.push(provider); }
+  if (contains) { where += " AND instr(model, ?) > 0"; params.push(contains); }
+  const rows = db.all(`SELECT DISTINCT model FROM requestDetails WHERE ${where} ORDER BY model LIMIT 200`, params);
+  return rows.flatMap(({ model }) => model.trim() && redactClientDiagnostic(model) === model ? [model] : []);
 }
 
 export async function getDistinctProviders() {

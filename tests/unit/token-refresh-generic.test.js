@@ -12,7 +12,7 @@ import { isDeepStrictEqual } from "node:util";
 const originalFetch = global.fetch;
 
 const diagnosticExpectations = {
-  "returns null on non-ok response": [
+  "reports an explicit rejected refresh proof without exposing credentials": [
     ["error", "TOKEN_REFRESH", "Failed to refresh token for iflow", { status: 400, error: "invalid_grant" }],
   ],
   "returns null when refreshToken missing": [
@@ -49,13 +49,8 @@ afterEach(() => {
 });
 
 
-function mockFetchOnce(payload, { ok = true, status = 200 } = {}) {
-  const fn = vi.fn().mockResolvedValue({
-    ok,
-    status,
-    json: () => Promise.resolve(payload),
-    text: () => Promise.resolve(JSON.stringify(payload)),
-  });
+function mockFetchOnce(payload, { status = 200 } = {}) {
+  const fn = vi.fn(async () => Response.json(payload, { status }));
   global.fetch = fn;
   return fn;
 }
@@ -117,11 +112,11 @@ describe("refreshAccessToken — config-driven profiles", () => {
     expect(parsed).not.toHaveProperty("client_secret");
   });
 
-  it("returns null on non-ok response", async () => {
-    mockFetchOnce({ error: "invalid_grant" }, { ok: false, status: 400 });
+  it("reports an explicit rejected refresh proof without exposing credentials", async () => {
+    mockFetchOnce({ error: "invalid_grant" }, { status: 400 });
     const { refreshAccessToken } = await import("open-sse/services/tokenRefresh/providers.js");
     const out = await refreshAccessToken("iflow", "dead", {}, console);
-    expect(out).toBeNull();
+    expect(out).toEqual({ error: "unrecoverable_refresh_error", code: "invalid_grant", providerAccessFailure: "credential_reauthentication" });
   });
 
   it("returns null when refreshToken missing", async () => {

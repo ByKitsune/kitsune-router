@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef } from "react";
-import { supportsQuotaCaps, validQuotaCaps } from "@/shared/utils/quotaCaps.js";
+import { isConnectionPaused, supportsQuotaCaps, validQuotaCaps } from "@/shared/utils/quotaCaps.js";
 import PropTypes from "prop-types";
 import Modal from "@/shared/components/Modal";
 import Input from "@/shared/components/Input";
@@ -11,6 +11,18 @@ import { isOpenAICompatibleProvider, isAnthropicCompatibleProvider, AI_PROVIDERS
 import Select from "@/shared/components/Select";
 import { withConnectionBaseUrl } from "@/shared/utils/connectionBaseUrl";
 import { buildConnectionValidationPayload } from "@/shared/utils/connectionValidation";
+
+function localMinute(date) {
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+}
+
+function pauseEdit(value) {
+  if (!value) return { pause: "", pausedUntil: null };
+  const date = new Date(value);
+  // Do not silently move a non-existent local time across a DST gap.
+  const valid = date.getTime() > Date.now() && localMinute(date) === value;
+  return { pause: value, pausedUntil: valid ? date.toISOString() : undefined };
+}
 
 export default function EditConnectionModal({ isOpen, connection, proxyPools, onSave, onClose }) {
   const [formData, setFormData] = useState({
@@ -34,6 +46,7 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
   const validationRequest = useRef(null);
   const testRequest = useRef(null);
   const [saving, setSaving] = useState(false);
+  const [saveFailed, setSaveFailed] = useState(false);
 
   useEffect(() => {
     if (!isOpen || !connection) return undefined;
@@ -45,8 +58,11 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
           priority: connection.priority || 1,
           session: connection.quotaCaps?.session ?? "",
           weekly: connection.quotaCaps?.weekly ?? "",
+          pause: isConnectionPaused(connection) ? localMinute(new Date(connection.pausedUntil)) : "",
+          pauseEdited: false,
           apiKey: "",
         });
+        setSaveFailed(false);
       }
       // Load Azure-specific data if present
       if (connection.provider === "azure") {
@@ -192,15 +208,21 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
   }
   const quotaCaps = Object.keys(caps).length ? caps : null;
   const invalidCaps = showCaps && !validQuotaCaps(quotaCaps);
+  const invalidPause = formData.pauseEdited && formData.pausedUntil === undefined;
 
   const handleSubmit = async () => {
-    if (!connection || saving || validating || invalidCaps) return;
+    if (!connection || saving || validating || invalidCaps || invalidPause) return;
+    setSaveFailed(false);
     setSaving(true);
     try {
       const updates = {
         name: formData.name,
         priority: formData.priority,
       };
+      if (formData.pauseEdited) {
+        updates.pausedUntil = formData.pausedUntil;
+        updates.expectedPausedUntil = connection.pausedUntil ?? null;
+      }
       if (showCaps && ["session", "weekly"].some(window => quotaCaps?.[window] !== connection.quotaCaps?.[window])) {
         updates.quotaCaps = quotaCaps;
       }
@@ -223,7 +245,9 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
           updates.lastErrorAt = null;
         }
       }
-      await onSave(updates);
+      if (await onSave(updates) === false) setSaveFailed(true);
+    } catch {
+      setSaveFailed(true);
     } finally {
       setSaving(false);
     }
@@ -253,6 +277,15 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
           type="number"
           value={formData.priority}
           onChange={(e) => setFormData({ ...formData, priority: Number.parseInt(e.target.value, 10) || 1 })}
+        />
+        <Input
+          label="Pause routing until"
+          type="datetime-local"
+          disabled={saving}
+          value={formData.pause ?? ""}
+          onChange={event => setFormData({ ...formData, ...pauseEdit(event.target.value), pauseEdited: true })}
+          error={invalidPause ? "Choose a valid future time in your local time zone." : undefined}
+          hint="Local time. Clear to resume routing. Disabled accounts and quota limits still apply."
         />
         {showCaps && (
           <fieldset className="min-w-0 space-y-2 rounded-xl border border-border p-3">
@@ -371,9 +404,10 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
         )}
 
         <div className="flex gap-2">
-          <Button onClick={handleSubmit} fullWidth disabled={saving || validating || invalidCaps}>{saving ? "Saving..." : "Save"}</Button>
+          <Button onClick={handleSubmit} fullWidth disabled={saving || validating || invalidCaps || invalidPause}>{saving ? "Saving..." : "Save"}</Button>
           <Button onClick={handleClose} variant="ghost" fullWidth>Cancel</Button>
         </div>
+        {saveFailed && <p role="alert" className="text-sm text-red-500">Connection not saved. Reload and check for other changes.</p>}
       </div>
     </Modal>
   );
@@ -387,6 +421,7 @@ EditConnectionModal.propTypes = {
     email: PropTypes.string,
     priority: PropTypes.number,
     quotaCaps: PropTypes.shape({ session: PropTypes.number, weekly: PropTypes.number }),
+    pausedUntil: PropTypes.string,
     authType: PropTypes.string,
     provider: PropTypes.string,
     proxyPoolId: PropTypes.string,

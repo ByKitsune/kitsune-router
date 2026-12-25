@@ -12,7 +12,7 @@ import {
 } from "../../src/shared/constants/providers.js";
 import { parseQuotaData } from "../../src/app/(dashboard)/dashboard/usage/components/ProviderLimits/utils.js";
 
-const USAGE_URL = "https://ollama.com/api/usage";
+const USAGE_URL = "https://ollama.com/api/usage?range=7d&group_by=model";
 const ME_URL = "https://ollama.com/api/me";
 
 function jsonResponse(body, status = 200) {

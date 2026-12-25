@@ -47,6 +47,44 @@ describe("Vertex token minting binds cache entries to service-account proof", ()
     expect(await refreshVertexToken(account())).toBeNull();
   });
 
+  it("refuses partial, oversized, ambiguous, malformed, or echoed token documents without leaking provider data", async () => {
+    const sentinel = "synthetic-private-echo";
+    const payload = { access_token: sentinel, expires_in: 3600 };
+    const cases = [
+      () => Response.json(payload, { status: 206 }),
+      () => Response.json(payload, { headers: { "content-range": "bytes 0-77/99" } }),
+      () => Response.json(payload, { headers: { "content-length": "84" } }),
+      () => Response.json({ ...payload, token_type: "Basic" }),
+      () => Response.json({ ...payload, error: "invalid_grant" }),
+      () => Response.json({ access_token: sentinel }),
+      () => Response.json({ ...payload, access_token: "unusable:token" }),
+      () => Response.json({ ...payload, fields: "x".repeat(65537) }),
+      () => new Response(Buffer.concat([Buffer.from('{"ignored":"'), Buffer.from([0xff]), Buffer.from(`",${JSON.stringify(payload).slice(1)}`)]),
+        { headers: { "content-type": "application/json" } }),
+      (_url, init) => Response.json({ ...payload, access_token: init.body.get("assertion") }),
+    ];
+    const log = logger();
+    for (const makeResponse of cases) {
+      network.fetch.mockImplementationOnce(makeResponse);
+      expect(await refreshVertexToken(account(), log)).toBeNull();
+    }
+    expect(network.fetch).toHaveBeenCalledTimes(cases.length);
+    expect(JSON.stringify(Object.values(log).flatMap(method => method.mock.calls))).not.toContain(sentinel);
+  });
+
+  it("caps decoded chunked grant bytes and cancels a still-open stream", async () => {
+    const cancelled = vi.fn();
+    network.fetch.mockResolvedValueOnce(new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"access_token":"synthetic","expires_in":3600}'));
+        controller.enqueue(new Uint8Array(65537).fill(32));
+      },
+      cancel: cancelled,
+    }), { headers: { "content-type": "application/json", "content-encoding": "gzip", "content-length": "100" } }));
+    expect(await refreshVertexToken(account())).toBeNull();
+    expect(cancelled).toHaveBeenCalledOnce();
+  });
+
   it("refuses to follow a token-endpoint redirect", async () => {
     network.fetch.mockResolvedValue(Response.json({ access_token: "same-proof-token", expires_in: 3600 }));
     await refreshVertexToken(account());

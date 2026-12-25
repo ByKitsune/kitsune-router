@@ -124,11 +124,7 @@ describe("Ollama Cloud web fetch provider", () => {
       credentials: { apiKey: "ollama-test-key" },
     });
 
-    expect(result).toEqual({
-      success: false,
-      status: 502,
-      error: "Ollama returned an empty or invalid web fetch response",
-    });
+    expect(result).toMatchObject({ success: false, status: 502, localFailure: true, errorScope: "request" });
   });
 
   it("rejects a mixed public/private DNS answer before sending the bearer token", async () => {

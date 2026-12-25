@@ -1,16 +1,21 @@
-import { FORMATS } from "../../translator/formats.js";
+import { FORMATS, isGoogleFormat } from "../../translator/formats.js";
 import { needsTranslation } from "../../translator/index.js";
 import { createSSETransformStreamWithLogger, createPassthroughStreamWithLogger } from "../../utils/stream.js";
+import { isCodeBuddy } from "../../config/codebuddy.js";
+import { isCodeBuddyNDJSON, normalizeCodeBuddyFrame } from "../../utils/codebuddyStream.js";
 import { pipeWithDisconnect } from "../../utils/streamHandler.js";
 import { PROVIDERS } from "../../config/providers.js";
 import { STREAM_STALL_TIMEOUT_MS, STREAM_FIRST_CHUNK_TIMEOUT_MS } from "../../config/runtimeConfig.js";
-import { buildRequestDetail, extractRequestConfig, extractUsageFromResponse, saveUsageRecord, formatDoneLine } from "./requestDetail.js";
+import { buildRequestDetail, extractUsageFromResponse, saveUsageRecord, formatDoneLine } from "./requestDetail.js";
 import { saveRequestDetail } from "@/lib/usageDb.js";
 import { SSE_HEADERS_CORS as SSE_HEADERS } from "../../utils/sseConstants.js";
 import { getServiceTierAccounting } from "../../providers/serviceTiers.js";
-import { createClaudeAccessError, createErrorResult } from "../../utils/error.js";
-import { UPSTREAM_ACCOUNT_POLICY_DENIED } from "../../config/errorConfig.js";
+import { completeErrorFraming, createClaudeAccessError, createErrorResult } from "../../utils/error.js";
+import { hasIncurredUsage } from "../../utils/incurredUsage.js";
+import { canonicalizeUsage } from "../../utils/usageTracking.js";
 import { extractResponseError } from "../../translator/concerns/responseError.js";
+import { geminiGenerationFailure } from "../../translator/concerns/finishReason.js";
+import { sanitizeClientError } from "../../utils/clientErrors.js";
 
 // Codex returns Responses API SSE → which client format to translate INTO, by request sourceFormat.
 // Preserve each client's native envelope; unknown sources fall back to OpenAI.
@@ -26,7 +31,7 @@ const CODEX_SOURCE_TO_TARGET = {
 /**
  * Determine which SSE transform stream to use based on provider/format.
  */
-function buildTransformStream({ provider, sourceFormat, targetFormat, reqLogger, toolNameMap, wireToolNames, customToolNames, model, connectionId, body, wireBody, onStreamComplete, apiKey, responseModel }) {
+function buildTransformStream({ provider, sourceFormat, targetFormat, reqLogger, toolNameMap, wireToolNames, customToolNames, model, connectionId, body, wireBody, onStreamComplete, apiKey, responseModel, ndjson }) {
   // The requested endpoint, not the caller's user-agent, owns response framing.
   const isResponsesProvider = PROVIDERS[provider]?.format === FORMATS.OPENAI_RESPONSES;
   const needsCodexTranslation = isResponsesProvider && targetFormat === FORMATS.OPENAI_RESPONSES;
@@ -37,14 +42,16 @@ function buildTransformStream({ provider, sourceFormat, targetFormat, reqLogger,
   }
 
   if (needsTranslation(targetFormat, sourceFormat)) {
-    return createSSETransformStreamWithLogger(targetFormat, sourceFormat, provider, reqLogger, toolNameMap, model, connectionId, body, onStreamComplete, apiKey, customToolNames, responseModel, wireToolNames);
+    return createSSETransformStreamWithLogger(targetFormat, sourceFormat, provider, reqLogger, toolNameMap, model, connectionId, body, onStreamComplete, apiKey, customToolNames, responseModel, wireToolNames, ndjson);
   }
 
   // An accounting-only request for OpenAI's usage trailer must not add an
   // empty choices array to a client's stream unless the client asked for it.
   const privateUsageTrailer = provider === "openai" && targetFormat === FORMATS.OPENAI
     && wireBody?.stream_options?.include_usage === true && body?.stream_options?.include_usage !== true;
-  return createPassthroughStreamWithLogger(provider, reqLogger, model, connectionId, body, onStreamComplete, apiKey, toolNameMap, targetFormat, wireToolNames, responseModel, privateUsageTrailer);
+  // Count only choices actually requested upstream. Some adapters strip n.
+  const forwardedChoices = targetFormat === FORMATS.OPENAI ? wireBody?.n ?? 1 : null;
+  return createPassthroughStreamWithLogger(provider, reqLogger, model, connectionId, body, onStreamComplete, apiKey, toolNameMap, targetFormat, wireToolNames, responseModel, privateUsageTrailer, forwardedChoices, ndjson);
 }
 
 export async function acceptUsageRecord(options) {
@@ -87,9 +94,9 @@ function isStreamableUpstreamContentType(contentType, targetFormat) {
   return (UPSTREAM_STREAM_CONTENT_TYPES[targetFormat] || []).some(type => contentType.includes(type));
 }
 
-async function inspectJsonStream(response, signal, provider) {
+async function inspectJsonStream(response, signal, provider, targetFormat) {
   const reader = response.body.getReader();
-  const decoder = new TextDecoder();
+  const decoder = new TextDecoder("utf-8", { fatal: true });
   const chunks = [];
   let prefix = "";
   let prefixBytes = 0;
@@ -97,7 +104,8 @@ async function inspectJsonStream(response, signal, provider) {
   let policyJson = false;
   let deadlineError;
   let cancelled = false;
-  const policyParts = provider === "antigravity" || provider === "claude" ? [] : null;
+  const googleInput = isGoogleFormat(targetFormat);
+  const policyParts = [];
   const cancelReader = reason => {
     if (cancelled) return;
     cancelled = true;
@@ -128,7 +136,7 @@ async function inspectJsonStream(response, signal, provider) {
       const part = value.subarray(0, maxPrefixBytes - prefixBytes);
       prefixBytes += part.byteLength;
       const text = decoder.decode(part, { stream: true });
-      policyParts?.push(text);
+      policyParts.push(text);
       if (policyJson) continue;
       chunks.push(value);
       prefix = (prefix + text).trimStart();
@@ -146,19 +154,20 @@ async function inspectJsonStream(response, signal, provider) {
           cancel: cancelReader,
         }) };
       }
-      if (policyParts && prefix.startsWith("{")) {
+      if (prefix.startsWith("{") || (googleInput && prefix.startsWith("["))) {
         policyJson = true;
         chunks.length = 0;
       } else if (prefix && !"data:".startsWith(prefix) && !"event:".startsWith(prefix)) break;
     }
     signal?.throwIfAborted();
     if (deadlineError) throw deadlineError;
-    if (complete && policyJson) {
+    if (complete && policyJson && completeErrorFraming(response, prefixBytes)) {
       policyParts.push(decoder.decode());
       let payload;
       try { payload = JSON.parse(policyParts.join("")); } catch { /* Invalid JSON is not policy evidence. */ }
-      const failure = extractResponseError(payload, provider);
-      if (failure?.claudeAccessFailure || failure?.error.code === UPSTREAM_ACCOUNT_POLICY_DENIED) {
+      if (targetFormat === FORMATS.OPENAI && isCodeBuddy(provider)) payload = normalizeCodeBuddyFrame(payload);
+      const failure = extractResponseError(payload, provider) || (googleInput && geminiGenerationFailure(payload, provider));
+      if (failure) {
         reader.releaseLock();
         return { failure, payload };
       }
@@ -171,29 +180,43 @@ async function inspectJsonStream(response, signal, provider) {
   } finally { clearTimeout(timer); signal?.removeEventListener("abort", onAbort); }
 }
 
+// The detail repository stores only whether each request body was present.
+// Tier accounting needs one field, not a long-lived reference to either body.
+function streamRequestDetail(body, providerRequest) {
+  return {
+    request: { service_tier: body?.service_tier },
+    providerRequest: providerRequest ? { redacted: true } : null,
+  };
+}
+
 /**
  * Handle streaming response — pipe provider SSE through transform stream to client.
  */
-export async function handleStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, userAgent, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, onStreamAborted, streamDetailId, pxpipe, reqTag, log }) {
+export async function handleStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, body, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, onStreamAborted, streamDetailId, pxpipe }) {
   const signal = streamController?.signal;
   if (signal?.aborted) {
     void providerResponse.body?.cancel(signal.reason).catch(() => {});
     return createErrorResult(499, "Client closed request");
   }
+  if (!providerResponse.body) {
+    streamController?.handleError?.(new Error("Missing upstream stream"));
+    return createErrorResult(502, "Missing upstream stream");
+  }
   const upstreamContentType = (providerResponse.headers.get("content-type") || "").toLowerCase();
-  if (upstreamContentType && !isStreamableUpstreamContentType(upstreamContentType, targetFormat)) {
+  const ndjson = isCodeBuddyNDJSON(provider, targetFormat, upstreamContentType);
+  if (upstreamContentType && !ndjson && !isStreamableUpstreamContentType(upstreamContentType, targetFormat)) {
     void providerResponse.body?.cancel().catch(() => {});
     const status = providerResponse.status >= 400 ? providerResponse.status : 502;
     streamController?.handleError?.(new Error("Upstream returned a non-streaming response"));
     return createErrorResult(status, "Upstream returned an unsupported streaming content type");
   }
-  if (upstreamContentType.includes("application/json")) {
+  if (!ndjson && upstreamContentType.includes("application/json")) {
     let inspection;
-    try { inspection = await inspectJsonStream(providerResponse, signal, provider); }
+    try { inspection = await inspectJsonStream(providerResponse, signal, provider, targetFormat); }
     catch {
       if (signal?.aborted) return createErrorResult(499, "Client closed request");
       streamController?.handleError?.(new Error("Invalid upstream streaming response"));
-      return createErrorResult(502, "Invalid upstream streaming response");
+      return createErrorResult(502, "Invalid upstream streaming response", null, { noReplay: true });
     }
     if (signal?.aborted) {
       void inspection?.body?.cancel(signal.reason).catch(() => {});
@@ -201,22 +224,25 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
     }
     if (inspection?.failure) {
       const { failure, payload } = inspection;
+      const { message } = sanitizeClientError(failure.error, { status: failure.status, providerIds: [provider] });
+      const measured = extractUsageFromResponse(payload) || failure.usage;
       try {
-        await onStreamComplete?.(null, extractUsageFromResponse(payload), Date.now(), {
-          failed: true, preStream: true, status: failure.status, error: failure.error.message, errorCode: failure.error.code,
+        await onStreamComplete?.(null, measured, Date.now(), {
+          failed: true, preStream: true, status: failure.status, error: message, errorCode: failure.error.code,
         });
       } catch (error) {
         streamController?.handleError?.(error);
         if (error?.code === "usage_acceptance_failed") return createErrorResult(503, error.message, null, { code: error.code });
         throw error;
       }
-      streamController?.handleError?.(new Error(failure.error.message));
+      streamController?.handleError?.(new Error(message));
       if (failure.claudeAccessFailure) return createClaudeAccessError(failure.claudeAccessFailure);
-      return createErrorResult(failure.status, failure.error.message, null, failure.error);
+      return createErrorResult(failure.status, message, failure.resetsAtMs,
+        hasIncurredUsage(measured) ? { ...failure.error, noReplay: true } : failure.error);
     }
     if (!inspection?.body) {
       streamController?.handleError?.(new Error("Upstream returned JSON for a streaming request"));
-      return createErrorResult(502, "Upstream returned JSON instead of a streaming response");
+      return createErrorResult(502, "Upstream returned JSON instead of a streaming response", null, { noReplay: true });
     }
     providerResponse = new Response(inspection.body, { status: providerResponse.status, headers: providerResponse.headers });
   }
@@ -224,7 +250,7 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
   const wireToolNames = toolNameMap?.size > 0
     ? new Set((wireBody?.tools || []).flatMap(tool => tool.functionDeclarations?.map(fn => fn.name) || [tool.function?.name || tool.name]).filter(Boolean))
     : null;
-  const transformStream = buildTransformStream({ provider, sourceFormat, targetFormat, reqLogger, toolNameMap, wireToolNames, customToolNames, model, connectionId, body, wireBody, onStreamComplete, apiKey, responseModel: clientRawRequest?.body?.model });
+  const transformStream = buildTransformStream({ provider, sourceFormat, targetFormat, ndjson, reqLogger, toolNameMap, wireToolNames, customToolNames, model, connectionId, body, wireBody, onStreamComplete, apiKey, responseModel: clientRawRequest?.body?.model });
 
   const onAbortTerminal = transformStream.abortTerminalBytes;
   const stallTimeoutMs = PROVIDERS[provider]?.stallTimeoutMs || STREAM_STALL_TIMEOUT_MS;
@@ -235,9 +261,8 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
   saveRequestDetail(buildRequestDetail({
     provider, model, connectionId,
     latency: { ttft: 0, total: Date.now() - requestStartTime },
-    tokens: { prompt_tokens: 0, completion_tokens: 0 },
-    request: extractRequestConfig(body, stream),
-    providerRequest: finalBody || translatedBody || null,
+
+    ...streamRequestDetail(body, finalBody || translatedBody),
     providerResponse: "[Streaming - raw response not captured]",
     response: { content: "[Streaming in progress...]", thinking: null, type: "streaming" },
     pxpipe,
@@ -266,8 +291,11 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
 /**
  * Build onStreamComplete callback for streaming usage tracking.
  */
-export function buildOnStreamComplete({ provider, model, connectionId, apiKey, requestStartTime, body, stream, finalBody, translatedBody, clientRawRequest, pxpipe, reqTag, log, onStreamFailed, onRequestSuccess, serviceTier, usageEventId = crypto.randomUUID(), usageTimestamp = new Date().toISOString() }) {
+export function buildOnStreamComplete({ provider, model, connectionId, apiKey, requestStartTime, body, finalBody, translatedBody, clientRawRequest, pxpipe, reqTag, log, onStreamFailed, onRequestSuccess, serviceTier, usageEventId = crypto.randomUUID(), usageTimestamp = new Date().toISOString() }) {
   const streamDetailId = `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
+  const endpoint = clientRawRequest?.endpoint;
+  const detail = streamRequestDetail(body, finalBody || translatedBody);
+  const selection = serviceTier || { requestedServiceTier: detail.request.service_tier };
   let persistenceClaimed = false;
   let persistencePromise;
   const claim = record => {
@@ -280,14 +308,17 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
     return persistencePromise;
   };
 
-  const onStreamComplete = (contentObj, usage, ttftAt, streamMeta, firstTokenAt) => claim(async () => {
+  const onStreamComplete = (contentObj, measured, ttftAt, streamMeta, firstTokenAt) => claim(async () => {
+    // Messages reports uncached input. Final details, totals and the durable
+    // receipt must all describe the same cache-inclusive prompt.
+    const usage = canonicalizeUsage(measured);
     const latency = {
       ttft: ttftAt ? ttftAt - requestStartTime : Date.now() - requestStartTime,
       total: Date.now() - requestStartTime
     };
     const safeContent = contentObj?.content || "[Empty streaming response]";
     const safeThinking = contentObj?.thinking || null;
-    const tierAccounting = getServiceTierAccounting(provider, serviceTier || { requestedServiceTier: body?.service_tier }, { service_tier: streamMeta?.actualServiceTier });
+    const tierAccounting = getServiceTierAccounting(provider, selection, { service_tier: streamMeta?.actualServiceTier });
     // In-stream upstream failure (e.g. Responses response.failed on an
     // HTTP-200 stream) must not be logged as success (#4104).
     const failed = streamMeta?.failed === true;
@@ -308,14 +339,18 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
     // persistenceClaimed first and this callback returns early, so an abort is
     // never recorded as an account fault.
     // Request-scoped failures are recorded without altering account health.
-    if (failed && !streamMeta.preStream && streamMeta?.status !== 400 && streamMeta?.errorCode !== UPSTREAM_ACCOUNT_POLICY_DENIED && typeof onStreamFailed === "function") {
+    let restrictionWrite;
+    if (failed && !streamMeta.preStream && streamMeta.status !== 400
+        && (streamMeta.providerAccessFailure || !streamMeta.requestScoped) && typeof onStreamFailed === "function") {
       const logFailure = err => console.error("[ChatCore] onStreamFailed failed:", err?.message || err);
       try {
-        Promise.resolve(onStreamFailed({ error: streamError, status: streamMeta?.status || 502,
+        const recorded = Promise.resolve(onStreamFailed({ error: streamError, status: streamMeta?.status || 502,
           ...(streamMeta.errorCode ? { errorCode: streamMeta.errorCode } : {}),
           ...(streamMeta.resetsAtMs ? { resetsAtMs: streamMeta.resetsAtMs } : {}),
           ...(streamMeta.claudeAccessFailure ? { claudeAccessFailure: streamMeta.claudeAccessFailure } : {}),
+          ...(streamMeta.providerAccessFailure ? { providerAccessFailure: streamMeta.providerAccessFailure } : {}),
         })).catch(logFailure);
+        if (streamMeta.providerAccessFailure || streamMeta.claudeAccessFailure) restrictionWrite = recorded;
       } catch (err) {
         logFailure(err);
       }
@@ -328,17 +363,19 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
     };
     let accountingError;
     try {
-      await acceptUsageRecord({ provider, model, tokens: usage, connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp, endpoint: clientRawRequest?.endpoint, status: failed ? "error" : "ok", latency: usageLatency, label: "STREAM USAGE", silent: true, serviceTier: tierAccounting });
+      await acceptUsageRecord({ provider, model, tokens: usage, connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp, endpoint, status: failed ? "error" : "ok", latency: usageLatency, label: "STREAM USAGE", silent: true, serviceTier: tierAccounting });
     } catch (error) {
       accountingError = error;
     }
+    // Settle a verified access stop alongside usage, before the terminal
+    // event makes a new caller request possible. Ordinary health is async.
+    if (restrictionWrite) await restrictionWrite;
     const detailError = streamError || accountingError?.message;
     saveRequestDetail(buildRequestDetail({
       provider, model, connectionId, serviceTier: tierAccounting,
       latency,
-      tokens: usage || { prompt_tokens: 0, completion_tokens: 0 },
-      request: extractRequestConfig(body, stream),
-      providerRequest: finalBody || translatedBody || null,
+      tokens: usage,
+      ...detail,
       providerResponse: safeContent,
       response: {
         content: safeContent,
@@ -348,7 +385,7 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
       },
       pxpipe,
       status: detailError ? "failed" : "success"
-    }, { id: streamDetailId })).catch(err => {
+    }, { id: streamDetailId, ...(streamMeta?.status && { httpStatus: streamMeta.status }) })).catch(err => {
       console.error("[RequestDetail] Failed to update streaming content:", err.message);
     });
 
@@ -367,16 +404,15 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
       ttft: snapshot?.ttftAt ? snapshot.ttftAt - requestStartTime : Date.now() - requestStartTime,
       total: Date.now() - requestStartTime
     };
-    const usage = snapshot?.usage || null;
+    const usage = canonicalizeUsage(snapshot?.usage);
     const safeContent = snapshot?.content || "[No content before disconnect]";
-    const tierAccounting = getServiceTierAccounting(provider, serviceTier || { requestedServiceTier: body?.service_tier }, { service_tier: snapshot?.actualServiceTier });
+    const tierAccounting = getServiceTierAccounting(provider, selection, { service_tier: snapshot?.actualServiceTier });
 
     saveRequestDetail(buildRequestDetail({
       provider, model, connectionId, serviceTier: tierAccounting,
       latency,
-      tokens: usage || { prompt_tokens: 0, completion_tokens: 0 },
-      request: extractRequestConfig(body, stream),
-      providerRequest: finalBody || translatedBody || null,
+      tokens: usage,
+      ...detail,
       providerResponse: safeContent,
       response: {
         content: safeContent,
@@ -390,7 +426,7 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
       console.error("[RequestDetail] Failed to update aborted stream:", err.message);
     });
 
-    await acceptUsageRecord({ provider, model, tokens: usage, connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp, endpoint: clientRawRequest?.endpoint, status: "aborted", label: "STREAM USAGE (aborted)", silent: true, serviceTier: tierAccounting });
+    await acceptUsageRecord({ provider, model, tokens: usage, connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp, endpoint, status: "aborted", label: "STREAM USAGE (aborted)", silent: true, serviceTier: tierAccounting });
     if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency }));
   });
 

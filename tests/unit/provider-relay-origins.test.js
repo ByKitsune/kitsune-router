@@ -13,12 +13,17 @@ describe("bundled managed relay destinations", () => {
       "https://api.openai.com", "https://chatgpt.com", "https://auth.openai.com",
       "https://api.anthropic.com", "https://platform.claude.com",
       "https://generativelanguage.googleapis.com", "https://oauth2.googleapis.com",
+      "https://aiplatform.googleapis.com", "https://aiplatform.eu.rep.googleapis.com",
+      "https://aiplatform.us.rep.googleapis.com", "https://us-central1-aiplatform.googleapis.com",
+      "https://europe-west12-aiplatform.googleapis.com",
       "https://cloudcode-pa.googleapis.com", "https://daily-cloudcode-pa.googleapis.com",
       "https://daily-cloudcode-pa.sandbox.googleapis.com", "https://opencode.ai",
       "https://cli-chat-proxy.grok.com", "https://auth.x.ai", "https://api.eu.bfl.ai",
       "https://queue.fal.run", "https://api.fal.ai", "https://api.bykitsune.com",
     ]));
     for (const origin of ["https://accounts.google.com", "https://claude.com", "https://bykitsune.com",
+      "https://global-aiplatform.googleapis.com", "https://eu-aiplatform.googleapis.com",
+      "https://unknown-aiplatform.googleapis.com", "https://aiplatform.googleapis.com.example.org",
       "https://view.awsapps.com", "https://identitycenter.amazonaws.com", "https://portal.azure.com"]) {
       expect(origins).not.toContain(origin);
     }

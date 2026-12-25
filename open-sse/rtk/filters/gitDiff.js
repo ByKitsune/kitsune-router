@@ -2,6 +2,12 @@
 // Compacts unified diff: file headers, hunk-level truncation at 100 lines, +/-/context counting
 import { GIT_DIFF_HUNK_MAX_LINES } from "../constants.js";
 
+// Automatic compression must keep every hunk, context line and commit body.
+// Only remove redundant path labels when the patch repeats them verbatim.
+export function compactPatch(input) {
+  return input.replace(/^diff --git (a\/\S+) (b\/\S+)\r?\n(?=(?:index [0-9a-f]+\.\.[0-9a-f]+(?: \d+)?\r?\n)?--- \1\r?\n\+\+\+ \2\r?\n@@ )/gm, "");
+}
+
 export function gitDiff(diff, maxLines = 500) {
   const result = [];
   let currentFile = "";

@@ -246,7 +246,7 @@ describe("route-scoped capabilities and actionable constraints", () => {
   });
 
   it.each([["gpt-6.2-sol", 500000], ["gpt-6.2-astra", 272000]])("keeps %s published limits when the live CLI catalog provides smaller values", async (model, cliDefaultContext) => {
-    connect("codex");
+    db.getProviderConnections.mockResolvedValue([{ provider: "codex", accessToken: "codex-fixture" }]);
     const models = parseCodexModels({ models: [{
       slug: model, visibility: "list", context_window: cliDefaultContext,
       max_context_window: 872000, max_input_tokens: 200000, max_output_tokens: 32000,

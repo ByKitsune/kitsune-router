@@ -6,6 +6,7 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import Link from "next/link";
 import { Card, Button, Input, Modal, Toggle, ConfirmModal } from "@/shared/components";
 import { getCurrentLocale, onLocaleChange } from "@/i18n/runtime";
+import ComboSaverRules from "./ComboSaverRules";
 import {
   WENYAN_LOCALES,
   CAVEMAN_LEVELS,
@@ -13,8 +14,25 @@ import {
   TOKEN_SAVER_VERSIONS,
 } from "../endpoint/endpointConstants";
 
+// One live read per module. A superseded read must not change either the
+// management controls or their error state when it eventually settles.
+async function readModuleStatus(url, pending) {
+  pending[url]?.abort();
+  const controller = new AbortController();
+  pending[url] = controller;
+  let data = null;
+  try {
+    const response = await fetch(url, { cache: "no-store", signal: controller.signal });
+    if (response.ok) data = await response.json();
+  } catch { /* A rejected status request has no usable state. */ }
+  if (controller.signal.aborted) return undefined;
+  delete pending[url];
+  return data;
+}
+
 export default function TokenSaverClient() {
   const [rtkEnabled, setRtkEnabledState] = useState(true);
+  const [comboRules, setComboRules] = useState(null);
   const [headroomEnabled, setHeadroomEnabled] = useState(false);
   const [headroomUrl, setHeadroomUrl] = useState("http://localhost:8787");
   const [headroomStatus, setHeadroomStatus] = useState({
@@ -27,12 +45,8 @@ export default function TokenSaverClient() {
     useState(false);
   const [headroomActionLoading, setHeadroomActionLoading] = useState(false);
   const [headroomActionError, setHeadroomActionError] = useState("");
-  const [headroomExtras, setHeadroomExtras] = useState({
-    version: null,
-    extras: { code: false, ml: false },
-    available: ["code", "ml"],
-    loading: false,
-  });
+  const statusRequests = useRef({});
+  const [settingsError, setSettingsError] = useState("");
   const [pendingExtras, setPendingExtras] = useState([]);
   const [extrasActionLoading, setExtrasActionLoading] = useState(false);
   const [extrasActionError, setExtrasActionError] = useState("");
@@ -62,17 +76,27 @@ export default function TokenSaverClient() {
   const [pxpipeActionError, setPxpipeActionError] = useState("");
   const [locale, setLocale] = useState("en");
 
-  const patchSetting = async (patch) => {
+  const patchSetting = useCallback(async (patch) => {
+    setSettingsError("");
     try {
-      await fetch("/api/settings", {
+      const response = await fetch("/api/settings", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(patch),
       });
-    } catch (error) {
-      console.log("Error updating setting:", error);
+      if (response.status === 403 && (patch.headroomUrl || patch.headroomEnabled)) {
+        setSettingsError("Configure Headroom from the router host.");
+        return false;
+      }
+      if (!response.ok) throw new Error();
+      const saved = await response.json();
+      if (Object.keys(patch).some(key => saved[key] !== patch[key])) throw new Error();
+      return true;
+    } catch {
+      setSettingsError("Could not save token saver settings. Check your connection and try again.");
+      return false;
     }
-  };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -113,95 +137,47 @@ export default function TokenSaverClient() {
     }
   }, [isWenyanLocale, cavemanLevel]);
 
-  const handleRtkEnabled = async (value) => {
-    try {
-      const res = await fetch("/api/settings", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ rtkEnabled: value }),
-      });
-      if (res.ok) setRtkEnabledState(value);
-    } catch (error) {
-      console.log("Error updating rtkEnabled:", error);
-    }
+  const handleRtkEnabled = async value => {
+    if (await patchSetting({ rtkEnabled: value })) setRtkEnabledState(value);
   };
 
-  const handleCavemanEnabled = (value) => {
-    setCavemanEnabled(value);
-    patchSetting({ cavemanEnabled: value });
+  const handleCavemanEnabled = async value => {
+    if (await patchSetting({ cavemanEnabled: value })) setCavemanEnabled(value);
   };
 
-  const handleHeadroomEnabled = (value) => {
+  const handleHeadroomEnabled = async value => {
     const nextUrl = headroomUrl.trim() || "http://localhost:8787";
-    setHeadroomUrl(nextUrl);
-    setHeadroomEnabled(value);
-    patchSetting({ headroomEnabled: value, headroomUrl: nextUrl });
+    if (await patchSetting(value ? { headroomEnabled: true, headroomUrl: nextUrl } : { headroomEnabled: false })) {
+      setHeadroomUrl(nextUrl);
+      setHeadroomEnabled(value);
+    }
   };
 
   const handleHeadroomUrlBlur = async () => {
     const next = headroomUrl.trim() || "http://localhost:8787";
-    setHeadroomUrl(next);
-    await patchSetting({ headroomUrl: next });
-    refreshHeadroomStatus();
+    if (await patchSetting({ headroomUrl: next })) {
+      setHeadroomUrl(next);
+      refreshHeadroomStatus();
+    }
   };
 
-  const refreshHeadroomStatus = useCallback(async () => {
-    setHeadroomStatus((s) => ({ ...s, loading: true }));
-    try {
-      const res = await fetch("/api/headroom/status", {
-        headers: { "Cache-Control": "no-store" },
-      });
-      const data = await res.json();
-      setHeadroomStatus({ ...data, loading: false });
-      if (!data?.installed) {
-        setHeadroomExtras({
-          version: null,
-          extras: { code: false, ml: false },
-          available: ["code", "ml"],
-          loading: false,
-        });
-        setPendingExtras([]);
+  // Status includes version and extras. A second privileged /extras request
+  // is expensive and not available to remote views.
+  const loadHeadroomStatus = useCallback(() =>
+    readModuleStatus("/api/headroom/status", statusRequests.current).then(data => {
+      if (data === undefined) return;
+      if (!data) {
+        setHeadroomStatus(s => ({ ...s, loading: false, unavailable: true }));
         return;
       }
-      try {
-        const er = await fetch("/api/headroom/extras", {
-          headers: { "Cache-Control": "no-store" },
-        });
-        if (!er.ok) throw new Error("extras status failed");
-        const ed = await er.json();
-        setHeadroomExtras((s) => ({
-          ...s,
-          version: ed.version ?? null,
-          extras: ed.extras || { code: false, ml: false },
-          available: ed.available || ["code", "ml"],
-          loading: false,
-        }));
-        setPendingExtras([]);
-      } catch {
-        setHeadroomExtras({
-          version: null,
-          extras: { code: false, ml: false },
-          available: ["code", "ml"],
-          loading: false,
-        });
-        setPendingExtras([]);
-      }
-    } catch {
-      setHeadroomStatus({
-        installed: false,
-        running: false,
-        python: null,
-        loading: false,
-      });
-      setHeadroomExtras({
-        version: null,
-        extras: { code: false, ml: false },
-        available: ["code", "ml"],
-        loading: false,
-      });
+      setHeadroomStatus({ ...data, loading: false });
       setPendingExtras([]);
-    }
-  }, []);
+    }), []);
+
+  const refreshHeadroomStatus = useCallback(() => {
+    setHeadroomStatus(s => ({ ...s, loading: true }));
+    return loadHeadroomStatus();
+  }, [loadHeadroomStatus]);
 
   const handleHeadroomStart = useCallback(async () => {
     setHeadroomActionError("");
@@ -220,9 +196,13 @@ export default function TokenSaverClient() {
 
   const handleHeadroomStop = useCallback(async () => {
     setHeadroomActionLoading(true);
+    setHeadroomActionError("");
     try {
-      await fetch("/api/headroom/stop", { method: "POST" });
+      const res = await fetch("/api/headroom/stop", { method: "POST" });
+      if (!res.ok) throw new Error();
       await refreshHeadroomStatus();
+    } catch {
+      setHeadroomActionError("Could not stop the managed Headroom process.");
     } finally {
       setHeadroomActionLoading(false);
     }
@@ -234,31 +214,36 @@ export default function TokenSaverClient() {
     );
   };
 
-  // Poll the log while the selected profile is being prepared.
+  const stopLogPolling = useCallback(() => {
+    const poll = logPollRef.current;
+    if (!poll) return;
+    logPollRef.current = null;
+    clearTimeout(poll.timer);
+    poll.controller.abort();
+  }, []);
+
+  // Never overlap requests when profile setup is slow. A late response from
+  // a previous operation must not overwrite the next operation's log.
   const startLogPolling = useCallback(() => {
+    stopLogPolling();
     setInstallLog("");
-    if (logPollRef.current) clearInterval(logPollRef.current);
+    const poll = { controller: new AbortController(), timer: null };
+    logPollRef.current = poll;
     const tick = async () => {
       try {
-        const r = await fetch("/api/headroom/extras?log=1", {
-          headers: { "Cache-Control": "no-store" },
-        });
-        const d = await r.json().catch(() => ({}));
-        if (typeof d.log === "string") setInstallLog(d.log);
-      } catch { /* ignore transient poll errors */ }
+        const r = await fetch("/api/headroom/extras?log=1", { cache: "no-store", signal: poll.controller.signal });
+        if (r.status === 401 || r.status === 403) return;
+        if (r.ok) {
+          const data = await r.json();
+          if (logPollRef.current === poll && typeof data.log === "string") setInstallLog(data.log);
+        }
+      } catch { /* The install result, not progress output, is authoritative. */ }
+      if (logPollRef.current === poll) poll.timer = setTimeout(tick, 1500);
     };
     tick();
-    logPollRef.current = setInterval(tick, 1500);
-  }, []);
+  }, [stopLogPolling]);
 
-  const stopLogPolling = useCallback(() => {
-    if (logPollRef.current) {
-      clearInterval(logPollRef.current);
-      logPollRef.current = null;
-    }
-  }, []);
-
-  useEffect(() => () => stopLogPolling(), [stopLogPolling]);
+  useEffect(() => stopLogPolling, [stopLogPolling]);
 
   const installExtrasConfirmed = useCallback(async (extras) => {
     setExtrasActionLoading(true);
@@ -293,18 +278,14 @@ export default function TokenSaverClient() {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || "Remove failed");
-      setHeadroomExtras((s) => ({
-        ...s,
-        version: data.version ?? s.version,
-        extras: data.extras || s.extras,
-      }));
+      await refreshHeadroomStatus();
     } catch (e) {
       setExtrasActionError(e.message);
     } finally {
       stopLogPolling();
       setRemovingExtra(null);
     }
-  }, [startLogPolling, stopLogPolling]);
+  }, [refreshHeadroomStatus, startLogPolling, stopLogPolling]);
 
   const handleInstallExtras = useCallback(() => {
     if (pendingExtras.length === 0) return;
@@ -336,13 +317,13 @@ export default function TokenSaverClient() {
   // the new --code-aware / --disable-kompress flags take effect.
   const toggleExtraActive = useCallback(async (extra, value) => {
     setExtrasActionError("");
-    if (extra === "code") setCodeAware(value);
-    if (extra === "ml") setKompress(value);
     const key = extra === "code" ? "headroomCodeAware" : "headroomKompress";
-    await patchSetting({ [key]: value });
-    if (!headroomStatus.running) return;
     setRestartingProxy(true);
     try {
+      if (!await patchSetting({ [key]: value })) return;
+      if (extra === "code") setCodeAware(value);
+      else setKompress(value);
+      if (!headroomStatus.running || !headroomStatus.managed || !headroomStatus.localUrl) return;
       const res = await fetch("/api/headroom/restart", { method: "POST" });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || "Restart failed");
@@ -352,36 +333,36 @@ export default function TokenSaverClient() {
     } finally {
       setRestartingProxy(false);
     }
-  }, [headroomStatus.running, refreshHeadroomStatus]);
+  }, [headroomStatus, refreshHeadroomStatus, patchSetting]);
 
-  const handleCavemanLevel = (level) => {
-    setCavemanLevel(level);
-    patchSetting({ cavemanLevel: level });
+  const handleCavemanLevel = async level => {
+    if (await patchSetting({ cavemanLevel: level })) setCavemanLevel(level);
   };
 
-  const handlePonytailEnabled = (value) => {
-    setPonytailEnabled(value);
-    patchSetting({ ponytailEnabled: value });
+  const handlePonytailEnabled = async value => {
+    if (await patchSetting({ ponytailEnabled: value })) setPonytailEnabled(value);
   };
 
-  const handlePonytailLevel = (level) => {
-    setPonytailLevel(level);
-    patchSetting({ ponytailLevel: level });
+  const handlePonytailLevel = async level => {
+    if (await patchSetting({ ponytailLevel: level })) setPonytailLevel(level);
   };
 
-  const refreshPxpipeStatus = useCallback(async () => {
-    setPxpipeStatus((s) => ({ ...s, loading: true }));
-    try {
-      const res = await fetch("/api/pxpipe/status", {
-        headers: { "Cache-Control": "no-store" },
-      });
-      const data = await res.json();
+  const loadPxpipeStatus = useCallback(() =>
+    readModuleStatus("/api/pxpipe/status", statusRequests.current).then(data => {
+      if (data === undefined) return;
+      if (!data) {
+        setPxpipeStatus(s => ({ ...s, loading: false, unavailable: true }));
+        return;
+      }
       setPxpipeStatus({ ...data, loading: false });
+      if (typeof data.enabled === "boolean") setPxpipeEnabled(data.enabled);
       if (typeof data.minChars === "number") setPxpipeMinChars(data.minChars);
-    } catch {
-      setPxpipeStatus({ installed: false, installing: false, running: false, version: null, loading: false });
-    }
-  }, []);
+    }), []);
+
+  const refreshPxpipeStatus = useCallback(() => {
+    setPxpipeStatus(s => ({ ...s, loading: true }));
+    return loadPxpipeStatus();
+  }, [loadPxpipeStatus]);
 
   const runPxpipeHealth = useCallback(async () => {
     try {
@@ -400,8 +381,12 @@ export default function TokenSaverClient() {
         const res = await fetch(`/api/pxpipe/${endpoint}`, { method: "POST" });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.error || `PXPIPE ${endpoint} failed`);
+        if (endpoint === "stop") {
+          setPxpipeHealth(null);
+          setPxpipeEnabled(false);
+        } else if (data.health) setPxpipeHealth(data.health);
+        else await runPxpipeHealth();
         await refreshPxpipeStatus();
-        await runPxpipeHealth();
       } catch (e) {
         setPxpipeActionError(e.message);
       } finally {
@@ -411,24 +396,33 @@ export default function TokenSaverClient() {
     [refreshPxpipeStatus, runPxpipeHealth]
   );
 
-  const handlePxpipeEnabled = (value) => {
-    setPxpipeEnabled(value);
-    patchSetting({ pxpipeEnabled: value });
+  const handlePxpipeEnabled = async value => {
+    if (await patchSetting({ pxpipeEnabled: value })) setPxpipeEnabled(value);
   };
 
-  const handlePxpipeMinCharsBlur = () => {
-    const next = Math.max(0, Number(pxpipeMinChars) || 25000);
-    setPxpipeMinChars(next);
-    patchSetting({ pxpipeMinChars: next });
+  const handlePxpipeMinCharsBlur = async () => {
+    const next = Number(pxpipeMinChars);
+    if (!Number.isSafeInteger(next) || next < 1) {
+      setPxpipeActionError("Enter a positive whole number of characters.");
+      return;
+    }
+    if (await patchSetting({ pxpipeMinChars: next })) {
+      setPxpipeMinChars(next);
+      setPxpipeActionError("");
+    }
   };
 
   useEffect(() => {
+    const controller = new AbortController();
+    const pending = statusRequests.current;
     const loadSettings = async () => {
       try {
-        const res = await fetch("/api/settings");
-        if (res.ok) {
-          const data = await res.json();
+        const res = await fetch("/api/settings", { cache: "no-store", signal: controller.signal });
+        if (!res.ok) throw new Error();
+        const data = await res.json();
+        if (!controller.signal.aborted) {
           setRtkEnabledState(data.rtkEnabled !== false);
+          setComboRules(data.comboTokenSaverRules ?? []);
           setHeadroomEnabled(!!data.headroomEnabled);
           setHeadroomUrl(data.headroomUrl || "http://localhost:8787");
           setCodeAware(data.headroomCodeAware === true);
@@ -439,17 +433,24 @@ export default function TokenSaverClient() {
           setPonytailLevel(data.ponytailLevel || "full");
           setPxpipeEnabled(!!data.pxpipeEnabled);
           if (typeof data.pxpipeMinChars === "number") setPxpipeMinChars(data.pxpipeMinChars);
-          refreshHeadroomStatus();
-          // PRD: run the PXPIPE health check automatically when the page opens
-          refreshPxpipeStatus().then(runPxpipeHealth);
         }
-      } catch {}
+      } catch {
+        if (!controller.signal.aborted) setSettingsError("Could not load token saver settings.");
+      }
     };
+    // Both status reads start in the loading state and are passive. Only
+    // explicit management actions may load optional runtime modules.
     loadSettings();
-  }, [refreshHeadroomStatus, refreshPxpipeStatus, runPxpipeHealth]);
+    loadHeadroomStatus();
+    loadPxpipeStatus();
+    return () => {
+      controller.abort();
+      for (const request of Object.values(pending)) request.abort();
+    };
+  }, [loadHeadroomStatus, loadPxpipeStatus]);
 
-  const headroomRunning = !!headroomStatus.running;
-  const headroomStatusLabel = headroomStatus.loading
+  const headroomRunning = !!headroomStatus.running && !headroomStatus.unavailable;
+  const headroomStatusLabel = headroomStatus.unavailable ? "Unavailable" : headroomStatus.loading
     ? "Checking…"
     : headroomRunning
       ? "Running"
@@ -459,15 +460,16 @@ export default function TokenSaverClient() {
           ? "Stopped"
           : "External";
   const headroomLocalUrl = headroomStatus.localUrl !== false;
-  const headroomCanStart = !!headroomStatus.canStart;
+  const headroomCanManage = headroomStatus.canManage !== false && !headroomStatus.unavailable;
+  const headroomCanStart = headroomCanManage && !!headroomStatus.canStart;
   const headroomManaged =
-    headroomLocalUrl && !!headroomStatus.managedPid;
+    headroomCanManage && headroomLocalUrl && !!headroomStatus.managed;
   const headroomUpdateAvailable = headroomStatus.managedProfile
     && typeof headroomStatus.version === "string"
     && TOKEN_SAVER_VERSIONS.headroom.localeCompare(headroomStatus.version, "en", { numeric: true }) > 0;
 
   const pxpipeHealthy = pxpipeHealth?.healthy === true;
-  const pxpipeStatusLabel = pxpipeStatus.loading
+  const pxpipeStatusLabel = pxpipeStatus.unavailable ? "Unavailable" : pxpipeStatus.loading
     ? "Checking…"
     : pxpipeStatus.installing
       ? "Installing…"
@@ -490,6 +492,7 @@ export default function TokenSaverClient() {
         <h2 className="text-2xl font-semibold tracking-[-0.045em] text-text-main sm:text-3xl">Less overhead. More context.</h2>
         <p className="max-w-2xl text-sm leading-6 text-text-muted">Tune compression and tool-output handling to fit the way your clients work.</p>
       </div>
+      {settingsError && <p role="alert" className="text-sm text-error">{settingsError}</p>}
       <nav aria-label="Token Saver" className="operations-section-nav">
         <a href="#rtk"><span aria-hidden="true" className="material-symbols-outlined">bolt</span>Token Saver</a>
         <a href="#headroom"><span aria-hidden="true" className="material-symbols-outlined">compress</span>Headroom</a>
@@ -522,11 +525,13 @@ export default function TokenSaverClient() {
             </p>
           </div>
           <Toggle
+            aria-label="Compress tool output"
             checked={rtkEnabled}
             onChange={() => handleRtkEnabled(!rtkEnabled)}
           />
         </div>
       </Card>
+      {comboRules && <ComboSaverRules initialRules={comboRules} />}
       <Card id="headroom" className="min-w-0 scroll-mt-6">
         <div className="flex min-w-0 flex-wrap items-start justify-between gap-4">
           <div className="min-w-0 flex-1">
@@ -560,19 +565,20 @@ export default function TokenSaverClient() {
             </p>
           </div>
           <Toggle
+            aria-label="Enable Headroom"
             checked={headroomEnabled}
             onChange={() => handleHeadroomEnabled(!headroomEnabled)}
           />
         </div>
-        {headroomStatus.installed && (
+        {headroomLocalUrl && headroomStatus.installed && !headroomStatus.unavailable && (
           <div className="mt-5 border-t border-border-subtle pt-5">
             <div className="flex items-center gap-2 flex-wrap">
               <span className="text-xs text-text-muted">
                 Compression extras
-                {headroomExtras.version ? ` · v${headroomExtras.version}` : ""}:
+                {headroomStatus.version ? ` · v${headroomStatus.version}` : ""}:
               </span>
-              {headroomExtras.available.map((extra) => {
-                const installed = !!headroomExtras.extras[extra];
+              {["code", "ml"].map((extra) => {
+                const installed = !!headroomStatus.extras?.[extra];
                 const pending = pendingExtras.includes(extra);
                 const extraTitle =
                   extra === "code"
@@ -589,12 +595,13 @@ export default function TokenSaverClient() {
                     >
                       <Toggle
                         size="sm"
+                        aria-label={extra === "code" ? "Headroom code compression" : "Headroom prose compression"}
                         checked={active}
-                        disabled={restartingProxy}
+                        disabled={!headroomCanManage || restartingProxy || (headroomRunning && !headroomManaged)}
                         onChange={() => toggleExtraActive(extra, !active)}
                       />
                       <span className="font-medium">[{extra}]</span>
-                      {headroomStatus.managedProfile && <button
+                      {headroomCanManage && headroomStatus.managedProfile && <button
                         type="button"
                         onClick={() => handleRemoveExtra(extra)}
                         disabled={removingExtra === extra}
@@ -607,7 +614,7 @@ export default function TokenSaverClient() {
                   );
                 }
 
-                return headroomStatus.managedProfile && (
+                return headroomCanManage && headroomStatus.managedProfile && (
                   <label
                     key={extra}
                     className={`flex items-center gap-1.5 text-xs px-2 py-1 rounded border cursor-pointer transition-colors ${
@@ -628,7 +635,7 @@ export default function TokenSaverClient() {
                   </label>
                 );
               })}
-              {pendingExtras.length > 0 && (
+              {headroomCanManage && pendingExtras.length > 0 && (
                 <button
                   onClick={handleInstallExtras}
                   disabled={extrasActionLoading}
@@ -705,6 +712,7 @@ export default function TokenSaverClient() {
               </div>
             )}
             <Toggle
+              aria-label="Enable Caveman"
               checked={cavemanEnabled}
               onChange={() => handleCavemanEnabled(!cavemanEnabled)}
             />
@@ -756,13 +764,12 @@ export default function TokenSaverClient() {
               </div>
             )}
             <Toggle
+              aria-label="Enable Ponytail"
               checked={ponytailEnabled}
               onChange={() => handlePonytailEnabled(!ponytailEnabled)}
             />
           </div>
         </div>
-        {/* PXPIPE hidden from UI — experimental, not exposed to users yet */}
-        {false && (
         <div className="flex items-center justify-between pt-4 mt-4 border-t border-border gap-4 flex-wrap">
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-3 flex-wrap">
@@ -782,6 +789,7 @@ export default function TokenSaverClient() {
               </span>
               <button
                 type="button"
+                aria-label={pxpipeStatus.installed ? "Manage PXPIPE" : "Setup PXPIPE"}
                 onClick={() => setShowPxpipeModal(true)}
                 className="text-xs text-primary underline hover:opacity-80"
               >
@@ -801,12 +809,12 @@ export default function TokenSaverClient() {
             </p>
           </div>
           <Toggle
+            aria-label="Enable PXPIPE"
             checked={pxpipeEnabled}
-            disabled={!pxpipeStatus.installed}
+            disabled={pxpipeActionLoading || (!pxpipeEnabled && (!pxpipeStatus.installed || pxpipeStatus.unavailable))}
             onChange={() => handlePxpipeEnabled(!pxpipeEnabled)}
           />
         </div>
-        )}
       </Card>
 
       <Modal
@@ -823,7 +831,7 @@ export default function TokenSaverClient() {
               {headroomStatusLabel}
             </span>
           </div>
-          {headroomRunning && (
+          {headroomCanManage && headroomRunning && headroomLocalUrl && (
             <a
               href="/api/headroom/proxy/dashboard"
               target="_blank"
@@ -834,8 +842,9 @@ export default function TokenSaverClient() {
             </a>
           )}
           <div className="flex flex-col gap-1">
-            <p className="text-sm font-medium">Proxy URL</p>
             <Input
+              label="Proxy URL"
+              disabled={headroomStatus.canManage === false}
               value={headroomUrl}
               onChange={(e) => setHeadroomUrl(e.target.value)}
               onBlur={handleHeadroomUrlBlur}
@@ -847,7 +856,9 @@ export default function TokenSaverClient() {
               like http://headroom:8787.
             </p>
           </div>
-          {headroomManaged ? (
+          {headroomStatus.canManage === false ? (
+            <p className="text-sm text-text-muted">Manage Headroom on the router host. Installed extras are shown for reference.</p>
+          ) : headroomManaged ? (
             <Button
               onClick={handleHeadroomStop}
               variant="ghost"
@@ -877,7 +888,7 @@ export default function TokenSaverClient() {
               Local setup requires Python 3.11 or newer with venv support.
             </p>
           ) : null}
-          {headroomLocalUrl && headroomStatus.python && (!headroomStatus.managedProfile || headroomUpdateAvailable) && (
+          {headroomCanManage && headroomLocalUrl && headroomStatus.python && (!headroomStatus.managedProfile || headroomUpdateAvailable) && (
             <Button onClick={() => installExtrasConfirmed([])} disabled={extrasActionLoading} fullWidth>
               {extrasActionLoading ? "Installing…" : headroomUpdateAvailable ? "Update Headroom" : "Install managed Headroom"}
             </Button>
@@ -912,7 +923,7 @@ export default function TokenSaverClient() {
       </Modal>
 
       <Modal
-        isOpen={false}
+        isOpen={showPxpipeModal}
         title={pxpipeStatus.installed ? "PXPIPE" : "Setup PXPIPE"}
         onClose={() => setShowPxpipeModal(false)}
       >
@@ -946,7 +957,9 @@ export default function TokenSaverClient() {
               )}
             </div>
           )}
-          {!pxpipeStatus.installed ? (
+          {pxpipeStatus.unavailable ? (
+            <p className="text-sm text-warning">PXPIPE status is unavailable. Recheck before making changes.</p>
+          ) : !pxpipeStatus.installed ? (
             <div className="flex flex-col gap-2">
               <p className="text-sm text-warning">PXPIPE is not installed.</p>
               <Button
@@ -957,8 +970,7 @@ export default function TokenSaverClient() {
                 {pxpipeActionLoading || pxpipeStatus.installing ? "Installing…" : "Install"}
               </Button>
               <p className="text-xs text-text-muted">
-                Installs the npm package <code className="font-mono">pxpipe-proxy</code> into
-                the Kitsune Router data directory. May take a few minutes.
+                Installs the pinned <code className="font-mono">pxpipe-proxy</code> package with Bun in the private data directory. Prompt compression stays off until enabled.
               </p>
             </div>
           ) : (
@@ -989,8 +1001,9 @@ export default function TokenSaverClient() {
             </div>
           )}
           <div className="flex flex-col gap-1">
-            <p className="text-sm font-medium">Minimum prompt size (chars)</p>
             <Input
+              label="Minimum prompt size (chars)"
+              type="number" min={1} step={1}
               value={String(pxpipeMinChars)}
               onChange={(e) => setPxpipeMinChars(e.target.value)}
               onBlur={handlePxpipeMinCharsBlur}
@@ -1006,7 +1019,7 @@ export default function TokenSaverClient() {
           )}
           <div className="flex gap-2">
             <Button
-              onClick={() => refreshPxpipeStatus().then(runPxpipeHealth)}
+              onClick={() => pxpipeStatus.running ? runPxpipeHealth().then(refreshPxpipeStatus) : refreshPxpipeStatus()}
               variant="ghost"
               fullWidth
             >

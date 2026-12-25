@@ -11,6 +11,8 @@
 
 import crypto from "node:crypto";
 import { discardAccountResponse, fetchWithAccountPolicy } from "../utils/accountTransport.js";
+import { inspectRetryResponse } from "../utils/retryResponse.js";
+import { checkAttemptWindow } from "../services/attemptBudget.js";
 import { getRefreshProxyKey } from "../services/tokenRefresh/dedup.js";
 
 export const ZED_WEB_BASE_URL = "https://zed.dev";
@@ -309,6 +311,7 @@ export async function zedLlmFetch(credentials, path, options = {}) {
   const url = zedUrl(config, "llmBaseUrl", path, ZED_LLM_BASE_URL);
   const buildRequest = async (forceRefresh) => {
     const token = await fetchZedLlmToken(credentials, { ...options, forceRefresh });
+    checkAttemptWindow(options.attemptBudget, options.signal);
     return fetchWithAccountPolicy(url, {
       ...options.fetchOptions,
       headers: {
@@ -321,6 +324,17 @@ export async function zedLlmFetch(credentials, path, options = {}) {
 
   let response = await buildRequest(false);
   if (shouldRefreshZedLlmToken(response)) {
+    // Token advisories can accompany an accepted generation. Only repeat an
+    // inference POST on an inspected, unambiguous authorization rejection.
+    if (options.fetchOptions?.method === "POST") {
+      if (![401, 403].includes(response.status) || options.attemptBudget?.canRetry(response.status) === false) return response;
+      try {
+        if (await inspectRetryResponse(response, "zed", options.signal) === null || options.attemptBudget?.expired()) return response;
+      } catch (error) {
+        discardAccountResponse(response);
+        throw error;
+      }
+    }
     discardAccountResponse(response);
     options.signal?.throwIfAborted();
     response = await buildRequest(true);

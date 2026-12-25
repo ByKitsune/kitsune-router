@@ -1,49 +1,23 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { memo } from "react";
 import PropTypes from "prop-types";
 import Card from "@/shared/components/Card";
 import Tooltip from "@/shared/components/Tooltip";
 import UsageCost from "@/shared/components/UsageCost";
 import { fmt, fmtCompact } from "@/shared/utils/format";
 
-// Animate updates from the last displayed value, rather than replaying from zero
-// whenever the live usage stream updates another part of the page.
-function MetricValue({ value, compact = false }) {
-  const target = Number.isFinite(value) ? value : 0;
-  const [displayed, setDisplayed] = useState(target);
-  const current = useRef(target);
-  useEffect(() => {
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      const frame = requestAnimationFrame(() => {
-        current.current = target;
-        setDisplayed(target);
-      });
-      return () => cancelAnimationFrame(frame);
-    }
-    const from = current.current;
-    if (from === target) return;
-    let frame;
-    let started;
-    const tick = (time) => {
-      started ??= time;
-      const progress = Math.min((time - started) / 650, 1);
-      current.current = from + (target - from) * (1 - (1 - progress) ** 4);
-      setDisplayed(Math.round(current.current));
-      if (progress < 1) frame = requestAnimationFrame(tick);
-    };
-    frame = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(frame);
-  }, [target]);
-  return <span className="tabular-nums">{compact ? fmtCompact(displayed) : fmt(displayed)}</span>;
-}
+const reported = value => Number.isSafeInteger(value) && value >= 0;
 
-export default function OverviewCards({ stats }) {
+// Render each snapshot atomically. Interpolating counts can leave the cards
+// showing different periods or a number that no provider ever reported.
+function OverviewCards({ stats }) {
+  const missingSplit = !reported(stats.totalPromptTokens) || !reported(stats.totalCompletionTokens);
   const metrics = [
     { label: "Total requests", value: stats.totalRequests, icon: "swap_vert", note: "Gateway requests", color: "text-primary" },
-    { label: "Input tokens", value: stats.totalPromptTokens, icon: "north_east", note: "Includes cached input", color: "text-primary", compact: true },
-    { label: "Cached tokens", value: stats.totalCachedTokens, icon: "database", note: "Reused context", color: "text-info", compact: true },
-    { label: "Output tokens", value: stats.totalCompletionTokens, icon: "south_west", note: "Generated responses", color: "text-success", compact: true },
+    { label: "Input tokens", value: stats.totalPromptTokens, icon: "north_east", note: "Includes cached input", color: "text-primary" },
+    { label: "Cached tokens", value: stats.totalCachedTokens, icon: "database", note: "Reused context", color: "text-info" },
+    { label: "Output tokens", value: stats.totalCompletionTokens, icon: "south_west", note: "Generated responses", color: "text-success" },
   ];
   return (
     <Card className="usage-metrics overflow-hidden" padding="none">
@@ -54,12 +28,12 @@ export default function OverviewCards({ stats }) {
             <span className="text-xs font-medium text-text-muted">{metric.label}</span>
             <span aria-hidden="true" className={`material-symbols-outlined text-[18px] ${metric.color}`}>{metric.icon}</span>
           </div>
-          <Tooltip text={`${fmt(metric.value)} ${metric.label.toLowerCase()}`}>
-            <span className="block truncate text-[clamp(1.55rem,2.1vw,2rem)] font-semibold leading-tight tracking-[-0.055em] text-text-main">
-              <MetricValue value={metric.value} compact={metric.compact} />
+          <Tooltip text={reported(metric.value) ? `${fmt(metric.value)} ${metric.label.toLowerCase()}` : null}>
+            <span className="block truncate text-[clamp(1.55rem,2.1vw,2rem)] font-semibold leading-tight tracking-[-0.055em] text-text-main tabular-nums">
+              {reported(metric.value) ? fmtCompact(metric.value) : "—"}
             </span>
           </Tooltip>
-          <span className="mt-auto text-xs text-text-subtle">{metric.note}</span>
+          <span className="mt-auto text-xs text-text-subtle">{reported(metric.value) ? metric.note : "Not specified"}</span>
         </div>
       ))}
       <div className="usage-metric usage-cost-card col-span-2 flex min-w-0 flex-col gap-3 p-4 sm:p-5 xl:col-span-1">
@@ -68,11 +42,18 @@ export default function OverviewCards({ stats }) {
           <span aria-hidden="true" className="material-symbols-outlined text-[18px] text-primary">payments</span>
         </div>
         <div className="break-words text-2xl font-semibold leading-tight tracking-[-0.04em] text-primary tabular-nums">
-          {stats.totalCost !== null && "~"}<UsageCost value={stats.totalCost} coverage={stats.costCoverage?.totalCost} />
+          <UsageCost value={stats.totalCost} coverage={stats.costCoverage?.totalCost} />
         </div>
         <span className="mt-auto text-xs leading-5 text-text-subtle">Estimated, not actual billing</span>
       </div>
       </div>
+      {missingSplit && reported(stats.totalTokens) && (
+        <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 border-t border-border-subtle px-4 py-3 text-xs sm:px-5">
+          <span className="font-medium">Total tokens</span>
+          <strong className="tabular-nums">{fmt(stats.totalTokens)}</strong>
+          <span className="text-text-muted">The input and output breakdown is incomplete.</span>
+        </div>
+      )}
     </Card>
   );
 }
@@ -80,3 +61,5 @@ export default function OverviewCards({ stats }) {
 OverviewCards.propTypes = {
   stats: PropTypes.object.isRequired,
 };
+
+export default memo(OverviewCards);

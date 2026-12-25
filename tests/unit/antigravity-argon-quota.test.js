@@ -117,13 +117,13 @@ const expectedWarningsByTest = {
   "Antigravity Argon usage API > keeps valid per-model quota when optional summary fails with transport": [
     [
       "[Antigravity Usage] Quota summary unavailable:",
-      "synthetic summary unavailable"
+      "transport"
     ]
   ],
   "Antigravity Argon usage API > keeps valid per-model quota when optional summary fails with invalid-json": [
     [
       "[Antigravity Usage] Quota summary unavailable:",
-      "Unexpected token 'i', \"invalid-json\" is not valid JSON"
+      "invalid_response"
     ]
   ],
   "Antigravity independent family account selection > recovers a native-target circuit block through its public alias without clearing another tier": [
@@ -235,21 +235,7 @@ const expectedWarningsByTest = {
 
 afterEach(() => {
   try {
-    // JSON.parse error wording differs between Node and Bun.
-    const canonicalMessage = message => /Unexpected token|not valid JSON|JSON Parse error/.test(message)
-      ? "<json-parse-error>" : message;
-    const canonical = value => {
-      if (value instanceof Error) return { name: value.name, message: canonicalMessage(value.message) };
-      if (value && typeof value === "object" && typeof value.message === "string") {
-        return { ...value, message: canonicalMessage(value.message) };
-      }
-      if (typeof value === "string") return canonicalMessage(value);
-      return value;
-    };
-    const normalize = list => list.map(args => args.map(canonical));
-    const warnings = warningSpy.mock.calls.map(args => args.map(value => value instanceof Error
-      ? { name: value.name, message: value.message } : value));
-    expect(normalize(warnings)).toEqual(normalize(expectedWarningsByTest[expect.getState().currentTestName] || []));
+    expect(warningSpy.mock.calls).toEqual(expectedWarningsByTest[expect.getState().currentTestName] || []);
     expect(errorSpy).not.toHaveBeenCalled();
   } finally {
     warningSpy.mockRestore();

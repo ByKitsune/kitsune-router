@@ -1,8 +1,21 @@
 import { BaseExecutor } from "./base.js";
 import { PROVIDERS } from "../config/providers.js";
 import { SSE_DONE, SSE_HEADERS_NO_BUFFER } from "../utils/sseConstants.js";
-import { sseChunk } from "../utils/sse.js";
-import { fetchWithAccountPolicy } from "../utils/accountTransport.js";
+import { setImmediate as yieldToIO } from "node:timers/promises";
+import { createSSEParser, parseSSEEvent, SSE_LIMITS, sseChunk } from "../utils/sse.js";
+import { discardAccountResponse, fetchWithAccountPolicy, getAccountRoutingPolicy, isAccountRoutingFailure } from "../utils/accountTransport.js";
+import { RETRY_INSPECTION, retryVetoResponses, unconfirmedDelivery } from "../config/accountTransport.js";
+import { unmarkedManagedRelayDenials } from "../config/managedRelay.js";
+import { UPSTREAM_JSON_MAX_BYTES, UPSTREAM_JSON_TIMEOUT_MS } from "../config/runtimeConfig.js";
+import { readMediaBody } from "../utils/mediaBody.js";
+import { completeErrorFraming, MAX_UPSTREAM_ACCOUNTING_BYTES, parseErrorJson } from "../utils/error.js";
+import { classifyProviderAccess } from "../services/providerAccess.js";
+import { FORMATS } from "../translator/formats.js";
+import { OPENAI_BLOCK, OPENAI_FINISH, ROLE } from "../translator/schema/index.js";
+import { buildChunk } from "../translator/concerns/chunk.js";
+import { extractResponseError } from "../translator/concerns/responseError.js";
+import { reportedUsageCost, toOpenAIUsage } from "../translator/concerns/usage.js";
+import { mergeUsageSnapshot } from "../utils/usageTracking.js";
 
 const PPLX_SSE_ENDPOINT = PROVIDERS["perplexity-web"].baseUrl;
 const PPLX_API_VERSION = "2.18";
@@ -29,134 +42,35 @@ const GROK_TAG_RE = /<grok:[^>]*>.*?<\/grok:[^>]*>/gs;
 const GROK_SELF_RE = /<grok:[^>]*\/>/g;
 const XML_DECL_RE = /<[?]xml[^?]*[?]>/g;
 const RESPONSE_TAG_RE = /<\/?response\b[^>]*>/gi;
-const MULTI_SPACE = / {2,}/g;
-const MULTI_NL = /\n{3,}/g;
+const MAX_QUERY_CHARS = 96000;
+const EMPTY_EVENTS = new Set(["end_of_stream", "error"]);
 
-const SESSION_MAX_AGE_MS = 3600_000;
-const SESSION_MAX_ENTRIES = 200;
-
-const sessionCache = new Map();
-
-// FNV-1a hash for session key lookup
-function sessionKey(history) {
-  const parts = history.map((h) => `${h.role}:${h.content}`).join("\n");
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < parts.length; i++) {
-    hash ^= parts.charCodeAt(i);
-    hash = (hash * 0x01000193) >>> 0;
-  }
-  return hash.toString(16).padStart(8, "0");
-}
-
-function sessionLookup(history) {
-  if (history.length === 0) return null;
-  const key = sessionKey(history);
-  const entry = sessionCache.get(key);
-  if (!entry) return null;
-  if (Date.now() - entry.ts > SESSION_MAX_AGE_MS) {
-    sessionCache.delete(key);
-    return null;
-  }
-  return entry.backendUuid;
-}
-
-function sessionStore(history, currentMsg, responseText, backendUuid) {
-  if (!backendUuid) return;
-  const full = [...history, { role: "user", content: currentMsg }, { role: "assistant", content: responseText }];
-  const key = sessionKey(full);
-  sessionCache.set(key, { backendUuid, ts: Date.now() });
-  if (sessionCache.size > SESSION_MAX_ENTRIES) {
-    let oldestKey = null;
-    let oldestTs = Infinity;
-    for (const [k, v] of sessionCache) {
-      if (v.ts < oldestTs) { oldestTs = v.ts; oldestKey = k; }
-    }
-    if (oldestKey) sessionCache.delete(oldestKey);
-  }
-}
-
-function cleanResponse(text, strip = true) {
+function cleanResponse(text) {
   let t = text;
   t = t.replace(XML_DECL_RE, "");
   t = t.replace(CITATION_RE, "");
   t = t.replace(GROK_TAG_RE, "");
   t = t.replace(GROK_SELF_RE, "");
   t = t.replace(RESPONSE_TAG_RE, "");
-  if (strip) {
-    t = t.replace(MULTI_SPACE, " ");
-    t = t.replace(MULTI_NL, "\n\n");
-    t = t.trim();
-  }
   return t;
 }
 
-async function* readPplxSseEvents(body, signal) {
-  const reader = body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let dataLines = [];
-
-  function flush() {
-    if (dataLines.length === 0) return null;
-    const payload = dataLines.join("\n");
-    dataLines = [];
-    const trimmed = payload.trim();
-    if (!trimmed || trimmed === "[DONE]") return "done";
-    try { return JSON.parse(trimmed); } catch { return null; }
-  }
-
-  try {
-    while (true) {
-      if (signal?.aborted) return;
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      while (true) {
-        const idx = buffer.indexOf("\n");
-        if (idx < 0) break;
-        const rawLine = buffer.slice(0, idx);
-        buffer = buffer.slice(idx + 1);
-        const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-        if (line === "") {
-          const parsed = flush();
-          if (parsed === "done") return;
-          if (parsed) yield parsed;
-          continue;
-        }
-        if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
-        if (line === "event: end_of_stream") return;
-      }
-    }
-    buffer += decoder.decode();
-    if (buffer.trim().startsWith("data:")) dataLines.push(buffer.trim().slice(5).trimStart());
-    const tail = flush();
-    if (tail && tail !== "done") yield tail;
-  } finally {
-    await reader.cancel().catch(() => {});
-    reader.releaseLock();
-  }
-}
-
 function parseOpenAIMessages(messages) {
-  let systemMsg = "";
+  const instructions = [];
   const history = [];
   for (const msg of messages) {
-    let role = String(msg.role || "user");
-    if (role === "developer") role = "system";
+    const role = msg?.role || ROLE.USER;
     let content = "";
-    if (typeof msg.content === "string") content = msg.content;
-    else if (Array.isArray(msg.content)) {
-      content = msg.content.filter((c) => c.type === "text").map((c) => String(c.text || "")).join(" ");
+    if (typeof msg?.content === "string") content = msg.content;
+    else if (Array.isArray(msg?.content)) {
+      content = msg.content.map(part => typeof part === "string" ? part : part?.text ?? "").join(" ");
     }
     if (!content.trim()) continue;
-    if (role === "system") systemMsg += content + "\n";
-    else if (role === "user" || role === "assistant") history.push({ role, content });
+    if (role === ROLE.SYSTEM || role === ROLE.DEVELOPER) instructions.push(content);
+    else if (role === ROLE.USER || role === ROLE.ASSISTANT) history.push({ role, content });
   }
-  let currentMsg = "";
-  if (history.length > 0 && history[history.length - 1].role === "user") {
-    currentMsg = history.pop().content;
-  }
-  return { systemMsg, history, currentMsg };
+  const currentMsg = history.at(-1)?.role === ROLE.USER ? history.pop().content : "";
+  return { systemMsg: instructions.join("\n"), history, currentMsg };
 }
 
 function buildPplxRequestBody(query, mode, modelPref, followUpUuid) {
@@ -206,188 +120,261 @@ function buildQuery(parsed, followUpUuid, tools) {
   if (parsed.history.length > 0) obj.history = parsed.history;
   if (parsed.currentMsg) obj.query = parsed.currentMsg;
   else if (parsed.history.length === 0) obj.query = "";
-  const json = JSON.stringify(obj);
-  return json.length > 96000 ? json.slice(-96000) : json;
+  return JSON.stringify(obj);
 }
 
-async function* extractContent(eventStream, signal) {
-  let fullAnswer = "";
-  let backendUuid = null;
-  let seenLen = 0;
-  const seenThinking = new Set();
-
-  for await (const event of readPplxSseEvents(eventStream, signal)) {
-    if (event.error_code || event.error_message) {
-      yield { error: event.error_message || `Perplexity error: ${event.error_code}`, done: true };
-      return;
-    }
-    if (event.backend_uuid) backendUuid = event.backend_uuid;
-
-    const blocks = event.blocks ?? [];
-    for (const block of blocks) {
-      const usage = block.intended_usage ?? "";
-
-      if (usage === "pro_search_steps" && block.plan_block?.steps) {
-        for (const step of block.plan_block.steps) {
-          if (step.step_type === "SEARCH_WEB") {
-            for (const q of step.search_web_content?.queries ?? []) {
-              const qr = q.query ?? "";
-              if (qr && !seenThinking.has(qr)) {
-                seenThinking.add(qr);
-                yield { thinking: `Searching: ${qr}`, backendUuid: backendUuid ?? undefined };
-              }
-            }
-          } else if (step.step_type === "READ_RESULTS") {
-            for (const u of (step.read_results_content?.urls ?? []).slice(0, 3)) {
-              if (u && !seenThinking.has(u)) {
-                seenThinking.add(u);
-                yield { thinking: `Reading: ${u}`, backendUuid: backendUuid ?? undefined };
-              }
-            }
-          }
-        }
-      }
-
-      if (usage === "plan" && block.plan_block?.goals) {
-        for (const goal of block.plan_block.goals) {
-          const desc = goal.description ?? "";
-          if (desc && !seenThinking.has(desc)) {
-            seenThinking.add(desc);
-            yield { thinking: desc, backendUuid: backendUuid ?? undefined };
-          }
-        }
-      }
-
-      if (!usage.includes("markdown")) continue;
-      const mb = block.markdown_block;
-      if (!mb) continue;
-      const chunks = mb.chunks ?? [];
-      if (chunks.length === 0) continue;
-
-      if (mb.progress === "DONE") {
-        fullAnswer = chunks.join("");
-      } else {
-        const chunkText = chunks.join("");
-        const cumulative = fullAnswer + chunkText;
-        if (cumulative.length > seenLen) {
-          const delta = cumulative.slice(seenLen);
-          fullAnswer = cumulative;
-          seenLen = cumulative.length;
-          yield { delta, answer: fullAnswer, backendUuid: backendUuid ?? undefined };
-        }
-      }
-    }
-
-    if (blocks.length === 0 && event.text) {
-      const t = event.text.trim();
-      if (t.length > seenLen) {
-        const delta = t.slice(seenLen);
-        fullAnswer = t;
-        seenLen = t.length;
-        yield { delta, answer: fullAnswer, backendUuid: backendUuid ?? undefined };
-      }
-    }
-
-    if (event.final || event.status === "COMPLETED") break;
+function reportedUsage(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const responses = raw.input_tokens !== undefined || raw.output_tokens !== undefined;
+  if (!responses && raw.prompt_tokens === undefined && raw.completion_tokens === undefined && raw.total_tokens === undefined) {
+    const cost = reportedUsageCost(raw);
+    return cost === undefined ? null : { cost };
   }
-  yield { delta: "", answer: fullAnswer, backendUuid: backendUuid ?? undefined, done: true };
+  return toOpenAIUsage(raw, responses ? "responses" : "openai");
 }
 
-function buildStreamingResponse(eventStream, model, cid, created, history, currentMsg, signal) {
-  const encoder = new TextEncoder();
-  return new ReadableStream({
-    async start(controller) {
-      try {
-        controller.enqueue(encoder.encode(sseChunk({
-          id: cid, object: "chat.completion.chunk", created, model, system_fingerprint: null,
-          choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null, logprobs: null }],
-        })));
+function providerFailure(event, httpStatus) {
+  const raw = event?.error && typeof event.error === "object" && !Array.isArray(event.error) ? event.error : event;
+  const code = raw?.code ?? raw?.error_code;
+  const numericStatus = [raw?.statusCode, raw?.status_code, raw?.status]
+    .find(status => (typeof status === "number" || typeof status === "string") && /^[45]\d{2}$/.test(status));
+  const error = { code, type: raw?.type, statusCode: numericStatus };
+  const denial = classifyProviderAccess("perplexity-web", httpStatus ?? 200, { error });
+  const status = denial?.status ?? httpStatus ?? extractResponseError({ error }).status;
+  const message = denial?.message ?? (status === 401 ? "Upstream authentication failed. Check your session."
+    : status === 403 ? "The upstream service denied this request."
+    : status === 429 ? "The upstream service rate limited this request."
+    : "The upstream service failed to complete this request.");
+  // Preserve the verified native code across the internal Chat bridge. The
+  // shared classifier derives its own private decision at the consumer.
+  return { message, type: "upstream_error", statusCode: status,
+    code: denial ? (code ?? raw.type) : "upstream_error" };
+}
 
-        let fullAnswer = "";
-        let respBackendUuid = null;
+function errorResponse(error, usage, upstream) {
+  const headers = new Headers({ "x-should-retry": "false" });
+  for (const name of ["retry-after", "retry-after-ms", "x-request-id"]) {
+    const value = upstream?.headers.get(name);
+    if (value) headers.set(name, value);
+  }
+  return Response.json({ error, ...(usage && { usage }) }, { status: error.statusCode, headers });
+}
 
-        for await (const chunk of extractContent(eventStream, signal)) {
-          if (chunk.backendUuid) respBackendUuid = chunk.backendUuid;
-          if (chunk.error) {
-            controller.enqueue(encoder.encode(sseChunk({
-              id: cid, object: "chat.completion.chunk", created, model, system_fingerprint: null,
-              choices: [{ index: 0, delta: { content: `[Error: ${chunk.error}]` }, finish_reason: null, logprobs: null }],
-            })));
-            break;
-          }
-          if (chunk.thinking) {
-            controller.enqueue(encoder.encode(sseChunk({
-              id: cid, object: "chat.completion.chunk", created, model, system_fingerprint: null,
-              choices: [{ index: 0, delta: { reasoning_content: chunk.thinking + "\n" }, finish_reason: null, logprobs: null }],
-            })));
-            continue;
-          }
-          if (chunk.done) { fullAnswer = chunk.answer || fullAnswer; break; }
-          let dt = chunk.delta || "";
-          if (dt) {
-            dt = cleanResponse(dt, false);
-            if (dt) {
-              controller.enqueue(encoder.encode(sseChunk({
-                id: cid, object: "chat.completion.chunk", created, model, system_fingerprint: null,
-                choices: [{ index: 0, delta: { content: dt }, finish_reason: null, logprobs: null }],
-              })));
-            }
-          }
-          if (chunk.answer) fullAnswer = chunk.answer;
+async function httpFailure(response, signal) {
+  retryVetoResponses.add(response);
+  // The shared HTTP reader owns structured responses, including the private
+  // relay marker. A web frontend can also return endless plain text or HTML.
+  if (!response.ok && (/json/i.test(response.headers.get("content-type")) || unmarkedManagedRelayDenials.has(response))) return response;
+  let data;
+  try {
+    const bytes = await readMediaBody(response, {
+      signal, maxBytes: MAX_UPSTREAM_ACCOUNTING_BYTES,
+      timeoutMs: response.ok ? RETRY_INSPECTION.timeoutMs : RETRY_INSPECTION.untypedTimeoutMs,
+    });
+    if (completeErrorFraming(response, bytes.length)) data = parseErrorJson(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  } catch {
+    signal?.throwIfAborted();
+  }
+  const status = response.ok ? (isFailure(data) ? undefined : 502) : response.status;
+  return errorResponse(providerFailure(data, status), reportedUsage(data?.usage ?? data?.error?.usage), response);
+}
+
+function isFailure(event) {
+  return event?.type === "error" || event?.error || event?.error_code || event?.error_message ||
+    ["FAILED", "ERROR", "ABORTED", "CANCELLED", "BLOCKED"].includes(event?.status);
+}
+
+function* searchSteps(block) {
+  if (block?.intended_usage === "pro_search_steps") {
+    for (const step of block.plan_block?.steps ?? []) {
+      if (step.step_type === "SEARCH_WEB") {
+        for (const entry of step.search_web_content?.queries ?? []) {
+          if (typeof entry?.query === "string" && entry.query) yield `Searching: ${entry.query}`;
         }
+      } else if (step.step_type === "READ_RESULTS") {
+        for (const url of (step.read_results_content?.urls ?? []).slice(0, 3)) {
+          if (typeof url === "string" && url) yield `Reading: ${url}`;
+        }
+      }
+    }
+  } else if (block?.intended_usage === "plan") {
+    for (const goal of block.plan_block?.goals ?? []) {
+      if (typeof goal?.description === "string" && goal.description) yield goal.description;
+    }
+  }
+}
 
-        controller.enqueue(encoder.encode(sseChunk({
-          id: cid, object: "chat.completion.chunk", created, model, system_fingerprint: null,
-          choices: [{ index: 0, delta: {}, finish_reason: "stop", logprobs: null }],
-        })));
-        controller.enqueue(encoder.encode(SSE_DONE));
+function* decodeEvent(frame, state) {
+  const end = frame.event === "end_of_stream";
+  if (!frame.data.trim() && !end && frame.event !== "error") return;
+  const event = frame.data.trim() ? parseSSEEvent(frame) : {};
+  const raw = event.usage ?? event.error?.usage;
+  const usage = reportedUsage(raw);
+  if (usage) state.usage = mergeUsageSnapshot(state.usage, { usage: raw }, usage);
+  if (frame.event === "error" || isFailure(event)) {
+    state.error = providerFailure(event);
+    return;
+  }
+  const blocks = event.blocks ?? [];
+  if (!Array.isArray(blocks)) throw new TypeError("Invalid answer blocks");
+  for (const block of blocks) {
+    for (const step of searchSteps(block)) {
+      if (state.seen.has(step)) continue;
+      if (state.seen.size >= SSE_LIMITS.outputItems || (state.thinkingChars += step.length) > SSE_LIMITS.eventChars) {
+        throw new RangeError("Search metadata exceeds limit");
+      }
+      state.seen.add(step);
+      yield { reasoning_content: step + "\n" };
+    }
+    if (!block?.intended_usage?.includes("markdown")) continue;
+    const markdown = block.markdown_block;
+    if (!markdown?.chunks?.length) continue;
+    if (!Array.isArray(markdown.chunks) || markdown.chunks.some(text => typeof text !== "string")) throw new TypeError("Invalid answer text");
+    const text = markdown.chunks.join("");
+    const delta = answerDelta(text, markdown.progress === "DONE", state);
+    if (delta) yield { content: delta };
+  }
+  if (!blocks.length && typeof event.text === "string" && event.text) {
+    const delta = answerDelta(event.text, true, state);
+    if (delta) yield { content: delta };
+  }
+  state.done = end || frame.data.trim() === "[DONE]" || event.final === true || event.status === "COMPLETED";
+  if (usage && !state.done) yield { usage: state.usage };
+}
 
-        sessionStore(history, currentMsg, cleanResponse(fullAnswer), respBackendUuid);
-      } catch (err) {
-        controller.enqueue(encoder.encode(sseChunk({
-          id: cid, object: "chat.completion.chunk", created, model, system_fingerprint: null,
-          choices: [{ index: 0, delta: { content: `[Stream error: ${err.message || String(err)}]` }, finish_reason: "stop", logprobs: null }],
-        })));
+// Markdown progress carries fragments; DONE and legacy text carry snapshots.
+// Emit the previously unseen suffix even for a single DONE-only answer.
+function answerDelta(text, snapshot, state) {
+  if (snapshot) {
+    const previous = state.answer.join("");
+    if (!text.startsWith(previous)) {
+      if (state.streaming) throw new TypeError("Inconsistent answer snapshots");
+      state.answer = [text];
+      state.answerChars = text.length;
+      return "";
+    }
+    state.answer = [text];
+    state.answerChars = text.length;
+    return cleanResponse(text.slice(previous.length));
+  }
+  if ((state.answerChars += text.length) > SSE_LIMITS.eventChars) throw new RangeError("Answer exceeds limit");
+  state.answer.push(text);
+  return cleanResponse(text);
+}
+
+function openAnswer(response, state, signal) {
+  const parser = createSSEParser({ emptyEvents: EMPTY_EVENTS });
+  const reader = response.body.getReader();
+  let closed = false;
+  const close = reason => {
+    if (closed) return;
+    closed = true;
+    signal?.removeEventListener("abort", abort);
+    parser.reset();
+    void reader.cancel(reason).catch(() => {});
+    reader.releaseLock();
+  };
+  const abort = () => close(signal.reason);
+  signal?.addEventListener("abort", abort, { once: true });
+  async function* events() {
+    let bytes = 0;
+    let steps = 0;
+    try {
+      while (!closed && !state.done && !state.error) {
+        signal?.throwIfAborted();
+        if (++steps % 64 === 0) await yieldToIO();
+        if (closed) break;
+        const packet = await reader.read();
+        if (closed) break;
+        if (!packet.done && !state.streaming && (bytes += packet.value.byteLength) > UPSTREAM_JSON_MAX_BYTES) {
+          throw new RangeError("Buffered response exceeds limit");
+        }
+        for (const frame of packet.done ? parser.end() : parser.feed(packet.value)) {
+          if (++steps % 64 === 0) await yieldToIO();
+          if (closed) break;
+          yield* decodeEvent(frame, state);
+          if (state.done || state.error) break;
+        }
+        if (packet.done) break;
+      }
+    } catch {
+      state.error = providerFailure(null, 502);
+    } finally {
+      close();
+    }
+    if (!state.done || !state.answerChars) state.error ??= providerFailure(null, 502);
+    signal?.throwIfAborted();
+  }
+  return { events: events(), close };
+}
+
+function streamAnswer(response, state, signal) {
+  const { events, close } = openAnswer(response, state, signal);
+  const encoder = new TextEncoder();
+  let started = false;
+  let closed = false;
+  let onAbort;
+  const stop = reason => {
+    if (closed) return;
+    closed = true;
+    signal?.removeEventListener("abort", onAbort);
+    close(reason);
+    void events.return().catch(() => {});
+  };
+  return new ReadableStream({
+    start(controller) {
+      onAbort = () => {
+        stop(signal.reason);
+        controller.error(signal.reason);
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (signal?.aborted) onAbort();
+    },
+    async pull(controller) {
+      const { value, done } = await events.next();
+      if (closed) return;
+      let frame;
+      if (done) {
+        frame = state.error ? { error: state.error } : buildChunk(state, {}, OPENAI_FINISH.STOP);
+        if (state.usage) frame.usage = state.usage;
+      } else if (value.usage) {
+        frame = { id: state.id, object: "chat.completion.chunk", created: state.created, model: state.model, choices: [], usage: value.usage };
+      } else {
+        frame = buildChunk(state, started ? value : { role: ROLE.ASSISTANT, ...value });
+        started = true;
+      }
+      controller.enqueue(encoder.encode(sseChunk(frame)));
+      if (done) {
+        stop();
         controller.enqueue(encoder.encode(SSE_DONE));
-      } finally {
         controller.close();
       }
     },
-  });
+    cancel: stop,
+  }, { highWaterMark: 0 });
 }
 
-async function buildNonStreamingResponse(eventStream, model, cid, created, history, currentMsg, signal) {
-  let fullAnswer = "";
-  let respBackendUuid = null;
+async function bufferAnswer(response, state, signal) {
+  const deadline = AbortSignal.timeout(UPSTREAM_JSON_TIMEOUT_MS);
+  const { events } = openAnswer(response, state, signal ? AbortSignal.any([signal, deadline]) : deadline);
   const thinkingParts = [];
-
-  for await (const chunk of extractContent(eventStream, signal)) {
-    if (chunk.backendUuid) respBackendUuid = chunk.backendUuid;
-    if (chunk.error) {
-      return new Response(JSON.stringify({
-        error: { message: chunk.error, type: "upstream_error", code: "PPLX_ERROR" },
-      }), { status: 502, headers: { "Content-Type": "application/json" } });
+  try {
+    for await (const delta of events) {
+      if (delta.reasoning_content) thinkingParts.push(delta.reasoning_content);
     }
-    if (chunk.thinking) { thinkingParts.push(chunk.thinking); continue; }
-    if (chunk.done) { fullAnswer = chunk.answer || fullAnswer; break; }
-    if (chunk.answer) fullAnswer = chunk.answer;
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (!deadline.aborted) throw error;
+    state.error = providerFailure(null, 504);
   }
-
-  fullAnswer = cleanResponse(fullAnswer);
-  sessionStore(history, currentMsg, fullAnswer, respBackendUuid);
-
-  const reasoningContent = thinkingParts.length > 0 ? thinkingParts.join("\n") : undefined;
-  const msg = { role: "assistant", content: fullAnswer };
-  if (reasoningContent) msg.reasoning_content = reasoningContent;
-
-  const promptTokens = Math.ceil(currentMsg.length / 4);
-  const completionTokens = Math.ceil(fullAnswer.length / 4);
-
-  return new Response(JSON.stringify({
-    id: cid, object: "chat.completion", created, model, system_fingerprint: null,
-    choices: [{ index: 0, message: msg, finish_reason: "stop", logprobs: null }],
-    usage: { prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: promptTokens + completionTokens },
-  }), { status: 200, headers: { "Content-Type": "application/json" } });
+  if (state.error) return errorResponse(state.error, state.usage, response);
+  const message = { role: ROLE.ASSISTANT, content: cleanResponse(state.answer.join("")) };
+  if (thinkingParts.length) message.reasoning_content = thinkingParts.join("").trimEnd();
+  return Response.json({
+    id: state.id, object: "chat.completion", created: state.created, model: state.model,
+    choices: [{ index: 0, message, finish_reason: OPENAI_FINISH.STOP, logprobs: null }],
+    ...(state.usage && { usage: state.usage }),
+  }, { headers: { "x-should-retry": "false" } });
 }
 
 export class PerplexityWebExecutor extends BaseExecutor {
@@ -395,46 +382,7 @@ export class PerplexityWebExecutor extends BaseExecutor {
     super("perplexity-web", PROVIDERS["perplexity-web"]);
   }
 
-  async execute({ model, body, stream, credentials, signal, log, proxyOptions = null }) {
-    signal?.throwIfAborted();
-    const messages = body?.messages;
-    if (!messages || !Array.isArray(messages) || messages.length === 0) {
-      const errResp = new Response(JSON.stringify({
-        error: { message: "Missing or empty messages array", type: "invalid_request" },
-      }), { status: 400, headers: { "Content-Type": "application/json" } });
-      return { response: errResp, url: PPLX_SSE_ENDPOINT, headers: {}, transformedBody: body };
-    }
-
-    const thinking = body?.thinking === true || (body?.reasoning_effort != null && body.reasoning_effort !== "none");
-
-    let pplxMode;
-    let modelPref;
-    if (thinking && THINKING_MAP[model]) {
-      pplxMode = "copilot";
-      modelPref = THINKING_MAP[model];
-      log?.info?.("PPLX-WEB", `Thinking mode → ${model} using ${modelPref}`);
-    } else if (MODEL_MAP[model]) {
-      [pplxMode, modelPref] = MODEL_MAP[model];
-    } else {
-      pplxMode = "copilot";
-      modelPref = model;
-      log?.info?.("PPLX-WEB", `Unmapped model ${model}, using as raw preference`);
-    }
-
-    const parsed = parseOpenAIMessages(messages);
-    const followUpUuid = sessionLookup(parsed.history);
-    if (followUpUuid) log?.info?.("PPLX-WEB", `Session continue: ${followUpUuid.slice(0, 12)}...`);
-
-    const query = buildQuery(parsed, followUpUuid, body?.tools);
-    if (!query.trim()) {
-      const errResp = new Response(JSON.stringify({
-        error: { message: "Empty query after processing", type: "invalid_request" },
-      }), { status: 400, headers: { "Content-Type": "application/json" } });
-      return { response: errResp, url: PPLX_SSE_ENDPOINT, headers: {}, transformedBody: body };
-    }
-
-    const pplxBody = buildPplxRequestBody(query, pplxMode, modelPref, followUpUuid);
-
+  buildHeaders(credentials) {
     const headers = {
       "Content-Type": "application/json",
       Accept: "text/event-stream",
@@ -451,61 +399,67 @@ export class PerplexityWebExecutor extends BaseExecutor {
       headers["Cookie"] = `__Secure-next-auth.session-token=${credentials.apiKey}`;
     }
 
-    log?.info?.("PPLX-WEB", `Query to ${model} (pref=${modelPref}, mode=${pplxMode}), len=${query.length}`);
+    return headers;
+  }
 
-    const fetchOptions = { method: "POST", headers, body: JSON.stringify(pplxBody) };
-    if (signal) fetchOptions.signal = signal;
-
-    let response;
-    try {
-      response = await fetchWithAccountPolicy(PPLX_SSE_ENDPOINT, fetchOptions, proxyOptions);
-    } catch (err) {
-      signal?.throwIfAborted();
-      log?.error?.("PPLX-WEB", `Fetch failed: ${err.message || String(err)}`);
-      const errResp = new Response(JSON.stringify({
-        error: { message: `Perplexity connection failed: ${err.message || String(err)}`, type: "upstream_error" },
-      }), { status: 502, headers: { "Content-Type": "application/json" } });
-      return { response: errResp, url: PPLX_SSE_ENDPOINT, headers, transformedBody: pplxBody };
+  async execute(options) {
+    const { model, body, stream, credentials, signal } = options;
+    signal?.throwIfAborted();
+    const invalid = (message, param = "messages", code = "invalid_request_error") => ({
+      response: Response.json({ error: { type: "invalid_request_error", message, param, code } }, { status: 400 }),
+      url: PPLX_SSE_ENDPOINT, headers: {}, transformedBody: body,
+    });
+    if (!Array.isArray(body?.messages) || !body.messages.length) return invalid("Missing or empty messages array");
+    const choice = body.tool_choice?.type ?? body.tool_choice;
+    if (choice != null && choice !== "auto" && choice !== "none") {
+      return invalid("This destination cannot invoke client tools.", "tool_choice", "unsupported_parameter");
     }
-
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => {});
-      signal?.throwIfAborted();
-      const status = response.status;
-      let errMsg = `Perplexity returned HTTP ${status}`;
-      if (status === 401 || status === 403) errMsg = "Perplexity auth failed — session cookie may be expired. Re-paste your __Secure-next-auth.session-token.";
-      else if (status === 429) errMsg = "Perplexity rate limited. Wait a moment and retry.";
-      log?.warn?.("PPLX-WEB", errMsg);
-      const errResp = new Response(JSON.stringify({
-        error: { message: errMsg, type: "upstream_error", code: `HTTP_${status}` },
-      }), { status, headers: { "Content-Type": "application/json" } });
-      return { response: errResp, url: PPLX_SSE_ENDPOINT, headers, transformedBody: pplxBody };
+    if (body.messages.some(msg => msg?.role === ROLE.TOOL || msg?.tool_calls?.length ||
+        (Array.isArray(msg?.content) && msg.content.some(part => typeof part !== "string" && part?.type !== OPENAI_BLOCK.TEXT)))) {
+      return invalid("This destination accepts only text messages.", "messages", "unsupported_parameter");
     }
-
-    if (!response.body) {
-      const errResp = new Response(JSON.stringify({
-        error: { message: "Perplexity returned empty response body", type: "upstream_error" },
-      }), { status: 502, headers: { "Content-Type": "application/json" } });
-      return { response: errResp, url: PPLX_SSE_ENDPOINT, headers, transformedBody: pplxBody };
-    }
-
-    const cid = `chatcmpl-pplx-${crypto.randomUUID().slice(0, 12)}`;
-    const created = Math.floor(Date.now() / 1000);
-
-    let finalResponse;
-    if (stream) {
-      const sseStream = buildStreamingResponse(response.body, model, cid, created, parsed.history, parsed.currentMsg, signal);
-      finalResponse = new Response(sseStream, {
-        status: 200,
-        headers: { ...SSE_HEADERS_NO_BUFFER },
-      });
+    const parsed = parseOpenAIMessages(body.messages);
+    if (!parsed.currentMsg) return invalid("A nonempty user query is required.");
+    // No authenticated client/session binding reaches this executor. A history
+    // hash is not authority to reuse a backend UUID across users or accounts.
+    const query = buildQuery(parsed, null, choice === "none" ? undefined : body.tools);
+    if (query.length > MAX_QUERY_CHARS) return invalid("The query exceeds this route's context limit.", "messages", "context_length_exceeded");
+    const thinking = body.thinking === true || (body.reasoning_effort != null && body.reasoning_effort !== "none");
+    const [mode, preference] = thinking && Object.hasOwn(THINKING_MAP, model) ? ["copilot", THINKING_MAP[model]]
+      : Object.hasOwn(MODEL_MAP, model) ? MODEL_MAP[model] : ["copilot", model];
+    const request = buildPplxRequestBody(query, mode, preference, null);
+    const policy = options.proxyOptions ?? getAccountRoutingPolicy(credentials);
+    const result = await super.execute({ ...options, body: request, transport: {
+      async fetch(url, init) {
+        try { return await (options.transport ? options.transport.fetch(url, init) : fetchWithAccountPolicy(url, init, policy)); }
+        catch (error) {
+          signal?.throwIfAborted();
+          if (isAccountRoutingFailure(error)) throw error;
+          throw unconfirmedDelivery();
+        }
+      },
+    } });
+    const { response } = result;
+    result.responseFormat = FORMATS.OPENAI;
+    result.skipAccountRetry = true;
+    if (!response.ok || /^application\/(?:[\w.-]+\+)?json(?:;|$)/i.test(response.headers.get("content-type") || "")) {
+      result.response = await httpFailure(response, signal);
+    } else if (!response.body || response.status === 206 || response.headers.has("content-range")) {
+      discardAccountResponse(response);
+      result.response = errorResponse(providerFailure(null, 502), null, response);
     } else {
-      finalResponse = await buildNonStreamingResponse(response.body, model, cid, created, parsed.history, parsed.currentMsg, signal);
+      const state = {
+        model, streaming: stream, id: `chatcmpl-pplx-${crypto.randomUUID().slice(0, 12)}`, created: Math.floor(Date.now() / 1000),
+        answer: [], answerChars: 0, seen: new Set(), thinkingChars: 0,
+      };
+      result.response = stream ? new Response(streamAnswer(response, state, signal), {
+        headers: { ...SSE_HEADERS_NO_BUFFER, "x-should-retry": "false" },
+      }) : await bufferAnswer(response, state, signal);
     }
-    return { response: finalResponse, url: PPLX_SSE_ENDPOINT, headers, transformedBody: pplxBody };
+    return result;
   }
 }
 
-export { parseOpenAIMessages, buildQuery, buildPplxRequestBody, formatToolsHint, sessionKey };
+export { parseOpenAIMessages, buildQuery, buildPplxRequestBody, formatToolsHint };
 
 export default PerplexityWebExecutor;

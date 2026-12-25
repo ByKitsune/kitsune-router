@@ -1,5 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { GET as chart } from "@/app/api/usage/chart/route.js";
+import { GET as history } from "@/app/api/usage/history/route.js";
 import { GET as keys } from "@/app/api/usage/keys/route.js";
 import { GET as stats } from "@/app/api/usage/stats/route.js";
 import { buildCreateTableSql, TABLES } from "@/lib/db/schema.js";
@@ -51,7 +53,8 @@ it("reports distinct configured keys including disabled and unused ones, preserv
   const data = await response.json();
   expect(data.period).toBe("7d");
   expect(data.keys).toEqual([
-    { keyId: "a", keyName: "Team", requests: 2, promptTokens: 24, completionTokens: 6, cost: 0.75, lastUsed: now },
+    { keyId: "a", keyName: "Team", requests: 2, promptTokens: 24, completionTokens: 6, totalTokens: 30, cost: 0.75,
+      costCoverage: { totalCost: { knownCost: 0.75, unknownRequests: 0 } }, lastUsed: now },
     expect.objectContaining({ keyId: "b", requests: 1, cost: null }),
     expect.objectContaining({ keyId: "c", requests: 0, cost: 0, lastUsed: null }),
   ]);
@@ -126,12 +129,36 @@ it("isolates concurrent filters and unfiltered stats", async () => {
   expect(values).toEqual([2, 1, 0, 5]);
 });
 
-describe.each([["keys",keys],["stats",stats]])("%s validation", (_, handle) => {
+it.each(["today", "24h", "7d", "30d", "60d"])("honors the same key and period for chart and history (%s)", async period => {
+  const read = async (handle, id) => {
+    const response = await handle(request(`keyId=${id}&period=${period}`, { cookie: "fixture-cookie" }));
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(response.status).toBe(200);
+    return response.json();
+  };
+  const [a, b, idle, snapshot] = await Promise.all([read(chart, "a"), read(chart, "b"), read(chart, "c"), read(history, "b")]);
+  expect(a.filter(bucket => bucket.requests)).toEqual([expect.objectContaining({ tokens: 30, requests: 2, cost: 0.75 })]);
+  expect(b.filter(bucket => bucket.requests)).toEqual([expect.objectContaining({ tokens: 15, requests: 1, cost: null })]);
+  expect(idle.every(bucket => bucket.requests === 0 && bucket.tokens === 0 && bucket.cost === 0)).toBe(true);
+  expect(snapshot).toMatchObject({ totalTokens: 15, totalCost: null, totalRequests: 1 });
+  expect(snapshot.recentRequests).toMatchObject([{ model: "other", keyId: "b", keyName: "Team" }]);
+  expect(JSON.stringify(snapshot)).not.toMatch(/future|synthetic-secret|retired|local|first|second/);
+});
+
+it("keeps the legacy history default and rejects unbounded charts", async () => {
+  const data = await (await history(request("keyId=a"))).json();
+  expect(data).toMatchObject({ totalRequests: 3, totalTokens: 45, totalCost: 1.75 });
+  expect((await chart(request("period=all"))).status).toBe(400);
+});
+
+describe.each([["keys", keys], ["stats", stats], ["chart", chart], ["history", history]])("%s validation", (_, handle) => {
   it("authenticates before inspecting key IDs", async () => {
     expect((await handle(request("keyId=missing", {}))).status).toBe(401);
   });
-  it.each(["keyId=", "keyId=%20", "keyId=a&keyId=b", "period=", "period=invalid", "period=today&period=all", "keyId=missing"])("rejects %s", async query => {
-    expect((await handle(request(query))).status).toBe(query === "keyId=missing" ? 404 : 400);
+  it.each(["keyId=", "keyId=%20", "keyId=a&keyId=b", "keyid=b", "keyId=a&apiKeyId=b", "period=", "period=invalid", "period=today&period=all", "keyId=missing"])("rejects %s", async query => {
+    const response = await handle(request(query));
+    expect(response.status).toBe(query === "keyId=missing" ? 404 : 400);
+    expect(response.headers.get("cache-control")).toContain("no-store");
   });
 });
 

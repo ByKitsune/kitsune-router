@@ -1,5 +1,5 @@
 // Black Forest Labs (FLUX) — async submit + polling_url
-import { nowSec, parseMediaError, assertImagePollingUrl, fetchImageProvider, POLL_INTERVAL_MS, POLL_TIMEOUT_MS } from "./_base.js";
+import { nowSec, parseMediaError, readImageProviderJson, assertImagePollingUrl, fetchImageProvider, POLL_INTERVAL_MS, POLL_TIMEOUT_MS } from "./_base.js";
 import { PROVIDER_MEDIA } from "../../providers/index.js";
 import { createAccountTransport } from "../../utils/accountTransport.js";
 
@@ -23,7 +23,7 @@ export default {
     return req;
   },
   async parseResponse(response, { headers, clientSignal, observeUsage, transport = createAccountTransport(null, { signal: clientSignal }) }) {
-    const data = await response.json();
+    const data = await readImageProviderJson(response, clientSignal);
     observeUsage?.(data);
     const pollingUrl = assertImagePollingUrl(data.polling_url, "black-forest-labs");
     const deadline = Date.now() + POLL_TIMEOUT_MS;
@@ -34,7 +34,7 @@ export default {
         const diagnostics = await parseMediaError(r, observeUsage, clientSignal);
         throw Object.assign(new Error(diagnostics.message || `BFL status ${r.status}`), { upstreamStatus: r.status });
       }
-      const s = await r.json();
+      const s = await readImageProviderJson(r, clientSignal);
       observeUsage?.(s);
       clientSignal?.throwIfAborted();
       if (s.status === "Ready") return s;

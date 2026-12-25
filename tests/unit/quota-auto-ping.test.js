@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { UPSTREAM_QUOTA_TIMEOUT_MS } from "open-sse/config/runtimeConfig.js";
 
 vi.mock("open-sse/index.js", () => ({}), { virtual: true });
@@ -15,15 +15,6 @@ vi.mock("@/lib/network/connectionProxy", () => ({
 
 vi.mock("@/app/api/usage/[connectionId]/route.js", () => ({
   refreshAndUpdateCredentials: vi.fn(),
-}));
-
-vi.mock("open-sse/providers/shared.js", async importOriginal => ({
-  ...await importOriginal(),
-  CLAUDE_CLI_SPOOF_HEADERS: { "anthropic-version": "2023-06-01" },
-}));
-
-vi.mock("open-sse/services/usage/shared.js", () => ({
-  U: () => ({ baseUrl: "https://chatgpt.com/backend-api/codex/responses" }),
 }));
 
 vi.mock("open-sse/utils/proxyFetch.js", () => ({
@@ -50,34 +41,39 @@ describe("quota auto-ping", () => {
   let state;
   let getCodexUsage;
   let getClaudeUsage;
-  let getExecutor;
-  let codexResponseText;
+  const sent = () => deps.updateProviderConnection.mock.calls.filter(([, patch]) => patch.lastPingAt);
+  const claudeResponse = () => Response.json({ type: "message", stop_reason: "end_turn", content: [{ type: "text", text: "OK" }] });
+  const claudeSession = (resetAt, extra = {}) => ({ quotas: { "session (5h)": { used: 0, total: 100, resetAt, ...extra } } });
+  const codexResponse = () => new Response('data: {"type":"response.completed","response":{"status":"completed"}}\n\ndata: [DONE]\n\n');
 
-  beforeEach(async () => {
+  const previous = Object.getOwnPropertyDescriptor(global, "__quotaAutoPing");
+  beforeAll(async () => {
     vi.resetModules();
-    vi.resetAllMocks();
     delete global.__quotaAutoPing;
-
     ({ getCodexUsage } = await import("open-sse/services/usage/codex.js"));
     ({ getClaudeUsage } = await import("open-sse/services/usage/claude.js"));
-    ({ getExecutor } = await import("open-sse/executors/index.js"));
     ({ runQuotaAutoPingTick, configureQuotaAutoPing, stopQuotaAutoPing } = await import("../../src/shared/services/quotaAutoPing.js"));
+  });
+  afterAll(() => {
+    if (previous) Object.defineProperty(global, "__quotaAutoPing", previous);
+    else delete global.__quotaAutoPing;
+    vi.resetModules();
+  });
 
+  beforeEach(() => {
+    vi.resetAllMocks();
+    Object.assign(global.__quotaAutoPing, { stopped: false, draining: false, resetCache: {}, failureCache: {}, owners: {} });
     deps = {
       getSettings: vi.fn(),
       getProviderConnectionById: vi.fn(),
       updateProviderConnection: vi.fn(),
       resolveConnectionProxyConfig: vi.fn().mockResolvedValue({}),
       refreshAndUpdateCredentials: vi.fn(async (connection) => ({ connection, refreshed: false })),
-      proxyAwareFetch: vi.fn().mockResolvedValue({ ok: true }),
+      proxyAwareFetch: vi.fn(async () => claudeResponse()),
       getExecutor: vi.fn(() => ({
-        execute: vi.fn().mockResolvedValue({ response: { ok: true, text: codexResponseText } }),
+        execute: vi.fn(async () => ({ response: codexResponse() })),
       })),
     };
-    codexResponseText = vi.fn().mockResolvedValue("");
-    getExecutor.mockReturnValue({
-      execute: vi.fn().mockResolvedValue({ response: { ok: true, text: codexResponseText } }),
-    });
     state = { running: false, resetCache: {}, failureCache: {} };
     vi.setSystemTime(new Date("2026-01-01T12:00:00.000Z"));
   });
@@ -85,10 +81,10 @@ describe("quota auto-ping", () => {
   afterEach(async () => {
     await stopQuotaAutoPing();
     vi.useRealTimers();
-    delete global.__quotaAutoPing;
   });
 
   function setAccounts(...rows) {
+    deps.updateProviderConnection.mockImplementation(async (id, patch) => Object.assign(rows.find(row => row.id === id), patch));
     deps.getProviderConnectionById.mockImplementation(async id => {
       const current = rows.find(row => row.id === id);
       return current && { isActive: true, ...current };
@@ -118,19 +114,23 @@ describe("quota auto-ping", () => {
     for (const id of codex) state.resetCache[`codex:${id}`] = "2026-01-01T17:00:00.000Z";
     const visits = [];
     const probe = async (token, proxy, options) => {
+      if (claude.includes(token) && visits.some(([visited]) => visited === token)) {
+        return claudeSession("2026-01-01T17:00:00.000Z", { isActive: true });
+      }
       visits.push([token, proxy.connectionProxyUrl, proxy.strictProxy, options?.accountId]);
       await gates.get(token).promise;
       if (token === "bad") throw new Error("quota unavailable");
-      return { quotas: claude.includes(token)
-        ? { "session (5h)": { resetAt: "2026-01-01T12:00:00.000Z" } }
-        : { session: { resetAt: "2026-01-01T17:01:00.000Z" } } };
+      return claude.includes(token)
+        ? claudeSession("2026-01-01T12:00:00.000Z")
+        : { quotas: { session: { used: 0, resetAt: "2026-01-01T17:01:00.000Z" } } };
     };
     getClaudeUsage.mockImplementation(probe);
     getCodexUsage.mockImplementation(probe);
     const commit = Promise.withResolvers();
-    deps.updateProviderConnection.mockImplementation(async id => {
-      if (id === "fifth") await commit.promise;
-      return { id };
+    const save = deps.updateProviderConnection.getMockImplementation();
+    deps.updateProviderConnection.mockImplementation(async (id, patch) => {
+      if (id === "fifth" && patch.lastPingAt) await commit.promise;
+      return save(id, patch);
     });
 
     const tick = runQuotaAutoPingTick(deps, state);
@@ -143,7 +143,7 @@ describe("quota auto-ping", () => {
       expect(visits.at(-1)[0]).toBe("fifth");
       gates.get("fifth").resolve();
       await vi.advanceTimersByTimeAsync(0);
-      expect(deps.updateProviderConnection).toHaveBeenCalledOnce();
+      expect(sent()).toHaveLength(1);
       expect(visits).toHaveLength(5);
       commit.resolve();
       await vi.advanceTimersByTimeAsync(0);
@@ -155,7 +155,7 @@ describe("quota auto-ping", () => {
       await tick;
     }
 
-    expect(deps.updateProviderConnection.mock.calls.map(([id]) => id).sort()).toEqual(["fifth", "fourth", "held", "sixth", "third"]);
+    expect(sent().map(([id]) => id).sort()).toEqual(["fifth", "fourth", "held", "sixth", "third"]);
     expect(deps.proxyAwareFetch.mock.calls.map(([, options, proxy]) =>
       [options.headers.Authorization, proxy.connectionProxyUrl])).toEqual(
       ["held", "third", "fourth"].map(id => [`Bearer ${id}`, `https://${id}.invalid`]));
@@ -194,7 +194,7 @@ describe("quota auto-ping", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("stops queued probes, cancels private reads and drains the shared Claude read without pinging", async () => {
+  it("stops queued probes and cancels both providers' private reads without pinging", async () => {
     vi.useFakeTimers();
     const ids = ["second", "third", "fourth", "queued"];
     deps.getSettings.mockResolvedValue({
@@ -205,25 +205,18 @@ describe("quota auto-ping", () => {
       { id: "shared", provider: "claude", authType: "oauth", accessToken: "shared" },
       ...ids.map(id => ({ id, provider: "codex", authType: "oauth", accessToken: id })),
     );
-    const shared = Promise.withResolvers();
-    getClaudeUsage.mockReturnValue(shared.promise);
     const aborted = [];
-    getCodexUsage.mockImplementation((token, _proxy, { signal }) => new Promise((_, reject) => {
+    const observe = (token, _proxy, { signal }) => new Promise((_, reject) => {
       signal.addEventListener("abort", () => { aborted.push(token); reject(signal.reason); }, { once: true });
-    }));
+    });
+    getCodexUsage.mockImplementation(observe);
+    getClaudeUsage.mockImplementation(observe);
     const tick = runQuotaAutoPingTick(deps);
     await vi.advanceTimersByTimeAsync(0);
-    let drained = false;
-    const stop = stopQuotaAutoPing({ drain: true }).then(() => { drained = true; });
-    try {
-      await vi.advanceTimersByTimeAsync(0);
-      expect(aborted).toEqual(ids.slice(0, 3));
-      expect(vi.getTimerCount()).toBe(0);
-      expect(drained).toBe(false);
-    } finally {
-      shared.resolve({ quotas: { "session (5h)": { resetAt: "2026-01-01T12:00:00.000Z" } } });
-      await Promise.all([tick, stop]);
-    }
+    const stop = stopQuotaAutoPing({ drain: true });
+    expect(aborted).toEqual(["shared", ...ids.slice(0, 3)]);
+    await Promise.all([tick, stop]);
+    expect(vi.getTimerCount()).toBe(0);
     expect(getCodexUsage).toHaveBeenCalledTimes(3);
     expect(deps.proxyAwareFetch).not.toHaveBeenCalled();
     expect(deps.getExecutor).not.toHaveBeenCalled();
@@ -240,7 +233,7 @@ describe("quota auto-ping", () => {
       { id: "stalled", provider: "claude", authType: "oauth", accessToken: "a" },
       { id: "slow", provider: "codex", authType: "oauth", accessToken: "b" },
     );
-    getClaudeUsage.mockResolvedValue({ quotas: { "session (5h)": { resetAt: "2026-01-01T12:00:00.000Z" } } });
+    getClaudeUsage.mockResolvedValue(claudeSession("2026-01-01T12:00:00.000Z"));
     getCodexUsage.mockImplementation((_token, _proxy, { signal }) => new Promise((_, reject) => {
       signal.addEventListener("abort", () => reject(signal.reason), { once: true });
     }));
@@ -250,20 +243,23 @@ describe("quota auto-ping", () => {
 
     const tick = runQuotaAutoPingTick(deps, state);
     await vi.advanceTimersByTimeAsync(UPSTREAM_QUOTA_TIMEOUT_MS);
-    expect(Object.keys(state.failureCache)).toEqual(["codex:slow"]);
-    expect(cancel).not.toHaveBeenCalled();
-    await vi.runAllTimersAsync();
     await tick;
+    expect(Object.keys(state.failureCache).sort()).toEqual(["claude:stalled", "codex:slow"]);
     expect(cancel).toHaveBeenCalledOnce();
     expect(response.body.locked).toBe(false);
     expect(deps.proxyAwareFetch).toHaveBeenCalledOnce();
-    expect(deps.updateProviderConnection).not.toHaveBeenCalled();
-    expect(Object.keys(state.failureCache)).toContain("claude:stalled");
+    expect(sent()).toEqual([]);
     expect(vi.getTimerCount()).toBe(0);
   });
 
   it.each([
     ["opt-out", {}], ["cap", { quotaCaps: { weekly: 70 } }], ["deactivation", { isActive: false }],
+    ["pause", { pausedUntil: "2026-01-01T13:00:00+00:00" }],
+    ["account lock", { rateLimitedUntil: "2026-01-01T13:00:00Z" }],
+    ["model lock", { "modelLock_gpt-6-luna": "2026-01-01T12:00:30Z" }],
+    ["model disabled", { providerSpecificData: { enabledModels: ["different"] } }],
+    ["policy denial", { testStatus: "restricted" }], ["reauth required", { testStatus: "needs_reauth" }],
+    ["credential ABA", { credentialEpoch: "replacement" }],
     ["credential change", { accessToken: "replacement" }], ["refresh token change", { refreshToken: "replacement" }],
     ["proxy change", { providerSpecificData: { connectionProxyUrl: "https://other.invalid" } }],
     ["same reset accepted", { lastPingedResetKey: "2026-01-01T17:01:00.000Z" }],
@@ -282,7 +278,7 @@ describe("quota auto-ping", () => {
     await admitted.promise;
     if (edit === "opt-out") connections.one = false;
     else Object.assign(row, patch);
-    pending.resolve({ quotas: { session: { resetAt: "2026-01-01T17:01:00.000Z" } } });
+    pending.resolve({ quotas: { session: { used: 1, resetAt: "2026-01-01T17:01:00.000Z" } } });
     await tick;
     expect(deps.getExecutor).not.toHaveBeenCalled();
     expect(deps.updateProviderConnection).not.toHaveBeenCalled();
@@ -303,8 +299,12 @@ describe("quota auto-ping", () => {
     const row = { id: "one", provider: "codex", authType: "oauth", isActive: true, accessToken: "token" };
     const capped = { ...row, quotaCaps: { session: 10 } };
     deps.getSettings.mockResolvedValue({ codexAutoPing: { connections: { one: true } } });
-    deps.getProviderConnectionById.mockResolvedValueOnce(row).mockResolvedValue(capped);
+    deps.getProviderConnectionById.mockResolvedValue(row);
     if (phase === "refresh") deps.refreshAndUpdateCredentials.mockResolvedValueOnce({ connection: capped });
+    else getCodexUsage.mockImplementationOnce(async () => {
+      deps.getProviderConnectionById.mockResolvedValue(capped);
+      return { quotas: { session: { used: 11, total: 100, resetAt: "2026-01-01T17:01:00.000Z" } } };
+    });
     state.resetCache["codex:one"] = "2026-01-01T17:00:00.000Z";
     getCodexUsage.mockResolvedValue({ quotas: { session: { used: 11, total: 100, resetAt: "2026-01-01T17:01:00.000Z" } } });
     await runQuotaAutoPingTick(deps, state);
@@ -325,6 +325,8 @@ describe("quota auto-ping", () => {
   it("starts the scheduler only when an account opts in", () => {
     vi.useFakeTimers();
 
+    configureQuotaAutoPing({ codexAutoPing: { connections: [true] }, claudeAutoPing: { connections: { one: "true" } } });
+    expect(vi.getTimerCount()).toBe(0);
     configureQuotaAutoPing({ codexAutoPing: { connections: {} } });
     expect(vi.getTimerCount()).toBe(0);
 
@@ -497,11 +499,97 @@ describe("quota auto-ping", () => {
         stream: true,
       },
     }));
-    expect(codexResponseText).toHaveBeenCalledTimes(1);
+    expect((await executor.execute.mock.results[0].value).response.bodyUsed).toBe(true);
     expect(deps.updateProviderConnection).toHaveBeenCalledWith("codex-1", expect.objectContaining({
       lastPingedResetAt: "2026-01-01T17:01:00.000Z",
       lastPingedResetKey: "2026-01-01T17:01:00.000Z",
     }), expect.any(Object));
+  });
+
+  it.each([
+    ["in-band error", 'data: {"type":"error","error":{"code":"usage_limit_reached"}}\n\n'],
+    ["truncated", 'data: {"type":"response.created"}\n\n'],
+    ["incomplete", 'data: {"type":"response.incomplete"}\n\n'],
+    ["sentinel only", "data: [DONE]\n\n"],
+  ])("does not mark a Codex 200 with %s as completed or replay a sliding reset", async (_kind, body) => {
+    const row = { id: "one", provider: "codex", authType: "oauth", accessToken: "token" };
+    setAccounts(row);
+    deps.getSettings.mockResolvedValue({ codexAutoPing: { connections: { one: true } } });
+    state.resetCache["codex:one"] = "2026-01-01T17:00:00.000Z";
+    getCodexUsage.mockResolvedValueOnce({ quotas: { session: { used: 1, resetAt: "2026-01-01T17:01:00.000Z" } } })
+      .mockResolvedValueOnce({ quotas: { session: { used: 1, resetAt: "2026-01-01T17:20:00.000Z" } } });
+    const execute = vi.fn(async () => ({ response: new Response(body) }));
+    deps.getExecutor.mockReturnValue({ execute });
+    await runQuotaAutoPingTick(deps, state);
+    vi.setSystemTime(new Date("2026-01-01T12:20:00.000Z"));
+    await runQuotaAutoPingTick(deps, state);
+    expect(execute).toHaveBeenCalledOnce();
+    expect(row.quotaPingAttempt.status).toBe("unconfirmed");
+    expect(row.lastPingedResetAt).toBeUndefined();
+  });
+
+  it.each([
+    ["just before reset", "2026-01-01T12:00:03Z", {}],
+    ["stale reset", "2026-01-01T09:00:00Z", {}],
+    ["already active", "2026-01-01T12:00:00Z", { isActive: true }],
+    ["unknown usage", "2026-01-01T12:00:00Z", { used: null }],
+    ["exhausted session", "2026-01-01T12:00:00Z", { used: 100, remainingPercentage: 0 }],
+  ])("does not submit a Claude generation on %s", async (_kind, reset, fields) => {
+    setAccounts({ id: "one", provider: "claude", authType: "oauth", accessToken: "token" });
+    deps.getSettings.mockResolvedValue({ claudeAutoPing: { connections: { one: true } } });
+    getClaudeUsage.mockResolvedValue(claudeSession(reset, fields));
+    await runQuotaAutoPingTick(deps, state);
+    expect(deps.proxyAwareFetch).not.toHaveBeenCalled();
+    expect(deps.updateProviderConnection).not.toHaveBeenCalled();
+  });
+
+  it("honors a weekly Claude block, and an active pause before any token or quota request", async () => {
+    const row = { id: "one", provider: "claude", authType: "oauth", accessToken: "token", pausedUntil: "2026-01-01T13:01:00+01:00" };
+    setAccounts(row);
+    deps.getSettings.mockResolvedValue({ claudeAutoPing: { connections: { one: true } } });
+    await runQuotaAutoPingTick(deps, state);
+    expect(deps.refreshAndUpdateCredentials).not.toHaveBeenCalled();
+    expect(getClaudeUsage).not.toHaveBeenCalled();
+    vi.setSystemTime(new Date(row.pausedUntil));
+    const measurement = claudeSession("2026-01-01T12:01:00Z");
+    measurement.quotas["weekly (7d)"] = { used: 100, total: 100, remainingPercentage: 0, resetAt: "2026-01-02T00:00:00Z" };
+    getClaudeUsage.mockResolvedValue(measurement);
+    await runQuotaAutoPingTick(deps, state);
+    expect(getClaudeUsage).toHaveBeenCalledOnce();
+    expect(deps.proxyAwareFetch).not.toHaveBeenCalled();
+    expect(row.pausedUntil).toBe("2026-01-01T13:01:00+01:00");
+  });
+
+  it("releases a losing pre-delivery claim when an operator pauses while it commits", async () => {
+    const row = { id: "one", provider: "claude", authType: "oauth", accessToken: "token" };
+    setAccounts(row);
+    deps.getSettings.mockResolvedValue({ claudeAutoPing: { connections: { one: true } } });
+    getClaudeUsage.mockResolvedValueOnce(claudeSession("2026-01-01T12:00:00Z"))
+      .mockResolvedValueOnce(claudeSession("2026-01-01T12:00:00Z"))
+      .mockResolvedValueOnce(claudeSession("2026-01-01T17:00:00Z", { isActive: true }));
+    deps.updateProviderConnection.mockImplementationOnce(async (_id, patch) =>
+      Object.assign(row, patch, { pausedUntil: "2026-01-01T12:01:00Z" }));
+    await runQuotaAutoPingTick(deps, state);
+    expect(deps.proxyAwareFetch).not.toHaveBeenCalled();
+    expect(row.quotaPingAttempt).toBeNull();
+    vi.setSystemTime(new Date(row.pausedUntil));
+    await runQuotaAutoPingTick(deps, state);
+    expect(deps.proxyAwareFetch).toHaveBeenCalledOnce();
+    expect(row.lastPingedResetKey).toBe("2026-01-01T12:00:00.000Z");
+  });
+
+  it("discards a previous registration's observed reset after a same-ID replacement", async () => {
+    const row = { id: "one", provider: "claude", authType: "oauth", accessToken: "token" };
+    setAccounts(row);
+    deps.getSettings.mockResolvedValue({ claudeAutoPing: { connections: { one: true } } });
+    getClaudeUsage.mockResolvedValueOnce(claudeSession("2026-01-01T12:01:00Z"))
+      .mockResolvedValueOnce(claudeSession("2026-01-01T17:01:00Z"));
+    await runQuotaAutoPingTick(deps, state);
+    row.credentialEpoch = "new";
+    vi.setSystemTime(new Date("2026-01-01T12:01:01Z"));
+    await runQuotaAutoPingTick(deps, state);
+    expect(getClaudeUsage).toHaveBeenCalledTimes(2);
+    expect(deps.proxyAwareFetch).not.toHaveBeenCalled();
   });
 
   it("does not ping same Codex reset twice when seconds drift", async () => {
@@ -531,10 +619,10 @@ describe("quota auto-ping", () => {
     const connection = { id: "claude-1", provider: "claude", authType: "oauth", accessToken: "token" };
     deps.getSettings.mockResolvedValue({ claudeAutoPing: { connections: { "claude-1": true } } });
     setAccounts(connection);
-    deps.updateProviderConnection.mockImplementation(async (_id, patch) => Object.assign(connection, patch));
     getClaudeUsage.mockReset()
-      .mockResolvedValueOnce({ quotas: { "session (5h)": { resetAt: "2026-01-01T12:00:00.000Z" } } })
-      .mockResolvedValue({ quotas: { "session (5h)": { resetAt: "2026-01-01T17:00:00.000Z" } } });
+      .mockResolvedValueOnce(claudeSession("2026-01-01T12:00:00.000Z"))
+      .mockResolvedValueOnce(claudeSession("2026-01-01T17:00:00.000Z"))
+      .mockResolvedValue(claudeSession("2026-01-01T17:00:00.000Z", { isActive: true }));
     vi.setSystemTime(new Date(`2026-01-01T11:59:${seconds}.000Z`));
     await runQuotaAutoPingTick(deps, state);
     expect(deps.proxyAwareFetch).not.toHaveBeenCalled();
@@ -550,24 +638,27 @@ describe("quota auto-ping", () => {
     expect(deps.proxyAwareFetch).toHaveBeenCalledTimes(1);
 
     vi.setSystemTime(new Date("2026-01-01T17:00:30.000Z"));
-    getClaudeUsage.mockResolvedValue({ quotas: { "session (5h)": { resetAt: "2026-01-01T22:00:00.000Z" } } });
+    getClaudeUsage.mockResolvedValueOnce(claudeSession("2026-01-01T22:00:00.000Z"))
+      .mockResolvedValue(claudeSession("2026-01-01T22:00:00.000Z", { isActive: true }));
     await runQuotaAutoPingTick(deps, state);
     expect(deps.proxyAwareFetch).toHaveBeenCalledTimes(2);
     expect(connection.lastPingedResetKey).toBe("2026-01-01T17:00:00.000Z");
   });
 
-  it.each(["HTTP", "transport"])("retains a missed Claude deadline across %s failure until cooldown retry succeeds", async failure => {
+  it.each(["HTTP", "transport"])("retains a missed Claude deadline after a definite %s rejection until cooldown retry succeeds", async failure => {
     const connection = { id: "claude-1", provider: "claude", authType: "oauth", accessToken: "token" };
     deps.getSettings.mockResolvedValue({ claudeAutoPing: { connections: { "claude-1": true } } });
     setAccounts(connection);
     state.resetCache["claude:claude-1"] = "2026-01-01T12:00:00.000Z";
-    getClaudeUsage.mockResolvedValue({ quotas: { "session (5h)": { resetAt: "2026-01-01T17:00:00.000Z" } } });
-    if (failure === "HTTP") deps.proxyAwareFetch.mockResolvedValueOnce({ ok: false });
-    else deps.proxyAwareFetch.mockRejectedValueOnce(new Error("connection reset"));
+    getClaudeUsage.mockResolvedValueOnce(claudeSession("2026-01-01T17:00:00.000Z"))
+      .mockResolvedValueOnce(claudeSession("2026-01-01T17:00:00.000Z"))
+      .mockResolvedValue(claudeSession("2026-01-01T17:00:00.000Z", { isActive: true }));
+    if (failure === "HTTP") deps.proxyAwareFetch.mockResolvedValueOnce(new Response(null, { status: 429 }));
+    else deps.proxyAwareFetch.mockRejectedValueOnce(Object.assign(new Error("no connection"), { code: "ECONNREFUSED" }));
     vi.setSystemTime(new Date("2026-01-01T12:00:30.000Z"));
     await runQuotaAutoPingTick(deps, state);
     expect(deps.proxyAwareFetch).toHaveBeenCalledTimes(1);
-    expect(deps.updateProviderConnection).not.toHaveBeenCalled();
+    expect(sent()).toEqual([]);
     expect(state.resetCache["claude:claude-1"]).toBe("2026-01-01T12:00:00.000Z");
 
     vi.setSystemTime(new Date("2026-01-01T12:01:30.000Z"));
@@ -589,7 +680,7 @@ describe("quota auto-ping", () => {
       lastPingedResetKey: "2026-01-01T12:00:00.000Z",
     });
     state.resetCache["claude:claude-1"] = "2026-01-01T12:00:00.000Z";
-    getClaudeUsage.mockResolvedValue({ quotas: { "session (5h)": { resetAt: "2026-01-01T17:00:00.000Z" } } });
+    getClaudeUsage.mockResolvedValue(claudeSession("2026-01-01T17:00:00.000Z"));
     vi.setSystemTime(new Date("2026-01-01T12:00:30.000Z"));
     await runQuotaAutoPingTick(deps, state);
     expect(deps.proxyAwareFetch).not.toHaveBeenCalled();
@@ -598,9 +689,8 @@ describe("quota auto-ping", () => {
   it("keeps Claude session quota key behavior", async () => {
     deps.getSettings.mockResolvedValue({ claudeAutoPing: { connections: { "claude-1": true } } });
     setAccounts({ id: "claude-1", provider: "claude", authType: "oauth", accessToken: "token" });
-    getClaudeUsage.mockResolvedValue({
-      quotas: { "session (5h)": { resetAt: "2026-01-01T11:59:00.000Z" } },
-    });
+    getClaudeUsage.mockResolvedValueOnce(claudeSession("2026-01-01T11:59:00.000Z"))
+      .mockResolvedValue(claudeSession("2026-01-01T17:00:00.000Z", { isActive: true }));
 
     await runQuotaAutoPingTick(deps, state);
 

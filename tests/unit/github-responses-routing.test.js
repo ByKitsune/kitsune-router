@@ -1,7 +1,7 @@
 /**
  * Regression test for #1062:
- * GitHub Copilot's /responses endpoint only serves OpenAI (gpt/codex) models.
- * Gemini/Claude models must never be routed/escalated there, otherwise they
+ * Copilot's HTTP endpoints are model-specific.
+ * Gemini/Claude models must never be escalated to /responses, otherwise they
  * fail with a misleading 400 "does not support Responses API".
  */
 
@@ -9,14 +9,27 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import { GithubExecutor } from "../../open-sse/executors/github.js";
 import { MAX_UPSTREAM_ERROR_BYTES } from "../../open-sse/utils/error.js";
 import { proxyAwareFetch } from "../../open-sse/utils/proxyFetch.js";
+import { clearCopilotModelCache, resolveCopilotModels } from "../../open-sse/services/copilotModels.js";
+import { refreshGitHubToken } from "../../open-sse/services/tokenRefresh/providers.js";
 
 vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
   proxyAwareFetch: vi.fn(),
 }));
 
+const credentials = { accessToken: "test-token" };
+async function catalog(model, endpoints) {
+  proxyAwareFetch.mockResolvedValueOnce(Response.json({ data: [{
+    id: model, capabilities: { type: "chat" }, supported_endpoints: endpoints,
+  }] }));
+  await resolveCopilotModels(credentials, { allowRefresh: false });
+  proxyAwareFetch.mockClear();
+}
+
 afterEach(() => {
+  clearCopilotModelCache();
+  vi.useRealTimers();
   vi.restoreAllMocks();
-  vi.clearAllMocks();
+  proxyAwareFetch.mockReset();
 });
 
 describe("GithubExecutor.supportsResponsesEndpoint", () => {
@@ -45,24 +58,14 @@ describe("GithubExecutor.supportsResponsesEndpoint", () => {
 });
 
 describe("GithubExecutor.execute cached-route guard (#1062)", () => {
-  it("does NOT use /responses for a Gemini model even if it was wrongly cached as codex", async () => {
+  it("never tries Responses for a Gemini Chat rejection even with a conflicting catalog entry", async () => {
+    const model = "gemini-3.1-pro-preview";
+    await catalog(model, ["/responses", "/chat/completions"]);
+    proxyAwareFetch.mockResolvedValueOnce(Response.json({ error: { code: "unsupported_api_for_model" } }, { status: 400 }));
     const exec = new GithubExecutor();
-    // Simulate a prior misclassification that cached the Gemini model.
-    exec.knownCodexModels.add("gemini-3.1-pro-preview");
-
-    const respSpy = vi
-      .spyOn(exec, "executeWithResponsesEndpoint")
-      .mockResolvedValue({ via: "responses" });
-    // Short-circuit the /chat/completions path (BaseExecutor.execute).
-    const baseSpy = vi
-      .spyOn(Object.getPrototypeOf(Object.getPrototypeOf(exec)), "execute")
-      .mockResolvedValue({ response: { status: 200 }, via: "chat" });
-
-    const result = await exec.execute({ model: "gemini-3.1-pro-preview", body: { messages: [] }, log: null });
-
-    expect(respSpy).not.toHaveBeenCalled();
-    expect(baseSpy).toHaveBeenCalled();
-    expect(result.via).toBe("chat");
+    const result = await exec.execute({ model, body: { messages: [] }, credentials });
+    expect(result.response.status).toBe(400);
+    expect(proxyAwareFetch.mock.calls.map(([url]) => url)).toEqual([exec.config.baseUrl]);
   });
 });
 
@@ -110,8 +113,190 @@ describe("GithubExecutor response ownership during route fallback", () => {
     expect(original.bodyUsed).toBe(false);
     expect(pulls).toBeLessThan(11);
     expect(proxyAwareFetch).toHaveBeenCalledOnce();
-    expect(executor.knownCodexModels.has(options.model)).toBe(false);
     expect(await original.text()).toBe(prefix + "more".repeat(9));
+    proxyAwareFetch.mockResolvedValueOnce(Response.json({}));
+    expect((await executor.execute(options)).url).toBe(executor.config.baseUrl);
+  });
+});
+
+describe("Copilot endpoint evidence", () => {
+  const model = "gpt-6.2-astra";
+  const options = { model, body: { messages: [{ role: "user", content: "test" }] }, credentials, stream: false };
+  const endpointError = { error: { code: "unsupported_api_for_model", message: "Unsupported endpoint", param: "model" } };
+  const chatError = (body, headers) => Response.json(body, { status: 400, headers });
+
+  it.each([
+    [{ error: { message: "The requested model is not supported.", code: "model_not_supported" } }],
+    [{ error: { message: "Invalid value: 'not accessible via the /chat/completions endpoint'", code: "invalid_request_body" } }],
+    [{ error: { message: "not accessible via the /chat/completions endpoint", code: "client_not_allowed" } }],
+    [{ ...endpointError, usage: { input_tokens: 6 } }],
+    [{ ...endpointError, output: [{ type: "message" }] }],
+    [endpointError, { "x-should-retry": "false" }],
+    [endpointError, { "x-should-retry": "true, FALSE" }],
+    [{ ...endpointError, retryable: false }],
+    [{ error: { ...endpointError.error, should_retry: false } }],
+    [{ ...endpointError, response: { error: { noReplay: true } } }],
+    [endpointError, { "content-length": "900" }],
+    [endpointError, { "content-range": "bytes 0-10/20" }],
+  ])("returns the original rejection without a second POST: %j", async (body, headers) => {
+    const original = chatError(body, headers);
+    proxyAwareFetch.mockResolvedValueOnce(original);
+    const result = await new GithubExecutor().execute(options);
+    expect(result.response).toBe(original);
+    expect(await result.response.json()).toEqual(body);
+    expect(proxyAwareFetch).toHaveBeenCalledOnce();
+  });
+
+  it("does not contradict a Chat-only catalog or trust arbitrary endpoint URLs", async () => {
+    await catalog(model, ["/chat/completions", "https://unexpected.invalid/responses"]);
+    proxyAwareFetch.mockResolvedValueOnce(chatError(endpointError));
+    const result = await new GithubExecutor().execute(options);
+    expect(result.response.status).toBe(400);
+    expect(proxyAwareFetch.mock.calls.map(([url]) => url)).toEqual(["https://api.githubcopilot.com/chat/completions"]);
+  });
+
+  it("keeps a literal parenthesized account ID distinct from the suffix-free candidate", async () => {
+    const literal = "published-name(high)";
+    await catalog(literal, ["/responses"]);
+    proxyAwareFetch.mockImplementation(async () => Response.json({}));
+    const executor = new GithubExecutor();
+    await executor.execute({ ...options, model: literal });
+    await executor.execute({ ...options, model: "published-name" });
+    expect(proxyAwareFetch.mock.calls.map(([url, init]) => [url, JSON.parse(init.body).model])).toEqual([
+      [executor.config.responsesUrl, literal], [executor.config.baseUrl, "published-name"],
+    ]);
+  });
+
+  it("learns only successful endpoint switches, scoped to the account, token, egress and lifetime", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const executor = new GithubExecutor();
+    const scoped = { ...options, credentials: { ...credentials, connectionId: "first", copilotToken: "service-fixture" } };
+    proxyAwareFetch.mockResolvedValueOnce(chatError(endpointError))
+      .mockResolvedValueOnce(chatError({ error: { code: "model_not_supported" } }))
+      .mockResolvedValueOnce(chatError(endpointError))
+      .mockImplementation(async () => Response.json({ object: "response" }));
+    expect((await executor.execute(scoped)).response.status).toBe(400);
+    expect((await executor.execute(scoped)).url).toBe(executor.config.responsesUrl);
+    expect(proxyAwareFetch.mock.calls.map(([url]) => url)).toEqual([
+      executor.config.baseUrl, executor.config.responsesUrl, executor.config.baseUrl, executor.config.responsesUrl,
+    ]);
+    expect((await executor.execute(scoped)).url).toBe(executor.config.responsesUrl);
+    for (const patch of [{ connectionId: "second" }, { copilotToken: "another-service" }, { accessToken: "different" }]) {
+      expect((await executor.execute({ ...scoped, credentials: { ...scoped.credentials, ...patch } })).url).toBe(executor.config.baseUrl);
+    }
+    expect((await executor.execute({ ...scoped, proxyOptions: { strictProxy: true } })).url).toBe(executor.config.baseUrl);
+    vi.setSystemTime(Date.now() + 6 * 60_000);
+    expect((await executor.execute(scoped)).url).toBe(executor.config.baseUrl);
+  });
+
+  it("switches a tool-specific rejection without weakening the schema, effort or subsequent Chat requests", async () => {
+    const executor = new GithubExecutor();
+    const body = {
+      ...options.body, reasoning_effort: "high",
+      tools: [{ type: "function", function: { name: "inspect", strict: false, parameters: {
+        type: "object", properties: { optional: { type: "number" } }, additionalProperties: false,
+      } } }],
+    };
+    const initial = structuredClone(body);
+    proxyAwareFetch.mockResolvedValueOnce(chatError({ error: {
+      message: `Function tools with reasoning_effort are not supported for ${model} in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.`,
+    } })).mockImplementation(async () => Response.json({}));
+    const result = await executor.execute({ ...options, body });
+    expect(result.url).toBe(executor.config.responsesUrl);
+    const sent = JSON.parse(proxyAwareFetch.mock.calls[1][1].body);
+    expect(sent.tools).toEqual([{ type: "function", ...body.tools[0].function, description: "" }]);
+    expect(sent.reasoning.effort).toBe("high");
+    expect(body).toEqual(initial);
+    expect((await executor.execute(options)).url).toBe(executor.config.baseUrl);
+  });
+
+  it("honors account-declared Grok Responses with no schema substitution or mutation of literal tool data", async () => {
+    const model = "grok-4.7";
+    await catalog(model, ["ws:/responses", "/responses"]);
+    const parameters = {
+      type: "object", $defs: { text: { type: "string" } },
+      properties: { literal: { $ref: "#/$defs/text" }, required: { oneOf: [{ oneOf: [{ type: "boolean" }, { type: "number" }] }] } },
+    };
+    const body = {
+      input: [
+        { type: "reasoning", summary: [], content: null, encrypted_content: "opaque" },
+        { type: "function_call_output", call_id: "example", output: '{"type":"reasoning","content":null}' },
+        { type: "message", role: "user", content: "continue" },
+      ],
+      tools: [{ type: "function", name: "inspect", strict: false, parameters }, { type: "web_search", external_web_access: false }],
+    };
+    const original = structuredClone(body);
+    proxyAwareFetch.mockResolvedValueOnce(Response.json({}));
+    const result = await new GithubExecutor().execute({ ...options, model, body });
+    expect(result.url).toBe("https://api.githubcopilot.com/responses");
+    const sent = JSON.parse(proxyAwareFetch.mock.calls[0][1].body);
+    expect(sent.input[0]).toEqual({ type: "reasoning", summary: [], encrypted_content: "opaque" });
+    expect(sent.input.slice(1)).toEqual(original.input.slice(1));
+    expect(sent.tools).toEqual(original.tools);
+    expect(body).toEqual(original);
+  });
+
+  it("joins only plain assistant text blocks and preserves annotations, user content and parallel tool calls", async () => {
+    const text = [{ type: "text", text: "A" }, { type: "text", text: " B" }];
+    const annotated = [{ type: "text", text: "cited", annotations: [{ type: "citation" }] }];
+    const calls = [{ id: "first", type: "function", function: { name: "inspect", arguments: "{}" } }];
+    const body = { messages: [
+      { role: "assistant", content: text, tool_calls: calls },
+      { role: "assistant", content: annotated }, { role: "user", content: text },
+    ] };
+    const original = structuredClone(body);
+    proxyAwareFetch.mockResolvedValueOnce(Response.json({}));
+    await new GithubExecutor().execute({ ...options, model: "gemini-helium", body });
+    const sent = JSON.parse(proxyAwareFetch.mock.calls[0][1].body);
+    expect(sent.messages).toEqual([{ role: "assistant", content: "A B", tool_calls: calls }, ...original.messages.slice(1)]);
+    expect(body).toEqual(original);
+  });
+});
+
+describe("Copilot service-grant integrity", () => {
+  it("joins a scheduled OAuth rotation and parallel service exchanges without posting an empty proof", async () => {
+    const executor = new GithubExecutor();
+    const proof = "synthetic-one-use-fixture";
+    proxyAwareFetch.mockImplementation(async url => url === "https://github.com/login/oauth/access_token"
+      ? Response.json({ access_token: "synthetic-new-grant", refresh_token: "synthetic-replacement", expires_in: 3600 })
+      : Response.json({ token: "synthetic-service", expires_at: "2000000000" }));
+    const [scheduled, ...requests] = await Promise.all([
+      refreshGitHubToken(proof),
+      executor.refreshCredentials({ refreshToken: proof }),
+      executor.refreshCredentials({ refreshToken: proof }),
+    ]);
+    expect(scheduled).toMatchObject({ accessToken: "synthetic-new-grant", refreshToken: "synthetic-replacement" });
+    for (const grant of requests) expect(grant).toMatchObject({
+      ...scheduled, copilotToken: "synthetic-service", copilotTokenExpiresAt: 2000000000,
+    });
+    expect(proxyAwareFetch.mock.calls.map(([url]) => url)).toEqual([
+      "https://github.com/login/oauth/access_token", "https://api.github.com/copilot_internal/v2/token",
+    ]);
+    expect(proxyAwareFetch.mock.calls[1][1].headers.Authorization).toBe("token synthetic-new-grant");
+  });
+
+  it("does not accept partial, conflicting or malformed successful grant bodies", async () => {
+    const executor = new GithubExecutor();
+    const grant = { token: "synthetic", access_token: "synthetic" };
+    for (const response of [
+      Response.json(grant, { status: 206 }),
+      Response.json(grant, { headers: { "content-length": "999" } }),
+      Response.json({ ...grant, error: "invalid_grant" }),
+      Response.json({ token: "multi\nline", access_token: {} }),
+    ]) {
+      proxyAwareFetch.mockResolvedValueOnce(response.clone()).mockResolvedValueOnce(response);
+      expect(await executor.refreshCopilotToken("synthetic-access")).toBeNull();
+      expect(await executor.refreshGitHubToken("synthetic-proof")).toBeNull();
+    }
+  });
+
+  it("uses the service-token expiry rather than parsing a numeric string as an ISO date", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.parse("2026-09-01T12:00:00Z"));
+    const executor = new GithubExecutor();
+    const expires = offset => String((Date.now() + offset) / 1000);
+    expect(executor.needsRefresh({ copilotToken: "opaque", copilotTokenExpiresAt: expires(1000) })).toBe(true);
+    expect(executor.needsRefresh({ providerSpecificData: { copilotToken: "opaque", copilotTokenExpiresAt: expires(3600000) } })).toBe(false);
   });
 });
 
@@ -130,7 +315,7 @@ describe("GithubExecutor unsupported params on upstream routes (#4706)", () => {
       messages: [{ role: "user", content: "hello" }],
       temperature: 0.7,
     };
-    if (route === "cached") exec.knownCodexModels.add(model);
+    if (route === "cached") await catalog(model, ["/responses"]);
     if (route === "fallback") {
       proxyAwareFetch.mockResolvedValueOnce(new Response(
         JSON.stringify({ error: { message: "not accessible via the /chat/completions endpoint" } }),
@@ -156,7 +341,6 @@ describe("GithubExecutor unsupported params on upstream routes (#4706)", () => {
 
   it("filters an already-Responses-format request for a stripping model", async () => {
     const exec = new GithubExecutor();
-    exec.knownCodexModels.add("gpt-6.1-sol");
     const body = {
       input: [{ role: "user", content: "hello" }],
       temperature: 0.7,
@@ -175,7 +359,6 @@ describe("GithubExecutor unsupported params on upstream routes (#4706)", () => {
 
   it("keeps temperature for a model outside the strip range on the Responses route", async () => {
     const exec = new GithubExecutor();
-    exec.knownCodexModels.add("gpt-5.3-codex");
     const body = {
       input: [{ role: "user", content: "hello" }],
       temperature: 0.7,

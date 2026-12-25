@@ -16,6 +16,9 @@ const actions = [
   { pathname: "/api/headroom/extras", method: "POST" },
   { pathname: "/api/headroom/extras", method: "DELETE" },
   { pathname: "/api/headroom/extras?log=1", method: "GET" },
+  { pathname: "/api/pxpipe/health", method: "POST" },
+  { pathname: "/api/pxpipe/health", method: "GET" },
+  { pathname: "/api/pxpipe/logs?limit=5", method: "GET" },
 ];
 const PEER_TOKEN = "reconciliation-synthetic-peer-token";
 
@@ -95,7 +98,7 @@ function localHeaders(extra = {}) {
   };
 }
 
-describe("Headroom host actions use the real local-only guard", () => {
+describe("Compression host actions use the real local-only guard", () => {
   it.each(actions)("denies an authenticated remote $method $pathname", async action => {
     const response = await guard.proxy(request(action, { cookie: `auth_token=${authToken}` }));
     expect(response.status).toBe(403);
@@ -152,6 +155,27 @@ describe("onboarding settings and database storage", () => {
     await db.updateSettings({ mitmEnabled: false });
     expect(await db.exportSettings()).toEqual({ mitmEnabled: false });
     expect((await db.getSettings()).mitmEnabled).toBe(false);
+  });
+
+  it("requires a direct host decision before sending prompts to a compression destination", async () => {
+    const { PATCH } = await import("@/app/api/settings/route.js");
+    const update = (body, headers) => PATCH(new NextRequest("http://localhost:20128/api/settings", {
+      method: "PATCH", headers: { "content-type": "application/json", cookie: `auth_token=${authToken}`, ...headers },
+      body: JSON.stringify(body),
+    }));
+    const endpoint = "http://compressor:8787";
+    for (const input of [{ headroomUrl: endpoint }, { headroomEnabled: true }, { headroomCompressUserMessages: true }]) {
+      expect((await update(input, {})).status).toBe(403);
+      expect((await update(input, localHeaders({ "x-kitsune-router-via-proxy": "1" }))).status).toBe(403);
+    }
+    for (const url of ["http://user:pass@localhost:8787", "http://169.254.169.254", "file:///private", "http://localhost:0"]) {
+      expect((await update({ headroomEnabled: true, headroomUrl: url }, localHeaders())).status).toBe(400);
+    }
+    expect((await db.getSettings()).headroomEnabled).toBe(false);
+    expect((await update({ headroomEnabled: true, headroomUrl: endpoint }, localHeaders())).status).toBe(200);
+    expect((await db.getSettings()).headroomUrl).toBe(endpoint);
+    expect((await update({ headroomEnabled: false }, {})).status).toBe(200);
+    expect((await db.getSettings()).headroomEnabled).toBe(false);
   });
 
   it("keeps MITM enablement out of the generic settings PATCH allowlist", async () => {

@@ -983,6 +983,11 @@ function tokenCost(tokens, rate) {
  * @returns {{ inputCost: number|null, cachedCost: number|null, cacheCreationCost: number|null, outputCost: number|null, reasoningCost: number|null, totalCost: number|null }}
  */
 export function calculateCostBreakdown(tokens, pricing) {
+  // The token quote has no modality split. Model identity alone cannot
+  // authorize pricing a file transcription or synthesis as a chat request.
+  if (tokens?.audio_pricing_unavailable === true) {
+    return { inputCost: null, cachedCost: null, cacheCreationCost: null, outputCost: null, reasoningCost: null, totalCost: null };
+  }
   const inputTokens = tokens?.prompt_tokens ?? tokens?.input_tokens ?? 0;
   // A premium quote is complete and independent of Standard. Missing premium
   // cache/output rates remain unknown; actual delivery always beats the request.
@@ -1034,7 +1039,9 @@ export function calculateCostBreakdown(tokens, pricing) {
   const reasoningCost = Number.isSafeInteger(reasoningTokens) && reasoningTokens >= 0
     ? tokenCost(reasoningTokens, reasoningRate) : null;
   const sum = inputCost + cachedCost + cacheCreationCost + outputCost + reasoningCost;
-  const totalCost = tokens?.usage_invalid === true || !Number.isFinite(sum)
+  // A measured subtotal is not a full tariff estimate. Provider-reported
+  // charges are separate from this calculation and remain authoritative.
+  const totalCost = tokens?.usage_invalid === true || tokens?.token_counts_partial === true || tokens?.token_counts_missing === true || !Number.isFinite(sum)
     || inputCost === null || cachedCost === null || cacheCreationCost === null || outputCost === null || reasoningCost === null
     ? null : sum;
   return { inputCost, cachedCost, cacheCreationCost, outputCost, reasoningCost, totalCost };

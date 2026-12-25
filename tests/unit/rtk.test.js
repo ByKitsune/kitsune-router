@@ -531,6 +531,50 @@ describe("compressMessages (enabled)", () => {
     expect(compressMessages({ messages: null })).toBeNull();
   });
 
+  it("keeps every numbered source line even beyond the manual read-summary cap", () => {
+    const text = Array.from({ length: 480 }, (_, i) => `${String(101 + i).padStart(6)}|const value${i} = ${i};`).join("\n");
+    const body = { messages: [{ role: "tool", content: text }] };
+    expect(compressMessages(body, true).hits).toEqual([]);
+    expect(body.messages[0].content).toBe(text);
+  });
+
+  it("preserves diff context, late changes and commit bodies in automatic tool captures", () => {
+    const patch = `commit 1234567\n\n    summary\n\n    must not drop this body\n\n${makeLongDiff()}\n trailing context\n+last change`;
+    const body = { messages: [{ role: "tool", content: patch }] };
+    compressMessages(body, true);
+    expect(body.messages[0].content).toBe(patch.replace("diff --git a/foo.js b/foo.js\n", ""));
+  });
+
+  it("preserves timed logs, stack traces and diagnostics outside the grep detector sample", () => {
+    const logs = Array.from({ length: 60 }, (_, i) => `2026-11-10 12:30:45 INFO processing task ${i}`).join("\n");
+    const trace = Array.from({ length: 30 }, (_, i) => `    at parse (/project/src/read.js:${i}:32)`).join("\n");
+    for (const text of [logs, trace, makeGrepOutput()]) {
+      const source = `${text}\nAssertionError: preserve this last line`;
+      const body = { messages: [{ role: "tool", content: source }] };
+      compressMessages(body, true);
+      expect(body.messages[0].content).toBe(source);
+    }
+    expect(autoDetectFilter(logs)).not.toBe(grep);
+    expect(autoDetectFilter(trace)).not.toBe(grep);
+  });
+
+  it("keeps late hits and their indentation without dropping the rest of a long log", () => {
+    const text = `${makeGrepOutput()}\nsrc/bar.js:42:    preserve indentation`;
+    const body = { messages: [{ role: "tool", content: text }] };
+    compressMessages(body, true);
+    expect(body.messages[0].content).toContain("42:    preserve indentation");
+    expect(body.messages[0].content).toContain("40:const x40");
+    const log = Array.from({ length: 2100 }, (_, i) => `diagnostic line ${i}`).join("\n");
+    expect(dedupLog(log)).toBe(log);
+  });
+
+  it("does not partially rewrite earlier tool output if a later target is frozen", () => {
+    const original = makeGrepOutput();
+    const body = { messages: [{ role: "tool", content: original }, Object.freeze({ role: "tool", content: original })] };
+    expect(compressMessages(body, true)).toBeNull();
+    expect(body.messages[0].content).toBe(original);
+  });
+
   it("handles mix of messages without crashing", () => {
     const body = {
       messages: [

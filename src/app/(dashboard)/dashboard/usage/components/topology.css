@@ -29,6 +29,7 @@
   animation-delay: var(--topology-phase);
   transition: border-color 400ms ease, box-shadow 400ms ease, background-color 400ms ease;
 }
+.topology-provider-icon { background: color-mix(in srgb, var(--provider-accent) 9%, transparent); }
 .topology-provider[data-state="active"] {
   border-color: var(--provider-accent);
   background: color-mix(in srgb, var(--provider-accent) 7%, var(--color-surface));
@@ -88,6 +89,14 @@
 .topology-connection[data-state="active"] { --topology-flow-color: var(--color-primary); }
 .topology-connection[data-state="recent"] { --topology-flow-color: var(--color-warning); }
 .topology-connection[data-state="error"] { --topology-flow-color: var(--color-danger); }
+.topology-connection .topology-connection-base {
+  stroke: var(--topology-flow-color);
+  stroke-width: 1.15;
+  opacity: .65;
+}
+.topology-connection[data-state="active"] .topology-connection-base { stroke-width: 2.5; opacity: 1; }
+.topology-connection[data-state="recent"] .topology-connection-base { stroke-width: 1.6; opacity: .75; }
+.topology-connection[data-state="error"] .topology-connection-base { stroke-width: 2; opacity: .9; }
 .topology-connection-glow,
 .topology-connection-flow { pointer-events: none; stroke: var(--topology-flow-color); stroke-linecap: round; }
 .topology-connection-glow { stroke-width: 7; opacity: .035; }

@@ -29,6 +29,7 @@ import { handleImageGeneration } from "@/sse/handlers/imageGeneration.js";
 import { proxyAwareFetch } from "open-sse/utils/proxyFetch.js";
 import { readImageUrl } from "open-sse/handlers/imageProviders/_base.js";
 import { AntigravityExecutor } from "open-sse/executors/antigravity.js";
+import { removeConnection } from "open-sse/services/projectId.js";
 
 const socketFetch = process.versions.bun ? (await vi.importActual("undici/index.js")).fetch : state.nativeFetch;
 const servers = [];
@@ -65,6 +66,9 @@ beforeEach(() => {
   });
 });
 afterEach(async () => {
+  // The two denial fixtures intentionally reuse a credential. Changing the
+  // relay does not reset its policy hold; retire the test registration.
+  removeConnection("synthetic-image-account");
   vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.restoreAllMocks();
   for (const server of servers.splice(0)) {
     server.closeAllConnections();
@@ -153,6 +157,25 @@ describe("image account route", () => {
     expect(direct).toEqual([]);
   });
 
+  it.each([
+    [403, { error: { code: "account_suspended", message: "private message" } }, {}],
+    [401, { error: { code: "api_key_revoked", message: "private message" } }, {}],
+    [401, { error: { message: "expired" } }, { "x-should-retry": "false" }],
+    [401, { error: { message: "expired" } }, { "x-should-retry": "TRUE, False" }],
+    [401, { error: { message: "expired", retryable: false } }, {}],
+  ])("honors HTTP %i image access restrictions before any credential or model retry", async (status, error, headers) => {
+    const route = await relay((_entry, response) => {
+      response.writeHead(status, { "content-type": "application/json", ...headers });
+      response.end(JSON.stringify(error));
+    });
+    state.executor = { refreshCredentials: vi.fn() };
+    const result = await invoke("openai");
+    expect(result).toMatchObject({ success: false, status, allowAccountFallback: false });
+    expect(state.executor.refreshCredentials).not.toHaveBeenCalled();
+    expect(route.requests).toHaveLength(1);
+    expect(await result.response.text()).not.toContain("private message");
+  });
+
   it("does not retry a rejected request whose reported usage was already incurred", async () => {
     const route = await relay((_entry, response) => {
       response.statusCode = 401;
@@ -191,7 +214,7 @@ describe("image account route", () => {
     state.executor = new AntigravityExecutor();
     state.credentials.projectId = "synthetic-image-project";
     state.credentials.accessToken = "synthetic-executor-token";
-    const result = await invoke("antigravity");
+    const result = await invoke("antigravity", { body: { prompt: "synthetic prompt", image: { image_url: "data:image/png;base64,iVBORw0KGgo=" } } });
     expect(result.success).toBe(true);
     expect(route.requests).toHaveLength(1);
     expect(route.accessChecks).toHaveLength(1);
@@ -205,7 +228,10 @@ describe("image account route", () => {
     const envelope = JSON.parse(route.requests[0].body);
     expect(envelope.project).toBe("synthetic-image-project");
     expect(envelope.model).toContain("image");
-    expect(envelope.request.contents[0].parts[0].text).toContain("synthetic prompt");
+    expect(envelope.request.contents[0].parts).toEqual([
+      { inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=" } },
+      { text: expect.stringContaining("synthetic prompt") },
+    ]);
     expect(direct).toEqual([]);
   });
 
@@ -537,13 +563,17 @@ describe("image async polling routes", () => {
     const guardedFetch = globalThis.fetch;
     vi.stubGlobal("fetch", async (...args) => {
       const response = await guardedFetch(...args);
-      const parse = response.json.bind(response);
-      response.json = async () => {
-        const body = await parse();
-        // The complete submit response incurred usage; abort at its delivery
-        // boundary, before the adapter can start its first polling delay.
-        caller.abort(new Error("synthetic image caller left"));
-        return body;
+      const getReader = response.body.getReader.bind(response.body);
+      response.body.getReader = () => {
+        const reader = getReader();
+        const release = reader.releaseLock.bind(reader);
+        reader.releaseLock = () => {
+          // Abort after the complete submit bytes have been consumed, before
+          // the adapter can start its first polling delay.
+          release();
+          caller.abort(new Error("synthetic image caller left"));
+        };
+        return reader;
       };
       return response;
     });

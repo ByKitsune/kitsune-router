@@ -103,6 +103,34 @@ describe("parseZedAuthenticatedUserUsage", () => {
     expect(parsed.message).toMatch(/dashboard\.zed\.dev/);
   });
 
+  it("does not turn partial counters into free usage, exhaustion, an active trial, or token billing", () => {
+    const parsed = parseZedAuthenticatedUserUsage({
+      plan: {
+        plan_v3: "zed_pro",
+        trial_started_at: "2025-01-01T00:00:00Z",
+        usage: { edit_predictions: { limit: 50 }, model_requests: { used: 0, limit: "" } },
+      },
+    });
+    expect(parsed).toMatchObject({ plan: "Zed Pro", quotas: {}, message: null });
+  });
+
+  it("distinguishes the Free plan from a paid token-billed plan with no request quota", () => {
+    const parsed = parseZedAuthenticatedUserUsage({
+      plan: { plan_v3: "zed_free", usage: { model_requests: { used: 0, limit: { limited: 0 } } } },
+    });
+    expect(parsed.quotas).toEqual({});
+    expect(parsed.message).toMatch(/Free does not include hosted models/);
+  });
+
+  it("retains reported zero, overuse and an unknown unlimited count without inventing zero", () => {
+    const parsed = parseZedAuthenticatedUserUsage({ plan: { usage: {
+      edit_predictions: { limit: "unlimited" },
+      model_requests: { used: 7, limit: 5 },
+    } } });
+    expect(parsed.quotas["Edit Predictions"]).toMatchObject({ unlimited: true, used: null });
+    expect(parsed.quotas["Hosted Model Requests"]).toMatchObject({ used: 7, total: 5, remainingPercentage: 0 });
+  });
+
   it("surfaces overdue invoice warning", () => {
     const parsed = parseZedAuthenticatedUserUsage({
       plan: {
@@ -152,8 +180,15 @@ describe("getUsageForProvider(zed)", () => {
         accessToken: "plain-token",
         providerSpecificData: { userId: "user-42", systemId: "sys-1" },
       },
-      { proxyOptions: null },
+      { proxyOptions: null, signal: expect.any(AbortSignal) },
     );
+  });
+
+  it("does not disclose upstream diagnostics in a quota message", async () => {
+    fetchZedAuthenticatedUser.mockRejectedValueOnce(new Error("private-provider-detail"));
+    expect(await getUsageForProvider({
+      provider: "zed", accessToken: "fixture", providerSpecificData: { userId: "user-42" },
+    })).toEqual({ message: "Unable to load Zed usage." });
   });
 
   it("requires user id on the connection", async () => {

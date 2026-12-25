@@ -87,9 +87,10 @@ describe("Responses screenshot tool output (#4517)", () => {
       { type: "search_result", source: "https://example.com", title: "Result", content: [{ type: "text", text: "citation" }] },
       { type: "tool_reference", tool_name: "screenshot" },
     ];
-    const result = openaiToClaudeRequest("claude-sonnet-4", { messages: [{ role: "user", content: [
-      { type: "tool_result", tool_use_id: "native", is_error: false, content: native },
-    ] }] }, false);
+    const result = openaiToClaudeRequest("claude-sonnet-4", { messages: [
+      { role: "assistant", tool_calls: [{ type: "function", id: "native", function: { name: "screenshot", arguments: "{}" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "native", is_error: false, content: native }] },
+    ] }, false);
     expect(result.messages.flatMap((msg) => msg.content).find((block) => block.type === "tool_result").content).toEqual(native);
   });
   it("rejects opaque image IDs across protocols and keeps embedded PDFs in typed paired outputs", () => {
@@ -117,6 +118,7 @@ describe("Responses screenshot tool output (#4517)", () => {
   });
   it("normalizes nested OpenAI tool_result content without changing strings", () => {
     const result = openaiToClaudeRequest("claude-sonnet-4", { messages: [
+      { role: "assistant", tool_calls: ["nested", "plain"].map(id => ({ type: "function", id, function: { name: "screenshot", arguments: "{}" } })) },
       { role: "user", content: [{ type: "tool_result", tool_use_id: "nested", is_error: false, content: [
         { type: "text", text: "nested screenshot" }, { type: "image_url", image_url: { url } },
       ] }] },

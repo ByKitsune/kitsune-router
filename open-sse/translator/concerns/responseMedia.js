@@ -1,19 +1,21 @@
-import { FORMATS } from "../formats.js";
+import { FORMATS, isGoogleFormat } from "../formats.js";
 import { CLAUDE_BLOCK, RESPONSES_ITEM } from "../schema/index.js";
-import { toOpenAIUsage } from "./usage.js";
+import { geminiUsageMetadata, toOpenAIUsage } from "./usage.js";
 
 export function unsupportedResponseMedia(targetFormat, sourceFormat, chunk) {
   if (!chunk || targetFormat === sourceFormat) return null;
-  const google = [FORMATS.GEMINI, FORMATS.GEMINI_CLI, FORMATS.VERTEX, FORMATS.ANTIGRAVITY];
+  const google = isGoogleFormat(targetFormat);
+  if (google && isGoogleFormat(sourceFormat)) return null;
   const data = chunk.response || chunk;
   let unsupported = false;
-  if (google.includes(targetFormat)) {
+  if (google) {
     for (const candidate of data.candidates || []) {
-      for (const part of candidate.content?.parts || []) {
-        const media = part.inlineData || part.inline_data || part.fileData || part.file_data;
+      for (const part of candidate?.content?.parts || []) {
+        const media = part?.inlineData ?? part?.inline_data ?? part?.fileData ?? part?.file_data;
         if (!media) continue;
-        const mime = media.mimeType || media.mime_type;
-        if (!mime || !mime.toLowerCase().startsWith("image/") || part.fileData || part.file_data || sourceFormat === FORMATS.CLAUDE || sourceFormat === FORMATS.OPENAI_RESPONSES) unsupported = true;
+        const mime = media.mimeType ?? media.mime_type;
+        if (typeof mime !== "string" || !mime.toLowerCase().startsWith("image/") || part.fileData || part.file_data ||
+            typeof media.data !== "string" || !media.data || sourceFormat === FORMATS.CLAUDE || sourceFormat === FORMATS.OPENAI_RESPONSES) unsupported = true;
       }
     }
   }
@@ -38,8 +40,8 @@ export function unsupportedResponseMedia(targetFormat, sourceFormat, chunk) {
   }
   if (!unsupported) return null;
   const event = chunk.data || chunk;
-  const kind = google.includes(targetFormat) ? "gemini" : targetFormat === FORMATS.CLAUDE ? "claude" : targetFormat === FORMATS.OPENAI_RESPONSES ? "responses" : "openai";
-  const rawUsage = kind === "gemini" ? data.usageMetadata || chunk.usageMetadata : event.response?.usage || event.usage;
+  const kind = google ? "gemini" : targetFormat === FORMATS.CLAUDE ? "claude" : targetFormat === FORMATS.OPENAI_RESPONSES ? "responses" : "openai";
+  const rawUsage = google ? geminiUsageMetadata(chunk) || geminiUsageMetadata(data) : event.response?.usage || event.usage;
   const usage = toOpenAIUsage(rawUsage, kind);
   return { status: 502, ...(usage ? { usage } : {}), error: { type: "upstream_error", code: "unsupported_response_media",
     message: "The upstream returned media with no supported lossless mapping to this client protocol. Use its native endpoint; media bytes were not converted to prose or discarded." } };

@@ -1,18 +1,20 @@
 "use client";
 
-import { useState, useCallback, useRef } from "react";
+import { useState, useCallback, useEffect, useRef } from "react";
 
 /**
  * Hook for copy to clipboard with feedback
  * @param {number} resetDelay - Time in ms before resetting copied state (default: 2000)
- * @returns {{ copied: string|null, copy: (text: string, id?: string) => void }}
+ * @returns {{ copied: string|null, copy: (text: string, id?: string) => Promise<boolean> }}
  */
 export function useCopyToClipboard(resetDelay = 2000) {
   const [copied, setCopied] = useState(null);
   const timeoutRef = useRef(null);
 
-  const copy = useCallback((text, id = "default") => {
-    const write = async () => {
+  useEffect(() => () => clearTimeout(timeoutRef.current), []);
+
+  const copy = useCallback(async (text, id = "default") => {
+    try {
       if (navigator?.clipboard?.writeText) {
         await navigator.clipboard.writeText(text);
       } else {
@@ -21,12 +23,12 @@ export function useCopyToClipboard(resetDelay = 2000) {
         textarea.style.position = "fixed";
         textarea.style.opacity = "0";
         document.body.appendChild(textarea);
-        textarea.select();
-        document.execCommand("copy");
-        document.body.removeChild(textarea);
+        try {
+          textarea.select();
+          if (!document.execCommand("copy")) return false;
+        } finally { textarea.remove(); }
       }
-    };
-    write();
+    } catch { return false; }
     setCopied(id);
 
     if (timeoutRef.current) {
@@ -36,6 +38,7 @@ export function useCopyToClipboard(resetDelay = 2000) {
     timeoutRef.current = setTimeout(() => {
       setCopied(null);
     }, resetDelay);
+    return true;
   }, [resetDelay]);
 
   return { copied, copy };

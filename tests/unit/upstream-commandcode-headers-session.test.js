@@ -21,7 +21,7 @@ const PNG_A = "iVBORw0KGgoAAAANSUhEUgAAAAE=";
 const PNG_B = "iVBORw0KGgoAAAANSUhEUgAAAAI=";
 const image = data => ({ type: "image_url", image_url: { url: `data:image/png;base64,${data}` } });
 const reply = () => new Response('{"type":"text-delta","delta":"fixture"}\n{"type":"finish","finishReason":"stop"}\n');
-const failureEvent = () => new Response('{"type":"error","error":{"statusCode":503,"message":"unavailable"}}\n');
+const failureEvent = () => new Response('{"type":"error","error":{"statusCode":503,"message":"unavailable","code":"service_unavailable","isRetryable":true}}\n');
 const wireCall = index => {
   const [url, init] = proxyAwareFetch.mock.calls[index];
   return { url, headers: new Headers(init.headers), body: JSON.parse(init.body) };

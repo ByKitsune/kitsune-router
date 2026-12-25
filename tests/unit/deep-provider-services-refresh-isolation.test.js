@@ -31,6 +31,27 @@ describe("credential refresh identity is bound to the actual proof", () => {
     expect(secondGrant).toHaveBeenCalledTimes(1);
   });
 
+  it("shares only Kiro grants bound to the same registration, never posting the same proof twice", async () => {
+    const gate = deferred();
+    const auth = { id: "kiro-service", refreshToken: "one-proof", providerSpecificData: {
+      authMethod: "external_idp", clientId: "first-client", region: "us-east-1", scopes: ["a"],
+    } };
+    const grant = vi.fn(async () => { await gate.promise; return { accessToken: "original" }; });
+    const first = withCredentialRefreshLock("kiro", auth, grant);
+    const peer = withCredentialRefreshLock("kiro", { ...auth, name: "other label" }, grant);
+    try {
+      for (const changes of [{ clientId: "second-client" }, { region: "eu-west-1" }, { scopes: ["b"] }]) {
+        await expect(withCredentialRefreshLock("kiro", { ...auth,
+          providerSpecificData: { ...auth.providerSpecificData, ...changes } }, grant))
+          .rejects.toMatchObject({ code: "STALE_CONNECTION_WRITE" });
+      }
+    } finally {
+      gate.resolve();
+    }
+    expect(await Promise.all([first, peer])).toEqual([{ accessToken: "original" }, { accessToken: "original" }]);
+    expect(grant).toHaveBeenCalledOnce();
+  });
+
   it("still coalesces the same connection across concurrent refresh subscribers", async () => {
     const gate = deferred();
     const grant = vi.fn(async () => { await gate.promise; return { accessToken: "same-connection" }; });

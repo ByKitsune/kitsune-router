@@ -1,11 +1,11 @@
 // OpenRouter Speech (#6049). Retain the old event-stream reader for relays.
 import { Buffer } from "node:buffer";
 import { openRouterSpeech } from "../../providers/metadata/openrouterSpeech.js";
-import { OPENAI_SPEECH_MIME_TYPES } from "../../config/mediaConfig.js";
+import { audioRejection, observeAudioDocument } from "../audioTransport.js";
 import { createErrorResult } from "../../utils/error.js";
 import { PROVIDER_MEDIA } from "../../providers/index.js";
-import { discardTtsBody, getTtsTransport, parseModelVoice, readTtsBuffer, readTtsJson, streamingTtsAudio, ttsBodyChunks } from "./_base.js";
-import { createSSEParser, parseSSEEvent } from "../../utils/sse.js";
+import { discardTtsBody, getTtsTransport, parseModelVoice, responseToBase64, ttsBodyChunks } from "./_base.js";
+import { createSSEParser, parseSSEEvent, streamEventPayload } from "../../utils/sse.js";
 import { MediaBodyError } from "../../utils/mediaBody.js";
 
 const TTS_CFG = PROVIDER_MEDIA["openrouter"]?.ttsConfig || {};
@@ -21,6 +21,7 @@ export default {
     const [vendor, slug] = model?.split("/", 2) || [];
     const explicit = vendor && slug ? [vendor + "/" + slug] : [];
     const { modelId, voiceId } = parseModelVoice(model, TTS_CFG.defaultModel, "", explicit);
+    if (options.audio) options.audio.model = modelId;
     const entry = models.get(modelId);
     const voice = voiceId || options.voice?.trim() || entry?.voices[0] || (modelId.startsWith("openai/") ? "alloy" : undefined);
     const formats = entry?.formats || ["mp3", "pcm", "wav"];
@@ -40,21 +41,10 @@ export default {
       body: JSON.stringify({ model: modelId, input: text, voice, response_format: format }),
     });
 
-    if (!res.ok) {
-      const err = await readTtsJson(res, signal).catch(() => { signal?.throwIfAborted(); return {}; });
-      throw new Error(err?.error?.message || `OpenRouter TTS failed: ${res.status}`);
-    }
-
     const type = res.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+    if (!res.ok || type === "application/json" || type?.endsWith("+json")) return audioRejection(res, "OpenRouter Speech", options);
     if (type?.startsWith("audio/") || type === "application/octet-stream" || type === "binary/octet-stream") {
-      if (responseFormat !== "json") {
-        const mime = type.startsWith("audio/") ? res.headers.get("content-type") : OPENAI_SPEECH_MIME_TYPES[format];
-        const stream = await streamingTtsAudio(res, format, signal, 1, mime);
-        if (stream) return stream;
-      }
-      const audio = await readTtsBuffer(res, signal);
-      if (!audio.length) throw new MediaBodyError("invalid_media_body", "OpenRouter returned empty audio");
-      return { base64: audio.toString("base64"), format };
+      return responseToBase64(res, format, signal, responseFormat ?? format, 1, options.audio);
     }
     if (type && type !== "text/event-stream" && type !== "text/plain") {
       discardTtsBody(res);
@@ -68,10 +58,11 @@ export default {
     const consume = events => {
       for (const event of events) {
         let value;
-        try { value = parseSSEEvent(event); } catch { throw invalid(); }
+        try { value = streamEventPayload(event, parseSSEEvent(event)); } catch { throw invalid(); }
+        observeAudioDocument(value, options.audio);
         if (value.done) { complete = true; return true; }
-        if (value.error) throw invalid();
         const choice = value.choices?.[0];
+        if (choice?.finish_reason && choice.finish_reason !== "stop") throw invalid();
         const encoded = choice?.delta?.audio?.data;
         if (encoded) {
           if (typeof encoded !== "string") throw invalid();

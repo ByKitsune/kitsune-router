@@ -17,17 +17,13 @@ const ADAPTERS = {
   gemini,
   google_ai_studio: gemini,
   github,
-  // Self-hosted reads creds.providerSpecificData.baseUrl (one provider, many
-  // servers) — but via its OWN adapter, not openaiCompatNode: that one falls back
-  // to api.openai.com when no baseUrl is set, which under a provider called
-  // "Self-hosted Embedding" means silently shipping the input and API key to
-  // OpenAI. selfhostedEmbedding refuses instead.
+  // The self-hosted adapter adds endpoint-specific configuration guidance.
   "selfhosted-embedding": selfhostedEmbedding,
   "ollama-local": ollamaLocal,
 };
 
 export function getEmbeddingAdapter(provider) {
-  if (ADAPTERS[provider]) return ADAPTERS[provider];
+  if (Object.hasOwn(ADAPTERS, provider)) return ADAPTERS[provider];
   if (provider?.startsWith?.("openai-compatible-") || provider?.startsWith?.("custom-embedding-")) {
     return openaiCompatNode;
   }

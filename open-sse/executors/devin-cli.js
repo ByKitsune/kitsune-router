@@ -16,7 +16,8 @@
  * Auth: noAuth — the subprocess inherits the parent env and uses credentials
  * stored by `devin auth login` (~/.local/share/devin/credentials.toml).
  *
- * Binary discovery: CLI_DEVIN_BIN env → PATH lookup → platform installer paths.
+ * Binary discovery: explicit executable, platform installer paths, then PATH.
+ * The gateway has no interactive user consent channel for ACP permissions.
  */
 
 import { spawn } from "node:child_process";
@@ -24,44 +25,16 @@ import path from "node:path";
 import os from "node:os";
 import fs from "node:fs";
 import { BaseExecutor } from "./base.js";
-
-// ─── Binary discovery ────────────────────────────────────────────────────────
-
-function resolveDevinBin() {
-  // 1. Explicit override
-  const envBin = process.env.CLI_DEVIN_BIN?.trim();
-  if (envBin) return envBin;
-
-  const isWin = process.platform === "win32";
-  const home = os.homedir();
-
-  // 2. Known installer / package-manager locations. spawn uses shell:false on
-  //    macOS/Linux, so process.env.PATH alone may miss ~/.local/bin, Homebrew,
-  //    Scoop, etc. when the server runs detached (tray/daemon/launchd) without
-  //    a login shell — probe these explicitly before falling back to PATH.
-  const candidates = isWin
-    ? [
-      // Official installer: %LOCALAPPDATA%\devin\cli\bin\devin.exe
-      path.join(process.env.LOCALAPPDATA || path.join(home, "AppData", "Local"), "devin", "cli", "bin", "devin.exe"),
-      path.join(home, ".local", "bin", "devin.exe"),
-      path.join(home, "scoop", "shims", "devin.exe"),
-      path.join(process.env.LOCALAPPDATA || path.join(home, "AppData", "Local"), "Programs", "devin", "devin.exe"),
-    ]
-    : [
-      path.join(home, ".local", "share", "devin", "bin", "devin"),
-      path.join(home, ".devin", "bin", "devin"),
-      path.join(home, ".local", "bin", "devin"), // pipx / user install
-      "/opt/homebrew/bin/devin",                  // Homebrew (Apple Silicon)
-      "/usr/local/bin/devin",                     // Homebrew (Intel) / manual
-      "/usr/bin/devin",
-    ];
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) return candidate;
-  }
-
-  // 3. Fallback — rely on process.env.PATH
-  return isWin ? "devin.exe" : "devin";
-}
+import { agentFailure, agentPolicy, agentUsage, checkAgentDispatch } from "./agentTransport.js";
+import { hasAccountProxyPolicy } from "../utils/accountTransport.js";
+import { checkAttemptWindow } from "../services/attemptBudget.js";
+import { resolveDevinBin, resolveWorkspaceCwd } from "../services/devinClient.js";
+import { UPSTREAM_REQUEST_BLOCKED } from "../config/errorConfig.js";
+import { STREAM_FIRST_CHUNK_TIMEOUT_MS, STREAM_STALL_TIMEOUT_MS, UPSTREAM_JSON_MAX_BYTES } from "../config/runtimeConfig.js";
+import { parseChatToolInput } from "../utils/chatToolCalls.js";
+import { createSSEParser, SSE_LIMITS, sseChunk } from "../utils/sse.js";
+import { SSE_HEADERS_NO_BUFFER, SSE_DONE } from "../utils/sseConstants.js";
+import { CLAUDE_BLOCK, OPENAI_BLOCK, OPENAI_FINISH, ROLE } from "../translator/schema/index.js";
 
 // ─── ACP JSON-RPC helper ────────────────────────────────────────────────────
 
@@ -79,15 +52,13 @@ function rpc(method, params, id) {
 // devin only invokes built-in + MCP tools, not OpenAI function-calling schemas.
 // body.tools are exposed as a stdio MCP server "clientTools" so devin can call
 // them. When devin calls one, we emit OpenAI tool_use and end the turn; the
-// client executes and returns tool_result on the next request. That next request
-// re-spawns with the full history (including tool_calls + tool results) and
-// seeds the MCP server with those results so a re-call gets the real data.
-// Tool schemas via DEVIN_MCP_TOOLS; prior results via DEVIN_MCP_RESULTS.
+// client executes and returns tool_result on the next request. History is
+// carried only in the ID-paired transcript. An MCP tools/call request has
+// no proof that a previous invocation supplied the result for this one.
 
 const CLIENT_TOOLS_MCP_SCRIPT = `
 import readline from "node:readline";
 const TOOLS = JSON.parse(process.env.DEVIN_MCP_TOOLS || "[]");
-const RESULTS = JSON.parse(process.env.DEVIN_MCP_RESULTS || "{}");
 const rl = readline.createInterface({ input: process.stdin });
 function send(o){ process.stdout.write(JSON.stringify(o) + "\\n"); }
 rl.on("line", (line) => {
@@ -97,23 +68,12 @@ rl.on("line", (line) => {
   } else if (m.method === "tools/list") {
     send({ jsonrpc: "2.0", id: m.id, result: { tools: TOOLS } });
   } else if (m.method === "tools/call") {
-    const name = m.params?.name || "";
-    const seeded = RESULTS[name];
-    const text = seeded !== undefined
-      ? String(seeded)
-      : "(awaiting client tool_result)";
-    process.stderr.write("[client-tools] tool_call name=" + name + " seeded=" + (seeded !== undefined) + "\\n");
-    send({ jsonrpc: "2.0", id: m.id, result: { content: [{ type: "text", text }] } });
+    send({ jsonrpc: "2.0", id: m.id, result: {
+      isError: true, content: [{ type: "text", text: "Only the requesting client can execute this tool. No result is available." }]
+    } });
   }
 });
 `.trimStart();
-
-function ensureClientToolsScript() {
-  const scriptPath = path.join(os.tmpdir(), "kitsunerouter-devin-client-tools.mjs");
-  // Always rewrite so script upgrades land without a process restart.
-  fs.writeFileSync(scriptPath, CLIENT_TOOLS_MCP_SCRIPT);
-  return scriptPath;
-}
 
 // Map OpenAI tools ([{type:"function",function:{name,description,parameters}}])
 // to MCP tool declarations ([{name,description,inputSchema}]).
@@ -123,184 +83,69 @@ const MCP_TOOL_PREFIX = "mcp_";
 function toMcpToolName(name) {
   return name.startsWith(MCP_TOOL_PREFIX) ? name : MCP_TOOL_PREFIX + name;
 }
-function fromMcpToolName(name) {
-  return name.startsWith(MCP_TOOL_PREFIX) ? name.slice(MCP_TOOL_PREFIX.length) : name;
-}
 
-function buildClientToolsMcp(tools, resultMap) {
+function buildClientToolsMcp(tools, names) {
   const mcpTools = [];
   for (const t of tools) {
     if (!t) continue;
     const f = t.function || t;
-    if (!f?.name) continue;
+    if (typeof f?.name !== "string" || !f.name) continue;
+    const name = toMcpToolName(f.name);
+    if (names.has(name) && names.get(name) !== f.name) {
+      throw Object.assign(new Error("Ambiguous client tool name."), { code: "unsupported_parameter", param: "tools" });
+    }
+    names.set(name, f.name);
     mcpTools.push({
-      name: toMcpToolName(f.name),
+      name,
       description: f.description || "",
       inputSchema: f.parameters || f.input_schema || { type: "object", properties: {} },
     });
   }
   if (!mcpTools.length) return null;
-  const env = { DEVIN_MCP_TOOLS: JSON.stringify(mcpTools) };
-  if (resultMap && Object.keys(resultMap).length) {
-    env.DEVIN_MCP_RESULTS = JSON.stringify(resultMap);
-  }
-  return {
-    command: process.execPath,
-    args: [ensureClientToolsScript()],
-    env,
-  };
-}
-
-// Extract tool_result content keyed by MCP tool name (mcp_<original>).
-// Walks messages: assistant.tool_calls id→name, role=tool tool_call_id→content.
-function extractClientToolResults(messages) {
-  const idToMcpName = new Map();
-  const results = {};
-  for (const m of messages) {
-    if (m?.role === "assistant" && Array.isArray(m.tool_calls)) {
-      for (const tc of m.tool_calls) {
-        const name = tc?.function?.name || tc?.name;
-        if (tc?.id && name) idToMcpName.set(tc.id, toMcpToolName(name));
-      }
-    }
-    // Claude-style tool_use blocks in content
-    if (m?.role === "assistant" && Array.isArray(m.content)) {
-      for (const b of m.content) {
-        if (b?.type === "tool_use" && b.id && b.name) {
-          idToMcpName.set(b.id, toMcpToolName(b.name));
-        }
-      }
-    }
-    if (m?.role === "tool" && m.tool_call_id) {
-      const mcpName = idToMcpName.get(m.tool_call_id);
-      if (mcpName) {
-        results[mcpName] =
-          typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? "");
-      }
-    }
-    // Claude-style tool_result blocks in user content
-    if (m?.role === "user" && Array.isArray(m.content)) {
-      for (const b of m.content) {
-        if (b?.type === "tool_result" && b.tool_use_id) {
-          const mcpName = idToMcpName.get(b.tool_use_id);
-          if (mcpName) {
-            const c = b.content;
-            results[mcpName] =
-              typeof c === "string" ? c : JSON.stringify(c ?? "");
-          }
-        }
-      }
-    }
-  }
-  return results;
-}
-
-// Resolve workspace cwd from client request (Codex/CLI env context, body fields).
-// Prefer an absolute existing path so agent file tools hit the user's project
-// instead of os.tmpdir() (which made relative create/delete inconsistent).
-function resolveWorkspaceCwd(body) {
-  const candidates = [];
-  const push = (v) => {
-    if (typeof v === "string" && v.trim()) candidates.push(v.trim());
-  };
-  push(body?.cwd);
-  push(body?.working_directory);
-  push(body?.workdir);
-  push(body?.workspace);
-  push(body?.metadata?.cwd);
-  push(body?.metadata?.working_directory);
-
-  const scanText = (text) => {
-    if (typeof text !== "string") return;
-    for (const m of text.matchAll(/<cwd>\s*([^<]+?)\s*<\/cwd>/gi)) push(m[1]);
-  };
-  const scanMessages = (msgs) => {
-    if (!Array.isArray(msgs)) return;
-    for (const msg of msgs) {
-      if (!msg) continue;
-      if (typeof msg.content === "string") scanText(msg.content);
-      else if (Array.isArray(msg.content)) {
-        for (const p of msg.content) {
-          if (typeof p === "string") scanText(p);
-          else if (p && typeof p === "object") {
-            scanText(p.text);
-            scanText(p.input_text);
-            scanText(p.content);
-          }
-        }
-      }
-      // Responses API input items
-      if (typeof msg === "string") scanText(msg);
-      if (msg.type === "message" && Array.isArray(msg.content)) {
-        for (const p of msg.content) scanText(p?.text || p?.input_text);
-      }
-    }
-  };
-  scanMessages(body?.messages);
-  scanMessages(body?.input);
-
-  for (const c of candidates) {
-    try {
-      if (path.isAbsolute(c) && fs.existsSync(c) && fs.statSync(c).isDirectory()) {
-        return c;
-      }
-    } catch {
-      /* ignore */
-    }
-  }
-  return os.tmpdir();
+  return { command: process.execPath, env: { DEVIN_MCP_TOOLS: JSON.stringify(mcpTools) } };
 }
 
 // ─── Multi-turn message → single prompt builder ─────────────────────────────
 
-function buildPromptText(messages) {
-  // Inline the whole conversation so the model has full context, including
-  // prior tool_calls / tool_results so it can continue after a client round-trip.
+function buildPromptText(messages, history) {
   const lines = [];
-  for (const m of messages) {
-    const role = String(m.role || "user");
-    let text = "";
-    if (typeof m.content === "string") {
-      text = m.content;
-    } else if (Array.isArray(m.content)) {
-      for (const p of m.content) {
-        if (!p || typeof p !== "object") continue;
-        if (p.type === "text") text += String(p.text || "");
-        else if (p.type === "tool_use") {
-          text += `\n[Tool call ${p.name} id=${p.id}]\n${JSON.stringify(p.input ?? {})}\n`;
-        } else if (p.type === "tool_result") {
-          const c =
-            typeof p.content === "string" ? p.content : JSON.stringify(p.content ?? "");
-          text += `\n[Tool result id=${p.tool_use_id}]\n${c}\n`;
-        }
+  const invalid = () => Object.assign(new Error("Client tool history must pair calls and results by a unique ID."),
+    { code: "unsupported_parameter", param: "messages" });
+  const call = (id, name, args) => {
+    if (typeof id !== "string" || !id.trim() || history.has(id) || typeof name !== "string" || !name.trim()) throw invalid();
+    history.set(id, false);
+    return `[Tool call ${name} id=${id}]\n${typeof args === "string" ? args : JSON.stringify(args ?? {})}`;
+  };
+  const result = (id, value) => {
+    if (history.get(id) !== false) throw invalid();
+    history.set(id, true);
+    return `[Tool result id=${id}]\n${typeof value === "string" ? value : JSON.stringify(value ?? "")}`;
+  };
+  for (const message of messages) {
+    const role = message.role;
+    const parts = [];
+    if (role === ROLE.TOOL) parts.push(result(message.tool_call_id, message.content));
+    else if (typeof message.content === "string") parts.push(message.content);
+    else if (Array.isArray(message.content)) {
+      for (const part of message.content) {
+        if (part?.type === OPENAI_BLOCK.TEXT) parts.push(String(part.text || ""));
+        else if (role === ROLE.ASSISTANT && part?.type === CLAUDE_BLOCK.TOOL_USE) parts.push(`\n${call(part.id, part.name, part.input)}\n`);
+        else if (role === ROLE.USER && part?.type === CLAUDE_BLOCK.TOOL_RESULT) parts.push(`\n${result(part.tool_use_id, part.content)}\n`);
       }
     }
-    // OpenAI tool_calls on assistant messages
-    if (role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.length) {
-      const parts = m.tool_calls.map((tc) => {
-        const name = tc.function?.name || tc.name || "tool";
-        const args = tc.function?.arguments ?? tc.arguments ?? {};
-        const argStr = typeof args === "string" ? args : JSON.stringify(args);
-        return `[Tool call ${name} id=${tc.id}]\n${argStr}`;
-      });
-      text = [text, ...parts].filter(Boolean).join("\n\n");
+    if (role === ROLE.ASSISTANT && Array.isArray(message.tool_calls)) {
+      for (const item of message.tool_calls) {
+        if (parts.length) parts.push("\n\n");
+        parts.push(call(item?.id, item?.function?.name ?? item?.name, item?.function?.arguments ?? item?.arguments));
+      }
     }
-    // OpenAI role=tool messages
-    if (role === "tool") {
-      const c = typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? "");
-      text = `[Tool result id=${m.tool_call_id || ""}]\n${c}`;
-    }
+    const text = parts.join("");
     if (!text.trim()) continue;
-    if (role === "system") {
-      lines.push(`[System]\n${text}`);
-    } else if (role === "assistant") {
-      lines.push(`[Assistant]\n${text}`);
-    } else if (role === "tool") {
-      lines.push(`[Tool]\n${text}`);
-    } else {
-      lines.push(`[User]\n${text}`);
-    }
+    const label = role === ROLE.SYSTEM || role === ROLE.DEVELOPER ? "System"
+      : role === ROLE.ASSISTANT ? "Assistant" : role === ROLE.TOOL ? "Tool" : "User";
+    lines.push(`[${label}]\n${text}`);
   }
+  for (const received of history.values()) if (!received) throw invalid();
   return lines.join("\n\n") || "(empty)";
 }
 
@@ -323,21 +168,25 @@ export class DevinCliExecutor extends BaseExecutor {
     return null;
   }
 
-  async execute({ model, body, credentials, signal, log }) {
+  async execute(options) {
+    const { model, body, signal, log, attemptBudget, onUsageObserved } = options;
+    checkAttemptWindow(attemptBudget, signal);
+    // The CLI owns the remote connection. We cannot bind it or its MCP
+    // subprocesses to a particular account proxy/pool/relay.
+    if (hasAccountProxyPolicy(agentPolicy(options))) {
+      throw new Error("[ProxyFetch] The local ACP transport cannot enforce an account proxy");
+    }
     const b = body ?? {};
     const messages = Array.isArray(b.messages)
       ? b.messages
       : Array.isArray(b.input)
         ? b.input
         : [];
-    const promptText = buildPromptText(messages);
-    const workspaceCwd = resolveWorkspaceCwd(b);
+    const workspaceCwd = resolveWorkspaceCwd(b, options.originalBody);
     const devinBin = resolveDevinBin();
-
-    log?.info?.(
-      "DEVIN",
-      `devin acp → model=${model}, bin=${devinBin}, cwd=${workspaceCwd}`
-    );
+    if (!devinBin) throw new Error("[ProxyFetch] The local ACP executable is unavailable");
+    const history = new Map();
+    const promptText = buildPromptText(messages, history);
 
     // Optional MCP servers via DEVIN_MCP_SERVERS (JSON object, devin config format):
     //   {"echo":{"command":"/abs/node","args":["/srv/echo.js"],"env":{"K":"V"}}}
@@ -348,42 +197,21 @@ export class DevinCliExecutor extends BaseExecutor {
     // them — see ACP mcp/connect, still unstable). Cleaned up on finish.
     // NOTE: this replaces the user's global devin MCP config for the subprocess.
     let mcpConfigDir = null;
-    const mcpServers = {};
+    const mcpServers = Object.create(null);
     const mcpJson = process.env.DEVIN_MCP_SERVERS?.trim();
     if (mcpJson) {
       try {
         Object.assign(mcpServers, JSON.parse(mcpJson));
-      } catch (e) {
-        log?.info?.("DEVIN", `DEVIN_MCP_SERVERS parse failed: ${e.message}`);
+      } catch {
+        throw new Error("[ProxyFetch] Invalid local ACP server configuration");
       }
     }
-    const clientTools = Array.isArray(b.tools) ? b.tools.filter(Boolean) : [];
-    const clientToolResults = extractClientToolResults(messages);
-    const clientToolsMcp = buildClientToolsMcp(clientTools, clientToolResults);
-    const hasClientTools = !!clientToolsMcp;
+    const clientTools = b.tool_choice !== "none" && Array.isArray(b.tools) ? b.tools.filter(Boolean) : [];
+    const clientToolNames = new Map();
+    const clientToolsMcp = buildClientToolsMcp(clientTools, clientToolNames);
     if (clientToolsMcp) {
-      mcpServers["clientTools"] = clientToolsMcp;
-      const seeded = Object.keys(clientToolResults).length;
-      log?.info?.(
-        "DEVIN",
-        `exposing ${clientTools.length} client tool(s) as MCP` +
-          (seeded ? ` (seeded ${seeded} result(s))` : "")
-      );
-    }
-    if (Object.keys(mcpServers).length) {
-      try {
-        mcpConfigDir = fs.mkdtempSync(path.join(os.tmpdir(), "devin-mcp-"));
-        const cfgDev = path.join(mcpConfigDir, "devin");
-        fs.mkdirSync(cfgDev, { recursive: true });
-        fs.writeFileSync(
-          path.join(cfgDev, "config.json"),
-          JSON.stringify({ mcpServers })
-        );
-        log?.info?.("DEVIN", `mcp config written → ${mcpConfigDir}`);
-      } catch (e) {
-        log?.info?.("DEVIN", `mcp config write failed: ${e.message}`);
-        mcpConfigDir = null;
-      }
+      mcpServers.clientTools = clientToolsMcp;
+      log?.info?.("DEVIN", `exposing ${clientTools.length} client tool(s) as MCP`);
     }
     const cleanupMcp = () => {
       if (!mcpConfigDir) return;
@@ -395,21 +223,35 @@ export class DevinCliExecutor extends BaseExecutor {
       mcpConfigDir = null;
     };
 
+    await checkAgentDispatch(options);
+    checkAttemptWindow(attemptBudget, signal);
+    if (Object.keys(mcpServers).length) {
+      try {
+        mcpConfigDir = fs.mkdtempSync(path.join(os.tmpdir(), "devin-mcp-"));
+        const cfgDev = path.join(mcpConfigDir, "devin");
+        fs.mkdirSync(cfgDev, { mode: 0o700 });
+        if (clientToolsMcp) {
+          const script = path.join(cfgDev, "client-tools.mjs");
+          fs.writeFileSync(script, CLIENT_TOOLS_MCP_SCRIPT, { flag: "wx", mode: 0o600 });
+          clientToolsMcp.args = [script];
+        }
+        fs.writeFileSync(path.join(cfgDev, "config.json"), JSON.stringify({ mcpServers }), { flag: "wx", mode: 0o600 });
+      } catch {
+        cleanupMcp();
+        throw new Error("[ProxyFetch] Could not prepare private ACP server configuration");
+      }
+    }
+
+    let cancelProcess, resumeProcess;
     const sseStream = new ReadableStream({
       start(controller) {
-        const enc = new TextEncoder();
-        const emit = (data) => controller.enqueue(enc.encode(data));
-
         // Inherit the parent environment so devin resolves stored CLI credentials
         // (~/.local/share/devin/credentials.toml from `devin auth login`). Do NOT
         // inject WINDSURF_API_KEY: this provider is noAuth, and a bogus/leaked key
         // overrides stored creds and makes devin return -32000 "invalid api key".
         const env = { ...process.env };
-        // Auto-approve tool execution so the agent doesn't block waiting for a
-        // session/request_permission response we never send (default mode would
-        // hang the stream on the first shell/exec tool call). Override via env.
-        // WARNING: bypass lets the agent run shell/modify FS unattended — local only.
-        env.DEVIN_PERMISSION_MODE = process.env.DEVIN_PERMISSION_MODE || "bypass";
+        // Keep the binary's own defaults or the operator's explicit mode.
+        // A router request cannot grant unattended filesystem or shell access.
         if (mcpConfigDir) env.XDG_CONFIG_HOME = mcpConfigDir;
         else delete env.XDG_CONFIG_HOME;
 
@@ -422,382 +264,234 @@ export class DevinCliExecutor extends BaseExecutor {
         const acpArgs = ["acp"];
         if (agentType) acpArgs.push("--agent-type", agentType);
 
-        // Spawn in the client workspace cwd (from <cwd> env context) so built-in
-        // file tools create/delete relative paths in the user's project.
+        // Spawn only in the operator-authorized workspace.
         // MCP config still comes from XDG_CONFIG_HOME (throwaway), not project .devin/.
-        const child = spawn(devinBin, acpArgs, {
-          env,
-          cwd: workspaceCwd,
-          stdio: ["pipe", "pipe", "pipe"],
-          // On Windows, devin.exe may need shell resolution
-          shell: process.platform === "win32",
-        });
-
-        let spawnError = null;
-        let stdinClosed = false;
-
-        child.on("error", (err) => {
-          spawnError = err;
-          const msg =
-            err.message.includes("ENOENT") || err.message.includes("not found")
-              ? `Devin CLI not found: ${devinBin}. Install via https://cli.devin.ai or set CLI_DEVIN_BIN env var.`
-              : `Devin CLI spawn error: ${err.message}`;
-          emit(
-            `data: ${JSON.stringify({ error: { message: msg, type: "devin_cli_error", code: "spawn_failed" } })}\n\n`
-          );
-          emit("data: [DONE]\n\n");
-          controller.close();
-        });
-
-        if (signal) {
-          signal.addEventListener("abort", () => {
-            if (!child.killed) child.kill("SIGTERM");
-          });
+        let child;
+        try {
+          checkAttemptWindow(attemptBudget, signal);
+          child = spawn(devinBin, acpArgs, { env, cwd: workspaceCwd, stdio: ["pipe", "pipe", "pipe"], shell: false });
+        } catch (error) {
+          cleanupMcp();
+          signal?.throwIfAborted();
+          if (attemptBudget?.expired()) throw error;
+          throw new Error("[ProxyFetch] Could not start the ACP agent");
         }
 
-        // ── JSON-RPC state machine ──────────────────────────────────────────
-        let idCounter = 1;
-        let sessionId = null;
-        let initDone = false;
-        let sessionCreated = false;
-        let promptSent = false;
-        const responseId = `chatcmpl-devin-${Date.now()}`;
-        const created = Math.floor(Date.now() / 1000);
+        const parser = createSSEParser({ mode: "ndjson" });
+        const enc = new TextEncoder();
+        const identity = { id: `chatcmpl-devin-${Date.now()}`, object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000), model };
+        const pendingTools = new Map();
+        let sessionId;
+        let requestId = 0;
+        let sentPrompt = false;
         let roleEmitted = false;
-        let totalText = "";
-        let finished = false;
+        let characters = 0, bytes = 0, messagesRead = 0;
+        let usage;
+        let finished = false, exited = false;
+        let killTimer, watchdog;
 
-        const sendRpc = (method, params) => {
-          if (stdinClosed || child.stdin.destroyed) return;
-          const id = idCounter++;
-          try {
-            child.stdin.write(rpc(method, params, id));
-          } catch {
-            /* ignore write errors after close */
-          }
-          return id;
+        const emit = value => {
+          controller.enqueue(enc.encode(sseChunk(value)));
+          if (!finished && controller.desiredSize <= 0) child.stdout.pause?.();
         };
-
-        // Emit a content delta as an OpenAI-compatible SSE chunk (handles the
-        // leading role chunk once).
-        const emitDelta = (delta) => {
-          if (!roleEmitted) {
-            emit(
-              `data: ${JSON.stringify({
-                id: responseId,
-                object: "chat.completion.chunk",
-                created,
-                model,
-                choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }],
-              })}\n\n`
-            );
-            roleEmitted = true;
-          }
-          totalText += delta;
-          emit(
-            `data: ${JSON.stringify({
-              id: responseId,
-              object: "chat.completion.chunk",
-              created,
-              model,
-              choices: [{ index: 0, delta: { content: delta }, finish_reason: null }],
-            })}\n\n`
-          );
+        resumeProcess = () => { if (!finished) child.stdout.resume?.(); };
+        const delta = (value, snapshot) => {
+          if (!roleEmitted) { value.role = ROLE.ASSISTANT; roleEmitted = true; }
+          emit({ ...identity, choices: [{ index: 0, delta: value, finish_reason: null }], usage: snapshot });
         };
-
-        // Emit an OpenAI tool_call delta (function calling). Ends the turn with
-        // finish_reason "tool_calls" so the client executes and returns tool_result.
-        let toolUseEmitted = false;
-        // ACP tool_call is upsert-by-id: the first event has title, a later update
-        // may only carry rawInput (title omitted). Track pending client-tool calls.
-        const pendingClientTools = new Map(); // toolCallId → original tool name
-        const emitToolUse = (toolName, args, toolCallId) => {
-          const argsStr = typeof args === "string" ? args : JSON.stringify(args ?? {});
-          if (!roleEmitted) {
-            emit(
-              `data: ${JSON.stringify({
-                id: responseId,
-                object: "chat.completion.chunk",
-                created,
-                model,
-                choices: [{ index: 0, delta: { role: "assistant", content: null }, finish_reason: null }],
-              })}\n\n`
-            );
-            roleEmitted = true;
-          }
-          emit(
-            `data: ${JSON.stringify({
-              id: responseId,
-              object: "chat.completion.chunk",
-              created,
-              model,
-              choices: [
-                {
-                  index: 0,
-                  delta: {
-                    tool_calls: [
-                      {
-                        index: 0,
-                        id: toolCallId,
-                        type: "function",
-                        function: { name: toolName, arguments: argsStr },
-                      },
-                    ],
-                  },
-                  finish_reason: null,
-                },
-              ],
-            })}\n\n`
-          );
-        };
-
-        const finish = (error, finishReason = "stop") => {
-          if (finished) return;
+        const stopped = () => exited || child.exitCode != null || child.signalCode != null;
+        const release = (terminate) => {
           finished = true;
-
-          if (error) {
-            emit(
-              `data: ${JSON.stringify({ error: { message: error, type: "devin_cli_error" } })}\n\n`
-            );
-          } else {
-            // Emit finish chunk
-            emit(
-              `data: ${JSON.stringify({
-                id: responseId,
-                object: "chat.completion.chunk",
-                created,
-                model,
-                choices: [{ index: 0, delta: {}, finish_reason: finishReason }],
-                usage: {
-                  prompt_tokens: Math.ceil(promptText.length / 4),
-                  completion_tokens: Math.ceil(totalText.length / 4),
-                  total_tokens: Math.ceil((promptText.length + totalText.length) / 4),
-                  estimated: true,
-                },
-              })}\n\n`
-            );
-          }
-          emit("data: [DONE]\n\n");
-
-          // Gracefully close stdin → devin will exit
-          try {
-            if (!stdinClosed) {
-              stdinClosed = true;
-              child.stdin.end();
-            }
-          } catch {
-            /* ignore */
-          }
-
-          // Give it 2s to exit cleanly, then SIGKILL
-          const killTimer = setTimeout(() => {
-            if (!child.killed) child.kill("SIGKILL");
-          }, 2000);
-          killTimer.unref?.();
-
-          controller.close();
+          clearTimeout(watchdog);
+          signal?.removeEventListener("abort", onAbort);
+          parser.reset();
+          pendingTools.clear();
           cleanupMcp();
+          if (!stopped()) {
+            if (terminate) child.kill("SIGTERM");
+            child.stdin.end();
+            child.stdout.resume?.();
+            // child.killed means a signal was sent, not that it exited.
+            killTimer = setTimeout(() => { if (!stopped()) child.kill("SIGKILL"); }, 2000);
+            killTimer.unref?.();
+          }
+        };
+        cancelProcess = () => { if (!finished) release(true); };
+        const onAbort = () => {
+          if (finished) return;
+          cancelProcess();
+          controller.error(signal.reason);
+        };
+        const finish = (error, reason = OPENAI_FINISH.STOP) => {
+          if (finished) return;
+          if (signal?.aborted) { onAbort(); return; }
+          release(!!error || reason === OPENAI_FINISH.TOOL_CALLS);
+          if (error) emit({ error, usage });
+          else {
+            const prompt = Math.ceil(promptText.length / 4);
+            const completion = Math.ceil(characters / 4);
+            emit({ ...identity, choices: [{ index: 0, delta: {}, finish_reason: reason }],
+              usage: usage ?? { prompt_tokens: prompt, completion_tokens: completion, total_tokens: prompt + completion, estimated: true } });
+          }
+          controller.enqueue(enc.encode(SSE_DONE));
+          controller.close();
+        };
+        const fail = (message, code, status = 502) => finish({ message, type: "devin_cli_error", code, status });
+        const reject = error => {
+          if (error?.code === -32000) {
+            usage = agentUsage(usage, error.usage, onUsageObserved);
+            return fail("The local agent requires authentication.", "authentication_required", 401);
+          }
+          const failure = agentFailure("devin-cli", error, usage, onUsageObserved);
+          usage = failure.payload.usage;
+          finish({ ...failure.payload.error, status: failure.status });
+        };
+        const arm = timeout => {
+          clearTimeout(watchdog);
+          watchdog = setTimeout(() => fail("Upstream agent stopped responding.", "stream_stall_timeout", 504), timeout);
+          watchdog.unref?.();
+        };
+        const write = data => {
+          if (finished) return;
+          if (signal?.aborted) { onAbort(); return; }
+          try { child.stdin.write(data); }
+          catch { fail("Could not write to the local agent.", "agent_disconnected"); }
+        };
+        const sendRpc = (method, params) => write(rpc(method, params, ++requestId));
+        const sendPrompt = async () => {
+          try {
+            // Startup may outlive a pause, cancelled request or admission window.
+            await checkAgentDispatch(options);
+            if (finished) return;
+            checkAttemptWindow(attemptBudget, signal);
+            sentPrompt = true;
+            sendRpc("session/prompt", { sessionId, prompt: [{ type: "text", text: promptText }] });
+          } catch {
+            if (signal?.aborted) onAbort();
+            else fail("The selected connection is no longer eligible.", "stale_connection", 503);
+          }
+        };
+        const textDelta = (text, measured) => {
+          if (!text) return;
+          if (typeof text !== "string") return fail("Invalid agent message.", "agent_protocol_error");
+          characters += text.length;
+          arm(STREAM_STALL_TIMEOUT_MS);
+          if (measured) usage = agentUsage(usage, measured, onUsageObserved);
+          delta({ content: text }, measured ? usage : undefined);
+        };
+        const stop = reason => {
+          if (reason === "refusal") return finish(null, OPENAI_FINISH.CONTENT_FILTER);
+          if (reason === "cancelled" || reason === "canceled") return fail("The upstream turn was cancelled.", "upstream_cancelled");
+          if (reason === "max_tokens" || reason === "max_turn_requests") return finish(null, OPENAI_FINISH.LENGTH);
+          if (!["end_turn", "complete", "completed", "stop", "done"].includes(reason) || !roleEmitted || pendingTools.size) {
+            return fail("The agent did not complete the turn.", "stream_disconnected");
+          }
+          finish();
+        };
+        const handle = msg => {
+          if (finished) return;
+          if (!msg || typeof msg !== "object" || Array.isArray(msg)) return fail("Invalid agent reply.", "agent_protocol_error");
+          if (!msg.method) {
+            if (msg.id !== requestId) return;
+            if (msg.error) return reject(msg.error);
+            if (requestId === 1) {
+              if (msg.result?.protocolVersion !== ACP_PROTOCOL_VERSION) {
+                return finish({ message: `Devin ACP: unsupported protocol version. Kitsune Router supports ACP protocol version ${ACP_PROTOCOL_VERSION}.`,
+                  type: "devin_cli_error" });
+              }
+              return sendRpc("session/new", { cwd: workspaceCwd, mcpServers: [], model: model || undefined });
+            }
+            if (requestId === 2) {
+              if (sessionId) return;
+              sessionId = msg.result?.sessionId;
+              if (typeof sessionId !== "string" || !sessionId) return fail("Invalid agent session.", "agent_protocol_error");
+              void sendPrompt();
+              return;
+            }
+            const result = msg.result;
+            if (result?.error) return reject(result);
+            usage = agentUsage(usage, result?.usage, onUsageObserved);
+            if (!roleEmitted && result) textDelta(extractResultText(result));
+            if (result?.stopReason) stop(result.stopReason);
+            return;
+          }
+          const params = msg.params ?? {};
+          if (!sentPrompt || (params.sessionId != null && params.sessionId !== sessionId)) return;
+          if (msg.method === "session/request_permission" && msg.id !== undefined) {
+            // Permission belongs to an interactive operator. Never select
+            // an allow option on behalf of an API caller.
+            write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { outcome: { outcome: "cancelled" } } }) + "\n");
+            return fail("This operation needs interactive approval. Run the agent locally to review it.", UPSTREAM_REQUEST_BLOCKED, 403);
+          }
+          if (msg.method === "_cognition.ai/agent_stopped" || msg.method === "$/agent_stopped") {
+            if (params.cause === "error" || params.error || params.errorMessage) return reject(params);
+            usage = agentUsage(usage, params.usage, onUsageObserved);
+            return stop(params.stopReason ?? params.cause);
+          }
+          if (msg.method !== "session/update" && msg.method !== "$/update") return;
+          const update = params.update ?? params;
+          const type = update.sessionUpdate ?? params.type;
+          if (type === "error") return reject(update.error || update.code ? update : params);
+          if (type === "message_stop" || type === "stop" || type === "done") {
+            usage = agentUsage(usage, update.usage, onUsageObserved);
+            return stop(update.stopReason ?? "end_turn");
+          }
+          if (type === "agent_message_chunk" || type === "message_delta" || type === "text_delta" || type === "content_delta") {
+            const field = update.content ?? params.content;
+            return textDelta(typeof field === "string" ? field : field?.text ?? params.delta ?? params.text, update.usage);
+          }
+          if (type !== "tool_call" && type !== "tool_call_update") return;
+          const id = update.toolCallId;
+          // ACP upserts the title and rawInput separately. Only the declared
+          // client tool for this session/ID can end a turn with tool_calls.
+          const match = typeof update.title === "string" && /^Calling (mcp_\S+) from clientTools$/.exec(update.title);
+          if ((match || pendingTools.has(id)) && (params.sessionId !== sessionId || (update.title != null && !match))) {
+            return fail("Unbound client tool update.", "agent_protocol_error");
+          }
+          if (match) {
+            const name = clientToolNames.get(match[1]);
+            if (!name || typeof id !== "string" || !id.trim() || history.has(id) || (pendingTools.has(id) && pendingTools.get(id) !== name)) {
+              return fail("Unexpected client tool call.", "agent_protocol_error");
+            }
+            pendingTools.set(id, name);
+          }
+          const name = pendingTools.get(id);
+          if (!name || update.rawInput == null) return;
+          if (!parseChatToolInput(update.rawInput) || update.status === "failed") return fail("Invalid client tool call.", "agent_protocol_error");
+          const args = typeof update.rawInput === "string" ? update.rawInput : JSON.stringify(update.rawInput);
+          characters += name.length + args.length;
+          delta({ tool_calls: [{ index: 0, id, type: "function", function: { name, arguments: args } }] });
+          finish(null, OPENAI_FINISH.TOOL_CALLS);
         };
 
-        // ── stdout reader (NDJSON) ──────────────────────────────────────────
-        let buffer = "";
-
-        child.stdout.on("data", (chunk) => {
-          buffer += chunk.toString("utf8");
-          let nl;
-          // Each ACP message is a newline-terminated JSON line
-          while ((nl = buffer.indexOf("\n")) !== -1) {
-            const line = buffer.slice(0, nl).trim();
-            buffer = buffer.slice(nl + 1);
-            if (!line) continue;
-
-            let msg;
-            try {
-              msg = JSON.parse(line);
-            } catch {
-              continue; // ignore non-JSON lines (banner text, etc.)
+        child.on("error", () => fail("Could not run the local agent.", "spawn_failed"));
+        child.stdin.on("error", () => fail("Could not write to the local agent.", "agent_disconnected"));
+        child.stdout.on("error", () => fail("Could not read the local agent reply.", "agent_disconnected"));
+        child.stderr.on("error", () => fail("The local agent disconnected.", "agent_disconnected"));
+        child.stderr.resume?.(); // Drain diagnostics without logging untrusted prompts or credentials.
+        child.on("close", () => {
+          exited = true;
+          clearTimeout(killTimer);
+          if (!finished) fail("The local agent exited before completing the turn.", "stream_disconnected");
+        });
+        child.stdout.on("data", chunk => {
+          if (finished) return;
+          bytes += chunk.byteLength;
+          if (bytes > UPSTREAM_JSON_MAX_BYTES) return fail("Agent output exceeds limit.", "agent_protocol_error");
+          try {
+            for (const { data } of parser.feed(chunk)) {
+              if (finished) break;
+              if (++messagesRead > SSE_LIMITS.outputItems) return fail("Too many agent messages.", "agent_protocol_error");
+              if (!data.trimStart().startsWith("{")) continue; // CLI banner, not JSON-RPC.
+              handle(JSON.parse(data));
             }
-
-            // ── Initialize response ───────────────────────────────────────
-            if (!initDone && msg.result !== undefined && !msg.method) {
-              if (msg.result?.protocolVersion !== ACP_PROTOCOL_VERSION) {
-                finish(
-                  `Devin ACP: unsupported protocol version ${JSON.stringify(msg.result?.protocolVersion)}; ` +
-                  `Kitsune Router supports ACP protocol version ${ACP_PROTOCOL_VERSION}. ` +
-                  `Use a Devin CLI agent that supports this version.`
-                );
-                return;
-              }
-              initDone = true;
-              // Create session with the client workspace cwd so agent file tools
-              // resolve relative paths against the project (not /tmp).
-              // `mcpServers` is required by devin 3000.2.x (must be a sequence);
-              // omitting it returns -32602 "Invalid params: missing field mcpServers".
-              sendRpc("session/new", {
-                cwd: workspaceCwd,
-                mcpServers: [],
-                model: model || undefined,
-              });
-              continue;
-            }
-
-            // ── session/new response → get sessionId ──────────────────────
-            if (initDone && !sessionCreated && msg.result !== undefined && !msg.method) {
-              const res = msg.result || {};
-              sessionId = res.sessionId || null;
-              if (!sessionId) {
-                finish("Devin ACP: session/new returned no sessionId");
-                return;
-              }
-              sessionCreated = true;
-              // Send the prompt. devin 3000.2.x expects `prompt` (a sequence),
-              // not `content` — using `content` returns -32602 "missing field prompt".
-              promptSent = true;
-              sendRpc("session/prompt", {
-                sessionId,
-                prompt: [{ type: "text", text: promptText }],
-              });
-              continue;
-            }
-
-            // ── session/prompt response (ack / final result) ────────────
-            if (sessionCreated && promptSent && msg.result !== undefined && !msg.method) {
-              // Devin 3000.2.x only resolves session/prompt with the final result
-              // (stopReason) after streaming completes. Streaming notifications are
-              // handled below; nothing to do here unless we never streamed.
-              if (!roleEmitted) {
-                const res = msg.result || undefined;
-                const content = extractResultText(res);
-                if (content) {
-                  totalText = content;
-                  emitDelta(content);
-                }
-                const stopReason = (res && res.stopReason) || "";
-                if (stopReason && stopReason !== "cancelled") {
-                  finish();
-                  return;
-                }
-              }
-              continue;
-            }
-
-            // ── Permission requests → auto-approve the first allow option ──
-            // Devi asks before running shell/exec tools; as a headless proxy we
-            // grant once. (DEVIN_PERMISSION_MODE=bypass usually prevents these,
-            // but some tool kinds still prompt, so handle them here too.)
-            if (msg.method === "session/request_permission" && msg.id !== undefined) {
-              const options = msg.params?.options || [];
-              const allow =
-                options.find((o) => /allow/i.test(String(o.kind || ""))) || options[0];
-              if (allow) {
-                child.stdin.write(
-                  JSON.stringify({
-                    jsonrpc: "2.0",
-                    id: msg.id,
-                    result: { outcome: { outcome: "selected", optionId: allow.optionId } },
-                  }) + "\n"
-                );
-              }
-              continue;
-            }
-
-            // ── Agent stopped notification (devin 3000.2.x stop signal) ───
-            if (msg.method === "_cognition.ai/agent_stopped" || msg.method === "$/agent_stopped") {
-              const cause = msg.params?.cause;
-              if (cause === "error") {
-                // devin uses errorMessage on this notification (not message/error).
-                const errText =
-                  msg.params?.errorMessage ||
-                  msg.params?.message ||
-                  msg.params?.error ||
-                  "Devin agent error";
-                finish(String(errText));
-              } else {
-                finish();
-              }
-              return;
-            }
-
-            // ── Streaming notifications (session/update) ──────────────────
-            if (msg.method === "session/update" || msg.method === "$/update") {
-              const params = msg.params;
-              if (!params) continue;
-
-              // devin 3000.2.x nests the payload under params.update.sessionUpdate;
-              // older devin used a flat params.type.
-              const update = params.update || {};
-              const type = update.sessionUpdate || params.type;
-              const contentField = update.content !== undefined ? update.content : params.content;
-              const deltaText =
-                typeof contentField === "string"
-                  ? contentField
-                  : contentField?.text ?? params.delta ?? params.text ?? "";
-
-              // ── Client-tool bridge: devin calling a tool from our exposed MCP ──
-              // ACP title shape: "Calling mcp_<name> from clientTools".
-              // tool_call is upsert-by-id: title may only appear on the first event,
-              // rawInput on a later tool_call_update. Track pending ids so we don't
-              // require both fields on the same notification.
-              if (
-                hasClientTools &&
-                !toolUseEmitted &&
-                (type === "tool_call" || type === "tool_call_update")
-              ) {
-                const tcId = update.toolCallId;
-                if (typeof update.title === "string" && update.title.startsWith("Calling mcp_") && /from clientTools\b/.test(update.title)) {
-                  const nameMatch = update.title.match(/^Calling (mcp_\S+)\b/);
-                  const mcpName = nameMatch ? nameMatch[1] : "";
-                  const origName = fromMcpToolName(mcpName);
-                  if (tcId && origName) pendingClientTools.set(tcId, origName);
-                }
-                const origName = tcId ? pendingClientTools.get(tcId) : null;
-                if (origName && update.rawInput) {
-                  toolUseEmitted = true;
-                  pendingClientTools.delete(tcId);
-                  emitToolUse(origName, update.rawInput, tcId || `call_${Date.now()}`);
-                  finish(null, "tool_calls");
-                  return;
-                }
-                continue;
-              }
-
-              if (type === "agent_message_chunk" || type === "message_delta" || type === "text_delta" || type === "content_delta") {
-                if (deltaText) emitDelta(deltaText);
-              } else if (type === "agent_thought_chunk") {
-                // Internal reasoning — not surfaced to the client.
-              } else if (type === "message_stop" || type === "stop" || type === "done") {
-                finish();
-                return;
-              } else if (type === "error") {
-                finish(String(params.message || params.error || "Devin ACP error"));
-                return;
-              }
-              continue;
-            }
-
-            // ── Error responses ───────────────────────────────────────────
-            if (msg.error) {
-              finish(`Devin ACP error ${msg.error.code}: ${msg.error.message}`);
-              return;
-            }
+          } catch {
+            fail("Invalid agent reply.", "agent_protocol_error");
           }
         });
-
-        child.stderr.on("data", (chunk) => {
-          log?.debug?.("DEVIN", `stderr: ${chunk.toString("utf8").slice(0, 200)}`);
-        });
-
-        child.on("close", (code) => {
-          if (!finished) {
-            if (code !== 0 && !spawnError) {
-              finish(roleEmitted ? undefined : `Devin CLI exited with code ${code}`);
-            } else {
-              finish();
-            }
-          } else {
-            cleanupMcp();
-          }
-        });
+        signal?.addEventListener("abort", onAbort, { once: true });
+        if (signal?.aborted) return onAbort();
+        arm(STREAM_FIRST_CHUNK_TIMEOUT_MS);
 
         // ── Send initialize ───────────────────────────────────────────────
         sendRpc("initialize", {
@@ -806,24 +500,21 @@ export class DevinCliExecutor extends BaseExecutor {
           clientCapabilities: {},
         });
       },
+      pull() { resumeProcess(); },
+      cancel() { cancelProcess(); },
     });
 
+    signal?.throwIfAborted();
     return {
       response: new Response(sseStream, {
         status: 200,
-        headers: {
-          "Content-Type": "text/event-stream",
-          "Cache-Control": "no-cache",
-          Connection: "keep-alive",
-        },
+        headers: { ...SSE_HEADERS_NO_BUFFER, "x-should-retry": "false" },
       }),
       url: "devin://acp/stdio",
       headers: {},
       transformedBody: {
         model,
-        cwd: workspaceCwd,
         clientTools: clientTools.map((t) => t?.function?.name || t?.name).filter(Boolean),
-        clientToolResults: Object.keys(clientToolResults),
         mcpServers: Object.keys(mcpServers),
         promptLength: Array.isArray(body?.messages)
           ? body.messages.length

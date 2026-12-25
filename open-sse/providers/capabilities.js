@@ -275,6 +275,9 @@ export const PROVIDER_CAPABILITIES = {
     "deepseek-v4-pro": { vision: true, reasoning: true, thinkingFormat: "deepseek", contextWindow: 1000000, maxOutput: 384000 },
   },
   "kiro": {
+    // The auto route accepts image history; its server-selected model and
+    // numeric limits remain unknown. Explicit operator declarations still win.
+    "auto": { vision: true },
     "gpt-5.6-sol": KIRO_GPT_5_6_CAPABILITIES,
     "gpt-5.6-terra": KIRO_GPT_5_6_CAPABILITIES,
     "gpt-5.6-luna": KIRO_GPT_5_6_CAPABILITIES,

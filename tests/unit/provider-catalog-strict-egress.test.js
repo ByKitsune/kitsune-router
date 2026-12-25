@@ -50,9 +50,14 @@ beforeEach(() => {
   vi.clearAllMocks();
   state.directRequests.length = 0;
   state.pool = null;
-  state.getProviderConnectionById.mockImplementation(async () => state.connection);
+  state.getProviderConnectionById.mockImplementation(async () => ({
+    ...state.connection, _writeFence: { connection: state.connection, importRevision: "1" },
+  }));
   state.getProxyPoolById.mockImplementation(async () => state.pool);
-  state.updateProviderConnection.mockResolvedValue({ id: "catalog-account" });
+  state.updateProviderConnection.mockImplementation(async (_id, patch) => {
+    state.connection = { ...state.connection, ...patch };
+    return state.connection;
+  });
   for (const name of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "NO_PROXY", "no_proxy"]) {
     vi.stubEnv(name, "");
   }
@@ -108,7 +113,7 @@ const diagnosticExpectations = {
   "does not directly refresh credentials through the shared wrapper without their strict proxy": [codexProxyFailure],
   "does not share a successful relay refresh with the same token under a missing strict proxy": [codexProxyFailure],
   "isolates cached project identity by credentialed lookup policy": [
-    ["warn", "[ProjectId] Project lookup failed (Error)"],
+    ["warn", "[ProjectId] Account transport unavailable"],
   ],
 };
 
@@ -195,7 +200,8 @@ describe("provider catalog account egress", () => {
       expect(requests[2].authorization).toBe("Bearer relay-fresh-access");
       const refreshBody = provider === "codex" ? JSON.parse(requests[1].body) : Object.fromEntries(new URLSearchParams(requests[1].body));
       expect(refreshBody.refresh_token).toBe("synthetic-refresh");
-      expect(state.updateProviderConnection).toHaveBeenCalledWith("catalog-account", expect.objectContaining({ accessToken: "relay-fresh-access" }));
+      expect(state.updateProviderConnection).toHaveBeenCalledWith("catalog-account", expect.objectContaining({ accessToken: "relay-fresh-access" }),
+        { expected: { importRevision: "1", connection: expect.objectContaining({ accessToken: "expired-access", refreshToken: "synthetic-refresh" }) } });
       expect(state.directRequests).toEqual([]);
     });
   });

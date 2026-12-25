@@ -75,10 +75,12 @@ function model(id, name) {
 
 describe("Cursor live model catalog", () => {
   beforeEach(() => {
+    for (const key of ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]) vi.stubEnv(key, "");
     clearCursorModelCache();
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     global.fetch = originalFetch;
     clearCursorModelCache();
   });

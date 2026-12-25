@@ -71,8 +71,43 @@ describe("unsaved credential probe routing", () => {
   it("does not send a cancelled validation request", async () => {
     const controller = new AbortController();
     controller.abort(new Error("operator cancelled validation"));
-    expect(await validate({ proxyPoolId: "selected" }, controller.signal)).toMatchObject({ valid: false, error: "operator cancelled validation" });
+    const response = await POST(request({ proxyPoolId: "selected" }, controller.signal));
+    expect(response.status).toBe(499);
+    expect(await response.json()).toMatchObject({ valid: false, error: "Client Closed Request" });
+    expect(mocks.getProxyPoolById).not.toHaveBeenCalled();
     expect(network).not.toHaveBeenCalled();
+  });
+
+  it("bounds chunked credential uploads before parsing, proxy selection or authentication upstream", async () => {
+    const cancel = vi.fn();
+    const upload = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"provider":"vertex","proxyPoolId":"selected","apiKey":"'));
+        controller.enqueue(new Uint8Array(1024 * 1024).fill(65));
+      },
+      cancel,
+    });
+    const response = await POST(new Request("http://gateway.test/api/providers/validate", {
+      method: "POST", body: upload, duplex: "half", headers: { "content-type": "application/json" },
+    }));
+    expect(response.status).toBe(413);
+    expect(await response.json()).toMatchObject({ valid: false, error: "Request body too large" });
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(mocks.getProxyPoolById).not.toHaveBeenCalled();
+    expect(network).not.toHaveBeenCalled();
+  });
+
+  it("does not expose rejected credential text in JSON errors or diagnostics", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const response = await POST(new Request("http://gateway.test/api/providers/validate", {
+        method: "POST", body: '{"provider":"vertex","apiKey":synthetic-private-credential}',
+      }));
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ valid: false, error: "Invalid JSON body" });
+      expect(log).not.toHaveBeenCalled();
+      expect(network).not.toHaveBeenCalled();
+    } finally { log.mockRestore(); }
   });
 
   it.each([
@@ -88,9 +123,14 @@ describe("unsaved credential probe routing", () => {
     expect(network.mock.calls[0][1].headers.Authorization).toBe("Bearer synthetic-key");
   });
 
-  it("does not redirect a fixed cloud credential probe to an arbitrary provider-data host", async () => {
-    expect(await validate({ provider: "elevenlabs", providerSpecificData: { baseUrl: "https://unrelated.example" } })).toMatchObject({ valid: true });
-    expect(network.mock.calls[0][0]).toBe("https://api.elevenlabs.io/v1/text-to-speech");
+  it.each([
+    ["elevenlabs", "https://api.elevenlabs.io/v1/user"],
+    ["deepgram", "https://api.deepgram.com/v1/projects"],
+  ])("never sends a %s probe to a supplied host or an inference endpoint", async (provider, url) => {
+    expect(await validate({ provider, proxyPoolId: "selected", providerSpecificData: { baseUrl: "https://unrelated.example" } })).toMatchObject({ valid: true });
+    expect(network.mock.calls[0][0]).toBe(url);
+    expect(network.mock.calls[0][1].method).toBe("GET");
+    expect(network.mock.calls[0][1].body).toBeUndefined();
   });
 
   it("uses the same selected route for Qoder PAT exchange and catalog discovery", async () => {

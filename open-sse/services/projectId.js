@@ -1,448 +1,321 @@
-import { requiresOfficialAgent } from "./antigravityAccess.js";
-/**
- * Project ID Service - Fetch and cache real Project IDs from Google Cloud Code API
- *
- * Fetches only a real project provisioned for the authenticated account.
- * Missing or denied provisioning must never create a replacement account binding.
- */
-
-import { CLOUD_CODE_API, LOAD_CODE_ASSIST_HEADERS, ANTIGRAVITY_LOAD_CODE_ASSIST_HEADERS, LOAD_CODE_ASSIST_METADATA, GEMINI_CLI_CLIENT_METADATA } from "../config/appConstants.js";
-import { isAccountRoutingFailure } from "../utils/accountTransport.js";
-import { proxyAwareFetch } from "../utils/proxyFetch.js";
-import { createRefreshOperation, getRefreshProxyKey, waitForRefresh } from "./tokenRefresh/dedup.js";
-import { FETCH_CONNECT_TIMEOUT_MS } from "../config/runtimeConfig.js";
-import { assessGoogleEligibility, googleOnboardingTier, googleLoadedProject } from "./googleEligibility.js";
-import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
+import { getDbImportGeneration } from "../../src/lib/db/helpers/importGeneration.js";
+import {
+  CLOUD_CODE_API, LOAD_CODE_ASSIST_HEADERS, ANTIGRAVITY_LOAD_CODE_ASSIST_HEADERS,
+  LOAD_CODE_ASSIST_METADATA, GEMINI_CLI_CLIENT_METADATA,
+} from "../config/appConstants.js";
+import { GOOGLE_MODEL_DENIAL_BACKOFF, UPSTREAM_ACCOUNT_POLICY_DENIED } from "../config/errorConfig.js";
+import { MODEL_CATALOG_CACHE_TTL_MS, MODEL_CATALOG_ERROR_COOLDOWN_MS } from "../config/modelCatalog.js";
+import { isAccountRoutingFailure } from "../utils/accountTransport.js";
+import { requiresOfficialAgent } from "./antigravityAccess.js";
+import {
+  assessGoogleEligibility, googleLoadedProject, googleOnboardingTier, isGoogleAccountPolicyReason, normalizeCloudCodeProjectId,
+} from "./googleEligibility.js";
+import {
+  googleFailure, googleMetadataScope, googleRestriction, invalidateGoogleMetadata,
+  postGoogleMetadata, restrictGoogleCredential, shareGoogleLookup,
+} from "./googleMetadata.js";
+import { clearGoogleOAuthModelsCache, resolveGoogleOAuthModels } from "./googleOAuthModels.js";
 
-// ─── Cache ────────────────────────────────────────────────────────────────────
-// [connectionId, provider, credential digest, proxy policy] -> { connectionId, projectId: string, fetchedAt: number }
-const projectIdCache = new Map();
-
-/** How long a cached project ID is considered fresh (1 hour). */
-const CACHE_TTL_MS = 60 * 60 * 1000;
-
-// ─── Pending-fetch deduplication ─────────────────────────────────────────────
-// Same cache identity -> shared operation plus connectionId and startedAt.
-const pendingFetches = new Map();
-
-/** Abort and evict a pending fetch that has been running longer than this (2 min). */
-const PENDING_TTL_MS = 2 * 60 * 1000;
-
-// ─── Periodic cleanup ────────────────────────────────────────────────────────
-/** How often the background sweep runs (10 min). */
+// A project binding may be reused longer than access evidence. It cannot
+// prove entitlement, authorize enrollment or substitute for a failed refresh.
+const PROJECT_TTL_MS = 60 * 60 * 1000;
 const CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
+const MAX_ENTRIES = 1024;
+const snapshots = new Map();
+const modelHolds = new Map();
+const accessProofs = new WeakMap();
+let nextRevision = 0;
+let cleanupTimer;
 
-let _cleanupTimer = null;
+function dropSnapshot(key) {
+  const entry = snapshots.get(key);
+  snapshots.delete(key);
+  entry?.controller.abort();
+}
 
-/** Run one sweep immediately: evict stale cache entries and abort orphaned pending fetches. */
 export function cleanupNow() {
-    const now = Date.now();
-    for (const [key, entry] of accessSnapshots) if (entry.expires <= now) accessSnapshots.delete(key);
-
-    for (const [id, entry] of projectIdCache) {
-        if (!entry || now - entry.fetchedAt >= CACHE_TTL_MS) {
-            projectIdCache.delete(id);
-        }
-    }
-
-    for (const [id, item] of pendingFetches) {
-        if (!item || typeof item.startedAt !== "number") {
-            pendingFetches.delete(id);
-            continue;
-        }
-        if (now - item.startedAt > PENDING_TTL_MS) {
-            try { item.controller.abort(); } catch (_) { /* ignore */ }
-            pendingFetches.delete(id);
-        }
-    }
+  const now = Date.now();
+  const generation = getDbImportGeneration();
+  for (const [key, entry] of snapshots) {
+    if (entry.generation !== generation || (entry.expires <= now && entry.projectExpires <= now)) dropSnapshot(key);
+  }
+  for (const [key, hold] of modelHolds) {
+    if (hold.generation !== generation || hold.until <= now) modelHolds.delete(key);
+  }
 }
 
-/** Start the periodic background cleanup (idempotent). Called automatically on module load. */
 export function startCacheCleanup() {
-    if (_cleanupTimer) return;
-    _cleanupTimer = setInterval(() => {
-        try { cleanupNow(); } catch (e) {
-            console.warn("[ProjectId] cleanup sweep error:", e?.message ?? e);
-        }
-    }, CLEANUP_INTERVAL_MS);
-    // Unref so the timer doesn't prevent Node from exiting when it is otherwise idle
-    _cleanupTimer?.unref?.();
+  if (cleanupTimer) return;
+  cleanupTimer = setInterval(cleanupNow, CLEANUP_INTERVAL_MS);
+  cleanupTimer.unref?.();
 }
 
-/** Stop the periodic background cleanup (e.g. during graceful shutdown). */
 export function stopCacheCleanup() {
-    if (!_cleanupTimer) return;
-    clearInterval(_cleanupTimer);
-    _cleanupTimer = null;
+  clearInterval(cleanupTimer);
+  cleanupTimer = null;
 }
 
-// Start automatically when the module is first imported
 startCacheCleanup();
 
-// Code Assist verification is deliberately separate from project onboarding.
-// A cached project by itself is not proof of entitlement. This check may read
-// account metadata, but must never provision a project or send a prompt.
-const ACCESS_FRESH_MS = 5 * 60 * 1000;
-const ACCESS_FAILURE_MS = 30 * 1000;
-const accessSnapshots = new Map();
-
-function accessKey(connectionId, token, provider, proxy) {
-    return JSON.stringify([connectionId, provider,
-        createHash("sha256").update(token).digest("hex"), getRefreshProxyKey(proxy)]);
+function invalidate(connectionId, reconnect) {
+  if (!connectionId) return;
+  invalidateGoogleMetadata(connectionId, { reconnect });
+  clearGoogleOAuthModelsCache(connectionId);
+  for (const [key, entry] of snapshots) if (entry.connectionId === connectionId) dropSnapshot(key);
+  if (reconnect) {
+    for (const [key, hold] of modelHolds) if (hold.connectionId === connectionId) modelHolds.delete(key);
+  }
 }
 
-function rememberAccess(key, connectionId, result, lifetime) {
-    if (accessSnapshots.size >= 1024) accessSnapshots.delete(accessSnapshots.keys().next().value);
-    accessSnapshots.set(key, { connectionId, result, expires: Date.now() + lifetime });
-}
-
-export function blockGoogleAccess(connectionId, accessToken, provider, proxyOptions = null) {
-    if (!connectionId || !accessToken) return;
-    removeConnection(connectionId);
-    const key = accessKey(connectionId, accessToken, provider, proxyOptions);
-    rememberAccess(key, connectionId, { eligible: false, state: "restricted", httpStatus: 403 }, Infinity);
-}
-
-export async function verifyGoogleAccess({ connectionId, accessToken, projectId, provider, proxyOptions, signal, model, wireModel = model, policy = {} }) {
-    signal?.throwIfAborted();
-    const unavailable = { eligible: false, state: "unavailable", httpStatus: 503 };
-    if (requiresOfficialAgent(provider)) return { eligible: false, state: "official_agent_required", httpStatus: 403 };
-    if (!connectionId || !accessToken || !["antigravity", "gemini-cli"].includes(provider)) return unavailable;
-    const key = accessKey(connectionId, accessToken, provider, proxyOptions);
-    const cached = accessSnapshots.get(key);
-    let snapshot = cached && cached.expires > Date.now() ? cached.result : null;
-    if (!snapshot) {
-        const pendingKey = "access:" + key;
-        let pending = pendingFetches.get(pendingKey);
-        if (!pending || pending.controller.signal.aborted) {
-            pending = createRefreshOperation(async sharedSignal => {
-                const lookup = AbortSignal.any([sharedSignal, AbortSignal.timeout(PENDING_TTL_MS)]);
-                let access = unavailable;
-                try {
-                    const { status, data } = await readGoogleSubscription(accessToken, lookup, provider, proxyOptions);
-                    const assessment = assessGoogleEligibility({ provider, status, subscriptionInfo: data });
-                    if ([401,403].includes(status) && assessment.state === "unavailable") {
-                        access = { ...unavailable, state: "access_denied", httpStatus: status };
-                    } else {
-                        access = assessment.eligible ? { ...assessment, projectId: extractProjectId(data) } : assessment;
-                    }
-                } catch (error) {
-                    if (isAccountRoutingFailure(error) || error?.code === "ACCOUNT_REDIRECT_REFUSED") throw error;
-                    // Never propagate provider bodies, validation links, proxy details or keys.
-                    if (sharedSignal.aborted) return unavailable;
-                }
-                if (pendingFetches.get(pendingKey) !== pending || lookup.aborted) return unavailable;
-                rememberAccess(key, connectionId, access, access.eligible ? ACCESS_FRESH_MS :
-                    ["restricted","validation_required"].includes(access.state) ? Infinity : ACCESS_FAILURE_MS);
-                return access;
-            });
-            Object.assign(pending, { connectionId, startedAt: Date.now() });
-            pendingFetches.set(pendingKey, pending);
-            const clear = () => { if (pendingFetches.get(pendingKey) === pending) pendingFetches.delete(pendingKey); };
-            pending.promise.then(clear, clear);
-        }
-        snapshot = await waitForRefresh(pending, signal);
-    }
-    signal?.throwIfAborted();
-    if (!snapshot?.eligible) return snapshot ? { ...snapshot } : unavailable;
-    if (!snapshot.projectId || (projectId && projectId !== snapshot.projectId)) {
-        return { ...unavailable, state: "project_mismatch" };
-    }
-    // Apply operator restrictions on every use, even if a lookup was shared.
-    const expected = policy?.requiredTierId;
-    const allowed = policy?.allowedTiers;
-    const requirements = policy?.tierRequirements ?? {};
-    const modelDenied = [model, wireModel].some(id => {
-        if (!Object.hasOwn(requirements, id)) return false;
-        const ids = requirements[id];
-        return !(Array.isArray(ids) ? ids : [ids]).includes(snapshot.tierId);
-    });
-    if ((expected != null && expected !== snapshot.tierId) ||
-        (allowed != null && (!Array.isArray(allowed) || !allowed.includes(snapshot.tierId))) ||
-        modelDenied) {
-        return { ...unavailable, httpStatus: 403, state: "tier_mismatch" };
-    }
-    if (typeof wireModel !== "string" || !wireModel || wireModel.trim() !== wireModel) return unavailable;
-    // A plan label never grants access to individual models. Verify the exact
-    // dispatch ID against this project and token, not a public alias list.
-    const { resolveGoogleOAuthModels } = await import("./googleOAuthModels.js");
-    const catalog = await resolveGoogleOAuthModels(provider, {
-        id: connectionId, accessToken, projectId: snapshot.projectId, provider,
-    }, { signal, proxyOptions, forDispatch: true });
-    signal?.throwIfAborted();
-    const current = accessSnapshots.get(key);
-    if (current?.result !== snapshot || !(current.expires > Date.now())) return unavailable;
-    if (catalog?.denied) {
-        if (catalog.denied === 403) blockGoogleAccess(connectionId, accessToken, provider, proxyOptions);
-        return { ...unavailable, state: "access_denied", httpStatus: catalog.denied };
-    }
-    if (!catalog?.complete) return unavailable;
-    if (!catalog.models.some(row => row.id === wireModel)) {
-        return { ...unavailable, state: "model_unavailable", httpStatus: 403 };
-    }
-    return { ...snapshot, wireModel };
-}
-
-// ─── Public API ───────────────────────────────────────────────────────────────
-
-/**
- * Get the Project ID for a connection, with caching.
- * Returns null on failure; callers must stop dispatch until account provisioning succeeds.
- *
- * @param {string} connectionId - The connection identifier for cache keying
- * @param {string} accessToken  - Valid OAuth access token
- * @param {string} provider     - Provider ID (antigravity or gemini-cli)
- * @param {object|null} proxyOptions - Proxy configuration for outbound requests
- * @param {AbortSignal|null} signal - Cancels only this caller's subscription
- * @returns {Promise<string|null>} Real project ID or null
- */
-export async function getProjectIdForConnection(connectionId, accessToken, provider = "gemini-cli", proxyOptions = null, signal = null, allowOnboarding = true) {
-    signal?.throwIfAborted();
-    if (requiresOfficialAgent(provider)) return null;
-    if (!connectionId || !accessToken) return null;
-
-    const credential = createHash("sha256").update(accessToken).digest("hex");
-    const key = JSON.stringify([connectionId, provider, credential, getRefreshProxyKey(proxyOptions), allowOnboarding]);
-
-    // Return cached value if still fresh
-    const cached = projectIdCache.get(key);
-    if (cached && Date.now() - cached.fetchedAt < CACHE_TTL_MS) {
-        return cached.projectId;
-    }
-
-    // A cancelled waiter cannot abort a live subscriber sharing this identity.
-    const pending = pendingFetches.get(key);
-    if (pending && !pending.controller.signal.aborted) return waitForRefresh(pending, signal);
-
-    const operation = createRefreshOperation(async sharedSignal => {
-        // Enforce the orphan cap directly, not only during the ten-minute sweep.
-        const requestSignal = AbortSignal.any([sharedSignal, AbortSignal.timeout(PENDING_TTL_MS)]);
-        try {
-            const projectId = await fetchProjectId(accessToken, requestSignal, provider, proxyOptions, allowOnboarding);
-            if (requestSignal.aborted || pendingFetches.get(key) !== operation) return null;
-            if (projectId) {
-                projectIdCache.set(key, { connectionId, projectId, fetchedAt: Date.now() });
-                return projectId;
-            }
-            console.warn("[ProjectId] could not fetch projectId for connection", connectionId.slice(0, 8));
-            return null;
-        } catch (error) {
-            if (!sharedSignal.aborted) console.warn(`[ProjectId] Project lookup failed (${error.name || "Error"})`);
-            return null;
-        }
-    });
-
-    Object.assign(operation, { connectionId, startedAt: Date.now() });
-    pendingFetches.set(key, operation);
-    const cleanup = () => { if (pendingFetches.get(key) === operation) pendingFetches.delete(key); };
-    operation.promise.then(cleanup, cleanup);
-    return waitForRefresh(operation, signal);
-}
-
-/**
- * Invalidate every cached project ID and abort pending requests for a connection.
- * Call this when a connection's credentials are fully revoked or refreshed.
- */
-export function invalidateProjectId(connectionId) {
-    removeConnection(connectionId);
-}
-
-/**
- * Fully remove a connection: abort any in-flight fetch and delete its cached project ID.
- * Wire this into your connection close / disconnect lifecycle events to prevent memory leaks.
- *
- * @param {string} connectionId
- */
 export function removeConnection(connectionId) {
-    if (!connectionId) return;
-    for (const [key, entry] of accessSnapshots) if (entry.connectionId === connectionId) accessSnapshots.delete(key);
-    for (const [key, entry] of projectIdCache) {
-        if (entry.connectionId === connectionId) projectIdCache.delete(key);
-    }
-    for (const [key, pending] of pendingFetches) {
-        if (pending.connectionId !== connectionId) continue;
-        pendingFetches.delete(key);
-        try { pending.controller.abort(); } catch (_) { /* ignore */ }
-    }
+  invalidate(connectionId, true);
 }
 
-// ─── Internal helpers ─────────────────────────────────────────────────────────
-
-/**
- * Fetch project ID via loadCodeAssist endpoint.
- * Falls back to onboardUser when loadCodeAssist returns no project.
- *
- * @param {string}      accessToken
- * @param {AbortSignal} signal
- * @param {string}      provider
- * @param {object|null} proxyOptions
- * @returns {Promise<string|null>}
- */
-async function readGoogleSubscription(accessToken, signal, provider, proxyOptions = null) {
-    signal.throwIfAborted();
-    const endpoints = CLOUD_CODE_API[provider] || CLOUD_CODE_API["gemini-cli"];
-    const headers = provider === "antigravity" ? ANTIGRAVITY_LOAD_CODE_ASSIST_HEADERS : LOAD_CODE_ASSIST_HEADERS;
-    const response = await proxyAwareFetch(endpoints.loadCodeAssist, {
-        method: "POST",
-        redirect: "error",
-        headers: { ...headers, "Authorization": `Bearer ${accessToken}` },
-        body: JSON.stringify({ metadata: provider === "antigravity" ? LOAD_CODE_ASSIST_METADATA : GEMINI_CLI_CLIENT_METADATA }),
-        // This deadline includes the JSON/error body, not just response headers.
-        signal: AbortSignal.any([signal, AbortSignal.timeout(FETCH_CONNECT_TIMEOUT_MS)])
-    }, proxyOptions);
-
-    if (!response.ok) {
-        await response.body?.cancel().catch(() => {});
-        return { status: response.status, data: null };
-    }
-    const data = await response.json();
-    signal.throwIfAborted();
-    return { status: response.status, data };
+// A routine refresh that returns the very same proof must not launder a
+// policy rejection. An actually rotated token already has a different key.
+export function invalidateProjectId(connectionId) {
+  invalidate(connectionId, false);
 }
 
-async function fetchProjectId(accessToken, signal, provider, proxyOptions, allowOnboarding) {
-    const {status, data} = await readGoogleSubscription(accessToken, signal, provider, proxyOptions);
-    if (status !== 200) return null;
-    const projectId = googleLoadedProject(provider, data);
-    if (projectId) return projectId;
-
-    if (!allowOnboarding) return null;
-    const tierID = googleOnboardingTier(provider, data);
-    if (!tierID) return null;
-    const endpoints = CLOUD_CODE_API[provider];
-    if (!endpoints) return null;
-    return onboardUser(accessToken, tierID, signal, endpoints, provider, proxyOptions);
+function current(scope, snapshot) {
+  return snapshot && snapshots.get(scope.key) === snapshot && scope.generation === getDbImportGeneration()
+    && !requiresOfficialAgent(scope.provider) && !googleRestriction(scope);
 }
 
-/**
- * Fetch project ID via onboardUser endpoint (polls until done).
- *
- * @param {string}      accessToken
- * @param {string}      tierID
- * @param {AbortSignal} externalSignal  – propagated from the connection's AbortController
- * @param {object}      endpoints
- * @param {string}      provider
- * @param {object|null} proxyOptions
- * @returns {Promise<string|null>}
- */
-async function onboardUser(accessToken, tierID, externalSignal, endpoints, provider, proxyOptions = null) {
-    externalSignal.throwIfAborted();
-    console.log(`[ProjectId] Onboarding user with tier: ${tierID}`);
+function unavailable(scope) {
+  const restriction = googleRestriction(scope);
+  return restriction ? { ...restriction } : googleFailure();
+}
 
-    const reqBody = { tierId: tierID, metadata: provider === "antigravity" ? LOAD_CODE_ASSIST_METADATA : GEMINI_CLI_CLIENT_METADATA };
-    const headers = provider === "antigravity" ? ANTIGRAVITY_LOAD_CODE_ASSIST_HEADERS : LOAD_CODE_ASSIST_HEADERS;
-    const MAX_ATTEMPTS = 5;
+function requestProfile(provider, accessToken) {
+  const ag = provider === "antigravity";
+  return {
+    headers: { ...(ag ? ANTIGRAVITY_LOAD_CODE_ASSIST_HEADERS : LOAD_CODE_ASSIST_HEADERS), Authorization: `Bearer ${accessToken}` },
+    metadata: ag ? LOAD_CODE_ASSIST_METADATA : GEMINI_CLI_CLIENT_METADATA,
+  };
+}
 
-    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-        // Bail out immediately if the connection was removed
-        externalSignal.throwIfAborted();
+// The read-only RPC is shared by dispatch and refresh. Only the original
+// explicit enrollment waiter may consume a fresh offer, in a separate flight.
+async function subscription(scope, accessToken, signal, { projectOnly, enroll } = {}) {
+  if (googleRestriction(scope)) return null;
+  const saved = snapshots.get(scope.key);
+  const now = Date.now();
+  if (saved && ((projectOnly && saved.projectExpires > now)
+    || (saved.expires > now && !(enroll && saved.offered)))) return { snapshot: saved };
 
-        // Per-attempt timeout controller; forwards external abort as well
-        const localCtrl = new AbortController();
-        const timeoutId = setTimeout(() => localCtrl.abort(), Math.min(30_000, FETCH_CONNECT_TIMEOUT_MS));
-        const requestSignal = AbortSignal.any([externalSignal, localCtrl.signal]);
-
-        try {
-            const response = await proxyAwareFetch(endpoints.onboardUser, {
-                method: "POST",
-                redirect: "error",
-                headers: { ...headers, "Authorization": `Bearer ${accessToken}` },
-                body: JSON.stringify(reqBody),
-                signal: requestSignal
-            }, proxyOptions);
-
-            if (!response.ok) {
-                if (response.status >= 400 && response.status < 500 && response.status !== 429) {
-                    await response.body?.cancel().catch(() => {});
-                    return null;
-                }
-                await response.body?.cancel().catch(() => {});
-                throw new Error(`onboardUser HTTP ${response.status}`);
-            }
-
-            let data;
-            try { data = await response.json(); }
-            catch { requestSignal.throwIfAborted(); return null; }
-            clearTimeout(timeoutId);
-            externalSignal.throwIfAborted();
-
-            if (!data || typeof data !== "object" || Array.isArray(data) || data.error ||
-                (data.done !== undefined && typeof data.done !== "boolean")) return null;
-            if (data.done === true) {
-                const projectId = extractProjectIdFromOnboard(data);
-                if (projectId) {
-                    console.log("[ProjectId] Successfully provisioned account project");
-                    return projectId;
-                }
-                // Server indicated onboarding is done, but no project ID was provisioned (e.g. personal account without a default GCP project).
-                // Do not retry pointlessly or invent a project binding; return null and stop dispatch.
-                console.log(`[ProjectId] Onboarding done (no project ID assigned by server)`);
-                return null;
-            }
-
-            // Server not done yet – wait and retry
-            console.log(`[ProjectId] Onboard attempt ${attempt}/${MAX_ATTEMPTS}: not done yet, waiting...`);
-            await delay(2000, undefined, { signal: externalSignal });
-
-        } catch (error) {
-            clearTimeout(timeoutId);
-            externalSignal.throwIfAborted();
-            if (localCtrl.signal.aborted) {
-                console.warn(`[ProjectId] onboardUser attempt ${attempt} aborted (timeout or connection removed)`);
-                continue;
-            }
-            if (attempt === MAX_ATTEMPTS) {
-                console.warn(`[ProjectId] onboardUser failed after ${MAX_ATTEMPTS} attempts (${error.name || "Error"})`);
-                return null;
-            }
-            // Continue to next attempt instead of throwing (which would skip remaining retries)
-            console.warn(`[ProjectId] onboardUser attempt ${attempt} failed (${error.name || "Error"}), retrying...`);
-            await delay(2000, undefined, { signal: externalSignal });
-        } finally {
-            clearTimeout(timeoutId);
-        }
+  return shareGoogleLookup(scope, "subscription", signal, async shared => {
+    const { provider, connectionId, generation, key } = scope;
+    const { headers, metadata } = requestProfile(provider, accessToken);
+    let data, failure;
+    try {
+      ({ data, failure } = await postGoogleMetadata(scope, CLOUD_CODE_API[provider].loadCodeAssist, headers, { metadata }, shared));
+    } catch (error) {
+      shared.throwIfAborted();
+      if (isAccountRoutingFailure(error)) throw error;
+      failure = error?.name === "TimeoutError" || error?.code === "media_body_timeout"
+        ? googleFailure("unavailable", 504, "lookup_timeout") : googleFailure();
     }
+    shared.throwIfAborted();
+    if (generation !== getDbImportGeneration() || googleRestriction(scope)) return null;
+    if (failure?.accountPolicyDenied) {
+      restrictGoogleCredential(scope, failure);
+      return null;
+    }
+    const access = failure ?? assessGoogleEligibility({ provider, subscriptionInfo: data });
+    const projectId = data && googleLoadedProject(provider, data);
+    const offer = !projectId && data ? googleOnboardingTier(provider, data) : null;
+    const time = Date.now();
+    const snapshot = {
+      connectionId, generation, access, projectId, offered: !!offer,
+      expires: access.resetsAtMs || time + (access.eligible ? MODEL_CATALOG_CACHE_TTL_MS : MODEL_CATALOG_ERROR_COOLDOWN_MS),
+      projectExpires: projectId ? time + PROJECT_TTL_MS : 0,
+      controller: new AbortController(), revision: ++nextRevision,
+    };
+    if (snapshots.has(key)) dropSnapshot(key);
+    if (snapshots.size >= MAX_ENTRIES) dropSnapshot(snapshots.keys().next().value);
+    snapshots.set(key, snapshot);
+    return { snapshot, offer };
+  });
+}
 
+function modelKey(scope, projectId, wireModel) {
+  return JSON.stringify([scope.key, projectId, wireModel]);
+}
+
+function activeHold(key, now = Date.now()) {
+  const hold = modelHolds.get(key);
+  if (hold?.resetsAtMs > now) return { ...googleFailure("model_backoff", 403, "upstream_403"), resetsAtMs: hold.resetsAtMs };
+  return null;
+}
+
+// Proofs stay local: never put cache handles, egress or credential material in
+// a serializable preflight result. A late success cannot erase a newer denial.
+export function clearGoogleModelBackoff(access) {
+  const proof = accessProofs.get(access);
+  if (proof?.prior && modelHolds.get(proof.modelKey) === proof.prior) modelHolds.delete(proof.modelKey);
+}
+
+/** A trusted, committed account restriction may omit the dispatch context.
+ * Request-time denials must carry the exact access returned by preflight. */
+export function blockGoogleAccess(connectionId, accessToken, provider, proxyOptions = null, dispatch) {
+  const scope = googleMetadataScope(connectionId, accessToken, provider, proxyOptions);
+  if (!scope) return null;
+  if (googleRestriction(scope)) return unavailable(scope);
+  const proof = accessProofs.get(dispatch?.access);
+  const committed = dispatch?.committed === true && !dispatch.access;
+  if (dispatch && !committed && (!proof || !current(scope, proof.snapshot) || proof.wireModel !== dispatch.wireModel
+    || (dispatch.projectId != null && normalizeCloudCodeProjectId(dispatch.projectId) !== proof.snapshot.projectId))) return null;
+  const policyReason = (committed || dispatch?.code === UPSTREAM_ACCOUNT_POLICY_DENIED) && isGoogleAccountPolicyReason(dispatch.policyReason)
+    ? dispatch.policyReason : null;
+  if (committed && !policyReason) return null;
+  if (!dispatch || policyReason) {
+    const failure = googleFailure(policyReason === "VALIDATION_REQUIRED" ? "validation_required" : "restricted",
+      403, policyReason || UPSTREAM_ACCOUNT_POLICY_DENIED);
+    if (policyReason) {
+      failure.accountPolicyDenied = true;
+      failure.policyReason = policyReason;
+    }
+    restrictGoogleCredential(scope, failure);
+    return { ...failure };
+  }
+  const key = proof.modelKey;
+  const now = Date.now();
+  const held = activeHold(key, now);
+  if (held) return held;
+  const prior = modelHolds.get(key);
+  if (prior !== proof.prior) return null;
+  const { initialMs, windowMs } = GOOGLE_MODEL_DENIAL_BACKOFF;
+  const continuing = prior && prior.until > now;
+  const until = continuing ? prior.until : now + windowMs;
+  const duration = continuing ? prior.duration * 2 : initialMs;
+  if (!prior && modelHolds.size >= MAX_ENTRIES) modelHolds.delete(modelHolds.keys().next().value);
+  modelHolds.set(key, { connectionId, generation: scope.generation, until, duration, resetsAtMs: Math.min(now + duration, until) });
+  return activeHold(key, now);
+}
+
+/** Verify the account, configured tier and exact wire ID. No onboarding,
+ * prompting, refresh grant or account fallback is authorized by this call. */
+export async function verifyGoogleAccess({ connectionId, accessToken, projectId, provider, proxyOptions, signal, model, wireModel = model, policy = {} }) {
+  signal?.throwIfAborted();
+  if (requiresOfficialAgent(provider)) return googleFailure("official_agent_required", 403);
+  const scope = googleMetadataScope(connectionId, accessToken, provider, proxyOptions);
+  if (!scope || typeof wireModel !== "string" || !wireModel || wireModel.trim() !== wireModel) return googleFailure();
+  const expectedProject = normalizeCloudCodeProjectId(projectId);
+  if (projectId != null && !expectedProject) return googleFailure("project_mismatch");
+  if (googleRestriction(scope)) return unavailable(scope);
+  const known = expectedProject || snapshots.get(scope.key)?.projectId;
+  const held = known && activeHold(modelKey(scope, known, wireModel));
+  if (held) return held;
+  const loaded = await subscription(scope, accessToken, signal);
+  signal?.throwIfAborted();
+  const snapshot = loaded?.snapshot;
+  if (!current(scope, snapshot) || snapshot.expires <= Date.now()) return unavailable(scope);
+  const access = snapshot.access;
+  if (!access.eligible) return { ...access };
+  if (!snapshot.projectId || (expectedProject && expectedProject !== snapshot.projectId)) return googleFailure("project_mismatch");
+
+  // Policy is request-local even when fetches are coalesced.
+  const expected = policy?.requiredTierId;
+  const allowed = policy?.allowedTiers;
+  const requirements = policy?.tierRequirements ?? {};
+  const modelDenied = [model, wireModel].some(id => {
+    if (!Object.hasOwn(requirements, id)) return false;
+    const ids = requirements[id];
+    return !(Array.isArray(ids) ? ids : [ids]).includes(access.tierId);
+  });
+  if ((expected != null && expected !== access.tierId)
+    || (allowed != null && (!Array.isArray(allowed) || !allowed.includes(access.tierId))) || modelDenied) {
+    return googleFailure("tier_mismatch", 403);
+  }
+  const key = modelKey(scope, snapshot.projectId, wireModel);
+  const hold = activeHold(key);
+  if (hold) return hold;
+  if (snapshot.catalogUntil > Date.now()) return { ...snapshot.catalogFailure };
+  const accessSignal = snapshot.controller.signal;
+  let catalog;
+  try {
+    catalog = await shareGoogleLookup(scope, `catalog:${snapshot.revision}`, signal, shared =>
+      resolveGoogleOAuthModels(provider, {
+        id: connectionId, accessToken, projectId: snapshot.projectId, provider,
+      }, {
+        signal: AbortSignal.any([shared, accessSignal]), proxyOptions: scope.proxy,
+        forDispatch: true, accessGeneration: snapshot.revision,
+      }));
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (isAccountRoutingFailure(error)) throw error;
+    return unavailable(scope);
+  }
+  signal?.throwIfAborted();
+  if (!current(scope, snapshot) || snapshot.expires <= Date.now()) return unavailable(scope);
+  if (catalog?.denied) {
+    const failure = catalog.failure || googleFailure("access_denied", catalog.denied);
+    if (failure.accountPolicyDenied) restrictGoogleCredential(scope, failure);
+    else {
+      snapshot.catalogFailure = failure;
+      snapshot.catalogUntil = failure.resetsAtMs || Date.now() + MODEL_CATALOG_ERROR_COOLDOWN_MS;
+    }
+    return { ...failure };
+  }
+  if (!catalog?.complete) return googleFailure();
+  if (!catalog.models.some(row => row.id === wireModel)) return googleFailure("model_unavailable", 403);
+  const lateHold = activeHold(key);
+  if (lateHold) return lateHold;
+  const result = { ...access, projectId: snapshot.projectId, wireModel };
+  accessProofs.set(result, { snapshot, wireModel, modelKey: key, prior: modelHolds.get(key) });
+  return result;
+}
+
+/** Return only a real, account-bound project. Background refresh and ordinary
+ * lookups are read-only; consuming a default offer requires explicit consent. */
+export async function getProjectIdForConnection(connectionId, accessToken, provider = "gemini-cli", proxyOptions = null, signal = null, allowOnboarding = false) {
+  signal?.throwIfAborted();
+  const scope = googleMetadataScope(connectionId, accessToken, provider, proxyOptions);
+  if (!scope) return null;
+  const enroll = allowOnboarding === true;
+  const lookup = async shared => {
+    const loaded = await subscription(scope, accessToken, shared, { projectOnly: true, enroll });
+    shared?.throwIfAborted();
+    const snapshot = loaded?.snapshot;
+    if (!current(scope, snapshot)) return null;
+    if (snapshot.projectId) return snapshot.projectId;
+    if (!enroll || !loaded.offer) return null;
+    const projectId = await onboardUser(scope, accessToken, loaded.offer, snapshot, shared);
+    shared.throwIfAborted();
+    if (!projectId || !current(scope, snapshot)) return null;
+    snapshot.projectId = projectId;
+    snapshot.projectExpires = Date.now() + PROJECT_TTL_MS;
+    snapshot.expires = 0; // Enrollment is not a dispatch entitlement.
+    return projectId;
+  };
+  try {
+    const result = enroll ? await shareGoogleLookup(scope, "enrollment", signal, lookup) : await lookup(signal);
+    signal?.throwIfAborted();
+    return result;
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (isAccountRoutingFailure(error)) console.warn("[ProjectId] Account transport unavailable");
     return null;
+  }
 }
 
-/**
- * Extract project ID from loadCodeAssist response.
- */
-function extractProjectId(data) {
-    if (!data) return null;
-
-    if (typeof data.cloudaicompanionProject === "string") {
-        const id = data.cloudaicompanionProject.trim();
-        if (id && !/\s/.test(id)) return id;
-    }
-
-    if (data.cloudaicompanionProject && typeof data.cloudaicompanionProject === "object") {
-        const id = data.cloudaicompanionProject.id;
-        if (typeof id === "string" && id.trim() && !/\s/.test(id.trim())) return id.trim();
-    }
-
-    return null;
-}
-
-/**
- * Extract project ID from onboardUser response.
- */
-function extractProjectIdFromOnboard(data) {
-    if (!data?.response) return null;
-
-    const project = data.response.cloudaicompanionProject;
-
-    if (typeof project === "string") {
-        const id = project.trim();
-        if (id && !/\s/.test(id)) return id;
-    }
-
-    if (project && typeof project === "object") {
-        const id = project.id;
-        if (typeof id === "string" && id.trim() && !/\s/.test(id.trim())) return id.trim();
-    }
-
-    return null;
+async function onboardUser(scope, accessToken, tierId, snapshot, signal) {
+  const { provider } = scope;
+  const { headers, metadata } = requestProfile(provider, accessToken);
+  const body = { tierId, metadata };
+  // Only an explicit pending operation authorizes another poll. A timeout,
+  // transport failure, non-success status or malformed reply is ambiguous.
+  for (let attempt = 0; attempt < 5; attempt++) {
+    if (attempt) await delay(2000, undefined, { signal });
+    if (!current(scope, snapshot)) return null;
+    const { data, failure } = await postGoogleMetadata(scope, CLOUD_CODE_API[provider].onboardUser, headers, body, signal, { onboarding: true });
+    if (!current(scope, snapshot)) return null;
+    if (failure?.accountPolicyDenied) restrictGoogleCredential(scope, failure);
+    if (failure) return null;
+    if (data.done === true) return googleLoadedProject(provider, data.response);
+    if (data.response != null || (data.done !== false && !(data.done === undefined && typeof data.name === "string" && data.name.trim()))) return null;
+  }
+  return null;
 }

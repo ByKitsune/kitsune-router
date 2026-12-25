@@ -1,4 +1,6 @@
 const api = require("./api/client");
+const { getEndpoint } = require("./utils/endpoint");
+const { maskKey } = require("./utils/format");
 const { showMenuWithBack } = require("./utils/menuHelper");
 const { showProvidersMenu } = require("./menus/providers");
 const { showApiKeysMenu } = require("./menus/apiKeys");
@@ -14,49 +16,16 @@ const COLORS = {
   cyan: "\x1b[36m"
 };
 
-// Cached header (SWR): show last value instantly, refresh in background.
-let cachedHeader = "";
-let fetchingHeader = false;
-
-function renderHeader(port, keys, tunnel) {
-  const tunnelEnabled = tunnel && tunnel.enabled === true;
-  const lines = [];
-  if (tunnelEnabled && tunnel.publicUrl) {
-    lines.push(`Endpoint: ${COLORS.green}${tunnel.publicUrl}/v1${COLORS.reset}`);
-    lines.push(`Tunnel:   ${COLORS.green}ON${COLORS.reset} ${COLORS.dim}(${tunnel.shortId})${COLORS.reset}`);
-  } else {
-    lines.push(`Endpoint: http://localhost:${port}/v1`);
-    lines.push(`Tunnel:   ${COLORS.red}OFF${COLORS.reset} ${COLORS.dim}(local only)${COLORS.reset}`);
-  }
-  if (!keys || keys.length === 0) {
-    lines.push(`Key:      ${COLORS.dim}No API keys yet${COLORS.reset}`);
-  } else {
-    lines.push(`Key:      ${COLORS.cyan}${keys[0].key}${COLORS.reset}`);
-    keys.slice(1).forEach(k => lines.push(`          ${COLORS.cyan}${k.key}${COLORS.reset}`));
-  }
-  return lines.join("\n");
-}
-
-async function refreshHeaderBg(port) {
-  if (fetchingHeader) return;
-  fetchingHeader = true;
-  try {
-    const [keysResult, tunnelResult] = await Promise.all([
-      api.getApiKeys(),
-      api.getTunnelStatus()
-    ]);
-    const keys = keysResult.success ? (keysResult.data.keys || []) : [];
-    const tunnel = tunnelResult.success ? (tunnelResult.data || {}) : {};
-    cachedHeader = renderHeader(port, keys, tunnel);
-  } finally {
-    fetchingHeader = false;
-  }
-}
-
-function getHeader(port) {
-  // Kick off background refresh; return cache (or placeholder on first call).
-  refreshHeaderBg(port);
-  return cachedHeader || `Endpoint: http://localhost:${port}/v1\nTunnel:   ${COLORS.dim}...${COLORS.reset}\nKey:      ${COLORS.dim}...${COLORS.reset}`;
+// Fetch once per menu render, in parallel. Do not cache keys or display the
+// preceding installation's status after a port change or an auth failure.
+async function getHeader(port) {
+  const [keys, endpoint] = await Promise.all([api.getApiKeys(), getEndpoint(port)]);
+  const tunnel = endpoint.error ? `${COLORS.red}Unavailable: ${endpoint.error}`
+    : endpoint.tunnelEnabled ? `${COLORS.green}ON` : `${COLORS.dim}OFF`;
+  const labels = keys.success ? keys.data.keys.map(record => maskKey(record.key)) : [];
+  const keyStatus = !keys.success ? `${COLORS.red}Unavailable: ${keys.error}`
+    : labels.length ? `${COLORS.cyan}${labels.join("\n          ")}` : `${COLORS.dim}No API keys yet`;
+  return `Endpoint: ${endpoint.label}\nTunnel:   ${tunnel}${COLORS.reset}\nKey:      ${keyStatus}${COLORS.reset}`;
 }
 
 /**
@@ -68,9 +37,6 @@ async function startTerminalUI(port) {
   api.configure({ port });
 
   const basePath = ["Kitsune Router"];
-
-  // Prime header cache before first render
-  await refreshHeaderBg(port);
 
   // Main menu
   await showMenuWithBack({
@@ -109,7 +75,7 @@ async function startTerminalUI(port) {
       {
         label: "Settings",
         action: async () => {
-          await showSettingsMenu([...basePath, "Settings"]);
+          await showSettingsMenu(port, [...basePath, "Settings"]);
           return true;
         }
       }

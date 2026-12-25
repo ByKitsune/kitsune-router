@@ -49,6 +49,27 @@ describe("embedding usage persistence", () => {
     });
   });
 
+  it("never dispatches or records an account probe against a different embedding credential", async () => {
+    const response = await handleEmbeddings(new Request("http://localhost/v1/embeddings", {
+      method: "POST", body: JSON.stringify({ model: "openai/text-embedding-3-small", input: "hello" }),
+    }), { requiredConnectionId: "other" });
+    expect(response.status).toBe(409);
+    expect(mocks.handleEmbeddingsCore).not.toHaveBeenCalled();
+    expect(mocks.enqueueRequestUsage).not.toHaveBeenCalled();
+  });
+
+  it("does not repeat an upstream rejection after authoritative embedding usage", async () => {
+    mocks.handleEmbeddingsCore.mockResolvedValueOnce({ success: false, status: 503, usage: { prompt_tokens: 8, total_tokens: 8 },
+      response: Response.json({ error: "failed" }, { status: 503 }) });
+    const response = await handleEmbeddings(new Request("http://localhost/v1/embeddings", {
+      method: "POST", body: JSON.stringify({ model: "openai/text-embedding-3-small", input: "hello" }),
+    }));
+    expect(response.status).toBe(503);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(mocks.handleEmbeddingsCore).toHaveBeenCalledOnce();
+    expect(mocks.enqueueRequestUsage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ status: "error" }));
+  });
+
   it("records exact provider usage for successful embedding requests", async () => {
     await handleEmbeddings(new Request("http://localhost/v1/embeddings", {
       method: "POST",
@@ -69,7 +90,6 @@ describe("embedding usage persistence", () => {
   it.each([
     null,
     {},
-    { prompt_tokens: 0, total_tokens: 0 },
     { prompt_tokens: "12", total_tokens: 12 },
     { prompt_tokens: 12, total_tokens: 13 },
     { prompt_tokens: 12, completion_tokens: 1, total_tokens: 12 },

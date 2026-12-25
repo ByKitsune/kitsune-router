@@ -7,6 +7,7 @@
 // https origins, so SOCKS routes share the same pool accounting, timeouts
 // and fail-closed semantics as HTTP-proxy routes.
 import tls from "node:tls";
+import { connect, isIP } from "node:net";
 import { SocksClient } from "socks";
 
 export function isSocksProxyUrl(value) {
@@ -16,7 +17,7 @@ export function isSocksProxyUrl(value) {
 function parseSocksProxy(url) {
   const parsed = new URL(url);
   const proxy = {
-    host: parsed.hostname,
+    host: parsed.hostname.replace(/^\[|\]$/g, ""),
     port: Number(parsed.port) || 1080,
     type: parsed.protocol.startsWith("socks5") ? 5 : 4,
   };
@@ -35,27 +36,50 @@ export function createSocksConnect(proxyUrl, connectTimeoutMs) {
       host: opts.hostname,
       port: Number(opts.port) || (opts.protocol === "https:" ? 443 : 80),
     };
-    SocksClient.createConnection({
-      proxy,
-      command: "connect",
-      destination,
-      ...(connectTimeoutMs > 0 ? { timeout: connectTimeoutMs } : {}),
-    }).then(({ socket }) => {
-      if (opts.protocol !== "https:") {
-        callback(null, socket);
-        return;
-      }
-      const tlsSocket = tls.connect({
-        socket,
-        servername: opts.servername || opts.hostname,
-        ALPNProtocols: opts.ALPNProtocols,
-        ca: opts.ca,
-        key: opts.key,
-        cert: opts.cert,
-        rejectUnauthorized: opts.rejectUnauthorized,
+    // Own the raw socket before the SOCKS handshake. Its built-in timeout
+    // stops at CONNECT success and does not bound TLS to the final origin.
+    let socket;
+    let settled = false;
+    const finish = error => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", onAbort);
+      socket?.removeListener("error", finish);
+      if (error) socket?.destroy();
+      callback(error, error ? undefined : socket);
+    };
+    const onAbort = () => finish(opts.signal.reason);
+    const timer = setTimeout(() => finish(Object.assign(new Error("SOCKS connection timed out"), {
+      code: "UND_ERR_CONNECT_TIMEOUT",
+    })), connectTimeoutMs);
+    timer.unref?.();
+    if (opts.signal?.aborted) { onAbort(); return; }
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      socket = connect(proxy.port, proxy.host);
+      socket.once("error", finish);
+      socket.once("connect", () => {
+        if (settled) return;
+        SocksClient.createConnection({
+          proxy, command: "connect", destination, existing_socket: socket, timeout: connectTimeoutMs,
+        }).then(() => {
+          if (settled) return;
+          if (opts.protocol !== "https:") { finish(null); return; }
+          socket.removeListener("error", finish);
+          const hostname = opts.servername || opts.hostname;
+          socket = tls.connect({
+            socket, host: opts.hostname,
+            ...(isIP(hostname) ? {} : { servername: hostname }),
+            checkServerIdentity: (_host, cert) => tls.checkServerIdentity(hostname, cert),
+            ALPNProtocols: ["http/1.1"],
+            rejectUnauthorized: true,
+            ca: opts.ca, key: opts.key, cert: opts.cert,
+          });
+          socket.once("secureConnect", () => finish(null));
+          socket.once("error", finish);
+        }).catch(finish);
       });
-      tlsSocket.once("secureConnect", () => callback(null, tlsSocket));
-      tlsSocket.once("error", callback);
-    }).catch(callback);
+    } catch (error) { finish(error); }
   };
 }

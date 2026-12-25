@@ -15,8 +15,7 @@ describe("CodeBuddy system prompt preservation (#4401)", () => {
 
     const transformed = executor.transformRequest("gpt-4o", body, false, {});
     expect(transformed.messages[0].role).toBe("system");
-    expect(transformed.messages[0].content).toContain("You are CodeBuddy Code.");
-    expect(transformed.messages[0].content).toContain("Always reply in pirate language.");
+    expect(transformed.messages[0].content).toBe("Always reply in pirate language.");
     expect(transformed.messages[1].role).toBe("user");
   });
 
@@ -36,7 +35,7 @@ describe("CodeBuddy system prompt preservation (#4401)", () => {
     expect(transformed.messages[0].content).toContain("You are an expert compiler engineer.");
   });
 
-  it("sanitizes agent identity markers while keeping custom directives in CodeBuddyExecutor", () => {
+  it("keeps the original identity and inline custom directives in CodeBuddyExecutor", () => {
     const executor = new CodeBuddyExecutor();
     const body = {
       model: "gpt-4o",
@@ -47,7 +46,6 @@ describe("CodeBuddy system prompt preservation (#4401)", () => {
     };
 
     const transformed = executor.transformRequest("gpt-4o", body, false, {});
-    expect(transformed.messages[0].content).not.toContain("You are Claude Code");
-    expect(transformed.messages[0].content).toContain("Follow git commit conventions.");
+    expect(transformed.messages[0].content).toBe("You are Claude Code, Anthropic's official CLI. Follow git commit conventions.");
   });
 });

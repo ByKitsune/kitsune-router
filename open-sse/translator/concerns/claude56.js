@@ -2,6 +2,10 @@
 // prefill policy or legacy strip rule can replace it with another request.
 // https://platform.claude.com/docs/en/models/opus-5-6/migration-guide#request-requirements
 // https://platform.claude.com/docs/en/models/sonnet-5-6/migration-guide#request-requirements
+import { CLAUDE_BLOCK, GEMINI_ROLE, OPENAI_BLOCK, RESPONSES_ITEM, ROLE } from "../schema/index.js";
+import { isValidClaudeSignature } from "../../utils/claudeSignature.js";
+import { wantsAssistantPrefill } from "./assistantPrefillPolicy.js";
+
 const EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 const FALLBACKS = {
   opus: ["claude-opus-5-5", "claude-opus-5", "claude-opus-4-8"],
@@ -54,7 +58,38 @@ function validateTools(body, family) {
   }
 }
 
-export function validateClaude56Request(provider, model, body) {
+// A client recovering from a broken stream can replay a partial answer. The
+// continuation policy preserves that answer and adds a user turn; it does not
+// authorize real prefills, assistant-only prompts, or unfinished tool calls.
+function canContinueAnswer(list) {
+  const last = list.at(-1);
+  if (last.tool_calls?.length || last.function_call || (last.type && last.type !== RESPONSES_ITEM.MESSAGE)) return false;
+  const parts = last.content;
+  if (Array.isArray(parts)) {
+    let visible = false;
+    let thinking = false;
+    for (const part of parts) {
+      if (part?.type === CLAUDE_BLOCK.TEXT || part?.type === RESPONSES_ITEM.OUTPUT_TEXT) {
+        if (typeof part.text !== "string") return false;
+        if (part.text.trim()) visible = true;
+      } else if (part?.type === CLAUDE_BLOCK.THINKING && isValidClaudeSignature(part.signature)) {
+        thinking = true;
+      } else if (part?.type === CLAUDE_BLOCK.REDACTED_THINKING && typeof part.data === "string" && part.data) {
+        thinking = true;
+      } else return false;
+    }
+    if (thinking && !visible) return false;
+  } else if (typeof parts !== "string") return false;
+  return list.some(turn => turn?.role === ROLE.USER && (typeof turn.content === "string"
+    ? turn.content.trim() : Array.isArray(turn.content) && turn.content.some(part => {
+      if (part?.type === CLAUDE_BLOCK.TEXT || part?.type === RESPONSES_ITEM.INPUT_TEXT) return typeof part.text === "string" && part.text.trim();
+      if (part?.type === CLAUDE_BLOCK.IMAGE || part?.type === CLAUDE_BLOCK.DOCUMENT) return !!part.source;
+      if (part?.type === OPENAI_BLOCK.IMAGE_URL || part?.type === RESPONSES_ITEM.INPUT_IMAGE) return !!part.image_url;
+      return false;
+    })));
+}
+
+export function validateClaude56Request(provider, model, body, rawHeaders = null) {
   const family = claude56Family(provider, model);
   if (!family || !body) return;
   const suffix = model.match(/\(([^()]+)\)\s*$/)?.[1].trim().toLowerCase();
@@ -88,9 +123,10 @@ export function validateClaude56Request(provider, model, body) {
   for (const key of ["max_tokens", "max_output_tokens", "max_completion_tokens"]) {
     if (body[key] > 128000) reject(key, "the maximum output is 128000 tokens.");
   }
-  for (const [key, list, role] of [["messages", body.messages, "assistant"], ["input", body.input, "assistant"],
-    ["contents", body.contents, "model"], ["request.contents", body.request?.contents, "model"]]) {
+  for (const [key, list, role] of [["messages", body.messages, ROLE.ASSISTANT], ["input", body.input, ROLE.ASSISTANT],
+    ["contents", body.contents, GEMINI_ROLE.MODEL], ["request.contents", body.request?.contents, GEMINI_ROLE.MODEL]]) {
     if (Array.isArray(list) && list.at(-1)?.role === role) {
+      if (role === ROLE.ASSISTANT && !wantsAssistantPrefill(rawHeaders) && canContinueAnswer(list)) continue;
       reject(`${key}.${list.length - 1}.role`, "do not end the request with an assistant prefill.");
     }
   }

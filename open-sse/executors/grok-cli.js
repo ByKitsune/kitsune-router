@@ -1,11 +1,18 @@
 import crypto from "node:crypto";
-import { BaseExecutor } from "./base.js";
+import { BaseExecutor, DEFER_RETRY_TO_ROUTER } from "./base.js";
 import { PROVIDERS } from "../config/providers.js";
 import {
   refreshProviderCredentials,
   shouldRefreshCredentials,
 } from "../services/oauthCredentialManager.js";
 import { normalizeResponsesInput } from "../translator/formats/responsesApi.js";
+import { openaiToOpenAIResponsesRequest } from "../translator/request/openai-responses.js";
+import { readOutputTokenCap } from "../translator/formats/maxTokens.js";
+import { responseToolCollector } from "../translator/concerns/responsesNamespaces.js";
+import { translateOpenAIToolChoice } from "../translator/concerns/openAIToolChoice.js";
+import { FORMATS } from "../translator/formats.js";
+import { RESPONSES_ITEM, RESPONSES_TOOL, ROLE, TOOL_ERROR_PREFIX } from "../translator/schema/index.js";
+import { retryAfterDateMs } from "../services/accountFallback.js";
 import { getModelUpstreamId } from "../config/providerModels.js";
 import {
   GROK_CLI_CLIENT_IDENTIFIER,
@@ -13,8 +20,8 @@ import {
 } from "../config/clientVersions.js";
 import { supportsGrokCliReasoningEffort } from "../config/grokCli.js";
 import { MEMORY_CONFIG } from "../config/runtimeConfig.js";
+import { retryVetoResponses } from "../config/accountTransport.js";
 import { resolveSessionId } from "../utils/sessionManager.js";
-import { getConsistentMachineId } from "../shared/machineId.js";
 
 // Server-generated item id prefixes that /responses cannot resolve when store=false
 const SERVER_ID_PATTERN = /^(rs|fc|resp|msg)_/;
@@ -47,7 +54,6 @@ const RESPONSES_API_ALLOWLIST = new Set([
   "max_output_tokens",
   "parallel_tool_calls",
   "text",
-  "metadata",
   "prompt_cache_key",
 ]);
 
@@ -90,9 +96,8 @@ export function resolveGrokCliTurnIdx(sessionId, input, requestKey = null) {
   const fromInput = countGrokCliUserTurns(input);
   if (!sessionId) return fromInput;
 
-  if (requestKey && requestTurnStore.has(requestKey)) {
-    return requestTurnStore.get(requestKey);
-  }
+  const prior = requestKey && requestTurnStore.get(requestKey);
+  if (prior?.sessionId === sessionId) return prior.turn;
 
   const now = Date.now();
   const existing = sessionTurnStore.get(sessionId);
@@ -107,7 +112,7 @@ export function resolveGrokCliTurnIdx(sessionId, input, requestKey = null) {
     sessionTurnStore.delete(sessionTurnStore.keys().next().value);
   }
   sessionTurnStore.set(sessionId, { turn, lastUsed: now });
-  if (requestKey) requestTurnStore.set(requestKey, turn);
+  if (requestKey) requestTurnStore.set(requestKey, { sessionId, turn });
   return turn;
 }
 
@@ -162,6 +167,10 @@ function normalizeGrokCliInputItem(item) {
   if (!item || typeof item !== "object" || Array.isArray(item)) return item;
   const { internal_chat_message_metadata_passthrough: _metadata, ...clean } = item;
 
+  // A hosted search trace is not a replayable ModelInput, even when its
+  // original declaration remains available for this turn.
+  if (item.type === "web_search_call") return null;
+
   if (item.type === "reasoning") {
     if (!isNativeGrokCliItemId(item.id) || typeof item.encrypted_content !== "string") return null;
     return clean;
@@ -182,10 +191,12 @@ function normalizeGrokCliInputItem(item) {
   if (item.type === "custom_tool_call_output" || item.type === "function_call_output") {
     const callId = item.call_id || item.id;
     if (!callId) return null;
+    const output = stringifyGrokCliToolOutput(item.output);
+    const failed = item.is_error === true || item.status === "error";
     return {
-      type: "function_call_output",
+      type: RESPONSES_ITEM.FUNCTION_CALL_OUTPUT,
       call_id: callId,
-      output: stringifyGrokCliToolOutput(item.output),
+      output: failed && !output.startsWith(TOOL_ERROR_PREFIX) ? TOOL_ERROR_PREFIX + output : output,
     };
   }
 
@@ -206,17 +217,63 @@ function normalizeGrokCliInputItem(item) {
   return clean;
 }
 
+function unsupportedGrokInput(param) {
+  throw Object.assign(new Error("This Grok CLI request cannot preserve the supplied input or tool selection."), {
+    code: "unsupported_parameter", param,
+  });
+}
+
 export function normalizeGrokCliInput(body) {
   if (!Array.isArray(body?.input)) return body;
-  const normalized = body.input.map(normalizeGrokCliInputItem).filter(Boolean);
-  const callIds = new Set(
-    normalized
-      .filter((item) => item?.type === "function_call" && item.call_id)
-      .map((item) => item.call_id)
-  );
-  body.input = normalized.filter(
-    (item) => item?.type !== "function_call_output" || callIds.has(item.call_id)
-  );
+  const normalized = [];
+  const calls = new Set();
+  let collect;
+  let media;
+  const flushMedia = () => {
+    if (!media) return;
+    normalized.push({ type: RESPONSES_ITEM.MESSAGE, role: ROLE.USER, content: media });
+    media = null;
+  };
+  for (const [index, item] of body.input.entries()) {
+    if (item?.type === RESPONSES_ITEM.ADDITIONAL_TOOLS) {
+      if (!Array.isArray(item.tools)) unsupportedGrokInput(`input.${index}.tools`);
+      if (!collect) {
+        collect = responseToolCollector();
+        const declarations = body.tools;
+        body.tools = [];
+        if (Array.isArray(declarations)) for (const tool of declarations) collect(body.tools, tool, "tools");
+      }
+      for (const tool of item.tools) collect(body.tools, tool, `input.${index}.tools`);
+      continue;
+    }
+    if (item?.namespace != null) unsupportedGrokInput(`input.${index}.namespace`);
+    const output = item?.type === RESPONSES_ITEM.FUNCTION_CALL_OUTPUT || item?.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL_OUTPUT;
+    if (output && !calls.delete(item.call_id || item.id)) continue;
+    if (!output) flushMedia();
+    let source = item;
+    // The subscription endpoint only accepts string outputs. Keep images out
+    // of stringified tool data and behind the complete parallel reply run.
+    if (output && Array.isArray(item.output)) {
+      let text;
+      for (const [partIndex, part] of item.output.entries()) {
+        if (part?.type === RESPONSES_ITEM.INPUT_FILE) unsupportedGrokInput(`input.${index}.output.${partIndex}`);
+        if (part?.type !== RESPONSES_ITEM.INPUT_IMAGE) {
+          if (text) text.push(part);
+          continue;
+        }
+        if (typeof part.image_url !== "string" || !part.image_url) unsupportedGrokInput(`input.${index}.output.${partIndex}`);
+        text ??= item.output.slice(0, partIndex);
+        (media ??= []).push(part);
+      }
+      if (text) source = { ...item, output: text.length ? text : "" };
+    }
+    const converted = normalizeGrokCliInputItem(source);
+    if (!converted) continue;
+    if (converted.type === RESPONSES_ITEM.FUNCTION_CALL) calls.add(converted.call_id);
+    normalized.push(converted);
+  }
+  flushMedia();
+  body.input = normalized;
   return body;
 }
 
@@ -241,38 +298,30 @@ function stripStoredItemReferences(body) {
  * Keep hosted tools (web_search / x_search) passthrough.
  */
 function normalizeGrokCliTools(body) {
-  if (!Array.isArray(body.tools) || body.tools.length === 0) {
-    delete body.tools;
-    delete body.tool_choice;
-    return;
+  let allowed;
+  if (body.tool_choice?.type === RESPONSES_TOOL.ALLOWED_TOOLS) {
+    const choice = translateOpenAIToolChoice(body.tool_choice, body.tools, FORMATS.OPENAI_RESPONSES);
+    // Do not discard a restriction and expose every declared tool.
+    allowed = new Set(choice.tools?.map(tool => tool.name));
+    body.tool_choice = choice.mode || choice;
   }
   const validNames = new Set();
   const hostedTypes = new Set();
-  body.tools = body.tools.filter((tool) => {
-    if (!tool || typeof tool !== "object" || Array.isArray(tool)) return false;
+  const tools = [];
+  for (const tool of Array.isArray(body.tools) ? body.tools : []) {
+    if (!tool || typeof tool !== "object" || Array.isArray(tool)) continue;
     const type = typeof tool.type === "string" ? tool.type : "";
-
-    if (type !== "function") {
-      // Hosted tools: { type: "web_search" } / { type: "x_search" }
-      if (HOSTED_TOOL_TYPES.has(type)) {
+    if (type === RESPONSES_TOOL.NAMESPACE || tool.namespace != null || tool.function?.namespace != null) {
+      unsupportedGrokInput("tools");
+    }
+    if (HOSTED_TOOL_TYPES.has(type)) {
+      if (!allowed) {
         hostedTypes.add(type);
-        return true;
+        tools.push(tool);
       }
-      // Nested function shape without type
-      if (!type && tool.function) {
-        // fall through to function flatten below
-      } else if (!type || typeof tool.name === "string") {
-        // treat as bare function if name present
-      } else {
-        return false;
-      }
+      continue;
     }
-
-    const isFunction =
-      type === "function" || type === "" || tool.function || typeof tool.name === "string";
-    if (!isFunction || HOSTED_TOOL_TYPES.has(type)) {
-      return HOSTED_TOOL_TYPES.has(type);
-    }
+    if (type && type !== RESPONSES_TOOL.FUNCTION && type !== RESPONSES_TOOL.CUSTOM) continue;
 
     const fn =
       tool.function && typeof tool.function === "object" && !Array.isArray(tool.function)
@@ -281,7 +330,8 @@ function normalizeGrokCliTools(body) {
     const rawName =
       typeof tool.name === "string" ? tool.name : typeof fn?.name === "string" ? fn.name : "";
     const name = rawName.trim();
-    if (!name) return false;
+    if (!name || (allowed && !allowed.has(name))) continue;
+    if (name.length > 128 || validNames.has(name)) unsupportedGrokInput("tools");
 
     const description =
       typeof tool.description === "string"
@@ -297,30 +347,33 @@ function normalizeGrokCliTools(body) {
           ? fn.parameters
           : { type: "object", properties: {} };
 
-    for (const k of Object.keys(tool)) delete tool[k];
-    tool.type = "function";
-    tool.name = name.slice(0, 128);
-    if (description) tool.description = description;
-    tool.parameters = parameters;
-    validNames.add(tool.name);
-    return true;
-  });
+    const strict = Object.hasOwn(tool, "strict") ? tool.strict : fn?.strict;
+    const declaration = { type: RESPONSES_TOOL.FUNCTION, name, parameters };
+    if (description) declaration.description = description;
+    if (type !== RESPONSES_TOOL.CUSTOM && (typeof strict === "boolean" || strict === null)) declaration.strict = strict;
+    validNames.add(name);
+    tools.push(declaration);
+  }
 
-  if (body.tools.length === 0) {
+  if (tools.length === 0) {
+    if (body.tool_choice === "required" || body.tool_choice?.name || body.tool_choice?.function?.name) unsupportedGrokInput("tool_choice");
     delete body.tools;
     delete body.tool_choice;
+    delete body.parallel_tool_calls;
     return;
   }
+  body.tools = tools;
 
   if (body.tool_choice && typeof body.tool_choice === "object" && !Array.isArray(body.tool_choice)) {
     const choiceType = typeof body.tool_choice.type === "string" ? body.tool_choice.type : "";
     if (choiceType === "function" || choiceType === "custom") {
       const rawName = body.tool_choice.name ?? body.tool_choice.function?.name;
-      const name = typeof rawName === "string" ? rawName.trim().slice(0, 128) : "";
-      if (!name || !validNames.has(name)) delete body.tool_choice;
-      else body.tool_choice = { type: "function", name };
+      const name = typeof rawName === "string" ? rawName.trim() : "";
+      if (!name || !validNames.has(name) || body.tool_choice.namespace != null) unsupportedGrokInput("tool_choice");
+      body.tool_choice = { type: RESPONSES_TOOL.FUNCTION, name };
     } else if (!hostedTypes.has(choiceType)) {
-      delete body.tool_choice;
+      if (!["none", "auto", "required"].includes(choiceType)) unsupportedGrokInput("tool_choice");
+      body.tool_choice = translateOpenAIToolChoice(body.tool_choice, tools, FORMATS.OPENAI_RESPONSES);
     }
   }
 }
@@ -427,34 +480,28 @@ export class GrokCliExecutor extends BaseExecutor {
       credentials?.providerSpecificData?.agentId ||
       null;
 
-    // Normalize Responses input
-    const normalized = normalizeResponsesInput(body.input);
-    if (normalized) body.input = normalized;
-
-    // Chat Completions clients arrive with messages[] — translator should have
-    // converted already, but guard empty input.
-    if (!body.input || (Array.isArray(body.input) && body.input.length === 0)) {
-      if (Array.isArray(body.messages) && body.messages.length > 0) {
-        // Soft fallback: map messages → input messages (string content only)
-        body.input = body.messages.map((m) => ({
-          type: "message",
-          role: m.role || "user",
-          content: typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? ""),
-        }));
-        delete body.messages;
-      } else {
-        body.input = [{ type: "message", role: "user", content: "..." }];
-      }
+    // Session metadata belongs to the caller. The subscription endpoint
+    // rejects even metadata:{}, but nested schema properties remain valid.
+    body = { ...body };
+    if (!Object.hasOwn(body, "input") && Array.isArray(body.messages)) {
+      Object.assign(body, openaiToOpenAIResponsesRequest(model, body, true, credentials, this.provider));
     }
+    if (typeof body.input === "string" && body.input.trim()) body.input = normalizeResponsesInput(body.input);
+    if (!Array.isArray(body.input)) unsupportedGrokInput("input");
+    const cap = readOutputTokenCap(body, ["max_output_tokens", "max_completion_tokens", "max_tokens"]);
+    if (cap !== undefined) body.max_output_tokens = cap;
 
     // Keep role:"system" as-is — official grok-pager HAR sends system, not developer
     // (Codex converts system→developer; Grok CLI does not).
     normalizeGrokCliInput(body);
     stripStoredItemReferences(body);
+    if (!body.input.length) unsupportedGrokInput("input");
     normalizeGrokCliTools(body);
 
     // Turn index after input is finalized (user-message count, monotonic per session)
-    this._currentTurnIdx = resolveGrokCliTurnIdx(this._currentSessionId, body.input, requestKey);
+    const account = credentials?.connectionId ?? credentials?.id;
+    const turnKey = account ? JSON.stringify([account, this._currentSessionId]) : this._currentSessionId;
+    this._currentTurnIdx = resolveGrokCliTurnIdx(turnKey, body.input, requestKey);
 
     body.stream = true;
     body.store = false;
@@ -482,6 +529,7 @@ export class GrokCliExecutor extends BaseExecutor {
         body.reasoning.effort = normalizeGrokCliEffort(body.reasoning_effort || modelEffort);
       }
     } else {
+      body.reasoning = { ...body.reasoning };
       if (supportsReasoningEffort) {
         body.reasoning.effort = normalizeGrokCliEffort(
           body.reasoning.effort || body.reasoning_effort || modelEffort,
@@ -496,10 +544,7 @@ export class GrokCliExecutor extends BaseExecutor {
     // Encrypted reasoning for multi-turn continuity (CLI always requests this)
     if (body.reasoning && body.reasoning.effort !== "none") {
       const include = Array.isArray(body.include) ? body.include : [];
-      if (!include.includes("reasoning.encrypted_content")) {
-        include.push("reasoning.encrypted_content");
-      }
-      body.include = include;
+      body.include = include.includes("reasoning.encrypted_content") ? include : [...include, "reasoning.encrypted_content"];
     }
 
     // Drop Chat Completions leftovers that Responses rejects
@@ -527,26 +572,16 @@ export class GrokCliExecutor extends BaseExecutor {
   }
 
   async execute(args) {
-    // Lazy-resolve stable agent id once per process if connection has none
-    if (!this._agentId && !args.credentials?.providerSpecificData?.deviceId) {
-      try {
-        const mid = await getConsistentMachineId("grok-cli-agent");
-        // Format as UUID-ish for header aesthetics
-        this._agentId = [
-          mid.slice(0, 8),
-          mid.slice(8, 12),
-          "5" + mid.slice(13, 16),
-          "a" + mid.slice(17, 20),
-          mid.slice(0, 12).padEnd(12, "0"),
-        ].join("-");
-      } catch {
-        this._agentId = crypto.randomUUID();
-      }
-    } else if (args.credentials?.providerSpecificData?.deviceId) {
-      this._agentId = args.credentials.providerSpecificData.deviceId;
-    }
+    const result = await super.execute(args);
+    // A 2xx stream can still fail after its first generated token.
+    if (result.response.ok) retryVetoResponses.add(result.response);
+    return result;
+  }
 
-    return super.execute(args);
+  computeRetryDelay(response) {
+    // A server-supplied deadline belongs to account selection, not a fixed
+    // retry sleep that may replay the POST ahead of Retry-After.
+    return retryAfterDateMs(response.headers.get("retry-after")) ? DEFER_RETRY_TO_ROUTER : null;
   }
 }
 

@@ -2,19 +2,13 @@
 
 import { useState, useEffect, useCallback, useMemo } from "react";
 import { Card } from "@/shared/components";
-import { getProviderAlias } from "@/shared/constants/providers";
-import { getModelKind, getModelsByProviderId, filterAdvertisedModels } from "@/shared/constants/models";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
-import { Row } from "./exampleShared";
+import { ExampleKeyRow, Row, useExampleModel } from "./exampleShared";
+import { transcriptionExampleCurl, useExampleRequest } from "../../../exampleRequest";
 
-export function SttExampleCard({ providerId }) {
-  const providerAlias = getProviderAlias(providerId);
-  const builtinSttModels = filterAdvertisedModels(providerId, getModelsByProviderId(providerId))
-    .filter((m) => getModelKind(m) === "stt");
-  const [customSttModels, setCustomSttModels] = useState([]);
-  const sttModels = [...builtinSttModels, ...customSttModels];
-
-  const [selectedModel, setSelectedModel] = useState(builtinSttModels[0]?.id ?? "");
+export function SttExampleCard({ catalog }) {
+  const sttModels = catalog.rows;
+  const { selectedModel, setSelectedModel, modelFull } = useExampleModel(catalog, !sttModels.length);
   const selectedModelObj = sttModels.find((m) => m.id === selectedModel);
   const allowedParams = useMemo(
     () => (Array.isArray(selectedModelObj?.params) ? selectedModelObj.params : []),
@@ -26,7 +20,7 @@ export function SttExampleCard({ providerId }) {
   const [prompt, setPrompt] = useState("");
   const [responseFormat, setResponseFormat] = useState("json");
   const [temperature, setTemperature] = useState("");
-  const [apiKey, setApiKey] = useState("");
+  const runExample = useExampleRequest();
   const [useTunnel, setUseTunnel] = useState(false);
   const [localEndpoint, setLocalEndpoint] = useState("");
   const [tunnelEndpoint, setTunnelEndpoint] = useState("");
@@ -43,43 +37,22 @@ export function SttExampleCard({ providerId }) {
     (async () => {
       if (!cancelled) setLocalEndpoint(nextEndpoint);
     })();
-    fetch("/api/keys")
-      .then((r) => r.json())
-      .then((d) => { setApiKey((d.keys || []).find((k) => k.isActive !== false)?.key || ""); })
-      .catch(() => {});
     fetch("/api/tunnel/status")
       .then((r) => r.json())
       .then((d) => { if (d.publicUrl) setTunnelEndpoint(d.publicUrl); })
       .catch(() => {});
-    const loadCustom = () => {
-      fetch("/api/models/custom", { cache: "no-store" })
-        .then((r) => r.json())
-        .then((d) => {
-          const list = (d.models || []).filter((m) => getModelKind(m) === "stt" && m.providerAlias === providerAlias);
-          setCustomSttModels(list);
-        })
-        .catch(() => {});
-    };
-    loadCustom();
-    window.addEventListener("focus", loadCustom);
-    window.addEventListener("customModelChanged", loadCustom);
-    return () => {
-      cancelled = true;
-      window.removeEventListener("focus", loadCustom);
-      window.removeEventListener("customModelChanged", loadCustom);
-    };
-  }, [providerAlias]);
+    return () => { cancelled = true; };
+  }, []);
 
   const endpoint = useTunnel ? tunnelEndpoint : localEndpoint;
-  const modelFull = useMemo(
-    () => (selectedModel ? `${providerAlias}/${selectedModel}` : ""),
-    [providerAlias, selectedModel]
-  );
-
-  const curlSnippet = `curl -X POST ${endpoint}/v1/audio/transcriptions \\
-  -H "Authorization: Bearer ${apiKey || "YOUR_KEY"}" \\
-  -F "file=@${audioFile?.name || "audio.mp3"}" \\
-  -F "model=${modelFull}"${allowedParams.includes("language") && language ? ` \\\n  -F "language=${language}"` : ""}${allowedParams.includes("response_format") ? ` \\\n  -F "response_format=${responseFormat}"` : ""}${allowedParams.includes("temperature") && temperature ? ` \\\n  -F "temperature=${temperature}"` : ""}${allowedParams.includes("prompt") && prompt ? ` \\\n  -F "prompt=${prompt}"` : ""}`;
+  const fields = useMemo(() => ({
+    model: modelFull,
+    ...(allowedParams.includes("language") && language ? { language } : {}),
+    ...(allowedParams.includes("response_format") ? { response_format: responseFormat } : {}),
+    ...(allowedParams.includes("temperature") && temperature ? { temperature } : {}),
+    ...(allowedParams.includes("prompt") && prompt ? { prompt } : {}),
+  }), [modelFull, allowedParams, language, responseFormat, temperature, prompt]);
+  const curlSnippet = transcriptionExampleCurl(`${endpoint}/v1/audio/transcriptions`, audioFile?.name, fields);
 
   const handleRun = useCallback(async () => {
     if (!audioFile || !modelFull) return;
@@ -90,15 +63,8 @@ export function SttExampleCard({ providerId }) {
     try {
       const fd = new FormData();
       fd.append("file", audioFile);
-      fd.append("model", modelFull);
-      if (allowedParams.includes("language") && language) fd.append("language", language);
-      if (allowedParams.includes("response_format")) fd.append("response_format", responseFormat);
-      if (allowedParams.includes("temperature") && temperature) fd.append("temperature", temperature);
-      if (allowedParams.includes("prompt") && prompt) fd.append("prompt", prompt);
-
-      const headers = {};
-      if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
-      const res = await fetch("/api/v1/audio/transcriptions", { method: "POST", headers, body: fd });
+      for (const [name, value] of Object.entries(fields)) fd.append(name, value);
+      const res = await runExample("/api/v1/audio/transcriptions", { body: fd });
       setLatency(Date.now() - start);
       const ct = res.headers.get("content-type") || "";
       const data = ct.includes("application/json") ? await res.json() : await res.text();
@@ -112,7 +78,7 @@ export function SttExampleCard({ providerId }) {
     } finally {
       setRunning(false);
     }
-  }, [audioFile, modelFull, allowedParams, language, responseFormat, temperature, prompt, apiKey]);
+  }, [audioFile, modelFull, fields, runExample]);
 
   const resultStr = typeof result === "string" ? result : (result ? JSON.stringify(result, null, 2) : `{\n  "text": "Hello world..."\n}`);
 
@@ -123,11 +89,12 @@ export function SttExampleCard({ providerId }) {
         {/* Model */}
         {sttModels.length > 0 ? (
           <Row label="Model">
-            <select
+            <select aria-label="Model"
               value={selectedModel}
               onChange={(e) => setSelectedModel(e.target.value)}
               className="w-full px-3 py-1.5 text-sm border border-border rounded-lg bg-background focus:outline-none focus:border-primary"
             >
+              {!selectedModel && <option value="" disabled>Select Model</option>}
               {sttModels.map((m) => (
                 <option key={m.id} value={m.id}>{m.name || m.id}</option>
               ))}
@@ -135,7 +102,7 @@ export function SttExampleCard({ providerId }) {
           </Row>
         ) : (
           <Row label="Model">
-            <input
+            <input aria-label="Model"
               value={selectedModel}
               onChange={(e) => setSelectedModel(e.target.value)}
               placeholder="Enter model id"
@@ -165,12 +132,7 @@ export function SttExampleCard({ providerId }) {
           </div>
         </Row>
 
-        {/* API Key */}
-        <Row label="API Key">
-          <span className="px-3 py-1.5 text-sm font-mono text-text-main bg-sidebar rounded-lg truncate block">
-            {apiKey ? `${apiKey.slice(0, 8)}${"\u2022".repeat(Math.min(20, Math.max(0, apiKey.length - 8)))}` : <span className="text-text-muted italic">No key configured</span>}
-          </span>
-        </Row>
+        <ExampleKeyRow />
 
         {/* Audio file */}
         <Row label="Audio File">
@@ -255,7 +217,7 @@ export function SttExampleCard({ providerId }) {
                 onClick={() => copyCurl(curlSnippet)}
                 className="inline-flex items-center gap-1 text-xs text-text-muted hover:text-primary transition-colors"
               >
-                <span className="material-symbols-outlined text-[14px]">{copiedCurl ? "check" : "content_copy"}</span>
+                <span aria-hidden="true" className="material-symbols-outlined text-[14px]">{copiedCurl ? "check" : "content_copy"}</span>
                 {copiedCurl ? "Copied" : "Copy"}
               </button>
               <button
@@ -263,7 +225,7 @@ export function SttExampleCard({ providerId }) {
                 disabled={running || !audioFile || !modelFull}
                 className="flex w-full sm:w-auto items-center justify-center gap-1.5 px-3 py-1 rounded-lg bg-primary text-white text-xs font-medium hover:bg-primary/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
               >
-                <span className="material-symbols-outlined text-[14px]" style={running ? { animation: "spin 1s linear infinite" } : undefined}>
+                <span aria-hidden="true" className="material-symbols-outlined text-[14px]" style={running ? { animation: "spin 1s linear infinite" } : undefined}>
                   play_arrow
                 </span>
                 {running ? "Transcribing..." : "Run"}
@@ -286,7 +248,7 @@ export function SttExampleCard({ providerId }) {
                 onClick={() => copyRes(resultStr)}
                 className="inline-flex items-center gap-1 text-xs text-text-muted hover:text-primary transition-colors"
               >
-                <span className="material-symbols-outlined text-[14px]">{copiedRes ? "check" : "content_copy"}</span>
+                <span aria-hidden="true" className="material-symbols-outlined text-[14px]">{copiedRes ? "check" : "content_copy"}</span>
                 {copiedRes ? "Copied" : "Copy"}
               </button>
             )}

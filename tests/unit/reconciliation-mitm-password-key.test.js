@@ -54,7 +54,7 @@ function loadManager(actualSource, directory, options = {}) {
       if (name === "os") return { homedir: () => nativePath.join(directory, "home"), tmpdir: () => directory };
       if (name === "./paths") return { DATA_DIR: options.resolvedDataDir || directory, MITM_DIR: nativePath.join(directory, "mitm") };
       if (name === "./logger") return { log: value => logs.push(value), err: value => logs.push(value) };
-      if (name === "node-machine-id") return { machineIdSync() {
+      if (name === "../../cli/hooks/installationIdentity.js") return { readSystemMachineId() {
         machineIdCalls++;
         if (options.machineUnavailable) throw new Error("Synthetic machine-ID failure");
         return options.machineId || "synthetic-machine-id";

@@ -3,23 +3,30 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { readExistingConfig } from "@/lib/cliTools/readExistingConfig.js";
+import { readConfigFile, writeConfigFiles } from "@/lib/cliTools/configFiles.js";
+import { parseJsonConfig } from "@/lib/cliTools/jsonConfig.js";
 
 let dir;
 
 beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), "kitsunerouter-clitools-")); });
 afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
 
-describe("readExistingConfig", () => {
-  it("returns null when the file does not exist", async () => {
-    await expect(readExistingConfig(path.join(dir, "absent.json"), JSON.parse)).resolves.toBeNull();
+describe("CLI configuration read/modify/write boundary", () => {
+  it("distinguishes an absent config from one created during client selection", async () => {
+    const file = path.join(dir, "auth.json");
+    const initial = await readConfigFile(file);
+    expect(parseJsonConfig(initial).config).toBeNull();
+    await fsp.writeFile(file, '{"account":"new-owner"}');
+    await expect(writeConfigFiles([[initial, '{"account":"old"}']])).rejects.toMatchObject({ status: 409 });
+    expect(await fsp.readFile(file, "utf8")).toBe('{"account":"new-owner"}');
+    expect(await fsp.readdir(dir)).toEqual(["auth.json"]);
   });
 
   it("returns the parsed contents when the file is valid", async () => {
     const file = path.join(dir, "auth.json");
     await fsp.writeFile(file, JSON.stringify({ tokens: { access: "keep-me" } }));
 
-    await expect(readExistingConfig(file, JSON.parse)).resolves.toEqual({
+    expect(parseJsonConfig(await readConfigFile(file)).config).toEqual({
       tokens: { access: "keep-me" },
     });
   });
@@ -28,43 +35,35 @@ describe("readExistingConfig", () => {
     const file = path.join(dir, "auth.json");
     await fsp.writeFile(file, '{"tokens": {"access": "keep-me"');
 
-    await expect(readExistingConfig(file, JSON.parse)).rejects.toThrow(/refusing to overwrite it/);
-    // The point of throwing: the file is still there, untouched.
+    const snapshot = await readConfigFile(file);
+    expect(() => parseJsonConfig(snapshot)).toThrow(/auth\.json; refusing to overwrite it/);
+    expect(() => parseJsonConfig(snapshot)).not.toThrow(/keep-me/);
     expect(fs.readFileSync(file, "utf-8")).toBe('{"tokens": {"access": "keep-me"');
   });
 
-  it("names the file in the error so the user can fix it", async () => {
-    const file = path.join(dir, "config.toml");
-    await fsp.writeFile(file, "not = = toml");
-
-    await expect(
-      readExistingConfig(file, (raw) => { throw new SyntaxError(`bad TOML near ${raw.length}`); })
-    ).rejects.toThrow(new RegExp(`${path.basename(file)}.*bad TOML`));
+  it.each(["", "null", "[]", '{"a":1,"a":2}'])("rejects an ambiguous or invalid object without overwriting it (%j)", async text => {
+    const file = path.join(dir, "profile.json");
+    await fsp.writeFile(file, text);
+    const snapshot = await readConfigFile(file);
+    expect(() => parseJsonConfig(snapshot)).toThrow(/Invalid JSONC object/);
+    expect(await fsp.readFile(file, "utf8")).toBe(text);
   });
 
   it("propagates a read failure that is not ENOENT", async () => {
     const asDirectory = path.join(dir, "auth.json");
     fs.mkdirSync(asDirectory);
 
-    await expect(readExistingConfig(asDirectory, JSON.parse)).rejects.toThrow();
+    await expect(readConfigFile(asDirectory)).rejects.toMatchObject({ status: 409 });
   });
 
-  it("does not swallow a parser that returns undefined", async () => {
-    const file = path.join(dir, "empty.json");
-    await fsp.writeFile(file, "");
-
-    await expect(readExistingConfig(file, () => undefined)).resolves.toBeUndefined();
-  });
-});
-
-describe("copilot-settings safety", () => {
-  it("copilot-settings no longer treats an unreadable provider file as empty", () => {
-    const src = fs.readFileSync(
-      new URL("../../src/app/api/cli-tools/copilot-settings/route.js", import.meta.url),
-      "utf8"
-    );
-
-    expect(src).toContain("readExistingConfig(configPath, JSON.parse)");
-    expect(src).not.toContain("catch { /* No existing config */ }");
+  it.each(["active profile", "alternate file"])("rejects a stale no-op Apply when the %s changes", async target => {
+    const file = path.join(dir, "profile.json");
+    await fsp.writeFile(file, '{"mode":"local"}', { mode: 0o600 });
+    const active = await readConfigFile(file);
+    const alternate = await readConfigFile(file + "c");
+    const changed = target === "active profile" ? active.file : alternate.file;
+    await fsp.writeFile(changed, '{"mode":"external"}');
+    await expect(writeConfigFiles([[active, active.content], [alternate]])).rejects.toMatchObject({ status: 409 });
+    expect(await fsp.readFile(changed, "utf8")).toBe('{"mode":"external"}');
   });
 });

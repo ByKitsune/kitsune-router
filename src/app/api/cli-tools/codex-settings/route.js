@@ -1,92 +1,78 @@
 import { NextResponse } from "next/server";
-import { isTrustedGatewayEndpoint } from "@/lib/cliTools/trustedGatewayEndpoint.js";
-import { readExistingConfig } from "@/lib/cliTools/readExistingConfig";
-import { exec } from "child_process";
-import { randomUUID } from "node:crypto";
-import { promisify } from "util";
-import fs from "fs/promises";
-import path from "path";
-import os from "os";
+import fs from "node:fs/promises";
+import path from "node:path";
+import os from "node:os";
+import { isDeepStrictEqual } from "node:util";
 import { parseTOML, stringifyTOML } from "confbox";
 import { normalizeProviderNodeBaseUrl, normalizeV1BaseUrl, PROVIDER_NODE_URL_ERROR } from "open-sse/utils/providerNodeUrl.js";
+import { CliConfigError, configDirectory, configError, hasCliBinary, isRecord, readConfigFile, readSettingsRequest, serializeConfig, writeConfigFiles } from "@/lib/cliTools/configFiles.js";
+import { defaultGatewayKey, selectedKey, usableKey } from "@/lib/cliTools/gatewayKey.js";
 
 export const dynamic = "force-dynamic";
 
-const execAsync = promisify(exec);
-
 async function getCodexConfigPath() {
-  if (!process.env.CODEX_HOME) return path.join(os.homedir(), ".codex", "config.toml");
-  const dir = await fs.realpath(process.env.CODEX_HOME);
-  if (!(await fs.stat(dir)).isDirectory()) throw new Error("CODEX_HOME must point to a directory");
+  const dir = configDirectory("CODEX_HOME", path.join(os.homedir(), ".codex"));
+  if (process.env.CODEX_HOME && !(await fs.lstat(dir)).isDirectory()) {
+    throw new CliConfigError("CODEX_HOME must point to a real directory, not a symbolic link.", 409);
+  }
   return path.join(dir, "config.toml");
 }
 
-// Flatten confbox-parsed TOML into a writable object, preserving nested tables
-const parsedToWritable = (obj) => obj ?? {};
-
-// Set a nested key from a flat dotted path, creating intermediate objects as needed
-const setNestedSection = (obj, dottedKey, value) => {
-  const keys = dottedKey.split(".");
-  let cur = obj;
-  for (let i = 0; i < keys.length - 1; i++) {
-    if (cur[keys[i]] == null || typeof cur[keys[i]] !== "object") {
-      cur[keys[i]] = {};
+function readToml(snapshot) {
+  if (snapshot.content === null) return null;
+  try {
+    const parsed = parseTOML(snapshot.content);
+    const provider = parsed.model_providers?.kitsunerouter;
+    for (const table of [parsed.model_providers, provider, provider?.http_headers, provider?.env_http_headers, parsed.agents]) {
+      if (table !== undefined && (!isRecord(table) || table instanceof Date)) throw new Error("Expected a TOML table");
     }
-    cur = cur[keys[i]];
-  }
-  cur[keys[keys.length - 1]] = value;
-};
-
-// Delete a nested key from a flat dotted path
-const deleteNestedSection = (obj, dottedKey) => {
-  const keys = dottedKey.split(".");
-  let cur = obj;
-  for (let i = 0; i < keys.length - 1; i++) {
-    cur = cur?.[keys[i]];
-    if (cur == null) return;
-  }
-  delete cur[keys[keys.length - 1]];
-};
-
-// Old gateway versions wrote exactly { model: "..." } here. Modern Codex
-// accepts named role definitions at this same path, so preserve real roles.
-function removeLegacySubagent(parsed) {
-  const role = parsed.agents?.subagent;
-  if (typeof role?.model === "string" && Object.keys(role).length === 1) {
-    delete parsed.agents.subagent;
+    return parsed;
+  } catch {
+    throw new CliConfigError("The existing Codex config could not be parsed; refusing to overwrite it.");
   }
 }
 
-// Check if codex CLI is installed (via which/where or config file exists)
-const checkCodexInstalled = async (configPath) => {
-  try {
-    const isWindows = os.platform() === "win32";
-    const command = isWindows ? "where codex" : "which codex";
-    const env = isWindows
-      ? { ...process.env, PATH: `${process.env.APPDATA}\\npm;${process.env.PATH}` }
-      : process.env;
-    await execAsync(command, { windowsHide: true, env });
-    return true;
-  } catch {
-    try {
-      await fs.access(configPath);
-      return true;
-    } catch {
-      return false;
-    }
+async function saveConfig(snapshot, parsed) {
+  const text = stringifyTOML(parsed);
+  if (!isDeepStrictEqual(parseTOML(text), parsed)) {
+    throw new CliConfigError("Cannot safely preserve the Codex config; refusing to overwrite it.");
   }
-};
+  await writeConfigFiles([[snapshot, text]]);
+}
+
+// Older versions wrote exactly { model: "..." }. Do not discard named roles.
+function removeLegacySubagent(parsed) {
+  const role = parsed.agents?.subagent;
+  if (typeof role?.model === "string" && Object.keys(role).length === 1) delete parsed.agents.subagent;
+}
 
 function hasCredential(provider) {
   if (!provider) return false;
-  const auth = Object.entries(provider.http_headers || {}).find(([key]) => key.toLowerCase() === "authorization")?.[1];
-  return Boolean((typeof auth === "string" && auth && !/^Bearer (?:sk_kitsunerouter|sk_9router)$/i.test(auth))
-    || provider.env_key || provider.credential_file || provider.auth || provider.gateway_oauth
-    || provider.experimental_bearer_token || Object.keys(provider.env_http_headers || {}).length);
+  const authorization = Object.entries(provider.http_headers || {}).filter(([key]) => key.toLowerCase() === "authorization");
+  if (authorization.length) {
+    const value = authorization[0][1];
+    return authorization.length === 1 && typeof value === "string" && usableKey(value.trim().replace(/^Bearer(?:\s+|$)/i, ""));
+  }
+  return [provider.env_key, provider.credential_file, provider.experimental_bearer_token].some(usableKey)
+    || Boolean(provider.auth || provider.gateway_oauth)
+    || Object.entries(provider.env_http_headers || {}).some(([name, value]) => name.toLowerCase() === "authorization" && usableKey(value));
 }
 
-// Keep the TOML field for existing dashboard readers, but only serialize fields
-// the form displays. Other providers, MCP settings and authentication stay on disk.
+function replaceCredential(provider, apiKey) {
+  // Keep unrelated options and headers for the same gateway, but remove
+  // competing authentication mechanisms and differently cased bearer headers.
+  for (const field of ["env_key", "credential_file", "experimental_bearer_token", "auth", "gateway_oauth", "requires_openai_auth"]) {
+    delete provider[field];
+  }
+  for (const headers of [provider.http_headers, provider.env_http_headers]) {
+    for (const name of Object.keys(headers || {})) {
+      if (name.toLowerCase() === "authorization") delete headers[name];
+    }
+  }
+  provider.http_headers ??= Object.create(null);
+  provider.http_headers.Authorization = `Bearer ${apiKey}`;
+}
+
 function visibleSettings(parsed) {
   if (!parsed) return { config: null, hasKitsuneRouter: false, hasSavedCredential: false };
   const active = parsed.model_provider === "kitsunerouter";
@@ -98,178 +84,90 @@ function visibleSettings(parsed) {
     visible.agents = { default_subagent_model: parsed.agents.default_subagent_model };
   }
   if (base) visible.model_providers = { kitsunerouter: { base_url: base } };
-  return { config: stringifyTOML(visible), hasKitsuneRouter: active, hasSavedCredential: Boolean(base && hasCredential(provider)) };
+  return { config: stringifyTOML(visible), hasKitsuneRouter: Boolean(base), hasSavedCredential: Boolean(base && hasCredential(provider)) };
 }
 
-// Rename a private sibling into place so an existing permissive file never
-// receives a new key under its old mode. Keep intentional config symlinks.
-async function saveConfig(file, config, existing) {
-  const destination = existing ? await fs.realpath(file) : file;
-  const temp = path.join(path.dirname(destination), `.kitsune-codex-${randomUUID()}.tmp`);
-  try {
-    await fs.writeFile(temp, stringifyTOML(config), { mode: 0o600, flag: "wx" });
-    if (existing) await fs.rename(temp, destination);
-    else await fs.link(temp, destination);
-  } finally {
-    await fs.rm(temp, { force: true });
-  }
-}
-
-// GET - Check codex CLI and read current settings
 export async function GET() {
   try {
     const configPath = await getCodexConfigPath();
-    const isInstalled = await checkCodexInstalled(configPath);
-    
-    if (!isInstalled) {
-      return NextResponse.json({
-        installed: false,
-        config: null,
-        message: "Codex CLI is not installed",
-      });
-    }
-
-    const parsed = await readExistingConfig(configPath, parseTOML);
-
-    return NextResponse.json({
-      installed: true,
-      ...visibleSettings(parsed),
-      configPath,
-    }, { headers: { "Cache-Control": "no-store" } });
+    const parsed = readToml(await readConfigFile(configPath));
+    const installed = parsed !== null || hasCliBinary("codex");
+    return NextResponse.json(installed
+      ? { installed, ...visibleSettings(parsed), configPath }
+      : { installed, config: null, message: "Codex CLI is not installed" },
+    { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
-    console.log("Error checking Codex settings:", error.code || error.name);
-    return NextResponse.json({ error: "Failed to check codex settings" }, { status: 500 });
+    return configError(error, "Failed to check Codex settings");
   }
 }
 
-// POST - Update Kitsune Router settings (merge with existing config)
+const validModel = value => typeof value === "string" && value.trim() && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(value);
+
 export async function POST(request) {
   try {
-    let { baseUrl, apiKey, model, subagentModel, preserveCredential } = await request.json();
-    
-    if (!baseUrl || typeof model !== "string" || !model.trim() || (apiKey != null && typeof apiKey !== "string")) {
-      return NextResponse.json({ error: "baseUrl and model are required" }, { status: 400 });
+    const { baseUrl, apiKey, model, subagentModel, preserveCredential } = await readSettingsRequest(request);
+    if (!validModel(model) || (subagentModel != null && subagentModel !== "" && !validModel(subagentModel))) {
+      throw new CliConfigError("Select a valid Codex model.", 400);
     }
-
-    apiKey = apiKey?.trim();
+    const explicitKey = selectedKey(apiKey);
     const normalizedBaseUrl = normalizeV1BaseUrl(baseUrl);
-    if (!normalizedBaseUrl) return NextResponse.json({ error: PROVIDER_NODE_URL_ERROR }, { status: 400 });
-
+    if (!normalizedBaseUrl || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(baseUrl)) throw new CliConfigError(PROVIDER_NODE_URL_ERROR, 400);
     const configPath = await getCodexConfigPath();
-
-    // Ensure directory exists
-    await fs.mkdir(path.dirname(configPath), { recursive: true, mode: 0o700 });
-
-    // Read and parse existing config. A file that exists but cannot be read or
-    // parsed must NOT be treated as empty: the merge below writes the result back,
-    // so that would replace every provider, MCP server and policy the user had.
-    const existingConfig = await readExistingConfig(configPath, (raw) => parsedToWritable(parseTOML(raw)));
-    const parsed = existingConfig ?? {};
-    const previous = parsed.model_providers?.kitsunerouter || {};
-    const sameDestination = normalizeProviderNodeBaseUrl(previous.base_url) === normalizedBaseUrl;
-    const reuse = sameDestination && hasCredential(previous) && (preserveCredential === true || !apiKey);
-    if (preserveCredential === true && !reuse) {
-      return NextResponse.json({ error: "The saved credential is unavailable for this gateway URL. Select a key and try again." }, { status: 409 });
-    }
-
-    if (!reuse && (!apiKey || apiKey === "sk_kitsunerouter" || apiKey === "sk_9router")) {
-      if (!isTrustedGatewayEndpoint(normalizedBaseUrl)) {
-        return NextResponse.json({ error: "Select an API key for this gateway endpoint." }, { status: 400 });
+    await serializeConfig(configPath, async () => {
+      const snapshot = await readConfigFile(configPath);
+      // confbox returns null-prototype TOML tables. Use the same representation
+      // for new tables so round-trip validation compares like with like.
+      const parsed = readToml(snapshot) ?? Object.create(null);
+      const previous = parsed.model_providers?.kitsunerouter || Object.create(null);
+      const sameDestination = normalizeProviderNodeBaseUrl(previous.base_url) === normalizedBaseUrl;
+      const reuse = sameDestination && hasCredential(previous) && (preserveCredential === true || !explicitKey);
+      if (preserveCredential === true && !reuse) {
+        throw new CliConfigError("The saved credential is unavailable for this gateway URL. Select a key and try again.", 409);
       }
-      try {
-        const { getApiKeys } = await import("@/lib/db/repos/apiKeysRepo.js");
-        const keys = await getApiKeys();
-        const active = keys?.filter(k => k.isActive);
-        if (active?.length > 0) {
-          apiKey = active[0].key;
-        } else {
-          apiKey = apiKey || "sk_kitsunerouter";
+
+      const provider = sameDestination ? previous : Object.create(null);
+      if (!sameDestination) {
+        for (const key of ["request_max_retries", "stream_max_retries", "stream_idle_timeout_ms", "websocket_connect_timeout_ms"]) {
+          if (previous[key] !== undefined) provider[key] = previous[key];
         }
-      } catch {
-        apiKey = apiKey || "sk_kitsunerouter";
       }
-    }
-
-
-    // The custom provider stores its gateway credential in its own headers.
-    parsed.model = model;
-    parsed.model_provider = "kitsunerouter";
-
-    // Retry and timeout settings are independent of the destination and credentials.
-    const transport = {};
-    for (const key of ["request_max_retries", "stream_max_retries", "stream_idle_timeout_ms", "websocket_connect_timeout_ms"]) {
-      if (previous[key] !== undefined) transport[key] = previous[key];
-    }
-    setNestedSection(parsed, "model_providers.kitsunerouter", {
-      ...(reuse ? previous : { ...transport, http_headers: { Authorization: `Bearer ${apiKey}` } }),
-      name: "Kitsune Router",
-      base_url: normalizedBaseUrl,
-      wire_api: "responses",
+      if (!reuse) replaceCredential(provider, explicitKey || await defaultGatewayKey(normalizedBaseUrl));
+      parsed.model = model.trim();
+      parsed.model_provider = "kitsunerouter";
+      parsed.model_providers ??= Object.create(null);
+      provider.name ??= "Kitsune Router";
+      provider.base_url = normalizedBaseUrl;
+      provider.wire_api = "responses";
+      parsed.model_providers.kitsunerouter = provider;
+      removeLegacySubagent(parsed);
+      parsed.agents ??= Object.create(null);
+      parsed.agents.default_subagent_model = (subagentModel || model).trim();
+      await saveConfig(snapshot, parsed);
     });
-
-    removeLegacySubagent(parsed);
-    setNestedSection(parsed, "agents.default_subagent_model", subagentModel || model);
-
-    // Write merged config
-    await saveConfig(configPath, parsed, existingConfig !== null);
-
-    return NextResponse.json({
-      success: true,
-      message: "Codex settings applied successfully!",
-      configPath,
-    });
+    return NextResponse.json({ success: true, message: "Codex settings applied successfully!", configPath });
   } catch (error) {
-    console.log("Error updating Codex settings:", error.code || error.name);
-    // Surface the one failure the user can act on — a config file of theirs that
-    // cannot be parsed — and keep everything else generic.
-    const refusedToClobber = String(error?.message || "").includes("refusing to overwrite it");
-    return NextResponse.json(
-      { error: refusedToClobber ? "The existing Codex config could not be parsed; refusing to overwrite it." : "Failed to update codex settings" },
-      { status: 500 }
-    );
+    return configError(error, "Failed to update Codex settings");
   }
 }
 
-// DELETE - Remove Kitsune Router settings only (keep other settings)
 export async function DELETE() {
   try {
     const configPath = await getCodexConfigPath();
-
-    // Read and parse existing config
-    let parsed = {};
-    try {
-      const existingConfig = await fs.readFile(configPath, "utf-8");
-      parsed = parsedToWritable(parseTOML(existingConfig));
-    } catch (error) {
-      if (error.code === "ENOENT") {
-        return NextResponse.json({
-          success: true,
-          message: "No config file to reset",
-        });
+    await serializeConfig(configPath, async () => {
+      const snapshot = await readConfigFile(configPath);
+      const parsed = readToml(snapshot);
+      if (!parsed?.model_providers?.kitsunerouter) return;
+      if (parsed.model_provider === "kitsunerouter") {
+        removeLegacySubagent(parsed);
+        delete parsed.agents?.default_subagent_model;
+        delete parsed.model;
+        delete parsed.model_provider;
       }
-      throw error;
-    }
-
-    // Remove Kitsune Router related root fields only if they point to kitsunerouter
-    if (parsed.model_provider === "kitsunerouter") {
-      removeLegacySubagent(parsed);
-      deleteNestedSection(parsed, "agents.default_subagent_model");
-      delete parsed.model;
-      delete parsed.model_provider;
-    }
-
-    // Remove kitsunerouter provider section
-    deleteNestedSection(parsed, "model_providers.kitsunerouter");
-
-    // Auth for this integration lives entirely in its provider table.
-    await saveConfig(configPath, parsed, true);
-
-    return NextResponse.json({
-      success: true,
-      message: "Kitsune Router settings removed successfully",
+      delete parsed.model_providers.kitsunerouter;
+      await saveConfig(snapshot, parsed);
     });
+    return NextResponse.json({ success: true, message: "Kitsune Router settings removed successfully" });
   } catch (error) {
-    console.log("Error resetting Codex settings:", error.code || error.name);
-    return NextResponse.json({ error: "Failed to reset codex settings" }, { status: 500 });
+    return configError(error, "Failed to reset Codex settings");
   }
 }

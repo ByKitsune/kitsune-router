@@ -24,6 +24,7 @@ vi.mock("open-sse/executors/index.js", () => ({
 }));
 
 const now = Date.parse("2026-07-01T00:00:00Z");
+const pausedUntil = new Date(now + 60_000).toISOString();
 const policy = { proxyPoolId: "pool", strictProxy: true, vercelRelayUrl: "https://relay.invalid" };
 const early = { id: "early", status: "available", expires_at: "2026-07-01T02:00:00+01:00" };
 const late = { id: "late", status: "available", expires_at: "2026-07-02T00:00:00Z" };
@@ -61,7 +62,7 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] }).setSystemTime(now);
   vi.stubGlobal("fetch", vi.fn(() => { throw new Error("Unexpected direct network request"); }));
   row = {
-    provider: "codex", id: "conn_1", authType: "oauth", isActive: true,
+    provider: "codex", id: "conn_1", authType: "oauth", isActive: true, credentialEpoch: "original",
     accessToken: "old-access", refreshToken: "old-refresh", _writeFence: { importRevision: 2 },
     providerSpecificData: { workspaceId: "chosen", chatgptAccountId: "imported", accountId: "legacy", proxyPoolId: "pool" },
   };
@@ -218,6 +219,75 @@ describe("Codex reset credits (#6088)", () => {
   });
 
   it.each([
+    ["access_token", { testStatus: "restricted" }, 403, "upstream_account_restricted"],
+    ["oauth", { testStatus: "needs_reauth" }, 401, "codex_auth_required"],
+    ["oauth", { providerAccessFailure: "account_suspended", isActive: false }, 403, "upstream_account_restricted"],
+    ["access_token", { providerAccessFailure: "credential_revoked" }, 401, "codex_auth_required"],
+    ["access_token", { providerAccessFailure: "private-token" }, 403, "upstream_account_restricted"],
+  ])("blocks listing and spending for %s under a stored hold %j", async (authType, patch, status, code) => {
+    row = { ...row, authType, lastError: "private-token", ...patch };
+    io.needsRefresh.mockReturnValue(true);
+    for (const handler of [GET, POST]) {
+      const res = await call(handler);
+      expect(res.status).toBe(status);
+      expect(res.headers.get("x-should-retry")).toBe("false");
+      const result = await res.json();
+      expect(result).toMatchObject({ code, reset: false, windows_reset: 0 });
+      expect(JSON.stringify(result)).not.toMatch(/old-access|old-refresh|private-token/);
+    }
+    expect(outbound()).toEqual([]);
+    expect(io.refresh).not.toHaveBeenCalled();
+    expect(io.update).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { isActive: false }, { authType: "access_token", pausedUntil }, { pausedUntil },
+  ])("allows manual inspection, not spending, for %j", async patch => {
+    row = { ...row, ...patch, testStatus: "error", lastError: "account_suspended" };
+    io.fetch.mockResolvedValueOnce(listing(early));
+    const res = await call(GET);
+    expect(res.status).toBe(200);
+    expect((await res.json()).availableCount).toBe(1);
+    expect((await (await call()).json()).code).toBe("connection_changed");
+    expect(outbound()).toEqual(["GET"]);
+    expect(io.update).not.toHaveBeenCalled();
+  });
+
+  it("does not inspect a disabled connection with an expired bearer or try to renew it", async () => {
+    row = { ...row, isActive: false, expiresAt: new Date(now).toISOString() };
+    expect((await call(GET)).status).toBe(401);
+    expect(outbound()).toEqual([]);
+    expect(io.refresh).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [GET, { testStatus: "needs_reauth" }, 401],
+    [GET, { providerAccessFailure: "account_suspended" }, 403],
+    [POST, { pausedUntil }, 409],
+    [POST, { isActive: false }, 409],
+    [POST, { credentialEpoch: "same-proof-replacement" }, 409],
+  ])("rechecks access-token %s after a proxy lookup outlives %j", async (handler, patch, status) => {
+    row = { ...row, authType: "access_token" };
+    io.proxy.mockImplementationOnce(async () => {
+      row = { ...row, ...patch };
+      return policy;
+    });
+    expect((await call(handler)).status).toBe(status);
+    expect(outbound()).toEqual([]);
+    expect(io.update).not.toHaveBeenCalled();
+  });
+
+  it("does not list credits under a lease lost during proxy setup", async () => {
+    row = { ...row, authType: "access_token" };
+    io.proxy.mockImplementationOnce(async () => {
+      secondDb.exec("DELETE FROM _meta");
+      return policy;
+    });
+    expect((await (await call()).json()).code).toBe("connection_changed");
+    expect(outbound()).toEqual([]);
+  });
+
+  it.each([
     ["missing list", () => Response.json({ available_count: 1 })],
     ["wrong workspace", () => Response.json({ account_id: "other", credits: [early] })],
     ["foreign credit", () => listing({ ...early, workspace_id: "other" })],
@@ -232,11 +302,13 @@ describe("Codex reset credits (#6088)", () => {
     expect(await res.text()).not.toContain("private-token");
     expect(outbound()).toEqual(["GET"]);
     expect(io.refresh).not.toHaveBeenCalled();
+    expect(io.update).not.toHaveBeenCalled();
   });
 
   it.each([
     [{ accessToken: "replacement" }], [{ refreshToken: "replacement" }], [{ providerSpecificData: { workspaceId: "changed" } }],
-    [{ _writeFence: { importRevision: 3 } }], [{ isActive: false }],
+    [{ _writeFence: { importRevision: 3 } }], [{ isActive: false }], [{ pausedUntil }],
+    [{ credentialEpoch: "same-proof-replacement" }],
   ])("rejects a listing that outlived an account change %j", async patch => {
     io.fetch.mockImplementationOnce(async () => {
       row = { ...row, ...patch };
@@ -244,6 +316,55 @@ describe("Codex reset credits (#6088)", () => {
     });
     expect((await call()).status).toBe(409);
     expect(outbound()).toEqual(["GET"]);
+  });
+
+  it.each([
+    [GET, { providerAccessFailure: "credential_revoked" }, 401],
+    [GET, { credentialEpoch: "same-proof-replacement" }, 409],
+    [POST, { testStatus: "restricted" }, 403],
+    [POST, { testStatus: "needs_reauth" }, 401],
+    [POST, { pausedUntil }, 409],
+  ])("withholds the %s listing and never spends after %j", async (handler, patch, status) => {
+    row = { ...row, authType: "access_token" };
+    io.fetch.mockImplementationOnce(async () => {
+      row = { ...row, ...patch };
+      return listing({ ...early, id: "stale-credit" });
+    });
+    const res = await call(handler);
+    expect(res.status).toBe(status);
+    expect(await res.text()).not.toContain("stale-credit");
+    expect(outbound()).toEqual(["GET"]);
+    expect(io.update).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["list", { testStatus: "needs_reauth" }, 401],
+    ["redeem", { credentialEpoch: "same-proof-replacement" }, 409],
+    ["redeem", { providerAccessFailure: "account_suspended" }, 403],
+  ])("does not renew or replay the %s after a 401 outlives %j", async (stage, patch, status) => {
+    if (stage === "redeem") io.fetch.mockResolvedValueOnce(listing(early));
+    io.fetch.mockImplementationOnce(async () => {
+      row = { ...row, ...patch };
+      return denied();
+    });
+    expect((await call()).status).toBe(status);
+    expect(outbound()).toEqual(stage === "redeem" ? ["GET", "POST"] : ["GET"]);
+    expect(io.refresh).not.toHaveBeenCalled();
+    expect(io.update).not.toHaveBeenCalled();
+  });
+
+  it.each(["list", "redeem"])("honors a pause during OAuth recovery before retrying the %s", async stage => {
+    if (stage === "redeem") io.fetch.mockResolvedValueOnce(listing(early));
+    io.fetch.mockResolvedValueOnce(denied());
+    io.refresh.mockImplementationOnce(async () => {
+      row = { ...row, pausedUntil };
+      return rotated;
+    });
+    const res = await call();
+    expect(res.status).toBe(409);
+    expect((await res.json()).code).toBe("connection_changed");
+    expect(outbound()).toEqual(stage === "redeem" ? ["GET", "POST"] : ["GET"]);
+    expect(row).toMatchObject({ ...rotated, pausedUntil });
   });
 
   it("retries an explicit OAuth 401 with the same credit, proxy, workspace, and redemption ID", async () => {
@@ -413,11 +534,13 @@ describe("Codex reset credits (#6088)", () => {
   });
 
   it("checks the deadline after SQLite waits even before the timeout callback can run", async () => {
-    io.read.mockResolvedValueOnce(row).mockResolvedValueOnce(row).mockImplementationOnce(async () => {
-      vi.setSystemTime(now + UPSTREAM_QUOTA_TIMEOUT_MS);
-      return row;
+    io.fetch.mockImplementationOnce(async () => {
+      io.read.mockImplementationOnce(async () => {
+        vi.setSystemTime(now + UPSTREAM_QUOTA_TIMEOUT_MS);
+        return row;
+      });
+      return listing(early);
     });
-    io.fetch.mockResolvedValueOnce(listing(early));
     expect((await call()).status).toBe(504);
     expect(outbound()).toEqual(["GET"]);
   });

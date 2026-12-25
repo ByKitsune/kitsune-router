@@ -33,12 +33,12 @@ export const MEMORY_CONFIG = {
   proxyDispatchersMaxSize: 20,
 };
 
-// Parse a positive integer env override, falling back to a default.
+// Reject partial numbers and values that overflow a signed timer delay.
 function envMs(name, def) {
-  const raw = process.env[name];
-  if (raw == null || raw === "") return def;
-  const n = parseInt(raw, 10);
-  return Number.isFinite(n) && n > 0 ? n : def;
+  const raw = process.env[name]?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return def;
+  const n = Number(raw);
+  return n > 0 && n <= 2_147_483_647 ? n : def;
 }
 
 function envUrl(name, def) {
@@ -53,6 +53,9 @@ export const SEARXNG_URL = envUrl("SEARXNG_URL", "http://localhost:8888/search")
 // Inter-chunk stall timeout (once tokens are flowing). Generous headroom so
 // slow reasoning models aren't aborted mid-stream. Env: STREAM_STALL_TIMEOUT_MS.
 export const STREAM_STALL_TIMEOUT_MS = envMs("STREAM_STALL_TIMEOUT_MS", 360 * 1000);
+// A complete non-streaming JSON response has its own total body deadline.
+export const UPSTREAM_JSON_TIMEOUT_MS = envMs("KITSUNE_ROUTER_JSON_TIMEOUT_MS", 360 * 1000);
+export const UPSTREAM_JSON_MAX_BYTES = 64 * 1024 * 1024;
 
 // Time-to-first-token timeout (prompt prefill). Env: STREAM_FIRST_CHUNK_TIMEOUT_MS.
 export const STREAM_FIRST_CHUNK_TIMEOUT_MS = envMs("STREAM_FIRST_CHUNK_TIMEOUT_MS", 200 * 1000);
@@ -63,13 +66,17 @@ export const SSE_KEEPALIVE_MS = envMs("SSE_KEEPALIVE_MS", 15 * 1000);
 
 // Fetch connect timeout: abort if upstream doesn't return response headers within this duration
 export const FETCH_CONNECT_TIMEOUT_MS = envMs("FETCH_CONNECT_TIMEOUT_MS", 60 * 1000);
+export const STREAM_HEADERS_TIMEOUT_MS = envMs("KITSUNE_ROUTER_STREAM_HEADERS_TIMEOUT_MS", FETCH_CONNECT_TIMEOUT_MS);
+export const MINIMAX_CODE_HEADERS_TIMEOUT_MS = envMs("KITSUNE_ROUTER_MINIMAX_CODE_HEADERS_TIMEOUT_MS", null);
 
 // Bounds a full provider usage probe, including response bodies and legacy fallback.
 export const UPSTREAM_QUOTA_TIMEOUT_MS = 8_000;
 export const UPSTREAM_QUOTA_MAX_RESPONSE_BYTES = 256 * 1024;
 
+const connectionsPerOrigin = envMs("UPSTREAM_CONNECTIONS_PER_ORIGIN", 50);
 export const UPSTREAM_TRANSPORT_CONFIG = {
-  connectionsPerOrigin: envMs("UPSTREAM_CONNECTIONS_PER_ORIGIN", 50),
+  connectionsPerOrigin,
+  maxConnectingPerOrigin: Math.min(connectionsPerOrigin, envMs("KITSUNE_ROUTER_MAX_CONNECTING_PER_ORIGIN", connectionsPerOrigin)),
   maxOriginsPerRoute: envMs("UPSTREAM_MAX_ORIGINS_PER_ROUTE", 32),
   maxLivePools: envMs("UPSTREAM_MAX_LIVE_POOLS", 64),
   maxProxyRoutes: envMs("UPSTREAM_MAX_PROXY_ROUTES", MEMORY_CONFIG.proxyDispatchersMaxSize),

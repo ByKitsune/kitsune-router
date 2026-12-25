@@ -52,8 +52,15 @@ describe("shared incremental SSE parser", () => {
   it("flushes the persistent decoder at EOF", () => {
     const prefix = encoder.encode('data: {"text":"');
     const suffix = Uint8Array.of(0xf0, 0x9f);
-    expect(parse([prefix, suffix])).toEqual([{ event: null, data: '{"text":"�' }]);
-    expect(() => parseSSEEvent(parse([prefix, suffix])[0])).toThrow();
+    expect(() => parse([prefix, suffix])).toThrow();
+  });
+  it.each(["sse", "ndjson"])("does not repair corrupt bytes inside %s function arguments", mode => {
+    const start = mode === "sse" ? "data: " : "";
+    const prefix = encoder.encode(start + '{"arguments":"');
+    const end = encoder.encode('"}\n\n');
+    expect(() => parse([prefix, Uint8Array.of(0xc2, 0x20), end], { mode })).toThrow();
+    const [valid] = parse([prefix, encoder.encode("�"), end], { mode });
+    expect(parseSSEEvent(valid)).toEqual({ arguments: "�" });
   });
   it("keeps NDJSON an explicit framing mode", () => {
     const raw = '{"message":{"content":"世界"},"done":false}\r\n{"done":true}';

@@ -2,32 +2,21 @@
 
 import { useState, useEffect } from "react";
 import { Card } from "@/shared/components";
-import { AI_PROVIDERS, getProviderAlias } from "@/shared/constants/providers";
-import { getModelsByProviderId, getModelKind, filterAdvertisedModels } from "@/shared/constants/models";
+import { getProviderAlias } from "@/shared/constants/providers";
+import { getModelsByProviderId, getModelKind } from "@/shared/constants/models";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
 import { TTS_PROVIDER_CONFIG } from "@/shared/constants/ttsProviders";
 import { translate } from "@/i18n/runtime";
 import { getTtsVoicesForModel } from "open-sse/config/ttsModels.js";
 import { GOOGLE_TTS_LANGUAGES } from "open-sse/config/googleTtsLanguages.js";
-import { Row } from "./exampleShared";
+import { ExampleKeyRow, Row } from "./exampleShared";
+import { jsonExampleCurl, useExampleRequest } from "../../../exampleRequest";
 
 const DEFAULT_TTS_RESPONSE_EXAMPLE = "// Audio will appear here after running.";
 const DEFAULT_FORMAT_OPTIONS = [
   { value: "mp3", label: "Audio (Binary)" },
   { value: "json", label: "JSON (Base64)" },
 ];
-
-function ttsModelOptions(providerId, config) {
-  const registered = getModelsByProviderId(providerId).filter(model => getModelKind(model) === "tts");
-  const configured = AI_PROVIDERS[providerId]?.ttsConfig?.models || [];
-  const auxiliary = config.modelKey ? getModelsByProviderId(config.modelKey) : [];
-  const candidates = registered.length ? registered : configured.length ? configured : auxiliary;
-  return filterAdvertisedModels(providerId, candidates);
-}
-
-function initialModel(providerId, config) {
-  return config.hasModelSelector ? (ttsModelOptions(providerId, config)[0]?.id || "") : "";
-}
 
 function formatFromContentType(value) {
   const type = (value || "").toLowerCase().split(";")[0].trim();
@@ -38,7 +27,7 @@ function formatFromContentType(value) {
   return "bin";
 }
 
-export function TtsExampleCard({ providerId }) {
+export function TtsExampleCard({ providerId, models = [] }) {
   const providerAlias = getProviderAlias(providerId);
   const config = TTS_PROVIDER_CONFIG[providerId] || TTS_PROVIDER_CONFIG["edge-tts"];
 
@@ -49,14 +38,15 @@ export function TtsExampleCard({ providerId }) {
   // Voices shown below Voice row after language selected
   const [countryVoices, setCountryVoices]     = useState([]);
   const [selectedLang, setSelectedLang]       = useState("");
-  const [modelSelection, setModelSelection] = useState(() => ({ providerId, value: initialModel(providerId, config) }));
-  const selectedModel = modelSelection.providerId === providerId ? modelSelection.value : initialModel(providerId, config);
+  const [modelSelection, setModelSelection] = useState(null);
+  const selectedModel = modelSelection?.providerId === providerId
+    ? (models.some(row => row.id === modelSelection.value) ? modelSelection.value : "") : (models[0]?.id || "");
   const setSelectedModel = (value) => setModelSelection({ providerId, value });
 
   // Form state
   const [input, setInput]               = useState("Hello, this is a text to speech test.");
   const [style, setStyle]               = useState(""); // style/voice instructions (e.g. MiMo voicedesign)
-  const [apiKey, setApiKey]             = useState("");
+  const runExample = useExampleRequest();
   const [useTunnel, setUseTunnel]       = useState(false);
   const [localEndpoint, setLocalEndpoint]   = useState("");
   const [tunnelEndpoint, setTunnelEndpoint] = useState("");
@@ -81,8 +71,6 @@ export function TtsExampleCard({ providerId }) {
   const [byLang, setByLang]                 = useState({});
   // Language hint (e.g. Gemini/MiMo): guides the spoken language without affecting voice selection
   const [languageHint, setLanguageHint]     = useState("");
-  // Number of stored provider connections (shown when no dashboard API key)
-  const [connectionCount, setConnectionCount] = useState(0);
 
   useEffect(() => () => { if (audioUrl) URL.revokeObjectURL(audioUrl); }, [audioUrl]);
 
@@ -92,26 +80,14 @@ export function TtsExampleCard({ providerId }) {
     (async () => {
       if (!cancelled) setLocalEndpoint(nextEndpoint);
     })();
-    fetch("/api/keys")
-      .then((r) => r.json())
-      .then((d) => { setApiKey((d.keys || []).find((k) => k.isActive !== false)?.key || ""); })
-      .catch(() => {});
-    fetch("/api/providers", { cache: "no-store" })
-      .then((r) => r.json())
-      .then((d) => { setConnectionCount((d.connections || []).filter((c) => c.provider === providerId && c.isActive !== false).length); })
-      .catch(() => {});
     fetch("/api/tunnel/status")
       .then((r) => r.json())
       .then((d) => { if (d.publicUrl) setTunnelEndpoint(d.publicUrl); })
       .catch(() => {});
 
     // Pre-select default voice based on provider config
-    if (config.voiceSource === "hardcoded") {
-      const defaultModel = initialModel(providerId, config);
-      // Use per-model voices if available, else flat list
-      const voices = (config.voicesPerModel && defaultModel)
-        ? (getTtsVoicesForModel(providerId, defaultModel) || [])
-        : getModelsByProviderId(config.voiceKey || providerId).filter((m) => getModelKind(m) === "tts");
+    if (config.voiceSource === "hardcoded" && !config.voicesPerModel) {
+      const voices = getModelsByProviderId(config.voiceKey || providerId).filter((m) => getModelKind(m) === "tts");
       if (voices.length) {
         if (config.hasBrowseButton) {
           // Google TTS: pre-select "en" (English) as default, show as single voice chip
@@ -166,6 +142,7 @@ export function TtsExampleCard({ providerId }) {
         // Model has no preset voices (voicedesign/voiceclone) — drop stale voice
         (async () => {
           if (cancelled) return;
+          setCountryVoices([]);
           setSelectedVoice("");
           setSelectedVoiceName("");
         })();
@@ -246,19 +223,16 @@ export function TtsExampleCard({ providerId }) {
   })();
 
   const ttsBody = (() => {
-    const b = { model: modelFull, input };
+    const b = { model: modelFull, input: input.trim() };
     if (config.hasLanguageHint && languageHint) b.language = languageHint;
     if (config.hasStyleInput && style.trim()) b.style = style.trim();
     return b;
   })();
   const formatQuery = responseFormat === "mp3" ? "" : `?response_format=${encodeURIComponent(responseFormat)}`;
   const outputName = ["wav", "pcm"].includes(responseFormat) ? `speech.${responseFormat}` : "speech";
-  const shellBody = JSON.stringify(ttsBody).replace(/'/g, "'\\''");
-  const curlSnippet = `curl -X POST ${endpoint}/v1/audio/speech${formatQuery} \\
-  -H "Content-Type: application/json" \\
-  -H "Authorization: Bearer ${apiKey || "YOUR_KEY"}" \\
-  -d '${shellBody}'${responseFormat === "json" ? "" : ` \\
-  --output ${outputName}`}`;
+  const curlSnippet = jsonExampleCurl(`${endpoint}/v1/audio/speech${formatQuery}`, ttsBody, {
+    output: responseFormat === "json" ? null : outputName,
+  });
 
   const handleRun = async () => {
     if (!input.trim() || !modelFull) return;
@@ -270,13 +244,8 @@ export function TtsExampleCard({ providerId }) {
     setJsonResponse(null);
     const start = Date.now();
     try {
-      const headers = { "Content-Type": "application/json" };
-      if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
-      const url = `/api/v1/audio/speech${formatQuery}`;
-      const res = await fetch(url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ ...ttsBody, input: input.trim() }),
+      const res = await runExample(`/api/v1/audio/speech${formatQuery}`, {
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify(ttsBody),
       });
       setLatency(Date.now() - start);
       if (!res.ok) {
@@ -335,26 +304,17 @@ export function TtsExampleCard({ providerId }) {
               )}
             </div>
           </Row>
-          <Row label="API Key">
-            <span className="px-3 py-1.5 text-sm font-mono text-text-main bg-sidebar rounded-lg truncate block">
-              {apiKey
-                ? `${apiKey.slice(0, 8)}${"•".repeat(Math.min(20, Math.max(0, apiKey.length - 8)))}`
-                : connectionCount > 0
-                  ? <span className="text-text-muted italic">Using stored key(s) · {connectionCount} connection{connectionCount > 1 ? "s" : ""}</span>
-                  : <span className="text-text-muted italic">No key configured</span>}
-            </span>
-          </Row>
+          <ExampleKeyRow />
 
-          {/* Model selector — prefer PROVIDER_MODELS[kind=tts], else providerModels via modelKey */}
-          {config.hasModelSelector && (config.modelKey || getModelsByProviderId(providerId).some(m => getModelKind(m) === "tts")) && (
+          {config.hasModelSelector && (
             <Row label="Model">
-              <select
+              <select aria-label="Model"
                 value={selectedModel}
                 onChange={(e) => setSelectedModel(e.target.value)}
                 className="w-full px-3 py-1.5 text-sm border border-border rounded-lg bg-background focus:outline-none focus:border-primary"
               >
-                {!ttsModelOptions(providerId, config).length && <option value="" disabled>{translate("No models found")}</option>}
-                {ttsModelOptions(providerId, config).map((m) => (
+                {!selectedModel && <option value="" disabled>{models.length ? translate("Select Model") : translate("No models found")}</option>}
+                {models.map((m) => (
                   <option key={m.id} value={m.id}>{m.name || m.id}</option>
                 ))}
               </select>
@@ -547,7 +507,7 @@ export function TtsExampleCard({ providerId }) {
                   onClick={() => copyCurl(curlSnippet)}
                   className="inline-flex items-center gap-1 text-xs text-text-muted hover:text-primary transition-colors"
                 >
-                  <span className="material-symbols-outlined text-[14px]">{copiedCurl ? "check" : "content_copy"}</span>
+                  <span aria-hidden="true" className="material-symbols-outlined text-[14px]">{copiedCurl ? "check" : "content_copy"}</span>
                   {copiedCurl ? "Copied" : "Copy"}
                 </button>
                 <button
@@ -555,7 +515,7 @@ export function TtsExampleCard({ providerId }) {
                   disabled={running || !input.trim() || !modelFull}
                   className="flex w-full sm:w-auto items-center justify-center gap-1.5 px-3 py-1 rounded-lg bg-primary text-white text-xs font-medium hover:bg-primary/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                 >
-                  <span className="material-symbols-outlined text-[14px]" style={running ? { animation: "spin 1s linear infinite" } : undefined}>
+                  <span aria-hidden="true" className="material-symbols-outlined text-[14px]" style={running ? { animation: "spin 1s linear infinite" } : undefined}>
                     play_arrow
                   </span>
                   {running ? "Generating..." : "Run"}

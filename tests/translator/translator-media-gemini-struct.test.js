@@ -3,6 +3,7 @@ import "./registerAll.js";
 import { translateRequest } from "../../open-sse/translator/index.js";
 import { FORMATS } from "../../open-sse/translator/formats.js";
 import { normalizeGeminiToolResultMedia } from "../../open-sse/translator/formats/gemini.js";
+import { filterToOpenAIFormat } from "../../open-sse/translator/formats/openai.js";
 
 const RED_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
 const BLUE_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAACCAYAAACZgbYnAAAAEElEQVR4nGNgYPj/nwFEAAAP+gP9jN1qlAAAAABJRU5ErkJggg==";
@@ -47,13 +48,21 @@ describe.each(["result", "output"])("Gemini response.%s media arrays", field => 
     let native = body;
     for (let pass = 0; pass < 3; pass++) {
       const translated = wire(FORMATS.GEMINI, target, native);
-      const toolText = target === FORMATS.OPENAI
-        ? translated.messages.filter(msg => msg.role === "tool").map(msg => msg.content).join("\n")
-        : translated.messages.flatMap(msg => msg.content).filter(part => part.type === "tool_result")
-          .map(part => typeof part.content === "string" ? part.content : part.content.filter(block => block.type === "text").map(block => block.text).join("\n")).join("\n");
-      expect(toolText).not.toContain(RED_PNG);
-      expect(toolText).not.toContain(BLUE_PNG);
+      if (target === FORMATS.OPENAI) {
+        expect(translated.messages.filter(msg => msg.role === "tool")).toEqual([
+          { role: "tool", tool_call_id: "read_png", content: JSON.stringify(expectedResponse()) },
+        ]);
+      } else {
+        const results = translated.messages.flatMap(msg => msg.content).filter(part => part.type === "tool_result");
+        expect(results).toMatchObject([{ tool_use_id: "read_png", is_error: true }]);
+        const content = results[0].content;
+        const text = typeof content === "string" ? content : content.filter(part => part.type === "text").map(part => part.text).join("");
+        expect(JSON.parse(text)).toEqual(expectedResponse());
+      }
       native = wire(target, FORMATS.GEMINI, translated);
+      expect(native.contents.map(turn => turn.role)).toEqual(["user", "model", "user"]);
+      expect(native.contents[1].parts).toEqual(before.contents[1].parts);
+      expect(native.contents[2].parts.at(-1)).toEqual(before.contents[2].parts.at(-1));
       expect(responses(native)).toEqual([{ id: "read_png", name: "read_file", response: expectedResponse() }]);
       expect(nativeMedia(native)).toEqual([RED_PNG, RED_PNG, BLUE_PNG]);
       expect(JSON.stringify(native).split(RED_PNG).length - 1).toBe(2);
@@ -112,6 +121,22 @@ describe.each(["result", "output"])("Gemini response.%s media arrays", field => 
     expect(responses(roundtrip)[0].response).toEqual(response);
     expect(nativeMedia(roundtrip)).toEqual([]);
   });
+});
+
+it.each([
+  ["trace", true, "[tool_error] trace"],
+  ['{"metadata":{"error":"example"}}', true, '[tool_error] {"metadata":{"error":"example"}}'],
+  ['{"error":false}', true, '[tool_error] {"error":false}'],
+  ['[tool_error] {"error":"literal"}', false, '[tool_error] {"error":"literal"}'],
+])("keeps ordinary tool text distinct from a Google error Struct: %s", (content, is_error, expected) => {
+  const chat = filterToOpenAIFormat({ messages: [
+    { role: "assistant", tool_calls: [{ id: "one", type: "function", function: { name: "read", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "one", content, is_error },
+  ] }, { preserveGoogleErrorStruct: true });
+  expect(chat.messages[1]).toEqual({ role: "tool", tool_call_id: "one", content: expected });
+  expect(responses(wire(FORMATS.OPENAI, FORMATS.GEMINI, chat))).toEqual([
+    { id: "one", name: "read", response: { result: expected } },
+  ]);
 });
 
 it("extracts both result and output media while leaving other response fields and native parts intact", () => {

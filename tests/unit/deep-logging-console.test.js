@@ -101,6 +101,70 @@ describe("console diagnostics cannot break request processing", () => {
     expect(globalThis._consoleLogBufferState.flushTimer).toBeNull();
   });
 
+  it("keeps concurrent requests, late stream completion and unrelated logs distinct in both sinks", async () => {
+    const stdout = console.log;
+    const log = await capture();
+    const { requestLogContext, bindRequestLogContext } = await import("open-sse/utils/requestLogContext.js");
+    const callbacks = await Promise.all(["first", "second"].map((requestId, i) =>
+      requestLogContext.run({ requestId, attempt: i + 1 }, async () => {
+        await Promise.resolve();
+        console.log(`started ${requestId}`);
+        return bindRequestLogContext(() => console.log(`finished ${requestId}`));
+      })));
+    callbacks[1]();
+    callbacks[0]();
+    console.log("unrelated");
+    const expected = [
+      "[request_id=first] [attempt=1] started first", "[request_id=second] [attempt=2] started second",
+      "[request_id=second] [attempt=2] finished second", "[request_id=first] [attempt=1] finished first", "unrelated",
+    ];
+    expect(stdout.mock.calls.map(([line]) => line)).toEqual(expected);
+    expect(log.getConsoleLogs()).toEqual(expected.map(line => `[LOG] ${line}`));
+  });
+
+  it("removes unlabelled credentials, signed links and split schemes before either sink", async () => {
+    const stderr = console.error;
+    const log = await capture();
+    console.error("ya29.synthetic-canary 1//synthetic-canary sk-ant-synthetic-canary");
+    console.error("GET https://example.invalid/review?plt=appeal-canary&status=403");
+    console.error("Authorization: Bearer\t%s", "credential-canary");
+    console.error("request ?plt=literal-canary", { "X-Api_Key": "field-canary" });
+    const output = stderr.mock.calls.flat().join(" ") + log.getConsoleLogs().join(" ");
+    expect(output).not.toContain("canary");
+    expect(output).toContain("status=403");
+    const { maskKey } = await import("@/sse/utils/logger.js");
+    expect(maskKey("12345678")).toBe("***");
+    expect(maskKey("界界界界界界界界")).toBe("***");
+    const { truncateLogText } = await import("open-sse/utils/logSanitizer.js");
+    for (const limit of [0, 4, 13, 25]) {
+      const result = truncateLogText("界".repeat(1000), limit);
+      expect(Buffer.byteLength(result)).toBeLessThanOrEqual(limit);
+      expect(result).not.toContain("�");
+    }
+  });
+
+  it.each([[true, undefined, true], [false, undefined, false], [true, "", false], [true, "1", false]])(
+    "keeps color terminal-only with stderr TTY=%s and NO_COLOR=%j", async (tty, flag, color) => {
+      const before = Object.getOwnPropertyDescriptor(process.stderr, "isTTY");
+      vi.stubEnv("NO_COLOR", flag);
+      vi.stubEnv("TERM", "xterm");
+      try {
+        Object.defineProperty(process.stderr, "isTTY", { configurable: true, value: tty });
+        const warn = console.warn;
+        const error = console.error;
+        const log = await capture();
+        console.warn("notice");
+        console.error("failure");
+        expect(warn).toHaveBeenCalledWith(color ? "\x1b[33mnotice\x1b[0m" : "notice");
+        expect(error).toHaveBeenCalledWith(color ? "\x1b[31mfailure\x1b[0m" : "failure");
+        expect(log.getConsoleLogs()).toEqual(["[WARN] notice", "[ERROR] failure"]);
+      } finally {
+        if (before) Object.defineProperty(process.stderr, "isTTY", before);
+        else delete process.stderr.isTTY;
+        vi.unstubAllEnvs();
+      }
+    });
+
   it("returns snapshots that cannot mutate retained history", async () => {
     const log = await capture();
     console.log("retained diagnostic");

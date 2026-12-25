@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { cloakClaudeTools, decloakStreamChunk, decloakToolNames } from "../../open-sse/utils/claudeCloaking.js";
+import { decloakStreamChunk, decloakToolNames } from "../../open-sse/utils/claudeCloaking.js";
 import { compressSingleToolName, compressToolNames, MAX_TOOL_NAME_LENGTH } from "../../open-sse/utils/toolCompressor.js";
-import { CLAUDE_TOOL_SUFFIX } from "../../open-sse/config/appConstants.js";
 import { FORMATS } from "../../open-sse/translator/formats.js";
 import { translateRequest } from "../../open-sse/translator/index.js";
 
@@ -21,8 +20,9 @@ function deepFreeze(value) {
 
 describe("Claude deferred tool references follow request-local aliases", () => {
   it.each([clientResult, nativeResult])("renames references in %s without changing unrelated data or frozen input", makeResult => {
-    const result = makeResult(["lookup", "web_search", "historical"]);
-    const arbitrary = { type: "tool_reference", tool_name: "lookup" };
+    const longName = "lookup_record_".repeat(6);
+    const result = makeResult([longName, "web_search", "historical"]);
+    const arbitrary = { type: "tool_reference", tool_name: longName };
     const untouched = [
       { type: "tool_use", id: "toolu_opaque", name: "historical", input: { result: result, reference: arbitrary } },
       { type: "web_fetch_tool_result", content: { url_sources: [{ type: "tool_reference", name: "lookup" }], reference: arbitrary } },
@@ -31,24 +31,24 @@ describe("Claude deferred tool references follow request-local aliases", () => {
       { type: "thinking", thinking: "original", signature: "opaque-provider-signature" },
       { type: "redacted_thinking", data: "opaque-redaction" },
     ];
-    const source = deepFreeze({ tools: [definition("lookup"), { type: "web_search_20250305", name: "web_search" }], messages: [{ role: "user", content: [result, ...untouched] }] });
+    const source = deepFreeze({ tools: [definition(longName), { type: "web_search_20250305", name: "web_search" }], messages: [{ role: "user", content: [result, ...untouched] }] });
     const before = structuredClone(source);
-    const { body, toolNameMap } = cloakClaudeTools(source);
+    const { body, toolNameMap } = compressToolNames(FORMATS.CLAUDE, source);
     const alias = body.tools[0].name;
     expect(references(body.messages[0].content[0])).toEqual([reference(alias), reference("web_search"), reference("historical")]);
     expect(body.messages[0].content.slice(1)).toEqual(untouched);
-    expect(toolNameMap.get(alias)).toBe("lookup");
+    expect(toolNameMap.get(alias)).toBe(longName);
     expect(source).toEqual(before);
   });
 
-  it.each([clientResult, nativeResult])("reserves undeclared historical references in %s before choosing OAuth aliases", makeResult => {
-    const reserved = `lookup${CLAUDE_TOOL_SUFFIX}`;
-    const source = deepFreeze({ tools: [definition("lookup")], messages: [{ role: "user", content: [makeResult(["lookup", reserved])] }] });
-    const { body, toolNameMap } = cloakClaudeTools(source);
-    const alias = body.tools[0].name;
-    expect(alias).not.toBe(reserved);
-    expect(references(body.messages[0].content[0])).toEqual([reference(alias), reference(reserved)]);
-    expect(toolNameMap.has(reserved)).toBe(false);
+  it.each([clientResult, nativeResult])("keeps distinct caller and historical user references on the OAuth wire in %s", makeResult => {
+    const result = makeResult(["lookup", "lookup_ide"]);
+    const source = deepFreeze({ tools: [definition("lookup")], messages: [{ role: "user", content: [result] }] });
+    const body = translateRequest(FORMATS.CLAUDE, FORMATS.CLAUDE, "claude-sonnet-4-6", source, false,
+      { accessToken: "sk-ant-oat-fixture" }, "claude");
+    expect(body.tools[0].name).toBe("lookup");
+    expect(references(body.messages[0].content[0])).toEqual(references(result));
+    expect(body._toolNameMap).toBeUndefined();
   });
 
   it.each([clientResult, nativeResult])("restores references in %s on JSON and native stream responses using only the request map", makeResult => {
@@ -101,7 +101,7 @@ describe("Claude deferred references follow long-name compression", () => {
     if (owner === "historical call") expect(body.messages[0].content[1].name).toBe(reserved);
   });
 
-  it("uses one final wire name after compression and OAuth aliasing while preserving borrowed signed history", () => {
+  it("uses one compressed wire name on OAuth while preserving borrowed signed history", () => {
     const thinking = { type: "thinking", thinking: "original signed thought", signature: "original-opaque-signature" };
     const source = deepFreeze({
       model: "claude-sonnet-4-6", max_tokens: 2048, thinking: { type: "adaptive" },

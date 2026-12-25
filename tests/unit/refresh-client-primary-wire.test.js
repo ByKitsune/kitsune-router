@@ -172,15 +172,18 @@ describe("unchanged primary client boundaries", () => {
     expect(JSON.parse(request.body)).toEqual({ project: "caller-project" });
   });
 
-  it("keeps Antigravity's working CLI CloudCode profile, explicit output cap and caller's provisioned project", async () => {
+  it.each([
+    ["gemini-4-argon", { thinkingLevel: "low", includeThoughts: false }],
+    ["claude-sonnet-4-6", { thinkingBudget: 0, includeThoughts: false }],
+  ])("keeps Antigravity's CLI CloudCode profile, explicit output cap and caller's provisioned project for %s", async (model, thinkingConfig) => {
     const request = {
       contents: [{ role: "user", parts: [{ text: "fixture" }] }],
-      generationConfig: { maxOutputTokens: 37, thinkingConfig: { thinkingBudget: 0, includeThoughts: false } },
+      generationConfig: { maxOutputTokens: 37, thinkingConfig },
       sessionId: "caller-antigravity-session",
     };
     const requestId = "agent/11111111-1111-4111-8111-111111111111/1/22222222-2222-4222-8222-222222222222/1";
-    const expectedPayload = { project: "caller-project", model: "gemini-4-argon", userAgent: "antigravity", requestId, request: structuredClone(request) };
-    await new AntigravityExecutor().execute({ model: "gemini-4-argon", body: { model: "gemini-4-argon", requestId, request }, stream: false, credentials: { accessToken: "fixture-antigravity-oauth", projectId: "caller-project" } });
+    const expectedPayload = { project: "caller-project", model, userAgent: "antigravity", requestId, request: structuredClone(request) };
+    await new AntigravityExecutor().execute({ model, body: { model, requestId, request }, stream: false, credentials: { accessToken: "fixture-antigravity-oauth", projectId: "caller-project" } });
     const captured = outbound();
     expect(captured.url).toBe("https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent");
     expect(captured.headers.get("user-agent")).toBe("antigravity/cli/1.5.30");
@@ -188,6 +191,18 @@ describe("unchanged primary client boundaries", () => {
     expect(captured.headers.has("x-goog-user-project")).toBe(false);
     expect(captured.headers.has("x-goog-api-client")).toBe(false);
     expect(JSON.parse(captured.body)).toEqual(expectedPayload);
+  });
+
+  it("rejects an explicit zero thinking budget on Argon before sending any credential", async () => {
+    const request = {
+      contents: [{ role: "user", parts: [{ text: "fixture" }] }],
+      generationConfig: { maxOutputTokens: 37, thinkingConfig: { thinkingBudget: 0, includeThoughts: false } },
+    };
+    await expect(new AntigravityExecutor().execute({
+      model: "gemini-4-argon", body: { request }, stream: false,
+      credentials: { accessToken: "fixture-antigravity-oauth", projectId: "caller-project" },
+    })).rejects.toMatchObject({ code: "unsupported_parameter", param: "request.generationConfig.thinkingConfig.thinkingBudget" });
+    expect(proxyAwareFetch).not.toHaveBeenCalled();
   });
 
   it.each([

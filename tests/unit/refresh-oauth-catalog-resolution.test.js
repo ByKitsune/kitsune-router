@@ -118,6 +118,9 @@ describe("refreshed OAuth and IDE fallback catalog resolution", () => {
     expect(models.find(row => row.id === "cbai/kimi-k3")).toMatchObject({ context_length: 1000000, max_completion_tokens: 32000 });
     expect(models.find(row => row.id === "cbai/deepseek-v4.1-flash")).toMatchObject({ context_length: 300000, max_completion_tokens: 128000 });
     expect(models.find(row => row.id === "cbai/gpt-6-astra")).toMatchObject({ context_length: 400000, max_completion_tokens: 128000 });
+    expect(models.find(row => row.id === "cbcn/glm-5.3")).toMatchObject({ max_completion_tokens: 64000, capabilities: { vision: true } });
+    expect(models.find(row => row.id === "cbcn/glm-5.2")).toMatchObject({ max_completion_tokens: 64000, capabilities: { vision: false } });
+    expect(models.find(row => row.id === "cbai/glm-5.2")).toMatchObject({ max_completion_tokens: 48000, capabilities: { vision: true } });
   });
 
   it("does not import a vendor's vision claim into LLM7's text-only DeepSeek route", async () => {

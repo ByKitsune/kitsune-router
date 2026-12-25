@@ -114,7 +114,8 @@ describe("owned launcher server shutdown", () => {
 
   it("honors the server drain deadline and ignores invalid values", () => {
     expect(shutdownGraceMs({ KITSUNE_ROUTER_SHUTDOWN_DEADLINE_MS: "30000" })).toBe(31000);
-    for (const value of ["", "0", "-1", "garbage"]) {
+    expect(shutdownGraceMs({ KITSUNE_ROUTER_SHUTDOWN_DEADLINE_MS: "2147483647" })).toBe(2147483647);
+    for (const value of ["", "0", "-1", "garbage", "2147483648", "1e5", "0x5", "2.5"]) {
       expect(shutdownGraceMs({ KITSUNE_ROUTER_SHUTDOWN_DEADLINE_MS: value })).toBe(16000);
     }
   });

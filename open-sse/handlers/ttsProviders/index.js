@@ -11,6 +11,7 @@ import selfhostedTts from "./selfhostedTts.js";
 import ollamaLocal from "./ollamaLocal.js";
 import { FORMAT_HANDLERS } from "./genericFormats.js";
 import { getTtsTransport, parseModelVoice } from "./_base.js";
+import { invalidSpeech } from "./parameters.js";
 import { getProviderModels } from "../../config/providerModels.js";
 import { PROVIDER_MEDIA } from "../../providers/index.js";
 
@@ -29,7 +30,7 @@ const SPECIAL_ADAPTERS = {
 };
 
 export function getTtsAdapter(provider) {
-  return SPECIAL_ADAPTERS[provider] || null;
+  return Object.hasOwn(SPECIAL_ADAPTERS, provider) ? SPECIAL_ADAPTERS[provider] : null;
 }
 
 // Generic config-driven dispatcher (uses ttsConfig.format)
@@ -41,11 +42,30 @@ export async function synthesizeViaConfig(provider, text, model, credentials, op
   const apiKey = credentials?.apiKey;
   if (cfg.authType !== "none" && !apiKey) throw new Error(`${provider} API key required`);
   const registeredModels = (getProviderModels(provider) || []).filter(m => (m.kind || m.type) === "tts");
-  const ttsModels = registeredModels.length > 0 ? registeredModels : cfg.models || [];
+  const ttsModels = cfg.models ? registeredModels.concat(cfg.models) : registeredModels;
   const defaultModel = ttsModels[0]?.id || "";
   const defaultVoice = typeof options.voice === "string" ? options.voice.trim() : "";
+  // Deepgram's voice IS its model query parameter. The voices API can return
+  // many more selectors than the examples in the static registry.
+  if (cfg.format === "deepgram") {
+    if (!/^aura-[a-z0-9-]+$/i.test(model) || (defaultVoice && defaultVoice !== model)) {
+      return invalidSpeech("Select an Aura voice as the Deepgram model", "model");
+    }
+    return handler({ baseUrl: cfg.baseUrl, apiKey, text, modelId: model, ...getTtsTransport(credentials, options), responseFormat: options.responseFormat });
+  }
   const { modelId, voiceId } = parseModelVoice(model, defaultModel, defaultVoice, ttsModels);
-  return handler({ baseUrl: cfg.baseUrl, apiKey, text, modelId, voiceId, ...getTtsTransport(credentials, options) });
+  if (options.audio) options.audio.model = modelId;
+  if (cfg.format === "fish-audio") {
+    // https://docs.fish.audio/api-reference/endpoint/openapi-v1/text-to-speech
+    // Fish may bill an unrecognized model header at its paid default.
+    if (!ttsModels.some(entry => entry.id === modelId) || (defaultVoice && !model.includes("/") && model !== modelId)) {
+      return invalidSpeech("Choose a registered Fish Audio model", "model");
+    }
+    if ((voiceId && !/^[A-Za-z0-9_-]{1,128}$/.test(voiceId)) || model.endsWith("/")) {
+      return invalidSpeech("Invalid Fish Audio reference ID", "voice");
+    }
+  }
+  return handler({ baseUrl: cfg.baseUrl, apiKey, text, modelId, voiceId, ...getTtsTransport(credentials, options), responseFormat: options.responseFormat });
 }
 
 // Voice fetchers (used by /api/media-providers/tts/voices route)

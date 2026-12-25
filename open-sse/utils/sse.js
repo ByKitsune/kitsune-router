@@ -1,9 +1,11 @@
 export const SSE_LIMITS = Object.freeze({ eventChars: 64 * 1024 * 1024, outputItems: 65536 });
 export const SSE_COMPLETION_GRACE_MS = 3000;
 
-export function createSSEParser({ mode = "sse", maxEventChars = SSE_LIMITS.eventChars } = {}) {
+export function createSSEParser({ mode = "sse", maxEventChars = SSE_LIMITS.eventChars, allowIndentedData = false, responses = false, emptyEvents } = {}) {
   if (mode !== "sse" && mode !== "ndjson") throw new TypeError("Unsupported stream framing");
-  const decoder = new TextDecoder();
+  // Replacement decoding can silently change tool arguments or make a
+  // malformed denial look like trustworthy provider JSON.
+  const decoder = new TextDecoder("utf-8", { fatal: true });
   const lineEnding = /[\r\n]/g;
   let lineParts = [];
   let lineBlocks = [];
@@ -13,11 +15,12 @@ export function createSSEParser({ mode = "sse", maxEventChars = SSE_LIMITS.event
   let dataParts = null;
   let dataBlocks = null;
   let eventName = null;
+  let trailingName;
   let skipLF = false;
   let ended = false;
   let scannedChars = 0;
 
-  const resetEvent = () => { firstData = null; dataParts = null; dataBlocks = null; eventName = null; eventLength = 0; };
+  const resetEvent = () => { firstData = null; dataParts = null; dataBlocks = null; eventName = null; trailingName = undefined; eventLength = 0; };
   const dispatch = () => {
     let event = null;
     if (firstData !== null) {
@@ -26,7 +29,13 @@ export function createSSEParser({ mode = "sse", maxEventChars = SSE_LIMITS.event
         if (dataParts.length) dataBlocks.push(dataParts.join("\n"));
         data = dataBlocks.join("\n");
       } else if (dataParts) data = dataParts.join("\n");
-      event = { event: eventName, data };
+      // A relay can concatenate two sentinels without the SSE delimiter.
+      // Never split a JSON value merely because its text contains "data:".
+      if (data.length >= 17 && data.trimStart().startsWith("[DONE]") && /^\s*\[DONE\](?:\s*data:\s*\[DONE\])+\s*$/.test(data)) data = "[DONE]";
+      event = { event: trailingName === undefined ? eventName : trailingName, data };
+    } else if (eventName && emptyEvents?.has(eventName)) {
+      // Only adapters with an explicit data-less control event opt in.
+      event = { event: eventName, data: "" };
     }
     resetEvent();
     return event;
@@ -45,12 +54,28 @@ export function createSSEParser({ mode = "sse", maxEventChars = SSE_LIMITS.event
   };
   const line = (value) => {
     if (mode === "ndjson") return value.trim() ? { event: null, data: value } : null;
+    if (allowIndentedData && (value[0] === " " || value[0] === "\t")) {
+      const trimmed = value.trimStart();
+      if (!trimmed || trimmed.startsWith("data:")) value = trimmed;
+    }
     if (value === "") return dispatch();
     if (value[0] === ":") return null;
     const colon = value.indexOf(":");
     const field = colon < 0 ? value : value.slice(0, colon);
     let content = colon < 0 ? "" : value.slice(colon + 1);
     if (content[0] === " ") content = content.slice(1);
+    // Some Responses relays omit blank lines between complete JSON records.
+    // Split only at real field boundaries, never at a transport chunk split
+    // inside a JSON string or between two lines of a pretty-printed object.
+    let previous = null;
+    if (responses && field === "data" && firstData !== null && !dataParts &&
+        firstData.trimEnd().endsWith("}") && /^(?:\{|\[DONE\])/.test(content.trimStart())) {
+      const nextName = trailingName;
+      trailingName = undefined;
+      previous = dispatch();
+      eventName = nextName || null;
+      eventLength = value.length + 1 + (eventName?.length || 0);
+    }
     if (field === "data") {
       // A single data line can dispatch directly. Allocate the multiline
       // accumulator only when a second field arrives, including empty fields.
@@ -62,8 +87,13 @@ export function createSSEParser({ mode = "sse", maxEventChars = SSE_LIMITS.event
           dataParts = [];
         }
       }
-    } else if (field === "event") eventName = content || null;
-    return null;
+    } else if (field === "event") {
+      // A field after data is valid SSE. Assign it to the next record only
+      // if another complete JSON record actually follows without a separator.
+      if (responses && firstData !== null) trailingName = content || null;
+      else eventName = content || null;
+    }
+    return previous;
   };
   function* scan(text) {
     if (text.length === 1) {
@@ -150,9 +180,22 @@ export function createSSEParser({ mode = "sse", maxEventChars = SSE_LIMITS.event
   };
 }
 
-export function parseSSEEvent(event) {
+export function parseSSEEvent(event, options) {
   if (event.data.trim() === "[DONE]") return { done: true };
   const value = JSON.parse(event.data);
+  if (options?.allowGoogleBatch) {
+    const batch = Array.isArray(value) ? value : value?.data;
+    if (Array.isArray(batch)) {
+      if (batch.length > SSE_LIMITS.outputItems) throw new RangeError("Upstream Google stream batch exceeds limit");
+      for (const entry of batch) validateStreamEvent(entry);
+      if (batch === value) return value;
+    }
+  }
+  validateStreamEvent(value);
+  return value;
+}
+
+function validateStreamEvent(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new TypeError("Invalid upstream stream event");
   for (const field of ["output_index", "content_index", "summary_index", "index"]) {
     if (value[field] !== undefined && !isValidStreamIndex(value[field])) throw new RangeError("Invalid upstream stream index");
@@ -170,11 +213,10 @@ export function parseSSEEvent(event) {
           (Array.isArray(item?.summary) && item.summary.length > SSE_LIMITS.outputItems)) throw new RangeError("Upstream Responses content exceeds limit");
     }
   }
-  return value;
 }
 
 export function streamEventPayload(event, value) {
-  return event.event === "error" && !value.error && value.type !== "error"
+  return event.event === "error" && !value.type && !value.error && !Array.isArray(value) && !Array.isArray(value?.data)
     ? { ...value, type: "error" } : value;
 }
 
@@ -182,8 +224,8 @@ export function isValidStreamIndex(index) {
   return Number.isSafeInteger(index) && index >= 0 && index < SSE_LIMITS.outputItems;
 }
 
-export async function consumeSSEStream(stream, onEvent, { mode = "sse", signal, deadline, idleTimeoutMs, onActivity } = {}) {
-  const parser = createSSEParser({ mode });
+export async function consumeSSEStream(stream, onEvent, { mode = "sse", signal, deadline, idleTimeoutMs, onActivity, allowIndentedData, responses } = {}) {
+  const parser = createSSEParser({ mode, allowIndentedData, responses });
   const reader = stream.getReader();
   let eof = false;
   let cancelled = false;
@@ -198,35 +240,40 @@ export async function consumeSSEStream(stream, onEvent, { mode = "sse", signal, 
   signal?.addEventListener("abort", onAbort, { once: true });
   try {
     if (signal?.aborted) throw signal.reason || new Error("aborted");
+    let idleDeadline = idleTimeoutMs > 0 ? Date.now() + idleTimeoutMs : Infinity;
     for (;;) {
-      const timers = [];
-      const until = deadline?.();
+      const until = deadline?.() ?? Infinity;
+      const expires = Math.min(until, idleDeadline);
       let result;
-      try {
-        const waits = [reader.read()];
-        if (until != null) {
-          waits.push(new Promise(resolve => { timers.push(setTimeout(() => resolve({ expired: true }), Math.max(0, until - Date.now()))); }));
-        }
-        if (idleTimeoutMs > 0) {
-          // Idle stall bound for the SSE-to-JSON path: a silently hung
-          // upstream must fail the conversion (and fall back) instead of
-          // holding the request open forever (decolua/9router#6039).
-          waits.push(new Promise(resolve => { timers.push(setTimeout(() => resolve({ stalled: true }), idleTimeoutMs)); }));
-        }
-        result = waits.length === 1 ? await waits[0] : await Promise.race(waits);
-      } finally { for (const timer of timers) clearTimeout(timer); }
+      if (expires === Infinity) result = await reader.read();
+      else {
+        const remaining = expires - Date.now();
+        let timer;
+        try {
+          if (remaining > 0) result = await Promise.race([
+            reader.read(), new Promise(resolve => { timer = setTimeout(resolve, remaining); }),
+          ]);
+        } finally { clearTimeout(timer); }
+      }
       if (signal?.aborted) throw signal.reason || new Error("aborted");
-      if (result.stalled) {
+      if (!result) {
+        if (until <= idleDeadline) break;
         const stallError = new Error(`Upstream stream stalled (no data for ${idleTimeoutMs}ms)`);
         stallError.code = "stream_stall_timeout";
         throw stallError;
       }
-      if (result.expired) break;
       if (result.done) {
         eof = true;
         for (const event of parser.end()) if (onEvent(event) === false) break;
         break;
       }
+      if (result.value.byteLength === 0 || result.value === "") {
+        // Do not let empty transport reads reset the idle budget or starve
+        // the abort/deadline tasks of a synchronously producing stream.
+        await new Promise(resolve => setImmediate(resolve));
+        continue;
+      }
+      if (idleTimeoutMs > 0) idleDeadline = Date.now() + idleTimeoutMs;
       onActivity?.();
       let stop = false;
       for (const event of parser.feed(result.value)) {

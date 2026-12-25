@@ -105,6 +105,31 @@ for (const [osTheme, appTheme] of [["dark", "light"], ["light", "dark"]]) {
   });
 }
 
+test("routing map draws every route even if node measurements never arrive", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 840 });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.addInitScript(() => {
+    window.ResizeObserver = class extends window.ResizeObserver {
+      observe(target, options) {
+        if (!target.classList.contains("react-flow__node")) super.observe(target, options);
+      }
+    };
+  });
+  const map = await openRoutingMap(page);
+  const complete = () => map.evaluate(element => {
+    const nodes = [...element.querySelectorAll(".topology-provider")];
+    const edges = [...element.querySelectorAll(".topology-connection-base")];
+    return nodes.length > 0 && edges.length === nodes.length &&
+      nodes.every(node => getComputedStyle(node).visibility === "visible" && node.offsetHeight > 0) &&
+      edges.every(edge => Number.isFinite(edge.getTotalLength()) && edge.getTotalLength() > 0);
+  });
+  await expect.poll(complete).toBe(true);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(map).toHaveAttribute("data-layout", "fan");
+  await map.getByRole("button", { name: "Fit View", exact: true }).click();
+  await expect.poll(complete).toBe(true);
+});
+
 test("routing map keeps a confirmed active provider visible past one minute", async ({ page }) => {
   await page.clock.install();
   const map = await openRoutingMap(page);

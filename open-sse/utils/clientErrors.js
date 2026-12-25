@@ -23,10 +23,12 @@
 // routing identities. Callers retain the original detail in operator logs.
 import { HTTP_STATUS } from "../config/runtimeConfig.js";
 import { PROVIDER_IDENTITIES } from "../providers/identity.js";
-import { ERROR_TYPES, DEFAULT_ERROR_MESSAGES } from "../config/errorConfig.js";
+import { ERROR_TYPES, DEFAULT_ERROR_MESSAGES, IMAGE_PREFETCH_FAILURE } from "../config/errorConfig.js";
+import { redactCredentialSecrets } from "./credentialRedaction.js";
 
 const SAFE_REQUEST_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 const SAFE_DIAGNOSTIC = /^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$/;
+const IMAGE_PARAM = /^(?:(?:messages|input)\.\d+\.(?:content|output)\.\d+|(?:request\.)?contents\.\d+\.parts\.\d+)(?:\.(?:content|output|functionResponse\.(?:parts|response(?:\.(?:parts|content|result|output))?))\.\d+)*\.(?:image_url|source\.url|(?:fileData|file_data)\.(?:fileUri|file_uri))$/;
 
 export function publicRequestId(value) {
   return typeof value === "string" && SAFE_REQUEST_ID.test(value) && redactClientDiagnostic(value) === value ? value : crypto.randomUUID();
@@ -36,7 +38,7 @@ export function publicRequestId(value) {
 // headers or nested provider payloads to manufacture a client message.
 export function redactClientDiagnostic(value) {
   if (typeof value !== "string") return "";
-  return value.slice(0, 8192)
+  return redactCredentialSecrets(value.slice(0, 8192))
     // Keep line structure until Python trace suffixes are removed. Complete
     // location/frame lines also cover SyntaxError (no function name); filename
     // quotes are delimiter-aware, so an apostrophe is valid inside double quotes.
@@ -49,7 +51,6 @@ export function redactClientDiagnostic(value) {
     .replace(/\b(?:debug|stack(?:trace)?|traceback|request[_ -]?headers|response[_ -]?body|raw[_ -]?body)\s*[:=][\s\S]*$/i, "")
     .replace(/\bBearer\s+[^\s,;]+/gi, "Bearer [REDACTED]")
     .replace(/(["']?\b(?:api[\s_-]*key|access[\s_-]*token|refresh[\s_-]*token|client[\s_-]*secret|authorization|password|credentials?|secret|token|(?:account|connection|project|tenant|organization|org)[\s_-]*id)["']?(?:\s+(?:provided|supplied|used|received))?\s*(?:[:=]|\bis\b)\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, "$1[REDACTED]")
-    .replace(/\b(?:sk-(?:ant-)?[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]+|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b/g, "[REDACTED]")
     .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, "[REDACTED]")
     .replace(/https?:\/\/[^\s<>"']+/gi, "[REDACTED URL]")
     .replace(/\b[A-Z]:\\[^\s<>"';,]+/gi, "[REDACTED PATH]")
@@ -132,7 +133,7 @@ export function leaksInternalDetail(text, providerIds = []) {
 export function safeClientMessage(upstreamMessage, options = {}) {
   const fallback = options.fallback || CLIENT_MESSAGES.upstream_failed;
   const message = redactClientDiagnostic(upstreamMessage).replace(/^\[\d{3}\]:\s*/, "");
-  if (!message || /^[{<]|^\[\s*[{"]/.test(message)) return fallback;
+  if (!message || /^(?:upstream error:\s*)?(?:[{<]|\[\s*[[{"])/i.test(message)) return fallback;
   if (!leaksInternalDetail(message, options.providerIds)) return message;
 
   // A provider name must not turn a useful parameter/quota constraint into an
@@ -159,6 +160,13 @@ export function sanitizeClientError(value, options = {}) {
       ? String(source[field]) : typeof source[field] === "string" ? source[field].trim() : "";
     return SAFE_DIAGNOSTIC.test(text) && redactClientDiagnostic(text) === text && !leaksInternalDetail(text, options.providerIds) ? text : "";
   };
+  // A remote fetch error can include the URL, proxy and resolved address. A
+  // matching upstream code must never allow that text through this boundary.
+  if (status === 400 && source.code === IMAGE_PREFETCH_FAILURE.code) {
+    const param = source.param;
+    return { ...IMAGE_PREFETCH_FAILURE, type: defaults.type, request_id: publicRequestId(options.requestId || source.request_id),
+      ...(typeof param === "string" && param.length <= 160 && IMAGE_PARAM.test(param) && { param }) };
+  }
   const error = {
     message: safeClientMessage(source.message, {
       ...options, fallback: options.fallback || DEFAULT_ERROR_MESSAGES[status] || CLIENT_MESSAGES.upstream_failed,
@@ -170,7 +178,8 @@ export function sanitizeClientError(value, options = {}) {
   // This is a public request header, also used for compatible routes. Its
   // literal name identifies the client input, independently of upstream routing.
   if (source.param === "anthropic-version" || (typeof source.param === "string"
-      && /^[A-Za-z_][A-Za-z0-9_.\[\]-]{0,127}$/.test(source.param) && !leaksInternalDetail(source.param, options.providerIds))) {
+      && /^[A-Za-z_][A-Za-z0-9_.\[\]-]{0,127}$/.test(source.param) && redactClientDiagnostic(source.param) === source.param
+      && !leaksInternalDetail(source.param, options.providerIds))) {
     error.param = source.param;
   }
   return error;

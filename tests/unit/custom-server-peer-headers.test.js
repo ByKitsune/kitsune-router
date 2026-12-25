@@ -12,6 +12,7 @@ const require = createRequire(import.meta.url);
 let server;
 let baseUrl;
 let seenHeaders;
+let seenUrl;
 let directory;
 let requestDetails;
 let checkLock;
@@ -38,6 +39,7 @@ beforeAll(async () => {
   ({ isLocalRequest } = await import("@/dashboardGuard.js"));
   server = http.createServer((req, res) => {
     seenHeaders = req.headers;
+    seenUrl = req.url;
     res.end("ok");
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -98,6 +100,20 @@ describe("custom-server peer header sanitizing", () => {
     // (a tunnel client could otherwise rotate its bucket at will).
     expect(headers["x-kitsune-router-real-ip"]).toBe("10.0.0.1");
     expect(headers["x-forwarded-for"]).toBeUndefined();
+  });
+
+  it.each(["x-forwarded-for", "x-real-ip", "x-forwarded-host", "x-forwarded-proto", "forwarded"])(
+    "does not grant local-only access through an empty %s marker", async name => {
+      const headers = await get({ [name]: "" });
+      expect(headers["x-kitsune-router-via-proxy"]).toBe("1");
+      expect(isLocalRequest(new Request(baseUrl, { headers }))).toBe(false);
+    });
+
+  it("decodes static chunk groups without introducing path separators or rewriting the query", async () => {
+    await fetch(`${baseUrl}/_next/static/%28d%29/%5Bid%5d/%7Bx%7D/name%2Fpart%2Ejs?q=%5B%2F`);
+    expect(seenUrl).toBe("/_next/static/(d)/[id]/{x}/name%2Fpart%2Ejs?q=%5B%2F");
+    await fetch(`${baseUrl}/v1/models/a%2Fb%5B1%5D?x=/_next/static/`);
+    expect(seenUrl).toBe("/v1/models/a%2Fb%5B1%5D?x=/_next/static/");
   });
 
   it("does not trust a lone X-Real-IP or grant a proxy request local privileges", async () => {

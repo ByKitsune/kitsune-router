@@ -55,6 +55,16 @@ describe("Kiro model catalog resource lifecycle", () => {
     expect(refreshKiroToken).not.toHaveBeenCalled();
   });
 
+  it("identifies an external IdP credential without losing its bound profile or region", async () => {
+    const profileArn = "arn:aws:codewhisperer:eu-west-1:123456789012:profile/external";
+    const credentials = { accessToken: "external-proof", providerSpecificData: { authMethod: "external_idp", profileArn } };
+    await resolveKiroModels(credentials);
+    const [url, options] = proxyAwareFetch.mock.calls[0];
+    expect(new URL(url).hostname).toBe("q.eu-west-1.amazonaws.com");
+    expect(new URL(url).searchParams.get("profileArn")).toBe(profileArn);
+    expect(options.headers).toMatchObject({ Authorization: "Bearer external-proof", TokenType: "EXTERNAL_IDP" });
+  });
+
   it("rejects malformed API-key regions before sending the catalogue lookup", async () => {
     const credentials = {
       accessToken: "synthetic-api-key",

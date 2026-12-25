@@ -6,62 +6,79 @@ import { getProviderAlias } from "@/shared/constants/providers";
 import { createDisabledModelMatcher, disabledModelIdsByProvider } from "@/shared/utils/disabledModels.js";
 import { canonicalizeProviderId } from "open-sse/providers/identity.js";
 import { getReviewedModelMetadata } from "open-sse/providers/metadata/reviewed.js";
+import { withDeclaredCapabilities } from "open-sse/providers/capabilities.js";
 import { activeProviderConnections, addEnabledModels } from "../../v1/models/providerScope.js";
+import { admitsNativeAction, COUNT_TOKENS, GEMINI_JSON_METHODS } from "./nativeActions.js";
 
 const GENERATION_METHODS = Object.freeze(["generateContent", "streamGenerateContent"]);
+const NATIVE_GENERATION_METHODS = Object.freeze([...GENERATION_METHODS, COUNT_TOKENS]);
 
-function addModel(catalog, name, provider, row) {
+function addModel(catalog, provider, row, custom, supportedGenerationMethods) {
+  const name = `models/${provider}/${row.id}`;
   if (Object.hasOwn(catalog, name)) return;
   const displayName = row.name || row.id;
   const reviewed = getReviewedModelMetadata(provider, row.id)?.capabilities || {};
-  const maxInput = Object.hasOwn(reviewed, "maxInput") ? reviewed.maxInput : row.maxInput ?? row.maxInputTokens;
-  const maxOutput = Object.hasOwn(reviewed, "maxOutput") ? reviewed.maxOutput : row.maxOutput ?? row.maxOutputTokens;
+  const { maxInput, maxOutput } = withDeclaredCapabilities({
+    maxInput: Object.hasOwn(reviewed, "maxInput") ? reviewed.maxInput : row.maxInput ?? row.maxInputTokens,
+    maxOutput: Object.hasOwn(reviewed, "maxOutput") ? reviewed.maxOutput : row.maxOutput ?? row.maxOutputTokens,
+  }, custom?.caps, provider, row.id);
   catalog[name] = {
     name,
     displayName,
     description: typeof row.description === "string" && row.description ? row.description : `${provider === "gemini" ? "Gemini" : provider} model: ${displayName}`,
-    supportedGenerationMethods: GENERATION_METHODS,
+    supportedGenerationMethods,
     ...(Number.isSafeInteger(maxInput) && maxInput > 0 ? { inputTokenLimit: maxInput } : {}),
     ...(Number.isSafeInteger(maxOutput) && maxOutput > 0 ? { outputTokenLimit: maxOutput } : {}),
   };
+  if (provider === "gemini") {
+    const native = `models/${row.id}`;
+    if (!Object.hasOwn(catalog, native)) catalog[native] = { ...catalog[name], name: native };
+  }
 }
 
-// Google discovery describes registered generation selectors, not additional
-// account probes. Keep its native names and independent input/output limits.
+const hidden = row => row?.caps?.unlisted === true || row?.unlisted === true;
+
+// Discovery is passive. A compatible chat route is not proof of a native
+// tokenizer or embedding account, even if a sibling account can use one.
 async function loadCatalog(now) {
   const active = activeProviderConnections(await getProviderConnections());
   const disabled = await getDisabledModels();
-  const unlisted = new Set();
+  const declarations = new Map();
   for (const row of await getCustomModels()) {
-    if (row?.caps?.unlisted === true || row?.unlisted === true) {
-      unlisted.add(`${canonicalizeProviderId(row.providerAlias)}/${getModelKind(row, "llm")}/${row.id}`);
-    }
+    if (!row?.id) continue;
+    const key = `${canonicalizeProviderId(row.providerAlias)}/${getModelKind(row, "llm")}/${row.id}`;
+    if (!hidden(declarations.get(key))) declarations.set(key, row);
   }
   const catalog = Object.create(null);
-  for (const [providerId, connection] of active) {
+  for (const [providerId, group] of active) {
     const models = getModelsByProviderId(providerId);
     if (!models.length) continue;
     const provider = PROVIDER_ID_TO_ALIAS[providerId] || providerId;
-    const outputAlias = connection?.providerSpecificData?.prefix || getProviderAlias(providerId);
+    const outputAlias = group?.primary.providerSpecificData?.prefix || getProviderAlias(providerId);
     const isDisabled = createDisabledModelMatcher(providerId, disabledModelIdsByProvider(disabled, providerId, provider, outputAlias));
     if (isDisabled("*")) continue;
-    const selected = connection?.providerSpecificData?.enabledModels;
     let allowed;
-    if (Array.isArray(selected) && selected.length) {
+    if (group && !group.unrestricted) {
       allowed = new Set();
       const registered = new Set();
       for (const row of models) registered.add(row.id);
-      addEnabledModels(allowed, selected, registered, { providerId, staticAlias: provider, outputAlias });
+      addEnabledModels(allowed, group.selections, id => registered.has(id), { providerId, outputAlias });
     }
     for (const row of models) {
       const kind = getModelKind(row, "llm");
-      // Public generateContent cannot run embedding, transcription or media
-      // adapter selectors. Google-native image and speech use this protocol.
-      if (kind !== "llm" && !(provider === "gemini" && (kind === "image" || kind === "tts"))) continue;
+      if (kind !== "llm" && !(provider === "gemini" && (kind === "image" || kind === "tts" || kind === "embedding"))) continue;
       if ((allowed && !allowed.has(row.id)) || isDisabled(row.id) || !isAdvertisedModel(provider, row, now, kind)) continue;
-      if (unlisted.size && (unlisted.has(`${providerId}/${kind}/${row.id}`) || unlisted.has(`${outputAlias}/${kind}/${row.id}`))) continue;
-      addModel(catalog, `models/${provider}/${row.id}`, provider, row);
-      if (provider === "gemini") addModel(catalog, `models/${row.id}`, provider, row);
+      const custom = declarations.size && declarations.get(`${providerId}/${kind}/${row.id}`);
+      const labeled = declarations.size && outputAlias !== providerId && declarations.get(`${outputAlias}/${kind}/${row.id}`);
+      if (hidden(custom) || hidden(labeled)) continue;
+      let methods = GENERATION_METHODS;
+      if (provider === "gemini") {
+        const admits = account => admitsNativeAction(account, row.id, kind, disabled);
+        const native = group?.unrestricted?.some(admits) || group?.selections?.some(admits);
+        if (kind === "embedding" && !native) continue;
+        if (native) methods = kind === "embedding" ? GEMINI_JSON_METHODS : NATIVE_GENERATION_METHODS;
+      }
+      addModel(catalog, provider, row, custom || labeled, methods);
     }
   }
   return catalog;

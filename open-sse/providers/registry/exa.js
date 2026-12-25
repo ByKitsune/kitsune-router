@@ -1,3 +1,4 @@
+import { WEB_FETCH_FORMATS } from "../../config/webFetchFormats.js";
 export default {
   id: "exa",
   alias: "exa",
@@ -41,10 +42,7 @@ export default {
     authHeader: "x-api-key",
     costPerQuery: 0.001,
     freeMonthlyQuota: 1000,
-    formats: [
-      "text",
-      "markdown"
-    ],
+    formats: [...WEB_FETCH_FORMATS.exa],
     maxCharacters: 100000,
     timeoutMs: 15000
   }

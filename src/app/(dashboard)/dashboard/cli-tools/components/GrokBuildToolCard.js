@@ -1,11 +1,13 @@
 "use client";
 
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState } from "react";
 import { Card, Button, ModelSelectModal, ManualConfigModal } from "@/shared/components";
 import { useModelCaps } from "@/shared/hooks/useModelCaps";
 import Image from "next/image";
 import BaseUrlSelect from "./BaseUrlSelect";
-import { rememberEndpoint } from "./cliEndpointPresets";
+import { useLocalClientSettings } from "./useLocalClientSettings.js";
+import { isLiteralKey } from "@/lib/cliTools/keySyntax.js";
+import { PROVIDER_NODE_URL_ERROR } from "open-sse/utils/providerNodeUrl.js";
 import ApiKeySelect from "./ApiKeySelect";
 import { matchKnownEndpoint } from "./cliEndpointMatch";
 
@@ -64,6 +66,7 @@ export default function GrokBuildToolCard({
   tool,
   isExpanded,
   onToggle,
+  baseUrl,
   hasActiveProviders,
   apiKeys,
   activeProviders,
@@ -75,150 +78,54 @@ export default function GrokBuildToolCard({
   tailscaleUrl,
 }) {
   const { getCaps } = useModelCaps();
-  const getContextWindow = (model) => getCaps(model)?.contextWindow || null;
-  const initialModel = initialStatus?.settings?.model?.model || "";
-  const initialSubagents = Object.fromEntries(
-    SUBAGENT_TYPES
-      .map((type) => [type.id, initialStatus?.settings?.subagentModels?.[type.id]?.model])
-      .filter(([, model]) => Boolean(model)),
-  );
-  const [grokStatus, setGrokStatus] = useState(initialStatus || null);
-  const [checking, setChecking] = useState(false);
-  const [applying, setApplying] = useState(false);
-  const [restoring, setRestoring] = useState(false);
-  const [message, setMessage] = useState(null);
-  const [selectedApiKey, setSelectedApiKey] = useState(apiKeys?.[0]?.key || "");
-  const [selectedModel, setSelectedModel] = useState(initialModel);
-  const [subagentModels, setSubagentModels] = useState(initialSubagents);
-  const [modelTarget, setModelTarget] = useState(null); // "main" or subagent type
-  const [modelAliases, setModelAliases] = useState({});
+  const {
+    status: grokStatus, checking, checkStatus, modelAliases, currentBaseUrl, effectiveBaseUrl,
+    changeEndpoint, selectedApiKey, selectApiKey, applying, restoring, message, applySettings, resetSettings,
+  } = useLocalClientSettings({
+    endpoint: ENDPOINT, isExpanded, initialStatus, baseUrl, tunnelPublicUrl, tailscaleUrl,
+    getCurrentUrl: status => status?.settings?.model?.base_url,
+  });
+  const [modelDraft, setSelectedModel] = useState(null);
+  const [subagentDrafts, setSubagentModels] = useState({});
+  const [modelTarget, setModelTarget] = useState(null);
   const [showManualConfigModal, setShowManualConfigModal] = useState(false);
-  const [customBaseUrl, setCustomBaseUrl] = useState("");
-  const hasFetchedStatus = useRef(Boolean(initialStatus));
-
   const configuredModel = grokStatus?.settings?.model;
-  const currentBaseUrl = configuredModel?.base_url || "";
+  const configuredSubagents = grokStatus?.settings?.subagentModels;
+  const selectedModel = modelDraft ?? configuredModel?.model ?? "";
+  const subagentModels = {};
+  for (const { id } of SUBAGENT_TYPES) subagentModels[id] = subagentDrafts[id] ?? configuredSubagents?.[id]?.model ?? "";
   const configStatus = !grokStatus?.installed
     ? null
-    : !configuredModel?.base_url
+    : !configuredModel?.base_url || grokStatus.hasSavedCredential === false
       ? "not_configured"
       : matchKnownEndpoint(configuredModel.base_url, { tunnelPublicUrl, tailscaleUrl })
         ? "configured"
         : "other";
 
-  const hydrateForm = useCallback((status) => {
-    const mainModel = status?.settings?.model?.model || "";
-    const configuredSubagents = Object.fromEntries(
-      SUBAGENT_TYPES
-        .map((type) => [type.id, status?.settings?.subagentModels?.[type.id]?.model])
-        .filter(([, model]) => Boolean(model)),
-    );
-    setSelectedModel(mainModel);
-    setSubagentModels(configuredSubagents);
-  }, []);
-
-  const fetchModelAliases = useCallback(async () => {
-    try {
-      const res = await fetch("/api/models/alias");
-      const data = await res.json();
-      if (res.ok) setModelAliases(data.aliases || {});
-    } catch (error) {
-      console.log("Error fetching model aliases:", error);
-    }
-  }, []);
-
-  const checkStatus = useCallback(async ({ hydrate = false } = {}) => {
-    setChecking(true);
-    try {
-      const res = await fetch(ENDPOINT);
-      const status = await res.json();
-      setGrokStatus(status);
-      hasFetchedStatus.current = true;
-      if (hydrate) hydrateForm(status);
-    } catch (error) {
-      setGrokStatus({ installed: false, error: error.message });
-    } finally {
-      setChecking(false);
-    }
-  }, [hydrateForm]);
-
-  useEffect(() => {
-    if (!isExpanded) return;
-    let cancelled = false;
-    const synchronize = async () => {
-      if (!hasFetchedStatus.current) await checkStatus({ hydrate: true });
-      if (!cancelled) await fetchModelAliases();
-    };
-    synchronize();
-    return () => { cancelled = true; };
-  }, [isExpanded, checkStatus, fetchModelAliases]);
-
-  const getEffectiveBaseUrl = () => {
-    const url = customBaseUrl || (typeof window !== "undefined"
-      ? window.location.origin.replace("://localhost", "://127.0.0.1")
-      : "http://127.0.0.1:20128");
-    return url.endsWith("/v1") ? url : `${url}/v1`;
+  const clearDrafts = () => {
+    setSelectedModel(null);
+    setSubagentModels({});
   };
 
   const handleApply = async () => {
-    setApplying(true);
-    setMessage(null);
-    try {
-      const keyToUse = selectedApiKey?.trim()
-        || (apiKeys?.length > 0 ? apiKeys[0].key : null)
-        || (!cloudEnabled ? "sk_kitsunerouter" : null);
-      const mappedSubagents = {};
-      for (const type of SUBAGENT_TYPES) {
-        const model = subagentModels[type.id]?.trim();
-        if (model) mappedSubagents[type.id] = { model, contextWindow: getContextWindow(model) };
-      }
-
-      const res = await fetch(ENDPOINT, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          baseUrl: getEffectiveBaseUrl(),
-          apiKey: keyToUse,
-          model: selectedModel,
-          contextWindow: getContextWindow(selectedModel),
-          subagentModels: mappedSubagents,
-        }),
-      });
-      const data = await res.json();
-      if (res.ok) {
-        // Remember the endpoint so it stays selectable next time
-        rememberEndpoint(getEffectiveBaseUrl(), { tunnelPublicUrl, tailscaleUrl });
-        setMessage({ type: "success", text: "Main and subagent models applied successfully!" });
-        checkStatus();
-      } else {
-        setMessage({ type: "error", text: data.error || "Failed to apply settings" });
-      }
-    } catch (error) {
-      setMessage({ type: "error", text: error.message });
-    } finally {
-      setApplying(false);
+    // Leave an unchanged model's custom context window under file ownership.
+    const mappedSubagents = {};
+    for (const { id } of SUBAGENT_TYPES) {
+      const model = subagentModels[id].trim();
+      if (model) mappedSubagents[id] = {
+        model, contextWindow: model === configuredSubagents?.[id]?.model ? undefined : getCaps(model)?.contextWindow,
+      };
     }
+    const saved = await applySettings({
+      model: selectedModel,
+      contextWindow: selectedModel.trim() === configuredModel?.model ? undefined : getCaps(selectedModel.trim())?.contextWindow,
+      subagentModels: mappedSubagents,
+    }, "Main and subagent models applied successfully!");
+    if (saved) clearDrafts();
   };
 
   const handleReset = async () => {
-    setRestoring(true);
-    setMessage(null);
-    try {
-      const res = await fetch(ENDPOINT, { method: "DELETE" });
-      const data = await res.json();
-      if (res.ok) {
-        setMessage({ type: "success", text: "Settings reset successfully!" });
-        setSelectedModel("");
-        setSubagentModels({});
-        checkStatus();
-      } else {
-        setMessage({ type: "error", text: data.error || "Failed to reset settings" });
-      }
-    } catch (error) {
-      setMessage({ type: "error", text: error.message });
-    } finally {
-      setRestoring(false);
-    }
+    if (await resetSettings("Settings reset successfully!")) clearDrafts();
   };
 
   const handleModelSelect = (model) => {
@@ -231,24 +138,35 @@ export default function GrokBuildToolCard({
   };
 
   const getManualConfigs = () => {
-    const keyToUse = selectedApiKey?.trim()
-      || (!cloudEnabled ? "sk_kitsunerouter" : "<API_KEY_FROM_DASHBOARD>");
-    const baseUrl = getEffectiveBaseUrl();
-    const mainModel = selectedModel || "provider/model-id";
+    if (!effectiveBaseUrl) return [];
+    const modelBlock = (slot, model, name, previous) => {
+      const context = (previous?.model === model && previous.context_window) || getCaps(model)?.contextWindow;
+      const lines = [
+        `[model.${slot}]`,
+        `model = ${JSON.stringify(model)}`,
+        `base_url = ${JSON.stringify(effectiveBaseUrl)}`,
+        `name = ${JSON.stringify(name)}`,
+        `description = "Routed via Kitsune Router gateway"`,
+        `api_backend = "chat_completions"`,
+        isLiteralKey(selectedApiKey) ? `api_key = ${JSON.stringify(selectedApiKey)}` : "# Set api_key to an active key for this gateway.",
+      ];
+      if (Number.isSafeInteger(context) && context > 0) lines.push(`context_window = ${context}`);
+      return lines.join("\n");
+    };
     const blocks = [
       `[models]\ndefault = "${MODEL_SLOT}"`,
-      `[model.${MODEL_SLOT}]\nmodel = "${mainModel}"\nbase_url = "${baseUrl}"\nname = "Kitsune Router"\ndescription = "Routed via Kitsune Router gateway"\napi_backend = "chat_completions"\napi_key = "${keyToUse}"\ncontext_window = ${getContextWindow(mainModel) || 200000}`,
+      modelBlock(MODEL_SLOT, selectedModel.trim() || "provider/model-id", "Kitsune Router", configuredModel),
     ];
     const mappings = [];
-    for (const type of SUBAGENT_TYPES) {
-      const model = subagentModels[type.id]?.trim();
+    for (const { id } of SUBAGENT_TYPES) {
+      const model = subagentModels[id].trim();
       if (!model) continue;
-      const slot = `${MODEL_SLOT}-${type.id}`;
-      mappings.push(`${type.id} = "${slot}"`);
-      blocks.push(`[model.${slot}]\nmodel = "${model}"\nbase_url = "${baseUrl}"\nname = "Kitsune Router ${type.id}"\ndescription = "Routed via Kitsune Router gateway"\napi_backend = "chat_completions"\napi_key = "${keyToUse}"\ncontext_window = ${getContextWindow(model) || 200000}`);
+      const slot = `${MODEL_SLOT}-${id}`;
+      mappings.push(`${id} = "${slot}"`);
+      blocks.push(modelBlock(slot, model, `Kitsune Router ${id}`, configuredSubagents?.[id]));
     }
     if (mappings.length) blocks.splice(1, 0, `[subagents.models]\n${mappings.join("\n")}`);
-    return [{ filename: "~/.grok/config.toml", content: `${blocks.join("\n\n")}\n` }];
+    return [{ filename: grokStatus?.configPath || "~/.grok/config.toml", content: `${blocks.join("\n\n")}\n` }];
   };
 
   return (
@@ -285,7 +203,14 @@ export default function GrokBuildToolCard({
         <div className="mt-4 pt-4 border-t border-border flex flex-col gap-4">
           {checking && <div className="flex items-center gap-2 text-text-muted"><span className="material-symbols-outlined animate-spin">progress_activity</span><span>Checking Grok Build...</span></div>}
 
-          {!checking && grokStatus && !grokStatus.installed && (
+          {grokStatus?.error && (
+            <div role="alert" className="flex items-center gap-2 text-sm text-red-600">
+              {grokStatus.error}
+              <Button variant="outline" size="sm" onClick={checkStatus}>Retry</Button>
+            </div>
+          )}
+
+          {grokStatus?.installed === false && !grokStatus.error && (
             <div className="flex flex-col gap-3 p-4 bg-yellow-500/10 border border-yellow-500/30 rounded-lg">
               <div className="flex items-start gap-3">
                 <span className="material-symbols-outlined text-yellow-500">warning</span>
@@ -314,7 +239,7 @@ export default function GrokBuildToolCard({
                 <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-[8rem_auto_1fr] sm:items-center sm:gap-2">
                   <span className="text-xs font-semibold text-text-main sm:text-right sm:text-sm">Select Endpoint</span>
                   <span className="material-symbols-outlined hidden text-text-muted text-[14px] sm:inline">arrow_forward</span>
-                  <BaseUrlSelect value={customBaseUrl || getEffectiveBaseUrl()} onChange={setCustomBaseUrl} requiresExternalUrl={tool.requiresExternalUrl} tunnelEnabled={tunnelEnabled} tunnelPublicUrl={tunnelPublicUrl} tailscaleEnabled={tailscaleEnabled} tailscaleUrl={tailscaleUrl} currentUrl={currentBaseUrl} />
+                  <BaseUrlSelect value={effectiveBaseUrl || ""} onChange={changeEndpoint} requiresExternalUrl={tool.requiresExternalUrl} tunnelEnabled={tunnelEnabled} tunnelPublicUrl={tunnelPublicUrl} tailscaleEnabled={tailscaleEnabled} tailscaleUrl={tailscaleUrl} currentUrl={currentBaseUrl} />
                 </div>
 
                 {configuredModel?.base_url && (
@@ -328,8 +253,10 @@ export default function GrokBuildToolCard({
                 <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-[8rem_auto_1fr] sm:items-center sm:gap-2">
                   <span className="text-xs font-semibold text-text-main sm:text-right sm:text-sm">API Key</span>
                   <span className="material-symbols-outlined hidden text-text-muted text-[14px] sm:inline">arrow_forward</span>
-                  <ApiKeySelect value={selectedApiKey} onChange={setSelectedApiKey} apiKeys={apiKeys} cloudEnabled={cloudEnabled} />
+                  <ApiKeySelect key={effectiveBaseUrl} autoSelectFirst={false} value={selectedApiKey} onChange={selectApiKey} apiKeys={apiKeys} cloudEnabled={cloudEnabled} />
                 </div>
+                {!effectiveBaseUrl && <p role="alert" className="text-xs text-red-600">{PROVIDER_NODE_URL_ERROR}</p>}
+                <p className="text-xs text-text-muted">Leave the key blank to keep each model’s key for this endpoint. Only a trusted gateway can use the first active dashboard key.</p>
 
                 <ModelField label="Main Model" value={selectedModel} onChange={setSelectedModel} placeholder="provider/model-id" onSelect={() => setModelTarget("main")} disabled={!hasActiveProviders} />
 
@@ -357,12 +284,12 @@ export default function GrokBuildToolCard({
                 ))}
               </div>
 
-              {message && <div className={`flex items-center gap-2 px-2 py-1.5 rounded text-xs ${message.type === "success" ? "bg-green-500/10 text-green-600" : "bg-red-500/10 text-red-600"}`}><span className="material-symbols-outlined text-[14px]">{message.type === "success" ? "check_circle" : "error"}</span><span>{message.text}</span></div>}
+              {message && <div role={message.type === "success" ? "status" : "alert"} className={`flex items-center gap-2 px-2 py-1.5 rounded text-xs ${message.type === "success" ? "bg-green-500/10 text-green-600" : "bg-red-500/10 text-red-600"}`}><span className="material-symbols-outlined text-[14px]">{message.type === "success" ? "check_circle" : "error"}</span><span>{message.text}</span></div>}
 
               <div className="flex flex-col sm:flex-row sm:items-center gap-2">
-                <Button variant="primary" size="sm" onClick={handleApply} disabled={!selectedModel} loading={applying} className="w-full sm:w-auto"><span className="material-symbols-outlined text-[14px] mr-1">save</span>Apply</Button>
-                <Button variant="outline" size="sm" onClick={handleReset} disabled={!grokStatus?.hasKitsuneRouter} loading={restoring} className="w-full sm:w-auto"><span className="material-symbols-outlined text-[14px] mr-1">restore</span>Reset</Button>
-                <Button variant="ghost" size="sm" onClick={() => setShowManualConfigModal(true)} className="w-full sm:w-auto"><span className="material-symbols-outlined text-[14px] mr-1">content_copy</span>Manual Config</Button>
+                <Button variant="primary" size="sm" onClick={handleApply} disabled={!selectedModel.trim() || !effectiveBaseUrl || restoring} loading={applying} className="w-full sm:w-auto"><span className="material-symbols-outlined text-[14px] mr-1">save</span>Apply</Button>
+                <Button variant="outline" size="sm" onClick={handleReset} disabled={!(grokStatus.canReset ?? grokStatus.hasKitsuneRouter) || applying} loading={restoring} className="w-full sm:w-auto"><span className="material-symbols-outlined text-[14px] mr-1">restore</span>Reset</Button>
+                <Button variant="ghost" size="sm" disabled={!effectiveBaseUrl} onClick={() => setShowManualConfigModal(true)} className="w-full sm:w-auto"><span className="material-symbols-outlined text-[14px] mr-1">content_copy</span>Manual Config</Button>
               </div>
             </>
           )}
@@ -381,7 +308,7 @@ export default function GrokBuildToolCard({
         />
       )}
 
-      <ManualConfigModal isOpen={showManualConfigModal} onClose={() => setShowManualConfigModal(false)} title="Grok Build - Manual Configuration" configs={getManualConfigs()} />
+      <ManualConfigModal isOpen={showManualConfigModal} onClose={() => setShowManualConfigModal(false)} title="Grok Build - Manual Configuration" configs={showManualConfigModal ? getManualConfigs() : []} />
     </Card>
   );
 }

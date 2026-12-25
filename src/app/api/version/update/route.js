@@ -1,21 +1,29 @@
 import { NextResponse } from "next/server";
-import { killAppProcesses, spawnUpdaterAndExit } from "@/lib/appUpdater";
+import { canAccessLocalOnlyRoute } from "@/dashboardGuard";
+import { requestAppUpdate } from "@/lib/appUpdater";
 
-export async function POST() {
+export async function POST(request) {
   if (process.env.NODE_ENV !== "production") {
     return NextResponse.json(
-      { success: false, message: "Update is only available in production build (kitsunerouter CLI)" },
+      { success: false, message: "Updates require a production Kitsune Router CLI installation" },
       { status: 403 }
     );
   }
 
-  try {
-    // Kill sibling processes (cloudflared, MITM, stray next-server) to release file locks on Windows
-    await killAppProcesses();
-  } catch { /* best effort */ }
-
-  // Schedule detached updater then exit current server process
-  spawnUpdaterAndExit();
-
-  return NextResponse.json({ success: true, message: "Updater started. This app will exit shortly." });
+  // In addition to the dashboard's always-protected gate, package changes
+  // require the same trusted local peer or CLI token as other host operations.
+  if (!await canAccessLocalOnlyRoute(request)) {
+    return NextResponse.json({ success: false, message: "Local access required" }, { status: 403 });
+  }
+  const status = await requestAppUpdate(request.signal);
+  if (!status) {
+    return NextResponse.json(
+      { success: false, message: "Automatic update unavailable. Use the manual update procedure." },
+      { status: 503 }
+    );
+  }
+  return NextResponse.json(
+    { success: true, message: "Update accepted, waiting for shutdown.", ...status },
+    { status: 202, headers: { "Cache-Control": "no-store" } }
+  );
 }

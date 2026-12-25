@@ -1,7 +1,8 @@
 import { getAdapter } from "./db/driver.js";
-import { getScopedCache } from "./db/helpers/scopedCache.js";
+import { getScopedCache, hasScopedCache } from "./db/helpers/scopedCache.js";
 import { CONFIG_SCOPES } from "./db/helpers/cacheRevisions.js";
 import { getModelLifecycleRevision, getNextModelRetirement } from "open-sse/providers/modelLifecycle.js";
+import { requiresOfficialAgent } from "open-sse/services/antigravityAccess.js";
 
 async function modelsResponseCache() {
   const db = await getAdapter();
@@ -14,18 +15,45 @@ export async function invalidateModelsResponse() {
   (await modelsResponseCache()).invalidate();
 }
 
-export async function getCachedModelsResponse(load, { access = "public", params = null, dataset = "v1-models", now = Date.now() } = {}) {
-  return (await modelsResponseCache()).get([dataset, access, params, getModelLifecycleRevision(now)], CONFIG_SCOPES, load);
+// Operator consent is server configuration, not a SQLite revision. Never
+// reuse a warmed list or an in-progress builder across a change of decision.
+function discoveryRevision(now) {
+  return `${getModelLifecycleRevision(now)}:${requiresOfficialAgent("antigravity")}:${requiresOfficialAgent("gemini-cli")}`;
+}
+
+function descriptor({ access = "public", params = null, dataset = "v1-models", now = Date.now() } = {}) {
+  return [dataset, access, params, discoveryRevision(now)];
+}
+
+export async function getCachedModelsResponse(load, options) {
+  return (await modelsResponseCache()).get(descriptor(options), CONFIG_SCOPES, load, options);
+}
+
+// Only the public, unparameterized chat catalog can supply passive lookup
+// metadata. A cold, invalidated or expired catalog never triggers a probe.
+export async function getCachedPublicModels() {
+  if (!hasScopedCache("modelsResponse")) return;
+  const cache = await modelsResponseCache();
+  const started = Date.now();
+  const rows = cache.peek(descriptor({ now: started }));
+  if (rows && getModelLifecycleRevision(started) === getModelLifecycleRevision(Date.now())) return rows;
 }
 
 // Both discovery protocols must recheck the retirement boundary when a
 // read or an account catalog request spans the cutoff.
 export async function getCurrentModelsResponse(dataset, load) {
-  const readAt = now => getCachedModelsResponse(() => load(now), { dataset, now });
+  // Recording a trusted denial advances the connections revision. A rebuild
+  // within this same load must not probe a sibling, or cache that omission for
+  // the next independent request.
+  const attempt = {};
+  const readAt = now => getCachedModelsResponse(() => load(now, attempt), {
+    dataset, now, retain: () => !attempt.deniedProviders,
+  });
   const started = Date.now();
+  const revision = discoveryRevision(started);
   const data = await readAt(started);
   const completed = Date.now();
-  return getModelLifecycleRevision(completed) === getModelLifecycleRevision(started) ? data : readAt(completed);
+  return discoveryRevision(completed) === revision ? data : readAt(completed);
 }
 
 export function getModelsCacheControl(now = Date.now()) {

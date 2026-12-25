@@ -40,7 +40,7 @@ describe("request-local image occurrence deduplication", () => {
     expect(fetchImageAsBase64).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps serial cancellation and never writes a cached result after caller cancellation", async () => {
+  it("honors synchronous caller cancellation before starting another worker or committing cached results", async () => {
     const controller = new AbortController();
     fetchImageAsBase64.mockImplementationOnce(async (_url, options) => {
       expect(options.signal).toBe(controller.signal);
@@ -51,6 +51,47 @@ describe("request-local image occurrence deduplication", () => {
     expect(await prefetchRemoteImages(body, FORMATS.OPENAI, FORMATS.GEMINI, { signal: controller.signal })).toBe(0);
     expect(fetchImageAsBase64).toHaveBeenCalledTimes(1);
     expect(body.messages[0].content.map(part => part.image_url.url)).toEqual([url, url, "https://images.example/other.png"]);
+  });
+
+  it("commits nothing on required failure, but retains successful occurrences in best-effort mode", async () => {
+    const broken = "https://images.example/broken?private-fixture";
+    const body = { messages: [{ role: "user", content: [
+      image(), { type: "tool_result", tool_use_id: "capture", content: [
+        { type: "image", source: { type: "url", url: broken } }, image(),
+      ] },
+    ] }] };
+    const original = structuredClone(body);
+    fetchImageAsBase64.mockImplementation(async address => address === broken ? null : { url: inline, mimeType: "image/png" });
+    await expect(prefetchRemoteImages(body, FORMATS.OPENAI, FORMATS.CLAUDE, { required: true }))
+      .rejects.toMatchObject({ code: "image_prefetch_failed", param: "messages.0.content.1.content.0.source.url",
+        message: expect.not.stringMatching(/images[.]example|private-fixture/) });
+    expect(body).toEqual(original);
+    expect(await prefetchRemoteImages(body, FORMATS.OPENAI, FORMATS.CLAUDE)).toBe(2);
+    expect(body.messages[0].content[0].image_url.url).toBe(inline);
+    expect(body.messages[0].content[1].content[0].source.url).toBe(broken);
+    expect(body.messages[0].content[1].content[1].image_url.url).toBe(inline);
+    expect(fetchImageAsBase64.mock.calls.map(([addr]) => addr)).toEqual([url, broken, url, broken]);
+  });
+
+  it.each([FORMATS.OPENAI, FORMATS.OPENAI_RESPONSES, FORMATS.COMMANDCODE])("does not require conversion for URL-capable %s", async target => {
+    const body = { messages: [{ role: "user", content: [image()] }] };
+    expect(await prefetchRemoteImages(body, FORMATS.OPENAI, target, { required: true })).toBe(0);
+    expect(fetchImageAsBase64).not.toHaveBeenCalled();
+    expect(body.messages[0].content[0]).toEqual(image());
+  });
+
+  it("leaves a native Gemini Files API resource alone without exempting other origins", async () => {
+    const files = [
+      "https://generativelanguage.googleapis.com/v1beta/files/fixture-123",
+      "gs://fixture-bucket/picture.png",
+      "https://generativelanguage.googleapis.com.invalid/v1beta/files/fixture-123",
+    ];
+    const body = { contents: [{ role: "user", parts: files.map(file_uri => ({ file_data: { mime_type: "image/png", file_uri } })) }] };
+    fetchImageAsBase64.mockResolvedValue(null);
+    await expect(prefetchRemoteImages(body, FORMATS.GEMINI, FORMATS.GEMINI, { required: true }))
+      .rejects.toMatchObject({ code: "image_prefetch_failed", param: "contents.0.parts.2.file_data.file_uri" });
+    expect(fetchImageAsBase64.mock.calls.map(([addr]) => addr)).toEqual([files[2]]);
+    expect(body.contents[0].parts.map(part => part.file_data.file_uri)).toEqual(files);
   });
 
   it("deduplicates failed fetches only within the current request", async () => {

@@ -28,7 +28,123 @@ afterEach(async () => {
   fs.rmSync(temporary, { recursive: true, force: true });
 });
 
+function useSchedulerClock() {
+  const now = Date.now();
+  vi.useRealTimers();
+  vi.useFakeTimers({ now, toFake: ["Date", "setTimeout", "clearTimeout"] });
+  vi.stubEnv("MODEL_CATALOG_SYNC", "on");
+}
+
+async function advanceSchedule(milliseconds) {
+  await vi.advanceTimersByTimeAsync(milliseconds);
+  // Join work already admitted by the clock, never trigger an extra fetch.
+  if (sync.getSyncState().running) await sync.syncModelCatalog();
+}
+
 describe("public catalog sync and pricing publication", { timeout: 20_000 }, () => {
+  it("recovers from cold and periodic failures on bounded backoff without replacing a good capture", async () => {
+    useSchedulerClock();
+    const fetch = vi.fn()
+      .mockRejectedValueOnce(new TypeError("offline"))
+      .mockResolvedValueOnce(new Response("{}"))
+      .mockResolvedValueOnce(Response.json(payload(1)))
+      .mockResolvedValueOnce(new Response(null, { status: 503, headers: { "Retry-After": "120" } }))
+      .mockResolvedValueOnce(Response.json(payload(2)));
+    vi.stubGlobal("fetch", fetch);
+    sync.startModelCatalogSync();
+    await advanceSchedule(59_999);
+    expect(fetch).not.toHaveBeenCalled();
+    await advanceSchedule(1);
+    expect(fetch).toHaveBeenCalledOnce();
+    await advanceSchedule(29_999);
+    expect(fetch).toHaveBeenCalledOnce();
+    await advanceSchedule(1);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    await advanceSchedule(59_999);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    await advanceSchedule(1);
+    expect(sync.getSyncState()).toMatchObject({ lastResult: { status: "updated" }, lastError: null });
+    expect(fetch.mock.calls[2][1]).toMatchObject({ cache: "no-store", redirect: "error" });
+    const { file, lastSync } = sync.getSyncState();
+    const capture = fs.readFileSync(file);
+    await advanceSchedule(sync.SYNC_INTERVAL_MS - 1);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    await advanceSchedule(1);
+    expect(sync.getSyncState()).toMatchObject({ lastError: "HTTP 503", lastSync });
+    expect(fs.readFileSync(file)).toEqual(capture);
+    await advanceSchedule(119_999);
+    expect(fetch).toHaveBeenCalledTimes(4);
+    await advanceSchedule(1);
+    expect(fetch).toHaveBeenCalledTimes(5);
+    expect(sync.getSyncState().lastSync).toBeGreaterThan(lastSync);
+    expect(sync.getSyncState().lastError).toBeNull();
+  });
+
+  it("caps repeated failures, then restarts the short backoff after recovery", async () => {
+    useSchedulerClock();
+    const fetch = vi.fn(async () => new Response(null, { status: 503 }));
+    vi.stubGlobal("fetch", fetch);
+    sync.startModelCatalogSync();
+    let attempts = 0;
+    for (const seconds of [60, 30, 60, 120, 240, 480, 960, 1800, 1800]) {
+      await advanceSchedule(seconds * 1000 - 1);
+      expect(fetch).toHaveBeenCalledTimes(attempts);
+      await advanceSchedule(1);
+      expect(fetch).toHaveBeenCalledTimes(++attempts);
+    }
+    fetch.mockResolvedValueOnce(Response.json(payload(1)));
+    await advanceSchedule(1_800_000);
+    expect(sync.getSyncState().lastError).toBeNull();
+    await advanceSchedule(sync.SYNC_INTERVAL_MS);
+    expect(fetch).toHaveBeenCalledTimes(attempts + 2);
+    await advanceSchedule(30_000);
+    expect(fetch).toHaveBeenCalledTimes(attempts + 3);
+  });
+
+  it("rebases an outstanding retry on manual success and stops the process-wide timer on shutdown", async () => {
+    useSchedulerClock();
+    const fetch = vi.fn().mockResolvedValueOnce(new Response(null, { status: 502 })).mockResolvedValueOnce(Response.json(payload(1)));
+    vi.stubGlobal("fetch", fetch);
+    sync.startModelCatalogSync();
+    await advanceSchedule(60_000);
+    const management = await import("../../src/lib/modelCatalog/sync.js?management");
+    expect(await management.syncModelCatalog()).toMatchObject({ status: "updated" });
+    await advanceSchedule(sync.SYNC_INTERVAL_MS - 1);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    await management.stopModelCatalogSync();
+    await advanceSchedule(1);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("releases a stalled connection on deadline, recovers, and discards late headers", async () => {
+    useSchedulerClock();
+    const late = Promise.withResolvers();
+    const fetch = vi.fn().mockReturnValueOnce(late.promise).mockResolvedValueOnce(Response.json(payload(1)));
+    vi.stubGlobal("fetch", fetch);
+    sync.startModelCatalogSync();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(sync.getSyncState().running).toBe(true);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(fetch.mock.calls[0][1].signal.aborted).toBe(true);
+    expect(sync.getSyncState()).toMatchObject({ running: false, lastSync: null, lastError: "Catalog request timed out" });
+    await advanceSchedule(30_000);
+    const recovered = sync.getSyncState().lastSync;
+    expect(recovered).toBe(Date.now());
+    const cancel = vi.fn();
+    late.resolve(new Response(new ReadableStream({ cancel })));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(sync.getSyncState().lastSync).toBe(recovered);
+  });
+
+  it("does not wait for cleanup of non-successful responses", async () => {
+    const cancel = vi.fn(() => new Promise(() => {}));
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(new Response(new ReadableStream({ cancel }), { status: 503 })));
+    expect(await sync.syncModelCatalog()).toBeNull();
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(sync.getSyncState().lastError).toBe("HTTP 503");
+  });
+
   it("shares startup scheduling and a manual refresh across module copies", async () => {
     const separatelyBundled = await import("../../src/lib/modelCatalog/sync.js?management");
     vi.stubEnv("MODEL_CATALOG_SYNC", "on");
@@ -117,7 +233,10 @@ describe("public catalog sync and pricing publication", { timeout: 20_000 }, () 
     expect(pricing.getModelsDevPricingEstimate("openrouter", id, { timestamp: "2030-02-02T13:00:00Z" }).input).toBe(2);
     expect(pricing.getModelsDevPricingEstimate("openrouter", id, { timestamp: "2030-02-01T13:00:00Z" })).toEqual(original);
   });
-  it.each([new Response(null, { status: 304 }), new Response("{}"), new Response('not-json')])
+  it.each([new Response(null, { status: 304 }), new Response("{}"), new Response('not-json'),
+    Response.json(payload(2), { status: 206 }),
+    Response.json(payload(2), { headers: { "content-length": "999" } }),
+    new Response(Buffer.concat([Buffer.from('{"row":{"models":{"'), Buffer.from([0xff]), Buffer.from('":{}}}}')]))])
     ("does not extend or replace prices when refresh is incomplete", async response => {
       vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(new Response(JSON.stringify(payload(1)))).mockResolvedValueOnce(response));
       expect(await sync.syncModelCatalog()).toMatchObject({ status: "updated" });

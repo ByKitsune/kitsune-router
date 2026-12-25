@@ -139,7 +139,8 @@ export default {
       encoding: "form",
       scope: "openid profile email offline_access",
     },
-    maxRefreshAgeMs: 691200000,
+    // Preventive renewal for long-lived imports, not a guarantee of session lifetime.
+    maxRefreshAgeMs: 4 * 24 * 60 * 60 * 1000,
     trackRefreshAt: true,
   },
   features: {

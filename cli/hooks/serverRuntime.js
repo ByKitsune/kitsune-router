@@ -1,5 +1,6 @@
 const fs = require("node:fs");
 const path = require("node:path");
+const net = require("node:net");
 const { spawnSync } = require("node:child_process");
 
 function probeBuiltinBunSqlite() {
@@ -94,4 +95,55 @@ function resolveServerRuntime(cliDirectory) {
   throw new Error("Production standalone build not found. In a source checkout run 'bun install --frozen-lockfile && bun run build'; for a packaged CLI reinstall @bykitsune/router.");
 }
 
-module.exports = { resolveServerRuntime, resolveServerInterpreter, probeBuiltinBunSqlite };
+// A busy address belongs to someone else. Never try to free it by PID, image
+// or command line. The bind also resolves hostnames to an actual local address.
+function checkListenAddress(host, port) {
+  return new Promise((resolve, reject) => {
+    const listener = net.createServer(socket => socket.destroy());
+    listener.once("error", reject);
+    listener.listen({ host, port, exclusive: true }, () => {
+      const address = listener.address().address;
+      listener.close(error => error ? reject(error) : resolve(address));
+    });
+  });
+}
+
+// A TCP check alone cannot distinguish our wrapper from a competing launcher
+// that won a bind race. Only legacy packages without custom-server.js need it.
+function waitServerReady(child, { managed, host, port, signal, timeoutMs = 15000 }) {
+  if (signal.aborted) return Promise.resolve(false);
+  return new Promise(resolve => {
+    let retry, socket, done = false;
+    const cancel = () => finish(false);
+    const deadline = setTimeout(cancel, timeoutMs);
+    function finish(ready) {
+      if (done) return;
+      done = true;
+      clearTimeout(deadline);
+      clearTimeout(retry);
+      signal.removeEventListener("abort", cancel);
+      child.off("message", onMessage);
+      socket?.destroy();
+      resolve(ready);
+    }
+    function onMessage(message) {
+      if (message?.type === "kitsune-router:listening" && message.port === port) finish(true);
+    }
+    function retryConnect() {
+      if (done) return;
+      socket.destroy();
+      retry = setTimeout(connect, 100);
+    }
+    function connect() {
+      socket = net.connect({ host, port }, () => finish(true));
+      socket.once("error", retryConnect);
+    }
+    signal.addEventListener("abort", cancel, { once: true });
+    if (managed) child.on("message", onMessage);
+    else connect();
+  });
+}
+
+module.exports = {
+  resolveServerRuntime, resolveServerInterpreter, probeBuiltinBunSqlite, checkListenAddress, waitServerReady,
+};

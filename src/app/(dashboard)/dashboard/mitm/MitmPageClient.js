@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from "react";
 import { MITM_TOOLS } from "@/shared/constants/cliTools";
+import { isLiteralKey } from "@/lib/cliTools/keySyntax.js";
 import { getModelsByProviderId } from "@/shared/constants/models";
 import { isOpenAICompatibleProvider, isAnthropicCompatibleProvider } from "@/shared/constants/providers";
 import WorkspaceIntro from "../components/WorkspaceIntro";
@@ -12,7 +13,7 @@ export default function MitmPageClient() {
   const [connections, setConnections] = useState([]);
   const [apiKeys, setApiKeys] = useState([]);
   const [modelAliases, setModelAliases] = useState({});
-  const [cloudEnabled, setCloudEnabled] = useState(false);
+
   const [expandedTool, setExpandedTool] = useState(null);
   const [mitmStatus, setMitmStatus] = useState({ running: false, certExists: false, dnsStatus: {}, hasCachedPassword: false });
 
@@ -32,7 +33,7 @@ export default function MitmPageClient() {
         const res = await fetch("/api/keys");
         if (res.ok) {
           const data = await res.json();
-          if (!cancelled) setApiKeys(data.keys || []);
+          if (!cancelled) setApiKeys((data.keys || []).filter(item => item.isActive !== false && isLiteralKey(item.key)));
         }
       } catch { /* ignore */ }
     })();
@@ -45,15 +46,7 @@ export default function MitmPageClient() {
         }
       } catch { /* ignore */ }
     })();
-    (async () => {
-      try {
-        const res = await fetch("/api/settings");
-        if (res.ok) {
-          const data = await res.json();
-          if (!cancelled) setCloudEnabled(data.cloudEnabled || false);
-        }
-      } catch { /* ignore */ }
-    })();
+
     return () => { cancelled = true; };
   }, []);
 
@@ -88,7 +81,7 @@ export default function MitmPageClient() {
 
       <div className="integration-mitm-layout">
         <section id="mitm-server" className="min-w-0 scroll-mt-6" aria-label="MITM Server">
-          <MitmServerCard apiKeys={apiKeys} cloudEnabled={cloudEnabled} onStatusChange={setMitmStatus} />
+          <MitmServerCard apiKeys={apiKeys} onStatusChange={setMitmStatus} />
         </section>
         <section id="mitm-tool-configurations" className="integration-mitm-configurations scroll-mt-6" aria-label="MITM tools">
         {mitmTools.map(([toolId, tool]) => (
@@ -102,11 +95,11 @@ export default function MitmPageClient() {
             hasCachedPassword={mitmStatus.hasCachedPassword || false}
             needsSudoPassword={mitmStatus.needsSudoPassword !== false}
             isWin={mitmStatus.isWin === true}
-            apiKeys={apiKeys}
+
             activeProviders={getActiveProviders()}
             hasActiveProviders={hasActiveProviders()}
             modelAliases={modelAliases}
-            cloudEnabled={cloudEnabled}
+
             onDnsChange={(data) => setMitmStatus(prev => ({ ...prev, dnsStatus: data.dnsStatus ?? prev.dnsStatus }))}
           />
         ))}

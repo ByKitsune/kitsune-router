@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: vi.fn() }));
+vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: vi.fn(), getEnvProxyUrl: () => null }));
+vi.mock("@/shared/utils/ssrfGuard.js", () => ({ fetchPublic: (...args) => fetch(...args) }));
 vi.mock("@/models", () => ({ getProviderNodeById: vi.fn() }));
 vi.mock("@/lib/network/connectionProxy", () => ({ resolveConnectionProxyConfig: vi.fn() }));
 
@@ -21,7 +22,7 @@ const clientHeaders = { "user-agent": "some-sdk/1.2.3", "x-goog-api-client": "ot
 
 beforeEach(() => {
   proxyAwareFetch.mockReset();
-  proxyAwareFetch.mockResolvedValue(new Response("{}"));
+  proxyAwareFetch.mockResolvedValue(Response.json({ data: [{ id: "fixture" }] }));
   vi.stubGlobal("fetch", proxyAwareFetch);
 });
 afterEach(() => vi.unstubAllGlobals());
@@ -39,7 +40,7 @@ describe.each(["initial", "saved"])("%s public API-key credential probes", mode 
 
   it.each([
     ["openai", "https://api.openai.com/v1/models", "authorization", "Bearer "],
-    ["anthropic", "https://api.anthropic.com/v1/messages", "x-api-key", ""],
+    ["anthropic", `https://api.anthropic.com/v1/${mode === "initial" ? "messages" : "models"}`, "x-api-key", ""],
     ["gemini", "https://generativelanguage.googleapis.com/v1beta/models", "x-goog-api-key", ""],
     ["xai", "https://api.x.ai/v1/models", "authorization", "Bearer "],
   ])("puts %s credentials in the documented field and identifies the gateway", async (provider, endpoint, authHeader, prefix) => {
@@ -146,6 +147,7 @@ describe("OpenAI API-key audio and embedding identity", () => {
 
     const formData = new FormData();
     formData.set("file", new File(["audio"], "fixture.wav", { type: "audio/wav" }));
+    proxyAwareFetch.mockResolvedValueOnce(Response.json({ text: "fixture transcript" }));
     const result = await handleSttCore({
       provider: "openai", model: "whisper-1", formData,
       credentials: { apiKey },

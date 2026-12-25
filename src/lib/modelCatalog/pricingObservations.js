@@ -4,6 +4,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { catalogContentLength } from "../../shared/utils/catalogRequest.js";
 import { parsePricingTimestamp } from "../../../open-sse/config/timeOfUsePricing.js";
 import {
   createModelsDevPricingObservation, validateModelsDevPricingObservation,
@@ -112,14 +113,21 @@ export function createPricingObservationStore(directory) {
 
 /** Reject empty/truncated/wrong-shaped responses before replacing any prices. */
 export function parseModelsDevCatalog(bytes) {
-  const catalog = JSON.parse(bytes.toString("utf8"));
+  let catalog;
+  try {
+    catalog = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  } catch {
+    // JSON.parse can include upstream text in its exception; sync diagnostics
+    // reach both logs and the management endpoint.
+    throw new Error("Invalid models.dev catalog encoding or JSON");
+  }
   if (!catalog || typeof catalog !== "object" || Array.isArray(catalog)) throw new Error("Invalid models.dev catalog");
   let models = 0;
   for (const [provider, row] of Object.entries(catalog)) {
-    if (!row || typeof row !== "object" || !row.models || typeof row.models !== "object" || Array.isArray(row.models)
+    if (!provider.trim() || provider.includes(":") || !row || typeof row !== "object" || !row.models || typeof row.models !== "object" || Array.isArray(row.models)
       || (row.id !== undefined && row.id !== provider)) throw new Error("Invalid models.dev provider record");
     for (const [id, model] of Object.entries(row.models)) {
-      if (!model || typeof model !== "object" || Array.isArray(model) || (model.id !== undefined && model.id !== id)) throw new Error("Invalid models.dev model record");
+      if (!id.trim() || !model || typeof model !== "object" || Array.isArray(model) || (model.id !== undefined && model.id !== id)) throw new Error("Invalid models.dev model record");
       if (model.modalities !== undefined) {
         if (!model.modalities || typeof model.modalities !== "object" || Array.isArray(model.modalities)) throw new Error("Invalid models.dev modalities");
         for (const direction of ["input", "output"]) {
@@ -136,36 +144,30 @@ export function parseModelsDevCatalog(bytes) {
 
 /** Read the full HTTPS response with an explicit size cap before hashing it. */
 export async function readModelsDevResponse(response, signal) {
-  const announced = Number(response.headers.get("content-length"));
-  if (announced > MAX_CATALOG_BYTES) {
-    void response.body?.cancel().catch(() => {});
-    throw new Error("models.dev response is too large");
-  }
+  const announced = catalogContentLength(response, MAX_CATALOG_BYTES);
   const reader = response.body?.getReader();
   if (!reader) throw new Error("models.dev response has no catalog body");
   const chunks = [];
   let size = 0;
-  let rejectAbort;
-  const aborted = new Promise((_, reject) => { rejectAbort = reject; });
-  const onAbort = () => rejectAbort(signal.reason ?? new DOMException("Aborted", "AbortError"));
+  // Cancelling the reader settles an outstanding read without awaiting the
+  // underlying transport's cleanup or retaining a Promise.race per chunk.
+  const onAbort = () => { void reader.cancel(signal.reason).catch(() => {}); };
   signal?.addEventListener("abort", onAbort, { once: true });
   try {
     for (;;) {
       signal?.throwIfAborted();
-      const { done, value } = await Promise.race([reader.read(), aborted]);
+      const { done, value } = await reader.read();
+      signal?.throwIfAborted();
       if (done) break;
       size += value.byteLength;
       if (size > MAX_CATALOG_BYTES) throw new Error("models.dev response is too large");
-      chunks.push(Buffer.from(value));
+      if (value.byteLength) chunks.push(value);
     }
+    if (announced !== null && announced !== size) throw new Error("Incomplete models.dev response");
     return Buffer.concat(chunks, size);
-  } catch (error) {
-    // Cancellation of a custom transport is allowed to stall too; do not make
-    // caller abort or shutdown wait for its cleanup promise.
-    void reader.cancel().catch(() => {});
-    throw error;
   } finally {
     signal?.removeEventListener("abort", onAbort);
+    void reader.cancel().catch(() => {});
     reader.releaseLock();
   }
 }

@@ -88,6 +88,55 @@ describe("reference downloads before submission", () => {
     }
   });
 
+  it.each(["codex", "gemini", "openai"])("refuses a combined %s edit exceeding the retained-image budget before submission", async provider => {
+    const bytes = Buffer.concat([png(1), Buffer.alloc(16)]).toString("base64");
+    const result = await generate(provider, { images: [bytes], image: bytes }, {
+      modelInfo: { provider, model: provider === "gemini" ? "gemini-3.1-flash-image" : "gpt-image-2" },
+    });
+    expect(result.status).toBe(400);
+    expect(await result.response.text()).toContain("size limit");
+    expect(net.post).not.toHaveBeenCalled();
+  });
+
+  it("shares repeated reference downloads within one edit without changing occurrence order or sharing later attempts", async () => {
+    const inputs = [url(0), url(0), url(1), url(0)];
+    const gates = gateDownloads(2);
+    const sent = generate(ag, { images: inputs });
+    await Promise.all(gates.map(gate => gate.started.promise));
+    expect(net.image).toHaveBeenCalledTimes(2);
+    gates[1].reply.resolve(new Response(png(1)));
+    gates[0].reply.resolve(new Response(png(0)));
+    expect((await sent).success).toBe(true);
+    const parts = net.post.mock.calls[0][0].contents[0].parts;
+    expect(parts.slice(0, -1).map(part => part.inlineData.data)).toEqual([0, 0, 1, 0].map(i => png(i).toString("base64")));
+    expect(inputs).toEqual([url(0), url(0), url(1), url(0)]);
+    net.image.mockResolvedValueOnce(new Response(png(8)));
+    expect((await generate(ag, { image: url(0) })).success).toBe(true);
+    expect(net.image).toHaveBeenCalledTimes(3);
+    expect(net.post.mock.calls[1][0].contents[0].parts[0].inlineData.data).toBe(png(8).toString("base64"));
+  });
+
+  it("charges every duplicate toward the decoded limit, including a separate mask slot", async () => {
+    net.image.mockImplementation(async () => new Response(Buffer.concat([png(1), Buffer.alloc(16)])));
+    const result = await generate(cf, { image: url(0), mask: url(0) });
+    expect(result.status).toBe(400);
+    expect(await result.response.text()).toContain("size limit");
+    expect(net.image).toHaveBeenCalledOnce();
+    expect(net.post).not.toHaveBeenCalled();
+  });
+
+  it.each([ag, cf])("does not submit %s after admission closes during an image download", async provider => {
+    const [gate] = gateDownloads(1);
+    let eligible = true;
+    const pending = generate(provider, { image: url(0) }, { checkAdmission: async () => eligible });
+    await gate.started.promise;
+    eligible = false;
+    gate.reply.resolve(new Response(png(0)));
+    const result = await pending;
+    expect(result).toMatchObject({ success: false, status: 503, localFailure: true });
+    expect(net.post).not.toHaveBeenCalled();
+  });
+
   it("prepares the Cloudflare mask concurrently without swapping image and mask bytes", async () => {
     const gates = gateDownloads(2);
     const pending = generate(cf, { image: url(0), maskImage: url(1) });

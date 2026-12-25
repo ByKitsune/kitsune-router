@@ -2,7 +2,7 @@
  * Grok CLI connection-test semantics: 402 spending-limit is soft success (auth OK).
  */
 import { describe, it, expect } from "vitest";
-import { classifyOAuthProbeResult } from "../../src/app/api/providers/[id]/test/testUtils.js";
+import { classifyOAuthProbeResult } from "../../src/app/api/providers/[id]/test/providerChecks.js";
 import { PROVIDERS } from "../../open-sse/providers/index.js";
 
 const GROK_CLI_PROBE = {
@@ -16,15 +16,15 @@ const GROK_CLI_PROBE = {
 
 describe("classifyOAuthProbeResult (grok-cli)", () => {
   it("treats 200 as hard success", () => {
-    const r = classifyOAuthProbeResult({ ok: true, status: 200 }, GROK_CLI_PROBE, "");
+    const r = classifyOAuthProbeResult({ ok: true, status: 200 }, GROK_CLI_PROBE, { userId: "fixture" });
     expect(r).toEqual({ valid: true, error: null, soft: false });
   });
 
   it("treats 402 spending-limit as soft success (connected, out of credits)", () => {
-    const body = JSON.stringify({
+    const body = {
       code: "personal-team-blocked:spending-limit",
       error: "You have run out of credits",
-    });
+    };
     const r = classifyOAuthProbeResult({ ok: false, status: 402 }, GROK_CLI_PROBE, body);
     expect(r.valid).toBe(true);
     expect(r.soft).toBe(true);
@@ -42,9 +42,9 @@ describe("classifyOAuthProbeResult (grok-cli)", () => {
     expect(r.error).toMatch(/Access denied/i);
   });
 
-  it("Codex-style acceptStatuses 400 stays silent success (no soft warning)", () => {
-    const codex = { acceptStatuses: [400] };
-    const r = classifyOAuthProbeResult({ ok: false, status: 400 }, codex, "bad request");
-    expect(r).toEqual({ valid: true, error: null, soft: false });
+  it.each([400, 402, 200])("never treats an unrecognized HTTP %s failure as a working credential", status => {
+    const r = classifyOAuthProbeResult({ ok: status === 200, status }, GROK_CLI_PROBE, { error: "private failure" });
+    expect(r).toMatchObject({ valid: false, soft: false });
+    expect(r.error).not.toContain("private");
   });
 });

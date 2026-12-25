@@ -25,7 +25,6 @@ vi.mock("@/lib/localDb", () => ({
 vi.mock("@/lib/network/connectionProxy", () => ({ resolveConnectionProxyConfig: calls.proxy }));
 vi.mock("@/app/api/usage/[connectionId]/route.js", () => ({ refreshAndUpdateCredentials: calls.refresh }));
 vi.mock("open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: calls.fetch }));
-vi.mock("open-sse/providers/shared.js", () => ({ CLAUDE_CLI_SPOOF_HEADERS: {} }));
 vi.mock("open-sse/services/tokenRefresh.js", () => ({ getRefreshLeadMs: () => 300000 }));
 vi.mock("open-sse/services/oauthCredentialManager.js", () => ({
   getCredentialExpiryMs: value => value.expiresAt ? Date.parse(value.expiresAt) : null,
@@ -74,7 +73,7 @@ function held() {
 }
 
 async function microtasks() {
-  for (let i = 0; i < 40; i++) await Promise.resolve();
+  for (let i = 0; i < 100; i++) await Promise.resolve();
 }
 
 async function startup(settings) {
@@ -114,14 +113,17 @@ beforeEach(async () => {
   tunnel = { cancelToken: { cancelled: false }, spawnInProgress: false, lastRestartAt: 0, activeLocalPort: null };
   tailscale = { cancelToken: { cancelled: false }, spawnInProgress: false, lastRestartAt: 0, activeLocalPort: null };
   calls.settings.mockResolvedValue({ claudeAutoPing: { connections: { one: true } } });
-  calls.connections.mockResolvedValue([connection]);
+  calls.connections.mockResolvedValue([{ ...connection }]);
   calls.proxy.mockResolvedValue({});
   calls.refresh.mockImplementation(async value => ({ connection: value }));
-  calls.claudeUsage.mockResolvedValue({ quotas: { "session (5h)": { resetAt: "2026-01-01T11:59:00.000Z" } } });
-  calls.codexUsage.mockResolvedValue({ quotas: { session: { resetAt: "2026-01-01T17:01:00.000Z" } } });
-  calls.fetch.mockResolvedValue({ ok: true, text: async () => "{}" });
-  calls.execute.mockResolvedValue({ response: { ok: true, text: async () => "data: [DONE]\n\n" } });
-  calls.updateConnection.mockResolvedValue({});
+  calls.claudeUsage.mockImplementation(async () => ({ quotas: { "session (5h)": {
+    resetAt: calls.fetch.mock.calls.length ? "2026-01-01T17:00:00.000Z" : "2026-01-01T11:59:00.000Z",
+    isActive: calls.fetch.mock.calls.length > 0, used: 1, total: 100,
+  } } }));
+  calls.codexUsage.mockResolvedValue({ quotas: { session: { used: 1, total: 100, resetAt: "2026-01-01T17:01:00.000Z" } } });
+  calls.fetch.mockImplementation(async () => Response.json({ type: "message", stop_reason: "end_turn", content: [] }));
+  calls.execute.mockResolvedValue({ response: new Response("data: [DONE]\n\n") });
+  calls.updateConnection.mockImplementation(async (id, patch) => Object.assign((await calls.connections()).find(row => row.id === id), patch));
   calls.cleanup.mockResolvedValue();
   calls.keys.mockResolvedValue([{ key: "synthetic-key", isActive: true }]);
   calls.tunnel.mockReturnValue(tunnel);
@@ -184,7 +186,10 @@ describe("quota producer shutdown", () => {
     expect(global.__quotaAutoPing.activeTick).toBe(active);
     gate.resolve();
     await stop;
-    expect(calls[next]).not.toHaveBeenCalled();
+    if (next === "updateConnection") {
+      expect(calls.updateConnection).toHaveBeenCalledOnce();
+      expect(calls.updateConnection.mock.calls[0][1]).toMatchObject({ quotaPingAttempt: { status: "unconfirmed" } });
+    } else expect(calls[next]).not.toHaveBeenCalled();
     expect(global.__quotaAutoPing.activeTick).toBeNull();
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -225,12 +230,12 @@ describe("quota producer shutdown", () => {
     expect(vi.getTimerCount()).toBe(0);
     quota.configureQuotaAutoPing({ claudeAutoPing: { connections: { one: true } } });
     await global.__quotaAutoPing.activeTick;
-    expect(calls.fetch).toHaveBeenCalledTimes(2);
+    expect(calls.fetch).toHaveBeenCalledOnce(); // restarting does not replay the accepted reset
     expect(vi.getTimerCount()).toBe(1);
     await quota.stopQuotaAutoPing({ drain: true });
     quota.configureQuotaAutoPing({ claudeAutoPing: { connections: { one: true } } });
     expect(vi.getTimerCount()).toBe(0);
-    expect(calls.fetch).toHaveBeenCalledTimes(2);
+    expect(calls.fetch).toHaveBeenCalledOnce();
   });
 
   it("does not revive an old tick when opt-out and opt-in race its refresh", async () => {
@@ -245,7 +250,8 @@ describe("quota producer shutdown", () => {
     await stop;
     expect(calls.claudeUsage).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(60000);
-    expect(calls.claudeUsage).toHaveBeenCalledTimes(1);
+    expect(calls.claudeUsage).toHaveBeenCalledTimes(2); // fresh observation, then activation check
+    expect(calls.fetch).toHaveBeenCalledOnce();
   });
 
   it("drains Claude response bytes before marking a reset and waits for EOF during stop", async () => {
@@ -258,7 +264,7 @@ describe("quota producer shutdown", () => {
     await microtasks();
     body.enqueue(new TextEncoder().encode("{\"content\":[]}"));
     await microtasks();
-    expect(calls.updateConnection).not.toHaveBeenCalled();
+    expect(calls.updateConnection.mock.calls.map(([, patch]) => patch.quotaPingAttempt?.status)).toEqual(["unconfirmed"]);
     let drained = false;
     const stop = quota.stopQuotaAutoPing({ drain: true }).then(() => { drained = true; });
     await microtasks();
@@ -268,7 +274,7 @@ describe("quota producer shutdown", () => {
     expect(response.bodyUsed).toBe(true);
     expect(response.body.locked).toBe(false);
     expect(cancelled).not.toHaveBeenCalled();
-    expect(calls.updateConnection).not.toHaveBeenCalled();
+    expect(calls.updateConnection.mock.calls.map(([, patch]) => patch.quotaPingAttempt?.status)).toEqual(["unconfirmed"]);
   });
 
   it("reads successful Codex streams to EOF instead of cancelling their quota-window request", async () => {
@@ -292,7 +298,7 @@ describe("quota producer shutdown", () => {
     await Promise.all([tick, stop]);
     expect(cancelled).not.toHaveBeenCalled();
     expect(response.body.locked).toBe(false);
-    expect(calls.updateConnection).not.toHaveBeenCalled();
+    expect(calls.updateConnection.mock.calls.map(([, patch]) => patch.quotaPingAttempt?.status)).toEqual(["unconfirmed"]);
   });
 
   it("waits for rejected Codex response cancellation to settle", async () => {
@@ -312,18 +318,22 @@ describe("quota producer shutdown", () => {
     expect(drained).toBe(false);
     gate.resolve();
     await Promise.all([tick, stop]);
-    expect(calls.updateConnection).not.toHaveBeenCalled();
+    expect(calls.updateConnection.mock.calls.map(([, patch]) => patch.quotaPingAttempt?.status)).toEqual(["unconfirmed"]);
   });
 
   it("runtime phase 10 waits for an already admitted metadata write before DB phase 60", async () => {
     const gate = held();
     const events = [];
-    calls.updateConnection.mockImplementation(async () => { await gate.promise; events.push("write"); });
+    const save = calls.updateConnection.getMockImplementation();
+    calls.updateConnection.mockImplementation(async (id, patch) => {
+      if (patch.lastPingAt) { await gate.promise; events.push("write"); }
+      return save(id, patch);
+    });
     calls.close.mockImplementation(async () => { events.push("database"); });
     quota = await import("../../src/shared/services/quotaAutoPing.js");
     quota.startQuotaAutoPing();
     await microtasks();
-    expect(calls.updateConnection).toHaveBeenCalledTimes(1);
+    expect(calls.updateConnection.mock.calls.map(([, patch]) => patch.quotaPingAttempt.status)).toEqual(["unconfirmed", "active"]);
     const { installRuntimeLifecycle } = await import("../../src/lib/runtimeLifecycle.js");
     installRuntimeLifecycle();
     const stop = lifecycle.runShutdownHooks({ deadlineMs: 10000 });
@@ -351,7 +361,7 @@ describe("quota producer shutdown", () => {
     });
     await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
     try {
-      calls.claudeUsage.mockResolvedValue({ quotas: { "session (5h)": { resetAt: new Date(Date.now() - 1000).toISOString() } } });
+      calls.claudeUsage.mockResolvedValue({ quotas: { "session (5h)": { used: 0, total: 100, resetAt: new Date(Date.now() - 1000).toISOString() } } });
       calls.fetch.mockImplementation((_url, options) => fetch(`http://127.0.0.1:${server.address().port}/ping`, options));
       quota = await import("../../src/shared/services/quotaAutoPing.js");
       const tick = quota.runQuotaAutoPingTick();
@@ -363,7 +373,7 @@ describe("quota producer shutdown", () => {
       response.end("}");
       await Promise.all([tick, stop]);
       expect(drained).toBe(true);
-      expect(calls.updateConnection).not.toHaveBeenCalled();
+      expect(calls.updateConnection.mock.calls.map(([, patch]) => patch.quotaPingAttempt?.status)).toEqual(["unconfirmed"]);
     } finally {
       response?.end();
       server.closeAllConnections();

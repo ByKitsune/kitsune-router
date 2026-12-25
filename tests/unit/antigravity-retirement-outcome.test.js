@@ -24,7 +24,7 @@ vi.mock("@/sse/services/antigravityQuota.js", () => ({
 vi.mock("@/sse/services/tokenRefresh.js", () => ({
   checkAndRefreshToken: mocks.refresh, updateProviderCredentials: mocks.updateCredentials,
 }));
-vi.mock("open-sse/services/projectId.js", () => ({ verifyGoogleAccess: mocks.getProject, blockGoogleAccess: vi.fn() }));
+vi.mock("open-sse/services/projectId.js", () => ({ verifyGoogleAccess: mocks.getProject, blockGoogleAccess: vi.fn(), clearGoogleModelBackoff: vi.fn() }));
 vi.mock("@/lib/localDb", () => ({
   getSettings: async () => mocks.settings,
   isApiKeyRequired: settings => settings.requireApiKey === true,
@@ -350,6 +350,30 @@ describe("Google access before chat", () => {
     expect(reply.headers.get("x-should-retry")).toBe("false");
     expect(mocks.credentials).toHaveBeenCalledOnce();
     expect(mocks.execute).not.toHaveBeenCalled();
+    expect(mocks.markUnavailable).not.toHaveBeenCalled();
+  });
+  it("returns a verified quota deadline without sending the prompt to any combo member", async () => {
+    mocks.getProject.mockResolvedValueOnce({ eligible: false, state: "rate_limited", httpStatus: 429, resetsAtMs: Date.now() + 42000 });
+    mocks.combos["access-check"] = { models: ["ag/gemini-3-flash", "openai/gpt-4o"] };
+    const reply = await handleChat(request("access-check"));
+    expect(reply.status).toBe(429);
+    expect(reply.headers.get("retry-after")).toBe("42");
+    expect(reply.headers.get("x-should-retry")).toBe("false");
+    expect(mocks.credentials).toHaveBeenCalledOnce();
+    expect(mocks.execute).not.toHaveBeenCalled();
+    expect(mocks.markUnavailable).not.toHaveBeenCalled();
+  });
+
+  it("stops the combo when quota recovery encounters a confirmed verification gate", async () => {
+    mocks.quotaError.mockResolvedValueOnce({ accountPolicyDenied: true, policyReason: "VALIDATION_REQUIRED", httpStatus: 403, shouldFallback: false });
+    mocks.combos["quota-auth"] = { models: ["ag/gemini-3-flash", "openai/gpt-4o"] };
+    mocks.execute.mockResolvedValueOnce({ response: Response.json({ error: { message: "Too many requests" } }, { status: 429 }),
+      url: "https://upstream.invalid/generateContent", headers: {}, transformedBody: null });
+    const reply = await handleChat(request("quota-auth"));
+    expect(reply.status).toBe(403);
+    expect(reply.headers.get("x-should-retry")).toBe("false");
+    expect(mocks.execute).toHaveBeenCalledOnce();
+    expect(mocks.credentials).toHaveBeenCalledOnce();
     expect(mocks.markUnavailable).not.toHaveBeenCalled();
   });
   it("does not refresh and replay or rotate on permission denied", async () => {

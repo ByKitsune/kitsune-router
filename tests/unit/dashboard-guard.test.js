@@ -106,18 +106,11 @@ describe("dashboard guard public LLM API access", () => {
     expect(mocks.validateApiKey).not.toHaveBeenCalled();
   });
 
-  it("rejects remote beta public LLM API without API key", async () => {
-    const response = await proxy(request("/v1beta/models", { host: "router.example.com" }));
-
+  it.each(["/v1beta/models", "/api/v1beta/models", "/v1beta/models/fixture:countTokens"])("returns native authentication errors before dispatch for %s", async path => {
+    const response = await proxy(request(path, { host: "router.example.com" }));
     expect(response.status).toBe(401);
-    expect(response.body.error).toMatchObject({ message: "API key required for remote API access", type: "authentication_error", code: "invalid_api_key", request_id: expect.any(String) });
-  });
-
-  it("rejects remote rewritten beta public LLM API without API key", async () => {
-    const response = await proxy(request("/api/v1beta/models", { host: "router.example.com" }));
-
-    expect(response.status).toBe(401);
-    expect(response.body.error).toMatchObject({ message: "API key required for remote API access", type: "authentication_error", code: "invalid_api_key", request_id: expect.any(String) });
+    expect(response.body.error).toMatchObject({ message: "API key required for remote API access", status: "UNAUTHENTICATED", code: 401, request_id: expect.any(String) });
+    expect(response.headers.get("x-request-id")).toBe(response.body.error.request_id);
   });
 
   it("rejects remote codex rewrite without API key", async () => {
@@ -304,6 +297,23 @@ describe("dashboard management admission", () => {
     mocks.getSettings.mockResolvedValue({ requireLogin: false });
     mocks.getConsistentMachineId.mockResolvedValue("cli-token");
     mocks.verifyDashboardAuthToken.mockResolvedValue(false);
+  });
+
+  it("gates translator diagnostics, not Console, and still checks dashboard access when enabled", async () => {
+    const paths = ["/dashboard/translator", "/api/translator/translate", "/api/translator/send/"];
+    try {
+      vi.stubEnv("ENABLE_TRANSLATOR", "1");
+      mocks.verifyDashboardAuthToken.mockResolvedValue(true);
+      for (const path of paths) expect((await proxy(request(path))).status).toBe(404);
+      expect(await proxy(request("/api/translator/console-logs/stream"))).toBe(mocks.nextResponse);
+      vi.stubEnv("ENABLE_TRANSLATOR", "true");
+      for (const path of paths) expect(await proxy(request(path))).toBe(mocks.nextResponse);
+      mocks.verifyDashboardAuthToken.mockResolvedValue(false);
+      expect((await proxy(request(paths[0]))).status).toBe(307);
+      for (const path of paths.slice(1)) expect((await proxy(request(path))).status).toBe(401);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("keeps the login exemption on direct loopback management requests", async () => {

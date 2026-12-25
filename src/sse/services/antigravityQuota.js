@@ -1,4 +1,6 @@
 import { requiresOfficialAgent } from "open-sse/services/antigravityAccess.js";
+import { createHash } from "node:crypto";
+import { setBounded, CACHE_LIMITS } from "open-sse/utils/boundedCache.js";
 /**
  * Antigravity live quota cache — in-memory, refreshed on demand.
  * Used by auth.js pre-filter to skip accounts with exhausted model quota.
@@ -8,11 +10,30 @@ import { requiresOfficialAgent } from "open-sse/services/antigravityAccess.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { getDbImportGeneration } from "@/lib/db/helpers/importGeneration.js";
 import { getAntigravityUsage } from "open-sse/services/usage/google.js";
+import { isGoogleAccountPolicyReason } from "open-sse/services/googleEligibility.js";
+import { blockGoogleAccess } from "open-sse/services/projectId.js";
+import { createRefreshOperation, waitForRefresh } from "open-sse/services/tokenRefresh/dedup.js";
+import { recordProviderAccessFailure } from "@/sse/services/providerAccessState.js";
 import { PROVIDER_MODELS } from "open-sse/providers/index.js";
 import * as log from "../utils/logger.js";
 
 // In-memory cache: connectionId → { [modelId]: { remainingPercentage, resetAt } }
 const quotaCache = new Map();
+// Keep observation provenance outside the upstream-shaped data. A replaced
+// account may use the same row ID, but must never inherit the old strikes.
+const quotaOwners = new WeakMap();
+const digest = fields => createHash("sha256").update(JSON.stringify(fields)).digest("hex");
+function publish(quotas, owner) {
+  quotaOwners.set(quotas, owner);
+  setBounded(quotaCache, owner.connectionId, quotas, CACHE_LIMITS.usageCache);
+}
+
+function sameOwner(owner, connection, importRevision) {
+  return !owner || !connection || ((owner.importRevision == null || owner.importRevision === importRevision)
+    && (owner.registration == null || owner.registration === connection.credentialEpoch)
+    && (owner.projectId == null || owner.projectId === connection.projectId)
+    && ((!connection.accessToken && importRevision == null) || owner.credential === digest([connection.id, connection.accessToken])));
+}
 // Track last refresh per connection to avoid hammering
 const lastRefreshAt = new Map();
 // In-flight refresh promises — dedup concurrent 409/429 bursts
@@ -54,8 +75,10 @@ function getQuotaModelKeys(model) {
 }
 
 /** Resolve exact model/tier and independent family limits; any exhaustion wins. */
-export function getAntigravityModelQuota(quotas, model, now = Date.now()) {
+export function getAntigravityModelQuota(quotas, model, now = Date.now(), connection = null, importRevision = null) {
   if (!quotas || typeof quotas !== "object") return null;
+  const owner = quotaOwners.get(quotas);
+  if (!sameOwner(owner, connection, importRevision)) return null;
   const modelKeys = getQuotaModelKeys(model);
   if (!modelKeys) return null;
   const clean = modelKeys[0];
@@ -80,6 +103,14 @@ export function getAntigravityModelQuota(quotas, model, now = Date.now()) {
       latestReset = reset;
     }
   }
+  // Overlay synthetic blocks instead of overwriting an observed zero. Even
+  // a shorter or exactly equal provider reset must survive a strike clear.
+  if (owner) {
+    const block = strikeBlocks.get(`${owner.connectionId}|${clean}`);
+    if (block?.credential === owner.credential && block.until > latestReset) {
+      return { remainingPercentage: 0, resetAt: new Date(block.until).toISOString() };
+    }
+  }
   return exhausted || constrained;
 }
 
@@ -99,22 +130,16 @@ export function getAntigravityModelQuota(quotas, model, now = Date.now()) {
 //   (remaining > 0) OR unavailable (quota API 403 / error / null). After
 //   STRIKE_THRESHOLD within a FIXED window anchored at the FIRST strike,
 //   synthesize a 15-minute 0% cache-block for that exact connection+model pair.
-// - Re-assert active blocks onto every fresh quota snapshot so an optimistic
-//   upstream reading cannot resurrect a broken pair prematurely (same channel
-//   as genuine 0% exhaustion).
-// - Clear strikes on *success* so "consecutive" means consecutive, not
-//   "ever". Only removes a SYTHESIZED entry (resetAt === our block deadline);
-//   a real upstream 0% reading with a different resetAt is left untouched.
+// - Read upstream quotas and synthetic deadlines independently so successful
+//   attempts can clear strikes without removing a genuine exhaustion window.
 // - Fixed window (anchored at first strike) vs sliding window: prevents
 //   slow-drip poisoning — three 429s over 90s (45s gaps) must NOT trip, only
 //   three inside 60s of the first one. Upstream proved sliding window (lastTime)
 //   false-fired on intermittent flaps.
 //
 // TTL / memory handling (beyond upstream):
-// - Both Maps store only per-(connection|model) that actually 429ed; size is
-//   bounded by (activeAccounts * modelsThat429Recently). Expired entries are
-//   pruned lazily on every quota refresh + strike path so Maps never grow
-//   unbounded even with churn.
+// - Both Maps store only recently rejected pairs, with TTL pruning and a
+//   hard size limit even during a burst of distinct model IDs.
 // - Race: Node is single-threaded, but concurrent async 429 paths can interleave
 //   via `await refreshAntigravityQuota`. The strike counter is updated synchronously
 //   (no await between read and write) so increments are atomic within the event
@@ -124,14 +149,15 @@ export function getAntigravityModelQuota(quotas, model, now = Date.now()) {
 const STRIKE_WINDOW_MS = 60_000; // fixed window anchored at first strike
 const STRIKE_THRESHOLD = 3;
 const STRIKE_BLOCK_MS = 15 * 60_000;
-const strikeCounts = new Map(); // "connectionId|model" → { count, windowStart (anchored at first strike) }
-const strikeBlocks = new Map(); // "connectionId|model" → blockedUntil ms (TTL)
+const strikeCounts = new Map(); // "connectionId|model" → { credential digest, count, windowStart }
+const strikeBlocks = new Map(); // "connectionId|model" → { credential digest, until }
 let generation = 0;
 let importGeneration = getDbImportGeneration();
 
 export function invalidateAntigravityQuotaCache() {
   quotaCache.clear();
   lastRefreshAt.clear();
+  for (const operation of inflightRefresh.values()) operation.controller.abort();
   inflightRefresh.clear();
   strikeCounts.clear();
   strikeBlocks.clear();
@@ -146,65 +172,31 @@ function getQuotaGeneration() {
 
 /** Prune expired blocks + stale windows. Cheap O(n) where n = blocked pairs (usually <10). */
 function pruneExpiredStrikeBlocks(now = Date.now()) {
-  for (const [key, until] of strikeBlocks) {
-    if (until <= now) strikeBlocks.delete(key);
+  for (const [key, block] of strikeBlocks) {
+    if (block.until <= now) strikeBlocks.delete(key);
   }
   for (const [key, entry] of strikeCounts) {
     if (now - entry.windowStart > STRIKE_WINDOW_MS) strikeCounts.delete(key);
   }
 }
 
-/**
- * Re-apply active strike blocks onto a fresh quotas snapshot so the auth
- * pre-filter (which reads this cache) keeps skipping the blocked pair across
- * requests until the block expires — same channel as the exhausted-0% path.
- * Expired blocks are GC'd inline so they don't linger after TTL.
- */
-function applyActiveStrikeBlocks(connectionId, quotas) {
-  const now = Date.now();
-  pruneExpiredStrikeBlocks(now);
-  if (!connectionId || typeof quotas !== "object" || quotas === null) return quotas;
-  for (const [key, until] of strikeBlocks) {
-    if (!key.startsWith(`${connectionId}|`)) continue;
-    const modelId = key.slice(connectionId.length + 1);
-    // Guard: never overwrite a genuine upstream 0% with a later expiry already present;
-    // but strike blocks intentionally shadow optimistic >0% — that's the whole point.
-    const existing = quotas[modelId];
-    if (existing?.remainingPercentage === 0 && Date.parse(existing.resetAt) >= until) continue;
-    quotas[modelId] = {
-      remainingPercentage: 0,
-      resetAt: new Date(until).toISOString(),
-    };
-  }
-  return quotas;
+/** A later strike cannot be cleared by the success of an older attempt. */
+export function clearAntigravityStrikes(connectionId, model, healthFence = null) {
+  getQuotaGeneration();
+  if (healthFence && (!healthFence.current() || connectionId !== healthFence.connection.id)) return;
+  const keys = getQuotaModelKeys(healthFence?.target || model);
+  if (!connectionId || !keys) return;
+  const key = `${connectionId}|${keys[0]}`;
+  const credential = healthFence && digest([connectionId, healthFence.connection.accessToken]);
+  if (!credential || strikeCounts.get(key)?.credential === credential) strikeCounts.delete(key);
+  if (!credential || strikeBlocks.get(key)?.credential === credential) strikeBlocks.delete(key);
 }
 
-/**
- * Clear strike state for a connection|model after a successful request, so
- * "consecutive" strikes means consecutive. Only removes a synthesized cache
- * entry (resetAt == our block deadline); a real upstream 0% reading stays.
- * Safe to call even when no strike exists — no-op.
- */
-export function clearAntigravityStrikes(connectionId, model) {
-  getQuotaGeneration();
-  const modelKeys = getQuotaModelKeys(model);
-  if (!connectionId || !modelKeys) return;
-  const cached = quotaCache.get(connectionId);
-  for (const modelId of modelKeys) {
-    const key = `${connectionId}|${modelId}`;
-    strikeCounts.delete(key);
-    const until = strikeBlocks.get(key);
-    if (until === undefined) continue;
-    strikeBlocks.delete(key);
-    // Preserve genuine quota readings; only remove our synthesized deadline.
-    if (cached?.[modelId]?.resetAt === new Date(until).toISOString()) {
-      delete cached[modelId];
-      // Keep the existing (possibly empty) cache object for the auth prefilter.
-      log.info("AG_QUOTA", `${connectionId.slice(0, 8)} | strike CLEAR ${modelId} — synthesized block removed, pair selectable again`);
-    } else {
-      log.debug("AG_QUOTA", `${connectionId.slice(0, 8)} | strike CLEAR ${modelId} — no synthesized entry to remove (real 0% kept)`);
-    }
-  }
+function discardAccountQuota(connectionId) {
+  quotaCache.delete(connectionId);
+  const prefix = `${connectionId}|`;
+  for (const key of strikeCounts.keys()) if (key.startsWith(prefix)) strikeCounts.delete(key);
+  for (const key of strikeBlocks.keys()) if (key.startsWith(prefix)) strikeBlocks.delete(key);
 }
 
 /** Introspection for diagnostics / tests — returns shallow copy, not live Map. */
@@ -212,8 +204,8 @@ export function getAntigravityStrikeInfo() {
   getQuotaGeneration();
   pruneExpiredStrikeBlocks();
   return {
-    counts: new Map(strikeCounts),
-    blocks: new Map(strikeBlocks),
+    counts: new Map(Array.from(strikeCounts, ([key, { count, windowStart }]) => [key, { count, windowStart }])),
+    blocks: new Map(Array.from(strikeBlocks, ([key, { until }]) => [key, until])),
   };
 }
 
@@ -230,35 +222,42 @@ export function getAntigravityQuotaCache() {
  * Updates in-memory cache only. Cache expiry is the upstream model resetAt.
  * @returns {object|null} quotas map or null on failure
  */
-export async function refreshAntigravityQuota(connectionId, accessToken, providerSpecificData) {
+export async function refreshAntigravityQuota(connectionId, accessToken, providerSpecificData, healthFence = null) {
   if (requiresOfficialAgent("antigravity")) return null;
   const version = getQuotaGeneration();
+  if (healthFence && (healthFence.connection.id !== connectionId || healthFence.connection.accessToken !== accessToken
+    || !await healthFence.live())) return null;
   const now = Date.now();
-  // Coalesce concurrent refreshes before applying the interval gate.
-  const inflight = inflightRefresh.get(connectionId);
-  if (inflight) return inflight;
+  const importRevision = healthFence?.importRevision;
+  const credential = digest([connectionId, accessToken]);
+  const { projectId, credentialEpoch: registration } = healthFence?.connection ?? {};
+  const key = digest([credential, importRevision, registration, projectId, providerSpecificData]);
+  const inflight = inflightRefresh.get(key);
+  if (inflight && !inflight.controller.signal.aborted) return observeQuota(inflight, healthFence);
+  if (inflightRefresh.size >= CACHE_LIMITS.usageCache) return null;
 
-  const lastRefresh = lastRefreshAt.get(connectionId) || 0;
-  if (now - lastRefresh < MIN_REFRESH_INTERVAL_MS) {
-    log.debug("AG_QUOTA", `${connectionId.slice(0, 8)} | skip refresh (${Math.round((now - lastRefresh) / 1000)}s ago)`);
+  const previous = lastRefreshAt.get(connectionId);
+  if (previous?.key === key && now >= previous.at && now - previous.at < MIN_REFRESH_INTERVAL_MS) {
+    log.debug("AG_QUOTA", `${connectionId.slice(0, 8)} | skip refresh (${Math.round((now - previous.at) / 1000)}s ago)`);
     return quotaCache.get(connectionId) || null;
   }
 
-  // Record every attempt so failed quota calls cannot amplify an upstream 429 burst.
-  lastRefreshAt.set(connectionId, now);
-  const promise = _doRefresh(connectionId, accessToken, providerSpecificData, now, version);
-  inflightRefresh.set(connectionId, promise);
-  try {
-    return await promise;
-  } finally {
-    if (inflightRefresh.get(connectionId) === promise) inflightRefresh.delete(connectionId);
+  const priorOwner = previous || quotaOwners.get(quotaCache.get(connectionId));
+  if (priorOwner && (priorOwner.credential !== credential || priorOwner.importRevision !== importRevision
+    || priorOwner.registration !== registration || priorOwner.projectId !== projectId)) {
+    discardAccountQuota(connectionId);
   }
-}
-
-async function _doRefresh(connectionId, accessToken, providerSpecificData, now, version) {
-  try {
-    const proxyCfg = await resolveConnectionProxyConfig(providerSpecificData || {});
-    if (version !== getQuotaGeneration()) return null;
+  // Record failed probes too. The exact owner token also fences a late
+  // response from an older transport or a replaced credential.
+  const owner = { connectionId, credential, importRevision, registration, projectId, key, at: now, version };
+  setBounded(lastRefreshAt, connectionId, owner, CACHE_LIMITS.usageCache);
+  // The selected credentials contain projected pool fields; they must not
+  // become a legacy fallback when the operator disables that pool.
+  const data = providerSpecificData ? { ...providerSpecificData } : providerSpecificData;
+  const policy = healthFence ? healthFence.original.providerSpecificData : data;
+  const operation = createRefreshOperation(async signal => {
+    const proxyCfg = await resolveConnectionProxyConfig(policy || {});
+    if (signal.aborted || version !== getQuotaGeneration() || lastRefreshAt.get(connectionId) !== owner) return null;
     const proxyOptions = {
       connectionProxyEnabled: proxyCfg.connectionProxyEnabled === true,
       connectionProxyUrl: proxyCfg.connectionProxyUrl || "",
@@ -266,16 +265,48 @@ async function _doRefresh(connectionId, accessToken, providerSpecificData, now, 
       vercelRelayUrl: proxyCfg.vercelRelayUrl || "",
       strictProxy: proxyCfg.strictProxy === true,
     };
+    return getAntigravityUsage(accessToken, data, proxyOptions, {
+      connectionId, projectId, signal, deferRestriction: !!healthFence,
+    });
+  });
+  operation.owner = owner;
+  operation.observers = 0;
+  inflightRefresh.set(key, operation);
+  operation.controller.signal.addEventListener("abort", () => {
+    if (inflightRefresh.get(key) === operation) inflightRefresh.delete(key);
+    if (lastRefreshAt.get(connectionId) === owner) lastRefreshAt.delete(connectionId);
+  }, { once: true });
+  return observeQuota(operation, healthFence);
+}
 
-    const usage = await getAntigravityUsage(accessToken, providerSpecificData, proxyOptions);
-    if (version !== getQuotaGeneration()) return null;
+// Only the I/O is shared. A cancelled or obsolete caller cannot cancel a
+// surviving peer's read or lend its stale write fence to that peer.
+async function observeQuota(operation, healthFence) {
+  const { owner } = operation;
+  const { connectionId, key, version } = owner;
+  operation.observers++;
+  try {
+    const usage = await waitForRefresh(operation, healthFence?.signal);
+    if ((healthFence && !await healthFence.live()) || version !== getQuotaGeneration()
+      || healthFence?.signal?.aborted || operation.controller.signal.aborted || lastRefreshAt.get(connectionId) !== owner) return null;
+    if (usage?.accountPolicyDenied === true && isGoogleAccountPolicyReason(usage.policyReason)) {
+      const { policyReason } = usage;
+      owner.denial = { accountPolicyDenied: true, policyReason, httpStatus: 403, shouldFallback: false };
+      if (healthFence && !operation.recording) {
+        operation.recording = recordProviderAccessFailure(connectionId, policyReason, healthFence);
+        if (await operation.recording && version === getQuotaGeneration() && lastRefreshAt.get(connectionId) === owner) {
+          blockGoogleAccess(connectionId, healthFence.connection.accessToken, "antigravity", null, { committed: true, policyReason });
+        }
+      }
+      return null;
+    }
+    if (operation.published) return operation.published;
     // 401/403 usage responses can contain an empty quotas object plus message.
     // Preserve known cache instead of replacing it with an upstream error response.
     if (!usage?.quotas || usage.message) return null;
 
-    // Update in-memory cache. Caller logs CACHE_BLOCK only if requested model is exhausted.
-    // Strike blocks are re-asserted after every refresh so an optimistic
-    // upstream reading cannot resurrect a pair we just circuit-broke.
+    const now = Date.now();
+    pruneExpiredStrikeBlocks(now);
     // Missing windows can mean denied optional summary access or an unknown
     // fraction. Keep the last known reading; its real reset still bounds blocks.
     const quotas = { ...quotaCache.get(connectionId) };
@@ -285,13 +316,16 @@ async function _doRefresh(connectionId, accessToken, providerSpecificData, now, 
         && known?.remainingPercentage === 0 && Date.parse(known.resetAt) > now;
       quotas[modelId] = preserveReset ? { ...quota, resetAt: known.resetAt } : quota;
     }
-    applyActiveStrikeBlocks(connectionId, quotas);
-    quotaCache.set(connectionId, quotas);
-
+    publish(quotas, owner);
+    operation.published = quotas;
     return quotas;
-  } catch (e) {
-    log.warn("AG_QUOTA", `${connectionId.slice(0, 8)} | refresh failed: ${e.message}`);
+  } catch {
+    if (!healthFence?.signal?.aborted && !operation.controller.signal.aborted) {
+      log.warn("AG_QUOTA", `${connectionId.slice(0, 8)} | quota refresh failed`);
+    }
     return null;
+  } finally {
+    if (--operation.observers === 0 && inflightRefresh.get(key) === operation) inflightRefresh.delete(key);
   }
 }
 
@@ -303,12 +337,14 @@ async function _doRefresh(connectionId, accessToken, providerSpecificData, now, 
  * @param {string} model - model id that 429ed
  * @param {string} accessToken - OAuth access token for quota refresh
  * @param {object} providerSpecificData - per-connection proxy / metadata
- * @returns {number|null} resetAt timestamp ms (for resetsAtMs passthrough) or null (retry next account)
+ * @returns {number|null|object} Reset time, no known reset, or a terminal account-policy refusal.
  */
-export async function handleAntigravityQuotaError(connectionId, status, model, accessToken, providerSpecificData) {
+export async function handleAntigravityQuotaError(connectionId, status, model, accessToken, providerSpecificData, healthFence = null) {
   if (requiresOfficialAgent("antigravity")) return null;
   const version = getQuotaGeneration();
-  if (!connectionId || !model) {
+  model = healthFence?.target || model;
+  const modelKeys = getQuotaModelKeys(model);
+  if (!connectionId || !modelKeys) {
     log.warn("AG_QUOTA", `${String(connectionId).slice(0, 8)} | ${status} on ${model} — missing id/model, skipping quota handling`);
     return null;
   }
@@ -318,10 +354,14 @@ export async function handleAntigravityQuotaError(connectionId, status, model, a
   // The first 409/429 populates cache; concurrent or repeated errors reuse it.
   // Race: inflightRefresh dedups concurrent bursts, so multiple 429s arriving
   // within the same tick share one upstream call and don't amplify the storm.
-  const quotas = await refreshAntigravityQuota(connectionId, accessToken, providerSpecificData);
-  // An old request must not count strikes against a newly imported account.
-  if (version !== getQuotaGeneration()) return null;
+  const quotas = await refreshAntigravityQuota(connectionId, accessToken, providerSpecificData, healthFence);
+  const owner = lastRefreshAt.get(connectionId);
+  if (!owner || owner.credential !== digest([connectionId, accessToken]) || version !== getQuotaGeneration()
+    || healthFence?.signal?.aborted) return null;
+  if (owner.denial) return { ...owner.denial };
+  if (healthFence && (!await healthFence.live() || !healthFence.record("quota"))) return null;
   const quota = getAntigravityModelQuota(quotas || quotaCache.get(connectionId), model);
+  const key = `${connectionId}|${modelKeys[0]}`;
 
   // Strike breaker: count every 429 whose quota reading is either optimistic
   // (remaining > 0) or unavailable (quota API 403/error). 3 within the window
@@ -331,14 +371,14 @@ export async function handleAntigravityQuotaError(connectionId, status, model, a
   // retry" was motivated by 409/429 pairs), and poisoning by transient 409s
   // requires 3 of them inside 60 seconds on the same pair.
   if (!quota || quota.remainingPercentage > 0) {
-    const key = `${connectionId}|${model}`;
+    if (modelKeys[0].length > 256) return null;
     const now = Date.now();
-    // Prune stale windows before counting so a lapsed window doesn't inflate count
+    pruneExpiredStrikeBlocks(now);
     const existing = strikeCounts.get(key);
-    const windowStillOpen = existing && now - existing.windowStart <= STRIKE_WINDOW_MS;
+    const windowStillOpen = existing?.credential === owner.credential && now >= existing.windowStart && now - existing.windowStart <= STRIKE_WINDOW_MS;
     const windowStart = windowStillOpen ? existing.windowStart : now;
     const count = windowStillOpen ? existing.count + 1 : 1;
-    strikeCounts.set(key, { count, windowStart });
+    setBounded(strikeCounts, key, { credential: owner.credential, count, windowStart }, CACHE_LIMITS.usageCache);
     const remainingInWindow = Math.max(0, STRIKE_WINDOW_MS - (now - windowStart));
     const reading = quota ? `${Math.round(quota.remainingPercentage)}%` : "unknown";
     const resetAtStr = quota?.resetAt || "n/a";
@@ -350,13 +390,9 @@ export async function handleAntigravityQuotaError(connectionId, status, model, a
         "AG_QUOTA",
         `${connectionId.slice(0, 8)} | STRIKE_${status} ${model} — ${count}x ${status} (quota ${reading}, resetAt ${resetAtStr}) within ${Math.round((now - windowStart)/1000)}s; CACHE_BLOCK 15m until ${blockedUntilIso} (strike window ${STRIKE_WINDOW_MS/1000}s, block ${STRIKE_BLOCK_MS/60000}m)`
       );
-      // Synthesize a 0% entry in the shared cache so the auth pre-filter skips
-      // this pair on subsequent requests too, not just the current retry loop
-      // (the chat handler does not persist modelLock_* for this path).
-      const cached = quotaCache.get(connectionId) || {};
-      cached[model] = { remainingPercentage: 0, resetAt: blockedUntilIso };
-      quotaCache.set(connectionId, cached);
-      strikeBlocks.set(key, blockedUntil);
+      // Even a failed observation needs a holder for the synthetic overlay.
+      if (!quotaCache.has(connectionId)) publish({}, owner);
+      setBounded(strikeBlocks, key, { credential: owner.credential, until: blockedUntil }, CACHE_LIMITS.usageCache);
       return blockedUntil;
     }
     log.info(
@@ -370,7 +406,7 @@ export async function handleAntigravityQuotaError(connectionId, status, model, a
   // This is the "honest 0%": quota API correctly says exhausted. The resetAt
   // is authoritative — trust it, and reset strike state since the 0% explains
   // the 429 (no need for circuit breaker).
-  strikeCounts.delete(`${connectionId}|${model}`);
+  strikeCounts.delete(key);
   // Also opportunistically prune any expired blocks for this connection so
   // successful 0% doesn't leave stale TTL entries for other models.
   pruneExpiredStrikeBlocks();

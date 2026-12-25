@@ -6,7 +6,7 @@ const io = vi.hoisted(() => {
   const state = {
     direct: [], nativeFetch, pinnedFetch: vi.fn(), account: null,
     credentials: vi.fn(), mark: vi.fn(), clear: vi.fn(), refresh: vi.fn(),
-    settings: vi.fn(), combos: vi.fn(),
+    settings: vi.fn(), combos: vi.fn(), update: vi.fn(),
   };
   state.trap = (url, init) => {
     const target = new URL(String(url));
@@ -32,7 +32,7 @@ vi.mock("node:dns", async original => {
   return { ...actual, default: { ...actual.default, promises: { ...actual.default.promises, lookup } } };
 });
 vi.mock("@/lib/localDb", () => ({
-  getSettings: io.settings, getCombos: io.combos, isApiKeyRequired: () => false,
+  getSettings: io.settings, getCombos: io.combos, isApiKeyRequired: () => false, updateProviderConnection: io.update,
 }));
 vi.mock("@/sse/services/auth.js", () => ({
   getProviderCredentials: io.credentials, markAccountUnavailable: io.mark,
@@ -200,15 +200,26 @@ describe("web safety and caller cancellation", () => {
     });
   });
 
-  it("preserves the configured trusted SearXNG local contract without an account proxy", async () => {
+  it("uses the guarded, pinned operator SearXNG endpoint only with local trust", async () => {
     await withServer((_request, response) => {
       response.setHeader("Content-Type", "application/json");
       response.end(JSON.stringify({ results: [{ title: "Fixture", url: "https://example.test/source", content: "Local result" }] }));
     }, async origin => {
-      const result = await handleSearchCore({ body: { query: "fixture" }, provider: { id: "searxng" },
-        providerConfig: { authType: "none", baseUrl: `${origin}/search` }, credentials: null });
+      const options = { body: { query: "fixture" }, provider: { id: "searxng" },
+        providerConfig: { authType: "none", baseUrl: `${origin}/search` }, credentials: null };
+      expect(await handleSearchCore(options)).toMatchObject({ success: false, localFailure: true });
+      expect(io.pinnedFetch).not.toHaveBeenCalled();
+      io.pinnedFetch.mockImplementationOnce((url, init) => {
+        expect(url.origin).toBe(origin);
+        expect(init.redirect).toBe("manual");
+        expect(init.dispatcher).toBeDefined();
+        return io.nativeFetch(url, { ...init, dispatcher: undefined });
+      });
+      const result = await handleSearchCore({ ...options, trustedLocal: true });
       expect(result.success).toBe(true);
       expect(result.data.results[0]).toMatchObject({ title: "Fixture", snippet: "Local result" });
+      expect(io.pinnedFetch).toHaveBeenCalledOnce();
+      expect(io.direct).toEqual([]);
     });
   });
 
@@ -217,6 +228,108 @@ describe("web safety and caller cancellation", () => {
     expect(result.success).toBe(false);
     expect(io.pinnedFetch).not.toHaveBeenCalled();
     expect(io.direct).toEqual([]);
+  });
+
+  it("routes a SearXNG combo locally only for a verified, unforwarded peer and never follows redirects", async () => {
+    vi.stubEnv("KITSUNE_ROUTER_PEER_TOKEN", "synthetic-web-peer");
+    io.combos.mockResolvedValue([{ name: "search-combo", models: ["searxng/search", "serper"] }]);
+    const search = (headers, options) => handleSearch(new Request("http://localhost/v1/search", {
+      method: "POST", headers: { "x-kitsune-router-real-ip": "127.0.0.1", ...headers },
+      body: JSON.stringify({ model: "search-combo", query: "fixture", provider_options: options, trustedLocal: true }),
+    }));
+    const local = { "x-kitsune-router-peer-token": "synthetic-web-peer" };
+    for (const headers of [{}, { ...local, "x-kitsune-router-via-proxy": "1" }, { ...local, origin: "https://other.example" }]) {
+      const denied = await search(headers);
+      expect(denied.status).toBe(502);
+      expect(denied.headers.get("x-should-retry")).toBe("false");
+    }
+    expect((await search(local, { baseUrl: "http://127.0.0.1:1234" })).status).toBe(400);
+    expect(io.pinnedFetch).not.toHaveBeenCalled();
+    io.pinnedFetch.mockResolvedValueOnce(Response.json({ number_of_results: 82, results: [{ title: "Local", url: target }] }))
+      .mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: "http://169.254.169.254/private" } }));
+    const ok = await search(local);
+    expect(ok.status).toBe(200);
+    const data = await ok.json();
+    expect(data.results[0]).toMatchObject({ title: "Local", citation: { rank: 1, provider: "searxng" } });
+    expect(data.metrics.total_results_available).toBe(82);
+    expect((await search(local)).status).toBe(502);
+    expect(io.pinnedFetch).toHaveBeenCalledTimes(2);
+    expect(io.credentials).not.toHaveBeenCalled();
+    expect(io.direct).toEqual([]);
+  });
+
+  it.each([{ proxyPoolId: "configured" }, { rotateStrategy: "round-robin" }])("does not ignore a no-auth combo egress plan %j", async policy => {
+    io.settings.mockResolvedValue({ providerStrategies: { searxng: policy } });
+    io.combos.mockResolvedValue([{ name: "search-combo", models: ["searxng", "serper"] }]);
+    const response = await handleSearch(new Request("http://localhost/v1/search", {
+      method: "POST", body: JSON.stringify({ provider: "search-combo", query: "test",
+        provider_options: { baseUrl: "https://search.example.test" } }),
+    }));
+    expect(response.status).toBe(502);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(io.credentials).not.toHaveBeenCalled();
+    expect(io.pinnedFetch).not.toHaveBeenCalled();
+    expect(io.direct).toEqual([]);
+  });
+
+  it("pins saved Ollama search endpoints and refuses their redirects without rotating accounts", async () => {
+    io.account = account({ baseUrl: "https://ollama.example.test/api/web_search" });
+    io.pinnedFetch.mockResolvedValueOnce(new Response(null, { status: 307, headers: { location: "https://trap.example.test/" } }));
+    const response = await handleSearch(new Request("http://localhost/v1/search", {
+      method: "POST", body: JSON.stringify({ provider: "ollama-search", query: "test" }),
+    }));
+    expect(response.status).toBe(502);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(io.pinnedFetch).toHaveBeenCalledOnce();
+    const [url, init] = io.pinnedFetch.mock.calls[0];
+    expect(url.href).toBe("https://ollama.example.test/api/web_search");
+    expect(init.headers.get("authorization")).toBe("Bearer synthetic-web-routing-key");
+    expect(init.dispatcher).toBeDefined();
+    expect(io.mark).not.toHaveBeenCalled();
+    expect(io.direct).toEqual([]);
+  });
+
+  it.each([
+    ["search", "serper", 403], ["fetch", "jina-reader", 401],
+  ])("stops %s on a typed account refusal, persisting only allowlisted state against the refreshed registration", async (kind, provider, status) => {
+    io.account = account({});
+    const expected = { connection: { id: io.account.connectionId, provider }, importRevision: 7 };
+    Object.defineProperty(io.account, "_writeFence", { value: expected });
+    io.update.mockResolvedValueOnce(true);
+    io.combos.mockResolvedValue([{ name: "blocked", models: [provider, "tavily"] }]);
+    io.pinnedFetch.mockResolvedValueOnce(Response.json({ error: {
+      code: status === 403 ? "account_suspended" : "api_key_revoked", message: "sensitive private account detail",
+    } }, { status }));
+    const request = new Request(`http://localhost/v1/${kind}`, { method: "POST", body: JSON.stringify({
+      provider: "blocked", ...(kind === "search" ? { query: "fixture" } : { url: target }),
+    }) });
+    const response = await (kind === "search" ? handleSearch(request) : handleFetch(request));
+    expect(response.status).toBe(status);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(await response.text()).not.toContain("sensitive private");
+    expect(io.update).toHaveBeenCalledExactlyOnceWith(io.account.connectionId, expect.objectContaining({
+      isActive: false, providerAccessFailure: status === 403 ? "account_suspended" : "credential_revoked",
+      testStatus: status === 403 ? "restricted" : "needs_reauth",
+    }), expect.objectContaining({ expected: { ...expected, signal: request.signal } }));
+    expect(JSON.stringify(io.update.mock.calls[0][1])).not.toContain("sensitive private");
+    expect(io.mark).not.toHaveBeenCalled();
+    expect(io.pinnedFetch).toHaveBeenCalledOnce();
+  });
+
+  it("does not turn a request refusal or echoed credential code into a persisted account restriction", async () => {
+    io.account = account({});
+    io.combos.mockResolvedValue([{ name: "restricted", models: ["serper", "tavily"] }]);
+    io.pinnedFetch.mockResolvedValueOnce(Response.json({ error: {
+      code: "client_not_allowed", message: "account_suspended", providerAccessFailure: "account_suspended",
+    } }, { status: 403 }));
+    const response = await handleSearch(new Request("http://localhost/v1/search", {
+      method: "POST", body: JSON.stringify({ model: "restricted", query: "fixture" }),
+    }));
+    expect(response.status).toBe(403);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(io.update).not.toHaveBeenCalled();
+    expect(io.mark).not.toHaveBeenCalled();
+    expect(io.pinnedFetch).toHaveBeenCalledOnce();
   });
 
   it("keeps WebFetch native output while refusing a public-to-private redirect", async () => {

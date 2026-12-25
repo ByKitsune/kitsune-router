@@ -82,6 +82,8 @@ const LOCAL_ONLY_PATHS = [
   "/api/headroom/extras",
   "/api/headroom/proxy",
   "/api/pxpipe/install",
+  "/api/pxpipe/health",
+  "/api/pxpipe/logs",
   "/api/pxpipe/start",
   "/api/pxpipe/restart",
   "/api/pxpipe/stop",
@@ -230,6 +232,12 @@ export const __test__ = {
 
 export async function proxy(request) {
   const pathname = request.nextUrl.pathname.replace(/\/+$/, "") || "/";
+  // Sidebar visibility is not authorization. The live diagnostic can use
+  // saved credentials, whereas console-logs is a separate dashboard feature.
+  if (process.env.ENABLE_TRANSLATOR !== "true"
+      && (pathname === "/dashboard/translator" || pathname === "/api/translator/translate" || pathname === "/api/translator/send")) {
+    return NextResponse.json({ error: "Not found" }, { status: 404, headers: { "Cache-Control": "no-store" } });
+  }
   const isDashboardPage = pathname === "/dashboard" || pathname.startsWith("/dashboard/");
   const isDashboardApi = pathname.startsWith("/api/") &&
     !PUBLIC_API_PATHS.has(pathname) && !isPublicLlmApi(pathname);
@@ -270,6 +278,10 @@ export async function proxy(request) {
     if (request.method === "OPTIONS") return NextResponse.next();
     if (await canAccessPublicLlmApi(request)) return NextResponse.next();
     const body = buildErrorBody(401, "API key required for remote API access");
+    if (/^\/(?:api\/)?v1beta(?:\/|$)/.test(pathname)) {
+      const { message, request_id } = body.error;
+      body.error = { code: 401, status: "UNAUTHENTICATED", message, request_id };
+    }
     return NextResponse.json(body, { status: 401, headers: { "x-request-id": body.error.request_id } });
   }
 

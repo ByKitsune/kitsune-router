@@ -49,15 +49,25 @@ describe("quota caps outside the inference selector (#6243)", () => {
     for (const call of [io.resolve, io.fetch, io.getExecutor, io.ping, io.update]) expect(call).not.toHaveBeenCalled();
   });
 
-  it.each(["capped", "changed", "replaced", "stable"])("rechecks the same account and proxy on translator retry (%s)", async mode => {
+  it("never routes an active operator pause through a direct diagnostic or another account", async () => {
+    const original = { ...row, provider: "openai", pausedUntil: "2090-02-03T01:45:00Z" };
+    io.list.mockResolvedValue([original, { ...original, id: "other", pausedUntil: null }]);
+    const result = await send(request({ provider: original.provider, model: "m", body: {} }));
+    expect(result.status).toBe(409);
+    expect(io.getExecutor).not.toHaveBeenCalled();
+    expect(io.resolve).not.toHaveBeenCalled();
+  });
+
+  it.each(["capped", "changed", "replaced", "paused", "stable"])("rechecks the same account and proxy on translator retry (%s)", async mode => {
     const original = { ...row, quotaCaps: null };
     const current = { ...original, accessToken: "refreshed" };
     if (mode === "capped") current.quotaCaps = { weekly: 60 };
+    if (mode === "paused") current.pausedUntil = "2090-02-03T01:45:00Z";
     if (mode === "changed") current.providerSpecificData = { proxyPoolId: "new" };
     if (mode === "replaced") io.update.mockRejectedValueOnce({ code: "STALE_CONNECTION_WRITE" });
     io.list.mockResolvedValueOnce([original]).mockResolvedValue([current]);
     const execute = vi.fn().mockResolvedValueOnce({ response: new Response(null, { status: 401 }) })
-      .mockResolvedValue({ response: new Response("result") });
+      .mockResolvedValue({ response: Response.json({ object: "response", status: "completed", output: [] }) });
     const refreshCredentials = vi.fn().mockResolvedValue({ accessToken: "refreshed" });
     io.getExecutor.mockReturnValue({ execute, refreshCredentials });
     const res = await send(request({ provider: "codex", model: "m", body: { model: "m" } }));

@@ -29,8 +29,7 @@ if (managedShutdown) {
   const stop = () => {
     if (stopping) return;
     stopping = true;
-    const configured = Number(process.env.KITSUNE_ROUTER_SHUTDOWN_DEADLINE_MS || 15000);
-    const deadlineMs = Number.isSafeInteger(configured) && configured > 0 ? configured : 15000;
+    const deadlineMs = boundedInteger(process.env.KITSUNE_ROUTER_SHUTDOWN_DEADLINE_MS, 15000, 1, 2_147_483_647);
     const forceExit = setTimeout(() => process.exit(1), deadlineMs);
     runShutdownHooks({ deadlineMs }).then(() => {
       clearTimeout(forceExit);
@@ -63,6 +62,7 @@ const INFERENCE_REQUEST_BODY_BYTES = 32 * MEBIBYTE;
 const INFERENCE_REQUEST_PATH = /^\/(?:api\/)?(?:v1(?:beta)?|codex|responses)(?:[/?]|$)/;
 
 function boundedInteger(value, fallback, minimum, maximum) {
+  if (!value || !/^\d+$/.test(value.trim())) return fallback;
   const number = Number(value);
   return Number.isSafeInteger(number) && number >= minimum && number <= maximum ? number : fallback;
 }
@@ -202,45 +202,13 @@ http.createServer = (...args) => {
     // e.g. /_next/static/chunks/app/(dashboard)/dashboard/providers/%5Bid%5D/page-*.js
     // Browser encodes [ ] ( ) but disk files are decoded. Without this, ChunkLoadError 2134.
     // Whitelist-only decode to avoid %2F/%2E path-traversal over-decode.
-    if (req.url && req.url.includes("%") && req.url.includes("/_next/static/")) {
-      try {
-        const url = new URL(req.url, "http://localhost");
-        if (url.pathname.startsWith("/_next/static/") && url.pathname.includes("%")) {
-          // Only decode brackets/parens/curly that Next uses for route groups/dynamic segments
-          const decodedPath = url.pathname.replace(/%(2F|2E|28|29|5B|5D|7B|7D)/gi, (m) => {
-            try {
-              return decodeURIComponent(m);
-            } catch {
-              return m;
-            }
-          });
-          // Guard against traversal after decode
-          if (decodedPath !== url.pathname && !decodedPath.includes("..") && !decodedPath.includes("//")) {
-            req.url = decodedPath + url.search;
-          } else if (decodedPath !== url.pathname) {
-            // Fallback to safe 4-code replace if traversal detected
-            const safe = url.pathname
-              .replace(/%28/gi, "(")
-              .replace(/%29/gi, ")")
-              .replace(/%5B/gi, "[")
-              .replace(/%5D/gi, "]");
-            if (safe !== url.pathname) req.url = safe + url.search;
-          }
-        }
-      } catch {
-        // Fallback for malformed URI — handle known encodings only, preserve query
-        const qIdx = req.url.indexOf("?");
-        const pathOnly = qIdx === -1 ? req.url : req.url.slice(0, qIdx);
-        const search = qIdx === -1 ? "" : req.url.slice(qIdx);
-        if (pathOnly.startsWith("/_next/static/")) {
-          const decoded = pathOnly
-            .replace(/%28/gi, "(")
-            .replace(/%29/gi, ")")
-            .replace(/%5B/gi, "[")
-            .replace(/%5D/gi, "]");
-          if (decoded !== pathOnly) req.url = decoded + search;
-        }
-      }
+    if (req.url?.startsWith("/_next/static/") && req.url.includes("%")) {
+      // A URL round trip would also normalize encoded dot segments. Keep the
+      // original path and query intact except for the six permitted escapes.
+      const query = req.url.indexOf("?");
+      const pathname = query === -1 ? req.url : req.url.slice(0, query);
+      const decoded = pathname.replace(/%(?:28|29|5B|5D|7B|7D)/gi, decodeURIComponent);
+      if (decoded !== pathname) req.url = query === -1 ? decoded : decoded + req.url.slice(query);
     }
 
     // Low-latency streaming tuning: disable Nagle's algorithm (TCP_NODELAY) and enable TCP Keep-Alive
@@ -300,16 +268,14 @@ http.createServer = (...args) => {
 
     const socketIp = req.socket && req.socket.remoteAddress ? req.socket.remoteAddress : "";
     const xff = req.headers["x-forwarded-for"];
-    const xRealIp = req.headers["x-real-ip"];
-    const viaProxy = Boolean(xff || xRealIp || req.headers["x-forwarded-host"] ||
-      req.headers["x-forwarded-proto"] || req.headers.forwarded);
+    const viaProxy = xff !== undefined || req.headers["x-real-ip"] !== undefined || req.headers["x-forwarded-host"] !== undefined
+      || req.headers["x-forwarded-proto"] !== undefined || req.headers.forwarded !== undefined;
     const isLoopbackProxy = socketIp === "127.0.0.1" || socketIp === "::1" || socketIp === "::ffff:127.0.0.1";
     // Only a valid rightmost XFF address appended by the loopback proxy is
     // trusted. A lone X-Real-IP must not create attacker-controlled rate-limit
     // buckets. Keep viaProxy even when the address is unusable: the proxy's
     // loopback socket does not grant the remote caller local privileges.
-    const xffHops = xff ? String(xff).split(",") : [];
-    const lastHop = xffHops.at(-1)?.trim() || "";
+    const lastHop = typeof xff === "string" ? xff.slice(xff.lastIndexOf(",") + 1).trim() : "";
     const proxyIp = isIP(lastHop) ? lastHop : "";
     const ip = isLoopbackProxy && proxyIp ? proxyIp : socketIp;
     delete req.headers["x-kitsune-router-real-ip"];
@@ -326,10 +292,20 @@ http.createServer = (...args) => {
     return handler(req, res);
   };
   const server = origCreate(...rest, wrapped);
-  const configuredKeepAlive = Number(process.env.KITSUNE_ROUTER_HTTP_KEEP_ALIVE_MS || 65000);
-  server.keepAliveTimeout = Number.isSafeInteger(configuredKeepAlive) && configuredKeepAlive >= 1000 && configuredKeepAlive <= 600000 ? configuredKeepAlive : 65000;
+  server.keepAliveTimeout = boundedInteger(process.env.KITSUNE_ROUTER_HTTP_KEEP_ALIVE_MS, 65000, 1000, 600000);
   server.headersTimeout = Math.max(66000, server.keepAliveTimeout + 1000);
   if (managedShutdown) {
+    // A launcher may only announce its own listener, not a helper server
+    // in this process or another application that won a race for the port.
+    if (process.connected && typeof process.send === "function" && process.env.KITSUNE_ROUTER_LAUNCH_ADDRESS) {
+      server.once("listening", () => {
+        const bound = server.address();
+        if (bound?.port === Number(process.env.PORT) && bound.address === process.env.KITSUNE_ROUTER_LAUNCH_ADDRESS &&
+            !isShuttingDown() && process.connected && typeof process.send === "function") {
+          process.send({ type: "kitsune-router:listening", port: bound.port }, () => {});
+        }
+      });
+    }
     const sockets = new Set();
     const activeBySocket = new Map();
     server.on("connection", socket => {
@@ -427,13 +403,24 @@ http.createServer = (...args) => {
       const res = new http.ServerResponse(replay);
       res.shouldKeepAlive = false;
       res.assignSocket(socket);
-      res.once("finish", () => {
+      // This is an upgraded socket: the ordinary HTTP parser no longer
+      // owns response completion. Close-delimited async GETs require EOF,
+      // but the last write must drain before destroying the transport.
+      const abandon = () => {
         release();
-        socket.end();
-      });
-      Promise.resolve().then(() => wrapped(replay, res)).catch((error) => {
-        console.error("Failed to downgrade h2c request", error);
         socket.destroy();
+      };
+      res.once("error", abandon);
+      res.once("close", abandon);
+      res.once("finish", () => {
+        res.off("close", abandon);
+        release();
+        if (res.socket === socket) res.detachSocket(socket);
+        if (!socket.destroyed) socket.end(() => socket.destroy());
+      });
+      Promise.resolve().then(() => wrapped(replay, res)).catch(() => {
+        console.error("Failed to downgrade h2c request");
+        abandon();
       });
     };
 

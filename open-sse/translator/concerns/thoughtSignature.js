@@ -54,89 +54,210 @@ export function validateThoughtSignature(signature, param = "thoughtSignature") 
   return signature;
 }
 
-// ProtoJSON uses null to represent an unset field and accepts the original
-// protobuf spelling. A null alias must not shadow a real tool call or result.
-function normalizeToolPartField(part, key, alias, param) {
-  const canonical = part[key];
-  const alternative = part[alias];
-  const value = canonical ?? alternative;
-  const invalid = value != null && (typeof value !== "object" || Array.isArray(value));
-  if (invalid || (canonical != null && alternative != null)) {
-    throw Object.assign(new Error(`Supply a single ${key} or ${alias} object on a Gemini part.`), {
-      code: "unsupported_parameter", param: `${param}.${key}`,
-    });
+const TOOL_FIELDS = [
+  ["functionCall", "function_call"], ["functionResponse", "function_response"],
+  ["toolCall", "tool_call"], ["toolResponse", "tool_response"],
+];
+const EXTRA_FIELDS = ["extra_content", "extraContent"];
+const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
+
+function invalidHistory(param, message) {
+  throw Object.assign(new Error(message), {
+    code: "unsupported_parameter", type: "invalid_request_error", status: 400, param,
+  });
+}
+
+// Matching aliases are one value, not alternative sources of authority. Do
+// not trim, re-encode, or select a preferred spelling of conflicting bytes.
+function addSignature(current, value, param) {
+  if (typeof value === "string" && !value.trim()) return current;
+  if (current === undefined) return validateThoughtSignature(value, param);
+  if (current !== value) throw thoughtSignatureError(param);
+  return current;
+}
+
+function readSignatureFields(source, current, param) {
+  if (source.thoughtSignature != null) current = addSignature(current, source.thoughtSignature, `${param}.thoughtSignature`);
+  if (source.thought_signature != null) current = addSignature(current, source.thought_signature, `${param}.thought_signature`);
+  return current;
+}
+
+function readExtensions(source, current, param) {
+  if (source.extra_content == null && source.extraContent == null) return current;
+  for (const key of EXTRA_FIELDS) {
+    const extra = source[key];
+    if (extra == null) continue;
+    if (!record(extra)) invalidHistory(`${param}.${key}`, "Google extension metadata must be an object.");
+    if (extra.google == null) continue;
+    if (!record(extra.google)) invalidHistory(`${param}.${key}.google`, "Google signature metadata must be an object.");
+    current = readSignatureFields(extra.google, current, `${param}.${key}.google`);
   }
-  if (alternative === undefined && canonical !== null) return part;
-  const result = { ...part };
-  delete result[alias];
-  if (value == null) delete result[key];
-  else result[key] = value;
+  return current;
+}
+
+// Chat puts the Google metadata on the tool call or typed content block.
+export function googleExtensionSignature(source, param) {
+  return readExtensions(source, undefined, param);
+}
+
+function readCarrier(source, current, param) {
+  current = readSignatureFields(source, current, param);
+  return readExtensions(source, current, param);
+}
+
+// Remove only consumed carriers. Provider metadata beside a signature, as
+// well as arbitrary keys inside arguments and result Structs, are not aliases.
+function writeCarrier(source, signature, result = source) {
+  if (source.thoughtSignature !== signature || source.thought_signature !== undefined) {
+    if (result === source) result = { ...source };
+    delete result.thought_signature;
+    if (signature === undefined) delete result.thoughtSignature;
+    else result.thoughtSignature = signature;
+  }
+  if (source.extra_content === undefined && source.extraContent === undefined) return result;
+  for (const key of EXTRA_FIELDS) {
+    const extra = source[key];
+    if (extra === undefined) continue;
+    const google = extra?.google;
+    if (google && google.thoughtSignature === undefined && google.thought_signature === undefined && Object.keys(google).length) continue;
+    if (extra && google === undefined && Object.keys(extra).length) continue;
+    const remaining = { ...extra };
+    if (google) {
+      const fields = { ...google };
+      delete fields.thoughtSignature;
+      delete fields.thought_signature;
+      if (Object.keys(fields).length) remaining.google = fields;
+      else delete remaining.google;
+    } else delete remaining.google;
+    if (result === source) result = { ...source };
+    if (Object.keys(remaining).length) result[key] = remaining;
+    else delete result[key];
+  }
   return result;
 }
 
-// Keep the original signature on its own Part. Unset aliases are absent;
-// supplied nonempty fields must be valid and agree byte-for-byte.
+function normalizeResponseParts(response, param) {
+  if (!Array.isArray(response.parts)) invalidHistory(param, "Google function response parts must be an array.");
+  let parts = response.parts;
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (!record(part)) invalidHistory(`${param}[${i}]`, "Expected a Google function response part.");
+    const normalized = writeCarrier(part, readCarrier(part, undefined, `${param}[${i}]`));
+    if (normalized === part) continue;
+    if (parts === response.parts) parts = parts.slice();
+    parts[i] = normalized;
+  }
+  return parts === response.parts ? response : { ...response, parts };
+}
+
+// ProtoJSON null means unset, including on an inactive oneof arm. A real
+// call and a result cannot share one Part; separate Parts keep their order.
 export function normalizeThoughtSignaturePart(part, param = "part") {
-  if (!part || typeof part !== "object") return part;
+  if (!record(part)) invalidHistory(param, "Expected a Google history part.");
+  let signature = readCarrier(part, undefined, param);
   if (part.functionCall === undefined && part.function_call === undefined &&
       part.functionResponse === undefined && part.function_response === undefined &&
-      part.thoughtSignature === undefined && part.thought_signature === undefined) return part;
-  let result = normalizeToolPartField(part, "functionCall", "function_call", param);
-  result = normalizeToolPartField(result, "functionResponse", "function_response", param);
-  const { thoughtSignature, thought_signature, functionCall } = result;
-  const nestedCamel = functionCall?.thoughtSignature;
-  const nestedSnake = functionCall?.thought_signature;
-  if (thoughtSignature === undefined && thought_signature === undefined && nestedCamel === undefined && nestedSnake === undefined) return result;
-  const signatures = [thoughtSignature, thought_signature, nestedCamel, nestedSnake]
-    .filter(value => value != null && !(typeof value === "string" && value.trim() === ""));
-  const signatureParam = `${param}.thoughtSignature`;
-  for (const signature of signatures) validateThoughtSignature(signature, signatureParam);
-  if (signatures.some(signature => signature !== signatures[0])) throw thoughtSignatureError(signatureParam);
-  if (thoughtSignature === signatures[0] && thought_signature === undefined && nestedCamel === undefined && nestedSnake === undefined) return result;
-  result = { ...result };
-  if (signatures.length) result.thoughtSignature = signatures[0];
-  else delete result.thoughtSignature;
-  delete result.thought_signature;
-  if (nestedCamel !== undefined || nestedSnake !== undefined) {
-    result.functionCall = { ...functionCall };
-    delete result.functionCall.thoughtSignature;
-    delete result.functionCall.thought_signature;
+      part.toolCall === undefined && part.tool_call === undefined &&
+      part.toolResponse === undefined && part.tool_response === undefined) {
+    return writeCarrier(part, signature);
   }
-  return result;
-}
-
-// Google's documented Gemini 3 rule validates the first parallel call in every
-// step of the current turn. Other parallel calls can legitimately be unsigned.
-// Older model histories and image models may omit signatures; supplied opaque
-// signatures always remain attached to the exact part that carried them.
-export function validateGoogleThoughtSignatures(contents, model, param = "contents") {
-  let currentTurn = 0;
-  let normalizedContents = contents;
-  for (let i = 0; i < (contents || []).length; i++) {
-    const turn = contents[i];
-    let normalizedParts = turn.parts;
-    for (let j = 0; j < (turn.parts || []).length; j++) {
-      const part = turn.parts[j];
-      const normalized = normalizeThoughtSignaturePart(part, `${param}[${i}].parts[${j}]`);
-      if (normalized !== part) {
-        if (normalizedParts === turn.parts) normalizedParts = [...turn.parts];
-        normalizedParts[j] = normalized;
+  let result = part;
+  let active;
+  for (const [key, alias] of TOOL_FIELDS) {
+    const canonical = part[key];
+    const alternative = part[alias];
+    if (canonical === undefined && alternative === undefined) continue;
+    const value = canonical ?? alternative;
+    let normalized = value;
+    if (value != null) {
+      const path = `${param}.${key}`;
+      if (!record(value) || (canonical != null && alternative != null)) {
+        invalidHistory(path, `Supply a single ${key} or ${alias} object on a Gemini part.`);
+      }
+      if (active) invalidHistory(path, "Use separate Google parts for each tool call or response.");
+      active = key;
+      if ((key === "functionCall" || key === "functionResponse") && value.id != null && typeof value.id !== "string") {
+        invalidHistory(`${path}.id`, "Google function identifiers must be strings.");
+      }
+      if (key === "functionCall") {
+        if (typeof value.name !== "string" || !value.name.trim()) invalidHistory(`${path}.name`, "Google function calls require a name.");
+        if (value.args != null && !record(value.args)) invalidHistory(`${path}.args`, "Google function arguments must be an object.");
+      }
+      signature = readCarrier(value, signature, path);
+      normalized = writeCarrier(value, undefined);
+      if (key === "functionResponse" && value.parts != null) {
+        normalized = normalizeResponseParts(normalized, `${path}.parts`);
       }
     }
-    if (normalizedParts !== turn.parts) {
-      if (normalizedContents === contents) normalizedContents = [...contents];
-      normalizedContents[i] = { ...turn, parts: normalizedParts };
+    if (alternative === undefined && canonical === normalized && canonical !== null) continue;
+    if (result === part) result = { ...part };
+    delete result[alias];
+    if (normalized == null) delete result[key];
+    else result[key] = normalized;
+  }
+  return writeCarrier(part, signature, result);
+}
+
+export function googleHistoryRole(turn, hasCall, hasResponse, param) {
+  if (turn.role != null && typeof turn.role !== "string") invalidHistory(param, "Expected a Google history role.");
+  if (hasCall) return GEMINI_ROLE.MODEL;
+  if (hasResponse) return GEMINI_ROLE.USER;
+  if (turn.role === GEMINI_ROLE.MODEL || turn.role === GEMINI_ROLE.USER) return turn.role;
+  const role = turn.role?.trim().toLowerCase();
+  if (!role) return turn.parts?.some(part => part.thought === true) ? GEMINI_ROLE.MODEL : GEMINI_ROLE.USER;
+  if (role !== GEMINI_ROLE.MODEL && role !== GEMINI_ROLE.USER) invalidHistory(param, "Use a model or user role for Google history.");
+  return role;
+}
+
+function isUserInput(part) {
+  if (part.thought === true) return false;
+  if (typeof part.text === "string" && part.text.trim()) return true;
+  const data = (part.inlineData ?? part.inline_data)?.data;
+  const file = part.fileData ?? part.file_data;
+  const uri = file?.fileUri ?? file?.file_uri;
+  return (typeof data === "string" && data.length > 0) || (typeof uri === "string" && uri.trim() !== "");
+}
+
+// Gemini 3 requires the first parallel function call of each current-turn
+// step. Defer missing-signature errors until a genuine new user prompt can
+// retire the earlier turn. Corrupt supplied values are invalid in any turn.
+export function validateGoogleThoughtSignatures(contents, model, param = "contents") {
+  if (contents == null) return contents;
+  if (!Array.isArray(contents)) invalidHistory(param, "Google contents must be an array.");
+  const requireFirst = /(?:^|\/)gemini-3(?:$|[-.])/i.test(model) && !/image/i.test(model);
+  let missing;
+  let normalizedContents = contents;
+  for (let i = 0; i < contents.length; i++) {
+    const turn = contents[i];
+    const path = `${param}[${i}]`;
+    if (!record(turn)) invalidHistory(path, "Expected a Google history turn.");
+    if (turn.parts != null && !Array.isArray(turn.parts)) invalidHistory(`${path}.parts`, "Google history parts must be an array.");
+    let parts = turn.parts;
+    let firstCall = -1;
+    let hasResponse = false;
+    let hasToolResponse = false;
+    for (let j = 0; j < (parts?.length || 0); j++) {
+      const part = normalizeThoughtSignaturePart(parts[j], `${path}.parts[${j}]`);
+      if (part !== parts[j]) {
+        if (parts === turn.parts) parts = parts.slice();
+        parts[j] = part;
+      }
+      if (firstCall < 0 && part.functionCall) firstCall = j;
+      if (part.functionResponse) hasResponse = true;
+      if (part.toolResponse) hasToolResponse = true;
     }
-    if (turn.role === GEMINI_ROLE.USER && !(normalizedParts || []).some(part => part?.functionResponse)) currentTurn = i;
+    const role = googleHistoryRole(turn, firstCall >= 0, hasResponse, `${path}.role`);
+    if (parts !== turn.parts || role !== turn.role) {
+      if (normalizedContents === contents) normalizedContents = contents.slice();
+      normalizedContents[i] = { ...turn, role, parts };
+    }
+    if (!requireFirst) continue;
+    if (missing && role === GEMINI_ROLE.USER && !hasResponse && !hasToolResponse && parts?.some(isUserInput)) missing = undefined;
+    if (!missing && firstCall >= 0 && !parts[firstCall].thoughtSignature) {
+      missing = `${path}.parts[${firstCall}].thoughtSignature`;
+    }
   }
-  if (!/(?:^|\/)gemini-3(?:$|[-.])/i.test(String(model || "")) || /image/i.test(model)) return normalizedContents;
-  for (let i = currentTurn; i < (normalizedContents || []).length; i++) {
-    const turn = normalizedContents[i];
-    if (turn.role !== GEMINI_ROLE.MODEL) continue;
-    const j = (turn.parts || []).findIndex(part => part?.functionCall);
-    if (j < 0) continue;
-    if (!turn.parts[j].thoughtSignature) throw thoughtSignatureError(`${param}[${i}].parts[${j}].thoughtSignature`, true);
-  }
+  if (missing) throw thoughtSignatureError(missing, true);
   return normalizedContents;
 }
 

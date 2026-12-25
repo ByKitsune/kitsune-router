@@ -1,7 +1,7 @@
 const api = require("../api/client");
 const { prompt, confirm, pause } = require("../utils/input");
 const { clearScreen, showStatus, showHeader } = require("../utils/display");
-const { formatDate, getRelativeTime } = require("../utils/format");
+const { endpointLabel, terminalText } = require("../utils/format");
 const { showMenuWithBack } = require("../utils/menuHelper");
 const { copyToClipboard } = require("../utils/clipboard");
 
@@ -171,7 +171,7 @@ function getAuthType(providerId) {
  * @returns {Object} Map of providerId -> count
  */
 function countConnectionsByProvider(connections) {
-  const counts = {};
+  const counts = Object.create(null);
   connections.forEach(conn => {
     const providerId = conn.provider || conn.providerId;
     counts[providerId] = (counts[providerId] || 0) + 1;
@@ -195,8 +195,8 @@ async function showProvidersMenu(breadcrumb = []) {
         const count = data.counts[provider.id] || 0;
         return `${provider.name} (OAuth) - ${count} Connected`;
       },
-      action: async (data) => {
-        await showProviderDetail(provider.id, "oauth", data.connections, [...breadcrumb, provider.name]);
+      action: async () => {
+        await showProviderDetail(provider.id, "oauth", [...breadcrumb, provider.name]);
         return true;
       }
     });
@@ -210,8 +210,8 @@ async function showProvidersMenu(breadcrumb = []) {
         const count = data.counts[provider.id] || 0;
         return `${provider.name} (API) - ${count} Connected`;
       },
-      action: async (data) => {
-        await showProviderDetail(provider.id, "apikey", data.connections, [...breadcrumb, provider.name]);
+      action: async () => {
+        await showProviderDetail(provider.id, "apikey", [...breadcrumb, provider.name]);
         return true;
       }
     });
@@ -225,8 +225,7 @@ async function showProvidersMenu(breadcrumb = []) {
   });
   providerItems.push({
     label: (data) => {
-      const count = data.nodeCount || 0;
-      return `Custom Providers - ${count} Configured`;
+      return data.nodeCount === null ? "Custom Providers - Unavailable" : `Custom Providers - ${data.nodeCount} Configured`;
     },
     action: async () => {
       await showCustomProvidersMenu([...breadcrumb, "Custom Providers"]);
@@ -244,12 +243,9 @@ async function showProvidersMenu(breadcrumb = []) {
         await pause();
         return null;
       }
-      const connections = provRes.data.connections || [];
-      const nodes = nodeRes.success ? (nodeRes.data.nodes || nodeRes.data || []) : [];
       return {
-        connections,
-        counts: countConnectionsByProvider(connections),
-        nodeCount: nodes.length,
+        counts: countConnectionsByProvider(provRes.data.connections),
+        nodeCount: nodeRes.success ? nodeRes.data.nodes.length : null,
       };
     },
     items: providerItems
@@ -288,10 +284,9 @@ function buildProviderHeader(providerId) {
  * Show provider detail with connections and actions
  * @param {string} providerId - Provider ID
  * @param {string} authType - "oauth" or "apikey"
- * @param {Array} allConnections - All connections
  * @param {Array<string>} breadcrumb - Breadcrumb path
  */
-async function showProviderDetail(providerId, authType, allConnections, breadcrumb = []) {
+async function showProviderDetail(providerId, authType, breadcrumb = []) {
   const provider = ALL_PROVIDERS[providerId];
   const { showListMenu } = require("../utils/menuHelper");
   
@@ -302,18 +297,19 @@ async function showProviderDetail(providerId, authType, allConnections, breadcru
     headerContent: buildProviderHeader(providerId),
     fetchItems: async () => {
       const response = await api.getProviders();
-      if (response.success) {
-        allConnections.length = 0;
-        allConnections.push(...(response.data.connections || []));
+      if (!response.success) {
+        showStatus(`Failed to fetch connections: ${response.error}`, "error");
+        await pause();
+        return null;
       }
-      const providerConns = allConnections.filter(conn => 
+      const providerConns = response.data.connections.filter(conn =>
         (conn.provider || conn.providerId) === providerId
       );
       return { items: providerConns };
     },
     formatItem: (conn) => {
       const status = conn.testStatus === "active" ? "✓" : conn.testStatus === "error" ? "✗" : "?";
-      const name = conn.name || conn.email || conn.displayName || "Unnamed";
+      const name = terminalText(conn.name || conn.email || conn.displayName) || "Unnamed";
       return `${name} (${status})`;
     },
     onSelect: async (conn) => {
@@ -335,7 +331,7 @@ async function showProviderDetail(providerId, authType, allConnections, breadcru
  * @param {Array<string>} breadcrumb - Breadcrumb path
  */
 async function showConnectionActions(connection, providerId, breadcrumb = []) {
-  const name = connection.name || connection.email || connection.displayName || "Unnamed";
+  const name = terminalText(connection.name || connection.email || connection.displayName) || "Unnamed";
   const status = connection.testStatus === "active" ? "✓ Active" : 
                  connection.testStatus === "error" ? "✗ Error" : "? Unknown";
   
@@ -515,7 +511,7 @@ async function handleAddOAuthConnection(providerId) {
   console.log(`  ${COLORS.bold}${COLORS.cyan}2.${COLORS.reset} Complete authorization in browser`);
   console.log();
   console.log(`  ${COLORS.bold}${COLORS.cyan}3.${COLORS.reset} Copy the callback URL from address bar`);
-  console.log(`     ${COLORS.dim}(looks like: http://localhost:20128/callback?code=...)${COLORS.reset}`);
+  console.log(`     ${COLORS.dim}(looks like: ${terminalText(redirectUri)}?code=...)${COLORS.reset}`);
   console.log();
   
   const callbackUrl = await prompt("  Paste callback URL: ");
@@ -525,46 +521,15 @@ async function handleAddOAuthConnection(providerId) {
     return;
   }
   
-  // Step 3: Parse callback URL and extract code
-  let code, urlState, error;
-  try {
-    const url = new URL(callbackUrl.trim());
-    code = url.searchParams.get("code");
-    urlState = url.searchParams.get("state");
-    error = url.searchParams.get("error");
-    
-    if (error) {
-      const errorDesc = url.searchParams.get("error_description") || error;
-      showStatus(`Authorization failed: ${errorDesc}`, "error");
-      await pause();
-      return;
-    }
-    
-    if (!code) {
-      showStatus("No authorization code found in URL", "error");
-      await pause();
-      return;
-    }
-  } catch (err) {
-    showStatus("Invalid URL format", "error");
-    await pause();
-    return;
-  }
-  
-  if (google && (!state || urlState !== state)) {
-    showStatus("The callback does not match this Google sign-in.", "error");
-    await pause();
-    return;
-  }
-
-  // Step 4: Exchange code for tokens
+  // Send the original query to the same state-bound parser as the dashboard.
+  // Flattening it here loses duplicate fields and can silently invent state.
   console.log();
   showStatus("Exchanging code for tokens...", "info");
   const exchangeResult = await api.exchangeOAuthCode(providerId, {
-    code,
+    callbackUrl: callbackUrl.trim(),
     redirectUri,
     codeVerifier,
-    state: urlState || state
+    state,
   });
   
   if (exchangeResult.success) {
@@ -679,12 +644,16 @@ async function showCustomProvidersMenu(breadcrumb = []) {
     backLabel: "← Back to Providers",
     fetchItems: async () => {
       const res = await api.getProviderNodes();
-      if (!res.success) return { items: [] };
-      return { items: res.data.nodes || res.data || [] };
+      if (!res.success) {
+        showStatus(`Failed to fetch custom providers: ${res.error}`, "error");
+        await pause();
+        return null;
+      }
+      return { items: res.data.nodes };
     },
-    formatItem: (node) => `[${node.prefix}] ${node.name} (${node.type})`,
+    formatItem: (node) => `[${terminalText(node.prefix)}] ${terminalText(node.name)} (${terminalText(node.type)})`,
     onSelect: async (node) => {
-      await showCustomNodeDetail(node, [...breadcrumb, node.name]);
+      await showCustomNodeDetail(node, [...breadcrumb, terminalText(node.name)]);
     },
     createAction: {
       label: "➕ Add Custom Provider",
@@ -700,12 +669,12 @@ async function showCustomProvidersMenu(breadcrumb = []) {
  */
 async function showCustomNodeDetail(node, breadcrumb = []) {
   await showMenuWithBack({
-    title: `🔧 ${node.name}`,
+    title: `🔧 ${terminalText(node.name)}`,
     breadcrumb,
     headerContent: [
-      `Type: ${node.type}`,
-      `Prefix: ${COLORS.cyan}${node.prefix}${COLORS.reset}`,
-      `Base URL: ${COLORS.dim}${node.baseUrl}${COLORS.reset}`,
+      `Type: ${terminalText(node.type)}`,
+      `Prefix: ${COLORS.cyan}${terminalText(node.prefix)}${COLORS.reset}`,
+      `Base URL: ${COLORS.dim}${endpointLabel(node.baseUrl)}${COLORS.reset}`,
     ].join("\n"),
     items: [
       {
@@ -718,14 +687,15 @@ async function showCustomNodeDetail(node, breadcrumb = []) {
       {
         label: "Edit Node",
         action: async () => {
-          await handleEditCustomNode(node);
-          return true;
+          // Re-read the list after saving or a conflict. Server-normalized
+          // URLs and versions must not be replaced by the old menu snapshot.
+          return handleEditCustomNode(node);
         }
       },
       {
         label: "Delete Node",
         action: async () => {
-          const confirmed = await confirm(`Delete "${node.name}" and all its connections?`);
+          const confirmed = await confirm(`Delete "${terminalText(node.name)}" and all its connections?`);
           if (confirmed) {
             const res = await api.deleteProviderNode(node.id);
             if (res.success) {
@@ -750,19 +720,23 @@ async function showCustomNodeConnections(node, breadcrumb = []) {
   const { showListMenu } = require("../utils/menuHelper");
 
   await showListMenu({
-    title: `🔌 ${node.name} – Connections`,
+    title: `🔌 ${terminalText(node.name)} – Connections`,
     breadcrumb,
     backLabel: "← Back",
     fetchItems: async () => {
       const res = await api.getProviders();
-      if (!res.success) return { items: [] };
-      const all = res.data.connections || [];
+      if (!res.success) {
+        showStatus(`Failed to fetch connections: ${res.error}`, "error");
+        await pause();
+        return null;
+      }
+      const all = res.data.connections;
       const items = all.filter(c => c.provider === node.id);
       return { items };
     },
     formatItem: (conn) => {
       const status = conn.testStatus === "active" ? "✓" : conn.testStatus === "error" ? "✗" : "?";
-      return `${conn.name || "Unnamed"} (${status})`;
+      return `${terminalText(conn.name) || "Unnamed"} (${status})`;
     },
     onSelect: async (conn) => {
       await showConnectionActions(conn, node.id, breadcrumb);
@@ -781,7 +755,7 @@ async function showCustomNodeConnections(node, breadcrumb = []) {
  */
 async function handleAddCustomNodeConnection(node) {
   clearScreen();
-  console.log(`\n➕ Add Connection to ${node.name}\n`);
+  console.log(`\n➕ Add Connection to ${terminalText(node.name)}\n`);
 
   const name = await prompt("Connection Name: ");
   if (!name) { showStatus("Cancelled", "warning"); await pause(); return; }
@@ -846,12 +820,12 @@ async function handleAddCustomNode() {
  */
 async function handleEditCustomNode(node) {
   clearScreen();
-  console.log(`\n✏️  Edit ${node.name}\n`);
+  console.log(`\n✏️  Edit ${terminalText(node.name)}\n`);
   console.log(`${COLORS.dim}Leave blank to keep current value${COLORS.reset}\n`);
 
-  const name = await prompt(`Name (${node.name}): `);
-  const baseUrl = await prompt(`Base URL (${node.baseUrl}): `);
-  const prefix = await prompt(`Prefix (${node.prefix}): `);
+  const name = await prompt(`Name (${terminalText(node.name)}): `);
+  const baseUrl = await prompt(`Base URL (${endpointLabel(node.baseUrl)}): `);
+  const prefix = await prompt(`Prefix (${terminalText(node.prefix)}): `);
 
   const updates = {};
   if (name && name.trim()) updates.name = name.trim();
@@ -863,14 +837,11 @@ async function handleEditCustomNode(node) {
   }
 
   showStatus("Updating...", "info");
+  if (node.updatedAt) updates.updatedAt = node.updatedAt;
   const res = await api.updateProviderNode(node.id, updates);
-  if (res.success) {
-    Object.assign(node, updates);
-    showStatus("✓ Updated!", "success");
-  } else {
-    showStatus(`✗ Failed: ${res.error}`, "error");
-  }
+  showStatus(res.success ? "✓ Updated!" : `✗ Failed: ${res.error}`, res.success ? "success" : "error");
   await pause();
+  return !res.success && res.statusCode !== 409;
 }
 
 module.exports = { showProvidersMenu };

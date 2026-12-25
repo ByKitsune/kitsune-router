@@ -1,140 +1,77 @@
 import { NextResponse } from "next/server";
 import { getProviderConnections } from "@/models";
 import {
-  FREE_PROVIDERS,
-  OAUTH_PROVIDERS,
-  APIKEY_PROVIDERS,
-  OPENAI_COMPATIBLE_PREFIX,
-  ANTHROPIC_COMPATIBLE_PREFIX,
+  FREE_PROVIDERS, FREE_TIER_PROVIDERS, OAUTH_PROVIDERS, APIKEY_PROVIDERS,
+  isOpenAICompatibleProvider, isAnthropicCompatibleProvider,
 } from "@/shared/constants/providers";
-import { testSingleConnection } from "../[id]/test/testUtils.js";
 import { hasValidCliToken, isAuthenticated } from "@/dashboardGuard";
+import { timedOut } from "@/lib/network/probeResponse.js";
+import { testSingleConnection } from "../[id]/test/testUtils.js";
+import { runProbeBatch } from "../[id]/test/probeBatch.js";
 
-async function requireAuth(request) {
-  if (await hasValidCliToken(request) || await isAuthenticated(request)) return true;
-  return false;
+const MODES = new Set(["provider", "oauth", "free", "apikey", "compatible", "all"]);
+
+// Dashboard cards are grouped by registry category. A dual-auth provider can
+// store an API key in a free-tier or OAuth card without changing categories.
+function group({ provider, authType }) {
+  if (isOpenAICompatibleProvider(provider) || isAnthropicCompatibleProvider(provider)) return "compatible";
+  if (Object.hasOwn(FREE_PROVIDERS, provider) || Object.hasOwn(FREE_TIER_PROVIDERS, provider)) return "free";
+  if (Object.hasOwn(OAUTH_PROVIDERS, provider)) return "oauth";
+  if (Object.hasOwn(APIKEY_PROVIDERS, provider)) return "apikey";
+  return authType === "api_key" ? "apikey" : authType || "apikey";
 }
 
-function getAuthGroup(providerId, connection = null) {
-  // Prioritize authType from connection if available
-  if (connection?.authType) {
-    if (connection.authType === "oauth") {
-      // Check if it's a free provider
-      if (FREE_PROVIDERS[providerId]) return "free";
-      return "oauth";
-    }
-    return connection.authType;
-  }
-  
-  // Fallback to constants
-  if (FREE_PROVIDERS[providerId]) return "free";
-  if (OAUTH_PROVIDERS[providerId]) return "oauth";
-  if (APIKEY_PROVIDERS[providerId]) return "apikey";
-  if (
-    typeof providerId === "string" &&
-    (providerId.startsWith(OPENAI_COMPATIBLE_PREFIX) || providerId.startsWith(ANTHROPIC_COMPATIBLE_PREFIX))
-  )
-    return "compatible";
-  return "apikey";
+function row(connection, result) {
+  return {
+    provider: connection.provider,
+    connectionId: connection.id,
+    connectionName: connection.name || connection.email || connection.provider,
+    authType: connection.authType || group(connection),
+    valid: result.valid === true,
+    latencyMs: result.latencyMs ?? 0,
+    error: result.error || null,
+    diagnosis: result.diagnosis || null,
+    statusCode: result.statusCode ?? null,
+    ...(result.code && { code: result.code }),
+    ...(result.inconclusive && { inconclusive: true }),
+    ...(result.skipped && { skipped: true }),
+    testedAt: result.testedAt || new Date().toISOString(),
+  };
 }
 
-function isCompatibleProvider(providerId) {
-  return (
-    typeof providerId === "string" &&
-    (providerId.startsWith(OPENAI_COMPATIBLE_PREFIX) || providerId.startsWith(ANTHROPIC_COMPATIBLE_PREFIX))
-  );
-}
-
-// POST /api/providers/test-batch - Test multiple connections by group
 export async function POST(request) {
-  if (!(await requireAuth(request))) {
+  if (!(await hasValidCliToken(request) || await isAuthenticated(request))) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
+  const { signal } = request;
+  if (signal?.aborted) return new Response(null, { status: 499 });
+  const { mode, providerId } = await request.json().catch(() => null) || {};
+  if (signal?.aborted) return new Response(null, { status: 499 });
+  if (!MODES.has(mode) || (mode === "provider" && (typeof providerId !== "string" || !providerId.trim()))) {
+    return NextResponse.json({ error: "Use provider with a providerId, oauth, free, apikey, compatible or all." }, { status: 400 });
+  }
   try {
-    const body = await request.json();
-    const { mode, providerId } = body;
-
-    if (!mode) {
-      return NextResponse.json({ error: "mode is required" }, { status: 400 });
-    }
-
-    const allConnections = await getProviderConnections({ isActive: true });
-
-    let connectionsToTest = [];
-    if (mode === "provider" && providerId) {
-      connectionsToTest = allConnections.filter((c) => c.provider === providerId);
-    } else if (mode === "oauth") {
-      connectionsToTest = allConnections.filter((c) => getAuthGroup(c.provider, c) === "oauth");
-    } else if (mode === "free") {
-      connectionsToTest = allConnections.filter((c) => getAuthGroup(c.provider, c) === "free");
-    } else if (mode === "apikey") {
-      connectionsToTest = allConnections.filter((c) => getAuthGroup(c.provider, c) === "apikey");
-    } else if (mode === "compatible") {
-      connectionsToTest = allConnections.filter((c) => isCompatibleProvider(c.provider));
-    } else if (mode === "all") {
-      connectionsToTest = allConnections;
-    } else {
-      return NextResponse.json(
-        { error: "Invalid mode. Use: provider, oauth, free, apikey, compatible, all" },
-        { status: 400 }
-      );
-    }
-
-    if (connectionsToTest.length === 0) {
-      return NextResponse.json({
-        mode,
-        providerId: providerId || null,
-        results: [],
-        summary: { total: 0, passed: 0, failed: 0 },
-        testedAt: new Date().toISOString(),
-      });
-    }
-
-    const results = [];
-    for (const conn of connectionsToTest) {
-      try {
-        const data = await testSingleConnection(conn.id);
-        results.push({
-          provider: conn.provider,
-          connectionId: conn.id,
-          connectionName: conn.name || conn.email || conn.provider,
-          authType: conn.authType || getAuthGroup(conn.provider, conn),
-          valid: data.valid,
-          latencyMs: data.latencyMs || 0,
-          error: data.error || null,
-          diagnosis: data.diagnosis || null,
-          statusCode: data.statusCode || null,
-          testedAt: data.testedAt || new Date().toISOString(),
-        });
-      } catch (error) {
-        results.push({
-          provider: conn.provider,
-          connectionId: conn.id,
-          connectionName: conn.name || conn.email || conn.provider,
-          authType: conn.authType || getAuthGroup(conn.provider, conn),
-          valid: false,
-          latencyMs: 0,
-          error: error.message,
-          diagnosis: { type: "network_error", source: "local", code: null, message: error.message },
-          statusCode: null,
-          testedAt: new Date().toISOString(),
-        });
-      }
-    }
-
-    return NextResponse.json({
-      mode,
-      providerId: providerId || null,
-      results,
-      testedAt: new Date().toISOString(),
-      summary: {
-        total: results.length,
-        passed: results.filter((r) => r.valid).length,
-        failed: results.filter((r) => !r.valid).length,
-      },
+    const selection = {};
+    const connections = await getProviderConnections({ isActive: true }, selection);
+    const selected = connections.filter(connection => connection.isActive !== false &&
+      (mode === "all" || (mode === "provider" ? connection.provider === providerId : group(connection) === mode)));
+    const results = await runProbeBatch(selected, signal, async connection => {
+      const result = await testSingleConnection(connection.id, { request, selected: connection, importRevision: selection.importRevision });
+      return row(connection, result);
+    }, (connection, error) => {
+      const statusCode = signal?.aborted ? 499 : timedOut(error) ? 504 : 502;
+      const message = statusCode === 499 ? "Connection test cancelled." : statusCode === 504 ? "Connection test timed out" : "Connection test failed";
+      return row(connection, { valid: false, error: message, statusCode, inconclusive: true,
+        diagnosis: { type: "network_error", source: "local", code: statusCode, message } });
     });
-  } catch (error) {
-    console.log("Error in batch test:", error);
+    const passed = results.reduce((count, result) => count + Number(result.valid), 0);
+    return NextResponse.json({
+      mode, providerId: mode === "provider" ? providerId : null,
+      results, testedAt: new Date().toISOString(),
+      summary: { total: results.length, passed, failed: results.length - passed },
+    }, { status: signal?.aborted ? 499 : 200 });
+  } catch {
+    if (signal?.aborted) return new Response(null, { status: 499 });
     return NextResponse.json({ error: "Batch test failed" }, { status: 500 });
   }
 }

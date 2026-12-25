@@ -7,7 +7,7 @@ vi.mock("@/lib/network/connectionProxy", () => ({ resolveConnectionProxyConfig: 
 vi.mock("open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: io.fetch }));
 vi.mock("@/sse/services/tokenRefresh", () => ({ refreshGoogleToken: vi.fn(), refreshCodexToken: vi.fn(), updateProviderCredentials: vi.fn() }));
 import { GET } from "@/app/api/providers/[id]/models/route.js";
-import { clearProviderLiveModelsCache } from "@/shared/utils/providerLiveModels.js";
+import { clearProviderLiveModelsCache, fetchProviderLiveModels } from "@/shared/utils/providerLiveModels.js";
 import { KITSUNE_API_USER_AGENT } from "open-sse/config/clientVersions.js";
 
 beforeEach(() => {
@@ -80,6 +80,80 @@ describe("native API model-list dashboard and public parser parity", () => {
 });
 
 describe("saved declarative model catalogs", () => {
+  it.each(["openai-compatible-fixture", "anthropic-compatible-fixture"])("keeps %s listing limits, names and native metadata without turning estimates into evidence", async provider => {
+    connect(provider);
+    io.connection.providerSpecificData = { baseUrl: "https://node.invalid/v1" };
+    io.fetch.mockResolvedValueOnce(Response.json({ models: [
+      { id: "loaded", label: "Loaded", contextLength: 1000000, context_length: 1000000, contextLengthEstimated: true,
+        max_model_len: "8192", max_input_tokens: 6000, capabilities: { tools: false } },
+      { id: "unknown", contextLength: 1000000, contextLengthEstimated: true },
+      { id: "aliased", contextLength: "unknown", context_length: "12345", context_window: 54321 },
+      "literal/model",
+    ] }));
+    const result = await response();
+    expect(result.status).toBe(200);
+    expect((await result.json()).models).toMatchObject([
+      { id: "loaded", name: "Loaded", contextLength: 8192, context_length: 8192, contextLengthEstimated: false,
+        max_input_tokens: 6000, capabilities: { tools: false } },
+      { id: "unknown", contextLength: 1000000, contextLengthEstimated: true },
+      { id: "aliased", contextLength: 12345, context_length: 12345 },
+      { id: "literal/model", name: "literal/model" },
+    ]);
+    expect(io.fetch).toHaveBeenCalledOnce();
+    expect(io.fetch.mock.calls[0][0]).toBe("https://node.invalid/v1/models");
+  });
+
+  it.each([
+    ["not a listing", {}],
+    ["bad row", { data: [{ id: "valid" }, { id: "" }] }],
+    ["partial pagination", { data: [{ id: "partial" }], links: { next: "https://other.invalid" } }],
+    ["application error", { data: [], error: "untrusted error" }],
+  ])("rejects %s instead of invalidating a good public catalog on a failed dashboard refresh", async (_reason, body) => {
+    connect("openai");
+    const read = () => fetchProviderLiveModels("openai", io.connection.apiKey);
+    io.fetch.mockResolvedValueOnce(Response.json({ data: [{ id: "verified" }] })).mockResolvedValueOnce(Response.json(body));
+    expect((await read())[0].id).toBe("verified");
+    const result = await response();
+    expect(result.status).toBe(502);
+    expect((await result.json()).models).toBeUndefined();
+    expect((await read())[0].id).toBe("verified");
+    expect(io.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("accepts a real empty compatible list, not a malformed or partial success", async () => {
+    connect("openai-compatible-fixture");
+    io.connection.providerSpecificData = { baseUrl: "https://node.invalid/v1" };
+    io.fetch.mockResolvedValueOnce(Response.json({ data: [] }))
+      .mockResolvedValueOnce(Response.json({}))
+      .mockResolvedValueOnce(Response.json({ models: [{ id: "partial" }] }, { status: 206 }));
+    expect((await (await response()).json()).models).toEqual([]);
+    expect((await response()).status).toBe(502);
+    expect((await response()).status).toBe(502);
+    expect(io.fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it("releases a dashboard wait on timeout and cancels late headers without a second request", async () => {
+    vi.useFakeTimers();
+    try {
+      connect("openai");
+      const late = Promise.withResolvers();
+      io.fetch.mockReturnValueOnce(late.promise);
+      const pending = response();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(io.fetch).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect((await pending).status).toBe(504);
+      expect(io.fetch.mock.calls[0][1].signal.aborted).toBe(true);
+      const cancel = vi.fn();
+      late.resolve(new Response(new ReadableStream({ cancel })));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(io.fetch).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("uses only the selected provider's API key and does not follow a catalog redirect", async () => {
     connect("openai");
     io.connection.providerSpecificData = { copilotToken: "unrelated-copilot-proof" };

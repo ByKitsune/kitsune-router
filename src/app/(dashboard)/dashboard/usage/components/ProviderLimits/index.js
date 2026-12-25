@@ -1,35 +1,35 @@
 "use client";
 
-import { useState, useEffect, useCallback, useRef, useMemo } from "react";
+import { startTransition, useState, useEffect, useRef, useMemo } from "react";
+import { useSearchParams } from "next/navigation";
+import { isConnectionPaused } from "@/shared/utils/quotaCaps.js";
+import { getConnectionHoldStatus } from "@/shared/utils/connectionStatus.js";
+import { createQuotaPage } from "./quotaPage";
+import { useQuotaSettings } from "./useQuotaSettings";
+import { useQuotaPreference } from "./useQuotaPreference";
+import { translate } from "@/i18n/runtime";
 import ProviderIcon from "@/shared/components/ProviderIcon";
 import QuotaTable from "./QuotaTable";
 import { connectionVisibilityLabel, useConnectionVisibility, visibleConnections } from "./connectionVisibility";
 import Toggle from "@/shared/components/Toggle";
 import Tooltip from "@/shared/components/Tooltip";
 import {
-  parseQuotaData,
-  calculatePercentage,
   filterQuotasByVisibility,
   getHiddenQuotaRows,
   getQuotaVisibilityKey,
   getConnectionLabel,
-  getConnectionQuotaRemaining,
+  getBulkQuotaTargets,
+  getQuotaOverview,
+  moveQuotaProvider,
   sortVisibleConnections,
-  buildLoadingState,
-  filterQuotaStateByConnections,
   getConnectionsEmptyMessage,
-  getPageSizeLabel,
   getConnectionsPaginationSummary,
   getSafePagination,
   getSafeTotals,
-  shouldResetPage,
-  getPaginationPageValue,
-  getProviderOptions,
-  reconcileConnectionsPage,
+  quotaProviderFilter,
+  quotaFilterUrl,
   REFRESH_INTERVAL_MS,
-  CLAUDE_REFRESH_INTERVAL_MS,
   createQuotaAutoRefresh,
-  DEPLETED_QUOTA_THRESHOLD,
   AUTO_REFRESH_STORAGE_KEY,
   CONNECTIONS_PAGE_SIZE,
   ACCOUNT_PAGE_SIZE_OPTIONS,
@@ -39,7 +39,7 @@ import {
 } from "./utils";
 import Card from "@/shared/components/Card";
 import { ConfirmModal, EditConnectionModal, Modal } from "@/shared/components";
-import { USAGE_SUPPORTED_PROVIDERS } from "@/shared/constants/providers";
+import { AI_PROVIDERS, USAGE_SUPPORTED_PROVIDERS } from "@/shared/constants/providers";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
 
 // Countdown display ticks in seconds; derive from REFRESH_INTERVAL_MS so it can't
@@ -58,15 +58,111 @@ const KIRO_METHOD_LABELS = {
   api_key: "API Key",
 };
 
-const AUTO_PING_SETTINGS_KEYS = {
-  claude: "claudeAutoPing",
-  codex: "codexAutoPing",
-};
+const AUTO_PING_TOOLTIP = "Send a small request after reset. This consumes quota and does not guarantee a new session.";
 
-const AUTO_PING_TOOLTIPS = {
-  claude: "When your 5h quota runs out, auto-sends a request the moment it resets so a new window starts right away.",
-  codex: "Auto-starts the next 5h Codex window after reset by sending a small request. Consumes a small amount of quota.",
-};
+function providerName(id) {
+  return AI_PROVIDERS[id]?.name || id;
+}
+
+// Keep the one-second countdown out of the account grid's render cycle.
+function AutoRefresh({ session }) {
+  const [stored, save] = useQuotaPreference(AUTO_REFRESH_STORAGE_KEY);
+  const enabled = stored !== null && stored !== "false";
+  const [countdown, setCountdown] = useState(REFRESH_INTERVAL_S);
+  useEffect(() => {
+    try { window.localStorage.removeItem("quotaCacheData"); }
+    catch { /* Storage is optional. */ }
+  }, []);
+
+  useEffect(() => {
+    if (!enabled) return;
+    const timers = createQuotaAutoRefresh({
+      onRefresh: () => session.current?.refresh(),
+      onTick: setCountdown,
+    });
+    timers.start();
+    return () => timers.stop();
+  }, [enabled, session]);
+
+  function toggle() {
+    save(String(!enabled));
+    setCountdown(REFRESH_INTERVAL_S);
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={toggle}
+      disabled={stored === null}
+      aria-pressed={enabled === true}
+      className="flex min-h-10 shrink-0 items-center gap-1 rounded-lg border border-border-subtle px-2 text-xs hover:bg-surface-2"
+      title={enabled ? "Disable auto-refresh" : "Enable auto-refresh"}
+    >
+      <span aria-hidden="true" className={`material-symbols-outlined text-[18px] ${enabled ? "text-primary" : "text-text-muted"}`}>
+        {enabled ? "toggle_on" : "toggle_off"}
+      </span>
+      <span>Auto-refresh</span>
+      {enabled && <span className="text-[11px] text-text-muted tabular-nums">{translate("({count}s)", { count: countdown })}</span>}
+    </button>
+  );
+}
+
+function ProviderOverview({ groups, order, saveOrder, reorder }) {
+  const [unsaved, setUnsaved] = useState(false);
+  const ids = groups.map(group => group.provider);
+  function move(index, direction) {
+    const next = moveQuotaProvider(order, ids, index, direction);
+    setUnsaved(!saveOrder(next.join(",")));
+  }
+  return (
+    <details className="border-t border-border-subtle pt-2 text-xs text-text-muted">
+      <summary className="cursor-pointer rounded-lg px-2 py-2 font-medium text-text-main focus-visible:outline-2 focus-visible:outline-primary">
+        Providers on this page
+      </summary>
+      {reorder && <p className="px-2 pb-2">Reordering affects this browser only, not routing priority.</p>}
+      {unsaved && <p role="status" className="px-2 pb-2">Browser storage is unavailable. Changes will last until you leave this page.</p>}
+      <ul className="divide-y divide-border-subtle">
+        {groups.map((group, index) => (
+          <li key={group.provider} className="flex min-w-0 flex-wrap items-center justify-between gap-2 px-2 py-1.5 tabular-nums">
+            <div className="min-w-0">
+              <span data-i18n-skip="" className="font-semibold text-text-main">{providerName(group.provider)}</span>
+              <div className="flex flex-wrap gap-x-3">
+                <span>{translate("{count} active", { count: group.active })}</span>
+                <span>{translate("{count} paused", { count: group.paused })}</span>
+                <span>{translate("{count} turned off", { count: group.off })}</span>
+                {!!group.restricted && <span>{translate("{count} restricted", { count: group.restricted })}</span>}
+                {!!group.needs_reauth && <span>{translate("Sign-in required: {count}", { count: group.needs_reauth })}</span>}
+                <span>{translate("{count} active with quota readings", { count: group.measured })}</span>
+              </div>
+              {group.totals.map(sum => (
+                <p key={sum.name} className="mt-1 text-text-main">
+                  <span data-i18n-skip="">{sum.name}</span>{" "}
+                  {translate("{remaining} / {total} remaining across active connections", {
+                    remaining: sum.remaining.toLocaleString(), total: sum.total.toLocaleString(),
+                  })}
+                </p>
+              ))}
+            </div>
+            {reorder && (
+              <div className="flex gap-1">
+                <button type="button" disabled={index === 0} onClick={() => move(index, -1)}
+                  aria-label={translate("Move {provider} up", { provider: providerName(group.provider) })}
+                  className="inline-flex size-10 items-center justify-center rounded-md border border-border-subtle hover:bg-surface-2 disabled:opacity-40">
+                  <span aria-hidden="true" className="material-symbols-outlined text-[18px]">arrow_upward</span>
+                </button>
+                <button type="button" disabled={index === groups.length - 1} onClick={() => move(index, 1)}
+                  aria-label={translate("Move {provider} down", { provider: providerName(group.provider) })}
+                  className="inline-flex size-10 items-center justify-center rounded-md border border-border-subtle hover:bg-surface-2 disabled:opacity-40">
+                  <span aria-hidden="true" className="material-symbols-outlined text-[18px]">arrow_downward</span>
+                </button>
+              </div>
+            )}
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}
 
 function kiroMethodLabel(conn) {
   const m = conn.providerSpecificData?.authMethod;
@@ -103,6 +199,7 @@ const RESET_MESSAGES = {
   reset_in_progress: "A Codex reset is already in progress for this account.",
   connection_changed: "The Codex connection changed. Review the account before trying again.",
   codex_auth_required: "Re-authorize the Codex connection.",
+  upstream_account_restricted: "Access restricted. Check account access with the provider.",
   unauthorized: "Sign in again to manage Codex reset credits.",
   forbidden: "Request denied. Open the dashboard at its original address.",
   uncertain: "Could not confirm the Codex reset. Check usage and credits before trying again.",
@@ -110,7 +207,7 @@ const RESET_MESSAGES = {
 
 function codexResetDenial(status, result) {
   if (status === 401) return result?.code === "codex_auth_required" ? "codex_auth_required" : "unauthorized";
-  if (status === 403) return "forbidden";
+  if (status === 403) return result?.code === "upstream_account_restricted" ? result.code : "forbidden";
   if (status === 404) return "connection_changed";
   if (status === 409 && ["no_credit", "reset_in_progress", "connection_changed"].includes(result?.code)) {
     return result.code;
@@ -151,19 +248,16 @@ function formatTimeRemaining(value) {
 
 export default function ProviderLimits() {
   const { copied, copy } = useCopyToClipboard();
-  const [connections, setConnections] = useState([]);
-  const [quotaData, setQuotaData] = useState({});
-  const [loading, setLoading] = useState({});
-  const [errors, setErrors] = useState({});
-  const [autoRefresh, setAutoRefresh] = useState(true);
-  const [autoPingMaps, setAutoPingMaps] = useState({ claude: {}, codex: {} });
-  const [lastUpdated, setLastUpdated] = useState(null);
-  const [hasHydratedAutoRefresh, setHasHydratedAutoRefresh] = useState(false);
-  const [refreshingAll, setRefreshingAll] = useState(false);
-  const [countdown, setCountdown] = useState(REFRESH_INTERVAL_S);
-  const [connectionsLoading, setConnectionsLoading] = useState(true);
-  const [deletingId, setDeletingId] = useState(null);
-  const [togglingId, setTogglingId] = useState(null);
+  const providerFilter = quotaProviderFilter(useSearchParams());
+  const [now, setNow] = useState(Date.now);
+  const [snapshot, setSnapshot] = useState(null);
+  const session = useRef(null);
+  const settings = useQuotaSettings();
+  const [storedOrder, saveOrder] = useQuotaPreference("quotaProviderOrder");
+  const order = useMemo(() => storedOrder?.split(",").filter(id => USAGE_SUPPORTED_PROVIDERS.includes(id)) || [], [storedOrder]);
+  const [mutation, setMutation] = useState(null);
+  const [mutationError, setMutationError] = useState(null);
+  const writing = useRef(false);
   const [resettingLimitId, setResettingLimitId] = useState(null);
   const [resetConfirmState, setResetConfirmState] = useState(null);
   const [resetCreditsState, setResetCreditsState] = useState(null);
@@ -173,166 +267,53 @@ export default function ProviderLimits() {
   const [showEditModal, setShowEditModal] = useState(false);
   const [selectedConnection, setSelectedConnection] = useState(null);
   const [proxyPools, setProxyPools] = useState([]);
-  const [providerFilter, setProviderFilter] = useState("all");
-  const [providerOptions, setProviderOptions] = useState([]);
   const [accountFilter, setAccountFilter] = useState("all");
   const [quotaSortMode, setQuotaSortMode] = useState("default");
-  const [quotaVisibility, setQuotaVisibility] = useState({});
   const { hidden, unsaved, update: updateHidden, acceptPage } = useConnectionVisibility();
   const [hiddenMenuOpen, setHiddenMenuOpen] = useState(false);
   const hiddenButtonRef = useRef(null);
   const accountFilterRef = useRef(null);
-  const pageRequestRef = useRef(null);
   const [expiringFirst, setExpiringFirst] = useState(false);
-  const [providerMenuOpen, setProviderMenuOpen] = useState(false);
-  const [bulkToggling, setBulkToggling] = useState(false);
-  const [page, setPage] = useState(1);
+  const [pageSelection, setPageSelection] = useState({ provider: providerFilter, number: 1 });
+  const page = pageSelection.provider === providerFilter ? pageSelection.number : 1;
+  const setPage = number => setPageSelection({ provider: providerFilter, number });
   const [pageSize, setPageSize] = useState(CONNECTIONS_PAGE_SIZE);
   const [customPageSizeInput, setCustomPageSizeInput] = useState(
     String(CONNECTIONS_PAGE_SIZE),
   );
-  const [pagination, setPagination] = useState({
-    page: 1,
-    pageSize: CONNECTIONS_PAGE_SIZE,
-    total: 0,
-    totalPages: 1,
-  });
-  const [totals, setTotals] = useState({
-    eligibleConnections: 0,
-    providerFilteredConnections: 0,
-  });
+  const query = useMemo(() => ({ provider: providerFilter, accountStatus: accountFilter, page, pageSize }),
+    [providerFilter, accountFilter, page, pageSize]);
+  const current = snapshot?.query === query ? snapshot : null;
+  const connections = current?.connections || [];
+  const quotaData = current?.quotaData || {};
+  const connectionsLoading = !current || current.loading;
+  const refreshingAll = current?.refreshing;
+  const pagination = getSafePagination(current?.pagination, pageSize);
+  const totals = getSafeTotals(current?.totals);
+  const providerOptions = current?.providerOptions || snapshot?.providerOptions || [];
 
-  const tickCountRef = useRef(0);
-
-  const fetchConnections = useCallback(
-    async (targetPage = page) => {
-      pageRequestRef.current?.abort();
-      const request = new AbortController();
-      pageRequestRef.current = request;
-      try {
-        const params = new URLSearchParams({
-          page: String(targetPage),
-          pageSize: String(pageSize),
-          accountStatus: accountFilter,
-          sort: "priority",
-        });
-
-        if (providerFilter !== "all") {
-          params.set("provider", providerFilter);
-        }
-
-        const response = await fetch(
-          `/api/providers/client?${params.toString()}`,
-          { signal: request.signal },
-        );
-        if (!response.ok) throw new Error("Failed to fetch connections");
-
-        const data = await response.json();
-        if (request.signal.aborted) return null;
-        const connectionList = data.connections;
-        if (!Array.isArray(connectionList)) throw new Error("Invalid connections response");
-        const nextPagination = getSafePagination(data.pagination, pageSize);
-        const nextTotals = getSafeTotals(data.totals, connectionList.length);
-
-        setConnections(connectionList);
-        setProviderOptions(getProviderOptions(data.providerOptions));
-        setPagination(nextPagination);
-        setTotals(nextTotals);
-        setPage(getPaginationPageValue(data.pagination, targetPage));
-        return acceptPage(connectionList, data.totals?.eligibleConnections);
-      } catch (error) {
-        if (request.signal.aborted) return null;
-        console.error("Error fetching connections:", error);
-        setConnections([]);
-        setProviderOptions([]);
-        setPagination({ page: 1, pageSize, total: 0, totalPages: 1 });
-        setTotals({ eligibleConnections: 0, providerFilteredConnections: 0 });
-        return [];
-      } finally {
-        if (!request.signal.aborted) setConnectionsLoading(false);
-      }
-    },
-    [acceptPage, accountFilter, page, pageSize, providerFilter],
-  );
-
-  // Fetch quota for a specific connection
-  const fetchQuota = useCallback(async (connectionId, provider, { force = false, signal } = {}) => {
-    setLoading((prev) => ({ ...prev, [connectionId]: true }));
-    setErrors((prev) => ({ ...prev, [connectionId]: null }));
-
-    try {
-      console.log(
-        `[ProviderLimits] Fetching quota for ${provider} (${connectionId})`,
-      );
-      const url = `/api/usage/${connectionId}${force ? "?force=1" : ""}`;
-      const response = await fetch(url, { signal });
-
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => ({}));
-        if (signal?.aborted) return;
-        const errorMsg = errorData.error || response.statusText;
-
-        // Handle different error types gracefully
-        if (response.status === 404) {
-          // Connection not found - skip silently
-          console.warn(
-            `[ProviderLimits] Connection not found for ${provider}, skipping`,
-          );
-          return;
-        }
-
-        if (response.status === 401) {
-          // Auth error - show message instead of throwing
-          console.warn(
-            `[ProviderLimits] Auth error for ${provider}:`,
-            errorMsg,
-          );
-          const quotaEntry = {
-            quotas: [],
-            message: errorMsg,
-          };
-          setQuotaData((prev) => ({
-            ...prev,
-            [connectionId]: quotaEntry,
-          }));
-          return;
-        }
-
-        throw new Error(`HTTP ${response.status}: ${errorMsg}`);
-      }
-
-      const data = await response.json();
-      if (signal?.aborted) return;
-
-      // Parse quota data using provider-specific parser
-      const parsedQuotas = parseQuotaData(provider, data);
-
-      const quotaEntry = {
-        quotas: parsedQuotas,
-        plan: data.plan || null,
-        message: data.message || null,
-        resetCreditCount: Number.isSafeInteger(data.resetCredits?.availableCount)
-          ? Math.max(0, data.resetCredits.availableCount) : 0,
-      };
-
-      setQuotaData((prev) => ({
-        ...prev,
-        [connectionId]: quotaEntry,
-      }));
-    } catch (error) {
-      if (signal?.aborted) return;
-      console.error(
-        `[ProviderLimits] Error fetching quota for ${provider} (${connectionId}):`,
-        error,
-      );
-      setErrors((prev) => ({
-        ...prev,
-        [connectionId]: error.message || "Failed to fetch quota",
-      }));
-    } finally {
-      if (!signal?.aborted) setLoading((prev) => ({ ...prev, [connectionId]: false }));
-    }
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 30000);
+    return () => clearInterval(timer);
   }, []);
+
+  useEffect(() => {
+    const owner = createQuotaPage({ ...query, acceptPage, publish: state => setSnapshot({ query, ...state }) });
+    session.current = owner;
+    void owner.refresh("initial");
+    return () => {
+      owner.close();
+      session.current = null;
+    };
+  }, [query, acceptPage]);
+
+  function changeProvider(next) {
+    startTransition(() => {
+      window.history.replaceState(null, "", quotaFilterUrl(window.location.href, next));
+      setPageSelection({ provider: next, number: 1 });
+      setQuotaSortMode("default");
+    });
+  }
 
   function changeConnectionVisibility(next) {
     updateHidden(next);
@@ -344,6 +325,7 @@ export default function ProviderLimits() {
   function hideConnection(connection) {
     const next = new Map(hidden);
     next.set(connection.id, connectionVisibilityLabel(connection));
+    session.current?.hide(connection.id);
     changeConnectionVisibility(next);
   }
 
@@ -352,20 +334,11 @@ export default function ProviderLimits() {
     if (id) next.delete(id);
     changeConnectionVisibility(next);
     for (const connection of connections) {
-      if (hidden.has(connection.id) && !next.has(connection.id) && !loading[connection.id]) {
-        void fetchQuota(connection.id, connection.provider);
+      if (hidden.has(connection.id) && !next.has(connection.id)) {
+        session.current?.load(connection, { reveal: true });
       }
     }
   }
-
-  // Refresh quota for a specific provider
-  const refreshProvider = useCallback(
-    async (connectionId, provider) => {
-      await fetchQuota(connectionId, provider, { force: true });
-      setLastUpdated(new Date());
-    },
-    [fetchQuota],
-  );
 
   useEffect(() => () => {
     creditReadRef.current?.abort();
@@ -415,12 +388,19 @@ export default function ProviderLimits() {
   async function handleResetCodexLimit() {
     const connection = resetConfirmState?.connection;
     if (connection?.provider !== "codex" || resetRequestRef.current) return;
+    const latest = connections.find(row => row.id === connection.id);
+    if (!latest || latest.isActive === false || latest.updatedAt !== connection.updatedAt ||
+        getConnectionHoldStatus(latest) || isConnectionPaused(latest)) {
+      setResetNotices(prev => ({ ...prev, [connection.id]: "connection_changed" }));
+      setResetConfirmState(null);
+      return;
+    }
 
     // Acquire before awaiting or rendering: rapid confirmations share one spend.
     const request = { controller: new AbortController(), dismissed: false };
     resetRequestRef.current = request;
     const { signal } = request.controller;
-    const { id, provider } = connection;
+    const { id } = connection;
     setResettingLimitId(id);
     setResetNotices((prev) => ({ ...prev, [id]: null }));
 
@@ -439,101 +419,62 @@ export default function ProviderLimits() {
     setResetConfirmState(null);
     if (outcome === "reset" || outcome === "no_credit") {
       // Never choose another credit here. Refresh the affected account only.
-      setQuotaData((prev) => ({ ...prev, [id]: { ...prev[id], resetCreditCount: 0 } }));
       if (outcome === "no_credit" && !request.dismissed) {
         void handleViewCodexResetCredits(connection, RESET_MESSAGES.no_credit);
       }
-      await fetchQuota(id, provider, { force: true, signal });
-      if (signal.aborted) return;
+      session.current?.load(connection, { supersede: true });
     }
     resetRequestRef.current = null;
     setResettingLimitId(null);
   }
 
-  const handleDeleteConnection = useCallback(
-    async (id) => {
-      if (!confirm("Delete this connection?")) return;
-      setDeletingId(id);
-      try {
-        const res = await fetch(`/api/providers/${id}`, { method: "DELETE" });
-        if (res.ok) {
-          setQuotaData((prev) => {
-            const next = { ...prev };
-            delete next[id];
-            return next;
+  async function changeAccounts(ids, updates, editing = false) {
+    if (!ids.length || writing.current) return false;
+    if (!updates && !confirm("Delete this connection?")) return false;
+    writing.current = true;
+    setMutation({ deleting: !updates && ids[0] });
+    setMutationError(null);
+    let succeeded = true;
+    let index = 0;
+    async function updateNext() {
+      while (index < ids.length) {
+        const id = ids[index++];
+        try {
+          const response = await fetch(`/api/providers/${encodeURIComponent(id)}`, {
+            signal: AbortSignal.timeout(30000),
+            redirect: "error",
+            ...(updates ? {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(updates),
+            } : { method: "DELETE" }),
           });
-          setLoading((prev) => {
-            const next = { ...prev };
-            delete next[id];
-            return next;
-          });
-          setErrors((prev) => {
-            const next = { ...prev };
-            delete next[id];
-            return next;
-          });
-
-          await reconcileConnectionsPage(fetchConnections, page);
+          if (!response.ok) succeeded = false;
+        } catch {
+          succeeded = false;
         }
-      } catch (error) {
-        console.error("Error deleting connection:", error);
-      } finally {
-        setDeletingId(null);
       }
-    },
-    [fetchConnections, page],
-  );
+    }
+    try {
+      await Promise.all(Array.from({ length: Math.min(4, ids.length) }, updateNext));
+      if (!succeeded && editing) return false;
+      if (!succeeded) setMutationError("Some account changes could not be confirmed. Check the account list.");
+      // A write can settle after a page/filter change; reconcile only the
+      // currently mounted query, including any newly moved-in accounts.
+      await session.current?.refresh("reconcile", editing ? ids[0] : null);
+      return succeeded;
+    } finally {
+      writing.current = false;
+      setMutation(null);
+    }
+  }
 
-  const handleToggleConnectionActive = useCallback(
-    async (id, isActive) => {
-      setTogglingId(id);
-      try {
-        const res = await fetch(`/api/providers/${id}`, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ isActive }),
-        });
-        if (res.ok) {
-          setQuotaData((prev) => {
-            const next = { ...prev };
-            return next;
-          });
-          await reconcileConnectionsPage(fetchConnections, page);
-        }
-      } catch (error) {
-        console.error("Error updating connection status:", error);
-      } finally {
-        setTogglingId(null);
-      }
-    },
-    [fetchConnections, page],
-  );
-
-  const handleUpdateConnection = useCallback(
-    async (formData) => {
-      if (!selectedConnection?.id) return;
-      const connectionId = selectedConnection.id;
-      const provider = selectedConnection.provider;
-      try {
-        const res = await fetch(`/api/providers/${connectionId}`, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(formData),
-        });
-        if (res.ok) {
-          await fetchConnections();
-          setShowEditModal(false);
-          setSelectedConnection(null);
-          if (USAGE_SUPPORTED_PROVIDERS.includes(provider)) {
-            await fetchQuota(connectionId, provider);
-          }
-        }
-      } catch (error) {
-        console.error("Error saving connection:", error);
-      }
-    },
-    [selectedConnection, fetchConnections, fetchQuota],
-  );
+  async function handleUpdateConnection(formData) {
+    if (!selectedConnection?.id || !await changeAccounts([selectedConnection.id], formData, true)) return false;
+    setShowEditModal(false);
+    setSelectedConnection(null);
+    return true;
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -550,281 +491,22 @@ export default function ProviderLimits() {
     };
   }, []);
 
-  const refreshAll = useCallback(async (force = false) => {
-    if (refreshingAll) return;
-
-    setRefreshingAll(true);
-    setCountdown(REFRESH_INTERVAL_S);
-
-    // Throttle Claude: poll its quota every Nth auto-tick (manual force bypasses)
-    const tick = (tickCountRef.current += 1);
-    const claudeEvery = Math.round(CLAUDE_REFRESH_INTERVAL_MS / REFRESH_INTERVAL_MS);
-    const shouldFetch = (conn) =>
-      force || conn.provider !== "claude" || tick % claudeEvery === 0;
-
-    try {
-      const visibleConnections = await fetchConnections(page);
-      if (!visibleConnections) return;
-
-      const toRefresh = visibleConnections.filter(shouldFetch);
-      setLoading(buildLoadingState(toRefresh));
-      setErrors((prev) =>
-        filterQuotaStateByConnections(prev, visibleConnections),
-      );
-      setQuotaData((prev) =>
-        filterQuotaStateByConnections(prev, visibleConnections),
-      );
-
-      await Promise.all(
-        toRefresh.map((conn) => fetchQuota(conn.id, conn.provider)),
-      );
-
-      setLastUpdated(new Date());
-    } catch (error) {
-      console.error("Error refreshing all providers:", error);
-    } finally {
-      setRefreshingAll(false);
-    }
-  }, [refreshingAll, fetchConnections, fetchQuota, page]);
-
-  useEffect(() => {
-    const initializeData = async () => {
-      setConnectionsLoading(true);
-      const visibleConnections = await fetchConnections(page);
-      if (!visibleConnections) return;
-
-      // Always fetch fresh quota on mount, no cache display
-      setLoading(buildLoadingState(visibleConnections));
-      setErrors((prev) =>
-        filterQuotaStateByConnections(prev, visibleConnections),
-      );
-      setQuotaData((prev) =>
-        filterQuotaStateByConnections(prev, visibleConnections),
-      );
-
-      await Promise.all(
-        visibleConnections.map((conn) => fetchQuota(conn.id, conn.provider)),
-      );
-      setLastUpdated(new Date());
-    };
-
-    initializeData();
-    return () => pageRequestRef.current?.abort();
-  }, [fetchConnections, fetchQuota, page]);
-
-  useEffect(() => {
-    try {
-      const stored = window.localStorage.getItem(AUTO_REFRESH_STORAGE_KEY);
-      setAutoRefresh(stored === null ? true : stored === "true");
-      // Quotas are always read fresh. Retire the unused raw response cache.
-      window.localStorage.removeItem("quotaCacheData");
-    } catch {
-      // Browser storage is optional; the tracker still works in memory.
-    }
-    setHasHydratedAutoRefresh(true);
-  }, []);
-
-  // Persist auto-refresh preference
-  useEffect(() => {
-    if (!hasHydratedAutoRefresh) return;
-    try {
-      window.localStorage.setItem(AUTO_REFRESH_STORAGE_KEY, String(autoRefresh));
-    } catch {
-      // Keep the current tab's preference when storage is unavailable.
-    }
-  }, [autoRefresh, hasHydratedAutoRefresh]);
-
-  // Load auto-ping per-connection maps
-  useEffect(() => {
-    fetch("/api/settings", { cache: "no-store" })
-      .then((r) => (r.ok ? r.json() : {}))
-      .then((s) => {
-        setAutoPingMaps({
-          claude: s?.claudeAutoPing?.connections || {},
-          codex: s?.codexAutoPing?.connections || {},
-        });
-        setQuotaVisibility(s?.quotaVisibility || {});
-      })
-      .catch(() => {});
-  }, []);
-
-  const toggleAutoPing = useCallback(async (connectionId, provider, on) => {
-    const settingsKey = AUTO_PING_SETTINGS_KEYS[provider];
-    if (!settingsKey) return;
-
-    const previous = autoPingMaps;
-    const nextProviderMap = { ...(autoPingMaps[provider] || {}), [connectionId]: on };
-    const nextMaps = { ...autoPingMaps, [provider]: nextProviderMap };
-    setAutoPingMaps(nextMaps);
-    try {
-      const r = await fetch("/api/settings", { cache: "no-store" });
-      const s = r.ok ? await r.json() : {};
-      const cfg = { ...(s[settingsKey] || {}), connections: nextProviderMap };
-      await fetch("/api/settings", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ [settingsKey]: cfg }),
-      });
-    } catch {
-      setAutoPingMaps(previous);
-    }
-  }, [autoPingMaps]);
-
-  const updateQuotaVisibility = useCallback(async (nextVisibility, previousVisibility) => {
-    setQuotaVisibility(nextVisibility);
-    try {
-      const response = await fetch("/api/settings", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ quotaVisibility: nextVisibility }),
-      });
-      if (!response.ok) throw new Error("Failed to update quota visibility");
-    } catch (error) {
-      console.error("Error updating quota visibility:", error);
-      setQuotaVisibility(previousVisibility);
-    }
-  }, []);
-
-  const handleHideQuota = useCallback((provider, quota) => {
-    const key = getQuotaVisibilityKey(quota);
-    if (!provider || !key) return;
-
-    const previous = quotaVisibility;
-    const providerVisibility = previous[provider] || {};
-    const hidden = new Set(providerVisibility.hidden || []);
-    hidden.add(key);
-    const next = {
-      ...previous,
-      [provider]: {
-        ...providerVisibility,
-        hidden: [...hidden],
-      },
-    };
-    updateQuotaVisibility(next, previous);
-  }, [quotaVisibility, updateQuotaVisibility]);
-
-  const handleShowQuota = useCallback((provider, quota) => {
-    const key = getQuotaVisibilityKey(quota);
-    if (!provider || !key) return;
-
-    const previous = quotaVisibility;
-    const providerVisibility = previous[provider] || {};
-    const hidden = new Set(providerVisibility.hidden || []);
-    hidden.delete(key);
-    const next = {
-      ...previous,
-      [provider]: {
-        ...providerVisibility,
-        hidden: [...hidden],
-      },
-    };
-    updateQuotaVisibility(next, previous);
-  }, [quotaVisibility, updateQuotaVisibility]);
-
-  // A single owner manages both timers and visibility events. Starting always
-  // clears existing timers, preventing duplicate countdowns after tab resume.
-  useEffect(() => {
-    if (!hasHydratedAutoRefresh || !autoRefresh) return undefined;
-
-    const timers = createQuotaAutoRefresh({
-      onRefresh: refreshAll,
-      onTick: (remainingSecs) => setCountdown(typeof remainingSecs === "number" ? remainingSecs : REFRESH_INTERVAL_S),
-    });
-    timers.start();
-    return () => timers.stop();
-  }, [autoRefresh, refreshAll, hasHydratedAutoRefresh]);
-
-  const sortedConnections = useMemo(
-    () =>
-      sortVisibleConnections(
-        visibleConnections(connections, hidden),
-        quotaData,
-        expiringFirst,
-        providerFilter,
-        quotaSortMode,
-      ),
-    [connections, hidden, quotaData, expiringFirst, providerFilter, quotaSortMode],
+  const sortedConnections = sortVisibleConnections(
+    visibleConnections(connections, hidden), quotaData, expiringFirst, providerFilter, quotaSortMode, now, order,
   );
-
-  // Connection is depleted when any quota entry hit the threshold
-  const isConnectionDepleted = (conn) => {
-    const quotas = quotaData[conn.id]?.quotas;
-    if (!quotas?.length) return false;
-    return quotas.some((q) => {
-      if (!q.total || q.total <= 0) return false;
-      return calculatePercentage(q.used, q.total) <= DEPLETED_QUOTA_THRESHOLD;
-    });
-  };
-
-  const bulkSetActive = useCallback(
-    async (targetIds, isActive) => {
-      if (!targetIds.length || bulkToggling) return;
-      setBulkToggling(true);
-      try {
-        await Promise.all(
-          targetIds.map((id) =>
-            fetch(`/api/providers/${id}`, {
-              method: "PUT",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ isActive }),
-            }),
-          ),
-        );
-        await reconcileConnectionsPage(fetchConnections, page);
-      } catch (error) {
-        console.error("Error bulk toggling connections:", error);
-      } finally {
-        setBulkToggling(false);
-      }
-    },
-    [bulkToggling, fetchConnections, page],
-  );
-
-  const handleDisableDepleted = () => {
-    const ids = sortedConnections
-      .filter((c) => (c.isActive ?? true) && isConnectionDepleted(c))
-      .map((c) => c.id);
-    bulkSetActive(ids, false);
-  };
-
-  const handleEnableAvailable = () => {
-    const ids = sortedConnections
-      .filter((c) => !(c.isActive ?? true) && !isConnectionDepleted(c))
-      .map((c) => c.id);
-    bulkSetActive(ids, true);
-  };
-
-  const selectedProviderLabel =
-    providerFilter === "all" ? "All providers" : providerFilter;
-  const hasEligibleConnections = totals.eligibleConnections > 0;
+  const targets = getBulkQuotaTargets(sortedConnections, quotaData, now);
+  const overview = sortedConnections.length > 1 ? getQuotaOverview(sortedConnections, quotaData, now, settings.visibility) : [];
   const hasVisibleConnections = sortedConnections.length > 0;
   const hiddenOnPage = connections.length - sortedConnections.length;
-  const emptyState = getConnectionsEmptyMessage(
-    totals,
-    providerFilter,
-    accountFilter,
-  );
+  const emptyState = getConnectionsEmptyMessage(totals, providerFilter, accountFilter);
   const connectionsPageSummary = getConnectionsPaginationSummary(pagination);
   const isCustomPageSize = !ACCOUNT_PAGE_SIZE_OPTIONS.includes(pageSize);
-  const pageSizeLabel = getPageSizeLabel(pageSize, isCustomPageSize);
+  const busy = Boolean(mutation || resettingLimitId || refreshingAll);
 
-  if (!connectionsLoading && !hasEligibleConnections) {
-    return (
-      <Card padding="lg">
-        <div className="text-center py-12">
-          <span className="material-symbols-outlined text-[64px] text-text-muted opacity-20">
-            cloud_off
-          </span>
-          <h3 className="mt-4 text-lg font-semibold text-text-primary">
-            No Providers Connected
-          </h3>
-          <p className="mt-2 text-sm text-text-muted max-w-md mx-auto">
-            Connect to providers with OAuth to track your API quota limits and
-            usage.
-          </p>
-        </div>
-      </Card>
-    );
+  function bulkSetActive(isActive) {
+    // Re-evaluate deadlines at click time, not at the previous clock tick.
+    const eligible = getBulkQuotaTargets(sortedConnections, quotaData);
+    void changeAccounts(isActive ? eligible.enable : eligible.disable, { isActive });
   }
 
   return (
@@ -832,113 +514,25 @@ export default function ProviderLimits() {
       {/* Filters precede actions and wrap within the available viewport. */}
       <div className="quota-toolbar workspace-toolbar flex min-w-0 flex-col gap-3">
         <div className="quota-toolbar-controls flex min-w-0 flex-wrap items-center gap-2">
-          <div className="relative">
-            <button
-              type="button"
-              onClick={() => setProviderMenuOpen((prev) => !prev)}
-              className="flex min-h-10 items-center justify-between gap-1 rounded-lg border border-black/10 bg-black/[0.02] px-2 text-xs text-text-primary transition-colors hover:bg-black/5 dark:border-white/10 dark:bg-white/[0.03] dark:hover:bg-white/10"
-              aria-haspopup="menu"
-              aria-expanded={providerMenuOpen}
-              title="Filter quota providers"
-            >
-              <span className="flex min-w-0 items-center gap-1.5">
-                {providerFilter === "all" ? (
-                  <span className="material-symbols-outlined text-[14px] text-text-muted">
-                    apps
-                  </span>
-                ) : (
-                  <ProviderIcon
-                    src={`/providers/${providerFilter}.png`}
-                    alt={providerFilter}
-                    size={18}
-                    className="size-[18px] rounded object-contain"
-                    fallbackText={providerFilter.slice(0, 2).toUpperCase()}
-                  />
-                )}
-                <span className="max-w-40 truncate capitalize">
-                  {selectedProviderLabel}
-                </span>
-              </span>
-              <span className="material-symbols-outlined text-[14px] text-text-muted">
-                expand_more
-              </span>
-            </button>
-
-            {providerMenuOpen && (
-              <>
-                <button
-                  type="button"
-                  className="fixed inset-0 z-30 bg-transparent"
-                  aria-label="Close provider filter"
-                  onClick={() => setProviderMenuOpen(false)}
-                />
-                <div className="absolute left-0 z-40 mt-2 w-64 overflow-hidden rounded-2xl border border-black/10 bg-surface/95 p-1.5 shadow-xl shadow-black/10 backdrop-blur dark:border-white/10 dark:bg-surface/95 sm:w-72">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (shouldResetPage(providerFilter, "all")) {
-                        setPage(1);
-                      }
-                      setProviderFilter("all");
-                      setProviderMenuOpen(false);
-                    }}
-                    className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-sm transition-colors ${providerFilter === "all" ? "bg-primary/10 text-primary" : "text-text-primary hover:bg-black/5 dark:hover:bg-white/10"}`}
-                  >
-                    <span className="material-symbols-outlined text-[22px]">
-                      apps
-                    </span>
-                    <span className="font-medium">All providers</span>
-                    {providerFilter === "all" && (
-                      <span className="material-symbols-outlined ml-auto text-[20px]">
-                        check
-                      </span>
-                    )}
-                  </button>
-                  <div className="my-1 h-px bg-black/10 dark:bg-white/10" />
-                  <div className="max-h-72 overflow-y-auto pr-1">
-                    {providerOptions.map((provider) => (
-                      <button
-                        key={provider}
-                        type="button"
-                        onClick={() => {
-                          if (shouldResetPage(providerFilter, provider)) {
-                            setPage(1);
-                          }
-                          setProviderFilter(provider);
-                          setProviderMenuOpen(false);
-                        }}
-                        className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-sm transition-colors ${providerFilter === provider ? "bg-primary/10 text-primary" : "text-text-primary hover:bg-black/5 dark:hover:bg-white/10"}`}
-                      >
-                        <ProviderIcon
-                          src={`/providers/${provider}.png`}
-                          alt={provider}
-                          size={24}
-                          className="size-6 rounded-md object-contain"
-                          fallbackText={provider.slice(0, 2).toUpperCase()}
-                        />
-                        <span className="font-medium capitalize">
-                          {provider}
-                        </span>
-                        {providerFilter === provider && (
-                          <span className="material-symbols-outlined ml-auto text-[20px]">
-                            check
-                          </span>
-                        )}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </>
+          <select
+            value={providerFilter}
+            onChange={event => changeProvider(event.target.value)}
+            aria-label="Filter quota providers"
+            title="Filter quota providers"
+            className="min-h-10 max-w-full rounded-lg border border-border-subtle bg-surface px-3 text-xs text-text-main outline-none hover:bg-surface-2 focus-visible:ring-2 focus-visible:ring-primary/30"
+          >
+            <option value="all">All providers</option>
+            {providerFilter !== "all" && !providerOptions.includes(providerFilter) && (
+              <option value={providerFilter}>{providerName(providerFilter)}</option>
             )}
-          </div>
+            {providerOptions.map(id => <option key={id} value={id}>{providerName(id)}</option>)}
+          </select>
           <select
             ref={accountFilterRef}
             value={accountFilter}
             onChange={(event) => {
               const nextValue = event.target.value;
-              if (shouldResetPage(accountFilter, nextValue)) {
-                setPage(1);
-              }
+              setPage(1);
               setAccountFilter(nextValue);
             }}
             className="min-h-10 max-w-full rounded-lg border border-border-subtle bg-surface px-3 text-xs text-text-main outline-none transition-colors hover:bg-surface-2 focus-visible:ring-2 focus-visible:ring-primary/30"
@@ -954,7 +548,10 @@ export default function ProviderLimits() {
           {providerFilter === "codex" && (
             <select
               value={quotaSortMode}
-              onChange={(event) => setQuotaSortMode(event.target.value)}
+              onChange={(event) => {
+                setQuotaSortMode(event.target.value);
+                setExpiringFirst(false);
+              }}
               className="min-h-10 max-w-full rounded-lg border border-border-subtle bg-surface px-3 text-xs text-text-main outline-none transition-colors hover:bg-surface-2 focus-visible:ring-2 focus-visible:ring-primary/30"
               aria-label="Sort Codex quotas by remaining"
             >
@@ -968,7 +565,10 @@ export default function ProviderLimits() {
 
           <button
             type="button"
-            onClick={() => setExpiringFirst((prev) => !prev)}
+            onClick={() => {
+              setExpiringFirst((prev) => !prev);
+              setQuotaSortMode("default");
+            }}
             aria-pressed={expiringFirst}
             className={`flex min-h-10 shrink-0 items-center gap-1 rounded-lg border px-2 text-xs transition-colors ${expiringFirst ? "border-amber-500/40 bg-amber-500/10 text-amber-500" : "border-black/10 text-text-primary hover:bg-black/5 dark:border-white/10 dark:hover:bg-white/5"}`}
             title="Sort accounts by earliest quota reset time"
@@ -982,70 +582,54 @@ export default function ProviderLimits() {
           {/* Bulk: disable depleted */}
           <button
             type="button"
-            onClick={handleDisableDepleted}
-            disabled={bulkToggling || !hasVisibleConnections}
-            className="flex min-h-10 shrink-0 items-center gap-1 rounded-lg border border-red-500/30 px-2 text-xs text-red-500 transition-colors hover:bg-red-500/10 disabled:opacity-50"
-            title="Disable connections with depleted quota on the current page"
+            onClick={() => bulkSetActive(false)}
+            disabled={busy || !targets.disable.length}
+            className="flex min-h-10 shrink-0 items-center gap-1 rounded-lg border border-red-500/30 px-2 text-xs text-red-700 transition-colors hover:bg-red-500/10 disabled:opacity-50 dark:text-red-300"
+            title="Turn off accounts on this page with 5% or less remaining"
           >
             <span className="material-symbols-outlined text-[14px]">block</span>
             <span className="inline">Turn off Empty</span>
+            <span className="tabular-nums">({targets.disable.length})</span>
           </button>
 
           {/* Bulk: enable available */}
           <button
             type="button"
-            onClick={handleEnableAvailable}
-            disabled={bulkToggling || !hasVisibleConnections}
-            className="flex min-h-10 shrink-0 items-center gap-1 rounded-lg border border-emerald-500/30 px-2 text-xs text-emerald-500 transition-colors hover:bg-emerald-500/10 disabled:opacity-50"
-            title="Enable connections that still have quota on the current page"
+            onClick={() => bulkSetActive(true)}
+            disabled={busy || !targets.enable.length}
+            className="flex min-h-10 shrink-0 items-center gap-1 rounded-lg border border-emerald-500/30 px-2 text-xs text-emerald-700 transition-colors hover:bg-emerald-500/10 disabled:opacity-50 dark:text-emerald-300"
+            title="Turn on accounts on this page with more than 5% remaining"
           >
             <span className="material-symbols-outlined text-[14px]">
               check_circle
             </span>
             <span className="inline">Turn on Available</span>
+            <span className="tabular-nums">({targets.enable.length})</span>
           </button>
 
-          {/* Auto-refresh toggle */}
-          <button
-            onClick={() => setAutoRefresh((prev) => !prev)}
-            className="flex min-h-10 shrink-0 items-center gap-1 rounded-lg border border-black/10 px-2 text-xs transition-colors hover:bg-black/5 dark:border-white/10 dark:hover:bg-white/5"
-            title={autoRefresh ? "Disable auto-refresh" : "Enable auto-refresh"}
-          >
-            <span
-              className={`material-symbols-outlined text-[14px] ${
-                autoRefresh ? "text-primary" : "text-text-muted"
-              }`}
-            >
-              {autoRefresh ? "toggle_on" : "toggle_off"}
-            </span>
-            <span className="text-text-primary">
-              Auto-refresh
-            </span>
-            {autoRefresh && (
-              <span className="text-[10px] text-text-muted tabular-nums">
-                ({countdown}s)
-              </span>
-            )}
-          </button>
-
-
-          {/* Refresh all button */}
+          <AutoRefresh session={session} />
           <button
             type="button"
-            onClick={() => refreshAll(true)}
-            disabled={refreshingAll || connectionsLoading}
+            onClick={() => session.current?.refresh("manual")}
+            disabled={refreshingAll || connectionsLoading || Boolean(mutation)}
+            aria-label="Refresh all"
             className="flex min-h-10 shrink-0 items-center gap-1 rounded-lg border border-black/10 px-2 text-xs text-text-primary transition-colors hover:bg-black/5 dark:border-white/10 dark:hover:bg-white/5 disabled:opacity-50"
             title="Refresh all"
           >
             <span
-              className={`material-symbols-outlined text-[14px] ${refreshingAll ? "animate-spin" : ""}`}
+              aria-hidden="true"
+              className={`material-symbols-outlined text-[18px] ${refreshingAll ? "motion-safe:animate-spin" : ""}`}
             >
               refresh
             </span>
           </button>
         </div>
 
-        {hidden.size > 0 && (
+        {overview.length > 0 && (
+          <ProviderOverview groups={overview} order={order} saveOrder={saveOrder}
+            reorder={providerFilter === "all" && !expiringFirst && overview.length > 1} />
+        )}
+        {!current?.error && hidden.size > 0 && (
           <div className="min-w-0 border-t border-border-subtle pt-2">
             <div className="flex flex-wrap items-center justify-between gap-x-3">
               <button
@@ -1101,7 +685,18 @@ export default function ProviderLimits() {
         )}
       </div>
 
-      {!connectionsLoading && !hasVisibleConnections && (
+      {settings.error && (
+        <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-text-main">
+          <span>{settings.error}</span>
+          <button type="button" className="min-h-10 rounded-lg px-2 font-medium text-primary hover:bg-surface-2" onClick={settings.reload}>
+            Reload quota settings
+          </button>
+        </div>
+      )}
+      {mutationError && <p role="alert" className="text-sm text-red-700 dark:text-red-300">{mutationError}</p>}
+      {current?.error && <p role="alert" className="text-sm text-red-700 dark:text-red-300">{current.error}</p>}
+      {connectionsLoading && <p role="status" className="text-sm text-text-muted">Loading accounts...</p>}
+      {!connectionsLoading && !current?.error && !hasVisibleConnections && (
         <Card padding="lg">
           <div role="status" className="text-center py-6">
             <span aria-hidden="true" className="material-symbols-outlined text-[40px] text-text-muted">
@@ -1120,29 +715,30 @@ export default function ProviderLimits() {
       )}
 
       {/* Provider cards: 2 columns, compact */}
-      {expiringFirst && (
-        <div className="rounded-xl border border-amber-500/20 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
-          Expiring-first currently reorders accounts inside the current page.
-          Cross-page ordering still follows backend pagination.
-        </div>
+      {(expiringFirst || (providerFilter === "codex" && quotaSortMode !== "default")) && pagination.totalPages > 1 && (
+        <p className="text-xs text-text-muted">Quota sorting applies to the current page.</p>
       )}
 
       <div className="quota-account-grid grid min-w-0 grid-cols-1 items-start gap-4 xl:grid-cols-2">
         {sortedConnections.map((conn) => {
           const quota = quotaData[conn.id];
-          const isLoading = loading[conn.id];
-          const error = errors[conn.id];
+          const isLoading = quota?.loading;
+          const error = quota?.error;
+          const paused = isConnectionPaused(conn, now);
+          const pingEnabled = settings.pingEnabled(conn);
 
           // Use table layout for all providers
           const isInactive = conn.isActive === false;
+          const held = !!getConnectionHoldStatus(conn);
           const isCodex = conn.provider === "codex";
-          const resetCreditCount = quota?.resetCreditCount ?? 0;
+          const resetCreditCount = quota?.resetCreditCount;
+          const resetUnavailable = resetCreditCount == null ? "Codex reset credit count unavailable" : "No Codex reset credits available";
           const resetNotice = isCodex && resetNotices[conn.id];
           const isResettingLimit = resettingLimitId === conn.id;
-          const rowBusy = deletingId === conn.id || togglingId === conn.id || isResettingLimit;
+          const rowBusy = Boolean(mutation || isResettingLimit);
           const rawQuotas = quota?.quotas || [];
-          const visibleQuotas = filterQuotasByVisibility(conn.provider, rawQuotas, quotaVisibility);
-          const hiddenQuotaRows = getHiddenQuotaRows(conn.provider, rawQuotas, quotaVisibility);
+          const visibleQuotas = filterQuotasByVisibility(conn.provider, rawQuotas, settings.visibility, conn.id);
+          const hiddenQuotaRows = getHiddenQuotaRows(conn.provider, rawQuotas, settings.visibility, conn.id);
 
           return (
             <Card
@@ -1165,16 +761,26 @@ export default function ProviderLimits() {
                       />
                     </div>
                     <div className="min-w-0">
-                      <h3 className="text-sm font-semibold text-text-primary capitalize truncate">
-                        {conn.provider}
-                      </h3>
+                      <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1">
+                        <h3 data-i18n-skip="" className="text-sm font-semibold text-text-main [overflow-wrap:anywhere]">{providerName(conn.provider)}</h3>
+                        {quota?.plan && quota.plan !== providerName(conn.provider) && (
+                          <span data-i18n-skip="" className="max-w-full text-xs font-medium capitalize text-text-muted [overflow-wrap:anywhere]">{quota.plan}</span>
+                        )}
+                        {isInactive && <span className="text-xs font-medium text-text-muted">Turned off</span>}
+                      </div>
+                      {paused && (
+                        <p className="text-xs font-medium text-amber-800 dark:text-amber-300">
+                          <span>Paused until</span>{" "}
+                          <time dateTime={conn.pausedUntil}>{formatCreditDate(conn.pausedUntil)}</time>
+                        </p>
+                      )}
                       {getConnectionLabel(conn) ? (
-                        <p className="text-xs text-text-muted truncate">
+                        <p data-i18n-skip="" className="text-xs text-text-muted">
                           {getConnectionLabel(conn)}
                         </p>
                       ) : null}
                       {getConnectionSecondaryLabel(conn) ? (
-                        <p className="text-[11px] text-text-muted/80 truncate">
+                        <p data-i18n-skip="" className="text-[11px] text-text-muted">
                           {getConnectionSecondaryLabel(conn)}
                         </p>
                       ) : null}
@@ -1228,17 +834,17 @@ export default function ProviderLimits() {
                           text={
                             resetCreditCount > 0
                               ? `Use one Codex reset credit. Available: ${resetCreditCount}`
-                              : "No Codex reset credits available"
+                              : resetUnavailable
                           }
                         >
                           <button
                             type="button"
                             onClick={() => setResetConfirmState({ connection: conn, resetCreditCount })}
-                            disabled={isInactive || resetCreditCount <= 0 || isLoading || rowBusy || Boolean(resettingLimitId)}
+                            disabled={isInactive || held || paused || !(resetCreditCount > 0) || isLoading || rowBusy || Boolean(resettingLimitId)}
                             aria-label={
                               resetCreditCount > 0
                                 ? `Use one Codex reset credit. ${resetCreditCount} available.`
-                                : "No Codex reset credits available"
+                                : resetUnavailable
                             }
                             className={`flex h-8 min-w-10 items-center justify-center gap-1 rounded-lg border px-2 text-[11px] font-medium tabular-nums transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary/60 disabled:cursor-not-allowed disabled:opacity-60 ${
                               resetCreditCount > 0
@@ -1249,14 +855,14 @@ export default function ProviderLimits() {
                             <span className={`material-symbols-outlined text-[15px] ${isResettingLimit ? "animate-spin" : ""}`}>
                               {isResettingLimit ? "progress_activity" : "restart_alt"}
                             </span>
-                            <span>{resetCreditCount}</span>
+                            <span>{resetCreditCount ?? "—"}</span>
                           </button>
                         </Tooltip>
                         <Tooltip text="View Codex reset credit expiry">
                           <button
                             type="button"
                             onClick={() => handleViewCodexResetCredits(conn)}
-                            disabled={isLoading || rowBusy}
+                            disabled={held || isLoading || rowBusy}
                             aria-label="View Codex reset credit expiry"
                             className="flex size-9 items-center justify-center rounded-lg border border-black/10 text-text-muted transition-colors hover:bg-black/5 hover:text-primary disabled:cursor-not-allowed disabled:opacity-50 dark:border-white/10 dark:hover:bg-white/5"
                           >
@@ -1265,13 +871,15 @@ export default function ProviderLimits() {
                         </Tooltip>
                       </>
                     )}
-                    {AUTO_PING_SETTINGS_KEYS[conn.provider] && conn.authType === "oauth" && (
-                      <Tooltip text={AUTO_PING_TOOLTIPS[conn.provider]}>
+                    {(isCodex || conn.provider === "claude") && conn.authType === "oauth" && (
+                      <Tooltip text={AUTO_PING_TOOLTIP}>
                         <button
                           type="button"
-                          onClick={() => toggleAutoPing(conn.id, conn.provider, !(autoPingMaps[conn.provider]?.[conn.id] === true))}
+                          onClick={() => settings.setPing(conn, !pingEnabled)}
                           aria-label="Toggle auto-ping"
-                          className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors hover:bg-black/5 dark:hover:bg-white/5 ${autoPingMaps[conn.provider]?.[conn.id] === true ? "text-primary" : "text-text-muted"}`}
+                          aria-pressed={pingEnabled}
+                          disabled={settings.busy || rowBusy || (!pingEnabled && (held || paused || isInactive))}
+                          className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors hover:bg-black/5 disabled:opacity-50 dark:hover:bg-white/5 ${pingEnabled ? "text-primary" : "text-text-muted"}`}
                         >
                           <span className="material-symbols-outlined text-[18px]">bolt</span>
                         </button>
@@ -1280,8 +888,8 @@ export default function ProviderLimits() {
                     <Tooltip text="Refresh quota">
                       <button
                         type="button"
-                        onClick={() => refreshProvider(conn.id, conn.provider)}
-                        disabled={isLoading || rowBusy}
+                        onClick={() => session.current?.load(conn)}
+                        disabled={held || isLoading || rowBusy}
                         aria-label="Refresh quota"
                         className="flex size-9 items-center justify-center rounded-lg hover:bg-black/5 dark:hover:bg-white/5 transition-colors disabled:opacity-50"
                       >
@@ -1323,13 +931,13 @@ export default function ProviderLimits() {
                     <Tooltip text="Delete connection">
                       <button
                         type="button"
-                        onClick={() => handleDeleteConnection(conn.id)}
+                        onClick={() => changeAccounts([conn.id], null)}
                         disabled={rowBusy}
                         aria-label="Delete connection"
                         className="flex size-9 items-center justify-center rounded-lg hover:bg-red-500/10 text-red-500 transition-colors disabled:opacity-50"
                       >
                         <span
-                          className={`material-symbols-outlined text-[18px] ${deletingId === conn.id ? "animate-pulse" : ""}`}
+                          className={`material-symbols-outlined text-[18px] ${mutation?.deleting === conn.id ? "motion-safe:animate-pulse" : ""}`}
                         >
                           delete
                         </span>
@@ -1346,10 +954,9 @@ export default function ProviderLimits() {
                       <Toggle
                         size="sm"
                         checked={conn.isActive ?? true}
-                        disabled={rowBusy}
-                        onChange={(nextActive) =>
-                          handleToggleConnectionActive(conn.id, nextActive)
-                        }
+                        disabled={rowBusy || (isInactive && held)}
+                        aria-label={(conn.isActive ?? true) ? "Disable connection" : "Enable connection"}
+                        onChange={isActive => changeAccounts([conn.id], { isActive })}
                       />
                     </div>
                   </div>
@@ -1365,39 +972,24 @@ export default function ProviderLimits() {
                     {RESET_MESSAGES[resetNotice]}
                   </p>
                 )}
-                {isLoading ? (
-                  <div className="text-center py-5 text-text-muted">
-                    <span className="material-symbols-outlined text-[28px] animate-spin">
-                      progress_activity
-                    </span>
-                  </div>
-                ) : error ? (
-                  <div className="text-center py-5">
-                    <span className="material-symbols-outlined text-[28px] text-red-500">
-                      error
-                    </span>
-                    <p className="mt-1.5 text-xs text-text-muted">{error}</p>
-                  </div>
-                ) : quota?.message ? (
-                  <div className="text-center py-5">
-                    <p className="text-xs text-text-muted">{quota.message}</p>
-                  </div>
-                ) : (
-                  <QuotaTable
-                    quotas={visibleQuotas}
-                    compact
-                    sortMode="default"
-                    showSortLabel={
-                      conn.provider === "codex" && quotaSortMode !== "default"
-                    }
-                    onHideQuota={(quotaRow) => handleHideQuota(conn.provider, quotaRow)}
-                  />
+                {isLoading && !quota.quotas && (
+                  <p className="py-4 text-center text-xs text-text-muted">Loading quota...</p>
                 )}
-                {quota?.message && !error && !isLoading && (
-                  <p className="mt-2 px-1 text-[10px] leading-relaxed text-text-muted">
-                    {quota.message}
+                {error && <p role="alert" className="px-1 py-2 text-xs text-red-700 dark:text-red-300">{error}</p>}
+                {quota?.message && <p className="px-1 py-2 text-xs leading-relaxed text-text-muted">{quota.message}</p>}
+                {quota?.observedAt && !isLoading && now - quota.observedAt >= REFRESH_INTERVAL_MS && (
+                  <p className="px-1 py-1 text-xs text-text-muted">
+                    <span>Last checked</span>{" "}<time dateTime={new Date(quota.observedAt).toISOString()}>{formatCreditDate(quota.observedAt)}</time>
                   </p>
                 )}
+                <QuotaTable
+                  provider={conn.provider}
+                  quotas={visibleQuotas}
+                  now={now}
+                  activity={quota?.activity}
+                  saving={settings.busy}
+                  onHideQuota={row => settings.setHidden(conn, row, true)}
+                />
                 {hiddenQuotaRows.length > 0 && (
                   <div className="mt-2 flex min-w-0 items-center gap-1 border-t border-black/5 pt-2 text-[10px] text-text-muted dark:border-white/5">
                     <span className="material-symbols-outlined shrink-0 text-[14px]">
@@ -1409,8 +1001,9 @@ export default function ProviderLimits() {
                         <button
                           key={getQuotaVisibilityKey(quotaRow)}
                           type="button"
-                          onClick={() => handleShowQuota(conn.provider, quotaRow)}
-                          className="shrink-0 rounded-md border border-black/10 px-1.5 py-0.5 transition-colors hover:bg-black/5 hover:text-text-primary dark:border-white/10 dark:hover:bg-white/5"
+                          disabled={settings.busy}
+                          onClick={() => settings.setHidden(conn, quotaRow, false)}
+                          className="min-h-9 shrink-0 rounded-md border border-border-subtle px-2 text-xs hover:bg-surface-2 disabled:opacity-50"
                           title="Show this quota row"
                         >
                           {quotaRow.name}
@@ -1425,7 +1018,8 @@ export default function ProviderLimits() {
         })}
       </div>
 
-      <div className="quota-pagination rounded-xl border border-border-subtle bg-surface px-4 py-3">
+      {!connectionsLoading && !current?.error && totals.eligibleConnections > 0 && (
+        <div className="quota-pagination rounded-xl border border-border-subtle bg-surface px-4 py-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs text-text-muted">
               {connectionsPageSummary}
@@ -1495,7 +1089,7 @@ export default function ProviderLimits() {
                 type="button"
                 onClick={() => setPage(1)}
                 disabled={
-                  pagination.page <= 1 || connectionsLoading || refreshingAll
+                  pagination.page <= 1 || connectionsLoading
                 }
                 className="flex h-8 items-center rounded-lg border border-black/10 px-3 text-xs text-text-primary transition-colors hover:bg-black/5 disabled:cursor-not-allowed disabled:opacity-40 dark:border-white/10 dark:hover:bg-white/5"
               >
@@ -1504,10 +1098,10 @@ export default function ProviderLimits() {
               <button
                 type="button"
                 onClick={() =>
-                  setPage((currentPage) => Math.max(1, currentPage - 1))
+                  setPage(Math.max(1, pagination.page - 1))
                 }
                 disabled={
-                  pagination.page <= 1 || connectionsLoading || refreshingAll
+                  pagination.page <= 1 || connectionsLoading
                 }
                 className="flex size-9 items-center justify-center rounded-lg border border-black/10 text-text-primary transition-colors hover:bg-black/5 disabled:cursor-not-allowed disabled:opacity-40 dark:border-white/10 dark:hover:bg-white/5"
                 aria-label="Previous accounts page"
@@ -1519,14 +1113,10 @@ export default function ProviderLimits() {
               <button
                 type="button"
                 onClick={() =>
-                  setPage((currentPage) =>
-                    Math.min(pagination.totalPages, currentPage + 1),
-                  )
+                  setPage(Math.min(pagination.totalPages, pagination.page + 1))
                 }
                 disabled={
-                  pagination.page >= pagination.totalPages ||
-                  connectionsLoading ||
-                  refreshingAll
+                  pagination.page >= pagination.totalPages || connectionsLoading
                 }
                 className="flex size-9 items-center justify-center rounded-lg border border-black/10 text-text-primary transition-colors hover:bg-black/5 disabled:cursor-not-allowed disabled:opacity-40 dark:border-white/10 dark:hover:bg-white/5"
                 aria-label="Next accounts page"
@@ -1539,9 +1129,7 @@ export default function ProviderLimits() {
                 type="button"
                 onClick={() => setPage(pagination.totalPages)}
                 disabled={
-                  pagination.page >= pagination.totalPages ||
-                  connectionsLoading ||
-                  refreshingAll
+                  pagination.page >= pagination.totalPages || connectionsLoading
                 }
                 className="flex h-8 items-center rounded-lg border border-black/10 px-3 text-xs text-text-primary transition-colors hover:bg-black/5 disabled:cursor-not-allowed disabled:opacity-40 dark:border-white/10 dark:hover:bg-white/5"
               >
@@ -1551,6 +1139,7 @@ export default function ProviderLimits() {
           </div>
         </div>
 
+      )}
       <ConfirmModal
         isOpen={Boolean(resetConfirmState)}
         onClose={closeResetConfirmation}

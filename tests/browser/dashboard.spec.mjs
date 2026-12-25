@@ -185,6 +185,10 @@ test("Indonesian UI updates labels and counters without translating code or mode
   await openUsage(page);
   await expect(page.locator(".usage-workspace").getByRole("heading", { name: "Statistik Penggunaan", exact: true })).toBeVisible();
   await expect(page.locator(".usage-metrics")).toContainText("Total permintaan");
+  await expect(page.locator(".usage-metrics")).toContainText("Termasuk masukan dari cache");
+  await page.locator('.usage-metrics [tabindex="0"]').first().focus();
+  await expect(page.getByRole("tooltip", { name: "Total: 0 permintaan", exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
   await expect(page.getByRole("button", { name: "Buka navigasi", exact: true })).toBeVisible();
   await expect(page.locator("html")).toHaveAttribute("lang", "id");
   // A synthetic subtree exercises the same observer paths as asynchronously
@@ -321,7 +325,7 @@ test("connection editor saves and clears strict usage caps without including cre
     return route.fulfill({ json: { connection: account } });
   });
   await page.goto("/dashboard/providers/codex");
-  const edit = page.getByRole("button", { name: /^edit\s+Edit$/ });
+  const edit = page.getByRole("group", { name: "Quota fixture", exact: true }).getByRole("button", { name: "Edit", exact: true });
   await edit.click();
   const dialog = page.getByRole("dialog", { name: "Edit Connection", exact: true });
   const weekly = dialog.getByLabel("Weekly usage cap (%)");
@@ -338,7 +342,18 @@ test("connection editor saves and clears strict usage caps without including cre
   await expect(session).toHaveValue("40");
   await session.fill("");
   await weekly.fill("");
+  const pause = dialog.getByLabel("Pause routing until");
+  await pause.fill("2001-04-01T07:45");
+  await expect(save).toBeDisabled();
+  await pause.fill("2091-06-10T07:45");
   await save.click();
   await expect(dialog).toBeHidden();
-  expect(edits[1].quotaCaps).toBeNull();
+  const utc = await page.evaluate(() => new Date("2091-06-10T07:45").toISOString());
+  expect(edits[1]).toMatchObject({ quotaCaps: null, pausedUntil: utc, expectedPausedUntil: null });
+  await edit.click();
+  await expect(pause).toHaveValue("2091-06-10T07:45");
+  await pause.fill("");
+  await save.click();
+  await expect(dialog).toBeHidden();
+  expect(edits[2]).toMatchObject({ pausedUntil: null, expectedPausedUntil: utc });
 });

@@ -4,9 +4,9 @@
 
 import { ANTHROPIC_API_VERSION } from "../../providers/shared.js";
 import { UPSTREAM_QUOTA_TIMEOUT_MS } from "../../config/runtimeConfig.js";
-import { U, fetchQuotaJson, parseResetTime } from "./shared.js";
-import { setBounded, sweepExpired, CACHE_LIMITS } from "../../utils/boundedCache.js";
-import { getRefreshProxyKey } from "../tokenRefresh/dedup.js";
+import { U, fetchQuotaJson } from "./shared.js";
+import { createQuotaCooldown, createQuotaReader, quotaReadKey, quotaResetTime } from "./quotaRead.js";
+import { validToken } from "../tokenRefresh/grant.js";
 import { MAX_UPSTREAM_ERROR_BYTES } from "../../utils/error.js";
 import { classifyClaudeRequestDenial, claudeAccessDetails } from "../claudeAccountPolicy.js";
 
@@ -20,78 +20,96 @@ const CLAUDE_CONFIG = {
 
 // OAuth usage endpoint rate-limits (429); cool down per-token to stop hammering it.
 // Only the quota endpoint is affected — chat with the same token still works.
-const OAUTH_429_COOLDOWN_MS = 180000;
-// Bounded: keyed by raw access token, and tokens rotate — every rotation
-// leaves an entry nothing reads again.
-const oauthCooldown = new Map();
-
-// Dedup + short TTL cache per access token. Many tabs / many accounts / auto-refresh
-// all funnel through here; without this each call hits Anthropic and triggers 429.
-const USAGE_CACHE_TTL_MS = 300000;
-// Bounded: same rotation concern as oauthCooldown above. Entries also carry
-// their own expiresAt, so expired ones are swept as well.
-const usageCache = new Map(); // token -> { promise } | { result, expiresAt }
+const oauthCooldown = createQuotaCooldown(180_000);
+const readUsage = createQuotaReader(300_000);
 
 export async function getClaudeUsage(accessToken, proxyOptions = null, options = {}) {
   options?.signal?.throwIfAborted();
-  // A strict selector has its own scoped in-flight cache. Never share
-  // malformed-window sentinels or a stale dashboard observation with it.
-  if (options?.strict) return fetchClaudeUsageRaw(accessToken, proxyOptions, options.signal ?? AbortSignal.timeout(UPSTREAM_QUOTA_TIMEOUT_MS), true);
-  const force = options?.force === true;
-  const cacheKey = accessToken ? JSON.stringify([accessToken, getRefreshProxyKey(proxyOptions)]) : null;
-
-  // Drop expired entries opportunistically (size cap alone would keep a dead
-  // token's entry until 500 newer tokens appeared, which on a single gateway
-  // can take a very long time). Cheap: the map is tiny by construction.
-  sweepExpired(usageCache, (entry) => entry?.expiresAt ?? null);
-
-  // Serve in-flight or fresh cached result (skip on manual force)
-  if (!force && accessToken) {
-    const hit = usageCache.get(cacheKey);
-    if (hit?.promise) return hit.promise;
-    if (hit && hit.expiresAt > Date.now()) return hit.result;
+  if (!validToken(accessToken) || accessToken === "undefined" || accessToken === "null") return {};
+  const key = quotaReadKey(accessToken, proxyOptions);
+  // A strict cap or generation decision needs a fresh, first-party observation.
+  if (options?.strict) {
+    const deadline = AbortSignal.timeout(UPSTREAM_QUOTA_TIMEOUT_MS);
+    const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
+    return fetchClaudeUsageRaw(accessToken, proxyOptions, signal, key, true);
   }
-
-  const entry = {};
-  const signal = options?.signal ?? AbortSignal.timeout(UPSTREAM_QUOTA_TIMEOUT_MS);
-  const promise = (async () => {
-    try {
-      const result = await fetchClaudeUsageRaw(accessToken, proxyOptions, signal);
-      // A forced refresh may supersede this read while it is awaiting HTTP.
-      // Only the current operation may publish cache state for this identity.
-      if (cacheKey && result?.quotas && usageCache.get(cacheKey) === entry) {
-        setBounded(usageCache, cacheKey, {
-          result,
-          expiresAt: Date.now() + USAGE_CACHE_TTL_MS,
-        }, CACHE_LIMITS.usageCache);
-      }
-      return result;
-    } finally {
-      // Keeping a completed soft-failure promise would make all future normal
-      // polls reuse that failure forever, without reaching the provider again.
-      if (cacheKey && usageCache.get(cacheKey) === entry) usageCache.delete(cacheKey);
-    }
-  })();
-
-  entry.promise = promise;
-  if (cacheKey) setBounded(usageCache, cacheKey, entry, CACHE_LIMITS.usageCache);
-  return promise;
+  return readUsage(key, options ?? {}, (signal, owns) => fetchClaudeUsageRaw(accessToken, proxyOptions, signal, key, false, owns));
 }
 
-async function fetchClaudeUsageRaw(accessToken, proxyOptions, signal, strict = false) {
-  try {
-    // Skip OAuth usage call while this token is cooling down from a recent 429
-    const cooldownUntil = oauthCooldown.get(accessToken);
-    if (cooldownUntil && Date.now() < cooldownUntil) {
-      return strict ? {} : await getClaudeUsageLegacy(accessToken, proxyOptions, signal);
+function claudeQuota(window, used) {
+  const resetAt = quotaResetTime(window?.resets_at);
+  const active = window?.is_active;
+  if (!Number.isFinite(used) || used < 0 || used > 100 || (window.resets_at != null && !resetAt)
+    || (active != null && typeof active !== "boolean")) return null;
+  const precise = window.percent_precise;
+  if (precise != null) {
+    if (!Number.isFinite(precise) || precise < 0 || precise > 100
+      || (precise !== used && Math.round(precise) !== used)) return null;
+    used = precise;
+  }
+  return {
+    used, total: 100, remaining: 100 - used, remainingPercentage: 100 - used,
+    resetAt, unlimited: false, ...(active != null && { isActive: active }),
+  };
+}
+
+function claudeWindows(data) {
+  const quotas = {};
+  const add = (name, window, used) => {
+    const value = claudeQuota(window, used);
+    if (!Object.hasOwn(quotas, name)) {
+      quotas[name] = value;
+      return;
     }
-    // Expired cooldown: sweep so a rotated token cannot leave a permanent entry.
-    if (cooldownUntil) sweepExpired(oauthCooldown, (until) => until);
+    // Two schemas can accompany a rollout. Only identical measurements
+    // corroborate each other; never prefer the more generous of two limits.
+    const previous = quotas[name];
+    if (!previous || !value || previous.used !== value.used || previous.resetAt !== value.resetAt
+      || (previous.isActive != null && value.isActive != null && previous.isActive !== value.isActive)) {
+      quotas[name] = null;
+    } else if (value.isActive != null) previous.isActive = value.isActive;
+  };
+  if (data.five_hour != null) add("session (5h)", data.five_hour, data.five_hour.utilization);
+  if (data.seven_day != null) add("weekly (7d)", data.seven_day, data.seven_day.utilization);
+  for (const [key, window] of Object.entries(data)) {
+    if (/^seven_day_[a-z0-9_.-]{1,80}$/i.test(key) && window != null) {
+      add(`weekly ${key.slice(10).toLowerCase()} (7d)`, window, window.utilization);
+    }
+  }
+  if (data.limits != null && !Array.isArray(data.limits)) return {};
+  for (const limit of data.limits || []) {
+    if (limit?.kind === "session" || limit?.kind === "weekly") {
+      const key = limit.kind === "session" ? "session (5h)" : "weekly (7d)";
+      if (limit.scope != null || (limit.group != null && limit.group !== limit.kind)) quotas[key] = null;
+      else add(key, limit, limit.percent);
+    } else if (limit?.kind === "weekly_scoped") {
+      const displayName = limit.scope?.model?.display_name;
+      const model = typeof displayName === "string" && displayName.trim().toLowerCase();
+      if (!model || !/^[a-z0-9][a-z0-9 _.()-]{0,79}$/.test(model)) quotas["weekly (7d)"] = null;
+      else add(`weekly ${model} (7d)`, limit, limit.percent);
+    }
+  }
+  return quotas;
+}
+
+// An in-band denial is not a quota observation. A legacy read must not
+// obscure it behind a generic failure or the first endpoint's throttle.
+function usageDenial({ status, authError, data }) {
+  const body = authError ?? (data?.error != null ? data : null);
+  if (!body) return null;
+  const claudeAccessFailure = classifyClaudeRequestDenial(status, body);
+  return claudeAccessFailure ? { message: claudeAccessDetails(claudeAccessFailure).message, claudeAccessFailure } : null;
+}
+
+async function fetchClaudeUsageRaw(accessToken, proxyOptions, signal, key, strict, owns) {
+  try {
+    if (oauthCooldown.active(key)) return { httpStatus: 429, message: "Claude usage checks are rate limited." };
 
     // Primary: OAuth usage endpoint (Claude Code consumer OAuth tokens)
-    const { status, data, authError } = await fetchQuotaJson(CLAUDE_CONFIG.oauthUsageUrl, {
+    const response = await fetchQuotaJson(CLAUDE_CONFIG.oauthUsageUrl, {
       signal,
       authErrorMaxBytes: MAX_UPSTREAM_ERROR_BYTES,
+      includeRetryAfter: true,
       headers: {
         "Authorization": `Bearer ${accessToken}`,
         "anthropic-beta": "oauth-2025-04-20",
@@ -99,84 +117,36 @@ async function fetchClaudeUsageRaw(accessToken, proxyOptions, signal, strict = f
       },
     }, proxyOptions);
 
+    signal.throwIfAborted();
+    const denial = usageDenial(response);
+    if (denial) return denial;
+    const { status, data, retryAfter } = response;
     if (data) {
-      const quotas = {};
-
-      // utilization = % USED (e.g. 87 means 87% used, 13% remaining)
-      const hasUtilization = (window) =>
-        window && typeof window === "object" && typeof window.utilization === "number";
-
-      const createQuotaObject = (window) => {
-        const used = window.utilization;
-        const resetAt = parseResetTime(window.resets_at);
-        if (strict && (!Number.isFinite(used) || used < 0 || used > 100 || (window.resets_at != null && !resetAt))) return null;
-        const remaining = Math.max(0, 100 - used);
-        return {
-          used,
-          total: 100,
-          remaining,
-          remainingPercentage: remaining,
-          resetAt,
-          unlimited: false,
-        };
-      };
-
-      if (hasUtilization(data.five_hour) || (strict && data.five_hour != null)) {
-        quotas["session (5h)"] = createQuotaObject(data.five_hour);
-      }
-
-      if (hasUtilization(data.seven_day) || (strict && data.seven_day != null)) {
-        quotas["weekly (7d)"] = createQuotaObject(data.seven_day);
-      }
-
-      // Parse model-specific weekly windows (e.g. seven_day_sonnet, seven_day_opus)
-      for (const [key, value] of Object.entries(data)) {
-        if (key.startsWith("seven_day_") && key !== "seven_day" && (hasUtilization(value) || (strict && value != null))) {
-          const modelName = key.replace("seven_day_", "");
-          quotas[`weekly ${modelName} (7d)`] = createQuotaObject(value);
-        }
-      }
-
-      // Model-scoped weekly limits (e.g. Fable) arrive in limits[], not as
-      // seven_day_* keys: { kind: "weekly_scoped", percent, resets_at,
-      // scope: { model: { display_name: "Fable" } } }. No limits entry means
-      // the account has no such window — omit the row, never fabricate one.
-      if (Array.isArray(data.limits)) {
-        for (const limit of data.limits) {
-          if (limit?.kind !== "weekly_scoped") continue;
-          const modelName = String(limit?.scope?.model?.display_name || "").trim().toLowerCase();
-          if (!modelName || (!strict && typeof limit.percent !== "number")) continue;
-          const key = `weekly ${modelName} (7d)`;
-          quotas[key] = strict && Object.hasOwn(quotas, key) ? null : createQuotaObject({
-            utilization: strict ? limit.percent : Math.max(0, Math.min(100, limit.percent)),
-            resets_at: limit.resets_at,
-          });
-        }
-      }
-
+      if (status !== 200 || data.error != null || data.success === false) return { message: "Unable to load Claude usage." };
       return {
         plan: "Claude Code",
         extraUsage: data.extra_usage ?? null,
-        quotas,
+        quotas: claudeWindows(data),
       };
     }
 
     if (status === 401 || status === 403) {
-      const claudeAccessFailure = classifyClaudeRequestDenial(status, authError);
-      if (claudeAccessFailure) {
-        return { message: claudeAccessDetails(claudeAccessFailure).message, claudeAccessFailure };
-      }
-      return { message: status === 401 ? "Claude authorization expired" : "Claude usage access was denied." };
+      return { httpStatus: status, message: status === 401 ? "Claude authorization expired" : "Claude usage access was denied." };
     }
     // Cool down OAuth usage polling after a 429 (quota endpoint only)
     if (status === 429) {
-      setBounded(oauthCooldown, accessToken, Date.now() + OAUTH_429_COOLDOWN_MS, CACHE_LIMITS.oauthCooldown);
+      if (!strict && !owns()) return { httpStatus: 429, message: "Claude usage checks are rate limited." };
+      oauthCooldown.start(key, retryAfter);
     }
 
     // Fallback: legacy settings + org usage endpoint
     if (strict) return {};
     console.warn(`[Claude Usage] OAuth endpoint returned ${status}, falling back to legacy`);
-    return await getClaudeUsageLegacy(accessToken, proxyOptions, signal);
+    const legacy = await getClaudeUsageLegacy(accessToken, proxyOptions, signal);
+    signal.throwIfAborted();
+    if (status !== 429 || legacy.claudeAccessFailure) return legacy;
+    return legacy.quotas ? { ...legacy, message: "Claude OAuth usage is rate limited. Showing organization data." }
+      : { httpStatus: 429, message: "Claude usage checks are rate limited." };
   } catch {
     signal.throwIfAborted();
     return { message: "Unable to load Claude usage." };
@@ -192,16 +162,25 @@ async function getClaudeUsageLegacy(accessToken, proxyOptions, signal) {
       "Authorization": `Bearer ${accessToken}`,
       "anthropic-version": CLAUDE_CONFIG.apiVersion,
     };
-    const { data: settings } = await fetchQuotaJson(CLAUDE_CONFIG.settingsUrl, { headers, signal }, proxyOptions);
-    if (!settings) return { message: "Claude connected. Usage API requires admin permissions." };
+    const options = { headers, signal, authErrorMaxBytes: MAX_UPSTREAM_ERROR_BYTES };
+    const settingsResponse = await fetchQuotaJson(CLAUDE_CONFIG.settingsUrl, options, proxyOptions);
+    signal.throwIfAborted();
+    const settingsDenial = usageDenial(settingsResponse);
+    if (settingsDenial) return settingsDenial;
+    const settings = settingsResponse.data;
+    if (!settings || settings.error != null) return { message: "Claude usage unavailable. The API may require admin permissions." };
 
     if (settings.organization_id) {
-      const { data: usage } = await fetchQuotaJson(
+      const response = await fetchQuotaJson(
         CLAUDE_CONFIG.usageUrl.replace("{org_id}", encodeURIComponent(settings.organization_id)),
-        { headers, signal },
+        options,
         proxyOptions
       );
-      if (usage) {
+      signal.throwIfAborted();
+      const denial = usageDenial(response);
+      if (denial) return denial;
+      const usage = response.data;
+      if (usage && usage.error == null) {
         return {
           plan: settings.plan || "Unknown",
           organization: settings.organization_name,
@@ -213,10 +192,10 @@ async function getClaudeUsageLegacy(accessToken, proxyOptions, signal) {
     return {
       plan: settings.plan || "Unknown",
       organization: settings.organization_name,
-      message: "Claude connected. Usage details require admin access.",
+      message: "Claude usage details require admin access.",
     };
   } catch {
     signal.throwIfAborted();
-    return { message: "Claude connected. Unable to fetch usage." };
+    return { message: "Unable to load Claude usage." };
   }
 }

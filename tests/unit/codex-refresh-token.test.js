@@ -27,10 +27,7 @@ describe("Codex Refresh Token", () => {
   });
 
   function mockFetchWithJson(payload) {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve(payload),
-    });
+    const fetchMock = vi.fn(async () => Response.json(payload));
     global.fetch = fetchMock;
     return fetchMock;
   }

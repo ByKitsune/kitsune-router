@@ -38,13 +38,33 @@ let unsafeFetch;
 
 beforeAll(async () => {
   server = http.createServer(async (request, response) => {
-    for await (const _chunk of request) { /* consume only synthetic request data */ }
-    received.push({ path: request.url, headers: request.headers });
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    received.push({ path: request.url, headers: request.headers, body: body ? JSON.parse(body) : null });
     if (request.url.startsWith("/redirect/")) {
       response.writeHead(307, { location: `http://private.example:${server.address().port}/stolen` });
       response.end();
+    } else if (request.url === "/move/models") {
+      response.writeHead(307, { location: "/moved/models" });
+      response.end();
     } else if (request.url === "/fallback/models") {
       response.writeHead(404);
+      response.end();
+    } else if (request.url.startsWith("/fallback/") && received.at(-1).body?.max_tokens < 3) {
+      response.writeHead(400);
+      response.end();
+    } else if (request.url === "/fallback/messages") {
+      response.end(JSON.stringify({ content: [{ type: "text", text: "ok" }] }));
+    } else if (request.url === "/fallback/responses") {
+      response.end(JSON.stringify({ output: [{ type: "message", content: [] }] }));
+    } else if (request.url === "/fallback/chat/completions") {
+      response.end(JSON.stringify({ choices: [{ message: { content: "ok" } }] }));
+    } else if (request.url === "/html/models") {
+      response.end("<html>Not an API</html>");
+    } else if (request.url === "/broken/embeddings") {
+      response.end(JSON.stringify({ data: [{ embedding: [0.1, null] }] }));
+    } else if (request.url.startsWith("/status/")) {
+      response.writeHead(Number(request.url.split("/")[2]));
       response.end();
     } else if (request.url === "/error/embeddings") {
       response.writeHead(500);
@@ -81,9 +101,9 @@ function headers(local) {
     "x-kitsune-router-real-ip": "127.0.0.1", "x-kitsune-router-peer-token": "fixture-probe-peer",
   } : {}) };
 }
-function probe(url, type = TYPES[0], local = false) {
+function probe(url, type = TYPES[0], local = false, options = {}) {
   return POST(new Request("http://gateway.example/api/provider-nodes/validate", {
-    method: "POST", headers: headers(local), body: JSON.stringify({ baseUrl: url, apiKey: TOKEN, type, modelId: "fixture" }),
+    method: "POST", headers: headers(local), body: JSON.stringify({ baseUrl: url, apiKey: TOKEN, type, modelId: "fixture", ...options }),
   }));
 }
 function catalog(url, local = false) {
@@ -123,11 +143,43 @@ describe("provider validation uses a pinned, bounded transport", () => {
     expect(received[0].path).not.toBe("/stolen");
   });
 
-  it.each(TYPES.slice(0, 2))("preserves the chat fallback for %s", async (type) => {
-    const response = await probe(`${origin}/fallback`, type);
-    expect(await response.json()).toMatchObject({ valid: true, method: "chat" });
-    expect(received.map((entry) => entry.path)).toEqual(["/fallback/models", "/fallback/chat/completions"]);
+  it.each([
+    [TYPES[0], "chat", "chat", "/chat/completions"],
+    [TYPES[0], "responses", "responses", "/responses"],
+    [TYPES[1], undefined, "messages", "/messages"],
+  ])("checks the selected %s %s route after a missing catalog", async (type, apiType, method, endpoint) => {
+    const response = await probe(`${origin}/fallback//${endpoint}///`, type, false, { apiType });
+    expect(await response.json()).toMatchObject({ valid: true, method });
+    expect(received.map((entry) => entry.path)).toEqual(["/fallback/models", `/fallback${endpoint}`]);
+    expect(received[1].body).toEqual(method === "responses"
+      ? { model: "fixture", input: "ping", max_output_tokens: 16 }
+      : { model: "fixture", messages: [{ role: "user", content: "ping" }], max_tokens: expect.any(Number) });
+    if (method === "messages") expect(received[1].headers["x-api-key"]).toBe(TOKEN);
     expect(unsafeFetch).not.toHaveBeenCalled();
+  });
+
+  it.each([401, 403, 429, 500])("does not attempt paid inference on catalog status %s", async status => {
+    const response = await probe(`${origin}/status/${status}`);
+    expect(await response.json()).toMatchObject({ valid: false });
+    expect(received.map(row => row.path)).toEqual([`/status/${status}/models`]);
+  });
+
+  it("refuses even same-origin redirects and does not mistake a 200 HTML page for a verified catalog", async () => {
+    expect((await probe(`${origin}/move`)).status).toBe(400);
+    expect(await (await probe(`${origin}/html`)).json()).toMatchObject({ valid: false, inconclusive: true });
+    expect(await (await probe(`${origin}/broken/embeddings`, TYPES[2])).json()).toMatchObject({ valid: false, inconclusive: true });
+    expect(received.map(row => row.path)).toEqual(["/move/models", "/html/models", "/broken/embeddings"]);
+  });
+
+  it("rejects invalid or unsupported route configuration before any lookup", async () => {
+    for (const fields of [{ type: null }, { type: "unknown" }, { apiType: null }, { apiType: "unknown" },
+      { modelId: {} }, { apiKey: " " }, { apiKey: "bad\nkey" }, { proxyPoolId: "required" }, { headers: { custom: "value" } }]) {
+      expect((await probe(origin, TYPES[0], false, fields)).status).toBe(400);
+    }
+    vi.stubEnv("HTTP_PROXY", "http://unusable.example:3128");
+    expect((await probe(origin)).status).toBe(503);
+    expect(lookup).not.toHaveBeenCalled();
+    expect(received).toEqual([]);
   });
 
   it("does not reflect a credential-bearing upstream error body", async () => {

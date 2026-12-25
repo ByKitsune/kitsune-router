@@ -1,11 +1,15 @@
-import { getModelsByProviderId, PROVIDER_MODELS } from "open-sse/config/providerModels.js";
+import { getModelsByProviderId, isAdvertisedModel, PROVIDER_MODELS } from "open-sse/config/providerModels.js";
+import { requiresOfficialAgent } from "open-sse/services/antigravityAccess.js";
 import { AI_PROVIDERS, ALIAS_TO_ID } from "@/shared/constants/providers";
 import { getModelKind } from "@/shared/constants/models";
 import { getModelInfo } from "@/sse/services/model.js";
-import { getCustomModels, getProviderConnections } from "@/lib/localDb";
+import { getCustomModels, getModelAliases, getProviderConnections } from "@/lib/localDb";
 import { getDisabledModels } from "@/lib/disabledModelsDb";
 import { createDisabledModelMatcher, disabledModelIdsByProvider } from "@/shared/utils/disabledModels.js";
-import { activeProviderConnections } from "../providerScope.js";
+import { activeProviderConnections, advertisedThinking, findAdvertisedModel, stripRoutingPrefix } from "../providerScope.js";
+import { memberId } from "../comboLimits.js";
+import { getCachedPublicModels } from "@/lib/modelsResponseCache.js";
+import { hasAccountModelAllowlist, isConnectionModelEnabled } from "@/shared/utils/enabledModels.js";
 import { getCapabilitiesForModel, withDeclaredCapabilities } from "open-sse/providers/capabilities.js";
 import { applyReviewedCapabilities, getReviewedModelMetadata } from "open-sse/providers/metadata/reviewed.js";
 import { getPublicModelMetadata } from "@/lib/modelCatalog/publicMetadata.js";
@@ -28,7 +32,8 @@ const KIND_ENDPOINT = {
 
 const TTS_VOICES_API = new Set(["elevenlabs", "edge-tts", "deepgram", "inworld", "local-device"]);
 
-function buildInfo({ alias, providerId, model, kind, providerInfo, declaredCapabilities }) {
+function buildInfo({ alias, providerId, model, kind, providerInfo, declaredCapabilities, advertised }) {
+  if (requiresOfficialAgent(providerId)) return null;
   const out = {
     id: `${alias}/${model.id}`,
     name: model.name || model.id,
@@ -40,7 +45,7 @@ function buildInfo({ alias, providerId, model, kind, providerInfo, declaredCapab
   if (model.capabilities) out.capabilities = model.capabilities;
   const isChat = kind === "llm" || kind === "imageToText";
   const usesTokenLimits = isChat || kind === "embedding";
-  const capabilities = usesTokenLimits ? withDeclaredCapabilities(
+  const capabilities = advertised?.capabilities ?? (usesTokenLimits ? withDeclaredCapabilities(
     isChat ? getCapabilitiesForModel(providerId, model.id) : applyReviewedCapabilities({
       contextWindow: null, maxInput: null, maxOutput: null, tools: false, search: false, reasoning: false,
     }, providerId, model.id), {
@@ -49,9 +54,13 @@ function buildInfo({ alias, providerId, model, kind, providerInfo, declaredCapab
       ...(model.maxOutput ? { maxOutput: model.maxOutput } : {}),
       ...model.capabilities, ...model.caps,
     }, providerId, model.id,
-  ) : undefined;
+  ) : undefined);
   if (capabilities) out.capabilities = capabilities;
-  const metadata = getPublicModelMetadata(providerId, model.id, capabilities, declaredCapabilities);
+  if (isChat) {
+    const thinking = advertisedThinking(capabilities);
+    if (thinking) out.thinking = thinking;
+  }
+  const metadata = advertised ? advertised.metadata : getPublicModelMetadata(providerId, model.id, capabilities, declaredCapabilities);
   if (metadata) out.metadata = metadata;
   if (model.options) out.options = model.options;
   if (model.dimensions) out.dimensions = model.dimensions;
@@ -74,6 +83,18 @@ function buildInfo({ alias, providerId, model, kind, providerInfo, declaredCapab
   return out;
 }
 
+// An explicitly saved passthrough selector can have capabilities even when
+// it has no static registry entry. Do not infer arbitrary upstream access.
+async function hasSavedRoute(providerId, alias, modelId) {
+  const active = activeProviderConnections(await getProviderConnections());
+  if (!active.has(providerId)) return false;
+  const group = active.get(providerId);
+  if (group?.selections?.some(row => isConnectionModelEnabled(row, providerId, modelId))) return true;
+  if (group && !group.unrestricted && hasAccountModelAllowlist(providerId)) return false;
+  const provider = { providerId, outputAlias: alias };
+  return Object.values(await getModelAliases()).some(target => stripRoutingPrefix(memberId(target), provider) === modelId);
+}
+
 // id format: "{alias}/{modelId}" - alias may also be providerId
 // requestedKind: optional, disambiguates duplicate ids across kinds (e.g. gemini-2.5-pro llm vs stt)
 async function lookup(fullId, requestedKind) {
@@ -87,6 +108,7 @@ async function lookup(fullId, requestedKind) {
     providerId = (await getModelInfo(fullId)).provider || providerId;
   }
   providerId = canonicalizeProviderId(providerId);
+  if (requiresOfficialAgent(providerId)) return null;
   const providerInfo = AI_PROVIDERS[providerId];
   const disabled = disabledModelIdsByProvider(await getDisabledModels(), providerId, alias);
   if (createDisabledModelMatcher(providerId, disabled)(modelId)) return null;
@@ -102,13 +124,23 @@ async function lookup(fullId, requestedKind) {
     && (row.providerAlias === alias || canonicalizeProviderId(row.providerAlias) === providerId)
     && getModelKind(row, "llm") === (requestedKind || (m ? getModelKind(m, "llm") : getModelKind(row, "llm"))));
   if (custom?.caps?.unlisted === true || custom?.unlisted === true) return null;
-  if (custom && !activeProviderConnections(await getProviderConnections()).has(providerId)) custom = null;
-  if (m || custom) {
-    const kind = requestedKind || getModelKind(m || custom, "llm");
-    if (isModelRetired(providerId, modelId, now, kind)) return null;
+  if (custom) {
+    const active = activeProviderConnections(await getProviderConnections());
+    const group = active.get(providerId);
+    if (!active.has(providerId) || (group && !group.unrestricted && hasAccountModelAllowlist(providerId)
+      && !group.selections.some(connection => isConnectionModelEnabled(connection, providerId, modelId)))) custom = null;
+  }
+  // A reference lookup is passive: use current published facts when present,
+  // never fetch account data or reuse an admin or invalidated snapshot.
+  const advertised = !requestedKind || requestedKind === "llm"
+    ? findAdvertisedModel(await getCachedPublicModels(), fullId) : null;
+  if (m || custom || advertised) {
+    const kind = requestedKind || (advertised ? "llm" : getModelKind(m || custom, "llm"));
+    if (isModelRetired(providerId, modelId, Date.now(), kind)) return null;
     const customForKind = custom && getModelKind(custom, "llm") === kind ? custom : null;
-    if ((m?.deprecated || getReviewedModelMetadata(providerId, modelId)?.limits?.routeAvailable === false) && !customForKind) return null;
-    return buildInfo({ alias, providerId, model: { ...m, ...customForKind, id: modelId }, kind, providerInfo, declaredCapabilities: customForKind?.caps });
+    if (!advertised && !customForKind && (m?.deprecated || getReviewedModelMetadata(providerId, modelId)?.limits?.routeAvailable === false)) return null;
+    return buildInfo({ alias, providerId, model: { ...m, ...customForKind, id: modelId }, kind, providerInfo,
+      declaredCapabilities: customForKind?.caps, advertised });
   }
 
   // Web search/fetch — virtual model id "search" / "fetch"
@@ -123,6 +155,11 @@ async function lookup(fullId, requestedKind) {
       alias, providerId, kind: "webFetch", providerInfo,
       model: { id: "fetch", name: `${providerInfo.name} Fetch`, params: ["url", "format", "max_characters"] },
     });
+  }
+  if ((!requestedKind || requestedKind === "llm") && modelId && !list.some(row => row.id === modelId)
+    && getModelKind({ id: modelId }, "llm") === "llm" && isAdvertisedModel(providerId, { id: modelId }, now, "llm")
+    && await hasSavedRoute(providerId, alias, modelId)) {
+    return buildInfo({ alias, providerId, model: { id: modelId }, kind: "llm", providerInfo });
   }
   return null;
 }
