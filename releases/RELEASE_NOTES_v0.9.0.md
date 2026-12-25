@@ -1,6 +1,8 @@
 # 🌿 ZenRouter v0.9.0 Release Notes
 
 > **Kitsune Router archive:** original ZenRouter release record; old names/artifacts and dated verification are preserved, not republished as Kitsune 0.x. Use [current docs](../docs/INSTALLATION.md) and [migration](../docs/MIGRATION.md).
+> [0.8.8 — installation secrets](RELEASE_NOTES_v0.8.8.md) · [0.9.5 — reasoning and context windows](RELEASE_NOTES_v0.9.5.md)
+> The “1M output” description below is superseded: [Antigravity Argon](../docs/ARCHITECTURE.md#antigravity-native-argon-routing-and-quota) has a 1,048,576-token context window and a 65,536-token gateway output ceiling. Client versions do not remove the [suspension risk for Antigravity and Gemini CLI OAuth](../docs/audit/2026-12-22-js-router.md#google-oauth-risk).
 
 ZenRouter `v0.9.0` is a major milestone release delivering a comprehensive audit and precision alignment across **Claude Code, OpenAI Codex, Google Antigravity & Gemini CLI, xAI Grok, and all pooled OAuth / API-key providers**. It incorporates verified first-party specifications, adds the latest 2026 flagship models (**Claude Sonnet 5.5, GPT-6.1 Sol, Grok 4.7/4.3**), introduces native **long-context / tiered pricing calculation**, fixes critical protocol and role asymmetries on Google Antigravity, and establishes the passive foundation for **Gemini 4 Argon** (1M output tokens).
 

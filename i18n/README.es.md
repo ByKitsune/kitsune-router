@@ -2,54 +2,44 @@
 
 **Your models. Your routes.**
 
-Gateway de IA local-first y neutral entre proveedores, mantenido y patrocinado por [ByKitsune](https://bykitsune.com). Tú eliges modelos, cuentas y orden de fallback. No requiere cuenta de ByKitsune ni comprar una API alojada. Las solicitudes siguen llegando a los proveedores configurados: local-first no significa inferencia sin conexión.
+Kitsune Router es una pasarela de IA local que [ByKitsune](https://bykitsune.com) mantiene y patrocina. Tú eliges los proveedores, los modelos, las cuentas y el orden en que se prueban las alternativas. No necesitas una cuenta de ByKitsune ni contratar una API alojada. La pasarela envía las solicitudes a los proveedores que configures: ejecutarla en tu equipo no implica que la inferencia se haga sin conexión.
 
 [English](../README.md) · [Repositorio](https://github.com/ByKitsune/kitsune-router) · [Cambios](../CHANGELOG.md) · [Migración](../docs/MIGRATION.md)
 
 ## Proveedor oficial ByKitsune
 
-ByKitsune aparece destacado como proveedor oficial principal. En **Providers**, selecciona **Connect ByKitsune**, añade una clave del [panel de claves de ByKitsune](https://bykitsune.com/dashboard?tab=keys) y selecciona **Fetch Models**. La base de la API es `https://api.bykitsune.com/v1`, con autenticación Bearer; usa las rutas `bykitsune/<model-id>` del catálogo obtenido. Tú sigues eligiendo las cuentas y el orden de las rutas.
-
-Esta integración corresponde al código fuente actual.
+ByKitsune aparece destacado en el panel, pero es opcional. Para usarlo, ve a **Providers → Connect ByKitsune**, añade una clave del [panel de ByKitsune](https://bykitsune.com/dashboard?tab=keys) y selecciona **Fetch Models**. Usa las rutas `bykitsune/<model-id>` del catálogo disponible para esa clave. La API del proveedor (`https://api.bykitsune.com/v1`, autenticación Bearer) es distinta de la API local que configurarás en tus clientes.
 
 ## Estado e instalación
 
-**Kitsune Router 1.1.1**. Consulta la etiqueta de la versión, el paquete npm exacto y la imagen etiquetada antes de instalar. [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [ghcr.io/bykitsune/kitsune-router:1.1.1](../DOCKER.md#run-111)
-
-### Historial de noviembre de 2026
-
-**1.0.8 publicado en npm, GitHub Release y el GHCR canónico.** El [registro de publicación](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) reúne las lecturas de verificación y los límites de cada canal. El acceso anónimo a GHCR se comprueba por separado: el grant anónimo observado devolvió HTTP 401, lo que por sí solo no determina la visibilidad del paquete.
-
-La verificación del código y la disponibilidad de una distribución son resultados distintos. Comprueba cada canal en el registro anterior antes de instalar.
-
-**Antecedente de 1.0.7:** npm, GHCR y GitHub Release se publicaron desde `b7f77d07`; su instalador podía eliminar dependencias entre las operaciones secuenciales `--no-save` de SQLite y bandeja. El código 1.0.8 corrige la retención de esos pins. El [registro de publicación](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) conserva el problema observado y el estado de cada distribución.
-
-**Historial de distribución de 1.0.2 (lecturas de aquella revisión):**
-
-**Contenedor 1.0.2 publicado en privado; acceso anónimo pendiente; npm bloqueado.** Fuente inmutable `65c8b97d`: 9.041 aprobados, 100 omitidos, cero fallos. Recovery `40485038668` publicó GHCR `1.0.2`/`latest`; lectura autenticada digest/proveniencia/SPDX y smoke independiente de la imagen publicada pasaron. El paquete sigue **private**: el propietario seleccionó Public, sin confirmar, y grants anónimos HTTP 401. npm sigue E403 con lectura pública HTTP 404; reemplazo de token por el usuario no confirmado. Comandos npm solo tras publicación npm verificada; usa fuentes o acceso privado autorizado al contenedor. Sin GitHub Release ni despliegue de producción. [Evidencia 1.0.2](../releases/RELEASE_NOTES_v1.0.2.md) · [Docker](../DOCKER.md).
-
-Los tags no se mueven: `v1.0.1` en `74583402` pasó SSH/CI, pero el control GHCR falló antes de login/push, sin imagen canónica. npm publish falló por causa aún desconocida; lectura pública HTTP 404 el 2026-10-27 y sin GitHub Release. `v1.0.0` en `390a6567` no publicó npm/GHCR tras fallar la prueba de migración. [Intento 1.0.1](../releases/RELEASE_NOTES_v1.0.1.md) · [Candidata 1.0.2](../releases/RELEASE_NOTES_v1.0.2.md). El reloj de prueba y los diagnósticos npm no cambian el orden ni la política fail-closed de producción. Los recuentos antiguos no verifican 1.0.2; historia 0.x intacta.
+**Kitsune Router 1.1.2** se publicó el 23 de diciembre de 2026 en [GitHub](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) y está disponible en el [registro npm](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2). Las correcciones posteriores de la rama JavaScript `master` no forman parte de ese paquete ni se han desplegado como una nueva versión.
 
 ### Instalación
 
-Requiere **Node.js >=22.19.0**. Solo después de publicar:
+**¿Ya tienes una instalación?** Antes de instalar o arrancar, detén la pasarela y todos los procesos que escriban en la base de datos. Haz una copia privada de **todo** el directorio de datos. Conserva la ruta absoluta de `DATA_DIR` y los valores efectivos de `JWT_SECRET`, `API_KEY_SECRET` y `MACHINE_ID_SALT`. Sigue la [guía de migración](../docs/MIGRATION.md) o la de [actualización desde el código fuente](../docs/audit/2026-12-22-js-router.md#updating-a-running-source-installation). No vuelvas a generar los secretos.
+
+Para instalar y ejecutar la pasarela necesitas **Bun >=1.4.4** (`bun --version`), con `bun:sqlite` integrado. npm es el registro, no el instalador. Node.js ya no es compatible. El lanzador puede escuchar en todas las interfaces por defecto; para limitar el acceso a tu equipo, elige una de estas opciones:
 
 ```bash
-npm install -g @bykitsune/router@1.1.1
-kitsune-router
-# Alternativa: npx @bykitsune/router@1.1.1
+bunx @bykitsune/router@1.1.2 --host 127.0.0.1
+
+# O instala el lanzador de forma global:
+bun add -g @bykitsune/router@1.1.2
+kitsune-router --host 127.0.0.1
 ```
 
-Desde el repositorio canónico confirmado o tu copia existente, en la raíz sin subdirectorio `app/`:
+Bun solo ejecuta los scripts de instalación de paquetes de confianza. Antes de conceder ese permiso, revisa `postinstall`: prepara los datos privados y el componente de la bandeja del sistema.
 
-Solo para una instalación **nueva**: genera una vez el secreto en `kitsune-router.source.env` privado (shell POSIX/Bun). `next dev` no ejecuta el generador del launcher; sin `JWT_SECRET` aleatorio de al menos 32 caracteres falla el login. En migraciones conserva los secretos efectivos `JWT_SECRET`, `API_KEY_SECRET`, `MACHINE_ID_SALT` y `DATA_DIR` absoluto. Revisa el archivo y sustituye valores de ejemplo únicamente en instalaciones nuevas; no lo publiques ni lo incluyas en Git.
+### Instalación nueva desde el código fuente
 
-Usa Bun para desarrollo y producción desde código fuente. [Instalación con Bun](../docs/INSTALLATION.md#source-checkout)
+Esta alternativa inicia el servidor de desarrollo de `master` desde la raíz del repositorio (shell POSIX). Usa `bun.lock` sin modificarlo. La integración continua y la compilación del contenedor usan Bun 1.4.5. Para producción, sigue la [guía de instalación](../docs/INSTALLATION.md#source-checkout).
+
+`next dev` no genera los secretos del lanzador. Sin un `JWT_SECRET` aleatorio de al menos 32 caracteres no podrás iniciar sesión. El ejemplo genera los secretos una sola vez en `kitsune-router.source.env`, fuera del repositorio. Si el archivo ya existe, revisa a qué instalación pertenece antes de continuar. Mantenlo en privado y reutilízalo en cada arranque.
 
 ```bash
 git clone https://github.com/ByKitsune/kitsune-router.git
 cd kitsune-router
-# Keep runtime secrets outside the checkout and standalone build.
+# Mantén los secretos fuera del repositorio y de la compilación.
 kitsune_env="$(dirname "$PWD")/kitsune-router.source.env"
 bun - "$kitsune_env" "$PWD/.data" <<'BUN'
 import { randomBytes } from "node:crypto";
@@ -65,7 +55,7 @@ try {
   writeFileSync(process.argv[2], Object.entries(values).map(([key, value]) =>
     `${key}=${JSON.stringify(value)}`).join("\n") + "\n", { flag: "wx", mode: 0o600 });
 } catch (error) {
-  if (error.code !== "EEXIST") throw error; // Preserve an existing installation.
+  if (error.code !== "EEXIST") throw error; // No sobrescribas una instalación existente.
 }
 BUN
 chmod 600 "$kitsune_env"
@@ -74,11 +64,15 @@ bun run check:deps
 bun --env-file="$kitsune_env" run dev --hostname 127.0.0.1
 ```
 
-Configura un `INITIAL_PASSWORD` fuerte antes de exponer el servicio. Abre `http://localhost:20128/dashboard`, conecta un proveedor permitido y crea/copia una clave del gateway. Base del cliente: `http://localhost:20128/v1`. Consulta los modelos de tu instalación; `/api/health` no verifica acceso al proveedor.
-
 ## Integración
 
-El comando es **`kitsune-router`**; el identificador de proveedor es **`kitsunerouter`**. Codex usa `~/.codex/config.toml`:
+Abre `http://127.0.0.1:20128/dashboard`, conecta un proveedor autorizado y crea una **clave de la pasarela** para el cliente. No uses la clave del proveedor. Antes de permitir acceso remoto, configura un `INITIAL_PASSWORD` fuerte, exige claves de acceso a la API y usa HTTPS con autenticación.
+
+**Google puede suspender o bloquear de forma permanente una cuenta** por usar OAuth de Gemini CLI o Antigravity a través de una pasarela de terceros. Ambos perfiles están desactivados por defecto y requieren [aceptación explícita del riesgo](../docs/audit/2026-12-22-js-router.md#google-oauth-risk).
+
+La URL base del cliente es `http://127.0.0.1:20128/v1`. Consulta `GET /v1/models` con la clave de la pasarela y elige el identificador exacto de un modelo habilitado o crea el combo `my-route` del ejemplo. `/api/health` no comprueba el acceso al proveedor. Las pruebas de modelos pueden generar cargos.
+
+El comando es **`kitsune-router`** y el identificador de proveedor del cliente es **`kitsunerouter`**. Integra este bloque en `~/.codex/config.toml` sin sustituir el resto de la configuración:
 
 ```toml
 model_provider = "kitsunerouter"
@@ -86,22 +80,42 @@ model = "my-route"
 
 [model_providers.kitsunerouter]
 name = "Kitsune Router"
-base_url = "http://localhost:20128/v1"
+base_url = "http://127.0.0.1:20128/v1"
 wire_api = "responses"
 env_key = "KITSUNE_ROUTER_API_KEY"
 ```
 
-Crea primero el combo de ejemplo `my-route`. La variable contiene una clave emitida, no crea una. Para Claude Code, usa `ANTHROPIC_BASE_URL=http://localhost:20128`: el cliente añade `/v1/messages`. Revisa los presets y conserva el resto de la configuración. [Ejemplos completos](../docs/INTEGRATIONS.md).
+En el entorno de Codex, asigna la clave emitida a `KITSUNE_ROUTER_API_KEY`. Para Claude Code, usa esa clave en `ANTHROPIC_AUTH_TOKEN` y configura `ANTHROPIC_BASE_URL=http://127.0.0.1:20128` **sin** `/v1`: el cliente añade `/v1/messages`. [Ejemplos completos](../docs/INTEGRATIONS.md).
+
+### Operación en `master` después de 1.1.2
+
+- **Reservar una cuenta:** en **Providers → Edit Connection → Pause routing until**, indica una hora futura en la zona horaria de tu navegador. Borra el valor para reanudar antes. La pausa afecta a nuevas solicitudes, no cancela las ya enviadas ni elimina otros límites.
+- **Investigar un fallo:** guarda el `x-request-id`. Si el registro de detalles ya estaba activo, busca el ID exacto en **Console log** o **Usage → Details** para revisar los intentos y la ruta del combo. [Cómo seguir una solicitud](../docs/OPERATIONS.md#trace-a-failed-request).
+- **Decidir si reintentar:** un flujo puede interrumpirse después de un HTTP 200. Si no sabes si el proveedor aceptó la generación, comprueba su historial y los cargos antes de repetirla. Si deniega el acceso por su política, no cambies de cuenta para eludir la restricción.
 
 ## Migración y límites
 
-Detén el gateway anterior y sus auxiliares, y respalda **todo** el directorio privado. El inicio puede migrar `~/.zenrouter` o `~/.9router` a `~/.kitsune-router` (equivalentes en `%APPDATA%` en Windows), verificando una instantánea SQLite coherente y los archivos copiados. Conserva los originales y no sobrescribe destinos existentes. Un `DATA_DIR` explícito tiene prioridad y no se reubica.
+Con la pasarela anterior y sus auxiliares detenidos, el inicio puede migrar `~/.zenrouter` o `~/.9router` a `~/.kitsune-router` (directorios equivalentes en `%APPDATA%` en Windows). Verifica una instantánea coherente de SQLite y los archivos copiados. Conserva los originales y no sobrescribe datos existentes. Un `DATA_DIR` explícito tiene prioridad y no se reubica.
 
-Conserva `db/data.sqlite`, `secrets.json`, `machine-id`, `auth/` y `mitm/`; no cambies sales criptográficas ni raíces de certificados confiables solo por el nombre. No presupongas que todas las credenciales están cifradas en reposo. Los nuevos ajustes usan `KITSUNE_ROUTER_*`, las cabeceras `x-kitsune-router-*` y el proveedor `kitsunerouter`. `/v1/*` y el puerto 20128 no cambian; no se exige un alias del comando/proveedor anterior.
+Incluye `db/data.sqlite`, `secrets.json`, `machine-id`, `auth/` y `mitm/` en la copia. No cambies las sales criptográficas ni las raíces de confianza por el cambio de nombre. La versión 1.1.2 y `master` usan el [esquema 8](../docs/MIGRATION.md#schema-8-client-keys-in-usage-records). El historial enmascara las claves, pero los archivos privados y las copias pueden contener credenciales sin cifrar. Los nuevos ajustes usan `KITSUNE_ROUTER_*` y las cabeceras `x-kitsune-router-*`. El puerto 20128 y `/v1/*` no cambian. Actualiza el identificador del cliente a `kitsunerouter`; no dependas de alias antiguos.
 
-Docker conserva el volumen/montaje en el `DATA_DIR` efectivo: `/app/data` por defecto o ruta absoluta personalizada compatible; solo linux/amd64. En Linux restringido, detén/respalda y conserva la ruta con `DATA_DIR` explícito sin reubicar, o pide revisión privilegiada; no ignores permisos. Verifica la imagen; espejo Docker Hub opcional. [Instalación](../docs/INSTALLATION.md) · [Docker](../DOCKER.md) · [Operación](../docs/OPERATIONS.md).
+**Docker:** la imagen `ghcr.io/bykitsune/kitsune-router` para `linux/amd64` se publica por separado. Verifica la etiqueta, el digest y tu permiso de descarga; ni GitHub ni npm garantizan el acceso anónimo a GHCR. Conserva el volumen y móntalo en el `DATA_DIR` efectivo (`/app/data` por defecto o la ruta absoluta configurada). Si Linux impide verificar los procesos, tras detenerlos y hacer la copia, conserva la ruta anterior con `DATA_DIR` explícito o solicita una revisión con los permisos necesarios. No omitas la comprobación. [Docker](../DOCKER.md) · [Operación](../docs/OPERATIONS.md).
 
-La compresión depende de la carga; no hay ahorro fijo, cuotas ilimitadas ni disponibilidad garantizada. Las estimaciones no son facturas y un precio desconocido no es cero. Respeta permisos, regiones y condiciones del proveedor. No hay servicio Kitsune alojado por defecto; la sincronización antigua se eliminó. Las pruebas de fuente/artefactos locales no demuestran publicación. [Evidencia 1.0.2](../releases/RELEASE_NOTES_v1.0.2.md).
+La migración no recalcula los importes registrados. Antes de aplicar tarifas actuales al historial, revisa **Usage → Update usage estimates → Preview changes**. Un precio desconocido no equivale a cero. Las [comparaciones opcionales con las tarifas de API](../docs/audit/2026-12-22-price-history.md) de Codex y Claude Code no son facturas. La compresión depende de los datos; no se garantizan ahorros fijos, cuotas ilimitadas ni disponibilidad continua. Respeta las condiciones y restricciones regionales de cada proveedor. No hay sincronización automática en la nube ni un servicio alojado por defecto.
+
+## Versiones anteriores
+
+[GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [ghcr.io/bykitsune/kitsune-router:1.1.1](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md#run-111)
+
+### Historial de noviembre de 2026
+
+**1.0.8** se publicó en npm, GitHub Releases y el GHCR canónico. El [registro de publicación](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) recoge las verificaciones por canal. La solicitud de autorización anónima a GHCR devolvió HTTP 401, lo que no demuestra por sí solo la visibilidad del paquete. Las pruebas locales tampoco demuestran que se haya publicado una distribución.
+
+**1.0.7** se publicó en npm, GHCR y GitHub Releases desde `b7f77d07`. Las instalaciones sucesivas de SQLite y del componente de la bandeja con `--no-save` podían eliminar dependencias entre sí. La versión 1.0.8 corrigió la conservación de las versiones fijadas.
+
+**1.0.2: contenedor privado, acceso anónimo sin confirmar y publicación en npm bloqueada en aquella revisión.** Fuente inmutable `65c8b97d`: 9.041 pruebas superadas, 100 omitidas, cero fallos. La ejecución de recuperación `40485038668` publicó `1.0.2` y `latest` en GHCR. Se verificaron con autenticación el digest, la procedencia y el documento SPDX; la imagen publicada superó una prueba independiente de arranque. El paquete seguía en **private**: el propietario seleccionó Public sin confirmar y las solicitudes anónimas devolvieron HTTP 401. npm devolvió E403 al publicar y HTTP 404 en la consulta pública; no se confirmó el cambio de token. Las opciones documentadas entonces eran el código fuente o el acceso privado autorizado al contenedor. No hubo GitHub Release ni despliegue en producción. [Evidencia 1.0.2](../releases/RELEASE_NOTES_v1.0.2.md) · [Docker](../DOCKER.md).
+
+Las etiquetas son inmutables. `v1.0.1` en `74583402` superó SSH/CI, pero el control de GHCR falló antes de iniciar sesión y subir la imagen. No hubo imagen canónica ni GitHub Release. La publicación en npm falló por una causa no determinada; la consulta pública devolvió HTTP 404 el 2026-10-27. `v1.0.0` en `390a6567` no se publicó en npm ni en GHCR tras fallar la prueba de migración. [Intento 1.0.1](../releases/RELEASE_NOTES_v1.0.1.md) · [Candidata 1.0.2](../releases/RELEASE_NOTES_v1.0.2.md). El reloj de prueba y los diagnósticos de npm no cambiaron el orden ni la política de rechazo ante dudas sobre la propiedad en producción. Los recuentos anteriores no verifican 1.0.2; se conserva el historial 0.x.
 
 ## Créditos y licencia
 

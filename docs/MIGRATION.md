@@ -3,8 +3,10 @@
 Kitsune Router is the ByKitsune-maintained continuation of ZenRouter. The CLI
 package is `@bykitsune/router`, and its command is `kitsune-router`.
 
-Publication status matters: use these package commands only after the first
-Kitsune Router release is published. A source checkout can be tested now.
+Use the [published 1.1.2 launcher](INSTALLATION.md#launcher-112) or pin an exact
+source commit. The [later reliability changes](audit/2026-12-25-upstream-reliability.md)
+retain schema 8. Do not replay the key-history conversion, regenerate
+installation secrets or apply a historical pricing update as part of a restart.
 
 ## Automatic local-data migration
 
@@ -94,6 +96,16 @@ application directory is not copied as persistent state. Keep its original
 signing/API/identity secrets rather than following fresh-install generation steps.
 
 ## Integrations and trust
+
+### Switching from 1.1.2 to current source
+
+1. Finish or cancel outstanding OAuth prompts, drain traffic, stop all writers and back up the complete private installation. Preserve the service environment outside the build directory. Restart once and reload open dashboard tabs. An old callback or a stale editor must not overwrite a newer account.
+2. Check **Providers** for disabled, paused, restricted and sign-in-required connections. Review [the access decision](OPERATIONS.md#provider-access-decisions) before reconnecting. A startup opt-in for a Google profile covers existing registrations too. It is not consent from the provider.
+3. Check saved compatible-node URLs and proxy assignments before enabling tests. A missing or invalid custom endpoint is not a request to send that key to the publisher's public API. Credential checks and paid model tests serve different purposes.
+4. If you used the developer Translator, keep any old `logs/translator` files under the previous working directory private. Later source builds do not import or erase them. Review the data before sharing or retaining it. The [new workflow](OPERATIONS.md#trace-a-failed-request) uses local file selection and explicit downloads.
+5. Verify gateway health, configured model discovery and a permitted request. Check the corresponding usage and confirmed provider charges before deciding to retry a request interrupted during the upgrade. Do not run the older launcher against the upgraded live directory.
+
+### Client identities
 
 - `/v1/*` and `/v1beta/*` keep their standard protocol names and port 20128.
 - New tool-provider configuration uses `kitsunerouter`; extension headers use

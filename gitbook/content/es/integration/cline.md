@@ -1,13 +1,21 @@
 # Integración con Cline
 
-Usa el modo OpenAI Compatible de tu versión de Cline; un login nativo puede evitar el gateway. Primero inicia Kitsune Router, conecta un upstream permitido, crea/copia la clave y elige ruta habilitada.
+Elige **OpenAI Compatible** en Cline para que las solicitudes pasen por Kitsune Router. Un inicio de sesión nativo puede usar directamente el servicio del editor. [Conecta un proveedor y copia una clave del gateway](/es/getting-started/quick-start/) antes de configurar el cliente.
 
-```text
-Base URL: http://localhost:20128/v1
-API key: clave del gateway emitida
-Model ID: modelo habilitado o combo configurado
-```
+## Configurar Plan y Act
 
-Revisa el preset, conserva ajustes del editor y protege secretos. Proveedor `kitsunerouter`; comando `kitsune-router`.
+En **CLI Tools → Cline**, selecciona el destino, la clave y un modelo de `/v1/models` o un combo ya creado. Revisa **Manual Config** antes de aplicar los cambios: el ajuste del panel configura tanto **Plan** como **Act** con el modelo elegido. Si quieres usar modelos distintos, revisa cada modo en Cline.
 
-Prueba una solicitud pequeña y después herramientas/visión requeridas. Catálogo no demuestra permisos ni soporte completo. Compresión no promete ahorro fijo. Respeta plazos 429/503; remoto requiere tu HTTPS autenticado, sin cuenta ByKitsune obligatoria. [Referencia](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md) · [Diagnóstico](/es/troubleshooting/).
+| Campo | Valor |
+| --- | --- |
+| Base de la API compatible con OpenAI | `http://127.0.0.1:20128/v1` |
+| API Key | Clave activa de **Endpoint → API Keys** |
+| Model ID | ID exacto del modelo o nombre del combo |
+
+El ajuste de Cline CLI guarda `openAiBaseUrl` **sin** el `/v1` final en `~/.cline/data/globalState.json` y la clave en `~/.cline/data/secrets.json`. Haz una copia privada de ambos archivos. No sustituyas toda la configuración ni añadas otro `/v1` a una versión que ya lo agrega. Si usas la extensión en otro equipo, configura allí su perfil con una dirección HTTPS que pueda alcanzar.
+
+## Comprobar el recorrido
+
+Prueba una consulta breve en Plan y una operación de solo lectura en Act. Si solo uno aparece en **Usage**, compara el proveedor y el modelo de ambos modos. Si el texto funciona pero la herramienta falla, comprueba esa capacidad en la ruta elegida antes de repetir la operación. No compartas `secrets.json` al pedir ayuda.
+
+[Referencia](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md) · [Diagnóstico](/es/troubleshooting/)

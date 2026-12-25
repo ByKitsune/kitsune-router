@@ -1,5 +1,7 @@
 # Client compatibility and pending-contract completion — 2026-11-12
 
+> For supported client edits, consult [current integration instructions](../INTEGRATIONS.md). Profile ownership and existing-key preservation are distinct from endpoint compatibility.
+
 Base source: `cf3e96de` on top of the signature and complete dashboard/navigation
 work. Working branch: `fix/client-compatibility-completion`. Source application
 version remains 1.0.8; upstream client versions are independent release lines.

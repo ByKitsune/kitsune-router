@@ -1,16 +1,19 @@
 # Hạn mức miễn phí và tùy chọn local
 
-Một số upstream có hạn mức miễn phí, dùng thử, endpoint không auth hoặc dịch vụ local tương thích. Không có nghĩa suy luận vô hạn/miễn phí mãi mãi. Chính sách thay đổi; local vẫn tốn phần cứng/vận hành.
+Hạn mức dùng thử, tuyến không yêu cầu khóa nhà cung cấp và mô hình chạy trên máy bạn là ba lựa chọn khác nhau. Không lựa chọn nào bảo đảm sử dụng vô hạn. Ứng dụng khách vẫn cần khóa gateway khi gateway yêu cầu xác thực.
 
-1. Xem provider/model hiện tại trong bản cài.
-2. Kiểm tra điều kiện chính thức, khu vực, quota và mục đích cho phép. Không auth không có nghĩa không hạn chế.
-3. Dùng OAuth/API được hỗ trợ hoặc endpoint riêng; không mượn credential/ID của sản phẩm khác.
-4. Chọn model đang bật hoặc thêm vào combo; không bắt buộc danh mục này nằm cuối.
+1. Kiểm tra điều khoản, khu vực và hạn mức của đúng dịch vụ. Kiro, Qwen, iFlow và OpenCode có chính sách riêng; gateway không cấp thêm quyền.
+2. Chọn đúng ID đang bật. Kể cả khi chưa thêm tài khoản, `/v1/models` vẫn có thể liệt kê tuyến không cần khóa nhà cung cấp.
+3. Nếu chỉ chấp thuận tuyến miễn phí, kiểm tra **mọi** thành viên của [combo](/vi/features/combos/), kể cả combo lồng nhau. Đừng thêm tuyến trả phí làm dự phòng nếu chưa chấp nhận chi phí đó.
 
-Kiro, Qwen, iFlow và OpenCode hosted là sản phẩm upstream, không là tên Kitsune. Danh sách model/plan cũ không đảm bảo quyền hôm nay. Không đổi định danh thật của OpenCode Zen khi đổi thương hiệu gateway.
-
-Tôn trọng reset/retry, không xoay danh tính/proxy để lách giới hạn. Không hứa chi phí không, chạy liên tục hoặc Claude phổ quát. Không bắt buộc tài khoản ByKitsune. [Định tuyến](/vi/features/smart-routing/) · [Usage](/vi/features/quota-tracking/): giá chưa rõ không miễn phí.
+Khi nhận 429, tôn trọng `Retry-After` và thời điểm đặt lại hạn mức. Không xoay tài khoản, danh tính hay proxy để lách giới hạn. Trên `master` sau 1.1.2, từ chối do chính sách hoặc chống lạm dụng không phải tín hiệu thử lại qua địa chỉ khác. [Định tuyến](/vi/features/smart-routing/) · [Theo dõi mức sử dụng](/vi/features/quota-tracking/).
 
 ## OpenCode
 
-Tiền tố `oc/` chọn tuyến Free. Ngày 3 tháng 12 năm 2026, Zen liệt kê chín model chat có giá token văn bản đầu vào và đầu ra bằng 0. Quyền truy cập phụ thuộc vào dịch vụ và tài khoản. Tuyến `ocg/` dùng gói thuê bao Go. Đơn giá tham chiếu đo mức tiêu thụ hạn ngạch của gói. Kitsune tuân thủ thời gian chờ trong `Retry-After`. [Zen](https://opencode.ai/zen/v1/models) · [Go](https://opencode.ai/zen/go/v1/models)
+`oc/` chọn OpenCode Free. Dịch vụ yêu cầu phiên OpenCode đủ điều kiện. Ngày 3 tháng 12 năm 2026, [Zen](https://opencode.ai/zen/v1/models) liệt kê chín mô hình chat có giá token đầu vào và đầu ra bằng 0. Đây là số liệu tại thời điểm đó, không phải danh sách hiện hành. [Đối chiếu ngày 22 tháng 12](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-22-opencode-models.md) ghi nhận danh mục đã thay đổi. ID cũ còn lưu không bảo đảm truy cập được.
+
+`ocg/` dùng [OpenCode Go](https://opencode.ai/zen/go/v1/models), không phải tuyến Free. Đơn giá tham chiếu đo mức tiêu thụ hạn mức gói, không phải hóa đơn USD. Kiểm tra [Extra Usage](https://opencode.ai/v2/docs/console/go/) trước khi dùng hết hạn mức: các yêu cầu vượt gói có thể trừ vào số dư Console.
+
+## Ollama Local
+
+Thêm kết nối **Ollama Local** đang hoạt động và kiểm tra mô hình đã cài trên máy chạy Ollama. Khóa phía Ollama là tùy chọn. Với embedding, giữ đúng tên và thẻ mô hình; `/v1/models/embedding` không phải danh sách các tệp đã cài. Với `/v1/audio/speech`, dùng WAV mặc định hoặc PCM thay vì MP3. Nếu không muốn dữ liệu ra ngoài máy, kiểm tra cả địa chỉ dịch vụ, công cụ nén và các tuyến dự phòng. Chi phí phần cứng và vận hành vẫn do bạn chịu.

@@ -1,5 +1,7 @@
 # Codex quota, replay, and image compatibility
 
+> The [current Codex image procedure](../OPERATIONS.md#codex-image-requests) covers native edits and non-replay. [Reset credits](../OPERATIONS.md#quota-tracker-and-codex-reset-credits) require separate confirmation.
+
 Compared Kitsune `bb9f245d32b12ce7a694f1f134611ff49b303529` with 9Router `1f3117cd4102fa576654301a7d7f7b207361492b`, CLIProxyAPI `4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2`, and OmniRoute `1955c297ac8629547a983bbc2bd5d71dd63c36a8`. The Codex client protocol reference is the published `rust-v0.174.0` source at `2d42293d1d32079068f1e4ed8aa70fdbf146ec01`. Kitsune's runtime checks used synthetic credentials and local fixtures. [9Router pin](https://github.com/decolua/9router/commit/1f3117cd4102fa576654301a7d7f7b207361492b) · [CLIProxyAPI pin](https://github.com/router-for-me/CLIProxyAPI/commit/4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2) · [OmniRoute pin](https://github.com/cheaper-inference/OmniRoute/commit/1955c297ac8629547a983bbc2bd5d71dd63c36a8) · [Official Codex Responses decoder](https://github.com/openai/codex/blob/2d42293d1d32079068f1e4ed8aa70fdbf146ec01/codex-rs/codex-api/src/sse/responses.rs)
 
 | Upstream evidence | Kitsune disposition |

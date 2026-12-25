@@ -1,6 +1,6 @@
 # Roo 連携
 
-使用版 Roo の OpenAI 互換モードを使います。ルーティング・変換であり、契約や万能な機能対応ではありません。
+Roo の OpenAI 互換モードで、接続先の URL、ゲートウェイキー、モデル ID を指定します。ゲートウェイを通しても、上流で契約していない機能が使えるようにはなりません。
 
 ```text
 Base URL: http://localhost:20128/v1
@@ -8,8 +8,14 @@ API key: 発行済み Kitsune Router キー
 Model: 有効な正確 ID または作成済みコンボ
 ```
 
-先に許可上流を接続しキーを作ります。`my-route` はコンボ作成後のみ存在します。認証付き `/v1/models` を確認します。
+まず認証付き `/v1/models` で、必要なツールや画像に対応するモデルの正確な ID を確認します。`my-route` を使うなら先に[コンボ](/ja/features/combos/)を作成し、切り替え先も同じ操作に対応するか確認してください。
 
-他設定を保持してプリセットを確認します。プロバイダー **`kitsunerouter`**、コマンド **`kitsune-router`**。OAuth 秘密を issue・例に入れません。
+## ツールの結果が返らない場合
 
-`/api/health` は推論の証明ではありません。ツール・媒体を確認し、再試行・キャンセルを守ります。リモートは自己 HTTPS で、既定 Kitsune クラウドではありません。[他ツール](/ja/integration/other-tools/) · [診断](/ja/troubleshooting/) · [移行](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)。
+1. コンボではなく単一モデルを指定し、機密情報を含まない読み取り専用の操作で確認します。`/api/health` だけではツールの実行可否は分かりません。
+2. 複数の操作を並行している場合は、呼び出し ID と結果の対応を確認します。引数を受信している途中の切断や、モデルからの拒否は実行成功ではありません。ファイルの変更を伴う処理は、再送前に Roo 側の履歴と作業ツリーを確認してください。
+3. 1.1.2 公開後の `master` では、記録を有効にしていれば **Usage → Request details** でリクエスト ID を検索し、どのコンボ経路と試行で失敗したかを調べられます。ツールの引数やソースコードを公開の不具合報告に貼り付けないでください。
+
+既存の設定は保持し、プリセットの変更箇所だけを確認します。プロバイダー識別子は **`kitsunerouter`**、コマンドは **`kitsune-router`** です。リモートでは自分で管理する認証付き HTTPS を使います。OAuth の秘密情報は設定例や不具合報告に含めません。
+
+[ほかのツール](/ja/integration/other-tools/) · [診断](/ja/troubleshooting/) · [移行](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)

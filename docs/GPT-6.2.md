@@ -1,6 +1,6 @@
 # GPT‑6.2 Sol and Astra
 
-Kitsune Router accepts the exact model IDs `gpt-6.2-sol` and `gpt-6.2-astra` on three routes. Select the provider explicitly when you configure a client.
+Select a provider before choosing `gpt-6.2-sol` or `gpt-6.2-astra`. These three routes use Responses upstream, but they do not share credentials, tool permissions, storage or billing. Use the exact ID from [model discovery](INTEGRATIONS.md#discover-a-model).
 
 | Route prefix | Connection | Upstream inference |
 | --- | --- | --- |
@@ -8,15 +8,32 @@ Kitsune Router accepts the exact model IDs `gpt-6.2-sol` and `gpt-6.2-astra` on 
 | `cx/` or `codex/` | OpenAI Codex OAuth | `chatgpt.com/backend-api/codex/responses` |
 | `opencode-zen/` | OpenCode Zen API key | `opencode.ai/inference/openai/v1/responses` |
 
-Send `reasoning.effort` on `/v1/responses`. Kitsune translates Chat Completions clients to Responses, since GPT‑6.2 tool calls use that protocol. The wire accepts `low`, `medium`, `high`, `xhigh`, and `max`. The OpenAI API defaults to `medium`. The Codex CLI defaults to `low`. Its `ultra` option invokes Codex's multi-agent orchestration and maps ordinary inference to `xhigh`. Processing speed is controlled separately by `service_tier`. [OpenAI Responses reference](https://developers.openai.com/api/reference/resources/responses/methods/create), [Codex CLI model catalog](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/models-manager/models.json)
+This is not an exhaustive provider list. For example, [GitHub Copilot](../open-sse/providers/registry/github.js) has `gh/gpt-6.2-sol` as a fallback suggestion, subject to the account catalog. [Perplexity Agent](../open-sse/providers/registry/perplexity-agent.js) uses a nested ID such as `perplexity-agent/openai/gpt-6.2-sol`. Keep the `openai/` segment on that route. Neither inherits the public OpenAI project settings.
 
-The Responses route carries parallel function calls and preserves native prompt cache options. Codex requests support mid-turn `configuration_update` items and encrypted reasoning continuity. A caller can request a reasoning summary explicitly. OpenAI GPT‑6.2 places top-level `instructions` after `input`. For Chat requests translated to the public OpenAI API, Kitsune keeps system and developer instructions at their original positions as developer messages. A leading reusable instruction stays in the cacheable prefix. [OpenAI API guide](https://developers.openai.com/api/docs/guides/latest-model) · [Codex request builder](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/core/src/client.rs)
+## Effort, context and input
+
+Send `reasoning.effort` on `/v1/responses` or `reasoning_effort` on `/v1/chat/completions`. For the three routes in the table, Kitsune translates Chat to Responses upstream and returns Chat choices to the caller. Use `low`, `medium`, `high`, `xhigh` or `max`. With no override, the documented OpenAI API default is `medium`; the Codex adapter defaults to `low`. The reviewed Codex CLI's `ultra` option is multi-agent orchestration with `xhigh` for ordinary inference. Do not send `ultra`, `minimal` or `none` as GPT‑6.2 inference efforts. [OpenAI Responses reference](https://developers.openai.com/api/reference/resources/responses/methods/create) · [Codex CLI model catalog](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/models-manager/models.json)
+
+Processing speed is independent. On OpenAI and Codex, explicit `service_tier` takes precedence over a speed alias and a saved provider default. `cx/gpt-6.2-sol-fast` requests Fast on the base model; `cx/gpt-6.2-sol-review` selects the review quota family, not faster service. A connection restricted to the base ID does not automatically admit these aliases. [Processing speed and eligibility](PROCESSING-SPEED.md#speed-variant-model-ids)
 
 The router publishes 1,050,000 context, 922,000 maximum input, and 128,000 maximum output tokens for both models on the OpenAI and Codex routes. On Codex routes, these fields are OpenAI model-specification references. Account-specific limits remain unverified. The Codex guide describes support for up to 1 million context tokens on both models. The CLI defaults to 500,000 on Sol and 272,000 on Astra, and allows overrides up to 872,000. Discovery retains these CLI values under `metadata.limits`. [models.dev catalog](https://models.dev/api.json), [OpenAI API guide](https://developers.openai.com/api/docs/guides/latest-model), [Codex model guide](https://learn.chatgpt.com/docs/models), [Codex CLI bundled model catalog](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/models-manager/models.json)
 
 The Codex route accepts text and image input and returns text. The Codex catalog lists web search, parallel tool calls, and opt-in reasoning summaries for both models, with `low` as the default reasoning effort. The OpenAI model cards also document PDF input and Pro reasoning on Responses. [Codex CLI bundled model catalog](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/models-manager/models.json), [Sol model card](https://developers.openai.com/api/docs/models/gpt-6.2-sol), [Astra model card](https://developers.openai.com/api/docs/models/gpt-6.2-astra)
 
 OpenAI lists knowledge cutoffs of June 1, 2026 for Sol and May 18, 2026 for Astra. [Sol model card](https://developers.openai.com/api/docs/models/gpt-6.2-sol), [Astra model card](https://developers.openai.com/api/docs/models/gpt-6.2-astra)
+
+## Sending a second turn
+
+The following describes the JavaScript source, including changes after [v1.1.2](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2).
+
+- **Public OpenAI:** native Responses can carry saved-state controls where the upstream supports them. For Chat translated to Responses, system and developer instructions retain their positions as developer messages. GPT‑6.2 processes top-level `instructions` after `input`; put a reusable instruction in the leading input prefix when order matters. A native `max_output_tokens` above 128,000 returns `400 invalid_output_budget`.
+- **Codex HTTP:** provide the full conversation in `input`. The adapter sends `store: false` and `stream: true` upstream, even when Kitsune returns a single JSON response. It rejects non-null `previous_response_id` and `conversation` with `400 unsupported_parameter`. Keep native `configuration_update` and encrypted reasoning items with their turn; request summaries explicitly. The adapter removes `max_output_tokens`, `max_completion_tokens` and `max_tokens`. The displayed output ceiling is **not** a caller-enforced spending limit.
+- **Codex tools:** preserve `call_id` for each function or custom tool result. The tool's name, kind and namespace must match the declaration, including incremental `additional_tools`. A stale or conflicting forced choice can return `400 unsupported_parameter` on `tool_choice`. Honor `parallel_tool_calls` separately. Validate finished arguments against the original schema; Codex dispatch omits `uniqueItems` and `pattern` constraints containing lookarounds or Unicode property escapes.
+- **Prompt caching:** for Codex, omit `prompt_cache_options` or send only `{"ttl":"30m"}` or `{"ttl":"12h"}` inside it. Do not use `prompt_cache_retention: "24h"` on either GPT‑6.2 OpenAI or Codex. The Codex adapter can move ordinary caller instructions into a leading developer item; absent instructions get a default prefix. A first request can already show cached input. Do not subtract a fixed prompt allowance.
+
+[OpenAI API guide](https://developers.openai.com/api/docs/guides/latest-model) · [Codex request builder](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/core/src/client.rs) · [Codex adapter](../open-sse/executors/codex.js) · [Continuation cases](../tests/unit/codex-responses-continuation.test.js)
+
+An OAuth session is not permission to use a third-party gateway. If the account requires the official Codex client, stop and use that client. A request-only refusal is not a suspension. Check for `error` or `response.failed` even after a successful HTTP handshake. Do not repeat a generation that produced text, a refusal, a tool call or metered work. [Handling Codex errors](INTEGRATIONS.md#codex-cli)
 
 ## Pro reasoning on the OpenAI API
 
@@ -30,7 +47,9 @@ Set `reasoning.mode` to `pro` on `/v1/responses` with `openai/gpt-6.2-astra` or 
 }
 ```
 
-Pro execution combines model work for the final answer. OpenAI bills the resulting tokens at the model's published rates, so increased token usage can increase the cost and latency. Use the returned usage counters to estimate the request cost. [OpenAI reasoning guide](https://developers.openai.com/api/docs/guides/reasoning#reasoning-mode), [OpenAI token pricing](https://developers.openai.com/api/docs/pricing)
+`pro` here is a field on the same OpenAI model, not a `-pro` suffix, a ChatGPT plan or a speed tier. The `cx/` and `opencode-zen/` entries do not advertise this mode. Do not carry it over to `openai/gpt-6.3-astra`, which rejects `reasoning.mode: "pro"`.
+
+Pro execution combines model work for the final answer. OpenAI bills the resulting tokens at the model's published rates, so increased token usage can increase cost and latency. Reasoning is already included in output; do not add the breakdown again. [OpenAI reasoning guide](https://developers.openai.com/api/docs/guides/reasoning#reasoning-mode) · [OpenAI token pricing](https://developers.openai.com/api/docs/pricing)
 
 ## Recorded costs
 
@@ -43,11 +62,11 @@ OpenAI Standard and the captured Zen text prices are in USD per million tokens. 
 | Astra, up to 272,000 input tokens | $8 | $0.40 | $40 | $10 | $20 |
 | Astra, above 272,000 input tokens | $16 | $0.80 | $60 | $20 | $40 |
 
-The long-context rate applies to the full request. For Fast and Ultrafast, use the rate for the delivered tier. [OpenAI API pricing](https://developers.openai.com/api/docs/pricing), [Processing speed](PROCESSING-SPEED.md), [Zen model catalog](https://opencode.ai/zen/v1/models)
+Exactly 272,000 input tokens uses the lower rate. At 272,001 the long-context rate covers the **full request**. This is a tariff boundary, not a context limit. Cached reads and cache writes are subsets of input, not extra tokens on top of it. For OpenAI Fast and Ultrafast, use the rate for the delivered tier. A requested premium tier without confirmation or a missing split needed to price a write can leave the total unknown. [OpenAI API pricing](https://developers.openai.com/api/docs/pricing) · [Processing speed](PROCESSING-SPEED.md) · [Zen model catalog](https://opencode.ai/zen/v1/models)
 
 OpenAI's public background Responses beta offers 30% below Standard token rates with `background_options.completion_window: "2h"` and 40% below Standard with `"8h"`. These windows require an eligible Standard background request and an application that retrieves the stored response. Use the direct OpenAI API to submit and retrieve these jobs. [Background Responses guide](https://developers.openai.com/api/docs/guides/background#use-discounted-completion-windows), [Completion window pricing](https://developers.openai.com/api/docs/pricing#background-completion-windows)
 
-The Codex credit rate card for Business, Enterprise and Edu publishes 50 input, 2.5 cached-input and 250 output credits per million tokens on Sol, and 200, 10 and 1,000 on Astra. Subscription usage, purchased credits, and account eligibility can have different terms. The dashboard keeps the route's USD cost unknown when no monetary tariff is established. [ChatGPT credit rate card](https://help.openai.com/en/articles/11481834-chatgpt-rate-card-business-enterpriseedu-credit-based-pricing)
+The [December 22 Codex rate card](../open-sse/config/codexRateCard.js) records Standard **purchased credits** per million tokens: 50 input, 2.5 cached input and 250 output on Sol; 200, 10 and 1,000 on Astra. That calculation does not add the API long-context surcharge or a separate cache-write fee. Included usage, purchased credits and an [Enterprise USD agreement](https://help.openai.com/en/articles/20001415-chatgpt-rate-card-for-enterprise-usd-pricing) are distinct. A USD API equivalent in Usage is a comparison, not a bill or a credit balance. Recording it for new requests is opt-in. [ChatGPT credit rate card](https://help.openai.com/en/articles/11481834-chatgpt-rate-card-business-enterpriseedu-credit-based-pricing)
 
 ## December 16, 2026 catalog refresh
 
@@ -55,4 +74,6 @@ The December 16 models.dev refresh re-pinned GPT‑6.2 Sol/Astra (and the whole 
 
 ## OpenCode catalog refresh
 
-The bundled OpenCode catalogs were captured on November 18, 2026 Jakarta time. They cover 76 paid Zen routes, 12 listed Zen Free routes and 32 Go routes. Go token rates describe plan allowance. Saved routes can resolve their previously configured model IDs. To refresh both bundled catalogs from OpenCode's public APIs, run `bun scripts/refresh-opencode-catalog.mjs`. The generator records the source digest and retains the prior catalog if either response fails validation. [Go model catalog](https://opencode.ai/zen/go/v1/models), [Go plan](https://opencode.ai/v2/docs/console/go/)
+The November 18, 2026 Jakarta capture covered 76 paid Zen routes, 12 listed Zen Free routes and 32 Go routes. Those counts are historical. The [bundled Zen and Go observations](../open-sse/providers/metadata/opencodeCatalogData.js) are from December 22 UTC. A retained ID is not evidence that the provider still lists or serves it. Go token rates describe plan allowance, not cash charges.
+
+Maintainers can refresh the bundled source file with `bun scripts/refresh-opencode-catalog.mjs`. This contacts both public catalogs, records their digests and retains prior IDs missing from a later listing. For Zen it keeps earlier tariff intervals when rates change. The generator does not replace the file if either response fails validation. It is not a command to reprice usage history. [Go model catalog](https://opencode.ai/zen/go/v1/models) · [Go plan](https://opencode.ai/v2/docs/console/go/)

@@ -4,6 +4,8 @@ Date: **2026-11-05**. All four application/CLI/tests/documentation manifest and
 lockfile pairs are synchronized to **1.0.6**. Provider client, SDK and API versions
 remain separate identities.
 
+> **Runtime history:** the SQL.js packaging work below predates [1.1.0's native Bun path](CHANGELOG_v1.1.0.md#storage-and-runtime). [1.1.2 removed the fallback drivers](audit/2026-12-13-pure-bun.md#sqlite). Stop every writer and keep the database and its sidecars together when [changing engines](MIGRATION.md#sqlite-engine-ownership-and-recovery).
+
 ## Source coverage
 
 The root changelog previously covered source commit `7496e20d`. This revision

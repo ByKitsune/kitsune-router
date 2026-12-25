@@ -1,5 +1,7 @@
 # Dependency refresh on December 12, 2026 UTC
 
+> The later [Bun-only cutover](2026-12-13-pure-bun.md) affects how to run each check today. This dependency audit covers its recorded lockfiles, not subsequent source changes.
+
 The review compared 75 direct dependency entries across the application, CLI, tests and GitBook with the official npm registry. Sixteen unique direct packages had stable updates. The application, test and documentation trees refreshed their compatible transitive packages and the CLI lock was verified at its existing resolution. All four manifests and lockfiles retain source version 1.1.2. [Application lock](../../package-lock.json) · [CLI lock](../../cli/package-lock.json) · [Test lock](../../tests/package-lock.json) · [GitBook lock](../../gitbook/package-lock.json)
 
 | Scope | Updated packages |

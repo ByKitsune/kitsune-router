@@ -1,18 +1,19 @@
 # トラブルシューティング
 
-現行 version/SHA、絶対 `DATA_DIR`、正確なルート、秘密を除いたエラーを集めます。改名の不一致で状態削除・全設定置換・秘密公開をしません。
+まず、起動できないのか、クライアントが接続できないのか、特定のモデルだけが失敗するのかを切り分けます。データやクライアント設定を削除する前に、実行中の版、ソース版ならコミット SHA、保存先、対象のルートを手元で確認してください。
 
 ## 起動と移行
 
-**Kitsune Router 1.1.1**. インストール前にリリースタグ、npm のパッケージバージョン、コンテナイメージのタグを確認してください。 [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
+| 症状 | 先に確認すること |
+| --- | --- |
+| ランチャーが起動しない | `bun --version` で 1.4.4 以上か、`bun pm -g ls` でグローバル版のパッケージを確認。`kitsune-router --check-install` はサーバーの起動ファイルを検査します。[公開版 1.1.2 の手順](/ja/getting-started/installation/)に従い、Node.js 用の旧手順は使いません。 |
+| コンテナーを取得できない | [GHCR のタグとダイジェスト](/ja/deployment/cloud/)を実際の取得権限で確認します。npm パッケージの公開とイメージの公開は別です。 |
+| ポートが使用中 | 20128 番で待ち受けているプロセスを特定して正常終了します。広範囲の `pkill` や強制終了は避けてください。 |
+| ログインできない | ソース版は 32 文字以上の強い `JWT_SECRET` が必要です。外部の環境ファイルが読み込まれ、以前と同じ秘密情報が有効かを確認します。値は表示・共有しないでください。 |
+| アカウントや履歴が空 | サービスの絶対パス `DATA_DIR` と実際のマウント先（コンテナーの既定は `/app/data`）を確認します。明示したパスは自動移動されません。 |
+| 移行が拒否される | 旧ゲートウェイと補助プロセスを停止し、移行先の既存データ、所有権、空き容量、スナップショット検証のエラーを確認します。ロック、WAL、元の保存先は削除しません。 |
 
-- `npm view @bykitsune/router@1.1.1 dist.integrity` で、利用中のレジストリーにあるパッケージの整合性情報を確認できます。
-- `docker buildx imagetools inspect ghcr.io/bykitsune/kitsune-router:1.1.1` で、利用中のレジストリー認証を使ってダイジェストと対象プラットフォームを確認できます。
-- 古い Node：>=22.19.0。移行は対応 Node/Bun の native SQLite snapshot が必要で、安全でない raw copy はしません。
-- 使用中ポート：API/画面は 20128。所有者を調べ正常停止し、広範な `pkill`/`kill -9` を避けます。
-- 空の状態：絶対パスと `/app/data` mount を先に確認。明示 `DATA_DIR` は自動移動しません。
-- 移行拒否：旧 source/helper を停止し、安全・整合性・所有権・既存 target を確認。lock を盲削除しません。[ガイド](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)。
-- 制限 Linux：same-UID 読取不可は本番で fail-closed、テスト分離は non-root 移行の一般許可ではありません。停止・保存後に明示 `DATA_DIR` で移動せず使うか特権レビューを依頼し、permission を無視しません。限定 UID 65534 smoke は一般対応・最終 tag の証明ではありません。
+Linux で同じユーザーのプロセスを調べられない場合も自動移動は停止します。旧サービスの停止と完全なバックアップを確認したうえで、絶対パスの `DATA_DIR` で元の場所を使うか、管理者に権限の確認を依頼してください。限定された UID 65534 での過去の試験は、一般ユーザーによる移行全般を保証するものではありません。[移行・復旧ガイド](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)
 
 ## クライアント
 
@@ -22,6 +23,23 @@ curl http://localhost:20128/v1/models \
   -H "Authorization: Bearer $KITSUNE_ROUTER_API_KEY"
 ```
 
-上流 refresh token でなくゲートウェイキー。OpenAI は `/v1`、Claude Code は origin、Codex は TOML `kitsunerouter`/Responses。コマンドは `kitsune-router`、他設定を保持。
+1. `/api/health` が失敗する場合は、ゲートウェイとストレージを先に確認します。`/v1/models` の認証には上流の更新トークンではなく発行済みのゲートウェイキーを使います。
+2. OpenAI 互換のベース URL は `/v1` で終わります。[Claude Code](/ja/integration/claude-code/) は `/v1` なし、[Codex CLI](/ja/integration/codex/) は TOML で `kitsunerouter` と Responses を指定します。
+3. 特定のルートだけが失敗する場合は、同じ接続のモデル ID と種類を確認します。再認証の要否、無効化、クールダウン、[利用上限](/ja/features/quota-tracking/)を確認し、公開版以降の `master` では **Pause routing until** の日時も確認します。
 
-404/410 は正確なモデル、429/503 は reset/retry/cancel を確認。非対応文書・制御は明示変更し黙って捨てません。不明費用は無料でなく概算は請求書でありません。ディレクトリ・`.env`・キー・証明書を添付せず、[issue](https://github.com/ByKitsune/kitsune-router/issues) に最小の匿名化再現を記載。[運用](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md)。
+## エラーを受け取ったら
+
+- **400**：エラーの `code` と対象の入力箇所を確認します。非対応の文書・ツール・設定は、その機能を扱えるルートに変更するか、必要性を確認して入力を直します。
+- **401/403**：ゲートウェイのキーと上流の権限を区別します。許可やポリシーによる拒否を別のアカウントで回避しないでください。
+- **404/410**：エンドポイントと接頭辞を含むモデル ID、提供終了の有無を確認します。
+- **429/503**：`Retry-After` や対象の利用枠のリセット時刻を確認します。`x-should-retry: false`、キャンセル、途中で切れた応答は自動再送の根拠になりません。画像などの有料処理で結果が不明なら、上流のジョブ状況と使用量を先に確認します。
+
+## 本文を共有せずに調べる
+
+1.1.2 公開後の `master` では、エラーの `request_id` または `x-request-id` を **Console log** の **Request ID** に完全一致で入力します。リクエスト詳細の記録を有効にしていた場合は **Usage → Request details** で同じ ID を検索し、**Attempt** と **Combo path** を比較します。**View in console** からも移動できます。これは任意のメタデータ記録で、プロンプトの保存先や課金台帳ではありません。
+
+- `KITSUNE_ROUTER_REQUEST_TIMING=1`：要求の準備と上流の応答ヘッダー待ちを分けて診断します。
+- `KITSUNE_ROUTER_ROUTE_HEADERS=1`：成功時の応答に経路情報を追加します。既定は無効です。すべてのクライアントにモデル名やコンボ名を開示してよい場合だけ使います。
+- `KITSUNE_ROUTER_LOG_OMIT_SENSITIVE_HEADERS=1`：今後のリクエストログファイルから、認証・セッション・内部制御などの対象ヘッダー名も除きます。過去のファイルは変更されません。
+
+[不具合の報告](https://github.com/ByKitsune/kitsune-router/issues)にはバージョン、匿名化したエラーコード、機密情報を含まない最小の再現手順だけを添えてください。プロンプト、トークン、Cookie、証明書、`.env`、DB、ログ一式は添付しません。[運用ガイド](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md)

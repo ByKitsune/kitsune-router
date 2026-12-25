@@ -10,7 +10,7 @@ Reading a skill does not connect an account, grant provider entitlement, publish
 |---|---|---|
 | **Entry / setup** | URL, secure gateway authentication, health, discovery and shared error policy | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router/SKILL.md |
 | Chat / code | OpenAI/Anthropic JSON and SSE, tools, completion and cancellation | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router-chat/SKILL.md |
-| Images | Discovered image models, supported controls and verified image output | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router-image/SKILL.md |
+| Images | Generation or edits, reference-image limits and verified image output | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router-image/SKILL.md |
 | Video | Account-scoped asynchronous jobs and bounded polling | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router-video/SKILL.md |
 | Text to speech | Voice/model controls and safe binary audio output | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router-tts/SKILL.md |
 | Speech to text | Audio uploads, supported formats and transcription results | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router-stt/SKILL.md |
@@ -18,7 +18,7 @@ Reading a skill does not connect an account, grant provider entitlement, publish
 | Web search | Configured web/X routes, citations, pagination and retrieval limits | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router-web-search/SKILL.md |
 | Web fetch | Public URL extraction, provider selectors and normalized content | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router-web-fetch/SKILL.md |
 
-The dashboard at `/dashboard/skills` exposes the same nine guides and copyable links. The raw URLs track `master`; for an audited automation workflow, pin a reviewed commit instead of assuming future content is unchanged.
+The dashboard at `/dashboard/skills` exposes the same nine guides and copyable links. The raw URLs track the JavaScript `master` branch, including changes **after** the [1.1.2 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2). A link to these guides does not update your running gateway. Check the deployed revision before relying on newer routes such as `/v1/images/edits`. For audited automation, pin the entry and capability guides to the same reviewed commit.
 
 ## Use with an agent
 
@@ -29,9 +29,13 @@ Read this guide, discover the models configured on my gateway, and use the relev
 https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router/SKILL.md
 ```
 
-Provide `KITSUNE_ROUTER_URL` through the environment (default loopback origin: `http://127.0.0.1:20128`, **without `/v1`**). If API-key enforcement is enabled, securely bind `KITSUNE_ROUTER_KEY` before discovery and inference. The gateway key is not your dashboard password or upstream provider key. Do not paste secret values into prompts or saved examples.
+Provide `KITSUNE_ROUTER_URL` through the environment (default loopback origin: `http://127.0.0.1:20128`, **without `/v1`**). The examples append their own paths. An OpenAI-compatible coding client instead commonly takes `http://127.0.0.1:20128/v1` as its base URL and `kitsunerouter` as its custom provider identifier. Neither that identifier nor the `kitsune-router` executable is an API key.
 
-Use HTTPS for a remote gateway. A local `/api/health` success confirms gateway/database readiness; it does not prove live-provider availability or entitlement. All capability guides include bounded timeouts, actual endpoint fields, failure handling and scope limits. Client cancellation cannot guarantee upstream cancellation or zero billing, so do not blindly retry generation POSTs.
+If API-key enforcement is enabled, securely bind `KITSUNE_ROUTER_KEY` before discovery and inference. This is a gateway key, not your dashboard password or upstream provider key. Do not paste secret values into prompts or saved examples. A local gateway may still send the task to a remote provider. Authorize the destination as well as the operation before sending documents, prompts or media.
+
+Use HTTPS for a remote gateway. A local `/api/health` success confirms gateway/database readiness, not live-provider availability. Discover the requested service with the same gateway and key the agent will use. For example, `/v1/models/web` lists both `webSearch` and `webFetch`: choose by `kind`, then use the exact `id`. Do not reuse another installation's catalog or infer access from a display name.
+
+Set a deadline and a cost or request budget for the task. One client call can involve multiple accounts or combo members. A timeout, partial stream or missing receipt does not prove that the provider stopped or waived charges. Preserve the request ID if present; resume an accepted video job by its **job ID**, not by submitting another POST.
 
 ## Maintaining these guides
 
@@ -42,7 +46,7 @@ Treat the current handlers, adapters and discovery metadata as the contract:
 - Discovery/catalog metadata: `src/app/api/v1/models/`.
 - Dashboard catalog and stable guide IDs: `src/shared/constants/skills.js`.
 
-Check requests against those sources before documenting a new parameter or response wrapper. Keep each capability self-contained, authenticate discovery, quote shell URLs, build JSON with a serializer, preserve null/unknown values, bound batches and polling, and never claim live tests that were not run. Web fetch currently accepts a provider alias or fetch-combo selector rather than its advertised `provider/fetch` catalog ID; its guide records that distinction.
+Check requests against those sources before documenting a new parameter or response wrapper. Keep each capability self-contained, authenticate discovery, quote shell URLs, build JSON with a serializer, preserve null/unknown values, bound batches and polling, and never claim live tests that were not run. Keep examples aligned with the public handler, not just the provider adapter: the current web-fetch handler accepts the advertised `provider/fetch` ID, the provider alias or an exact fetch-combo ID, and returns the result directly.
 
 Run the local documentation contract suite after changes:
 

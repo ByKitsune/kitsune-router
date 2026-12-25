@@ -2,6 +2,8 @@
 
 > **Kitsune Router archive:** dated ZenRouter audit evidence; original names, paths, hashes and results remain historical, not current verification. See [current docs](../INSTALLATION.md) and [migration](../MIGRATION.md).
 
+> The [December comparison](2026-12-25-upstream-reliability.md#scope-and-counts) distinguishes reports from pull requests and identifies which behavior actually changed locally.
+
 Analysis date: 2026-10-13 · Zen base: v0.9.7 (2026-10-06) · commit `2c61f4f1`
 Upstream state in window: **273 issues+PRs created**, 46 commits on master
 (`v0.5.95` 1 Oct → `v0.5.99` 8 Oct; master quiet 9–13 Oct, PR flow continues to 13 Oct).

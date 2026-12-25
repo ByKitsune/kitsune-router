@@ -1,5 +1,7 @@
 # Hosted model routes and tariffs
 
+> Current [tier and cost guidance](../PROCESSING-SPEED.md#eligibility-and-cost) distinguishes the upstream product from the gateway selling access. Do not transfer a direct API price across hosted gateways.
+
 A model can accept the same literal ID on two products with different endpoints, maximum output and prices. This review records the publisher evidence used for the built-in registries. The accompanying inventory records account-dependent and unpublished fields separately. [Catalog observations](2026-12-06-modelsdev-observations.md) · [Gateway catalogs](2026-12-06-gateway-models.md)
 
 | Provider | Change in Kitsune | Publisher evidence |

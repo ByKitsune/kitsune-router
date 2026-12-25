@@ -47,24 +47,25 @@ Use the returned **`data[].model`**, not merely its `id`, as the full speech rou
 
 ## Understand the model/voice contract
 
-`POST /v1/audio/speech` requires JSON `model` and nonempty `input`. The current gateway also reads `language` and `style` for adapters that support those hints. A separate body `voice`, `speed` or `response_format` is **not** a universal control in this implementation.
+`POST /v1/audio/speech` requires JSON `model` and nonempty `input`. Choose a **file speech** route, not a Realtime session or a transcription model. Use `language`, `style`, `speed` and `instructions` only where supported. The following voice and encoding rules describe current source; check the deployed revision before relying on post-1.1.2 controls.
 
-- OpenAI adapter: the route tail after the provider is `<tts-model>/<voice>`; a tail containing only one component is interpreted as a **voice**, using the configured default TTS model. Thus do not assume `openai/tts-1` selects that model. An illustrative shape is `openai/tts-1/alloy`, only when the configured provider supports it.
-- ElevenLabs accepts `elevenlabs/<model_id>` with a separate body `voice` when the model ID starts with `eleven_`. The existing `<voice_id>` and `<model_id>/<voice_id>` route tails still work. A voice embedded in the route takes precedence.
-- Other adapters have their own model/voice conventions. Read their metadata or dashboard voice list; do not transfer a voice from one provider to another.
-- Ollama Local accepts a model tag such as `ollama-local/phonon:en` and an optional nonempty body `voice`. It requires an active registered connection, though its API key is optional. Discovery does not install a tag. Redirects and relays unable to enforce redirect refusal are rejected.
-- For Ollama Local, the query `response_format` takes precedence over the body field. The default is raw WAV, `pcm` returns raw PCM, and `json` returns `{audio, format: "wav"}`; explicit MP3 is rejected. For other providers, `?response_format=json` selects JSON `{audio, format}` and other query values do not guarantee transcoding: the actual format comes from the adapter.
-- Internal `handleTtsCore` is not the public Ollama route: it defaults to MP3 and does not pass through the public route's `voice`, cancellation signal, `speed` or `instructions`. Explicit WAV is the tested internal path.
+- OpenAI: specify the speech model **and** voice, as `<provider>/<tts-model>/<voice>` or an explicit model with a separate body `voice`. Do not rely on a bare voice: there is no active default OpenAI file model. OpenAI and self-hosted speech take numeric `speed` from 0.25 to 4. OpenAI `tts-1` and `tts-1-hd` do not accept `instructions`.
+- ElevenLabs: use `elevenlabs/<model_id>` with a separate body `voice` for IDs starting with `eleven_`. The `<voice_id>` and `<model_id>/<voice_id>` route tails also work. A voice embedded in the route takes precedence.
+- Deepgram: use the returned Aura `model` route as-is; the voice **is** the model. Do not add a different `voice` or select a Nova transcription model.
+- Ollama Local: use an installed model tag such as `ollama-local/phonon:en` and an optional nonempty `voice`. It needs an active registered connection even if its API key is optional. Discovery does not install a tag. Redirects and relays unable to enforce redirect refusal are rejected.
+
+Select one `response_format` in the query or body; the query wins. Use `json` for a base64 envelope, not as an audio codec. For raw output, the OpenAI and Deepgram adapters accept `mp3`, `opus`, `aac`, `flac`, `wav` or `pcm`; ElevenLabs and Fish Audio accept `mp3`, `opus`, `wav` or `pcm`. Gemini and Ollama Local default to WAV and also accept PCM, not MP3. An adapter's accepted formats do not guarantee model entitlement or transcoding. Do not substitute `output_format` or request SSE for file audio.
 
 ## Generate and save
 
-Set `KITSUNE_TTS_MODEL` to the chosen usable full route and `KITSUNE_TTS_TEXT` to the authorized text. JSON output makes format validation explicit:
+Set `KITSUNE_TTS_MODEL` to the chosen full route and `KITSUNE_TTS_TEXT` to the authorized text. Set `KITSUNE_TTS_VOICE` only for a route taking a separate voice ID; leave it unset for a voice already in the route. Use a fresh private directory. JSON output makes format validation explicit:
 
 ```bash
 : "${KITSUNE_TTS_TEXT:?Set the text to speak}"
 (umask 077
   jq -n --arg model "$KITSUNE_TTS_MODEL" --arg input "$KITSUNE_TTS_TEXT" \
-    '{model: $model, input: $input}' > speech-request.json
+    --arg voice "${KITSUNE_TTS_VOICE:-}" \
+    '{model: $model, input: $input} + (if $voice == "" then {} else {voice: $voice} end)' > speech-request.json
   curl --fail-with-body --silent --show-error --connect-timeout 10 --max-time 180 \
     "${kr_auth[@]}" -H 'Content-Type: application/json' \
     --data-binary @speech-request.json "$kr_base/v1/audio/speech?response_format=json" \
@@ -72,7 +73,7 @@ Set `KITSUNE_TTS_MODEL` to the chosen usable full route and `KITSUNE_TTS_TEXT` t
 )
 ```
 
-Check status before interpreting output. A successful JSON response is shaped like:
+Check status before interpreting output. This example shows the JSON shape only; the base64 value is abbreviated and is not playable:
 
 ```json
 {"audio":"SUQzBAAAA...","format":"mp3"}
@@ -80,7 +81,9 @@ Check status before interpreting output. A successful JSON response is shaped li
 
 Require a nonempty `audio` string and a recognized audio `format`; decode base64 to a private temporary file, check actual audio bytes, then rename to an unused user-approved destination with the matching extension. Do not print full base64, private narration or the request body in logs.
 
-For raw output omit `?response_format=json`, capture headers and body separately, and require a successful audio response with matching nonempty bytes. Never save an error JSON body as an MP3. The implementation uses `audio/<format>` (for example `audio/mp3`), so support the adapter's declared MIME while checking its content. Do not promise streaming or a guaranteed duration: synthesis may buffer the complete audio before returning.
+For raw output replace `?response_format=json` with the supported encoding, for example `?response_format=wav`, and change the output to a private `.part` file. Check the actual `Content-Type` (for example `audio/mpeg` for MP3 or `audio/wav` for WAV) and the bytes. Raw PCM has no WAV header; confirm the sample format, rate and channels before playback. Never rename JSON, HTML or mismatched bytes as audio.
+
+Some adapters stream binary output while others buffer it. Read to a clean end within a client size and time budget, checking `Content-Length` when it applies to the received bytes. An interrupted stream can contain a playable prefix even though synthesis did not deliver a complete file. Discard or label it partial and do not replay the POST.
 
 ## Failure and platform limits
 

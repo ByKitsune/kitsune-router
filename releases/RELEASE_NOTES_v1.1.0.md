@@ -2,6 +2,8 @@
 
 Kitsune Router 1.1.0 uses Bun for the production gateway and its built-in SQLite driver for local state. It also updates the provider catalog, streaming relays, OpenCode client support and usage accounting.
 
+> **Upgrading from 1.1.0:** [1.1.1 introduced signed relay catalogs](RELEASE_NOTES_v1.1.1.md#upgrade-a-relay) without changing existing workers. The [1.1.2 launcher](../docs/INSTALLATION.md#launcher-112) requires Bun instead of the npm install procedure below. Before first start, stop all writers and back up the complete private state for the [schema 8 upgrade](../docs/MIGRATION.md#schema-8-client-keys-in-usage-records).
+
 ## What changed
 
 - The usage writer drains pending events in indexed order. Existing databases receive the new indexes automatically. Usage history and aggregate accounting are committed together.

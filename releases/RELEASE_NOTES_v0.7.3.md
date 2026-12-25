@@ -1,6 +1,7 @@
 # ZenRouter v0.7.3 Release Notes
 
 > **Kitsune Router archive:** original ZenRouter release record; old names/artifacts and dated verification are preserved, not republished as Kitsune 0.x. Use [current docs](../docs/INSTALLATION.md) and [migration](../docs/MIGRATION.md).
+> This reverses the [0.7.0 callback change](RELEASE_NOTES_v0.7.0.md). A successful callback does not remove the [suspension risk for Gemini CLI or Antigravity OAuth](../docs/audit/2026-12-22-js-router.md#google-oauth-risk). Next: [0.7.4 — Claude and stream handling](RELEASE_NOTES_v0.7.4.md).
 
 ZenRouter `v0.7.3` aligns OAuth authentication architecture 100% with upstream 9Router standards, resolving callback mismatch issues with desktop/installed-app providers (Claude Code CLI, Google Antigravity, Gemini CLI).
 

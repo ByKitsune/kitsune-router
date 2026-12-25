@@ -1,22 +1,20 @@
 # API-key và lựa chọn chi phí
 
-Danh mục cũ “giá rẻ” là nhóm tài liệu, không là ưu tiên hay cam kết giá. Chọn theo workload, khả năng và hợp đồng hiện tại.
+“Giá rẻ” là tên nhóm tài liệu, không phải cam kết giá hay thứ tự ưu tiên. Cùng một tên mô hình có thể có ID, giới hạn và đơn giá khác nhau giữa API trực tiếp, đại lý và gói lập trình.
 
-1. Lấy key qua luồng chính thức, kiểm tra điều khoản/khu vực.
-2. Thêm provider/node hỗ trợ với endpoint, namespace đúng.
-3. Xem model/giới hạn thật. API công khai, reseller, coding plan không tự dùng cùng ID/giá.
-4. Tạo khóa gateway cho client và đưa route vào combo theo thứ tự bạn chọn.
+1. Kiểm tra quyền sử dụng, khu vực, hạn mức và biểu phí tại nhà cung cấp. Tạo khóa theo quy trình của họ.
+2. Trong **Providers**, chọn đúng sản phẩm và loại dịch vụ. Với máy chủ tương thích, nhập URL cơ sở đầy đủ, gồm tiền tố đường dẫn cần thiết. Không chèn khóa, thông tin đăng nhập, chuỗi truy vấn hoặc `#fragment` vào URL. Dùng HTTPS cho máy chủ từ xa.
+3. Lưu khóa trong kết nối của nhà cung cấp. Kiểm tra đúng URL và tài khoản trước khi lấy danh mục. Chọn ID của đúng loại dịch vụ; việc thấy tên trong danh mục không chứng minh tài khoản được gọi mô hình.
+4. Cấp **khóa gateway riêng** cho ứng dụng khách. Không dùng khóa của nhà cung cấp, cookie quản trị hoặc `API_KEY_SECRET` làm khóa gọi gateway.
 
-Không đưa secret vào issue/config công khai. Dùng `DATA_DIR` tuyệt đối riêng tư, backup đầy đủ; lưu local không có nghĩa mọi key mã hóa khi lưu.
+Trên `master` sau 1.1.2, kiểm tra thông tin xác thực không tự chuyển sang gọi mô hình tính phí để lấy kết quả. Nếu chưa xác minh được, kiểm tra URL, quyền đọc danh mục và tình trạng dịch vụ. **Thử mô hình thực sự có thể mất phí**; chỉ bấm thử khi chấp thuận. Nếu điểm cuối riêng bị thiếu hoặc sai, sửa kết nối thay vì gửi khóa đó đến API công khai khác.
 
 ## Nhà cung cấp ByKitsune chính thức
 
-ByKitsune được làm nổi bật là nhà cung cấp chính thức ở đầu danh sách. Trong **Providers**, chọn **Connect ByKitsune**, thêm khóa từ [trang khóa ByKitsune](https://bykitsune.com/dashboard?tab=keys), rồi chọn **Fetch Models**. API dùng `https://api.bykitsune.com/v1` với xác thực Bearer; dùng các route `bykitsune/<model-id>` được trả về. Bạn vẫn chọn tài khoản và thứ tự định tuyến.
-
-Tích hợp này thuộc mã nguồn hiện tại.
+Nếu chọn ByKitsune, mở **Providers → Connect ByKitsune**, nhập khóa từ [trang quản lý khóa](https://bykitsune.com/dashboard?tab=keys), rồi chọn **Fetch Models**. API `https://api.bykitsune.com/v1` dùng xác thực Bearer. Dùng đúng tuyến `bykitsune/<model-id>` được trả về. Vị trí của nhà tài trợ trong danh sách không ảnh hưởng thứ tự dự phòng.
 
 ## Giá thực tế
 
-Ngày, endpoint, context, cache, media và tier thực nhận ảnh hưởng giá. Bảng cũ “$0.20/1M” không chứng minh hóa đơn hôm nay. Dùng billing chính thức và metadata/override đã kiểm tra; chưa rõ không thành không.
+So sánh giá đầu vào, đầu ra, bộ nhớ đệm, độ dài ngữ cảnh và mức tốc độ thực nhận tại thời điểm dùng. Giá theo ảnh, ký tự hoặc giờ âm thanh không phải giá mỗi triệu token. Ví dụ, AssemblyAI tính theo thời lượng âm thanh gửi lên và có thể tính thêm cho nhiều kênh hoặc tính năng bổ sung.
 
-Nén/fallback thay đổi chi phí, có thể tính phí thêm lần thử; không có tỷ lệ cố định hay trần tiền bảo đảm. ByKitsune duy trì/tài trợ, không là dịch vụ bắt mua. [Usage](/vi/features/quota-tracking/) · [Combo](/vi/features/combos/) · [Cài đặt](/vi/getting-started/installation/).
+Giá chưa biết không phải 0. Mỗi lần gọi trong [combo](/vi/features/combos/) có thể phát sinh chi phí. Xem [ước tính và giá đã ghi](/vi/features/quota-tracking/) rồi đối chiếu với hóa đơn. Giữ riêng `DATA_DIR` và bản sao lưu; không phải mọi khóa đều được bảo đảm mã hóa khi lưu. [Cài đặt](/vi/getting-started/installation/).

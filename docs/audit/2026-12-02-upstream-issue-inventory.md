@@ -1,5 +1,7 @@
 # Complete upstream issue inventory through December 2, 2026
 
+> The [new issue window](2026-12-25-upstream-reliability.md#scope-and-counts) is a separate, overlapping sample from both trackers. Its time boundary is the update time, not the publication date.
+
 This inventory covers all GitHub-visible open and closed issues in the official
 9Router and CLIProxyAPI repositories during the December 2, 2026 UTC snapshot.
 The implementation comparison uses the Kitsune December 2 source work based on

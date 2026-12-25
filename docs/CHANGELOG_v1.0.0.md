@@ -1,6 +1,8 @@
 # Kitsune Router 1.0.0 technical changelog — attempted, not published to npm/GHCR
 
-**Status: immutable tag retained after a failed publication attempt.** `v1.0.0` points to `390a65677c06a30084386d2a2adf8b0c48709281`. The workflow failed on the non-root process-ownership scan; no npm 1.0.0 package or canonical GHCR 1.0.0 image was published. This document preserves the attempted release's scope, not a successful registry release. [Attempt record](../releases/RELEASE_NOTES_v1.0.0.md) · [1.0.1 attempt](CHANGELOG_v1.0.1.md) · [Current 1.0.2 follow-up](CHANGELOG_v1.0.2.md) · [Complete changelog](../CHANGELOG.md) · [Migration](MIGRATION.md).
+**Status: immutable tag retained after a failed publication attempt.** `v1.0.0` points to `390a65677c06a30084386d2a2adf8b0c48709281`. The workflow failed on the non-root process-ownership scan; no npm 1.0.0 package or canonical GHCR 1.0.0 image was published. This document preserves the attempted release's scope, not a successful registry release. [Attempt record](../releases/RELEASE_NOTES_v1.0.0.md) · [1.0.1 attempt](CHANGELOG_v1.0.1.md) · [1.0.2 private container](CHANGELOG_v1.0.2.md) · [Complete changelog](../CHANGELOG.md) · [Migration](MIGRATION.md).
+
+> The [1.0.1 test harness change](CHANGELOG_v1.0.1.md#follow-up-changes-and-safety-constraints) did not relax production ownership checks. An explicit `DATA_DIR` prevents relocation, not [in-place schema upgrades](MIGRATION.md#sqlite-schema-upgrades).
 
 ## Identity contracts
 
@@ -43,4 +45,4 @@ Fresh source recipes explicitly generate a strong private `JWT_SECRET` once: `ne
 
 The supplied pre-change remote baseline of 8,845 passes, 100 pending/skipped and zero failures is planning context only. It does **not** certify renamed code, migration or a 1.0.0 artifact. No local costly suite/build, live inference, deployment, commit or publication is claimed. See [tests](../tests/README.md) and the [rebranding checklist](REBRANDING.md) for the final owner's verification workflow.
 
-The earlier 9,028-pass frozen inventory remains a separate historical snapshot in the release notes. The first follow-up, **1.0.1**, retains its own immutable source tag and failed publication record. See the [current 1.0.2 evidence](CHANGELOG_v1.0.2.md) for source verification, private container publication and remaining access/npm gates. Production ownership remains fail-closed for unreadable same-UID state. Current pins move forward; old tags, source evidence and unpublished-target history do not.
+The earlier 9,028-pass frozen inventory remains a separate historical snapshot in the release notes. The first follow-up, **1.0.1**, retains its own immutable source tag and failed publication record. See the [1.0.2 evidence](CHANGELOG_v1.0.2.md) for source verification, private container publication and remaining access/npm gates. Production ownership remains fail-closed for unreadable same-UID state. Current pins move forward; old tags, source evidence and unpublished-target history do not.

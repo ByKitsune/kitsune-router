@@ -1,22 +1,26 @@
 # Frequently Asked Questions
 
-**Kitsune Router 1.1.1**. Check the release tag, the exact npm package and the versioned image before installation. [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
-
 ## What is Kitsune Router?
 
 A provider-neutral, local-first AI gateway and dashboard, maintained/sponsored by [ByKitsune](https://bykitsune.com). **Your models. Your routes.** It continues ZenRouter/9Router; requests go to your configured upstreams, not automatically to ByKitsune.
 
-## How do I check 1.1.1 availability?
+## Which 1.1.2 am I running?
 
-Run `npm view @bykitsune/router@1.1.1 dist.integrity` to check the package in your configured registry. Run `docker buildx imagetools inspect ghcr.io/bykitsune/kitsune-router:1.1.1` to check the image digest and platform using your registry access.
+The [GitHub release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) and [npm registry package](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2) are published. [Install and run the gateway](/en/getting-started/installation/) with Bun 1.4.4 or newer. `bun pm -g ls` shows global packages. For containers, [check the image digest](/en/deployment/cloud/) independently.
+
+A JavaScript `master` checkout can also report 1.1.2. Use its commit ID to distinguish [later source changes](/en/changelog/) from the tagged release. Pulling source does not change the installed launcher or restart the service.
 
 ## Do I need a ByKitsune account or provider order?
 
-No. Choose your own provider accounts and combo strategy/order. You still need any permissions, subscriptions or keys required by each upstream and must respect its terms and region restrictions.
+No. Choose your own provider accounts and combo order. Each upstream's permissions, subscription, terms and regional restrictions still apply. [Gemini CLI and Antigravity OAuth](/en/providers/subscription/) are disabled by default because third-party use can result in suspension or a permanent ban.
 
 ## Is inference free or unlimited?
 
-No such guarantee is made. The software is MIT licensed; provider charges, hardware costs, quotas and availability are separate. Optional compression has workload-dependent effects, not fixed savings. Estimates are not invoices and unknown prices are not zero.
+No. The software is MIT licensed; provider charges, hardware costs, quotas and availability are separate. Optional compression has workload-dependent effects. [Usage estimates](/en/features/quota-tracking/) are not invoices and unknown prices are not zero.
+
+## Why can a listed route fail?
+
+Discovery lists candidates, including saved combos. It cannot guarantee a working account, a supported request format or remaining quota. Check [account selection](/en/features/smart-routing/), the requested model kind and the provider's reset window. Hiding a row in Quota tracker does not stop routing.
 
 ## What changes in clients?
 
@@ -32,4 +36,4 @@ Legacy cloud sync is removed. Remote use means your own authenticated HTTPS serv
 
 ## Do historical test counts verify this version?
 
-No. Audits/release notes keep their dated evidence. Current rebrand verification must be tied to the final source SHA/artifacts; synthetic checks do not prove live entitlement or billing.
+No. Each audit or release note describes a particular source revision or artifact. Synthetic checks cannot establish a live account's permissions, billing or availability.

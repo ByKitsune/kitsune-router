@@ -1,5 +1,7 @@
 # Source installer and reasoning follow-up — 2026-11-07
 
+> Use the [current installer](../INSTALLATION.md) for Bun requirements and [reasoning guidance](../REASONING-BUDGETS.md) for model-specific settings. Neither is pinned by this installer snapshot.
+
 Base: `1d436ba5` on `master`. These changes are source changes, separate from
 published npm/container artifacts and production deployment.
 

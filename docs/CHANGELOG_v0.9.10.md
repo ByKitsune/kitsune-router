@@ -1,6 +1,7 @@
 # ZenRouter 0.9.10 technical changelog
 
 > **Kitsune Router archive:** this dated ZenRouter record keeps its original names, artifacts and evidence; it is not current installation or verification guidance. See [current docs](INSTALLATION.md) and [migration](MIGRATION.md).
+> **Correction:** the 404 for new users did not establish global retirement of Gemini 2.5 Pro or Flash-Lite. The `24h` SQL cutoff also prevented the advertised TTFT samples. See the [0.9.10 erratum](../releases/RELEASE_NOTES_v0.9.10.md) and [0.9.11 fixes](CHANGELOG_v0.9.11.md#include-the-post-0910-corrections).
 
 Release date: **2026-10-16** · Previous release: **0.9.9**.
 

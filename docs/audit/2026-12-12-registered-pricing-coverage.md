@@ -1,5 +1,7 @@
 # Registered model pricing coverage
 
+> The [December 22 price inventory](2026-12-22-model-pricing.md) supersedes this count. [Current accounting](2026-12-25-upstream-reliability.md#usage-and-prices) also reports incomplete token splits independently of tariff coverage.
+
 The December 12 audit classifies 2,996 provider, model and service combinations across 118 providers with inventory entries at 06:50 UTC. It includes built-in nested adapters, model selectors, and configured search and fetch services. Repeated declarations of an identical provider, model and service share one row. User-defined and dynamically discovered routes enter configured pricing separately. [Inventory and pricing auditor](../../scripts/audit-model-pricing.mjs) · [Publisher captures](data/2026-12-12-primary-pricing-captures.json) · [Models.dev capture](data/2026-12-12-modelsdev-source.json)
 
 | Rows | Coverage | Meaning |

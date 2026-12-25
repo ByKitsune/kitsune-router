@@ -2,6 +2,8 @@
 
 > **Kitsune Router archive:** dated ZenRouter audit evidence; original names, paths, hashes and results remain historical, not current verification. See [current docs](../INSTALLATION.md) and [migration](../MIGRATION.md).
 
+> For alerting, distinguish absent metrics from a measured zero. The [current usage contract](2026-12-25-upstream-reliability.md#usage-and-prices) separates incomplete token splits, rates and provider-reported cost.
+
 Recommendations only. No notification service, timer, or production configuration was installed.
 The original examples had an inverted health predicate and unsafe assumptions about metrics;
 use the corrected requirements below, not the older release-tag examples.

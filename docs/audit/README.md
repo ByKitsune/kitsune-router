@@ -1,5 +1,7 @@
 # Kitsune Router — historical audit & knowledge map
 
+Start with the [December 25 9Router and CLIProxyAPI review](2026-12-25-upstream-reliability.md) and [machine-readable issue evidence](data/2026-12-25-upstream.json). The review covers source after the [published 1.1.2 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2). Use [schema 8](../MIGRATION.md#schema-8-client-keys-in-usage-records) for upgrades. Current links at the top of archived pages are navigation aids, not revisions to the original measurements or publication records.
+
 The [JavaScript reliability follow-up](2026-12-22-reliability.md) covers chat attempt limits, optional per-account usage caps, [catalog performance](2026-12-22-catalog-performance.md), [tool selection and replay](2026-12-22-tool-followup.md), [usage reports, dashboard buffering and SQLite schema 7](2026-12-22-storage-followup.md).
 
 The December 22 [9Router review](2026-12-22-9router-ports.md) maps upstream issues and patches to their JavaScript changes and test cases. The [search index](2026-12-22-9router-index.json) covers updates from October through December 22.

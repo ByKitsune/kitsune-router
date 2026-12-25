@@ -1,5 +1,7 @@
 # Deep provider, persistence and translation audit — 2026-11-17
 
+> The production storage target has advanced since this review. Follow [the schema upgrade and recovery procedure](../MIGRATION.md#sqlite-schema-upgrades); these historical counts do not verify a new upgrade.
+
 This phase starts from Kitsune commit
 `c787fb45d80392b2fbd546eb7af911d6766f1606`, after the earlier
 [dependency/runtime](2026-11-17-dependency-runtime-audit.md) and

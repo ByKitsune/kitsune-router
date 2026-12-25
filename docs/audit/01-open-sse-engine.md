@@ -2,6 +2,8 @@
 
 > **Kitsune Router archive:** dated ZenRouter audit evidence; original names, paths, hashes and results remain historical, not current verification. See [current docs](../INSTALLATION.md) and [migration](../MIGRATION.md).
 
+> **Engine today:** [Request and response ownership](../ARCHITECTURE.md#request-lifecycle-v1chatcompletions) now includes caller cancellation, per-attempt billing and independent provider access checks. Use the [engine guide](../../open-sse/AGENTS.md) for the live registration rules.
+
 Read-only structural audit of `/root/ZenRouter/open-sse` — the provider-agnostic
 routing/translation engine (plain JavaScript ESM, no TypeScript, 392 `.js` files
 + 10 `.toml` custom filters).

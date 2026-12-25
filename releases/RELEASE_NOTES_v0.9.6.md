@@ -1,6 +1,7 @@
 # 🌿 ZenRouter v0.9.6 Release Notes
 
 > **Kitsune Router archive:** original ZenRouter release record; old names/artifacts and dated verification are preserved, not republished as Kitsune 0.x. Use [current docs](../docs/INSTALLATION.md) and [migration](../docs/MIGRATION.md).
+> This hotfix followed [0.9.5](RELEASE_NOTES_v0.9.5.md) and concerns account health. Cancelling a stream does not prove that generation was free. [0.9.7 explains how terminal usage survives cancellation](../docs/CHANGELOG_v0.9.7.md#reasoning-budgets-terminals-and-actual-usage).
 
 ZenRouter `v0.9.6` is an immediate critical hotfix release addressing connection lifecycle issues, erroneous model lockouts during client-side cancellations, and compound rate-limit reset duration parsing observed in live production telemetry.
 

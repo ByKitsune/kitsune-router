@@ -1,5 +1,7 @@
 # Client compatibility and provider catalog sync — 2026-10-31
 
+> Consult [current model discovery](../OPERATIONS.md#health-and-model-discovery) before diagnosing a stale client list. A live provider catalog and the public route cache have different scopes.
+
 Review date uses Asia/Jakarta. Source base:
 `5ca4aaf0b307ae527f472e597b4d390a05df14da`.
 This is a source follow-up, separate from published application artifacts and

@@ -1,5 +1,7 @@
 # Claude API and Claude Code review, 22 December 2026
 
+> For current Claude Code access and tool handling, see [authorization decisions](../OPERATIONS.md#provider-access-decisions) and [translation regressions](2026-12-25-upstream-reliability.md#translation-and-tools). This model review does not establish subscription access.
+
 This review covers 18 public Claude API identifiers, including two aliases, and three verification-only Mythos identifiers. We compared the [Python SDK model list](https://github.com/anthropics/anthropic-sdk-python/blob/2cadad6b88c0abbf225e30b9ae880b1cdb776515/src/anthropic/types/model_param.py#L8-L31) with the [models overview](https://platform.claude.com/docs/en/about-claude/models/overview.md), individual model cards and [API release notes](https://platform.claude.com/docs/en/release-notes/overview.md). No account, paid call, subscription debit or invoice was checked.
 
 ## Published rates

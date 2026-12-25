@@ -2,6 +2,8 @@
 
 **Status: immutable `v1.0.2` / `65c8b97d783becab3f1e1210d2ab9ce67992e13b` is source verified and published to GHCR, currently private; anonymous pulls remain pending and npm is blocked.** PR #2 merged at `23375bf121e926f2d2b1330d3c2b8c124a639b40`. Recovery tooling is separate from runtime source; no version bump, tag move or production deployment occurred. [Release notes](../releases/RELEASE_NOTES_v1.0.2.md) · [Complete changelog](../CHANGELOG.md) · [Migration](MIGRATION.md).
 
+> **Scope of the status above:** the private pull and npm denial describe the 1.0.2 readbacks. The next source record is [1.0.5](CHANGELOG_v1.0.5.md#publication-and-state-boundary). For subsequent successful publication and the separate launcher regression, see [1.0.7](CHANGELOG_v1.0.7.md#actual-107-publication-and-known-installer-limitation) and [1.0.8](CHANGELOG_v1.0.8.md#managed-runtime-dependency-retention).
+
 ## Deterministic timestamp coverage, not a production ordering change
 
 The 1.0.1 GHCR workflow failed at `db-scoped-cache:216`. A controlled real-SQLite, cross-process diagnostic at exact source **`745834026a5a9f55dffce40c0ad01bf3106e8237`** reproduced two valid orderings:

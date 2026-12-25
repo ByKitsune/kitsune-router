@@ -1,6 +1,8 @@
 # Technical changes in Kitsune Router 1.1.2
 
-These changes describe the source candidate. Package and container publication have their own verification and distribution steps.
+**Published:** [v1.1.2 on GitHub](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) · [Publication afterword](#publication-afterword-2026-12-25)
+
+> **Original pre-publication note:** These changes describe the source candidate. Package and container publication have their own verification and distribution steps.
 
 ## 9Router follow-up
 
@@ -57,3 +59,9 @@ Jina Reader gains web and news search. OpenRouter gains account quota reporting 
 - The SSE parser allocates a data-line array for multiline events only. Token Saver adapts selected RTK `1.3.0` filter fixes, follows Caveman `5.1.0` and Ponytail `5.4.0` prompt sources, and pins the optional PXPIPE installer to `0.18.4`. [SSE measurements](audit/2026-12-08-upstream-follow-up.md#sse-parsing) · [Token Saver sources](audit/2026-12-12-token-saver-components.md)
 
 [Release notes](../releases/RELEASE_NOTES_v1.1.2.md)
+
+## Publication afterword (2026-12-25)
+
+GitHub published [v1.1.2](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) on December 23, 2026 at 08:00:10 UTC. The npm registry lists [@bykitsune/router 1.1.2](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2). Neither record verifies a container tag, digest or anonymous pull. See [installation and distribution](INSTALLATION.md#availability).
+
+The [post-tag source upgrade](MIGRATION.md#switching-from-112-to-current-source) retains schema 8. Later work on `master`, including [connection pauses](OPERATIONS.md#limit-retries-and-reserve-account-quota) and [accounting for partial token reports](ARCHITECTURE.md#usage-accounting-across-formats), is not part of the published package. Use the source commit, not the manifest version alone, to identify those changes.

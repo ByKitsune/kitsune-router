@@ -1,5 +1,7 @@
 # 9Router and CLIProxyAPI tracker, December 3, 2026
 
+> The [December 22 9Router reconciliation](2026-12-22-9router-ports.md) and [later cross-project review](2026-12-25-upstream-reliability.md) replace this tracker for recent triage, not for historical counts.
+
 This review follows the 13:32 UTC audit and covers GitHub activity through 15:43 UTC. The local comparison starts at Kitsune `9baab866`. Among seven updated 9Router records, two issues and one PR were new. Among eighteen updated CLIProxyAPI records, five issues and two PRs were new. Counts include open and closed records. [Earlier audit](2026-12-03-upstream-followup.md) · [Kitsune baseline](https://github.com/ByKitsune/kitsune-router/commit/9baab866c93110e11aa11f62c5e9588c97b2150b)
 
 ## Source history

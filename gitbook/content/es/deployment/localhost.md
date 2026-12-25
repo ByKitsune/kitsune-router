@@ -1,18 +1,29 @@
 # Despliegue local
 
-**Kitsune Router 1.1.1**. Consulta la etiqueta de la versión, el paquete npm exacto y la imagen etiquetada antes de instalar. [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
+El panel y la API comparten el puerto **20128**. Si solo vas a usarlos en este equipo, limita la escucha a `127.0.0.1`. El lanzador puede escuchar en todas las interfaces si no indicas `--host`.
 
-El panel y la API comparten el puerto **20128**. El launcher de npm requiere Node.js 22.19.0 o posterior. Para ejecutar desde el código fuente, usa Bun.
-
-- Dashboard: `http://localhost:20128/dashboard`
-- API: `http://localhost:20128/v1`
-- Health: `http://localhost:20128/api/health`
-- Estado: `~/.kitsune-router` o `%APPDATA%\kitsune-router`
+Con [Bun 1.4.4 o posterior y el lanzador 1.1.2 instalado](/es/getting-started/installation/), configura una contraseña inicial segura en el entorno privado e inicia el servicio:
 
 ```bash
-DATA_DIR=/absolute/private/path kitsune-router
+kitsune-router --host 127.0.0.1
 ```
 
-`DATA_DIR` explícito manda y no se mueve. Detén con launcher o `Ctrl+C`, sin procesos escritores concurrentes ni comandos kill amplios. Respalda todo el estado detenido: SQLite, secretos, identidad, auth y certificados. No restaures encima de datos activos ni relajes permisos.
+| Dirección local | Qué comprobar |
+| --- | --- |
+| `http://127.0.0.1:20128/dashboard` | Puedes iniciar sesión y ver tus conexiones. |
+| `http://127.0.0.1:20128/api/health` | El servicio y el almacenamiento responden. |
+| `http://127.0.0.1:20128/v1` | Usa esta base en los clientes compatibles con OpenAI. Consulta `/v1/models` con una [clave del gateway](/es/getting-started/quick-start/). |
 
-La migración verifica/copia `~/.zenrouter`/`~/.9router` detenidos, conserva originales y no sobrescribe destinos. [Guía](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md). Conserva sales y raíces confiables. Define contraseña fuerte; usa rutas absolutas en fuentes y consulta [operación](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md) y `.env.example`, no recetas antiguas Node 20/`db.json`.
+`localhost` se refiere al equipo o contenedor donde se ejecuta el cliente. Si el cliente se ejecuta en otro sitio, configura [acceso remoto autenticado](/es/deployment/cloud/). Las solicitudes a un proveedor externo salen del equipo aunque el panel solo escuche en la interfaz local.
+
+## Dónde se guardan los datos
+
+Por defecto, el lanzador usa `~/.kitsune-router` en macOS y Linux o `%APPDATA%\kitsune-router` en Windows. Si no hay destino y existe una instalación antigua detenida en `~/.zenrouter` o `~/.9router`, el traslado automático verifica una copia coherente, conserva los originales y no sobrescribe datos existentes.
+
+Para mantener la instalación en su ubicación actual, define `DATA_DIR` con la ruta absoluta **antes** de arrancar. Esa opción evita el traslado, no la actualización del esquema de `db/data.sqlite`. Si el panel parece vacío después de un cambio, detén el proceso y verifica la ruta y el usuario del servicio antes de crear cuentas nuevas.
+
+## Parada y recuperación
+
+Usa el menú del lanzador o `Ctrl+C` y deja que terminen las escrituras pendientes. Para actualizar o restaurar, detén también los procesos auxiliares y guarda una copia privada de todo el directorio, incluidos la base de datos, los secretos, la identidad, `auth/` y `mitm/`. Conserva las sales y los certificados de confianza. No copies solo el archivo SQLite en uso ni borres sus archivos auxiliares.
+
+[Migración y recuperación](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md) · [Operación](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md) · [Variables de entorno](https://github.com/ByKitsune/kitsune-router/blob/master/.env.example)

@@ -1,5 +1,7 @@
 # Upstream production roadmap, December 2, 2026
 
+> Use [the current operational checks](../OPERATIONS.md#health-and-model-discovery) and [remaining gaps](2026-12-25-upstream-reliability.md#limits-and-remaining-work) to reassess a rollout rather than inferring readiness from this roadmap.
+
 The issue ledger assigns 274 unique upstream reports to eight Kitsune production tracks. It includes 79 reports from 9Router and 195 from CLIProxyAPI. Of those, 191 were opened in November and 21 in December through the latest check. Earlier reports supply additional examples where there is a comparable local route or contract. [Issue ledger](data/2026-12-02-production-roadmap.json) · [Full inventory](2026-12-02-upstream-issue-inventory.md) · [November triage](2026-11-upstream-issue-triage.md) · [Changelog reconciliation](2026-12-02-upstream-reconciliation.md)
 
 ## Source refresh

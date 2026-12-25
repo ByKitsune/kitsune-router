@@ -76,6 +76,8 @@ scan. All 27 production browser cases passed after this packaging correction.
 
 ## Publication and state boundary
 
+> The [1.0.6 change list](CHANGELOG_v1.0.6.md#source-coverage) picks up after this October closing. For the difference between source checks and registry artifacts, see the [failed 1.0.6 publication runs](audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md#original-tagged-publication-attempts).
+
 This source bump does not move earlier tags or claim a new npm/GHCR artifact,
 GitHub Release, `latest` registry tag or production deployment. The existing
 [1.0.2 publication evidence](CHANGELOG_v1.0.2.md) remains historical and immutable;

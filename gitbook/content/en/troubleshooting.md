@@ -1,14 +1,11 @@
 # Troubleshooting
 
-**Kitsune Router 1.1.1**. Check the release tag, the exact npm package and the versioned image before installation. [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
-
-Start with the installed version/source SHA, absolute `DATA_DIR`, sanitized error and exact route. Do not delete state, replace client config or expose secrets to resolve a branding mismatch.
+Note the client, exact route, HTTP status, error code and `x-request-id` when present. Identify the [published 1.1.2 launcher](/en/getting-started/installation/), source commit or container digest you actually started. The version number alone cannot distinguish the release from later JavaScript source.
 
 ## Startup and migration
 
-- Run `npm view @bykitsune/router@1.1.1 dist.integrity` to check the package in your configured registry.
-- Run `docker buildx imagetools inspect ghcr.io/bykitsune/kitsune-router:1.1.1` to check the image digest and platform using your registry access.
-- **Old Node:** use Node.js >=22.19.0. Migration needs supported native Node/Bun SQLite snapshot APIs; no unsafe raw-copy fallback is provided.
+- **Launcher missing or incomplete:** check `bun --version` (minimum 1.4.4), `bun pm -g ls` and `kitsune-router --check-install` for a global installation. Node.js cannot run this gateway. Check [container access](/en/deployment/cloud/) separately.
+- **Source login fails:** verify that the running service loads its private external environment with a strong `JWT_SECRET` of at least 32 characters. Restore the existing secrets, not a fresh generated set. After a password change or database restore, sign in again.
 - **Port in use:** dashboard/API share 20128. Identify the owner and stop it gracefully; avoid broad `pkill` or `kill -9` recipes.
 - **Empty state:** inspect absolute `DATA_DIR` and container `/app/data` mount before adding accounts. Explicit paths disable automatic relocation.
 - **Migration refused:** stop legacy gateway/helpers, inspect source safety/integrity/ownership and destination. Don't remove locks or overwrite either directory blindly. [Migration guide](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md).
@@ -24,8 +21,21 @@ curl http://localhost:20128/v1/models \
 
 Use an issued gateway key, not an upstream refresh token. OpenAI-compatible clients use `/v1`; Claude Code uses the origin and appends `/v1/messages`; Codex uses TOML with provider `kitsunerouter` and Responses wire. The executable is `kitsune-router`. Preserve unrelated tool settings.
 
-Check exact enabled model IDs for 404/410; one account's denial is not global retirement. Respect 429/503 retry/reset data and cancellation. Unsupported parameters/documents need a supporting route or explicit request change, not silent deletion. Health/catalog success does not prove upstream entitlement.
+| Symptom | Next step |
+| --- | --- |
+| Health works, inference fails | Check the gateway key first. For an upstream access denial, verify the account, product, region and permissions. Don't retry a policy refusal or rotate identities. |
+| `unsupported_parameter` or invalid input | Check the rejected field, tool call or attachment and use a supporting route. Correct the request explicitly rather than stripping content or retrying unchanged. |
+| 404 or 410 | Verify the exact model ID, service kind and retirement notice. A denial on one account does not prove global retirement. |
+| 429 or 503 | Check [quota windows and caps](/en/features/quota-tracking/), connection eligibility and [chat attempt limits](/en/features/smart-routing/). Honor `Retry-After` when supplied. A failed quota probe is not a reset; don't launch parallel retries. |
+| Stream ends early or a job times out | A successful HTTP status or initial event is not a completed answer. Check for a terminal error, prior output, usage and provider job status before resubmitting. Never replay accepted or uncertain paid work automatically. |
+| `usage_acceptance_failed` | Check local storage and accounting capacity. Honor `x-should-retry: false`; resending inference cannot repair a failed usage write. |
+
+## Trace one request on post-1.1.2 source
+
+In **Console log**, filter by the exact request ID. Select the ID to open **Usage → Request details** and compare the recorded attempts and combo path. Detail collection is optional and off on fresh installs. It records diagnostic metadata, not a prompt transcript. Missing detail is not evidence that a request was never billed.
+
+For latency diagnosis, `KITSUNE_ROUTER_REQUEST_TIMING=1` adds aggregate preparation and upstream-header timings. Keep `KITSUNE_ROUTER_ROUTE_HEADERS` off unless all clients may see internal route names. `KITSUNE_ROUTER_LOG_OMIT_SENSITIVE_HEADERS=1` omits sensitive and control header names from new request-log files, not existing files or network traffic. See the [environment reference](https://github.com/ByKitsune/kitsune-router/blob/master/.env.example).
 
 ## Costs and reporting
 
-Unknown cost is not free; estimates are not invoices. Debug payloads can contain private prompts/accounts—enable deliberately and redact before sharing. Never attach full data directories, `.env`, keys or certificates to an [issue](https://github.com/ByKitsune/kitsune-router/issues). Include minimal sanitized reproduction steps and current version/SHA. [Operations](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md) · [Integrations](/en/integration/other-tools/).
+Unknown cost is not free; estimates are not invoices. Keep debug captures private. Share only sanitized reproduction steps, version or source SHA and the relevant error in an [issue](https://github.com/ByKitsune/kitsune-router/issues). Never attach prompts, full logs, data directories, `.env`, keys or certificates. [Operations](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md) · [Integrations](/en/integration/other-tools/).

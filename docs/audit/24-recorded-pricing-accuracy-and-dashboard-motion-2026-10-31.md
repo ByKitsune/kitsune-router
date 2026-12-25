@@ -1,5 +1,7 @@
 # Recorded pricing accuracy and dashboard motion — 2026-10-31
 
+> The [current usage workflow](../OPERATIONS.md#per-key-usage-reports) distinguishes incomplete prices from zero. See [UI verification](../UI-DESIGN.md) for the separate dashboard behavior.
+
 Review date uses Asia/Jakarta. Source base:
 `03551d6c165749294f46fbb083cba01c151870a7`.
 

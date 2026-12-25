@@ -1,23 +1,21 @@
 # Welcome to Kitsune Router
 
-**Kitsune Router 1.1.1**. Check the release tag, the exact npm package and the versioned image before installation. [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
+**Your models. Your routes.** Connect your coding tools and SDKs to one local gateway. Choose the upstream accounts, models and fallback order in the dashboard. [ByKitsune](https://bykitsune.com) maintains and sponsors Kitsune Router, but you don't need a ByKitsune account or a hosted API purchase. Requests still go to the upstreams you configure; local-first does not mean offline inference.
 
-**Your models. Your routes.** A provider-neutral, local-first AI gateway maintained and sponsored by [ByKitsune](https://bykitsune.com). Choose your own upstream accounts, models and fallback order. No ByKitsune account or hosted API purchase is required. Requests still go to the upstreams you configure; local-first does not mean offline inference.
+[Start with the published launcher](/en/getting-started/quick-start/) or [upgrade an existing installation](/en/getting-started/installation/). Both the launcher and source server require **Bun 1.4.4 or newer**.
 
 ## Official ByKitsune provider
 
-ByKitsune is highlighted as the primary official provider. In **Providers**, select **Connect ByKitsune**, add a key from [the ByKitsune key dashboard](https://bykitsune.com/dashboard?tab=keys), then select **Fetch Models**. The API base URL is `https://api.bykitsune.com/v1` with Bearer authentication; use the discovered `bykitsune/<model-id>` routes. Accounts and routing order remain your choice.
-
-This integration describes the current source checkout.
+The current source highlights ByKitsune as the primary official provider. That highlight doesn't connect an account or change routing priority. To use it, select **Providers → Connect ByKitsune**, add a key from [the ByKitsune key dashboard](https://bykitsune.com/dashboard?tab=keys), then select **Fetch Models**. The upstream uses `https://api.bykitsune.com/v1` with Bearer authentication. Give your tools the **gateway** URL and key, and choose a listed `bykitsune/<model-id>` route.
 
 ## Release status
 
-[Changes in 1.1.1](/en/changelog/)
+[GitHub Release v1.1.2](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) and [@bykitsune/router@1.1.2](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2) are published. [The changelog](/en/changelog/) separates that release from later changes on the JavaScript `master` branch. Those changes aren't a new package or deployment. Check the [container tag and digest](/en/deployment/cloud/) separately.
 
 | Surface | Identity |
 | --- | --- |
 | Repository | [ByKitsune/kitsune-router](https://github.com/ByKitsune/kitsune-router) |
-| npm | `@bykitsune/router` |
+| npm registry package, installed with Bun | `@bykitsune/router` |
 | Command | `kitsune-router` |
 | Client provider key | `kitsunerouter` |
 | Canonical image | `ghcr.io/bykitsune/kitsune-router` |
@@ -25,7 +23,7 @@ This integration describes the current source checkout.
 ## What the gateway does
 
 - Compatible Chat, Responses, Messages, Gemini and Ollama surfaces with route-specific translation limits.
-- Configurable model combos and account fallback, with cancellation, quota/reset and error handling.
+- [Model combos](/en/features/combos/) choose routes. [Account selection](/en/features/smart-routing/) chooses an eligible connection for each route.
 - Local SQLite configuration and usage, plus private secrets/auth/certificate state.
 - Optional token-saving controls. Savings depend on workload, not a promised percentage.
 - Usage and known/unknown cost visibility. Estimates are not invoices, and unknown is not free.

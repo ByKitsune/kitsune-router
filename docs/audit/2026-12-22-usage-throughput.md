@@ -1,5 +1,7 @@
 # Native Bun usage recording, December 22, 2026
 
+> For the later [reporting contract](2026-12-25-upstream-reliability.md#usage-and-prices), distinguish accepted events from projected rows, measured counts from estimates, and a missing dimension from a measured zero.
+
 The largest gain in this local test was in updating the usage history and daily summaries for many distinct account IDs. At 1,024 accounts, the two runs completed **3,736 and 3,904 usage events/s** compared with **1,749 and 1,812** before the change. This measures database work. It excludes provider generation, HTTP latency, request detail storage and dashboard rendering.
 
 ## What changed

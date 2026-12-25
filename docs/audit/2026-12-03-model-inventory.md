@@ -1,5 +1,7 @@
 # December 3 provider and model inventory
 
+> For later service-specific model and pricing counts, use [the December 22 report](2026-12-22-model-pricing.md); the linked CSV below still refers to this date only.
+
 The inventory records Kitsune's built-in model IDs by provider and service kind.
 Account-issued catalogs, local Ollama installations, operator-defined aliases and
 custom endpoints can supply additional IDs at runtime. A registered ID identifies

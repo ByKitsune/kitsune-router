@@ -16,6 +16,22 @@ Pada laporan 9Router #2742, beberapa model Gemini gagal sementara dua model Clau
 
 Google melaporkan bahwa permintaan gagal memenuhi syarat lokasi untuk layanan tersebut. Respons 400 ini tidak menyebut sinyal yang memicu keputusan. Pada laporan dari Azure Malaysia, CLI resmi berhasil pada akun yang sama. Catat layanan, model, akun dan jaringan saat membandingkan hasil. [Laporan dan langkah diagnosis](https://github.com/decolua/9router/issues/2742)
 
+## Bedakan lokasi, kuota, dan pembatasan akun
+
+**Google dapat menangguhkan atau memblokir akun secara permanen jika OAuth Antigravity atau Gemini CLI digunakan melalui aplikasi pihak ketiga.** Persetujuan operator saat server dijalankan berlaku untuk semua koneksi pada profil yang dipilih, termasuk yang sudah tersimpan. Persetujuan ini bukan izin dari Google. Lihat [risiko dan cakupan](audit/2026-12-22-js-router.md#google-oauth-risk).
+
+Pada kode `master` setelah rilis 1.1.2, lihat status di **Providers** dan cocokkan `x-request-id` dengan **Usage → Details** jika pencatatan aktif.
+
+| Sinyal | Tindakan |
+| --- | --- |
+| `400 FAILED_PRECONDITION` dengan pesan lokasi di atas | Periksa kelayakan layanan. Pesan ini bukan bukti bahwa akun diblokir. |
+| `403` tanpa alasan kebijakan yang terverifikasi | Periksa akses model, proyek dan asal respons. Penolakan model dapat memicu jeda sementara, bukan penonaktifan seluruh akun. |
+| `VALIDATION_REQUIRED` dari layanan Google yang tepercaya | Selesaikan verifikasi di layanan resmi. Jangan membagikan URL verifikasi atau token. |
+| `TOS_VIOLATION`, penangguhan, atau kebijakan keamanan yang terverifikasi | Router menghentikan penggunaan koneksi terkait. Hubungi Google atau admin organisasi. Jangan mencoba lagi lewat akun atau proxy lain. |
+| `429` atau jendela kuota habis | Tunggu hingga waktu reset yang dikonfirmasi penyedia. Respons yang tidak lengkap tidak membuktikan kuota tersedia. |
+
+Status HTTP 200 di awal stream belum berarti permintaan berhasil. Jika penolakan muncul setelah sebagian keluaran diterima, periksa pemakaian yang sudah tercatat sebelum mengirim ulang. [Panduan operator](OPERATIONS.md#provider-access-decisions)
+
 ## Cara isolasi (lakukan ini dulu sebelum menyimpulkan)
 
 1. Jalankan Antigravity CLI/IDE resmi dari mesin yang sama dengan akun, model dan jaringan yang sama.
@@ -32,17 +48,13 @@ Google melaporkan bahwa permintaan gagal memenuhi syarat lokasi untuk layanan te
 
 ## Yang Kitsune Router lakukan untuk error ini
 
-- **Akun tidak di-lock.** Error 400 tanpa rule khusus diklasifikasikan fail-fast:
-  `shouldFallback: false, cooldownMs: 0` (`open-sse/services/accountFallback.js`).
-  Pool akun tidak dibakar untuk error se-level IP.
+- **Pesan lokasi ini tidak mengunci akun.** Router mengembalikan kesalahan 400 tanpa mencoba akun lain atau menetapkan masa tunggu.
 - **`project` harus berasal dari provisioning akun.** Executor memerlukan binding
   project asli sebelum dispatch; kegagalan `loadCodeAssist` tidak diganti dengan
   id buatan. Fallback project yang pernah ada sudah dihapus dalam
   [audit request-safety November 4](audit/30-provider-request-safety-and-catalog-refresh-2026-11-04.md).
   Binding asli di-resolve dan disimpan oleh `src/sse/handlers/chat.js`.
-- **Hint actionable** ditempel di pesan error (`withLocationGateHint` di
-  `open-sse/utils/error.js`) supaya klien (Hermes/dll) menampilkan langkah perbaikan,
-  bukan sekadar "malformed".
+- **Pesan untuk klien** menyertakan petunjuk pemeriksaan lokasi jika pesan asli dari penyedia cocok. Kesalahan jaringan atau autentikasi tidak diubah menjadi kesalahan lokasi.
 
 ## Yang TIDAK bisa diperbaiki dari sisi Kitsune Router
 

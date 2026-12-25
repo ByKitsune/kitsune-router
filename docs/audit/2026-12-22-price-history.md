@@ -1,5 +1,7 @@
 # Updating usage estimates after a tariff refresh
 
+> Before confirming an update, review [how partial and unknown usage is counted](2026-12-25-upstream-reliability.md#usage-and-prices). A price alone cannot recover an unreported input/output split.
+
 Reviewed on 22 December 2026 for the JavaScript and Bun router.
 
 In the Usage dashboard, choose a period and expand **Update usage estimates**. For older unpriced Codex requests, choose **Fill missing prices only**, check **Include Codex and Claude Code API equivalents in this update**, then select **Preview changes**. Review the totals before selecting **Update … estimates**.

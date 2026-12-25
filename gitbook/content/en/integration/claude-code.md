@@ -16,8 +16,14 @@ claude --model my-route
 
 ## Dashboard preset and limits
 
-Review the Claude Code preset's edits in `~/.claude/settings.json`. The preset writes environment values under `env`, not invented top-level `baseUrl`/`defaultModel` fields. Back up and preserve unrelated settings. Claude Desktop is a separate application; this is not a universal desktop configuration recipe.
+The preset merges values under `env` in `~/.claude/settings.json`. Back up that file first. For a separate profile, give both Claude Code and the gateway process the same absolute `CLAUDE_CONFIG_DIR`. Use a separate profile if existing API keys or custom headers belong to another destination. Claude Desktop uses different settings.
+
+If `my-route` is missing from `/model`, try `claude --model my-route`. Even with `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`, Claude Code filters discovered IDs for `claude` or `anthropic`. Keep a reverse-proxy path prefix such as `/team` in `ANTHROPIC_BASE_URL`, but omit `/v1/messages`.
 
 Use `http://localhost:20128/api/health` to inspect gateway health and authenticated `/v1/models` for routes. A model listing does not establish tools/media/document support or account entitlement. For remote access, use your operator-managed HTTPS origin, without `/v1`; there is no default hosted Kitsune service.
 
-See [integration reference](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md) and [migration](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md). Review current client documentation if your installed version differs.
+## Troubleshoot a tool turn
+
+A Messages `tool_use` block is a request for the client to run a tool. Return the real result using the matching `tool_use_id`; never invent a result to repair an interrupted stream. If a route rejects a PDF or thinking budget, check the reported parameter and choose a capable route or adjust the request explicitly. Increasing an output cap can increase cost.
+
+For an OAuth-backed Claude Code upstream, check [account caps and resets](/en/features/quota-tracking/) before retrying. This is separate from using Claude Code as a client. [Integration reference](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md) · [Migration](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)

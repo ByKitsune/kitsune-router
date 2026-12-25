@@ -1,5 +1,7 @@
 # Gateway model discovery and retirements
 
+> Compare with [the later discovery review](2026-12-12-registered-model-discovery.md) and [retirement enforcement](2026-12-12-model-retirement-enforcement.md) before treating a missing model as discontinued.
+
 The December 6 captures establish 1,236 chat registrations by matching each publisher's model ID and service type with its exact models.dev product. Kitsune already held 82 of those registrations. Another 1,154 now work in the offline catalog. The provider checks establish API product membership. Access by a particular account or deployment still depends on its credentials, region and plan. [Source URLs, retrieval times and SHA-256 digests](data/2026-12-06-gateway-catalog-sources.json)
 
 | Product | Matched chat records | Added to Kitsune | With a publisher retirement date |

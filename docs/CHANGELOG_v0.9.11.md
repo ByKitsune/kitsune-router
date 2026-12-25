@@ -1,6 +1,7 @@
 # ZenRouter 0.9.11 technical changelog
 
 > **Kitsune Router archive:** this dated ZenRouter record keeps its original names, artifacts and evidence; it is not current installation or verification guidance. See [current docs](INSTALLATION.md) and [migration](MIGRATION.md).
+> [0.9.12](CHANGELOG_v0.9.12.md#media-reasoning-and-state-preservation) extended the tool-image work. For the current order of replies and attachments, see [multimodal translation](ARCHITECTURE.md#multimodal-translation-and-capability-routing): keep each result with its call rather than moving images ahead of unfinished parallel replies.
 
 Release date: **2026-10-17** · Previous release: **0.9.10**.
 

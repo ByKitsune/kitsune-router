@@ -1,6 +1,7 @@
 # 🌿 ZenRouter v0.8.7 Release Notes
 
 > **Kitsune Router archive:** original ZenRouter release record; old names/artifacts and dated verification are preserved, not republished as Kitsune 0.x. Use [current docs](../docs/INSTALLATION.md) and [migration](../docs/MIGRATION.md).
+> Earlier: [0.8.6 — Claude thinking translation](RELEASE_NOTES_v0.8.6.md). Next: [0.8.8 — dashboard login on fresh installs](RELEASE_NOTES_v0.8.8.md). The latter addresses local sign-in, not Claude provider authentication.
 
 ZenRouter `v0.8.7` is a focused Claude-provider reliability release. It fixes a header flag that broke **every** `claude` request, restores the stream terminator that OpenAI-compatible clients need, and closes a translator gap that failed Zed tool round-trips.
 

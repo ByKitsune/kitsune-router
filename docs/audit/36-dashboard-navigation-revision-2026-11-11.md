@@ -1,5 +1,7 @@
 # Dashboard navigation revision — 2026-11-11
 
+> The [current navigation guide](../UI-DESIGN.md) and [request tracing workflow](../OPERATIONS.md#trace-a-failed-request) describe how to move between Console and Usage without losing the selected ID.
+
 Base: `c658e436` (the full dashboard experience redesign), source version 1.0.8.
 Branch: `feat/dashboard-experience-redesign`.
 

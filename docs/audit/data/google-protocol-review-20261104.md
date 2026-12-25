@@ -1,5 +1,7 @@
 # Google protocol and account safety review
 
+> For later protected Google account handling, consult [the authorization review](../2026-12-25-upstream-reliability.md#google-authorization). Account decisions require trusted provider evidence, not replayed tool data.
+
 This review covers Antigravity, Gemini CLI, Gemini API and the shared Google/Vertex thought-signature paths. Tests use synthetic opaque values and local mock transports; no live provider accounts were exercised. No Google client version, OAuth client registration, or fingerprint was changed.
 
 ## Version-matched official sources

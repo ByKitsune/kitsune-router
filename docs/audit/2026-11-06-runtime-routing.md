@@ -1,5 +1,7 @@
 # Runtime routing audit — 2026-11-06
 
+> The current picker also tracks in-flight ownership through stream completion. See [balancing concurrent requests](../LOAD-BALANCING.md) for the scope of worker-local state.
+
 The running gateway remains the existing 1.0.8 release, with the same DATA_DIR and credentials.
 
 The custom BB node had prefix `bb`, which is reserved by the built-in Blackbox provider. Requests with this prefix were resolved to Blackbox and returned 503 because no Blackbox credentials were configured. The catalog nevertheless listed BB models using the conflicting prefix.

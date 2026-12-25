@@ -10,23 +10,32 @@ Kitsune Router records request usage locally and displays available upstream quo
 - Delivered processing tier can differ from requested tier. Subscription credits and multipliers are not public API-dollar invoices. See [processing speed](https://github.com/ByKitsune/kitsune-router/blob/master/docs/PROCESSING-SPEED.md).
 - Retries can incur usage; client cancellation does not prove the upstream stopped billing. Do not infer a hard monetary budget from a token cap.
 
+## Reserve part of an account's allowance
+
+In **Providers → Codex or Claude Code → Edit Connection → Account usage limits**, enter the percentage **used** at which to stop new selections. For example, `50` reserves roughly half the reported allowance. Set five-hour and weekly caps independently; leave a field blank for no cap on that window.
+
+The gateway skips a capped account if either limit is reached or it cannot verify a configured window. If no other account is eligible, confirmed exhaustion can return 429; an unavailable reading can return 503. Respect known resets. A throttled quota check is not proof that the account itself ran out. Delayed reporting and requests already in flight can cross a threshold.
+
+- **Quota tracker → Hide connection** hides a row in this browser only. To stop routing temporarily on post-1.1.2 source, use [Pause routing until](/en/features/smart-routing/).
+- **Codex reset credits:** redemption is irreversible. Confirmation targets the eligible credit expiring first, without substituting another on failure. If the outcome is uncertain, check the provider's balance and credit list before trying again.
+
 ## Dashboard refresh and retry
 
-In the 2026-10-29 source follow-up, a committed usage update schedules a debounced refresh of both statistics and the chart for the selected period. The dashboard also refreshes when its stream opens or reconnects. Active and recent requests, pending state and provider errors continue to update through the live stream independently of the period totals.
+For a client breakdown, open **Endpoint & key → API Keys → Show usage** or **Usage → Usage by API Key**. Filter by the configured key ID, not its secret or masked label. Schema 8 keeps usage with that ID across key rotation. **Today** follows the server's local calendar; **24h** is a rolling window.
 
-When a newer client connects to an older server, its first all-time stream snapshot and subsequent changes to committed totals or breakdowns trigger a selected-period refresh; pending-only messages do not. The all-time snapshot itself never replaces the selected-period totals. An already open tab still running the previous client must be reloaded after an upgrade to receive these changes.
+Committed usage refreshes the selected period's statistics and chart. Pending and recent requests update separately, so activity can appear before the totals change. After an upgrade, reload any old tab. Switch periods or reload to advance a time window when there has been no new activity.
 
-Passage of time alone does not trigger a refresh when a period rolls forward. Switch periods or reload the page to recalculate it. A legacy stream also cannot reveal a change that leaves every compared aggregate and breakdown unchanged.
+If a refresh fails, check the period shown on the last successful data. Use the retry control or sign in again if the session expired. A dashboard refresh does not require repeating an inference request.
 
-If a statistics or chart refresh fails, the dashboard keeps the last successful data and labels it with the period it actually covers, which may differ from the current selection. Use the displayed retry control; if prompted about an expired session, sign in again. The original cause of the user's browser issue is not confirmed by these source changes or synthetic tests.
+## Pricing coverage and history
 
-## Pricing coverage in the source follow-up
+Prices are specific to a provider product and service. Some Kiro, CodeBuddy and subscription routes may show unknown costs rather than borrow a different product's price. A total token count without a usable input/output split can also leave the price unknown.
 
-Removing unscoped vendor-family fallbacks prevents prices from being borrowed across different provider products, but reduces future estimate coverage. Some routes that previously showed numeric prices, including Kiro, CodeBuddy and gateway subscription routes, may now show unknown costs. Existing recorded costs are not repriced.
+The [models.dev review](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-12-modelsdev-refresh.md) matches literal model IDs and compatible pay-as-you-go text rates. The scheduler attempts a full refresh every six hours. Observations cover the next 24 hours from their recorded time; failed fetches and HTTP 304 do not extend that window. `MODEL_CATALOG_SYNC=off` stops outbound refresh, not reads of stored observations.
 
-Exact models.dev references use the provider/product and literal model ID. Only compatible public pay-as-you-go text-token rows can supply catalog estimates; subscription, modality, conditional and quote-only references are not automatically token rates. The scheduler attempts a validated full refresh every six hours. Each observation applies from its actual observation time until strictly before 24 hours later, selected by the recorded request timestamp. Failed fetches and HTTP 304 do not renew the observation; `MODEL_CATALOG_SYNC=off` disables outbound refresh but leaves stored observations readable. Saved overrides and recorded history remain separate, missing components stay unknown, and references are not invoices. See the [current all-registry audit](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-12-modelsdev-refresh.md).
+A catalog refresh or upgrade does not replace recorded estimates with today's rates. To [update history](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-22-price-history.md), select a period in **Usage → Overview**, then expand **Update usage estimates**. Choose missing prices only or include existing estimates. Select **Preview changes**, review eligible and skipped requests, then apply only if intended. Provider charges and manual prices are protected. If interrupted, preview again; earlier batches can already have committed.
 
-OpenCode's provider-reported `usage.cost` and Go allowance fields are not yet retained by the usage ledger. Consult the provider's dashboard for those amounts; an allowance reference is not a cash charge, and even a provider-reported amount can differ from the final charge.
+Codex and Claude Code API equivalents are optional, with separate choices for this update and future requests. They are not subscription bills. Purchased Codex credits and [OpenCode Go allowance rates](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-22-opencode-models.md) are not USD charges. Compare provider-reported amounts with the provider's billing dashboard.
 
 ## Storage and backup
 

@@ -1,5 +1,7 @@
 # December 2 model catalog refresh
 
+> For subsequent observations, see [the December 16 catalog reconciliation](2026-12-16-modelsdev-refresh.md) and the [December 22 model inventory](2026-12-22-model-pricing.md).
+
 Kitsune retrieved the live models.dev catalog at 21:16 WIB on December 2,
 2026. The response contained 326 product records and 9,798 model rows. The
 capture manifest records the UTC instant, byte digest, and retrieval method.

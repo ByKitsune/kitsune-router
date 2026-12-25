@@ -1,6 +1,7 @@
 # ZenRouter 0.9.9 technical changelog
 
 > **Kitsune Router archive:** this dated ZenRouter record keeps its original names, artifacts and evidence; it is not current installation or verification guidance. See [current docs](INSTALLATION.md) and [migration](MIGRATION.md).
+> For later Codex handling, see [1.0.6's account-specific model decisions](CHANGELOG_v1.0.6.md#scoped-codex-model-plan-routing). A model refusal on one plan is not evidence of a provider-wide retirement. For current tool behavior, see [Chat, Responses, Messages and Gemini field mappings](ARCHITECTURE.md#request-field-contracts).
 
 Release date: **2026-10-15** · Previous **published** release: **0.9.7**.
 

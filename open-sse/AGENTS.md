@@ -43,12 +43,18 @@ The app first resolves aliases/combos and selects an account in `src/sse/`. `han
 - Explicit numeric thinking budgets are caller intent, not soft defaults. Generated/injected budgets carry private request-local provenance so they may fit the unchanged output cap; preserve that context across native copies and retries without serializing it.
 - Reuse the explicit tool-media predicate for Gemini Struct result arrays in admission, conversion and modality stripping. Ordinary application records must not be rejected as documents or replaced with omitted-file prose.
 
+## Dispatch and accounting checks
+
+- Preserve the original cancellation signal, final account check, route policy and attempt deadline on every new send. Use the common replay guards in `config/accountTransport.js` and `utils/retryResponse.js`. A 200 with an error frame is not a successful stream. An ambiguous POST is not a free retry.
+- Treat `services/providerAccess.js` and the provider-specific policy modules as the authority for structured refusals. Only trusted metadata may reach a credential-bound status write. Never inspect a prompt, tool result or echoed example for a restriction or authorization. Do not rotate identities around a denial.
+- Keep native cumulative usage together until the complete report is known. Prefer measured counters over estimates and preserve genuine zero, total-only and unknown amounts. A terminal tool event or cancellation must not duplicate or erase an incurred attempt. [Focused checks](../tests/README.md#regression-coverage)
+
 ## How to add
 
 - **Provider**: copy `providers/REGISTRY_TEMPLATE.js` → `providers/registry/{id}.js`, declare its models in that entry, and add its import and array entry to `providers/registry/index.js`. Preserve intentionally hidden entries. Generic providers need no executor (DefaultExecutor handles OpenAI-compatible APIs).
 - **Model**: add a static model to the provider's registry `models` list and update provider-scoped reviewed metadata, capabilities and pricing as appropriate. `providers/index.js` builds `PROVIDER_MODELS` from the registry plus special TTS tables; `config/providerModels.js` re-exports it. Add behavioral coverage, including `tests/unit/capabilities.test.js` where applicable.
-- **Identity metadata**: after changing provider identities, aliases or declared upstream model IDs, run `node scripts/generate-provider-identity.mjs` from the repository root and verify with `--check`. It generates `providers/identity.js` from the registered providers; it does not generate the registry index. Run the relevant provider/alias baselines after registry changes.
-- **Executor** (only for non-standard upstream): subclass `BaseExecutor` (override `getBaseUrls`/`buildHeaders`/`buildUrl`/`execute`), register in `executors/index.js` map. `getExecutor` falls back to `DefaultExecutor` when absent.
+- **Identity metadata**: after changing provider identities, aliases or declared upstream model IDs, run `bun scripts/generate-provider-identity.mjs` from the repository root and verify with `--check`. It generates `providers/identity.js` from the registered providers; it does not generate the registry index. Run the relevant provider/alias baselines after registry changes.
+- **Executor** (only for non-standard upstream): subclass `BaseExecutor` (override `getBaseUrls`/`buildHeaders`/`buildUrl`/`execute`), register in `executors/index.js` map. A registered compatible endpoint can use `DefaultExecutor`. Unregistered names and missing custom URLs cannot borrow another publisher’s URL or credentials.
 - **Translator**: add `request|response/<from>-to-<to>.js` calling `register(...)`, then import it in `translator/index.js`. Reuse `schema/` + `concerns/` — don't re-implement parsing.
 
 ## Pitfalls

@@ -1,6 +1,8 @@
 # 🌿 ZenRouter v0.5.63 — Hardened Security, Unified Translator Parity, Antigravity Strike-Fallback & Resilience Pool
 
 > **Kitsune Router archive:** original ZenRouter release record; old names/artifacts and dated verification are preserved, not republished as Kitsune 0.x. Use [current docs](../docs/INSTALLATION.md) and [migration](../docs/MIGRATION.md).
+> [0.5.62 — session continuity](RELEASE_NOTES_v0.5.62.md) · [0.6.0 — web fetch and dependency fixes](RELEASE_NOTES_v0.6.0.md)
+> The quota fallback below is not a response to an access restriction. Third-party Antigravity OAuth [can lead to account suspension](../docs/audit/2026-12-22-js-router.md#google-oauth-risk).
 
 ZenRouter **v0.5.63** pools critical upstream fixes and major stability enhancements: hardened SSRF & redirect protection, robust Antigravity strike-based quota fallback, Claude foreign tool ID dropping, Gemini 3.8 Flash catalog addition, Gemini thought signatures preservation, and automated Groq usage tracking.
 

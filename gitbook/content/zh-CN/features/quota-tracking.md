@@ -4,11 +4,22 @@ Kitsune Router 在本地记录用量，并显示受支持上游提供的配额/�
 
 ## 正确理解数据
 
-- 按路由使用真实输入、输出及缓存计数；缺失值不虚构为零。
+- 若上游只报告了 72 个 token 的总量，不能推断输入为 72、输出为 0。当前 `master` 在明细中以 **Partial usage** 标明缺失的分类；本地估算也与上游实测分开。
 - 配额可能按账户、模型、服务或窗口划分。探测失败不等于重新获得额度或账户无效。
 - **未知价格不等于免费。** 已知小计加未定价请求数不是完整总额。
 - 实际速度档位可能不同于请求档位；订阅积分不是 API 美元账单。见 [速度](https://github.com/ByKitsune/kitsune-router/blob/master/docs/PROCESSING-SPEED.md)。
 - 重试可能计费；客户端取消不证明上游已停止计费。token 上限不是完整金额预算。
+
+## 按网关密钥核对
+
+在 1.1.2 的 **Endpoint → API Keys → Show usage** 查看今天、近 30 天和全部保留历史。按密钥筛选时使用 **Key ID**，不要粘贴密钥原文。`today` 按服务器本地日历日统计，`24h` 是滚动窗口，两者不必相等。
+
+[SQLite schema 8](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md#schema-8-client-keys-in-usage-records) 按稳定标识归集用量。同一 ID 下轮换密钥可保留统计；掩码相同的两个密钥不一定属于同一组。配置和旧备份仍可能有完整凭据。
+
+## 配额操作的影响
+
+- **Quota Tracker → Hide connection** 只在当前浏览器隐藏该行，不停止路由。用 **Hidden connections** 恢复显示。要为未来请求保留额度，请改用[账户用量阈值或定时暂停](/zh-CN/features/smart-routing/)。
+- 使用 Codex 重置额度的操作不可逆。确认时会选择最早到期的可用额度，失败后不会自动改用另一份。若结果不明，先查账户用量和剩余额度，不要连续确认。
 
 ## 仪表盘刷新
 
@@ -18,7 +29,13 @@ Kitsune Router 在本地记录用量，并显示受支持上游提供的配额/�
 
 ## 价格覆盖范围
 
-models.dev 参考值保留精确的提供商产品和模型 ID。只有兼容的公开按量付费文本 token 费率可用于目录估算；订阅、媒体单位、条件费率或询价产品不会自动成为 token 价格。调度器每六小时尝试获取并验证完整目录。每次观测仅从实际观测时刻起适用，有效时间不足24小时，并按请求的记录时间选择。获取失败或 HTTP 304 不会延长有效期；`MODEL_CATALOG_SYNC=off` 关闭网络刷新，但保留已保存观测的读取。历史费用不会重新定价，缺失的费用组件仍为未知，参考值不是账单。参见[当前完整注册表审查](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-12-modelsdev-refresh.md)。
+models.dev 参考值按提供商产品和模型 ID 匹配。目录估算只采用兼容的公开按量付费文本 token 费率，不把订阅、媒体单位或询价产品当成文本价格。调度器每六小时尝试获取并验证完整目录。观测从实际取得时刻起有 24 小时的适用窗口，按请求记录时间选用。获取失败或 HTTP 304 不会延长有效期；`MODEL_CATALOG_SYNC=off` 关闭网络刷新，但仍能读取已有观测。[12 月 12 日目录审查](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-12-modelsdev-refresh.md)
+
+**查看现价对比不会改写历史。** 如需用现价更新估算：
+
+1. 在 **Usage** 选择时段，展开 **Update usage estimates**。只补缺失费用时选 **Fill missing prices only**；选择同时刷新已有估算可能使历史合计升高或降低。
+2. 如需按公开 API 费率估算 Codex 或 Claude Code 用量，单独勾选本次更新选项。为未来请求记录 API 等值费用是另一个开关，默认关闭。购买的 Codex 积分不计入美元小计。
+3. 选择 **Preview changes**，核对受影响的请求数、金额及跳过原因，再决定是否 **Apply changes**。手动定价和提供商报告的实际收费受保护。操作中断后可能已有部分批次提交，请重新预览。[更新规则](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-22-price-history.md)
 
 用量账本目前不保存 OpenCode 返回的 `usage.cost` 和 Go 额度字段。请在提供商的仪表盘查看这些数值；额度不等于现金收费。
 

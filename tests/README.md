@@ -14,12 +14,12 @@ audit run passed **12,346 cases with 99 skips and zero failures** across 950
 files; the linked receipt keeps focused selections and artifact checks separate:
 
 ```bash
-npm test -- tests/unit/deep-db-*.test.js
-npm test -- tests/unit/deep-logging-*.test.js
-npm test -- tests/translator/deep-audit-*.test.js
-npm test -- tests/unit/deep-codex-image*.test.js tests/unit/deep-image-*.test.js
-npm test -- tests/unit/deep-chat-routing-failure.test.js tests/unit/deep-provider-selection-scope.test.js
-npm test -- tests/unit/deep-executor-*.test.js tests/unit/deep-provider-services-*.test.js
+bun run test tests/unit/deep-db-*.test.js
+bun run test tests/unit/deep-logging-*.test.js
+bun run test tests/translator/deep-audit-*.test.js
+bun run test tests/unit/deep-codex-image*.test.js tests/unit/deep-image-*.test.js
+bun run test tests/unit/deep-chat-routing-failure.test.js tests/unit/deep-provider-selection-scope.test.js
+bun run test tests/unit/deep-executor-*.test.js tests/unit/deep-provider-services-*.test.js
 ```
 
 Use the isolated environment/state guidance below. Before/after source replay
@@ -38,7 +38,7 @@ exercise bounded admission, retries and recovery as deterministic regressions.
 
 ## Local translator latency benchmark
 
-`node scripts/benchmark-translator.mjs --output /tmp/translator-after.json` measures
+`bun --no-env-file scripts/benchmark-translator.mjs --output /tmp/translator-after.json` measures
 six request/response format pairs with normal chat and a 400-call parallel tool
 history containing typed image input. It runs the real request translator and
 SSE pipeline, forbids network requests, and replaces only usage-persistence effects.
@@ -49,8 +49,10 @@ semantic response event. It measures local CPU work, not provider/network TTFT.
 To compare the tool-history algorithms with an earlier commit without changing
 the checkout, run the same command with `--baseline-ref <commit>` and a different
 output path. This replaces only `translator/concerns/toolCall.js` and
-`translator/formats/claude.js` through process-local ESM load hooks; all other
-modules remain current. A baseline must have compatible module contracts. Repeat
+`translator/formats/claude.js` through a process-local Bun loader. The default
+`--baseline-scope history` leaves the rest of the engine current. Select
+`--baseline-scope engine` for the earlier engine’s JavaScript and JSON instead.
+A baseline must have compatible module contracts. Repeat
 in alternating order on an otherwise idle machine, compare matching fixture and
 wire-output hashes, and retain both JSON reports. `--iterations` (default 60) and
 `--parallel-tools` (default 400) control the workload. These measurements are
@@ -58,12 +60,11 @@ opt-in diagnostics; deterministic work-bound regressions belong in the test suit
 
 ## Install and run
 
-Use Bun to install the locked application and test packages. The test script invokes
-Vitest under Node.js. The [CI workflow](../.github/workflows/ci.yml) runs on Ubuntu
-24.04 with Bun 1.4.5 and Node 24.24.0. Use Node 24 LTS for the full test suite.
-The locked Vitest supports Node 22.12–22.x, 24.x and 26+, while the application
-still requires at least Node 22.19.0. The Vitest configuration sets UTC for
-timestamp fixtures. Tests for local-time behavior set their target zone explicitly.
+Use Bun >=1.4.4 for the gateway, native SQLite and the Vitest runner. The
+[CI workflow](../.github/workflows/ci.yml) pins Bun 1.4.5 on Ubuntu 24.04.
+Node 24.24.0 is a separate development dependency for the ESLint subprocess
+and the explicitly listed Node-only compatibility and TLS fixtures. It is not
+a gateway fallback. Vitest uses UTC unless a local-time fixture selects another zone.
 
 ```bash
 bun install --frozen-lockfile
@@ -83,7 +84,7 @@ Root, `tests/`, `cli/` and `gitbook/` have independent lockfiles. The small
 `package.json` files inside source directories declare module type rather than
 separate installable applications. After a dependency refresh, install the
 packages needed by the selected workflow and run
-`node scripts/check-installed-dependencies.mjs . tests cli gitbook` only when all
+`bun scripts/check-installed-dependencies.mjs . tests cli gitbook` only when all
 four are installed. Direct imports must be declared in their owning manifest;
 an incidental parent/transitive package is not a dependency contract.
 
@@ -106,6 +107,16 @@ For local runtime checks, use a fresh absolute `DATA_DIR`, a separate `HOME`, sy
 Live-provider tests self-skip without their opt-in conditions or credentials. A skipped live test does not verify serving availability, image understanding, account entitlement or an upstream invoice. The private cloud embeddings suite remains `unit/embeddings.cloud.test.js.skip` until that checkout exists.
 
 ## Regression coverage
+
+For the [December 25 review](../docs/audit/2026-12-25-upstream-reliability.md), the [issue ledger](../docs/audit/data/2026-12-25-upstream.json) names the implementing files and focused tests. These offline selections exercise the common access boundary, paid dispatch, credential refresh and accounting:
+
+```bash
+bun --no-env-file run test tests/unit/provider-access-protocol.test.js tests/unit/account-admission-outcomes.test.js tests/unit/credential-routing-fences.test.js
+bun --no-env-file run test tests/unit/google-project-lifecycle.test.js tests/unit/codex-entitlement-lifecycle-public.test.js tests/unit/claude-account-policy.test.js
+bun --no-env-file run test tests/unit/usage-accounting-provenance.test.js tests/unit/usage-identity-accuracy.test.js tests/unit/http-error-accounting.test.js
+```
+
+A registry-wide parser check proves a shared classification rule, not a live call to each service. For a replay change, count actual POSTs against a loopback origin, then verify the account state, the terminal error and the durable usage event. For a partial token response, compare client output, stored counters, key reports and charts after restart.
 
 These suites exercise consumer-visible boundaries rather than source text or a translator merely returning an object:
 
@@ -167,8 +178,9 @@ counts, zero failed assertions and zero failed suites. A collection failure can
 report zero failed test cases; `verify-no-regression.mjs` now rejects that case:
 
 ```bash
-npm test -- --reporter=json --outputFile=/tmp/opencode/kitsune-router-vitest.json
-node tests/__baseline__/verify-no-regression.mjs /tmp/opencode/kitsune-router-vitest.json
+report_dir="$(mktemp -d)"
+bun --no-env-file run test --reporter=json --outputFile="$report_dir/vitest.json"
+bun tests/__baseline__/verify-no-regression.mjs "$report_dir/vitest.json"
 ```
 
 Run the independent documentation and HTTP/2 compatibility checks:
@@ -176,18 +188,18 @@ Run the independent documentation and HTTP/2 compatibility checks:
 ```bash
 bun install --cwd=gitbook --frozen-lockfile
 bun --cwd=gitbook run test
-npm run test:compat
-bun run test:compat:bun
+bun run test:compat
 ```
 
 Verify the provider, alias and OAuth baselines without replacing snapshots to hide a mismatch:
 
 ```bash
-node tests/__baseline__/verify-providers.mjs
-node tests/__baseline__/verify-alias.mjs
-node tests/__baseline__/verify-oauth-urls.mjs
-node scripts/generate-provider-identity.mjs --check
-npm run lint -- --max-warnings=0
+bun tests/__baseline__/verify-providers.mjs
+bun tests/__baseline__/verify-alias.mjs
+bun tests/__baseline__/verify-oauth-urls.mjs
+bun scripts/generate-provider-identity.mjs --check
+bun run check:i18n
+bun run lint -- --max-warnings=0
 bun run build
 ```
 
@@ -255,9 +267,9 @@ registry publication; verify the real workflow, digest and provenance separately
 Supply the full provider-keyed [models.dev API](https://models.dev/api.json) JSON, not a clipped reader preview:
 
 ```bash
-node scripts/verify-catalog-against-modelsdev.mjs \
+bun scripts/verify-catalog-against-modelsdev.mjs \
   /absolute/path/models-dev.json --json /tmp/catalog-report.json
-node scripts/audit-model-lifecycle.mjs \
+bun scripts/audit-model-lifecycle.mjs \
   /absolute/path/models-dev.json --baseline your_baseline_commit
 ```
 
@@ -270,6 +282,8 @@ from the API on October 17; unresolved source symlinks are listed as limitations
 reviewed Claude spellings, cache TTLs and inclusive Perplexity Agent price tiers.
 
 ## Runtime and browser proof
+
+Build the same source that will serve the browser tests. Use the disposable Playwright servers, not an operator port. For account restrictions, verify that a client refusal is not shown as a ban and a restricted account cannot be enabled by a stale click. For the workbench, use a synthetic payload, verify preview isolation and cancel before a paid send. For usage, follow a request ID in both directions and verify the period, model, nonzero filter and incomplete totals.
 
 Tests do not replace runtime verification. Exercise the changed path through a separately started gateway and inspect its logs and stored usage. Synthetic HTTP/HTTP2 providers can verify framing, field preservation and billing without spending provider tokens.
 

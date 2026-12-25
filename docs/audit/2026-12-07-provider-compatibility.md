@@ -1,5 +1,7 @@
 # Provider compatibility follow-up
 
+> The [newer provider checks](2026-12-25-upstream-reliability.md#routing-and-retries) distinguish rejected input from an unavailable account and avoid paid resubmission when delivery is uncertain.
+
 This review starts from Kitsune `b7e78561fcff52fad31649d01b0ad1f1dad56fe8` and covers selected reports after the earlier December 7 audit. 9Router `master` was at `1f3117cd4102fa576654301a7d7f7b207361492b`, CLIProxyAPI `main` at `b2e9927fc1f8be7e4c801f1bec58a8fe6c2a3f00`, and OmniRoute `release/v3.8.56` at `8b324eb5386e3bbe810b96588026ec927a26cc5f`. Issue reports can concern newer pull requests or branches. Local checks used fixtures and synthetic credentials. [Earlier audit](2026-12-07-bun-runtime.md) · [9Router](https://github.com/decolua/9router/commit/1f3117cd4102fa576654301a7d7f7b207361492b) · [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI/commit/b2e9927fc1f8be7e4c801f1bec58a8fe6c2a3f00) · [OmniRoute](https://github.com/cheaper-inference/OmniRoute/commit/8b324eb5386e3bbe810b96588026ec927a26cc5f)
 
 | Report | Kitsune behavior |

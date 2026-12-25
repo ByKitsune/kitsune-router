@@ -1,5 +1,7 @@
 # Upstream issue batch — 2026-12-16
 
+> The [December 22 port list](2026-12-22-9router-ports.md) and [two-tracker review](2026-12-25-upstream-reliability.md#scope-and-counts) record later results. Their reviewed sets overlap this one.
+
 Triage and fixes for issues created 2026-12-08..16 in the three related
 projects, mapped onto Kitsune Router code (pure-Bun fork of 9router):
 

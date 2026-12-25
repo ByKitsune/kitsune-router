@@ -1,20 +1,30 @@
 # Kitsune Router rebranding and migration
 
-**Version 1.0.8 is published on npm, GitHub Release and canonical GHCR.** The
-[publication receipt](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) records original-byte integrity, provenance and successful actual public-package
-installation/runtime checks. GHCR publication/runtime verification is authenticated;
-an anonymous pull grant returned HTTP 401, without establishing the visibility
-setting. This patch fixes the managed-dependency retention issue recorded for
-1.0.7 (`b7f77d07`). For npm 11.17, follow the [exact CLI lifecycle review guidance](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INSTALLATION.md#npm-1117-script-review).
+For a new installation, use the [1.1.2 GitHub release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2)
+and [published `@bykitsune/router@1.1.2` package](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2).
+The registry is npm; [installation and runtime](INSTALLATION.md) require
+**Bun ≥1.4.4**. Check the GHCR tag, digest and pull access independently.
+Later changes on `master` are not part of that tag, even when the manifest
+version is the same.
 
-For historical 1.0.8 publication and access results, use the [publication receipt](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md). GitHub Release, npm and GHCR require separate confirmation; this ledger retains the earlier rebranding evidence and does not establish their current availability.
+Moving an existing installation? Follow [Moving to Kitsune Router](MIGRATION.md)
+before starting the new gateway. The records below document the original rename
+and publication attempts. They are not current installation or recovery commands.
+
+**Historical 1.0.8 publication.** The [publication receipt](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)
+records publication on GitHub, npm and canonical GHCR, original-byte integrity,
+provenance and successful public-package installation/runtime checks. GHCR
+verification used authenticated access. An anonymous pull grant returned HTTP
+401 without establishing the visibility setting. This patch fixed the managed
+dependency retention issue in 1.0.7 (`b7f77d07`). The [npm 11.17 lifecycle review](audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md#npm-1117-review-and-transaction-scope)
+applies to that historical installation.
 
 ## Historical 1.0.2 status and immutable source
 
-Status: source 1.0.2 is verified and merged; its GHCR image is published with
-authenticated digest/provenance/SBOM readback. GitHub initially made the package
-private, so public pull still awaits an owner visibility change. npm remains
-blocked by publication authorization. No production gateway was deployed.
+At the 1.0.2 check, the source was verified and merged; its GHCR image was
+published with authenticated digest/provenance/SBOM readback. GitHub initially
+made the package private. An owner visibility change was unconfirmed, and npm
+publication was blocked by authorization. No production gateway was deployed.
 
 **Selected immutable release source: 1.0.2 at
 `65c8b97d783becab3f1e1210d2ab9ce67992e13b`.** The user elected to retain the failed
@@ -54,8 +64,8 @@ state was replaced.
 | Maintainer / sponsor | ByKitsune — https://bykitsune.com/ |
 | Tagline | Your models. Your routes. |
 | Description | A provider-neutral AI gateway |
-| GitHub | `ByKitsune/kitsune-router` |
-| npm | `@bykitsune/router` |
+| GitHub | [ByKitsune/kitsune-router](https://github.com/ByKitsune/kitsune-router) |
+| npm registry | [`@bykitsune/router`](https://www.npmjs.com/package/@bykitsune/router) |
 | CLI | `kitsune-router` |
 | GHCR | `ghcr.io/bykitsune/kitsune-router` |
 | Data directory | `~/.kitsune-router` / `%APPDATA%/kitsune-router` |
@@ -63,7 +73,15 @@ state was replaced.
 | Extension headers | `x-kitsune-router-*` |
 | Tool-provider configuration key | `kitsunerouter` |
 
-The public provider APIs (`/v1/*`, `/v1beta/*`) retain their protocol-defined names. Provider identities and upstream attribution are not project branding.
+The public APIs (`/v1/*`, `/v1beta/*`) retain their protocol-defined names and
+port `20128`. Provider identities and upstream attribution are not project
+branding. Using the highlighted ByKitsune service is optional. The gateway
+does not require a ByKitsune account or give that service routing priority.
+
+Review [client settings](INTEGRATIONS.md) separately. The migration does not
+rename provider entries in external tools. Use `kitsunerouter` for the custom
+provider identifier where required, and a separately issued gateway key for
+authentication. Preserve unrelated client settings and native sign-ins.
 
 ## Scope
 
@@ -76,14 +94,19 @@ The public provider APIs (`/v1/*`, `/v1beta/*`) retain their protocol-defined na
 ## Safety boundaries
 
 - Preserve upstream license notices and historical release/evidence records. Historical packages must not be described as newly branded artifacts.
-- Never copy live production state to a test/build host. Verification uses synthetic accounts and disposable state.
-- Do not rotate encryption/signing keys during a branding migration.
-- Prefer a copied, verified migration with the original kept for rollback. Refuse concurrent writers, symlinks, ambiguous legacy sources, damaged state and existing target conflicts.
-- An explicit `DATA_DIR` remains authoritative and is not relocated automatically.
+- Never copy live production state to a test/build host. Use synthetic accounts and disposable state.
+- Stop all writers and back up the entire private directory, including SQLite, `secrets.json`, `machine-id`, `auth/` and `mitm/`, together with the matching external secrets. A database export is not a complete backup.
+- Do not replace encryption or signing keys, derivation salts, an existing SAML issuer or a trusted certificate root to remove an old name.
+- Keep the original after verified relocation from `~/.zenrouter` or `~/.9router`. Refuse concurrent writers, symlinks, ambiguous legacy sources, damaged state and existing target conflicts.
+- An explicit absolute `DATA_DIR` remains authoritative. It prevents relocation, not [SQLite schema upgrades](MIGRATION.md#sqlite-schema-upgrades). Both 1.1.2 and the later source use schema 8 and Bun's built-in SQLite.
 - External name availability is point-in-time and does not reserve a name. npm/org registration and publishing require working authorization.
 - GitHub organization handle renaming requires an owner action through GitHub settings; changing the display name is not the same operation.
 
 ## Initial external audit — 2026-10-27
+
+The observations below refer to the original audit, before the completed
+organization rename and later registry publications. The IDs, permissions,
+host reachability and deployment results are point-in-time evidence.
 
 - `gh` authenticated as `joyccn`; repository admin and organization-owner membership verified.
 - GitHub `ByKitsune` and repository `ByKitsune/kitsune-router`: public API returned 404.
@@ -103,14 +126,20 @@ The public provider APIs (`/v1/*`, `/v1beta/*`) retain their protocol-defined na
   verified through the authenticated public API after the owner action.
 - Repository description, homepage and topics now identify the provider-neutral
   Kitsune Router product. Local `origin` follows the actual current path.
-- All 26 existing GitHub releases now carry a Kitsune Router archive title and
+- All 26 GitHub releases present at the rename received a Kitsune Router archive title and
   migration notice. Their original tags, asset names, and attached bytes remain
   unchanged and are not advertised as rebranded builds.
 - Editable SVG and derived PNG/ICO artwork were produced for product, PWA, tray,
   favicon and repository/social use. Uploading organization avatars and custom
-  repository social previews requires a GitHub owner web session.
+  repository social previews requires a GitHub owner web session. For current
+  artwork, use the [retained ByKitsune sources](BRAND.md#assets-and-attribution),
+  not the earlier custom vector.
 
 ## External work still requiring authorization
+
+This is the authorization record at the time of the rename, not a list of
+actions to repeat. The later [1.0.6–1.0.8 distribution record](audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)
+documents subsequent registry outcomes.
 
 - Organization handle rename is complete. Avatar and custom social-preview
   controls require an authenticated owner web session. The owner reported the
@@ -157,7 +186,12 @@ clearance is implied by an exact compound-name registry lookup.
 
 ## Release gate
 
-Do not call this complete until names are owned, source consistency checks pass, migration tests pass, all required offline suites/lint/build/docs/package checks pass, screenshots have been reviewed at desktop/tablet/mobile sizes, and remaining external owner-only steps are explicitly recorded.
+The rebranding gate requires name ownership, source consistency and migration
+checks, all required offline suites, lint, build, documentation and package
+checks, desktop/tablet/mobile screenshot review and a record of outstanding
+owner-only steps. Bind each result to its source revision and artifact.
+[Archived screenshots](../images/README.md) and earlier browser results cannot
+certify another build.
 
 ## Initial candidate verification — 2026-10-27
 

@@ -4,35 +4,45 @@
 
 ## 源码服务
 
-使用 Bun >=1.4.4、锁定依赖和根目录构建流程，见 [安装](/zh-CN/getting-started/installation/)。服务管理器应使用绝对私密 `DATA_DIR`、稳定密钥与强 `INITIAL_PASSWORD`，不把秘密提交到 unit 文件或示例镜像。
+使用 **Bun >=1.4.4**，从仓库根目录按[安装说明](/zh-CN/getting-started/installation/)用 `bun install --frozen-lockfile` 安装依赖并完成生产构建。将运行时密钥保存在仓库外，使用绝对 `DATA_DIR` 和强 `INITIAL_PASSWORD`。不要把密钥写入公开的服务单元文件或镜像层。只在回环地址监听，并由受控的 HTTPS 入口转发。
 
 ## 容器
 
-Compose 示例固定使用 Linux amd64 的 `ghcr.io/bykitsune/kitsune-router:1.1.1`。
+[GitHub Release 1.1.2](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) 和 [npm 包](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2)已发布，不能据此推断 GHCR 有同名镜像或允许匿名拉取。用部署账户的仓库权限查询目标标签：
 
-**Kitsune Router 1.1.1**. 安装前请核对发布标签、npm 包版本和容器镜像标签。 [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
+```bash
+docker buildx imagetools inspect ghcr.io/bykitsune/kitsune-router:1.1.2
+```
 
-### 1.1.1 配置示例
+确认镜像来源、`linux/amd64` 平台和摘要后，将核实的完整 `sha256:…` 摘要保存到 `KITSUNE_ROUTER_IMAGE_DIGEST`。查询失败时先检查权限和标签，不要改用 `latest`。要运行发布后的修复，需另行核对并构建对应的源码提交。
+
+### 按摘要固定 Compose 镜像
+
+以下示例用于新实例。先在私有环境中设置上述摘要和强 `INITIAL_PASSWORD`，确认 `./data` 是预期的私有目录。已有实例必须沿用原卷及挂载位置。
 
 ```yaml
 services:
   kitsune-router:
-    image: ghcr.io/bykitsune/kitsune-router:1.1.1
+    image: "ghcr.io/bykitsune/kitsune-router@${KITSUNE_ROUTER_IMAGE_DIGEST:?Verify the image digest first}"
     platform: linux/amd64
+    stop_grace_period: 20s
     ports:
       - "127.0.0.1:20128:20128"
     volumes:
       - ./data:/app/data
     environment:
       DATA_DIR: /app/data
+      REQUIRE_API_KEY: "true"
       INITIAL_PASSWORD: ${INITIAL_PASSWORD:?Set a strong dashboard password}
 ```
 
-在有效 `DATA_DIR` 保留旧卷/挂载：默认 `/app/data`，支持的自定义路径也保留，不以新空卷冒充迁移。不得据此推断 Docker Hub 镜像已发布。见 [Docker](https://github.com/ByKitsune/kitsune-router/blob/master/DOCKER.md)。
+在 VPS 上访问 `http://127.0.0.1:20128/api/health`，再确认登录、模型列表和用量。`DATA_DIR` 是**容器内**的绝对路径，默认 `/app/data`。若使用自定义路径，挂载目标也必须一致。升级到 schema 8 前，停止所有写入者并备份整个卷及外部密钥；回滚时恢复与旧程序配套的备份，不能让旧程序直接打开升级后的数据库。[Docker 指南](https://github.com/ByKitsune/kitsune-router/blob/master/DOCKER.md)
 
 ## 安全边界
 
-使用认证 HTTPS、防火墙、受限请求体/超时，关闭 SSE 缓冲。受信任本地代理须向 `X-Forwarded-For` 追加实际对端，而非原样转发客户端输入。不要公开 Headroom/MITM 控制 API。`https://router.example.com/v1` 只是自建服务占位符。停止后整目录备份，保留显式路径、秘密与证书，见 [迁移](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md) 和 [运维](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md)。此文不证明部署/扫描成功。
+通过防火墙限制入口，启用 HTTPS 和认证，限制上传大小与耗时，并为 SSE 关闭代理缓冲。受信任的本地反向代理须向 `X-Forwarded-For` 追加实际对端地址，不能原样转发客户端提供的值。管理页面和推理 API 分别鉴权，不要公开 Headroom 或 MITM 控制接口。`https://router.example.com/v1` 只是自建地址示例。隧道不会同步数据库或 OAuth 状态。
+
+若 `master` 源码服务频繁断流，先定位所处阶段。`KITSUNE_ROUTER_HTTP_KEEP_ALIVE_MS` 只管相邻请求间的空闲时间，`KITSUNE_ROUTER_MAX_CONNECTING_PER_ORIGIN` 限制同一上游同时新建的连接数；流式请求及 MiniMax Code 等待上游响应头的时间分别由 `KITSUNE_ROUTER_STREAM_HEADERS_TIMEOUT_MS` 和 `KITSUNE_ROUTER_MINIMAX_CODE_HEADERS_TIMEOUT_MS` 调整。这些都不是正在输出的流的总时限。修改进程环境后重启，另查反向代理超时。[运维](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md#transport-budgets) · [迁移](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)
 
 ## 提供商中继
 

@@ -12,7 +12,16 @@ Kitsune Router connects coding tools, agents and SDKs to the providers **you cho
 
 [**Update an existing installation**](docs/audit/2026-12-22-js-router.md#updating-a-running-source-installation) · [Balance concurrent requests](docs/LOAD-BALANCING.md) · [Bun CLI and JSON profiles](docs/audit/2026-12-22-js-router.md#source-cli) · [Rust alpha](https://github.com/ByKitsune/kitsune-router/tree/rust/gateway)
 
-The dashboard, gateway and SQLite driver run on Bun. Select **Least busy** to rotate equally loaded accounts and distribute overlapping requests. The [December 22 review](docs/audit/2026-12-22-js-router.md) covers provider updates and usage recording. **Google can suspend or permanently ban accounts for third-party Gemini CLI or Antigravity OAuth use.** Both profiles require [explicit opt-in](docs/audit/2026-12-22-js-router.md#google-oauth-risk).
+The dashboard, gateway and SQLite driver run on Bun. Select **Least busy** to distribute overlapping requests across eligible accounts. The [December 25 review](docs/audit/2026-12-25-upstream-reliability.md) maps 9Router and CLIProxyAPI reports to changes **on master after the 1.1.2 release**. Installing that published package does not install later source changes.
+
+**Google can suspend or permanently ban accounts for third-party Gemini CLI or Antigravity OAuth use.** Both profiles require [explicit opt-in](docs/audit/2026-12-22-js-router.md#google-oauth-risk). The router can stop using a restricted account. It cannot guarantee safety, reverse a suspension or confer access.
+
+| If you need to… | Start here on master |
+| --- | --- |
+| Reserve an account until a particular time | **Providers → Edit Connection → Pause routing until**. This is separate from [quota limits and account restrictions](docs/OPERATIONS.md#provider-access-decisions). |
+| Understand a failed tool call or a stream that ended after HTTP 200 | Keep the `x-request-id` and [trace the request](docs/OPERATIONS.md#trace-a-failed-request). Do not replay a generation if delivery is uncertain. |
+| Preserve the exact input of one workflow | [Exclude the relevant savers](docs/OPERATIONS.md#token-saver-scope) for its combo. This does not turn off endpoint translation. |
+| Interpret a partial token report | [Check the recorded total and its components](docs/audit/2026-12-25-upstream-reliability.md#usage-and-prices). A missing split or price is not zero. |
 
 ## Version 1.1.2
 
@@ -29,11 +38,11 @@ The source container and CI pin Bun **1.4.5**.
 
 ```bash
 # Run the versioned CLI:
-bunx @bykitsune/router@1.1.2
+bunx @bykitsune/router@1.1.2 --host 127.0.0.1
 
 # Or install the launcher globally:
 bun add -g @bykitsune/router@1.1.2
-kitsune-router
+kitsune-router --host 127.0.0.1
 ```
 
 Bun runs lifecycle scripts only for trusted packages. The CLI's `postinstall`
@@ -105,7 +114,7 @@ the authenticated deployment rather than a bundled seed list.
 
 ### Containers
 
-Use the **linux/amd64** image from GHCR. Inspect its version digest before deployment. [Docker guide](DOCKER.md) · [1.1.1 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1)
+Use the **linux/amd64** image from GHCR only after checking its availability and provenance separately. Set `KITSUNE_ROUTER_IMAGE_DIGEST` to the verified `sha256:…` digest, not the npm version or a source commit. [Docker guide](DOCKER.md)
 
 ```bash
 docker run -d --name kitsune-router \
@@ -115,7 +124,7 @@ docker run -d --name kitsune-router \
   -e DATA_DIR=/app/data \
   -e INITIAL_PASSWORD \
   --restart unless-stopped \
-  ghcr.io/bykitsune/kitsune-router:1.1.1
+  "ghcr.io/bykitsune/kitsune-router@${KITSUNE_ROUTER_IMAGE_DIGEST:?verify the image digest first}"
 ```
 
 Set `INITIAL_PASSWORD` securely in the invoking environment first. The example uses default `/app/data`; for a supported custom absolute `DATA_DIR`, keep the same existing volume mounted at that exact effective path. Do not substitute an empty volume just to rename the service. See [Docker](DOCKER.md).
@@ -142,8 +151,8 @@ Preserve `secrets.json`, `machine-id`, `auth/`, and `mitm/` as well as the datab
 - [Deep stability audit](docs/audit/2026-11-17-deep-stability-audit.md): old-state database upgrades, native Codex Images, logging and cross-format repairs.
 - [Agent skills and API workflows](skills/README.md) · [Contributor/agent guidance](CLAUDE.md)
 - [Environment settings](.env.example) · [Dependency compatibility](docs/audit/2026-12-04-dependency-refresh.md) · [Native SQLite capacity and queue tuning](docs/audit/2026-12-04-native-sqlite-capacity.md)
-- [Model inventory and pricing](docs/audit/2026-12-03-model-inventory.md) · [Network workspace](docs/audit/2026-12-03-network-workspace.md)
-- [Upstream issue inventory](docs/audit/2026-12-02-upstream-issue-inventory.md) · [Production roadmap](docs/audit/2026-12-02-production-roadmap.md) · [Audit index](docs/audit/README.md) · [Release history](CHANGELOG.md)
+- [Model inventory and pricing](docs/audit/2026-12-22-model-pricing.md) · [Network workspace](docs/audit/2026-12-03-network-workspace.md)
+- [Upstream issue evidence](docs/audit/data/2026-12-25-upstream.json) · [Current limitations](docs/audit/2026-12-25-upstream-reliability.md#limits-and-remaining-work) · [Audit index](docs/audit/README.md) · [Release history](CHANGELOG.md)
 
 The [historical 1.0.2 evidence](docs/CHANGELOG_v1.0.2.md) separates its runtime,
 recovery tooling, npm tarballs and published image. Historical 1.0.8 publication and

@@ -1,5 +1,7 @@
 # Client wire refresh — December 13, 2026
 
+> Use [live registry pins](../../open-sse/config/clientVersions.js) and the [client setup guide](../INTEGRATIONS.md) to troubleshoot the current source. These historical version checks do not establish account eligibility.
+
 This review aligns the gateway's transport identities in
 [`clientVersions.js`](../../open-sse/config/clientVersions.js) with publisher
 releases verified on December 13, 2026, and refreshes the publisher inventory

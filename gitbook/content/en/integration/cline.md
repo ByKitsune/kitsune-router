@@ -14,10 +14,12 @@ API key: your issued gateway key
 Model ID: your enabled model or combo
 ```
 
-Use the dashboard's Cline preset only after reviewing its changes. Keep unrelated editor settings and credentials private. The new custom provider key is `kitsunerouter`; the command remains `kitsune-router`.
+Review the Cline preset before applying it. Keep unrelated editor settings and credentials private. If your client asks for a custom provider ID, use `kitsunerouter`; the gateway command is `kitsune-router`. A remote extension host needs an endpoint it can reach, not your workstation's `localhost`.
 
 ## Verify behavior
 
-Test a small request, then the specific tool/vision workflow you need. Catalog entries do not guarantee a connected account's entitlement or every parameter on a translation route. Unsupported controls can fail explicitly. Optional token compression is workload-dependent and has no fixed savings percentage.
+Start with a small text request, then a harmless read-only tool call. If text works but a tool fails, check the selected model's tool support and the error before approving another run. Streamed arguments can arrive in fragments; a partial tool call is not a successful action. Check the workspace for side effects before resuming an interrupted task.
+
+For screenshots, choose a vision-capable route and confirm every [combo](/en/features/combos/) member can handle the attachment. On post-1.1.2 source, typed images stay associated with their tool results. If a remote image cannot be fetched safely, use a supported inline attachment rather than sending credentials in its URL.
 
 Respect 429/503 retry deadlines; adding accounts is not permission to bypass provider limits. For remote use, configure your own authenticated HTTPS origin. No ByKitsune account or default hosted endpoint is required. [Integration reference](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md) · [Troubleshooting](/en/troubleshooting/).

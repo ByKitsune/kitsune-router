@@ -1,5 +1,7 @@
 # Dependency review for Kitsune Router 1.1.0
 
+> The [December 12 dependency record](2026-12-12-dependency-refresh.md) describes a later tree. Check all installed workspaces using [the current dependency checks](../../tests/README.md#install-and-run).
+
 On December 4, 2026 (WIB) we compared the four project manifests and their npm lockfiles with the public npm registry's stable `latest` tags. The counts below include development and optional dependencies. Each package can use its own compatible transitive major versions. The npm lockfiles record the exact dependency graphs that Bun installs.
 
 | Project | Direct declarations after refresh | Changes |

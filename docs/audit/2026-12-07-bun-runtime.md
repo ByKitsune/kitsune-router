@@ -1,5 +1,7 @@
 # December 7 runtime and upstream review
 
+> For current dependency and runtime contracts, use [the Bun cutover](2026-12-13-pure-bun.md) and [installation guide](../INSTALLATION.md#source-checkout).
+
 The review compared 9Router and CLIProxyAPI changes with the Kitsune source at `02e9ec289` before applying fixes. It followed the inference request path from JSON intake and account selection through translation, upstream dispatch, reporting, SQLite projection and dashboard reads. It also checked dependency locks, readiness, container shutdown and the existing database upgrade path. The SQLite changes use the existing schema and retain the configured durability level. [Dependency review](2026-12-07-dependencies.md) · [Architecture](../ARCHITECTURE.md)
 
 ## Upstream triage

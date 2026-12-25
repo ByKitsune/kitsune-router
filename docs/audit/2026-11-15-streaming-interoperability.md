@@ -1,5 +1,7 @@
 # Streaming interoperability — 15 November 2026
 
+> The [current streaming checks](2026-12-25-upstream-reliability.md#translation-and-tools) cover partial UTF-8, completion status, delayed usage and errors that arrive after HTTP 200.
+
 ## Scope
 
 Audited source `58664f9` and the matching deployed standalone release against

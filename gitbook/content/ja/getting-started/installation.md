@@ -1,29 +1,43 @@
 # インストール
 
-ランチャーの要件は **Node.js >=22.19.0** です。
+[公開版 1.1.2](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) のランチャー、ソース版ともに **Bun 1.4.4 以上**が必要です。`bun --version` で確認してください。配布先は [npm レジストリ](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2)ですが、Node.js や npm でのインストール・実行には対応していません。
 
-**Kitsune Router 1.1.1**. インストール前にリリースタグ、npm のパッケージバージョン、コンテナイメージのタグを確認してください。 [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
+## 既存環境を更新・移行する場合
 
-## 1.1.1 ランチャー
+**インストールや初回起動の前に**、次の作業を済ませてください。新規用の秘密情報生成手順は使いません。
+
+1. ゲートウェイ、トレイ、MITM・トンネルなどの補助プロセス、ほかの書き込み元を停止します。データディレクトリ全体を非公開の場所にバックアップし、復元できることを確認します。`db/data.sqlite` だけでなく、`secrets.json`、`machine-id`、`auth/`、`mitm/` なども必要です。
+2. サービスで実際に使っている `JWT_SECRET`、`API_KEY_SECRET`、`MACHINE_ID_SALT`、外部の環境ファイルを安全に保管します。既存の絶対パス `DATA_DIR` とボリュームを維持してください。信頼済みのルート証明書やソルトを改名のために交換しないでください。
+3. 既定の保存先は macOS/Linux では `~/.kitsune-router`、Windows では `%APPDATA%\kitsune-router` です。`DATA_DIR` を指定するとその場所を使い、ディレクトリは移動しません。未指定で移行先がない場合は、停止済みの `~/.zenrouter` または `~/.9router` から検証済みのコピーを作成できます。元のデータは残り、既存のデータには自動で統合されません。
+4. 1.1.2 は Bun 内蔵の `bun:sqlite` を使います。古い DB は、移動しない場合も初回起動時に復元用スナップショットを検証してからスキーマ 8 に更新します。コピー用の空き容量を確保してください。検証に失敗したら、ロックや WAL を削除せず[移行・復旧手順](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)を確認します。
+
+更新後はログイン、接続、コンボ、キー別の使用量を確認します。戻す場合はすべての書き込みを止め、更新前のコピーと対応する秘密情報を使います。更新後の書き込みは旧環境に自動で戻りません。
+
+## 1.1.2 ランチャー
+
+新規の場合は、最初の起動前に強い `INITIAL_PASSWORD` を非公開の環境で設定します。ローカル利用では `--host 127.0.0.1` を明示してください。省略すると全インターフェースで待ち受ける場合があります。
 
 ```bash
-npx @bykitsune/router@1.1.1 --host 127.0.0.1
-# または:
-npm install -g @bykitsune/router@1.1.1
+bunx @bykitsune/router@1.1.2 --host 127.0.0.1
+```
+
+または、常用する場合はグローバルにインストールします。Bun は信頼したパッケージのライフサイクルスクリプトだけを実行します。信頼を許可する前に、非公開の状態とトレイを準備する `postinstall` の内容を確認してください。
+
+```bash
+bun add -g @bykitsune/router@1.1.2
+kitsune-router --check-install
 kitsune-router --host 127.0.0.1
 ```
 
-確認は `npm ls -g @bykitsune/router`、削除は `npm uninstall -g @bykitsune/router`。データ削除は不要です。権限問題のために npm スクリプトを安易に sudo 実行しないでください。
-
-ランチャーは既定で全インターフェースに bind する場合があります。ローカル限定は `--host 127.0.0.1` を追加し、`kitsune-router --help` で確認します。local-first はネットワーク隔離の保証ではありません。
+`--check-install` は起動に必要なファイルの確認であり、上流への接続テストではありません。グローバル版の一覧は `bun pm -g ls`、削除は `bun remove -g @bykitsune/router` です。削除しても保存データは残ります。権限エラーを理由にインストール処理を安易に `sudo` で実行しないでください。
 
 ## ソースから実行
 
-確認済み正規リポジトリか既存チェックアウトのルートで実行し、`app/` は使いません。
+既存のソース環境では[稼働中の環境の更新手順](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-22-js-router.md#updating-a-running-source-installation)に従い、同じ環境変数で再起動します。`master` は公開版 1.1.2 以降の修正を含む JavaScript 版で、Rust 版とは別です。ソースの更新だけではインストール済みのランチャーやコンテナーは変わりません。
 
-**新規**だけで、チェックアウト外の非公開 `kitsune-router.source.env` に秘密を一度生成します（POSIX shell/Bun）。`next dev` はランチャーの生成を使わず、32 文字以上の強い `JWT_SECRET` がなければログイン失敗します。更新時は既存の有効 JWT/API/識別秘密と絶対 `DATA_DIR` を [移行手順](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md) で保持します。他の例の値は新規だけで見直し、`kitsune-router.source.env` を公開・コミットしません。
+以下は **新規のソース環境専用** です（POSIX シェル、Bun）。`next dev` はランチャーの秘密情報生成処理を実行しません。ダッシュボードのログインに必要な 32 文字以上の強い `JWT_SECRET` などを一度だけ生成し、チェックアウトの外にある `kitsune-router.source.env` に保存します。ファイルを公開・コミットしないでください。
 
-ソースからの開発と本番運用には Bun を使用してください。 [Bun でのソースインストール](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INSTALLATION.md#source-checkout)
+チェックアウトのルートで、コミット済みの `bun.lock` を使って依存関係を固定します。CI とソースからのコンテナービルドでは Bun 1.4.5 を使用しています。
 
 ```bash
 git clone https://github.com/ByKitsune/kitsune-router.git
@@ -53,6 +67,13 @@ bun run check:deps
 bun --env-file="$kitsune_env" run dev --hostname 127.0.0.1
 ```
 
-本番ソース実行は `bun run build` の後に `HOSTNAME=127.0.0.1 bun --env-file="$kitsune_env" .next/standalone/custom-server.js`。`DATA_DIR` は絶対パスとし、公開前に強い `INITIAL_PASSWORD` を設定します。
+本番用には開発サーバーを停止し、同じシェルで次を実行します。ビルド時に運用中の DB を指定したり、チェックアウト内に秘密を含む `.env` や `.env.*` を置いたりしないでください。
 
-既定は `~/.kitsune-router`、Windows は `%APPDATA%\kitsune-router`。現行 DB は `db/data.sqlite` で、`db.json` ではありません。秘密・識別子・auth・証明書も保持します。旧状態は停止後に全体をバックアップし、明示 `DATA_DIR` は移動しません。[移行](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md) · [Docker](https://github.com/ByKitsune/kitsune-router/blob/master/DOCKER.md) · [開始](/ja/getting-started/quick-start/)。現行テスト・ビルド成功は主張しません。
+```bash
+bun run build
+HOSTNAME=127.0.0.1 bun --env-file="$kitsune_env" .next/standalone/custom-server.js
+```
+
+スタンドアロン版は作業ディレクトリを変更します。相対パスの `DATA_DIR` では別の空の DB が作られるおそれがあります。外部の環境ファイルはシェルで実行せず、再起動時にも同じファイルを指定します。Bun はエスケープされていない `$NAME` を展開するため、既存の値にドル記号を含む場合は[ソース版の手順](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INSTALLATION.md#source-checkout)を確認してください。
+
+[初回設定](/ja/getting-started/quick-start/) · [ローカル運用](/ja/deployment/localhost/) · [Docker](https://github.com/ByKitsune/kitsune-router/blob/master/DOCKER.md)

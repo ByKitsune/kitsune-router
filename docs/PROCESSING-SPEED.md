@@ -1,8 +1,8 @@
 # Processing speed: Standard, Fast and Ultrafast
 
-Reviewed against OpenAI and OpenCode sources on **2026-11-18 WIB**. Processing speed
-is independent of reasoning effort: `reasoning.effort: "high"` can be used with
-Standard, Fast or Ultrafast. An effort named `ultra` is not Ultrafast service.
+Choose **Standard** to override a saved paid default, **Auto** to inherit upstream policy, or a faster tier only where the account and model permit it. Speed is independent of [reasoning effort](REASONING-BUDGETS.md): `reasoning.effort: "high"` can accompany any supported speed. A client's `ultra` orchestration option is not Ultrafast service.
+
+The original OpenAI and OpenCode review was **2026-11-18 WIB**. The later pricing references and account checks below describe JavaScript `master`, including changes after [v1.1.2](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2), not a new release or a live speed measurement.
 
 ## Local runtime work
 
@@ -23,34 +23,21 @@ the thinking control. It stores a provider default. An explicit request's
 | Fast | `service_tier: "fast"`; `priority` is an accepted alias | `service_tier: "priority"` |
 | Ultrafast | `service_tier: "ultrafast"`, Responses endpoint only | `service_tier: "ultrafast"`, subject to account/model permission |
 
-Omitting `service_tier` first allows the saved Kitsune Router provider default to apply.
-Auto is not a guarantee of Standard billing. Choose **Standard** to opt out of a
-paid default. Speed does not create a new upstream model, lower reasoning effort or
-grant permission to exceed model limits.
+With a plain model ID, **omission** allows the saved provider default to apply. Explicit `"auto"` bypasses that setting and can still select paid processing. With no selection or saved default, the OpenAI GPT-6.2 route sends `"auto"`; this is not the default behavior of every OpenAI model. On Codex, an advertised account/model default can apply to Auto. Explicit `"default"` suppresses that choice even though the Codex wire then omits the field.
+
+Use the JSON key `service_tier`, not `serviceTier` or `reasoning.effort`. On these routes, an invalid selection can return `400 invalid_service_tier`; a known incompatibility returns `unsupported_service_tier`. Do not strip a refused tier and repeat the same request. Speed cannot grant a model, raise limits or override a workspace policy. [Tier resolution](../open-sse/providers/serviceTiers.js)
 
 ### Speed-variant model IDs
 
-Following the OpenCode/models.dev mode synthesis, the Codex catalog also registers
-selectable `<model>-fast` and `<model>-ultrafast` IDs (for example
-`codex/gpt-6.2-sol-fast` and `cx/gpt-6.2-sol-ultrafast`). The wire model ID stays
-the base model; the suffix implies its service tier (`priority` for Fast,
-`ultrafast` for Ultrafast). Precedence is: an explicit request `service_tier`
-wins, then the tier implied by the selected model ID, then the saved provider
-default. Fast variants exist for every Codex model advertising a Fast tier;
-Ultrafast variants exist only for `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6-astra`
-and `gpt-6.1-sol`, so selecting e.g. `gpt-6.3-astra-ultrafast` is rejected as
-unsupported instead of silently downgrading. The live Codex account catalog
-synthesizes the same variants from the native `additional_speed_tiers` field
-plus the reviewed Ultrafast eligibility lists.
+The [Codex catalog](../open-sse/services/codexModels.js) can offer `codex/gpt-6.2-sol-fast` and `cx/gpt-6.2-sol-ultrafast` as selectable IDs. The registered variants use the same upstream model. Tier precedence is **explicit `service_tier` → selected speed suffix → provider default**. For example, `cx/gpt-6.2-sol-fast` with `"service_tier":"default"` requests Standard. The client can still see `-fast` in the echoed model ID.
 
-With several active Codex accounts, one account's missing tier is not proof
-that every account lacks it. Provider-wide model rows keep account eligibility
-unverified unless they have an applicable account-specific declaration. Testing
-one selection also does not validate a later, different selection.
+The live catalog can synthesize Fast from `additional_speed_tiers` and Ultrafast from the reviewed list: `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6-astra` and `gpt-6.1-sol`. Do not invent `gpt-6.3-astra-ultrafast`. A `-review` alias selects a review quota family, not a processing speed. A similarly named hosted model on another provider can be a literal product ID.
+
+A Codex connection with a nonempty model selection must admit the exact requested variant. A provider-wide listing cannot grant a particular workspace a speed. For a selected account, an explicit permission denial or an advertised tier list that omits the requested tier can rule it out. An empty list and a missing list are different: missing evidence leaves eligibility unverified. A generic plan label or available credit does not establish access. An upstream authorization or policy refusal is terminal, not a reason to rotate identities.
 
 ### Request examples
 
-Use an issued Kitsune Router API key, not the upstream account's OAuth token. `KITSUNE_ROUTER_API_KEY` is a client-side environment variable containing that key:
+Use an issued gateway key in the client's `KITSUNE_ROUTER_API_KEY`, not an upstream OAuth token. This example makes a **potentially billable Ultrafast** request. Use `"default"` instead for Standard. The small output cap is for this example, not a minimum or an answer guarantee.
 
 ```bash
 curl http://localhost:20128/v1/responses \
@@ -58,9 +45,9 @@ curl http://localhost:20128/v1/responses \
   -H 'Content-Type: application/json' \
   -d '{
     "model": "openai/gpt-6.2-sol",
-    "input": "Explain this function",
-    "reasoning": {"effort": "high"},
-    "max_output_tokens": 128000,
+    "input": "In one sentence, what does a function return?",
+    "reasoning": {"effort": "low"},
+    "max_output_tokens": 1024,
     "prompt_cache_options": {"ttl": "30m"},
     "service_tier": "ultrafast"
   }'
@@ -74,14 +61,9 @@ account-specific settings. [Fast mode](https://developers.openai.com/api/docs/gu
 
 ### Model limits and published quotes
 
-OpenAI's published model limits and tier quotes appear under
-`metadata.processingTiers` in `/v1/models` and `/v1/models/info`. The `default`,
-`fast`, and `ultrafast` entries carry the model's context, input, and output
-limits and the published rate for that speed. OpenAI publishes a 1,050,000-token
-window for GPT-6.2 Sol and Astra, with up to 922,000 input and 128,000 output
-tokens. Older GPT models use their own documented ceilings. `metadata.limits`
-includes documented prompt-cache controls and default reasoning effort. Above
-272,000 input tokens, the applicable long-context rate covers the full request.
+OpenAI's published profiles appear under `metadata.processingTiers` in `/v1/models` and `/v1/models/info?id=openai/gpt-6.2-sol`. Only supported tiers appear. Their context, input and output limits are independent of the rate. The Codex `cx/` route does not publish this API price table as a subscription offer.
+
+OpenAI publishes a 1,050,000-token window for GPT-6.2 Sol and Astra, with up to 922,000 input and 128,000 output tokens. Older GPT models have their own ceilings. `metadata.limits` records documented prompt-cache controls and default reasoning effort where known. For GPT-6.2, **above** 272,000 input tokens, the long-context rate covers the full request.
 GPT-5.4 requests above that boundary are processed at Standard rates when Fast
 is requested. [GPT-6.2 model guide](https://developers.openai.com/api/docs/guides/latest-model),
 [GPT-5.4 model guide](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-5.4),
@@ -94,18 +76,12 @@ is requested. [GPT-6.2 model guide](https://developers.openai.com/api/docs/guide
   the account, region, and rate limits. GPT-6.2 supports US and EU data
   residency with Fast and US data residency with Ultrafast. [OpenAI Fast mode](https://developers.openai.com/api/docs/guides/fast-mode),
   [OpenAI Ultrafast mode](https://developers.openai.com/api/docs/guides/ultrafast-mode).
-- Codex Ultrafast for GPT-6.2 Sol is available to Pro $200, Pro $500, and
-  eligible Enterprise/Edu accounts. GPT-6.2 Astra requires Pro $500 or eligible
-  Enterprise/Edu access. Workspace permission and regional availability also
-  apply. The connected account's advertised eligibility controls routing.
+- The reviewed Codex plan guidance listed Pro $200, Pro $500 and eligible Enterprise/Edu accounts for GPT-6.2 Sol Ultrafast, and Pro $500 or eligible Enterprise/Edu accounts for GPT-6.2 Astra. The [local eligibility rules](../open-sse/config/serviceTierConfig.js) restrict `pro_200` to Sol 6.2; they do not certify any account. Workspace permission, model availability and region still apply.
 - Fast and Ultrafast can cost substantially more. For public GPT-6.1 Sol at
   short context, documented input/output rates are $2/$10 Standard, $4/$20 Fast
   and $12/$60 Ultrafast per million tokens. Other models, long context, caching
   and residency have separate rates; do not apply a universal multiplier.
-- GPT-6.2 Codex Fast uses 2× subscription credits. Ultrafast uses 6× included
-  usage. For eligible purchased credits, the introductory Ultrafast rate is
-  3× through February 28, 2027 Pacific Time, then 6×. Older models and legacy
-  billing have separate multipliers.
+- The reviewed GPT-6.2 Codex schedule distinguishes **included usage** (Ultrafast 6×) from **purchased credits** (Ultrafast 3× through February 28, 2027 Pacific Time, then 6×). The purchased-credit calculation uses 2× for Fast, except for the Business promotion when the plan is known as `business` and the timestamp precedes `2027-01-01T00:00:00Z`. It does not apply the API long-context or cache-write surcharge. Older models and legacy billing have separate terms. [Codex reference calculations](../open-sse/config/codexPricing.js)
 - Preserve the upstream's actual `service_tier` separately from the requested
   tier. Fast may be downgraded to Standard upstream. Missing actual-tier data
   must not be presented as confirmed premium delivery or used to invent an
@@ -116,19 +92,11 @@ uses the Fast quote. The delivered tier determines input, output, cache-read,
 and native 30-minute and 12-hour cache-write rates. Each used component needs
 its own published rate or operator override for a complete estimate.
 
-Actual `auto` is a selection-policy echo, not confirmed delivery. Missing or
-unconfirmed premium delivery therefore remains **unknown (`null`)**, never zero
-or assumed Standard. A group's known recorded subtotal can be shown separately
-with its unpriced count. Recovery of a missing historical cost requires a
-verified rate for the request timestamp. Native OpenAI and Anthropic cache
-writes have separate lifetime schedules. A missing lifetime split leaves the
-cache-write cost unknown.
+Do not treat `response.created`, `response.in_progress` or an `auto` echo as delivery evidence. For example, a requested Fast turn ending with `service_tier: "default"` uses the Standard reference. Missing confirmation of a premium request leaves the estimate **unknown (`null`)**, not free. A known subtotal with an unpriced count is not the complete total. Missing token splits or cache lifetimes can also prevent a complete quote. Native OpenAI 30-minute/12-hour writes and Anthropic 5-minute/1-hour writes are distinct.
 
-Public API premium prices are **not** automatically applied to Codex subscription
-or arbitrary reseller routes. An operator can supply a local tier-specific
-estimate; subscription credit/usage multipliers do not become USD invoices.
-Existing Standard/default estimates remain estimates; use the upstream billing
-dashboard for actual charges. See the [October reconciliation](audit/17-october-reconciliation-2026-10.md).
+**Other providers:** Anthropic API Messages uses `speed`, with delivered speed in `usage.speed`. Gemini Developer API GenerateContent reports delivery in `x-gemini-service-tier`. Perplexity Agent, Vercel AI Gateway and Morph can report `service_tier` for accounting; that does not enable OpenAI/Codex defaults on those routes. Do not infer a Claude Code subscription charge from an Anthropic API speed.
+
+**Usage → Usage at current rates** compares retained requests with current prices. Codex purchased credits, Codex and Claude Code API equivalents, and recorded USD estimates are separate. To change future recording, open **Update usage estimates** and select **Record API equivalents for new Codex and Claude Code requests**. To update stored estimates, choose the period and mode, review **Preview changes**, then apply only the intended changes. A comparison or provider-default change alone does not reprice history. Manual prices and provider charges are protected. Use the upstream billing dashboard for actual charges. See the [October reconciliation](audit/17-october-reconciliation-2026-10.md).
 
 ### GPT-6.3 Astra
 
@@ -203,22 +171,17 @@ reasoning high while exposing independent speed variants:
 }
 ```
 
-Select a variant for the session or run:
+Select a variant for the session using the installed client's provider settings. In the reviewed V2 syntax, the following requests paid Ultrafast service if available:
 
 ```bash
 opencode run --model kitsunerouter/sol#ultrafast "Explain this function"
 ```
 
-The V2 root model default does not retain a variant. Its native Responses
-serializer also supports semantic `settings.serviceTier`; the raw
-`body.service_tier` example avoids assuming that a Chat serializer lowers that
-semantic option. A variant merely named `fast` with low reasoning is not Fast
-service. Preserve unrelated configuration and never put upstream OAuth secrets
-in this file.
+Check the active variant in the client rather than inferring it from the root model or the variant name. The reviewed V2 Responses serializer also supports semantic `settings.serviceTier`; the raw `body.service_tier` example avoids assuming that a Chat serializer converts that option. A variant named `fast` with low reasoning is not Fast service. After changing a gateway URL in the [OpenCode preset](INTEGRATIONS.md#opencode), recheck variant bodies and credentials. Preserve unrelated configuration and never put upstream OAuth secrets in this file.
 
 ## Sources
 
-These dated protocol/pricing references do not establish live-provider verification or package/production status. See [release status](CHANGELOG_v1.0.2.md) and [migration](MIGRATION.md).
+These dated protocol and pricing references do not establish account access, actual charges or deployment status. See the [historical 1.0.2 record](CHANGELOG_v1.0.2.md), [installation](INSTALLATION.md) and [migration](MIGRATION.md).
 
 - [OpenAI Fast](https://developers.openai.com/api/docs/guides/fast-mode),
   [Ultrafast](https://developers.openai.com/api/docs/guides/ultrafast-mode),

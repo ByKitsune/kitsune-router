@@ -1,18 +1,20 @@
 # Chào mừng đến với Kitsune Router
 
-**Kitsune Router 1.1.1**. Trước khi cài, hãy kiểm tra thẻ phát hành, phiên bản gói npm và thẻ ảnh container. [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
+**Your models. Your routes.** Kitsune Router kết nối công cụ lập trình và SDK với các nhà cung cấp AI bạn chọn qua một gateway cục bộ. Bạn quản lý tài khoản, mô hình và thứ tự dự phòng. [ByKitsune](https://bykitsune.com) duy trì và tài trợ dự án; bạn không cần tài khoản ByKitsune. Dữ liệu cấu hình nằm trên máy của bạn, nhưng yêu cầu vẫn được gửi đến dịch vụ đã chọn.
 
-**Your models. Your routes.** Gateway AI ưu tiên cục bộ, trung lập giữa nhà cung cấp, do [ByKitsune](https://bykitsune.com) duy trì/tài trợ. Bạn chọn mô hình, tài khoản và thứ tự dự phòng; không bắt buộc tài khoản ByKitsune hay mua API hosted. Yêu cầu vẫn gửi tới upstream đã cấu hình, không phải suy luận offline.
+- [Bắt đầu nhanh](/vi/getting-started/quick-start/) nếu bạn cài lần đầu. Nếu đang dùng gateway, hãy [sao lưu trước khi nâng cấp](/vi/getting-started/installation/).
+- [Kết nối công cụ](/vi/integration/other-tools/) bằng khóa do gateway cấp, không dùng cookie đăng nhập bảng điều khiển hay khóa của nhà cung cấp.
+- [Tạo combo](/vi/features/combos/) và [xem mức sử dụng](/vi/features/quota-tracking/) trước khi cho phép nhiều mô hình cùng xử lý một yêu cầu.
 
 ## Nhà cung cấp ByKitsune chính thức
 
-ByKitsune được làm nổi bật là nhà cung cấp chính thức ở đầu danh sách. Trong **Providers**, chọn **Connect ByKitsune**, thêm khóa từ [trang khóa ByKitsune](https://bykitsune.com/dashboard?tab=keys), rồi chọn **Fetch Models**. API dùng `https://api.bykitsune.com/v1` với xác thực Bearer; dùng các route `bykitsune/<model-id>` được trả về. Bạn vẫn chọn tài khoản và thứ tự định tuyến.
-
-Tích hợp này thuộc mã nguồn hiện tại.
+Nếu muốn dùng dịch vụ của nhà tài trợ, chọn **Providers → Connect ByKitsune**, nhập [khóa ByKitsune](https://bykitsune.com/dashboard?tab=keys) rồi chọn **Fetch Models**. Gateway dùng xác thực Bearer với `https://api.bykitsune.com/v1`. Chọn đúng ID `bykitsune/<model-id>` được trả về. Nhãn **Official provider** không đặt thứ tự định tuyến hay cấp hạn mức.
 
 ## Trạng thái phát hành
 
-[Thay đổi trong 1.1.1](/vi/changelog/)
+**1.1.2** được phát hành ngày 23 tháng 12 năm 2026: [GitHub Release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) · [Gói trên npm](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2) · [Nhật ký thay đổi](/vi/changelog/). Dùng **Bun 1.4.4 trở lên** để cài và chạy. Kiểm tra riêng thẻ và digest của ảnh container.
+
+Nhánh `master` dùng JavaScript và Bun. Các sửa đổi sau thẻ `v1.1.2`, như tạm dừng định tuyến đến giờ đã chọn và tra cứu từng lần thử theo mã yêu cầu, chỉ có trong mã nguồn tương ứng. Không có bản phát hành hay đợt triển khai mới cho các sửa đổi đó.
 
 | Thành phần | Định danh |
 | --- | --- |
@@ -24,6 +26,8 @@ Tích hợp này thuộc mã nguồn hiện tại.
 
 ## Khả năng và giới hạn
 
-Chuyển đổi giao thức theo giới hạn từng route, combo/tài khoản tùy chọn, SQLite cục bộ và nén tùy chọn. Không đảm bảo hạn mức vô tận, tỷ lệ tiết kiệm cố định hoặc hoạt động liên tục. Ước tính không phải hóa đơn; chưa rõ không phải miễn phí. Đồng bộ cũ đã bỏ; truy cập từ xa là dịch vụ HTTPS có xác thực do bạn quản lý.
+Gateway chuyển đổi giao thức trong phạm vi từng tuyến hỗ trợ. Nén và dự phòng không bảo đảm mức tiết kiệm hoặc dịch vụ liên tục. Giá chưa biết không có nghĩa là miễn phí. Muốn [truy cập từ xa](/vi/deployment/cloud/), hãy tự quản lý điểm truy cập HTTPS có xác thực; gateway không tự đồng bộ dữ liệu lên đám mây.
 
-[Bắt đầu](/vi/getting-started/quick-start/) · [Cài đặt](/vi/getting-started/installation/) · [Tích hợp](/vi/integration/other-tools/) · [Di chuyển](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md). Giữ giấy phép MIT, thông báo bản quyền và công lao ZenRouter/9Router: [LICENSE](https://github.com/ByKitsune/kitsune-router/blob/master/LICENSE).
+**Google có thể đình chỉ hoặc khóa vĩnh viễn tài khoản** khi dùng OAuth của Gemini CLI hoặc Antigravity qua bên thứ ba. Hai cấu hình này mặc định tắt. Đọc [điều kiện và phạm vi chấp thuận](/vi/providers/subscription/) trước khi kết nối.
+
+Kitsune Router kế thừa mã nguồn của các dự án tiền thân (ZenRouter/9Router). Khi phân phối lại, hãy giữ giấy phép MIT và thông báo bản quyền trong [LICENSE](https://github.com/ByKitsune/kitsune-router/blob/master/LICENSE).

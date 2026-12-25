@@ -1,18 +1,14 @@
 # 故障排查
 
-先收集当前版本/SHA、绝对 `DATA_DIR`、准确路由与脱敏错误。不要为名称差异删除状态、覆盖工具配置或公开秘密。
+先记下网关版本、源码提交 SHA 或镜像摘要、出错时间、端点、完整路由 ID 和响应头 `x-request-id`。**请求中断不代表上游未受理。** 已有部分输出、工具调用、用量或任务编号时，先核对执行结果和账单，不要直接重发。
 
 ## 启动与迁移
 
-**Kitsune Router 1.1.1**. 安装前请核对发布标签、npm 包版本和容器镜像标签。 [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
-
-- 运行 `npm view @bykitsune/router@1.1.1 dist.integrity`，查询所用 registry 中该包的完整性信息。
-- 运行 `docker buildx imagetools inspect ghcr.io/bykitsune/kitsune-router:1.1.1`，使用当前 registry 访问权限查询镜像摘要和平台。
-- 旧 Node：需 >=22.19.0，迁移须支持 Node/Bun 原生 SQLite 快照，不做不安全原始复制。
-- 端口占用：仪表盘/API 共用 20128，识别拥有者并正常停止，不广泛 `pkill`/`kill -9`。
-- 状态空白：先查绝对路径和 `/app/data` 挂载；显式 `DATA_DIR` 阻止搬迁。
-- 迁移拒绝：停止源进程/辅助，查安全性、完整性、所有权及已有目标，不盲删锁。见 [迁移](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)。
-- 受限 Linux：生产不可读 same-UID 所有权仍拒绝继续，测试隔离不代表普遍允许非 root 搬迁。停止备份后，可显式 `DATA_DIR` 原地使用或请求特权审查，不能忽略权限。限定 UID 65534 smoke 不证明普遍支持或最终标签。
+- **命令不存在或找不到服务文件**：`bun --version` 应为 1.4.4 或更新版本。全局安装可用 `bun pm -g ls` 核对 [@bykitsune/router@1.1.2](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2)，再运行 `kitsune-router --check-install`。它不检查账户权限。容器另行[核验镜像摘要与平台](/zh-CN/deployment/cloud/)。
+- **端口被占用**：仪表盘和 API 共用 20128。查明现有监听进程和数据路径后再正常停服，不要批量终止进程。
+- **源码登录失败**：确认加载了仓库外的私有配置，`JWT_SECRET` 至少 32 个字符。升级时恢复原有有效值，不能重新运行[全新安装](/zh-CN/getting-started/installation/)的密钥生成步骤。
+- **账户或用量突然为空**：先停止写入，核对运行用户、绝对 `DATA_DIR` 和容器挂载。独立服务会切换工作目录。显式 `DATA_DIR` 阻止搬迁，但不阻止 schema 8 升级。
+- **升级或迁移被拒绝**：停止旧服务、托盘及辅助进程，保留完整私有备份。检查磁盘空间、快照完整性、写入进程和目标目录。不要复制正在使用的 SQLite 文件、删除锁或改版本号。受限 Linux 若无法核实同用户进程的所有权，可在停服备份后用绝对 `DATA_DIR` 原地启动，或请管理员复核。历史 UID 65534 测试未证明所有非 root 环境都能自动搬迁。[迁移与回滚](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)
 
 ## 客户端
 
@@ -22,6 +18,21 @@ curl http://localhost:20128/v1/models \
   -H "Authorization: Bearer $KITSUNE_ROUTER_API_KEY"
 ```
 
-用网关 key，不用上游 refresh token。OpenAI-compatible 使用 `/v1`；Claude Code 用源站；Codex 用 TOML、`kitsunerouter` 和 Responses。命令仍是 `kitsune-router`，保留其他设置。
+第一条仅检查网关和存储。若返回 503，先查看本地存储错误。第二条使用已签发的网关密钥，不是上游令牌。若它正常而客户端失败，核对最终请求路径：[Claude Code](/zh-CN/integration/claude-code/) 自行追加 `/v1/messages`，[Codex](/zh-CN/integration/codex/) 通过 TOML 中的 `kitsunerouter` 访问 `/v1/responses`。
 
-404/410 查准确模型；429/503 遵守重试/重置和取消；文档/参数不支持时显式换路由或请求，不静默删除。未知费用不是免费，估算不是账单。日志可含私密内容；不要上传目录、`.env`、密钥或证书。提交 [issue](https://github.com/ByKitsune/kitsune-router/issues) 时给最小脱敏复现。见 [运维](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md)。
+| 现象 | 下一步 |
+| --- | --- |
+| 400、`unsupported_parameter` | 按错误中的字段或内容块位置核对请求。先明确所选模型是否支持工具、文档、图片或输出限制，不要静默丢弃内容。 |
+| 401、403 或流中出现拒绝 | 区分网关密钥失效、上游需重新登录和服务政策限制。确认暂停、封禁或组织限制时停止发送，通过官方渠道处理，不换账户或代理重试。 |
+| 404、410 | 核对完整模型 ID、服务类型、启用状态和退役日期。目录可见不代表账户有权使用。 |
+| 429、503 | 区分限额、上游繁忙、网关容量和本地存储故障。只有确认允许重试时才按 `Retry-After` 或重置时间等待。 |
+| HTTP 200 后流中断、任务状态未知 | 查找完整终止事件、真实工具结果或上游任务 ID。已提交的图片、视频任务可能仍在计费。 |
+| `usage_acceptance_failed` 或 `x-should-retry: false` | 不自动重发。前者表示本地用量记录失败，不能据此认定推理未执行；先检查存储、用量队列和上游记录。 |
+
+## 在当前源码上追踪一次请求
+
+1. 1.1.2 发布后的 `master` 可从 **Console log** 的请求链接跳转到 **Usage → Details**。用完整、区分大小写的 `x-request-id` 检索。要找提前拒绝的请求，请取消“仅非零 token”筛选。
+2. 对照每次尝试的序号、组合路径、提供商、模型及状态。请求明细必须在事发前启用，只记录诊断元数据，不会还原历史提示词。没有明细不等于没有用量。
+3. 如需区分准备时间和等待上游响应头的时间，可设置 `KITSUNE_ROUTER_REQUEST_TIMING=1` 并重启。这两项都不等于首个文本 token 的延迟。流建立后超时，另查代理缓冲及[首块和停滞超时](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md#transport-budgets)。
+
+`KITSUNE_ROUTER_LOG_OMIT_SENSITIVE_HEADERS=1` 可让新请求日志文件省略敏感和控制类请求头名称，不会清除旧文件。`KITSUNE_ROUTER_ROUTE_HEADERS=1` 可能向所有客户端暴露路由名称，默认关闭。提交 [issue](https://github.com/ByKitsune/kitsune-router/issues) 时只提供最小脱敏复现，不上传 `.env`、日志目录、令牌、签名 URL、原始提示词或证书。[诊断说明](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md#trace-a-failed-request)

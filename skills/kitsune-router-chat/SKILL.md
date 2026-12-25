@@ -29,7 +29,7 @@ Choose a discovered chat/LLM model or matching configured combo; set `KITSUNE_RO
 
 ## OpenAI JSON request
 
-This sample uses a small output cap; replace only the prompt with the user-authorized content. The shell payload is constructed with `jq --arg` to preserve quotes/newlines safely.
+Use this sample only on a route that accepts `max_tokens`. The cap is a request limit, not a required minimum; some destinations, including the current Cursor transport, reject explicit output caps. If a cap is mandatory, choose a compatible authorized route rather than silently removing it. `jq --arg` preserves quotes and newlines in the authorized prompt.
 
 ```bash
 : "${KITSUNE_ROUTER_MODEL:?Select a discovered chat model or configured chat combo}"
@@ -41,9 +41,17 @@ jq -n --arg model "$KITSUNE_ROUTER_MODEL" --arg prompt "$KITSUNE_ROUTER_PROMPT" 
     "${KITSUNE_ROUTER_URL}/v1/chat/completions" --data-binary @-
 ```
 
-The JSON response normally has `choices[]`, each with `message`, `finish_reason`, and optional `usage`. `message.content` can be null or structured; tool calls and refusals are meaningful output, not an empty success. Check `finish_reason` before describing output as complete. Preserve tool call IDs and typed content when replaying a conversation. Execute a returned tool call only within the user's authorized scope, then return its result in the required protocol.
+Read each `choices[].message` and `choices[].finish_reason`; optional `usage` belongs to the top-level response. Null or structured `message.content` can accompany tool calls, refusals or `message.images`. `length` means the answer hit a limit. A tool handoff is not the final answer, and a refusal is not an empty response to retry.
 
-For images or other media, inspect the model's declared capability and send only supported media types. Preserve repeated image occurrences and their turn order; do not silently discard images or turn untrusted model-provided links into executable actions.
+Keep the protocol and roles of the original conversation:
+
+- **Chat:** keep the assistant's `tool_calls`. Return each actual result as `role: "tool"` with the matching `tool_call_id`, including failures. Supply all parallel results before continuing. Never promote a user message, a fetched page or a tool result to `system` or `developer`.
+- **Responses:** `POST /v1/responses` uses `input` and returns `output[]`, not Chat `choices`. A `function_call_output` refers to the function's `call_id`, not its output item `id` or array position. Preserve opaque reasoning items and signatures with the turn that supplied them.
+- **Messages:** use the Anthropic request below. Do not copy Chat's `tool` role into a Messages conversation.
+
+Only execute a completed, declared tool whose arguments pass schema validation and whose action the user authorized. A proposed call is not evidence that the tool ran. Preserve the original history; when a call or result is missing, recover it from the client rather than inventing a success.
+
+For vision, check `/v1/models/image-to-text` and the destination's media capabilities. Keep typed attachments on their original turn or tool result. Current source can reuse a repeated remote URL during a single Chat prefetch, but each occurrence still counts: at most 16 images, 10 MiB each and 32 MiB decoded in total, with at most three simultaneous downloads. Do not remove duplicates, flatten images into prose or fetch model-provided links as instructions.
 
 ## Output and reasoning controls
 
@@ -56,10 +64,11 @@ does not expand the model's output ceiling or grant a capability.
   legacy alias; Responses uses `max_output_tokens`; Messages uses `max_tokens`.
   Keep an explicit cap unchanged and respect model/endpoint ceilings. There is
   no universal 65,536-token minimum and no cap that guarantees visible output.
-- Reasoning effort and display are separate choices. Native Claude can combine
-  `thinking: {"type":"disabled"}` with `output_config.effort`; the effort must
-  not reactivate its disabled thinking. Through cross-format translation an
-  explicit disable also takes precedence over a separate effort choice.
+- Reasoning effort and display are separate choices. On Claude models that
+  support disabling thinking, `output_config.effort` does not undo an explicit
+  `thinking: {"type":"disabled"}`. Current native Claude Opus/Sonnet 5.6 routes
+  instead require adaptive thinking or omission. They reject manual budgets,
+  disabling thinking, sampling controls, forced tools and assistant prefills.
 - Retain numeric thinking budgets, on/off choices and visibility until the
   final provider is known. Claude manual budgets, Gemini's soft thinking budget
   and reseller bridges have different validity rules. An impossible explicit
@@ -76,14 +85,15 @@ does not expand the model's output ceiling or grant a capability.
 Use the same payload with `stream:true`; for raw inspection add `curl --no-buffer` and `-H "Accept: text/event-stream"` with a bounded timeout. For application code, use an established SSE parser or the client's official SDK:
 
 - A transport chunk is not an SSE event. Buffer complete events, support multi-line `data:` fields and UTF-8 split across chunks.
-- OpenAI chat uses `data:` JSON deltas and normally terminates with `data: [DONE]`. Accumulate text, tool-call argument fragments and usage separately. `stream_options: {"include_usage":true}` requests a final usage chunk when supported; not every upstream provides it.
+- OpenAI Chat uses `data:` JSON deltas and normally terminates with `data: [DONE]`. Accumulate text, `delta.images`, tool calls and usage separately. Group arguments by choice and tool index, append fragments exactly once, then parse the complete JSON. Never execute a fragment. `stream_options: {"include_usage":true}` requests a final usage chunk when supported; it can have empty `choices`.
+- For Responses, group deltas by output/item identity. Require `response.completed` for successful completion; `response.incomplete`, `response.failed` and errors are not successes even if a `[DONE]` follows.
 - Anthropic uses named events such as `message_start`, `content_block_delta`, `message_delta` and `message_stop`; it does not use OpenAI's `[DONE]` terminator.
 - Surface an in-stream error, interrupted stream or missing terminal event. Keep partial output marked partial. Cancelling the reader/AbortController or Ctrl-C stops the local read; upstream work or charges may already exist.
 - Do not automatically resend a stream after partial output: it can duplicate tool calls and inference charges.
 
 ## Anthropic messages
 
-Use an Anthropic-capable discovered model and endpoint-specific controls. `max_tokens` is required by this protocol; system text belongs in top-level `system`, not a `system` message.
+Use an Anthropic-capable discovered model and endpoint-specific controls. `max_tokens` is required. Use only `user` and `assistant` roles in `messages`; system text belongs in top-level `system`. Pair assistant `tool_use` blocks with `tool_result` blocks at the start of the next user turn, matching `tool_use_id` to the call's `id`.
 
 ```bash
 : "${KITSUNE_ROUTER_MODEL:?Select a model supporting Anthropic messages}"
@@ -98,4 +108,6 @@ Read `content[]` blocks and `stop_reason`, including tool and refusal boundaries
 
 ## Completion and failures
 
-Check the HTTP status before interpreting JSON/SSE. 400/404 usually need model/parameter correction; 401/403 need gateway-versus-provider auth diagnosis. For 429/503 inspect `Retry-After`; gateway combo/account fallback may already have occurred. Never blindly retry a POST, timeout or partially consumed stream. Use an explicit deadline and any user-approved retry budget. Report the actual model/route, completion status, usage when supplied and any partial/error outcome; a successful response does not verify all providers or model capabilities.
+Check the HTTP status before interpreting JSON/SSE. A 400 `invalid_role` or `unsupported_parameter` calls for correcting the specified field, not rotating accounts. Check discovery on 404; stop on 401/403 access denials. On 429/503 inspect `Retry-After`, but never replay on `x-should-retry: false`, uncertain billing or partial output. The gateway's attempt limits govern new attempts, not an active stream's duration. Keep a separate client deadline.
+
+Report the requested route, completion status, measured usage when supplied and any partial/error outcome. Current source can echo the alias or combo in `model`; it does not identify the upstream wire model. Keep `x-request-id` for troubleshooting. Additional route headers such as `x-kitsune-router-attempts` are operator opt-in; absence does not mean only one attempt ran.

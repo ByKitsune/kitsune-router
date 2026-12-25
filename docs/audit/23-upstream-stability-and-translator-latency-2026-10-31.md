@@ -1,5 +1,7 @@
 # Stability and translator latency follow-up — 2026-10-31
 
+> The [benchmark instructions](../../tests/README.md#local-translator-latency-benchmark) now use Bun. Compare identical input and output fixtures before interpreting historical latency changes.
+
 Review date uses Asia/Jakarta. Fork base: `81765193a491a262e6aabaaa2aa27198a68e35bf`.
 This follow-up adapts verified defects to the current fork; it does not replace
 immutable releases, claim live-provider acceptance, or publish/deploy artifacts.

@@ -1,6 +1,7 @@
 # ZenRouter 0.9.13 technical changelog
 
 > **Kitsune Router archive:** this dated ZenRouter record keeps its original names, artifacts and evidence; it is not current installation or verification guidance. See [current docs](INSTALLATION.md) and [migration](MIGRATION.md).
+> The later [speed and pricing rules](PROCESSING-SPEED.md#eligibility-and-cost) use the delivered `service_tier`, not `reasoning.effort` or the requested speed. A [Codex public API price comparison](audit/2026-12-22-codex-pricing.md#rates-and-accounting) is not a subscription invoice.
 
 Release date: **2026-10-19** · Previous release: **0.9.12**.
 

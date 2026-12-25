@@ -1,12 +1,29 @@
 # Registro de cambios
 
-## Kitsune Router 1.1.2 — Código fuente candidato
+## Después de 1.1.2: cambios en el código fuente
 
-Esta entrada describe el código fuente preparado para una futura publicación. Las copias de seguridad de la base de datos desde el panel requieren la contraseña actual y una clave de API activa del gateway. Los extras de Headroom usan un entorno Python aislado y los enlaces de su panel permanecen dentro del proxy de Kitsune. Las correcciones de compatibilidad conservan los catálogos de modelos por cuenta de Kiro, los resultados de herramientas de Codex y el uso de tokens informado por Antigravity. [Registro técnico](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.1.2.md)
+La rama `master` de JavaScript y Bun mantiene la versión `1.1.2` y el esquema 8 de SQLite. Los cambios posteriores a la etiqueta se identifican por su commit; no forman parte del paquete publicado ni indican un nuevo despliegue. La rama `rust` es independiente.
 
-El panel de herramientas CLI muestra la versión verificada del editor de cada cliente. El catálogo incorpora rutas de chat y avisos de retirada, y actualiza las tarifas de entrada, salida y caché. [Versiones de clientes](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-12-client-releases.md) · [Modelos y precios](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-12-modelsdev-refresh.md)
+- En [Providers](/es/features/smart-routing/) puedes pausar la selección de una cuenta hasta una hora local concreta sin cancelar las solicitudes en curso. Las comprobaciones de credenciales se distinguen de las pruebas de modelos, que pueden generar cargos.
+- En [Uso](/es/features/quota-tracking/) puedes revisar una actualización de las estimaciones antes de aplicarla. **Console log** y **Usage → Details** permiten seguir los intentos de una solicitud por su ID exacto si se registraron los detalles.
+- [Token Saver](/es/features/combos/) permite excluir funciones de compresión o instrucciones para combos concretos, incluso anidados. Las reglas solo desactivan funciones.
+- Se corrige el tratamiento de argumentos de herramientas y archivos adjuntos. Las rutas compatibles aceptan ediciones de imágenes en JSON o multipart. Las acciones nativas de [Gemini](/es/integration/other-tools/) para contar tokens y obtener vectores requieren una conexión apta con clave de API.
+
+## Kitsune Router 1.1.2 — 23 de diciembre de 2026
+
+[Versión publicada en GitHub](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) · [@bykitsune/router@1.1.2](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2) · [Notas de la versión](https://github.com/ByKitsune/kitsune-router/blob/v1.1.2/releases/RELEASE_NOTES_v1.1.2.md)
+
+El lanzador y el servidor requieren **Bun 1.4.4 o posterior**. La publicación en GHCR se comprueba por separado. Antes de actualizar, detén todos los procesos que escriban datos y guarda una copia privada del directorio completo con sus secretos. El [esquema 8](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md#schema-8-client-keys-in-usage-records) sustituye las claves de cliente en los registros de uso por identificadores y etiquetas enmascaradas. La configuración y las copias anteriores siguen siendo confidenciales.
+
+La versión añade límites opcionales de intentos por modelo y de consumo por cuenta de Codex y Claude Code. El catálogo público ya no anuncia proveedores de pago inactivos por el mero hecho de no haber conexiones. La vista de uso por clave distingue hoy, los últimos 30 días y todo el historial conservado.
+
+Las copias y restauraciones de la base de datos desde el panel requieren una sesión iniciada, la contraseña actual y una clave de API activa del gateway. Los extras de Headroom usan un entorno Python aislado y los enlaces de su panel permanecen dentro del proxy de Kitsune. Las correcciones de compatibilidad conservan los catálogos de modelos por cuenta de Kiro, los resultados de herramientas de Codex y el uso de tokens informado por Antigravity. [Registro técnico](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.1.2.md)
+
+El panel de herramientas CLI muestra la versión de cada cliente que se verificó con su distribuidor, no necesariamente la instalada en tu equipo. El catálogo incorpora rutas de chat y avisos de retirada, y actualiza las tarifas de entrada, salida y caché. [Versiones de clientes](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-12-client-releases.md) · [Modelos y precios](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-12-modelsdev-refresh.md)
 
 El catálogo del 12 de diciembre incorpora rutas de GPT-6.3 Astra para Codex y para la API de OpenAI. Las dependencias incluyen Next.js 16.5.1 y Playwright 1.66.0.
+
+Las entradas anteriores se conservan como registro histórico. Los comandos, resultados de pruebas y estados de publicación que figuran a continuación corresponden a cada versión, no a la [instalación actual](/es/getting-started/installation/).
 
 ## Kitsune Router 1.1.1
 

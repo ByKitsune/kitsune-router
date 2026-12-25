@@ -1,5 +1,7 @@
 # Model catalog sources and subscription limits
 
+> The [later pricing inventory](2026-12-22-model-pricing.md) and [history update workflow](2026-12-22-price-history.md) separate observed rates from manual overrides and old usage quotes.
+
 The bundled models.dev capture contains 9,887 model records across 327 products. Compared with the December 3 capture, 141 product/model pairs appeared, 67 disappeared and 548 changed. Updates include 117 price objects and 101 limit objects. Across both captures, 46 existing records gained a deprecation flag and 11 had it cleared. The current catalog marks 599 records deprecated. A product-specific deprecation or delisting needs a check against that provider before changing a saved router alias. [Capture and comparison](data/2026-12-06-modelsdev-source.json) · [Previous capture](data/2026-12-03-modelsdev-source.json)
 
 Kitsune bundles 2,231 price references for 46 mapped router products. The existing billing rules admit 442 of these as short-lived text-token estimates. Historical requests keep the observation that applied to their timestamp, including the December 3 tariffs. OpenCode Zen now uses the `opencode` capability product for its exact model IDs. OpenCode Go uses the separate `opencode-go` product and its allowance terms. [Pricing observations](../../open-sse/providers/metadata/modelsDevPricing.js) · [Product mapping](../../open-sse/providers/catalogProviders.js)

@@ -1,8 +1,21 @@
 # 変更履歴
 
-## Kitsune Router 1.1.2 — リリース候補のソース
+## 1.1.2 公開後のソース変更（未リリース）
 
-この項目は公開に向けて準備中のソースコードについて記載しています。ダッシュボードからデータベースをバックアップするには、現在のパスワードと有効なゲートウェイの API キーが必要です。Headroom の追加機能は独立した Python 環境を使い、ダッシュボード内のリンクは Kitsune のプロキシ経由で開きます。互換性の修正により、Kiro のアカウント別モデルカタログ、Codex のツール実行結果、Antigravity が報告するトークン使用量を維持します。 [技術変更履歴](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.1.2.md)
+9Router と CLIProxyAPI の変更を参考に、JavaScript 版 `master` で次の点を修正しました。バージョン表記は 1.1.2、SQLite スキーマは 8 のままです。下記は公開済みのランチャーとは別の変更で、新たなリリースやデプロイは行っていません。
+
+- [アカウント選択](/ja/features/smart-routing/)では、接続ごとに新規ルーティングを一時停止できます。試行上限を守り、処理済みの要求や課金の有無を判断できない生成を安易に再送しません。
+- モデルの種類と接続ごとの選択を区別し、ツール引数の断片や画像を対応する呼び出しに結び付けます。対応先では `/v1/images/edits` に JSON または multipart で画像を渡せます。Gemini のトークン数取得・埋め込みは[対象の API キー接続](/ja/providers/cheap/)に限ります。
+- [Token Saver の除外規則](/ja/features/combos/)は入れ子のコンボにも適用できます。[使用量](/ja/features/quota-tracking/)では履歴の見積もりを更新する前に影響を確認できます。
+- [診断](/ja/troubleshooting/)では、リクエスト ID を使ってコンソールと任意記録のリクエスト詳細を照合し、試行番号やコンボの経路を追跡できます。
+
+## Kitsune Router 1.1.2 — 2026年12月23日
+
+[GitHub Release v1.1.2](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) · [npm レジストリの @bykitsune/router@1.1.2](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2) · [技術変更履歴](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.1.2.md)
+
+インストールと実行には **Bun 1.4.4 以上**が必要です。コンテナーの公開状況とダイジェストは別途確認してください。旧環境を停止し、秘密情報を含めてデータ一式を非公開の場所にバックアップしてから[更新](/ja/getting-started/installation/)します。SQLite スキーマ 8 では使用量の記録に生のクライアントキーではなく識別子と伏せ字のラベルを使います。設定や古いバックアップに含まれるキーまでは消去されません。
+
+ダッシュボードからデータベースをバックアップ・復元するには、ログインに加えて現在のパスワードと有効なゲートウェイの API キーが必要です。Headroom の追加機能は独立した Python 環境を使い、ダッシュボード内のリンクは Kitsune のプロキシ経由で開きます。互換性の修正により、Kiro のアカウント別モデルカタログ、Codex のツール実行結果、Antigravity が報告するトークン使用量を維持します。
 
 CLI ツール画面に開発元で確認したバージョンを表示します。モデル一覧にチャット用の経路と提供終了予定を追加し、入力・出力・キャッシュの料金を更新しました。 [クライアントのバージョン](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-12-client-releases.md) · [モデルと料金](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-12-modelsdev-refresh.md)
 

@@ -1,5 +1,7 @@
 # Token Saver upstream releases on December 12, 2026
 
+> For operation with these components, see [Token Saver scope](../OPERATIONS.md#token-saver-scope). A configured helper may receive prompt data; a skipped saver is not an installation failure.
+
 | Component | Publisher release | Kitsune integration |
 | --- | --- | --- |
 | RTK | `v1.3.0` at `b3693b49c56ce2bf8d6529600a8a586345a6f226`. `dev-1.4.0-rc.720` is a pre-release. [Stable release](https://github.com/rtk-ai/rtk/releases/tag/v1.3.0) · [Pre-release](https://github.com/rtk-ai/rtk/releases/tag/dev-1.4.0-rc.720) | The JavaScript filters retain their `v1.2.1` baseline and selected `v1.3.0` fixes. Kitsune processes captured tool output. The upstream application's command rewriting, hooks, and native execution are outside this integration. |

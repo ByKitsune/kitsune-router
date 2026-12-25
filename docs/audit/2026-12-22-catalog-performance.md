@@ -1,5 +1,7 @@
 # Provider discovery and catalog performance, 2026-12-22
 
+> The [current measurement report](2026-12-25-upstream-reliability.md#resource-measurements) measures separate request-path work. It does not claim that the long catalog rebuild outlier below disappeared.
+
 Reviewed [9router #6201](https://github.com/decolua/9router/issues/6201), [PR #6216](https://github.com/decolua/9router/pull/6216), [#6224](https://github.com/decolua/9router/issues/6224) and [#1675](https://github.com/decolua/9router/issues/1675) against upstream `e6214d7`, including [7c6e4c5](https://github.com/decolua/9router/commit/7c6e4c5a1e665850a0b53e1f88fef3f95b204556).
 
 ## Behavior

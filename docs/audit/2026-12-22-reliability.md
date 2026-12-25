@@ -1,5 +1,7 @@
 # JavaScript routing and reliability follow-up, December 22, 2026
 
+> The [current routing guide](../LOAD-BALANCING.md) covers pauses, equal-timestamp rotation and the difference between an attempt budget and a confirmed account stop.
+
 The baseline is [Kitsune b36fbd17](https://github.com/ByKitsune/kitsune-router/commit/b36fbd17a68790f3b2aa0b076f4fa23a532348f1). This pass builds on the [October–December issue index and nine 9Router releases](2026-12-22-9router-ports.md), including [v0.6.5](https://github.com/decolua/9router/blob/e6214d74f5830fb8f2301cdf449d471031f0e154/CHANGELOG.md). The links below separate reports from behavior reproduced in Kitsune. All measurements use synthetic inputs. No paid requests or production credentials were used.
 
 | Upstream reports and related changes | Result in Kitsune | Verification |

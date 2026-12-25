@@ -10,12 +10,15 @@ API key: an issued Kitsune Router gateway key
 Model: exact enabled model ID or a combo you created
 ```
 
-Start Kitsune Router, connect a permitted upstream, create/copy a gateway key and inspect `/v1/models` first. Configure each Continue model role you intend to route. A chat route does not automatically provide embeddings or autocomplete: choose supported endpoint/model kinds separately.
+Start Kitsune Router, connect a permitted upstream and copy an issued gateway key first. In Continue versions using `config.yaml`, merge the entry under `models` with `provider: openai` and `apiBase` set to the URL above. Follow the [installed configuration reference](https://docs.continue.dev/reference) for roles and secret storage.
+
+- **Chat:** choose an exact route from authenticated `/v1/models`. Configure autocomplete separately; a working chat request does not establish autocomplete support.
+- **Indexing:** open **Media providers → Embedding** and inspect `/v1/models/embedding`. Choose an embedding model for `/v1/embeddings`, not a chat combo. Before switching embedding models, check whether your index needs rebuilding.
 
 The custom provider identifier, when needed, is **`kitsunerouter`**. The executable is **`kitsune-router`**. Review any dashboard-generated preset and preserve other providers, context sources and editor settings. Store keys privately, never in committed examples.
 
 ## Check failures
 
-Use `/api/health` for gateway/storage health and a small real client request for the required protocol. A catalog listing is not proof of tool/media support or account access. Honor retry deadlines and cancellation; avoid multiplying paid retries across client and gateway.
+If chat works but indexing fails, check the embedding model's exact ID and connection. Try one small input before restarting a batch. `/api/health` checks gateway/storage health only. A 429 on a batch is a reason to pause and respect `Retry-After`, not to restart the whole index in parallel. See [quota tracking](/en/features/quota-tracking/).
 
 For remote access use your own authenticated HTTPS `/v1` service. No ByKitsune account or hosted provider order is required. See [integration reference](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md) and [troubleshooting](/en/troubleshooting/).

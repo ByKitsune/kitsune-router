@@ -1,5 +1,7 @@
 # 9Router and CLIProxyAPI review through December 2, 2026
 
+> Follow [the December 16 batch](2026-12-16-upstream-issue-batch.md) and [the December 25 results](2026-12-25-upstream-reliability.md) for the next review stages. Previously covered cases stay separate from newly fixed ones.
+
 This review covers November 1 through December 2, 2026 UTC. The Kitsune
 comparison base is `161015a899c057d7dc84877eb2f68be87555f55d`, 36 commits
 after the published `v1.0.8` tag. The changes described as adapted below are

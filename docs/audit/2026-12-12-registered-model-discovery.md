@@ -1,5 +1,7 @@
 # December 12 registered model discovery
 
+> The [December 22 discovery measurements](2026-12-22-catalog-performance.md) predate account-scoped refresh corrections. See [current catalog guidance](../OPERATIONS.md#health-and-model-discovery) for verification.
+
 This review compares the built-in routes at `a717fcb2` with the December 12 models.dev observation and public publisher catalogs. The comparison uses a route's literal upstream model ID within the mapped product. Account-issued catalogs and operator-defined aliases can supply additional IDs. [Pinned models.dev observation](2026-12-12-modelsdev-refresh.md) · [Catalog product mapping](../../open-sse/providers/catalogProviders.js)
 
 | Measure | Before | After |

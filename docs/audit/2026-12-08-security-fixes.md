@@ -1,5 +1,7 @@
 # Security follow-up on December 8, 2026 WIB
 
+> Use [the current disclosure procedure](../../SECURITY.md#reporting-a-vulnerability) for new reports. The current [logging boundary](../OPERATIONS.md#logging-bounds-and-sharing) also covers historical imported data.
+
 This note records the local fixes made after the audit snapshot in
 [`04-security-audit.md`](04-security-audit.md) and
 [`03-app-surface-and-request-flow.md`](03-app-surface-and-request-flow.md).

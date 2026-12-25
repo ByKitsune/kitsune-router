@@ -1,5 +1,7 @@
 # JavaScript provider transport review, 22 December 2026
 
+> The [current transport limits](../OPERATIONS.md#transport-budgets) distinguish cold connections, response headers, JSON body reads and streaming stalls. The wire measurements below cover an earlier code revision.
+
 We compared the [Kitsune JS baseline](https://github.com/ByKitsune/kitsune-router/commit/1ebf8e7fad76c1da0f99d4c7628b00cc5d6c706c) with [9Router's November and December history](https://github.com/decolua/9router/commits/e6214d74f5830fb8f2301cdf449d471031f0e154/) and [changelog through 0.6.5](https://github.com/decolua/9router/blob/e6214d74f5830fb8f2301cdf449d471031f0e154/CHANGELOG.md). This review covers the request paths below. Upstream credit goes to decolua and contributors under the [MIT license](../../LICENSE).
 
 ## Changes to outgoing requests

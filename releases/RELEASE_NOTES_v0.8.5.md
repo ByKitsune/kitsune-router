@@ -1,6 +1,8 @@
 # 🌿 ZenRouter v0.8.5 Release Notes
 
 > **Kitsune Router archive:** original ZenRouter release record; old names/artifacts and dated verification are preserved, not republished as Kitsune 0.x. Use [current docs](../docs/INSTALLATION.md) and [migration](../docs/MIGRATION.md).
+> [0.8.0 — September catalog](RELEASE_NOTES_v0.8.0.md) · [0.8.6 — Codex cache and reasoning counters](RELEASE_NOTES_v0.8.6.md)
+> The image and search examples are not proof of present access. Review the [Google OAuth suspension risk](../docs/audit/2026-12-22-js-router.md#google-oauth-risk) before connecting Antigravity.
 
 ZenRouter `v0.8.5` is a major performance, accuracy, and ecosystem release featuring support for the latest **September 2026** models (OpenAI GPT-6 Astra/Sol/Luna, Z.ai GLM-5.3, Qwen 3.8, DeepSeek V4.1 Flash), enhanced Google Search grounding via Antigravity, multi-reference image generation & editing, exact prompt caching detection, accurate token cost calculation, and critical security hardening.
 

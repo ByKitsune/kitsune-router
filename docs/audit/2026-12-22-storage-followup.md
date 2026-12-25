@@ -1,5 +1,7 @@
 # Usage reporting and slow dashboard readers
 
+> The [schema 8 migration](../MIGRATION.md#schema-8-client-keys-in-usage-records) supersedes the raw-key index described here. Use [per-key reports](../OPERATIONS.md#per-key-usage-reports) with IDs, not embedded keys.
+
 22 December 2026 · JavaScript master · baseline `b36fbd17`
 
 ## What changed

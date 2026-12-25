@@ -6,11 +6,17 @@
 
 The `@bykitsune/router` 1.1.2 package includes the production server and requires Bun >=1.4.4. The linux/amd64 image `ghcr.io/bykitsune/kitsune-router` has an independent publication workflow. Check its tag and digest separately. [npm package](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2) · [1.1.2 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2)
 
+The source branch has [changes after the 1.1.2 tag](audit/2026-12-25-upstream-reliability.md). To test them, use a [source checkout](#source-checkout) and record its commit. The package version alone does not identify a source build. Updating a checkout does not replace an installed launcher or running container.
+
 ### Historical distribution records
 
 **1.0.2 source verified; container published privately; npm denied at that check.** Runtime tag stays at `65c8b97d783becab3f1e1210d2ab9ce67992e13b` (9,041 passed, 100 skipped, zero failures). Recovery `40485038668` published GHCR `1.0.2` and `latest`, with independent authenticated digest/provenance/SPDX readback and published-image smoke. The package was **private** at that recorded readback and anonymous grants returned HTTP 401. npm publication received E403 with public readback HTTP 404; token replacement had not been confirmed. No GitHub Release 1.0.2 or production deployment was established. These historical results do not determine current-release availability. See [1.0.2 evidence](CHANGELOG_v1.0.2.md).
 
 `v1.0.1` remains at `745834026a5a9f55dffce40c0ad01bf3106e8237`: its GHCR gate failed before login/push; npm publish failed with cause not yet known and public readback HTTP 404 on 2026-10-27. No canonical GHCR 1.0.1 image was published and no GitHub Release was created. `v1.0.0` remains at `390a65677c06a30084386d2a2adf8b0c48709281`, without npm/GHCR publication after its migration-test failure. Neither tag moves. See [1.0.2 status](../releases/RELEASE_NOTES_v1.0.2.md), not archived attempt commands. Original 0.x artifacts are unchanged.
+
+### npm 11.17 script review
+
+This applies only to the historical 1.0.8 transaction. The [original review and evidence](audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md#npm-1117-review-and-transaction-scope) explain its script policy. Do not carry an npm approval into a Bun installation.
 
 ## Launcher 1.1.2
 
@@ -125,13 +131,31 @@ requires a completed existing production bundle; it does not enable development
 mode. A failed clone/build remains on disk for diagnosis. Review its error and
 retry after fixing it; preserve operator changes and state.
 
-When the installer selects Bun, source and global commands use a launcher pinned to that Bun executable and the installed CLI entry point. Verification invokes the launcher users will run; source verification also requires `--check-install`. Root Debian/Ubuntu NodeSource setup runs directly, while non-root privileged setup retains `sudo -E`. These installer contracts do not certify live registry lifecycle execution on every Bun/platform combination.
+The Bun installer pins the wrapper to the selected Bun executable and installed CLI entry point. Verification invokes the launcher users will run. Source verification also requires `--check-install`. That verifies the installation layout, not provider authorization or a particular platform's tray behavior.
 
 Bun launchers are installed with mode `0755`. On repeat global installation the installer temporarily retains only its own marked wrapper so Bun can recreate the package bin; if the package command fails before replacing that bin, the old wrapper is restored. An unrelated regular command is not retired as a managed wrapper. A directory or a symlink to a directory cannot be used as the launcher destination. Keep the reported backup if Bun changes the destination and then fails; inspect that result before retrying.
 
 Source `--check-install` also requires the custom server's startup files (`custom-server.js`, `shutdown-lifecycle.cjs`, and `cli/hooks/dataDirectory.js`) alongside the generated `server.js` and build ID. These entries must be files. Partial source output is skipped in favor of a complete packaged `cli/app`, when present; otherwise the check fails with rebuild/reinstall guidance.
 
 Review the external `kitsune-router.source.env` before starting. On a fresh install choose a writable absolute state path, a strong initial password, and fresh private API/identity secrets instead of published example values. On upgrades keep all effective existing values; changing them can invalidate stored credentials and sessions. A commented or too-short existing `JWT_SECRET` must be corrected deliberately, not assumed usable because the file exists.
+
+### Supervised source launcher
+
+On current `master`, a service manager can run the built checkout without a desktop menu or tray:
+
+```bash
+bun --no-env-file cli/cli.js --foreground --host 127.0.0.1 --no-browser --skip-update
+```
+
+Supply the existing absolute `DATA_DIR` and secrets in the service environment. The supervisor owns restarts. Do not combine `--foreground` with `--tray`. A bind conflict is a startup failure, not authorization to close the listener. Identify the existing service before stopping it. Send a normal termination signal and allow the [shutdown window](OPERATIONS.md#transport-budgets) before escalation.
+
+### Updates and shutdown on current source
+
+A dashboard shutdown request targets the current server, not every process using the same port. HTTP 202 acknowledges the request. It does not establish that the server has stopped. If the result is uncertain, check the running process before issuing another command.
+
+Automatic replacement requires the supported global Bun launcher with a separate state directory. A source checkout, externally supervised service, local installation or installation with state inside the package needs a manual update. Back up the private `DATA_DIR`, stop the relevant service, update by its original installation method and verify readiness after restart. Do not run a second instance to force a listener off the port.
+
+For a supported update, the launcher waits for its own server to drain. Treat the returned `statusToken` as a temporary secret. The loopback status request to `http://127.0.0.1:20129/update/status` requires it as a bearer token, not as a URL parameter. A rejected installation or an unconfirmed listener after restart can require manual recovery. Do not assume the new version is running from HTTP 202 alone.
 
 ## First configuration
 
@@ -200,8 +224,9 @@ through the engine actually in use.
 [SQLite WAL-reset fix](https://sqlite.org/wal.html#the_wal_reset_bug) ·
 [Bun SQLite](https://bun.com/docs/runtime/sqlite#wal-sidecar-file-cleanup)
 
-The CLI launcher can stop an existing Kitsune process when starting up. For
-deliberately managed same-host replicas, start each production server directly
+Older launchers can stop another process during startup. Current source
+launchers no longer sweep the machine for port owners. For deliberately
+managed same-host replicas, start each production server directly
 under a supervisor with its own listener and coordinate upgrades and auxiliary
 processes. Use the same time zone for all replicas so local-day usage buckets
 align. Each gateway tracks its own active requests and in-flight account

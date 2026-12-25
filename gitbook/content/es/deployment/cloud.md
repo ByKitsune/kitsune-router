@@ -1,37 +1,57 @@
 # Despliegue VPS y contenedores
 
-**Kitsune Router 1.1.1**. Consulta la etiqueta de la versión, el paquete npm exacto y la imagen etiquetada antes de instalar. [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
-
-Remoto es un gateway **administrado por ti**, no un endpoint incluido. Localhost es la máquina que hace la solicitud. No exige cuenta ByKitsune ni orden de proveedores.
+El acceso remoto requiere un servidor que administres tú. No hay una instancia alojada incluida ni sincronización automática con la nube. Publica solo la entrada HTTPS autenticada y limita el acceso al panel de administración.
 
 ## Fuentes
 
-Usa Bun >=1.4.4, dependencias bloqueadas y build de raíz según [instalación](/es/getting-started/installation/). Configura servicio con `DATA_DIR` privado absoluto, secretos estables y contraseña fuerte; no publiques claves en unidades o imágenes.
+Para un VPS, sigue la [instalación desde el código fuente](/es/getting-started/installation/) con Bun 1.4.4 o posterior. Anota el commit y entrega al servicio el `DATA_DIR` absoluto y los secretos existentes mediante un entorno privado. No los incluyas en la imagen ni en la compilación.
+
+En `master`, después de compilar, un supervisor puede ejecutar el lanzador en primer plano, sin menú, bandeja ni reinicios internos. Desde la raíz, con el entorno del servicio ya configurado:
+
+```bash
+bun --no-env-file cli/cli.js --foreground --host 127.0.0.1 --no-browser --skip-update
+```
+
+Esta opción del código fuente posterior a 1.1.2 no actualiza el paquete publicado. Si el puerto está ocupado, identifica el servicio que lo usa antes de detenerlo.
 
 ## Contenedores
 
-El ejemplo de Compose usa `ghcr.io/bykitsune/kitsune-router:1.1.1` para Linux amd64.
+La [publicación de 1.1.2 en GitHub](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) y la del [paquete del lanzador](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2) no confirman que puedas descargar la imagen de GHCR. Comprueba la etiqueta con tu acceso al registro:
+
+```bash
+docker buildx imagetools inspect ghcr.io/bykitsune/kitsune-router:1.1.2
+```
+
+Si la inspección falla o no figura `linux/amd64`, no uses este ejemplo sin resolver antes la disponibilidad o la plataforma. Para fijar la imagen, asigna a `KITSUNE_ROUTER_IMAGE_DIGEST` el valor `sha256:…` verificado. Esa variable es solo para este ejemplo de Compose. Define también `INITIAL_PASSWORD` en un entorno privado. El montaje `./data` es para una instalación nueva; si actualizas, conserva el volumen existente.
 
 ```yaml
 services:
   kitsune-router:
-    image: ghcr.io/bykitsune/kitsune-router:1.1.1
+    image: ghcr.io/bykitsune/kitsune-router@${KITSUNE_ROUTER_IMAGE_DIGEST:?Falta el digest verificado}
     platform: linux/amd64
+    stop_grace_period: 20s
     ports:
       - "127.0.0.1:20128:20128"
     volumes:
       - ./data:/app/data
     environment:
       DATA_DIR: /app/data
-      INITIAL_PASSWORD: ${INITIAL_PASSWORD:?Set a strong dashboard password}
+      INITIAL_PASSWORD: ${INITIAL_PASSWORD:?Define una contraseña segura}
+      REQUIRE_API_KEY: "true"
 ```
 
-Conserva el volumen/montaje en el `DATA_DIR` efectivo: `/app/data` por defecto o tu ruta personalizada compatible. Uno vacío no es migración. Mirror Docker Hub opcional. [Docker](https://github.com/ByKitsune/kitsune-router/blob/master/DOCKER.md).
+Ejecuta `docker compose up -d` en el directorio del archivo y comprueba `http://127.0.0.1:20128/api/health` desde el servidor. El destino del montaje y `DATA_DIR` deben coincidir. Cambiar a un volumen vacío crea otro estado, no migra el anterior.
+
+Antes de actualizar, detén los procesos y respalda todo el volumen privado, incluidos SQLite, secretos, identidad y certificados. No compartas la base en modo WAL entre hosts mediante NFS o SMB. Si amplías el plazo de cierre del servidor, deja a Docker al menos cinco segundos más para terminar. [Guía de Docker](https://github.com/ByKitsune/kitsune-router/blob/master/DOCKER.md) · [Migración](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)
 
 ## Confianza
 
-HTTPS autenticado, firewall, tamaños/timeouts acotados y SSE sin buffering. El proxy confiable debe añadir el peer real a `X-Forwarded-For`, no reenviar entrada del cliente. No expongas control Headroom/MITM. `https://router.example.com/v1` es un placeholder propio. Respalda todo detenido y conserva ruta/secretos/certificados. [Migración](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md) · [Operación](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md). No certifica despliegue/escaneo.
+- Usa un proxy inverso de confianza, HTTPS y reglas de cortafuegos. El proxy debe añadir a `X-Forwarded-For` la IP real de la conexión entrante, no aceptar sin más la que declare el cliente. No publiques los controles de Headroom ni de MITM.
+- Limita el tamaño y el tiempo de lectura de las solicitudes. Desactiva el almacenamiento en búfer de las respuestas SSE. Si el cliente recibe todo al final, compara una solicitud local con otra que pase por el proxy.
+- Configura en los clientes tu propia base, por ejemplo `https://router.example.com/v1`. Claude Code usa el origen sin `/v1`. La sesión del panel no sustituye la clave de la API.
 
 ## Relés para proveedores
 
-En el panel, abre **Proxy pools → Deploy Relay** y elige una plataforma. Deja **Additional HTTPS origins** vacío para usar el catálogo integrado. Añade hasta 32 orígenes HTTPS exactos para endpoints personalizados o regionales, o elige **Custom origins only** para limitar el relé a tu lista. Para usar destinos automáticos con un relé antiguo, despliega uno nuevo, pruébalo y asígnalo a la conexión del proveedor. [Configuración del relé](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/docs/OPERATIONS.md#network-workspace-and-managed-relays)
+En **Proxy pools → Deploy Relay**, elige una plataforma. Deja **Additional HTTPS origins** vacío para usar el catálogo integrado. Puedes añadir hasta 32 orígenes HTTPS exactos sin rutas, consultas ni puertos personalizados. Con **Custom origins only**, incluye también los dominios que necesites para renovar tokens, consultar cuotas y descubrir modelos.
+
+Para pasar de un relé antiguo a destinos automáticos, despliega uno nuevo, prueba el grupo con **Test proxy** y asígnalo a la conexión correspondiente. Esa prueba solo comprueba el recorrido hasta el relé. Verifica la conexión del proveedor por separado: un rechazo de destino no implica que la clave sea inválida. [Configuración del relé](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md#network-workspace-and-managed-relays)

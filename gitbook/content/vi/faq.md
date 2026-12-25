@@ -1,29 +1,35 @@
 # Câu hỏi thường gặp
 
-**Kitsune Router 1.1.1**. Trước khi cài, hãy kiểm tra thẻ phát hành, phiên bản gói npm và thẻ ảnh container. [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
-
 ## Kitsune Router là gì?
 
-Gateway trung lập, local-first do [ByKitsune](https://bykitsune.com) duy trì/tài trợ, tiếp nối ZenRouter/9Router. **Your models. Your routes.** Gửi tới upstream bạn cấu hình, không tự tới nhà tài trợ.
+Kitsune Router là gateway AI chạy trên máy của bạn, do [ByKitsune](https://bykitsune.com) duy trì và tài trợ. Bạn chọn dịch vụ nhận yêu cầu. Gateway không tự gửi yêu cầu suy luận tới nhà tài trợ.
 
-## 1.1.1 đã sẵn sàng chưa?
+## Nên cài bản phát hành hay dùng `master`?
 
-Chạy `npm view @bykitsune/router@1.1.1 dist.integrity` để kiểm tra gói trong registry đã cấu hình. Chạy `docker buildx imagetools inspect ghcr.io/bykitsune/kitsune-router:1.1.1` để kiểm tra digest và nền tảng với quyền truy cập registry hiện tại.
+[Bản phát hành 1.1.2](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) và [gói 1.1.2 trên npm](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2) dùng Bun 1.4.4 trở lên. Cài và chạy bằng Bun. Muốn dùng sửa đổi sau thẻ này, chẳng hạn hẹn giờ tạm dừng định tuyến, hãy [dựng mã nguồn JavaScript](/vi/getting-started/installation/) và ghi lại commit. Số phiên bản gói không cho biết mã nguồn sau phát hành đã được triển khai hay chưa. [Kiểm tra ảnh container riêng](/vi/deployment/cloud/).
 
 ## Bắt buộc tài khoản/thứ tự?
 
-Không cần ByKitsune. Chọn account/combo riêng; quyền, thuê bao, vùng và điều khoản upstream vẫn áp dụng.
+Không cần tài khoản ByKitsune. Bạn tự chọn tài khoản và thứ tự trong [combo](/vi/features/combos/). Quyền của từng tài khoản vẫn phụ thuộc nhà cung cấp. Đặc biệt, **Google có thể đình chỉ hoặc khóa vĩnh viễn tài khoản** nếu dùng OAuth của Gemini CLI hoặc Antigravity qua bên thứ ba. Hai cấu hình này mặc định tắt và [yêu cầu chấp thuận rõ ràng](/vi/providers/subscription/).
+
+## Vì sao đăng nhập được nhưng ứng dụng khách nhận 401?
+
+Phiên trình duyệt dùng cho bảng điều khiển. Ứng dụng khách cần khóa do **Endpoint → API Keys** cấp. Khóa API hoặc token OAuth của nhà cung cấp chỉ dành cho kết nối trong **Providers**. Kiểm tra đúng URL và khóa gateway đang hoạt động trước khi đăng nhập lại với nhà cung cấp. Không dùng `JWT_SECRET` hay `API_KEY_SECRET` thay cho khóa gateway.
 
 ## Miễn phí/vô hạn?
 
-MIT là giấy phép phần mềm, không loại bỏ chi phí upstream/hardware/quota. Nén không hứa tỷ lệ; ước tính không phải hóa đơn, chưa rõ không thành không.
+Giấy phép MIT áp dụng cho phần mềm, không cấp hạn mức suy luận. Thử mô hình, gọi công cụ nhiều lượt hoặc dùng nhiều thành viên Fusion có thể phát sinh phí. [Ước tính chưa đầy đủ](/vi/features/quota-tracking/) không phải 0 và giá API quy đổi không phải hóa đơn thuê bao.
+
+## Có thể xem trước mà không gọi nhà cung cấp không?
+
+Trên `master` sau 1.1.2, Translator chỉ hoạt động khi người vận hành bật `ENABLE_TRANSLATOR=true`. Nội dung xem trước được xử lý trên máy chủ gateway bằng thông tin xác thực giả lập, không phải chỉ trong trình duyệt. Chọn dữ liệu mẫu đã loại bỏ bí mật. Chỉ bấm **Send** nếu chấp thuận gửi đến nhà cung cấp thật và chịu phí có thể phát sinh. Bảo vệ cả tệp tải về và bản ghi cũ nếu có.
 
 ## Định danh nào đổi?
 
-Gói `@bykitsune/router`, lệnh `kitsune-router`, provider `kitsunerouter`, biến `KITSUNE_ROUTER_*`, header `x-kitsune-router-*`. `/v1/*`, `/v1beta/*`, 20128 giữ nguyên; không bắt buộc alias cũ. [Tích hợp](/vi/integration/other-tools/).
+Tên gói là `@bykitsune/router`, lệnh là `kitsune-router`, định danh nhà cung cấp tùy chỉnh là `kitsunerouter`. Các tùy chọn mới dùng tiền tố `KITSUNE_ROUTER_*`, tiêu đề mở rộng dùng `x-kitsune-router-*`. `/v1/*`, `/v1beta/*` và cổng 20128 giữ nguyên. Đừng xóa cấu hình công cụ cũ; hãy [gộp các thiết lập cần thay](/vi/integration/other-tools/).
 
 ## Dữ liệu và cloud?
 
-Dừng writer, backup mọi thứ. Di chuyển kiểm tra snapshot/file, giữ gốc, không ghi đè, tôn trọng `DATA_DIR`. Giữ secret, identity, auth, salt, chứng chỉ. Không cloud sync cũ hay dịch vụ hosted mặc định; không mọi credential đều đảm bảo mã hóa khi lưu. [Di chuyển](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md) · [Vận hành](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md).
+Cấu hình và lịch sử nằm tại `${DATA_DIR}/db/data.sqlite`. Không có đồng bộ đám mây tự động. Đường hầm truy cập từ xa không tạo bản sao lưu. Schema 8 che khóa trong lịch sử, không mã hóa toàn bộ dữ liệu. Dừng mọi tiến trình ghi và sao lưu cả thư mục riêng cùng môi trường của dịch vụ trước khi [di chuyển](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md).
 
-Test lịch sử không xác minh nguồn mới; cần bằng chứng gắn SHA cuối. Test tổng hợp không chứng minh quyền hoặc hóa đơn thật.
+Sao lưu hoặc khôi phục trong **Profile** cần phiên quản trị, mật khẩu hiện tại và một khóa gateway đang hoạt động. Giữ kín tệp tải về vì nó có thể chứa thông tin xác thực. Bản xuất cơ sở dữ liệu không thay thế bản sao đầy đủ các tệp khóa và chứng chỉ. Đăng nhập lại sau khi khôi phục. [Hướng dẫn vận hành](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md).

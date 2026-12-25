@@ -1,5 +1,7 @@
 # Model registry and usage pricing, 22 December 2026
 
+> This inventory is date-specific. [Later coverage](2026-12-25-upstream-reliability.md#usage-and-prices) includes audio billing units that must not be treated as text-token rates.
+
 Use **Usage → Update usage estimates** to preview missing prices or refresh estimates for a selected period. Choose whether to include Codex and Claude Code API equivalents. Future recording has an independent switch. See the [operator guide](2026-12-22-price-history.md) for examples, safety checks, the authenticated API and recovery after interruption.
 
 The [inventory](data/2026-12-22-model-inventory.csv) includes routes, capabilities, lifecycle and rate details. The [price audit](data/2026-12-22-model-pricing.csv) separates each route's billing unit, sources, published rates, API comparisons and Codex purchased credits. Blank fields indicate insufficient evidence or an inapplicable component. Zero requires explicit evidence.

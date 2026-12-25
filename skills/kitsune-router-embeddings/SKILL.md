@@ -27,6 +27,8 @@ curl --fail-with-body --silent --show-error --connect-timeout 10 --max-time 60 \
 
 Select an advertised embedding ID in `KITSUNE_ROUTER_MODEL`. Inspect its metadata with the same bounded authenticated curl options, `--get "${KITSUNE_ROUTER_URL}/v1/models/info" --data-urlencode "id=${KITSUNE_ROUTER_MODEL}" --data-urlencode "kind=embedding"`. Missing `dimensions` or limits mean unknown, not permission to guess.
 
+Use a single embedding route, not a chat combo. Preserve the complete ID, including namespaces and model tags. For Ollama Local, confirm that the exact tag is installed on the configured server. A catalog entry is not an installation check. Do not put an upstream URL or credentials in the inference body or move a private corpus to a different provider when its route is unavailable.
+
 ## Request contract
 
 `POST /v1/embeddings` accepts OpenAI-shaped JSON:
@@ -38,7 +40,7 @@ Select an advertised embedding ID in `KITSUNE_ROUTER_MODEL`. Inspect its metadat
 | `encoding_format` | Prefer `float`; `base64` only if the selected provider supports it and the client decodes it correctly. |
 | `dimensions` | Optional positive integer only when supported by this model/provider. It is not limited to one provider family; for Gemini the gateway maps it to `outputDimensionality`. |
 
-Batch and per-input token limits vary. Bound batch size and input length to verified provider limits; never truncate source documents silently. Use the same model, dimensions and preprocessing for document and query vectors. A model or dimension change requires a separate index or deliberate re-embedding.
+Batch and per-input token limits vary. Bound batch size and input length to verified provider limits; never truncate documents silently. Record the embedding model, dimensions, encoding and preprocessing with the index. Keep document/query task settings compatible with that model. A different model can return the same vector length but a different vector space: use a separate index or deliberately re-embed.
 
 ```bash
 : "${KITSUNE_ROUTER_MODEL:?Choose a discovered embedding model}"
@@ -65,6 +67,16 @@ Expected structural shape (illustrative vector lengths only):
 
 ## Validate before indexing
 
-Check HTTP status and JSON content type, then confirm `data` has the expected number of rows; match each `index` to its original input. For float encoding, require finite numeric components and a consistent, nonzero dimension equal to the target index schema. Do not index an error body, empty vector, missing row or base64 string as a numeric vector. Keep provider-normalized `model`/usage for provenance; missing or zero normalized usage is not proof that upstream work was free or precisely measured.
+1. Check HTTP success, JSON content type and a complete body without `error`. Require exactly one `data` row for each input. Each `index` must be an integer in `[0, input count)` and occur once. Reorder by index rather than trusting response order.
+2. For `float`, require finite numbers and a consistent, nonzero dimension matching the index schema. Never index an error, empty vector, missing row or base64 string as a numeric vector.
+3. Only then commit the batch and advance the checkpoint. Retain the requested route and returned `model` for provenance. Missing or zero normalized usage is not proof of free work or precise measurement. Cache only within the user's privacy policy.
 
-Prefer bounded small batches and a stable checkpoint. Cache only within the user's data/privacy policy. Retry only a failed known batch within the user-approved budget; never resend an entire corpus automatically after a timeout. A client timeout/cancel may occur after billable upstream processing. 400/404 needs model/input/dimension correction; 401/403 needs auth diagnosis; 429/503 requires inspecting `Retry-After` and reducing concurrency. If a configured self-hosted endpoint is missing, fix its connection configuration rather than sending local documents to a cloud provider as a substitute.
+On 400/404 correct the input, model or dimensions; on 401/403 stop and diagnose access. On 429/503 reduce concurrency and inspect `Retry-After`. Do not replay on `x-should-retry: false` or `usage_acceptance_failed`; accounting can fail after computation. After an abort or timeout, mark that batch unconfirmed. Never resend the whole corpus automatically.
+
+## Native Gemini is a different contract
+
+Only use the native route when the caller needs Gemini JSON and the installed gateway includes the post-1.1.2 source changes. It requires an eligible Gemini Developer API **API-key connection** and an enabled registered embedding model, not a Gemini CLI OAuth session, Workspace or Vertex route. Authenticate to the gateway with the gateway key.
+
+- `POST /v1beta/models/{model}:embedContent` accepts `content.parts[]` and returns `embedding.values`.
+- `POST /v1beta/models/{model}:batchEmbedContents` accepts 1–100 `requests`, each with its own `content`. Any supplied model must match the path. Match `embeddings[].values` to request order, not to OpenAI-style `index` fields.
+- Use native `outputDimensionality` where supported. These batch and response rules do **not** apply to `/v1/embeddings`. Do not call both endpoints for the same batch.

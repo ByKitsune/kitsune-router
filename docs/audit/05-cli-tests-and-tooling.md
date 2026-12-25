@@ -2,6 +2,8 @@
 
 > **Kitsune Router archive:** dated ZenRouter audit evidence; original names, paths, hashes and results remain historical, not current verification. See [current docs](../INSTALLATION.md) and [migration](../MIGRATION.md).
 
+> The maintained CLI targets Bun. See [launcher installation](../INSTALLATION.md#launcher-112) and [the current test runners](../../tests/README.md#install-and-run) before using historical commands.
+
 Audit date 2026-10-13 · commit `2c61f4f1` · verified by static reading only (no deps installed).
 
 ## 1. The CLI package (`cli/`)

@@ -1,5 +1,7 @@
 # Provider client release inventory
 
+> The [December 13 wire review](2026-12-13-client-wire-refresh.md) distinguishes the pinned request version from the publisher release. Use [the integration guide](../INTEGRATIONS.md) for current client setup.
+
 Public feed observations run through December 6, 2026 UTC. Individual publishers use their own release dates and channels.
 
 The release inventory adds 36 publisher versions. Previously the gateway held application version literals for 19 of those products. Those literals are part of established account protocols. An application release alone does not verify companion SDK revisions, authentication contracts, or an installed executable. The new publisher inventory supplies dashboard references. The existing account profiles retain their previous values. Verification used public sources and local fixtures. [Published versions and sources](../../open-sse/config/clientReleases.json) · [Account profiles](../../open-sse/config/clientVersions.js)

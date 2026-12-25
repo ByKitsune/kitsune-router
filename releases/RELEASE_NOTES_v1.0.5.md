@@ -37,6 +37,8 @@ Synthetic fixtures do not certify real provider account access or invoice accura
 
 ## Distribution status
 
+> **What followed:** [1.0.6](RELEASE_NOTES_v1.0.6.md#distribution-and-private-state) records the November 5 check for a 1.0.5 tag or GitHub Release. For the first subsequent published package in these notes, see [1.0.7 and its installer limitation](RELEASE_NOTES_v1.0.7.md#actual-107-publication-and-known-installer-limitation).
+
 No npm publication, GHCR push, GitHub Release, registry `latest` promotion or
 production deployment is established by this source bump. Workflow defaults are
 prepared for `v1.0.5`; their publication jobs are not dispatched here. No old tag

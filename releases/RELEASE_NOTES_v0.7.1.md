@@ -1,6 +1,8 @@
 # ZenRouter v0.7.1 Release Notes
 
 > **Kitsune Router archive:** original ZenRouter release record; old names/artifacts and dated verification are preserved, not republished as Kitsune 0.x. Use [current docs](../docs/INSTALLATION.md) and [migration](../docs/MIGRATION.md).
+> The historical HTTP 200 does not establish permission to use a third-party gateway. Antigravity OAuth is [opt-in and risks account suspension or a permanent ban](../docs/audit/2026-12-22-js-router.md#google-oauth-risk). For a new 403, [check the provider's decision](../docs/OPERATIONS.md#provider-access-decisions) rather than repeating the experiment.
+> [0.7.0 — OAuth callbacks](RELEASE_NOTES_v0.7.0.md) · [0.7.2 — routing safeguards](RELEASE_NOTES_v0.7.2.md)
 
 ZenRouter `v0.7.1` is a targeted patch: it fixes a total Antigravity outage where every account failed with `403 PERMISSION_DENIED` on the shared free-tier project.
 

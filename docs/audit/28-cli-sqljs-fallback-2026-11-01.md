@@ -1,5 +1,7 @@
 # CLI SQL.js fallback package follow-up — 2026-11-01
 
+> The SQL.js fallback is historical. [Current SQLite ownership and recovery](../MIGRATION.md#sqlite-engine-ownership-and-recovery) require Bun and a verified state backup.
+
 Source base: `7496e20d8fad022b9e7a056e4f71282f8cb22683`. This records a
 packaging fix and test evidence, not a published release or deployed artifact.
 

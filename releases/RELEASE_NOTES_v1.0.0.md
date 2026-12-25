@@ -8,6 +8,8 @@ The first follow-up was [1.0.1](RELEASE_NOTES_v1.0.1.md), whose immutable tag is
 
 Kitsune Router continues ZenRouter and its 9Router lineage under the maintenance and sponsorship of [ByKitsune](https://bykitsune.com). It is a provider-neutral, local-first AI gateway. Choose your own upstream accounts and model/fallback order; no ByKitsune login, subscription or preferred routing destination is required. Configured upstreams still receive your inference requests.
 
+> **Moving from ZenRouter:** follow the [stopped-state migration procedure](../docs/MIGRATION.md#automatic-local-data-migration) before starting the [published 1.1.2 launcher](../docs/INSTALLATION.md#launcher-112). Back up the entire old directory, including its keys and certificates, not just the database.
+
 ## New identities
 
 | Surface | 1.0.0 target |

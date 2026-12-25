@@ -2,6 +2,8 @@
 
 > **Kitsune Router archive:** dated ZenRouter audit evidence; original names, paths, hashes and results remain historical, not current verification. See [current docs](../INSTALLATION.md) and [migration](../MIGRATION.md).
 
+> For a present-day deployment, use [the security policy](../../SECURITY.md) and [the current peer trust boundary](../OPERATIONS.md#local-and-remote-access). A forwarded request is not a local operator session.
+
 Audited: 2026-10-13 · commit `2c61f4f1` · method: static reading, every finding in this
 document was verified against the source in this session (file:line references given).
 Security is this repo's stated top review priority (CLAUDE.md).

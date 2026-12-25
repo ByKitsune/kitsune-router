@@ -1,5 +1,7 @@
 # Gemini public protocol and Antigravity refusal handling
 
+> The public Gemini API-key route now distinguishes native actions from Code Assist OAuth. See [current account authorization](2026-12-25-upstream-reliability.md#google-authorization) and [translation coverage](2026-12-25-upstream-reliability.md#translation-and-tools).
+
 The comparison begins at Kitsune `bb9f245d`. The public Gemini generation endpoint and Google's Antigravity account transport use distinct credentials and provider contracts. The checks use synthetic requests and responses and isolated local accounting state. [Kitsune baseline](https://github.com/ByKitsune/kitsune-router/commit/bb9f245d32b12ce7a694f1f134611ff49b303529)
 
 | Upstream observation | Kitsune disposition |

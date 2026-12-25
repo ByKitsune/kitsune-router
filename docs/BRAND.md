@@ -1,11 +1,14 @@
 # Kitsune Router brand
 
-Kitsune Router is a ByKitsune product: a provider-neutral, self-hosted AI gateway.
-The approved product and organization names come from the owner. The neutral
-tagline is **Your models. Your routes.**
+**Kitsune Router — Your models. Your routes.** A provider-neutral, self-hosted
+AI gateway maintained and sponsored by [ByKitsune](https://bykitsune.com/).
+The owner approved the product and organization names.
 
-`branding/identity.mjs` holds public identity strings consumed by the UI.
-Never place a secret, private account identifier or runtime option there.
+Use [the public identity module](../branding/identity.mjs) for UI labels and
+links to the [canonical repository](https://github.com/ByKitsune/kitsune-router).
+It ships in client bundles. Never place a secret, private account identifier or
+runtime option there. In setup copy, distinguish the package `@bykitsune/router`,
+the command `kitsune-router` and the client provider identifier `kitsunerouter`.
 
 ## Relationship to ByKitsune
 
@@ -13,10 +16,11 @@ The existing ByKitsune source was reviewed at `/root/ByKitsuneV2`. Its establish
 ink (`#30241d`), paper (`#fffefa`), ember (`#a63f23`), and geometric sans-serif
 typography form the shared family. Kitsune Router now uses the official
 ByKitsune character artwork for its logo and application icons. ByKitsune is
-acknowledged as maintainer, sponsor, and the primary official provider highlighted
-in the provider library. This highlight links to ByKitsune's services; it does not
-automatically connect an account or change model routing. Users retain control
-over their providers, credentials, and routes.
+acknowledged as maintainer, sponsor and the official provider highlighted in
+the provider library. This highlight links to optional ByKitsune services.
+It does not connect an account or give that provider routing priority.
+No ByKitsune account is required. Operators choose their providers, credentials
+and fallback order.
 
 ## Visual language
 
@@ -38,28 +42,43 @@ over their providers, credentials, and routes.
 - A visible focus outline, comfortable targets, honest empty/loading/error
   states, semantic headings, and reduced-motion support are required.
 - No fake customer counts, invented performance charts or unsupported savings.
-- The page's live route example is labeled as a local demonstration, never a
-  live provider benchmark or an actual inference request.
+  Keep **Local demo** visible on the [route demonstration](../src/app/landing/components/FlowAnimation.js).
+  Changing its first provider or simulating fallback sends no inference request.
 
 The earlier landing-page stage used a geometric fox-ear motif. That historical
 layout direction does not authorize keeping its old product mark in active app
 icons. Current application artwork follows the owner's request to use the
 ByKitsune site identity consistently.
 
+## Product language
+
+- Say what is local. Configuration and usage live on the operator's installation;
+  routing to a remote provider sends it request data. Avoid “nothing leaves your
+  device.” A hosted provider link is not the user's local gateway address.
+- Use provider names to identify integrations, not to imply endorsement or
+  access. Keep the [Google OAuth warning](audit/2026-12-22-js-router.md#google-oauth-risk)
+  beside the sign-in decision: third-party use of Antigravity or Gemini CLI OAuth
+  can lead to suspension or a permanent ban. Neither branding nor operator opt-in
+  changes the provider's terms.
+- In charts and captions, distinguish **Partial usage** from **Estimated tokens**
+  and a **known subtotal** from a complete cost. Retain these labels on narrow
+  screens. Do not describe missing counters as zero or estimates as billed amounts.
+
 ## Assets and attribution
 
 - `public/brand/bykitsune-favicon.png` is the canonical, unmodified official
   192px artwork copied from `/root/ByKitsuneV2/public/favicon-192x192.png` in the
   preceding brand work. Its provenance was already recorded in this repository.
-- A fresh request to `https://bykitsune.com/` was denied by the current cloud
-  egress proxy (HTTP 403). This update reuses the existing authentic site artwork;
-  it does not claim a newly downloaded or independently refreshed website logo.
+- During that work, the cloud egress proxy denied a request to
+  `https://bykitsune.com/` (HTTP 403). The exports reuse the retained artwork,
+  not a newly downloaded or independently refreshed website logo.
 - `public/icons/logo.svg`, `public/icons/icon-192.svg`, `icon-512.svg`, and
   `public/favicon.svg` are self-contained SVG containers of that official PNG.
   Their stable paths preserve existing application/launcher references. They
   contain no geometry from the former custom product mark.
-- `node scripts/generate-brand-assets.mjs` reproduces these containers plus PWA,
-  Apple, tray, browser ICO, and social-card exports from the canonical artwork.
+- With [locked dependencies installed](INSTALLATION.md#source-checkout), run
+  `bun scripts/generate-brand-assets.mjs` at the repository root to reproduce
+  these containers plus PWA, Apple, tray, browser ICO and social-card exports.
   It also synchronizes the static documentation site's logo and social images.
   Most larger exports retain the 192px raster source's resolution; they are not
   represented as newly drawn vector artwork. The retained official 512px source
@@ -69,12 +88,12 @@ ByKitsune site identity consistently.
   wordmark on a light backing so it remains legible in dark mode.
 - `public/brand/social-card.svg` and its PNG derivative use the same official
   character alongside the product name and provider-neutral tagline.
-- `images/kitsune-router.png` is an earlier packaged-candidate dashboard capture
-  using isolated synthetic state. Historical screenshots remain identified in
-  `images/README.md`, not relabeled as captures of the current redesign.
+- `images/kitsune-router.png` shows a packaged 1.0.0 candidate with synthetic
+  data. Follow the [screenshot inventory](../images/README.md) for captions
+  and new captures. Regenerating assets does not update screenshots.
 - Existing provider marks belong to their respective publishers and are not
   redrawn or relabeled as Kitsune Router assets.
-- Preserve upstream MIT copyright and notice requirements. Product sponsorship
+- Preserve the [upstream MIT copyright and notice](../LICENSE). Product sponsorship
   does not replace historical authorship or turn this project into a corporation.
 
 ## Previous rendered review
@@ -85,8 +104,8 @@ remaining advisory warnings are intentional: the warm-paper palette is the
 approved ByKitsune family palette, and this software page demonstrates real UI
 controls/fragments instead of unrelated stock photography or decorative video.
 These choices do not substitute for responsive, keyboard and reduced-motion
-verification; the exact final source/evidence belongs in `REBRANDING.md`.
+verification. The [rebranding ledger](REBRANDING.md) records the original scope.
 
-The previous rendered review above predates the current dashboard redesign and
-artwork replacement. It does not establish visual or responsive validation of
-the current change; use the new build and browser checks for that evidence.
+That review predates the dashboard redesign, DM Sans and artwork replacement.
+For a new visual or accessibility claim, identify the build, viewports, input
+methods and states actually checked. See [dashboard validation](UI-DESIGN.md#development-and-validation).

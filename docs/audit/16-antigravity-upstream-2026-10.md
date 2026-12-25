@@ -2,6 +2,8 @@
 
 > **Kitsune Router archive:** dated ZenRouter audit evidence; original names, paths, hashes and results remain historical, not current verification. See [current docs](../INSTALLATION.md) and [migration](../MIGRATION.md).
 
+> Before enabling a Google profile, review [the account risk](2026-12-22-js-router.md#google-oauth-risk) and [current denial handling](2026-12-25-upstream-reliability.md#google-authorization). A provider suspension cannot be fixed by rotating identities.
+
 ## Scope and provenance
 
 This is a local source change, not a release, deployment or model-entitlement

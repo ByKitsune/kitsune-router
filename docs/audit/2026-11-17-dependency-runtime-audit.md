@@ -1,5 +1,7 @@
 # Dependency and runtime audit — 2026-11-17
 
+> For the Bun runtime cutover see [the December 13 audit](2026-12-13-pure-bun.md). Use [the active test guide](../../tests/README.md#install-and-run) to select a verification runtime.
+
 Base checkout: `2ba52e092acf606fef08df6f4dc96f4933af4dad`. The application,
 CLI, tests and documentation retain version **1.0.8**; these changes belong to
 the Unreleased source section. No npm package, container, GitHub release,

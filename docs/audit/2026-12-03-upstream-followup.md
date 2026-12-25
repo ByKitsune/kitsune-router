@@ -1,5 +1,7 @@
 # Upstream release and tracker follow-up, December 3, 2026
 
+> Release notes and issue status do not prove local compatibility. See the [current behavior-to-test mapping](2026-12-25-upstream-reliability.md#scope-and-counts) for both upstreams.
+
 GitHub checked December 3 at 13:32 UTC. This follows the morning source pins and records newly filed tracker items plus changes to earlier issue dispositions. Kitsune's direct upstream is `decolua/9router`. CLIProxyAPI provides an additional comparison for provider protocols. The Kitsune comparison uses `0dfd4c6ee6a1b4d54089857c94a18edc39bc06a7` as its baseline. [Morning provider audit](2026-12-03-provider-ports.md) · [Kitsune baseline](https://github.com/ByKitsune/kitsune-router/commit/0dfd4c6ee6a1b4d54089857c94a18edc39bc06a7)
 
 ## Source pins

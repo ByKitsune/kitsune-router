@@ -2,6 +2,8 @@
 
 > **Kitsune Router archive:** dated ZenRouter audit evidence; original names, paths, hashes and results remain historical, not current verification. See [current docs](../INSTALLATION.md) and [migration](../MIGRATION.md).
 
+> For removal and availability decisions, use [the later lifecycle review](2026-12-12-model-retirement-enforcement.md). A missing catalog row alone is not a retirement notice.
+
 ## Scope and publication state
 
 This report inventories every active source provider and model/voice declaration, not just

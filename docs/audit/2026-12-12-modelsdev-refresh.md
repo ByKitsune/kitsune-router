@@ -1,5 +1,7 @@
 # Models.dev pricing and capability refresh
 
+> The [December 16 observation review](2026-12-16-modelsdev-refresh.md) documents a later snapshot; the [pricing-history procedure](2026-12-22-price-history.md) governs explicit changes to old estimates.
+
 On December 12, 2026 at 06:04:24 UTC the public models.dev catalog returned 6,942,615 JSON bytes with 10,094 models across 330 products. The bundled capture includes 2,261 exact pricing references across 46 approved products. Of those, 442 qualify as dated text-token estimates. The previous December 6 observation remains available for requests recorded at its original quote instant. [Public catalog](https://models.dev/api.json) · [Capture manifest](data/2026-12-12-modelsdev-source.json) · [Previous capture](data/2026-12-06-modelsdev-source.json)
 
 The approved products gained 71 price references, lost 41, and changed 92 price objects relative to the December 6 bundle. Twenty-one routes with eligible estimates in both captures now resolve different rates. For example, the same OpenRouter Qwen3-235B route resolves USD 0.14 input, 0.80 output and 0.05 cached input per million tokens at the December 6 capture, then USD 0.09 input and 0.55 output at the December 12 capture. Cached input is unknown in the newer observation. Kilo publishes its own rates for the same upstream model.

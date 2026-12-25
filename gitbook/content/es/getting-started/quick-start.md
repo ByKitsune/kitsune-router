@@ -1,26 +1,34 @@
 # Inicio rápido
 
-**Kitsune Router 1.1.1**. Consulta la etiqueta de la versión, el paquete npm exacto y la imagen etiquetada antes de instalar. [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
+Para una instalación nueva en tu equipo, necesitas **Bun 1.4.4 o posterior** y una contraseña segura en `INITIAL_PASSWORD` en el entorno privado del lanzador. Si tienes datos de otra versión, [detén los procesos y haz una copia completa antes de instalar](/es/getting-started/installation/).
 
-**Your models. Your routes.** El launcher de npm requiere Node.js 22.19.0 o posterior. Para ejecutar desde el código fuente, usa Bun.
+Inicia la [versión publicada 1.1.2](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) sin abrir el puerto a la red local:
 
 ```bash
-npx @bykitsune/router@1.1.1 --host 127.0.0.1
+bun --version
+bunx @bykitsune/router@1.1.2 --host 127.0.0.1
 ```
 
 ## Configura el gateway
 
-1. Define un `INITIAL_PASSWORD` fuerte en tu entorno privado y abre `http://localhost:20128/dashboard`.
-2. Conecta un upstream autorizado mediante OAuth/API key; el gateway no concede suscripciones ni cuota ilimitada.
-3. Crea/copia una clave del gateway y guárdala como `KITSUNE_ROUTER_API_KEY` en el entorno cliente. La variable no crea una clave.
-4. Selecciona un modelo realmente habilitado o crea un combo de ejemplo `my-route`.
+1. Abre `http://127.0.0.1:20128/dashboard` e inicia sesión.
+2. En **Providers**, conecta un servicio que tengas permiso para usar. Puedes elegir una [clave de API](/es/providers/cheap/), una [suscripción compatible](/es/providers/subscription/) o un [servicio local](/es/providers/free/). Antes de usar OAuth de Gemini CLI o Antigravity, revisa el riesgo de suspensión de la cuenta.
+3. En **Endpoint → API Keys**, copia una clave activa del **gateway** o crea una si la necesitas. Guárdala en `KITSUNE_ROUTER_API_KEY` en el entorno privado del cliente. La variable no crea la clave. No uses ahí la contraseña del panel ni el token del proveedor.
+
+## Comprueba la conexión
+
+Desde otra terminal que tenga acceso a esa variable:
 
 ```bash
-curl http://localhost:20128/api/health
-curl http://localhost:20128/v1/models \
-  -H "Authorization: Bearer $KITSUNE_ROUTER_API_KEY"
+curl -fsS http://127.0.0.1:20128/api/health
+curl -fsS http://127.0.0.1:20128/v1/models \
+  -H "Authorization: Bearer ${KITSUNE_ROUTER_API_KEY:?Falta la clave del gateway}"
 ```
 
-Health no verifica inferencia ni permisos upstream. Base OpenAI-compatible: `http://localhost:20128/v1`. Clave de proveedor **`kitsunerouter`**; comando **`kitsune-router`**. Consulta [Codex](/es/integration/codex/) y [Claude Code](/es/integration/claude-code/) para sus diferencias.
+La primera consulta comprueba el servidor y su almacenamiento. En la segunda, copia el `id` exacto de una ruta de chat disponible. Una instalación sin cuentas puede mostrar rutas que no requieren credenciales. Ver un modelo o un combo en el catálogo no demuestra que tu cuenta pueda usarlo.
 
-Antes de actualizar, detén gateway y auxiliares, respalda todo el directorio privado y lee [migración](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md). No cambies el volumen, las sales ni certificados confiables por un cambio de nombre.
+## Envía la primera solicitud
+
+Configura en el cliente la base `http://127.0.0.1:20128/v1`, la clave del gateway y el ID que acabas de copiar. Para usar `my-route` primero debes [crear ese combo](/es/features/combos/). Envía un mensaje breve sin datos privados y comprueba la actividad en **Usage**. La generación puede consumir cuota o generar cargos.
+
+[Codex CLI](/es/integration/codex/) usa `kitsunerouter` con Responses. [Claude Code](/es/integration/claude-code/) añade `/v1/messages` al origen sin `/v1`. Si el catálogo falla o no aparece la ruta, consulta [Solución de problemas](/es/troubleshooting/).

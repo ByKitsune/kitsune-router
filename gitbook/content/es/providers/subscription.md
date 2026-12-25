@@ -1,16 +1,27 @@
 # Proveedores de suscripción y OAuth
 
-Kitsune Router conecta productos OAuth/suscripción compatibles junto con API-key y servicios locales. Es una categoría de conexión/facturación, no un primer nivel obligatorio.
+Una suscripción al editor, un plan de programación y una cuenta de API pueden dar acceso a modelos distintos. Antes de conectar una cuenta, comprueba las condiciones del proveedor, la región y si permite el uso previsto. No hay un proveedor obligatorio ni prioridad por tipo de plan.
+
+## Gemini CLI y Antigravity
+
+**Usar OAuth de Gemini CLI o Antigravity desde software de terceros puede ocasionar una suspensión o la pérdida permanente de la cuenta de Google**, incluso si tu plan incluye el modelo. Usa el cliente oficial o una [clave de API de Gemini independiente](/es/providers/cheap/). Vertex AI tiene su propia autorización.
+
+Estos perfiles OAuth están desactivados por defecto. La aceptación explícita del riesgo corresponde al operador del servidor y no constituye permiso de Google. El ajuste de inicio `KITSUNE_GOOGLE_OAUTH_RISK_ACCEPTED` selecciona `gemini-cli`, `antigravity` o ambos separados por coma. Se aplica al reiniciar y afecta a **todas las cuentas nuevas y guardadas** de los perfiles elegidos, incluidas las solicitudes en segundo plano. Importar `DATA_DIR/.env` no da ese consentimiento. [Riesgo, condiciones y controles](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-22-js-router.md#google-oauth-risk)
 
 ## Conectar
 
-1. En Providers de `http://localhost:20128/dashboard`, selecciona el producto real compatible: Codex, Claude Code, Gemini CLI o Copilot, por ejemplo.
-2. Sigue OAuth/device flow y verifica estado/modelos de esa cuenta.
-3. Reautoriza si el upstream revoca credenciales; no borres todo el gateway.
-4. Usa una clave del gateway en clientes, no el refresh token. Ordena tus combos como prefieras.
+1. Abre **Providers** en `http://127.0.0.1:20128/dashboard` y selecciona el producto que corresponda, por ejemplo Codex, Claude Code o GitHub Copilot.
+2. Sigue el flujo OAuth o de código de dispositivo del proveedor. Comprueba la cuenta y la organización antes de autorizar. No compartas el código de dispositivo ni los tokens.
+3. Verifica el estado y los modelos de esa conexión. Una prueba de credenciales no garantiza acceso a todos los modelos o velocidades. Una prueba de generación puede consumir cuota.
+4. En el cliente usa una clave de **Endpoint → API Keys**, nunca el token de renovación del proveedor.
 
-API pública, plan de programación y permisos IDE no son intercambiables. No se garantizan precios/cuotas mensuales ni acceso universal. Verifica términos, regiones y automatización permitida. Enrutar no crea permisos ni evita límites.
+## Si la cuenta deja de responder
 
-Cuotas desconocidas permanecen desconocidas; velocidad premium puede consumir más. Tarifas API USD no son facturas de suscripción. [Uso](/es/features/quota-tracking/). No requiere ByKitsune ni da prioridad al patrocinador. [API-key](/es/providers/cheap/) · [Gratis/local](/es/providers/free/).
+- **Credencial revocada:** vuelve a autorizar esa conexión. No borres la base de datos ni las demás cuentas.
+- **Restricción, suspensión o verificación obligatoria:** detén las solicitudes y consulta el portal oficial o al administrador de la organización. No repitas el intento con otra identidad.
+- **Modelo no incluido en el plan:** comprueba el ID y el producto. Que Codex no admita un modelo concreto no implica que se haya agotado la cuota o que toda la cuenta esté bloqueada.
+- **Cuota sin verificar:** revisa las ventanas de cinco horas y semanal si fijaste límites para Codex o Claude Code. Una cuenta con límites puede quedar fuera del enrutamiento hasta que se compruebe el consumo.
 
-Conserva secretos OAuth en la [migración](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md). No se garantiza cifrado en reposo para toda credencial.
+La velocidad elegida puede aumentar el consumo. El equivalente de API en dólares no es la factura de suscripción. [Cuota y uso](/es/features/quota-tracking/) · [Opciones locales](/es/providers/free/)
+
+Protege los secretos OAuth y sus copias durante la [migración](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md). No se garantiza el cifrado en reposo de todas las credenciales.

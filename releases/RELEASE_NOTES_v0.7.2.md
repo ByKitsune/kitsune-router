@@ -1,6 +1,7 @@
 # ZenRouter v0.7.2 Release Notes
 
 > **Kitsune Router archive:** original ZenRouter release record; old names/artifacts and dated verification are preserved, not republished as Kitsune 0.x. Use [current docs](../docs/INSTALLATION.md) and [migration](../docs/MIGRATION.md).
+> Compare the Token Saver versions below with the [later component review](../docs/audit/2026-12-12-token-saver-components.md). Next: [0.7.3 — OAuth redirect correction](RELEASE_NOTES_v0.7.3.md).
 
 ZenRouter `v0.7.2` brings significant gateway reliability upgrades, security enhancements, complete Token Saver ecosystem synchronization (Headroom, Caveman v2.7.0, Ponytail v4.10.0, and RTK), upstream stability cherry-picks, and key bugfixes across provider integrations.
 

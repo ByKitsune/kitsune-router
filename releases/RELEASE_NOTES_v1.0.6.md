@@ -76,6 +76,8 @@ provider invoice accuracy.
 
 ## Publication attempt boundary
 
+> The [two original workflow failures](../docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md#original-tagged-publication-attempts) occurred before publication, not during registry authorization. Compare the [1.0.7 runner changes](RELEASE_NOTES_v1.0.7.md#corrected-release-environment) with the separate [1.0.8 launcher fix](RELEASE_NOTES_v1.0.8.md#why-this-is-a-new-patch).
+
 Immutable `v1.0.6` remains at `f9d4c50c`. Its original publication workflows
 stopped at source verification before producing artifacts. The
 [1.0.7 follow-up](RELEASE_NOTES_v1.0.7.md) repairs the missing runner prerequisites;

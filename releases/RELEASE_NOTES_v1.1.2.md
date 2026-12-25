@@ -1,5 +1,7 @@
 # Kitsune Router 1.1.2
 
+[Publication afterword](#publication-afterword-2026-12-25) · [Previous release: 1.1.1](RELEASE_NOTES_v1.1.1.md)
+
 **Requires Bun 1.4.4 or newer.** Before upgrading, stop all gateway processes and back up your complete private `DATA_DIR`. Keep the existing installation secrets and absolute data path. First startup migrates usage history to SQLite schema 8.
 
 Install the [versioned package](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2) with `bun add -g @bykitsune/router@1.1.2`, then run `kitsune-router --check-install`. Start locally with `kitsune-router --host 127.0.0.1`. Container publication is separate.
@@ -18,3 +20,9 @@ Install the [versioned package](https://www.npmjs.com/package/@bykitsune/router/
 - Usage charts handle local time boundaries, and dashboard and MCP streams close during managed shutdown so usage and logs can flush. Managed Headroom uses its own Python environment. [Operations](../docs/OPERATIONS.md)
 
 For a source upgrade, preserve the complete private `DATA_DIR` and existing installation secrets. [Migration](../docs/MIGRATION.md) · [Technical changelog](../docs/CHANGELOG_v1.1.2.md)
+
+## Publication afterword (2026-12-25)
+
+The [GitHub release for v1.1.2](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) was published on December 23, 2026 at 08:00:10 UTC. The npm registry lists [@bykitsune/router 1.1.2](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2). Install and run it with Bun, not npm or Node.js. Check the [container tag and digest](../docs/INSTALLATION.md#availability) independently.
+
+Later changes on `master` are not part of that release, even where the checkout still reports `1.1.2`. If you are [switching from the package to source](../docs/MIGRATION.md#switching-from-112-to-current-source), record the commit and review saved provider connections before resuming traffic. In particular, [third-party Antigravity or Gemini CLI OAuth can lead to suspension or a permanent ban](../docs/audit/2026-12-22-js-router.md#google-oauth-risk).

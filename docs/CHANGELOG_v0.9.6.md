@@ -1,6 +1,7 @@
 # 🌿 ZenRouter v0.9.6 Changelog & Hotfix Documentation
 
 > **Kitsune Router archive:** this dated ZenRouter record keeps its original names, artifacts and evidence; it is not current installation or verification guidance. See [current docs](INSTALLATION.md) and [migration](MIGRATION.md).
+> The abort guard below prevents a model lock. For the separate case where a client closes **after** a terminal usage event, see [0.9.7's accounting changes](CHANGELOG_v0.9.7.md#reasoning-budgets-terminals-and-actual-usage): the attempt still counts once.
 
 This document provides technical documentation for the ZenRouter **v0.9.6** hotfix release.
 

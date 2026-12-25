@@ -27,6 +27,8 @@ from synthetic checks or registry acceptance.
 
 ## Actual 1.0.7 publication and known installer limitation
 
+> Two separate 1.0.8 changes followed: [retain both managed dependencies](CHANGELOG_v1.0.8.md#managed-runtime-dependency-retention) and [allow more time for registry readback](CHANGELOG_v1.0.8.md#read-only-registry-propagation-budget). A delayed readback did not require a second upload of 1.0.7.
+
 Source `b7f77d07` passed both source CI runs (11,013 passed, 99 gated skips,
 32 browser cases each). **npm, canonical GHCR and GitHub Release all published
 1.0.7.** The original npm bytes have SHA-256

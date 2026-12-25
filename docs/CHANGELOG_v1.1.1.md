@@ -1,5 +1,7 @@
 # Technical changes in Kitsune Router 1.1.1
 
+> [1.1.0 relay deployments](CHANGELOG_v1.1.0.md#routing-and-dependencies) keep their original destinations. The [1.1.1 rollout steps](../releases/RELEASE_NOTES_v1.1.1.md#upgrade-a-relay) move connections to a new worker. If one model still fails after a successful proxy test, distinguish [provider restrictions](OPERATIONS.md#provider-access-decisions) from a relay rejection before retrying.
+
 ## Managed relay destinations
 
 The gateway derives its catalog from the public HTTPS origins used by its built-in provider integrations. A provider may use separate hosts for inference, OAuth refresh, model discovery and usage. In **Provider catalog (automatic)** mode, the gateway signs each catalog request for a specific method, origin and path with a 60-second expiration. Cloudflare, Deno and Vercel workers verify it with their deployment's public key. A catalog update takes effect when the gateway is upgraded.

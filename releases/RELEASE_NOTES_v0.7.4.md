@@ -1,6 +1,7 @@
 # ZenRouter v0.7.4 Release Notes
 
 > **Kitsune Router archive:** original ZenRouter release record; old names/artifacts and dated verification are preserved, not republished as Kitsune 0.x. Use [current docs](../docs/INSTALLATION.md) and [migration](../docs/MIGRATION.md).
+> [0.7.3 — OAuth callbacks](RELEASE_NOTES_v0.7.3.md) · [0.8.0 — catalog and session routing](RELEASE_NOTES_v0.8.0.md). For a stalled stream today, distinguish [time to headers from an active response](../docs/OPERATIONS.md#transport-budgets).
 
 ZenRouter `v0.7.4` introduces official support for Anthropic's newly launched **Claude Opus 5.5** (`claude-opus-5-5`), updates CLI and IDE spoofing signatures across all supported clients, resolves upstream 9Router issues, and fixes critical stream stall and timeout cleanup bugs that previously caused orphaned background requests, runaway loops, and 0-token spam.
 

@@ -1,5 +1,7 @@
 # Dependency review on December 7, 2026 WIB
 
+> Use [the December 12 dependency analysis](2026-12-12-dependency-refresh.md) for the next snapshot and [the current runner matrix](../../tests/README.md#install-and-run) for reproduction.
+
 The review compared the application, CLI, test and GitBook manifests with their four lockfiles, npm's stable distribution tags and maintainer release notes. The CLI's five direct packages and the test suite's three direct packages matched their latest stable releases. The application updated seven declarations and GitBook updated the two it shares. Bun reads the npm lockfile in each scope during its frozen install. [Application](../../package.json) · [CLI](../../cli/package.json) · [Tests](../../tests/package.json) · [GitBook](../../gitbook/package.json)
 
 ## Application and documentation

@@ -12,4 +12,6 @@ The dashboard proxy test checks reachability and authentication between Kitsune 
 
 ## Install
 
+> **For 1.1.2**, use the [Bun launcher](../docs/INSTALLATION.md#launcher-112) rather than the 1.1.1 command below. Stop all writers and back up the full private data directory before the [usage-key migration](../docs/MIGRATION.md#schema-8-client-keys-in-usage-records). Changing relay deployments is a separate operation.
+
 Use `npm install -g @bykitsune/router@1.1.1` or the Linux amd64 image `ghcr.io/bykitsune/kitsune-router:1.1.1`. The production container runs Bun and uses its built-in SQLite driver. [Installation](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/docs/INSTALLATION.md) · [Docker](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md) · [Technical changelog](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/docs/CHANGELOG_v1.1.1.md)

@@ -1,5 +1,7 @@
 # Provider model retirement enforcement
 
+> To diagnose an unavailable route, [query current model discovery](../INTEGRATIONS.md#discover-a-model) and check the exact model and service kind. A provider denial is not by itself evidence of a public retirement.
+
 Kitsune Router keeps provider declarations, saved aliases and combos, and usage history. Ordinary discovery and new model pickers exclude deprecated suggestions. An explicit saved route can continue to run before its verified shutdown. At the shutdown cutoff, discovery excludes the retired model even when a saved whitelist, alias, custom declaration or live catalog still names it. An inference request resolves to HTTP 410 `model_retired` before upstream dispatch. A combo can proceed with another member. A combo with only verifiably retired members stays in configuration and leaves public discovery.
 
 The shutdown table keys decisions by canonical provider, exact model ID and service kind. The cutoff uses the published offset when present. For a calendar date with no published time or zone, the gateway waits until 12:00 UTC the following day, when the entire date has elapsed across civil time zones. This timestamp is a gateway decision boundary. Published schedules may change when providers update their notices. [Lifecycle table](../../open-sse/providers/modelLifecycle.js)

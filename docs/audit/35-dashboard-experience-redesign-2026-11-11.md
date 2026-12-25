@@ -1,5 +1,7 @@
 # Dashboard experience redesign — 2026-11-11
 
+> Use [the dashboard design guide](../UI-DESIGN.md) for current viewport and interaction coverage. Historical screenshots do not show subsequent account and request-history controls.
+
 ## Scope
 
 Base source: `b9da5096dc30d9121c602d87cc98dc3ce899931e` (1.0.8).

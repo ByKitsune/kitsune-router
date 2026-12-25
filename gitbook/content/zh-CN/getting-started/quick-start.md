@@ -1,21 +1,22 @@
 # 快速开始
 
-**Your models. Your routes.** 无需 ByKitsune 账户或固定顺序；启动器要求 Node.js >=22.19.0。
+下面用已发布的 [1.1.2 启动器](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2)在本机新建网关，无需 ByKitsune 账户。**已有安装请先停服并备份**：首次升级会把旧数据库迁移到 schema 8，详见[安装与升级](/zh-CN/getting-started/installation/)。
 
-**Kitsune Router 1.1.1**. 安装前请核对发布标签、npm 包版本和容器镜像标签。 [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
+## 启动本地网关
 
-## 1.1.1 启动器
+确认 `bun --version` 为 **1.4.4 或更新版本**。在私有环境中设置强 `INITIAL_PASSWORD`，然后运行：
 
 ```bash
-npx @bykitsune/router@1.1.1 --host 127.0.0.1
+bunx @bykitsune/router@1.1.2 --host 127.0.0.1
 ```
 
 ## 配置
 
-1. 对外开放前在私密环境设置强 `INITIAL_PASSWORD`，打开 `http://localhost:20128/dashboard`。
-2. 连接有权使用的 OAuth/API-key 提供商。网关不授予上游订阅或无限额度。
-3. 创建/复制网关 key，在客户端环境保存为 `KITSUNE_ROUTER_API_KEY`。变量本身不会创建 key。
-4. 从真实模型列表选择路由，或创建名为 `my-route` 的示例组合。
+1. 打开 `http://localhost:20128/dashboard` 并登录。在 **Providers** 连接你有权使用的上游，核对该账户可用的模型。网关不会赠送订阅或额度。
+2. 上游 API 密钥或 OAuth 令牌只交给网关。通过第三方网关使用 Gemini CLI 或 Antigravity OAuth 有封号风险，默认关闭，详见[授权说明](/zh-CN/providers/subscription/)。
+3. 在 **Endpoint → API Keys** 复制有效的网关密钥，或按需新建。在另一个终端将它安全地保存为客户端环境变量 `KITSUNE_ROUTER_API_KEY`。设置变量本身不会签发密钥。
+
+## 检查连接
 
 ```bash
 curl http://localhost:20128/api/health
@@ -23,6 +24,17 @@ curl http://localhost:20128/v1/models \
   -H "Authorization: Bearer $KITSUNE_ROUTER_API_KEY"
 ```
 
-健康检查只检查网关/存储，不证明上游权限。OpenAI-compatible 基址为 `http://localhost:20128/v1`。新工具提供商标识是 **`kitsunerouter`**，命令是 **`kitsune-router`**。见 [Codex](/zh-CN/integration/codex/) 与 [Claude Code](/zh-CN/integration/claude-code/) 的不同配置。
+第一条检查网关和存储。第二条列出可发现的路由；即使没有付费账户，也可能有免凭据模型。复制返回的完整 `id`，不要用显示名称猜测。目录里有某个模型不等于账户一定能调用它。
 
-升级前停止旧网关及辅助进程，备份整个私密状态并阅读 [迁移](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)。不要为了改名新建空卷或更换加密盐/受信任证书。
+要验证实际推理，可先创建名为 `my-route` 的[聊天组合](/zh-CN/features/combos/)，或把下面的 `my-route` 换成已启用的聊天模型 ID。**这次请求会发送到上游，可能计费。**
+
+```bash
+curl -i http://localhost:20128/v1/chat/completions \
+  -H "Authorization: Bearer $KITSUNE_ROUTER_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"my-route","messages":[{"role":"user","content":"请只回答：你好"}]}'
+```
+
+检查回复和 [Usage 用量](/zh-CN/features/quota-tracking/)。若中途断开，保留响应头中的 `x-request-id` 并先[排查](/zh-CN/troubleshooting/)，不要直接重发。
+
+OpenAI 兼容客户端的基址为 `http://localhost:20128/v1`。自定义提供商标识是 **`kitsunerouter`**，启动命令是 **`kitsune-router`**。接下来可配置 [Codex CLI](/zh-CN/integration/codex/) 或 [Claude Code](/zh-CN/integration/claude-code/)。

@@ -1,6 +1,7 @@
 # 🌿 ZenRouter v0.9.5 Changelog & Technical Documentation
 
 > **Kitsune Router archive:** this dated ZenRouter record keeps its original names, artifacts and evidence; it is not current installation or verification guidance. See [current docs](INSTALLATION.md) and [migration](MIGRATION.md).
+> [0.9.7's cap handling](CHANGELOG_v0.9.7.md#reasoning-budgets-terminals-and-actual-usage) superseded the floor in section 4. A context window is not an output allowance; check the [provider-specific limits](ARCHITECTURE.md#model-fact-provenance) before sizing a request.
 
 This document provides technical documentation for the ZenRouter **v0.9.5** release.
 

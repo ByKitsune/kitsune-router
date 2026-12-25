@@ -1,6 +1,7 @@
 # 🌿 ZenRouter v0.8.8 Release Notes
 
 > **Kitsune Router archive:** original ZenRouter release record; old names/artifacts and dated verification are preserved, not republished as Kitsune 0.x. Use [current docs](../docs/INSTALLATION.md) and [migration](../docs/MIGRATION.md).
+> Moving an old source install? [Retain its effective secrets](../docs/MIGRATION.md#containers-and-source-deployments), including values from the old checkout's `app/.env`. The launcher fix below does not provision a fresh source checkout. Next: [0.9.0 — provider protocols](RELEASE_NOTES_v0.9.0.md).
 
 ZenRouter `v0.8.8` makes a fresh install **work out of the box**. Previously you could reach the dashboard but never sign in — `npm i -g` produced a server that failed every login with `JWT_SECRET environment variable is required`.
 

@@ -1,5 +1,7 @@
 # Stable npm dependency refresh and CI repair — 2026-10-31
 
+> The [active CI workflow](../../.github/workflows/ci.yml) and [current verification commands](../../tests/README.md#full-verification-gates) supersede the runner assumptions in this repair.
+
 Review date uses **Asia/Jakarta**. Source base:
 `52e74934351c5f07efd071c7f76628af971e159a`; all four source package versions
 remain **1.0.5**. This follow-up incorporates the owner's request to repair CI

@@ -1,6 +1,7 @@
 # ZenRouter 0.9.7 release notes
 
 > **Kitsune Router archive:** original ZenRouter release record; old names/artifacts and dated verification are preserved, not republished as Kitsune 0.x. Use [current docs](../docs/INSTALLATION.md) and [migration](../docs/MIGRATION.md).
+> The next **published** version was [0.9.9](RELEASE_NOTES_v0.9.9.md). It included the [0.9.8 batch](RELEASE_NOTES_v0.9.8.md), which was published separately afterward.
 
 **2026-10-06** · Previous release: **0.9.6** · Requires **Node.js >=22.19.0**.
 

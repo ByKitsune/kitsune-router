@@ -1,5 +1,7 @@
 # Kiro authentication source comparison and OAuth regression results
 
+> For subsequent changes see [the current OAuth lifecycle](../../ARCHITECTURE.md#oauth-onboarding-and-token-refresh-lifecycle). Authentication, Kiro EventStream decoding and usage are tested separately.
+
 The implemented changes validate credential destinations, require successful typed grants, reject redirects, redact upstream payloads from errors, and make denied account provisioning terminal. No provider client versions or fingerprints were changed.
 
 ## First-party sources

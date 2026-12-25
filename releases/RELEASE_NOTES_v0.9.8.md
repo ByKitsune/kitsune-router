@@ -1,6 +1,7 @@
 # ZenRouter 0.9.8 release notes
 
 > **Kitsune Router archive:** original ZenRouter release record; old names/artifacts and dated verification are preserved, not republished as Kitsune 0.x. Use [current docs](../docs/INSTALLATION.md) and [migration](../docs/MIGRATION.md).
+> For the gap between [0.9.7](RELEASE_NOTES_v0.9.7.md) and [0.9.9](RELEASE_NOTES_v0.9.9.md), compare this [dependency and port batch](../docs/CHANGELOG_v0.9.8.md) with [0.9.9's revoked-token fix](../docs/CHANGELOG_v0.9.9.md#revoked-oauth-tokens-were-retried-forever). The later backfill did not add that fix to 0.9.8.
 
 **2026-10-13** · Previous release: **0.9.7** · Requires **Node.js >=22.19.0**.
 

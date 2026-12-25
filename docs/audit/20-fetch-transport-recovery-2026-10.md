@@ -2,6 +2,8 @@
 
 > **Kitsune Router archive:** dated ZenRouter audit evidence; original names, paths, hashes and results remain historical, not current verification. See [current docs](../INSTALLATION.md) and [migration](../MIGRATION.md).
 
+> The [current source setup](../INSTALLATION.md#source-checkout) uses Bun lockfiles. Consult [routing and retries](2026-12-25-upstream-reliability.md#routing-and-retries) before treating a transport failure as safe to repeat.
+
 Date: **2026-10-26**. This is a source-maintenance follow-up, not a new npm,
 Docker or GitHub release. Published `0.9.13` artifacts and tags are immutable.
 

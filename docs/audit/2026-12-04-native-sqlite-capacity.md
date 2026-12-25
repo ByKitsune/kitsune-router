@@ -1,5 +1,7 @@
 # Native Bun SQLite capacity, December 4, 2026
 
+> Later work adds [grouped durable usage acceptance](2026-12-22-usage-throughput.md) and [schema 8 identity handling](../MIGRATION.md#schema-8-client-keys-in-usage-records). Do not extrapolate these throughput numbers to a different disk or runtime.
+
 Kitsune 1.1.0 uses Bun’s built-in SQLite driver for these measurements. SQLite runs in WAL mode with synchronous level NORMAL. Readers can continue during a writer transaction. SQLite serializes writes to each database file. The gateway overlaps pricing, HTTP and queue processing while each committed write retains its transaction boundary. Use a local filesystem with SQLite locking when several gateway processes share the same database. [Shared SQLite deployment](../INSTALLATION.md#shared-sqlite-state-on-one-host) · [SQLite WAL](https://sqlite.org/wal.html)
 
 ## What was measured

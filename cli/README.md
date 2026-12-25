@@ -3,9 +3,97 @@
 **Your models. Your routes.** A provider-neutral AI gateway maintained and
 sponsored by [ByKitsune](https://bykitsune.com/).
 
-The npm package [@bykitsune/router 1.1.2](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2) installs the `kitsune-router` executable. Use **Bun >=1.4.4** for installation and the server. This version requires the built-in `bun:sqlite` driver.
+The [published 1.1.2 launcher](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) is a separate package from the source dashboard. The npm registry distributes [@bykitsune/router](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2), which includes the production server and installs the `kitsune-router` command. Use **Bun >=1.4.4** to install and run it. The only SQLite driver is `bun:sqlite`; Node.js and the npm CLI are not supported runtimes or installation paths.
 
-Before upgrading, stop all writers and back up your entire private `DATA_DIR`. The first startup migrates usage records to [SQLite schema 8](https://github.com/ByKitsune/kitsune-router/blob/v1.1.2/docs/MIGRATION.md#schema-8-client-keys-in-usage-records). Preserve the existing data path and installation secrets. [1.1.2 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2)
+**Already running a gateway?** [Stop the old service and back up its private state](#existing-installations) before installing or starting another launcher. Older launchers can stop another instance. Do not use a second launch to check whether the first is running.
+
+## Install and start
+
+For a fresh installation, check `bun --version`, set a strong `INITIAL_PASSWORD` in the private launch environment and choose **one** method. The default bind address is `0.0.0.0`; these examples restrict access to the local machine.
+
+Bun runs dependency lifecycle scripts only for trusted packages. Review the [postinstall hook](https://github.com/ByKitsune/kitsune-router/blob/v1.1.2/cli/hooks/postinstall.js) before approving trust. It can migrate state, prepare installation secrets and install the optional tray dependency. If it did not run or could not prepare state, startup checks again.
+
+Run the pinned package without a global installation:
+
+```sh
+bunx @bykitsune/router@1.1.2 --host 127.0.0.1
+```
+
+Or install it globally under the account that will run the gateway:
+
+```sh
+bun add -g @bykitsune/router@1.1.2
+kitsune-router --check-install
+kitsune-router --host 127.0.0.1
+```
+
+`--check-install` checks the production bundle without starting it; it does not test the database, dashboard login or an upstream account. [Installation guide](https://github.com/ByKitsune/kitsune-router/blob/v1.1.2/docs/INSTALLATION.md)
+
+### Connect a coding client
+
+Open `http://127.0.0.1:20128/dashboard`, connect a provider you are authorized to use and create or copy a **gateway API key**. Keep upstream API keys and OAuth tokens on the server. Use an enabled ID from `/v1/models` or a configured combo.
+
+- [Codex CLI](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md#codex-cli): set the provider key to `kitsunerouter`, use `http://127.0.0.1:20128/v1` and `wire_api = "responses"`. Supply the issued key through the client's `KITSUNE_ROUTER_API_KEY`.
+- [Claude Code](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md#claude-code): set `ANTHROPIC_BASE_URL` to `http://127.0.0.1:20128` and `ANTHROPIC_AUTH_TOKEN` to the gateway key. Claude Code appends `/v1/messages`.
+- OpenAI-compatible Chat clients usually take the `/v1` base and call `/v1/chat/completions`. The gateway translates compatible requests and replies; choose a destination that supports the tools and media you need.
+
+No ByKitsune account or prescribed provider order is required. Local-first does not mean offline. Every upstream's account permissions, terms, quota and charges still apply. If a model or workspace refuses access, check the exact reason with the provider or administrator. A successful login or key check cannot grant a missing permission. Do not repeat a policy denial through another account.
+
+**Third-party Antigravity or Gemini CLI OAuth can lead to suspension or a permanent ban.** Both profiles default to off. Review [Google OAuth risk](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-22-js-router.md#google-oauth-risk) before deciding. Only an explicit launch-time `KITSUNE_GOOGLE_OAUTH_RISK_ACCEPTED` setting naming `antigravity`, `gemini-cli` or both, comma-separated, opts in. Restart for changes. The decision covers every saved and new account of the selected profiles. An imported `DATA_DIR/.env` cannot opt you in. Consent is not provider authorization. Official clients and Gemini API keys use separate access paths.
+
+## Launcher options
+
+```text
+Usage: kitsune-router [options]
+
+  -p, --port <port>   Server port (default: 20128)
+  -H, --host <host>   Bind address (default: 0.0.0.0)
+  -n, --no-browser    Do not open the browser automatically
+  -l, --log           Show server logs
+  -t, --tray          Run in the system tray where supported
+  --skip-update       Skip the update check
+  --check-install     Verify the installed production bundle without starting the gateway
+  -h, --help         Show help
+  -v, --version      Show version
+
+Commands:
+  xai video --help   See asynchronous xAI video job options
+```
+
+Use authenticated HTTPS and a reviewed firewall policy for remote access. On a headless Linux system with no graphical display or interactive terminal, use the published launcher's log option:
+
+```sh
+kitsune-router --no-browser --log --host 127.0.0.1
+```
+
+`kitsune-router xai video` is a client of an already running gateway, not another way to start it. Check `kitsune-router xai video --help` before submitting a potentially billable job.
+
+## Existing installations
+
+1. Before installation, finish outstanding requests and sign-ins. Stop the old gateway, tray and helpers through their normal controls. Check service and login startup entries so they cannot restart the old writer. Keep the same service account, absolute `DATA_DIR` and effective `JWT_SECRET`, `API_KEY_SECRET` and `MACHINE_ID_SALT`, including overrides supplied outside the directory.
+2. Back up the **entire stopped directory** privately, including `db/`, `secrets.json`, legacy `secrets.env` and `.env` if present, `machine-id`, `auth/` and `mitm/`. A database export is not a credential or certificate backup. Do not regenerate secrets, replace trusted roots or copy a live SQLite file.
+3. Upgrade the scoped package, not a package named after the binary. Start once with the original environment. The first 1.1.2 startup on older state upgrades usage to [SQLite schema 8](https://github.com/ByKitsune/kitsune-router/blob/v1.1.2/docs/MIGRATION.md#schema-8-client-keys-in-usage-records). Allow space for the verified snapshot and conversion. Usage labels become masked; stored configuration and old backups remain sensitive. Recorded costs are not automatically repriced.
+4. Check `/api/health`, dashboard login, accounts, keys, combos and **Usage → Usage by API Key**. If a stream or tool call was interrupted, check provider activity and recorded usage before sending it again. A reported total does not establish a missing token split. An API-equivalent estimate for Codex or Claude Code is not a subscription invoice.
+
+An explicit absolute `DATA_DIR` keeps state in place. Without one, a stopped `~/.zenrouter` or `~/.9router` installation can be copied into `~/.kitsune-router` (Windows: corresponding directories under `%APPDATA%`). Existing installations are not merged. Originals stay available for rollback. A busy, damaged or ambiguous source stops migration. On restricted Linux systems, missing permission to inspect same-user process descriptors also blocks relocation. After a verified backup, retain the stopped installation in place with its absolute `DATA_DIR` or request an ownership review; do not remove locks or weaken permissions.
+
+If setup reports a permissions or secret-file error, check that the service user can read and write its own private state. The launcher resolves the three runtime secrets independently, using valid environment overrides, agreeing persisted values or generated values for missing keys. Each requires at least 32 characters. An explicit override does not rewrite an existing stored key. Keep supplying the same override until you reconcile the files privately.
+
+For [rollback](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md#rollback), stop the new writer and restore a compatible copy with its matching secrets. Later activity does not merge back. Never share state, service environments or secret values in issues.
+
+## Supervised launcher in a source checkout
+
+These instructions cover **`master` after v1.1.2**, not the published package. Updating a checkout does not replace a globally installed launcher. Follow [source setup](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INSTALLATION.md#source-checkout) to install locked dependencies and build the production server with Bun. From the checkout root, check the bundle, then supply the existing private service environment when launching:
+
+```sh
+bun --no-env-file cli/cli.js --check-install
+bun --no-env-file cli/cli.js --foreground --host 127.0.0.1 --skip-update
+```
+
+- `--foreground` (alias `--supervised`) forwards server logs and disables the tray, terminal menu and internal restarts. The supervisor owns restarts. Do not combine it with `--tray`. A noninteractive launch also skips the UI by default; use `--log` for server output if not using `--foreground`. `--skip-update` does not select a tray.
+- A busy address is a startup error. This source launcher does **not** kill an existing listener or trust a PID file as proof of ownership. Identify the owner. Stop your own service normally during a planned upgrade, or use a free `--port` and independent state for a separate evaluation.
+- On exit the launcher requests a managed drain over private IPC. The server has `KITSUNE_ROUTER_SHUTDOWN_DEADLINE_MS` (15 seconds by default) to drain HTTP, flush accounting and close SQLite. Allow at least five extra seconds in the supervisor. Forced termination of a stuck owned child tree reports failure. [Transport and shutdown budgets](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md#transport-budgets)
+- A missing tray permission or failed three-second readiness handshake leaves the gateway running. **Hide to Tray** requires a ready tray and does not enable login startup. [Synthetic lifecycle checks](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/docs/audit/2026-11-17-upstream-reconciliation.md) do not establish native Windows shutdown or Windows/macOS tray behavior.
 
 ## Historical releases
 
@@ -35,92 +123,10 @@ remain immutable; the 1.0.1 npm failure cause remains unknown. See the
 These records do not determine current-release availability.
 Historical 0.x packages retain their original ZenRouter identities.
 
-## Install and start
-
-Install with **Bun >=1.4.4**:
-
-```sh
-bunx @bykitsune/router@1.1.2
-# Or install once:
-bun add -g @bykitsune/router@1.1.2
-kitsune-router
-```
-
-Bun runs lifecycle scripts only for trusted packages. Review the package's
-`postinstall` hook (it prepares private state and the managed tray package)
-before approving trust for a global installation. [Installation guide](https://github.com/ByKitsune/kitsune-router/blob/v1.1.2/docs/INSTALLATION.md)
-
-Open `http://localhost:20128/dashboard`, connect the providers you choose, and
-generate a gateway key. No ByKitsune account or hosted API purchase is required.
-Provider availability, account permissions, terms, and charges still apply.
-
-## Launcher options
-
-```text
-Usage: kitsune-router [options]
-
-  -p, --port <port>   Server port (default: 20128)
-  -H, --host <host>   Bind address (default: 0.0.0.0)
-  -n, --no-browser    Do not open the browser automatically
-  -l, --log           Show server logs
-  -t, --tray          Run in the system tray where supported
-  --skip-update       Skip the update check
-  --check-install     Verify the installed production bundle without starting the gateway
-  -h, --help         Show help
-  -v, --version      Show version
-
-Commands:
-  xai video --help   See asynchronous xAI video job options
-```
-
-The launcher binds all interfaces by default. Use `--host 127.0.0.1` for local-only
-access and configure strong authentication before exposing it remotely.
-Use an absolute `DATA_DIR` environment variable for a custom state location.
-
-On Linux, a noninteractive service without a graphical display can run the following
-command. It prints its URL, writes server logs, and skips the tray and terminal menu.
-An explicit `--tray` still reports whether the desktop tray is available.
-
-```sh
-kitsune-router --no-browser --log --host 127.0.0.1
-```
-
-Current source waits for its server's managed HTTP/usage/database drain when
-quitting, updating or replacing the foreground instance with a background tray.
-The grace period follows `KITSUNE_ROUTER_SHUTDOWN_DEADLINE_MS` (15 seconds by
-default), then a stuck owned process tree is terminated and failure is reported.
-Windows uses a private launcher/server IPC channel because Node cannot catch its
-termination signal there. These source changes do not alter older published
-artifacts; native Windows behavior still requires platform-specific verification.
-
-Current source also waits for an owned native tray child to acknowledge readiness
-before reporting a working tray. A three-second handshake timeout, early exit or
-startup error disposes the failed tray child while the gateway remains available;
-the Hide action is refused without a ready tray. This lifecycle is covered by
-synthetic process/HTTP fixtures, not a claim that a real Windows/macOS tray icon
-was tested in the Linux cloud environment. See the
-[source reconciliation audit](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/docs/audit/2026-11-17-upstream-reconciliation.md).
-
-The launcher requires Bun >=1.4.4 for the gateway. Bun's built-in `bun:sqlite`
-engine is the only supported SQLite driver; Node.js/npm runtimes are no
-longer supported. One data directory retains settings, credentials and history
-across upgrades.
-
-## Existing installations
-
-Stop the old gateway and helpers, then back up the whole old data directory.
-First startup discovers supported legacy state and copies it into
-`~/.kitsune-router` (Windows: `%APPDATA%/kitsune-router`) if no target exists.
-Database, runtime secrets, machine identity, auth keys and existing certificates
-stay together. Originals remain available for rollback; busy, damaged or
-ambiguous state fails closed. An explicit `DATA_DIR` remains authoritative.
-
-Read the [migration guide](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/docs/MIGRATION.md)
-before upgrading. Do not share data directories or secret values in issues.
-
 ## Source and license
 
-- [Repository and source setup](https://github.com/ByKitsune/kitsune-router/tree/v1.1.1)
+- [Repository](https://github.com/ByKitsune/kitsune-router) · [Current migration guide](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)
+- [Historical 1.1.1 source](https://github.com/ByKitsune/kitsune-router/tree/v1.1.1) and [migration guide](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/docs/MIGRATION.md)
 - [Release notes](https://github.com/ByKitsune/kitsune-router/releases)
 - [Issues](https://github.com/ByKitsune/kitsune-router/issues)
 

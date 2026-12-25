@@ -1,6 +1,8 @@
 # GPT-5.6 Codex Reasoning Overrides Implementation Plan
 
 > **Kitsune Router archive:** this dated ZenRouter plan preserves its original targets/commands; it is not an instruction to publish or a fresh support/verification matrix. See [current docs](../../INSTALLATION.md), [reasoning policy](../../REASONING-BUDGETS.md) and [migration](../../MIGRATION.md).
+>
+> **For a current regression check**, use the [Bun test runner](../../../tests/README.md#install-and-run) and compare the [translation cases](../../../tests/translator/thinking-unified.test.js) with the [Codex executor cases](../../../tests/unit/codex-fast-capacity.test.js). Responses uses `reasoning.effort`, not the plan's flat `reasoning_effort` assertion. For GPT-5.6 Luna, unsupported `ultra` produces `unsupported_parameter` rather than a silent downgrade to `max`. The [original design](../specs/2026-08-02-gpt-5-6-codex-reasoning-overrides-design.md) explains the earlier expectation.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 

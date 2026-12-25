@@ -1,24 +1,24 @@
 # Quick Start
 
-**Kitsune Router 1.1.1**. Check the release tag, the exact npm package and the versioned image before installation. [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
-
-**Your models. Your routes.** The npm launcher requires Node.js 22.19.0 or later. Use Bun for the source checkout.
+For a **fresh local installation**, use the [published 1.1.2 launcher](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2) with **Bun 1.4.4 or newer**. Already running Kitsune Router, ZenRouter or 9Router? Stop the old processes and back up the complete private state before following the [upgrade instructions](/en/getting-started/installation/).
 
 ## 1. Start the gateway
 
+Set a strong `INITIAL_PASSWORD` in your private environment before launching. Bind to loopback so the dashboard and API listen only on this machine.
+
 ```bash
-npx @bykitsune/router@1.1.1 --host 127.0.0.1
+bunx @bykitsune/router@1.1.2 --host 127.0.0.1
 ```
 
-Set a strong `INITIAL_PASSWORD` in your private environment before exposing access. Open `http://localhost:20128/dashboard`.
+Open `http://127.0.0.1:20128/dashboard` and sign in. Leave the gateway running while you configure your tool.
 
 ## 2. Connect your provider
 
-Choose an upstream you are permitted to use. Add its supported OAuth or API-key connection and inspect the model catalog. A gateway entry does not grant an upstream subscription, unlimited quota or regional permission. Keep upstream credentials private.
+Open **Providers** and add an [API key](/en/providers/cheap/), an authorized [subscription account](/en/providers/subscription/) or a [local provider](/en/providers/free/). No ByKitsune account is required. Gemini CLI and Antigravity OAuth are off by default because third-party use can lead to account suspension or a permanent ban.
 
 ## 3. Create a gateway key and choose a route
 
-Create/copy an active API key in the dashboard, then supply it privately as `KITSUNE_ROUTER_API_KEY` in your client environment. This variable holds an issued key; it does not create one.
+In **Endpoint & key**, copy an active **gateway** API key or create one. Set `KITSUNE_ROUTER_API_KEY` privately in your client environment and run these checks in another terminal. The variable holds an issued key; it does not create one. Never give the client an upstream refresh token.
 
 ```bash
 curl http://localhost:20128/api/health
@@ -26,10 +26,10 @@ curl http://localhost:20128/v1/models \
   -H "Authorization: Bearer $KITSUNE_ROUTER_API_KEY"
 ```
 
-Health checks gateway/storage, not upstream inference. Select an exact available model or create a combo, such as `my-route`, with your chosen fallback order.
+Health checks the gateway and storage, not upstream inference. Copy an exact model ID from the list or [create a combo](/en/features/combos/) such as `my-route` with your chosen fallback order. A listed route does not guarantee account access or available quota.
 
 ## 4. Configure your tool
 
 OpenAI-compatible base URL: `http://localhost:20128/v1`. Supply the gateway key and exact model/combo. New custom provider identifiers use **`kitsunerouter`**, while the executable is **`kitsune-router`**. [Codex](/en/integration/codex/) and [Claude Code](/en/integration/claude-code/) have different wire/base-URL requirements.
 
-Before upgrading old state, stop its writer/helpers and read [migration](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md). Keep the full private state, not just SQLite. Existing `DATA_DIR`/container volumes stay in place; originals and keys/certificates must survive.
+Send one short, non-sensitive request from your tool and check **Usage** for that route. A real model call may incur charges. If it fails, follow [troubleshooting](/en/troubleshooting/) before retrying.

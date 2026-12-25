@@ -1,5 +1,7 @@
 # Network workspace relay review, December 3, 2026
 
+> Review [managed relay policy](../OPERATIONS.md#network-workspace-and-managed-relays) before enabling a new destination. The configured relay must not silently fall back to direct traffic.
+
 A managed relay carries HTTP between Kitsune and an operator-approved provider origin. A successful relay health check confirms that Kitsune reached the deployed handler and authenticated to it. The provider can still reject a credential, rate-limit a request or time out. An operator investigating a slow request needs the relay health result, the provider's HTTP status and the point at which the response stopped. [Kitsune relay handler](../../src/lib/network/managedRelayDeployment.js) · [Pool health check](../../src/app/api/proxy-pools/%5Bid%5D/test/route.js)
 
 ## Upstream source comparison

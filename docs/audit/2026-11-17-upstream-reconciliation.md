@@ -1,5 +1,7 @@
 # Upstream source and actual-issue reconciliation — 2026-11-17
 
+> Compare this snapshot with the [December 22 ports](2026-12-22-9router-ports.md) and the [December 25 two-project inventory](2026-12-25-upstream-reliability.md#scope-and-counts). Overlapping issue numbers must not be added together.
+
 This is Unreleased Kitsune source work. Application/CLI/test/docs versions remain
 **1.0.8**. It does not rewrite published artifacts, historical receipts, tags,
 provider identities or credentials. The earlier

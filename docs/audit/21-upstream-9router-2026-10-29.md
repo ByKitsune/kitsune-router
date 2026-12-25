@@ -1,5 +1,7 @@
 # 9Router upstream review — 2026-10-29
 
+> The [November reconciliation](2026-11-17-upstream-reconciliation.md) and [new combined inventory](2026-12-25-upstream-reliability.md) track later ports. Do not infer compatibility from a matching issue title.
+
 This is a source review, not a deployment or a claim that the production
 service contains these changes. Upstream `master` was fetched without tags at
 `1fe586bb` (9Router v0.5.112, 2026-10-28). Kitsune and 9Router have diverged;

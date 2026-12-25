@@ -1,29 +1,45 @@
 # Cuota y uso
 
-Kitsune Router registra uso local y muestra cuota/reset cuando el upstream lo admite. Una estimación, una asignación y una factura son conceptos distintos.
+**Usage** muestra el uso registrado por el gateway. **Quota Tracker** muestra las ventanas y los reinicios de cuota que comunica el proveedor. Para comprobar lo que debes pagar, consulta la factura del proveedor.
 
 ## Interpretación
 
-- Se conservan contadores reales de entrada/salida/caché por ruta; los faltantes no son cero inventado.
-- La cuota puede depender de cuenta, modelo, servicio y ventana. Un probe fallido no demuestra nueva cuota ni cuenta inválida.
-- **Desconocido no es gratis.** Subtotal conocido y solicitudes sin precio no forman un total completo.
-- La velocidad entregada puede diferir de la solicitada. Créditos de suscripción no son facturas API en USD. [Velocidad](https://github.com/ByKitsune/kitsune-router/blob/master/docs/PROCESSING-SPEED.md).
-- Reintentar puede consumir uso; cancelar no prueba que el upstream deje de facturar. Un límite de tokens no es un presupuesto monetario.
+- En **Endpoint → API Keys → Show usage** compara el día de hoy, los últimos 30 días y todo el historial conservado por clave. Filtra con **Key ID**, no con la clave secreta. El esquema 8 mantiene la atribución al renovar una clave bajo el mismo ID.
+- Si el proveedor solo comunica 72 tokens en total, no puedes deducir cuántos corresponden a entrada o salida. Si las tarifas son distintas, el coste puede quedar sin determinar. `costCoverage` indica la parte conocida, no el coste completo.
+- La tarifa depende de la [velocidad entregada](https://github.com/ByKitsune/kitsune-router/blob/master/docs/PROCESSING-SPEED.md), que puede diferir de la solicitada. Un crédito de suscripción no equivale a un cargo de API en dólares. Cancelar una solicitud no garantiza que se anule el cargo.
+
+## Reservar cuota
+
+En **Providers**, edita una conexión de Codex o Claude Code y abre **Account usage limits**. Puedes fijar un porcentaje de uso para la ventana de cinco horas y otro para la semanal. Deja vacío el campo que no quieras limitar. Con un límite del 50 %, la cuenta deja de seleccionarse cuando el proveedor indica que ya se consumió la mitad de esa asignación.
+
+Si no se puede comprobar una ventana limitada, el gateway omite la cuenta. Las solicitudes simultáneas y los datos retrasados pueden hacer que el consumo real supere el umbral. **Hide connection** solo oculta la fila de Quota Tracker en ese navegador; usa **Hidden connections** para recuperarla. Para detener el enrutamiento, [pausa o desactiva la conexión](/es/features/smart-routing/).
+
+Usar un crédito de reinicio de Codex es irreversible. Al confirmar, se selecciona el crédito válido que vence antes. Si no está disponible, no se sustituye por otro. Si la respuesta se interrumpe, comprueba el saldo y la cuota en el proveedor antes de repetir la acción.
 
 ## Actualización del panel
 
-En los cambios de código del 29 de octubre de 2026, una actualización de uso confirmada programa la recarga de las estadísticas y del gráfico del período seleccionado; la conexión y la reconexión también la programan. Con un servidor antiguo, los cambios en totales o desgloses sirven como señal de recarga, pero esos datos históricos no sustituyen el período seleccionado. Recarga las pestañas abiertas antes de la actualización para usar el cliente nuevo.
+El panel vuelve a consultar las estadísticas y el gráfico del período seleccionado cuando detecta actividad confirmada o se reconecta. Si falla la consulta, revisa el período al que pertenecen los últimos datos, pulsa el control de reintento y vuelve a iniciar sesión si se solicita. Tras una actualización, recarga las pestañas que ya estaban abiertas.
 
-Si falla una recarga, se conservan los últimos datos y se indica el período al que pertenecen; usa el control de reintento y vuelve a iniciar sesión si se solicita. El paso del tiempo no provoca por sí solo una recarga: cambia de período o recarga la página. Un stream antiguo tampoco revela cambios que no modifiquen ninguno de los totales ni desgloses comparados. La causa original del problema del panel en producción no está confirmada.
+La revisión del 29 de octubre de 2026 documentó que, en servidores antiguos, los cambios en totales o desgloses avisaban al panel de que debía actualizarse. Si esos datos no cambiaban, el flujo antiguo podía no detectar la actividad. No se confirmó que esa fuera la causa del problema observado en producción.
 
 ## Cobertura de precios
 
-Las referencias de models.dev conservan el producto/proveedor y el ID literal del modelo. Solo las tarifas compatibles de tokens de texto de pago por uso pueden aportar estimaciones; una suscripción, una unidad multimedia o una tarifa condicionada no se convierte automáticamente en precio por token. El planificador intenta actualizar y validar el catálogo completo cada seis horas. Cada observación se aplica desde su captura hasta antes de 24 horas después, según la fecha registrada de la solicitud. Los errores y HTTP 304 no renuevan la observación; `MODEL_CATALOG_SYNC=off` desactiva la actualización de red, pero mantiene las observaciones guardadas disponibles. No se recalculan costos históricos. Los componentes sin precio siguen siendo desconocidos y las referencias no son facturas. Consulta la [auditoría actual del registro](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-12-modelsdev-refresh.md).
+El catálogo de models.dev distingue productos, proveedores e identificadores exactos. Solo se usan tarifas compatibles de tokens de texto de pago por uso. El planificador intenta actualizar el catálogo cada seis horas. Una observación vale desde su captura hasta antes de que transcurran 24 horas, según la fecha de la solicitud. Un error o un HTTP 304 no prolongan su validez. `MODEL_CATALOG_SYNC=off` desactiva la actualización programada, no borra las observaciones guardadas. [Revisión del 12 de diciembre](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-12-modelsdev-refresh.md)
 
-El registro de uso todavía no conserva `usage.cost` ni los campos de asignación Go informados por OpenCode. Consulta el panel del proveedor para esos importes; una asignación no equivale a un cargo en efectivo.
+Para OpenCode, consulta el panel del proveedor: el registro normal de uso no conserva `usage.cost` ni los campos de asignación de Go. Una asignación no equivale a un cargo en efectivo.
+
+## Comparar o actualizar estimaciones
+
+La comparación de **Usage → Overview** muestra cuánto costarían hoy las solicitudes conservadas. Consultarla no cambia los importes registrados. La recuperación automática de precios ausentes solo usa tarifas válidas en la fecha original; no sustituye importes existentes por tarifas actuales.
+
+En el código fuente posterior a 1.1.2, para aplicar precios actuales al historial:
+
+1. Selecciona el período y abre **Update usage estimates**. Elige si solo quieres completar precios ausentes o también actualizar estimaciones existentes.
+2. Decide si incluir los equivalentes de API de Codex y Claude Code. Registrarlos en solicitudes nuevas es una opción independiente. No son facturas de suscripción.
+3. Pulsa **Preview changes** y revisa los importes y las solicitudes omitidas. Pulsa **Apply changes** solo si quieres guardar la actualización. Se conservan los precios manuales y los cargos comunicados por el proveedor. Si se interrumpe la operación, repite la vista previa para ver qué queda por actualizar.
 
 ## Persistencia y monitorización
 
-Configuración y uso comparten `${DATA_DIR}/db/data.sqlite`; `usage.json`/`db.json` son entradas antiguas de migración. Usa rutas absolutas y respalda todo el directorio detenido, incluidos secretos/auth/certificados. [Operación](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md).
+La configuración y el uso comparten `${DATA_DIR}/db/data.sqlite`; `usage.json` y `db.json` son archivos antiguos de importación. Detén todos los procesos que escriban y respalda el directorio completo, incluidos los secretos y certificados. Los [detalles de una solicitud](/es/troubleshooting/) son opcionales: puede haber un registro de uso sin detalles de diagnóstico.
 
-Inspecciona `/api/metrics` autenticado antes de crear alertas. No apliques `rate()`/`increase()` a snapshots de ventana móvil. `/api/health` no verifica permisos upstream; cifras históricas no verifican esta versión. La compresión no garantiza ahorro fijo; consulta la facturación real del proveedor.
+Inspecciona `/api/metrics` con autenticación antes de crear alertas. No apliques `rate()` ni `increase()` a mediciones de ventana móvil. `/api/health` no verifica los permisos del proveedor. [Guía de operación](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md)

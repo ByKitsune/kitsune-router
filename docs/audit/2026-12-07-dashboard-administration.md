@@ -1,5 +1,7 @@
 # Dashboard administration and session handling
 
+> For an active session, follow [current dashboard access rules](../OPERATIONS.md#local-and-remote-access). Signing out, changing credentials and restoring state have distinct session consequences.
+
 The protected controls for dashboard login, gateway API keys, dashboard access through tunnels, and the global outbound proxy now update through `/api/settings/security`. The endpoint requires a dashboard session and returns the saved settings. Operators who view the dashboard in local no-login mode can sign in at `/login?reauth=1` to change these controls. `REQUIRE_API_KEY=true` still takes precedence over the stored preference.
 
 The Profile backup form requires an authenticated dashboard session, the current dashboard password, and an active gateway API key. It passes the API key in a request header and clears the form credentials after submission. The dashboard sends the password in JSON to `POST /api/settings/database/export`, preserving Unicode and leading or trailing whitespace. Existing clients can keep using `GET /api/settings/database` with the password header. The export contains gateway and provider credentials. Store downloaded backups with the same protections as `DATA_DIR`.

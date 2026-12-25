@@ -2,6 +2,8 @@
 
 > **Kitsune Router archive:** dated ZenRouter audit evidence; original names, paths, hashes and results remain historical, not current verification. See [current docs](../INSTALLATION.md) and [migration](../MIGRATION.md).
 
+> The storage map has changed. [Schema 8](../MIGRATION.md#schema-8-client-keys-in-usage-records) replaces client secrets in pending and recorded usage with stable identifiers or digests. Backups and provider configuration still contain secrets.
+
 Audit snapshot: **2026-10-13** · version **0.9.7** · scope: `src/lib/db/**`, `src/lib/localDb.js`,
 `src/lib/usageDb.js`, `src/lib/**` (inventory), `src/models/`, `src/store/`, `src/shared/`,
 and the on-disk state under `~/.zenrouter`.

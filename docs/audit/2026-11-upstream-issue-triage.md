@@ -1,5 +1,7 @@
 # November 2026 upstream issue triage
 
+> The [current evidence ledger](2026-12-25-upstream-reliability.md#scope-and-counts) records local behavior separately from the upstream open or closed state. Triage alone is not a delivered fix.
+
 This review covers every issue created during November 2026 UTC in 9Router and
 CLIProxyAPI. It reconciles **1,168 unique GitHub issue IDs** to the previous
 complete metadata and description snapshots. The December 2 refresh at 13:28

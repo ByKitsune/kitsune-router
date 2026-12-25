@@ -7,7 +7,7 @@ _The original architecture review is dated October 19, 2026. The later 1.0.2 dis
 ## Executive Summary
 
 Kitsune Router is a local AI routing gateway and dashboard built on Next.js.
-It provides a single OpenAI-compatible endpoint (`/v1/*`) and routes traffic across multiple upstream providers with translation, fallback, token refresh, and usage tracking.
+It exposes client-specific APIs under `/v1/*` and `/v1beta/*`. The requested endpoint sets the public response protocol. The chosen provider, exact model and authorized transport determine the wire protocol. See the [post-1.1.2 reliability review](audit/2026-12-25-upstream-reliability.md) for local tests and limitations.
 
 Core capabilities:
 
@@ -141,6 +141,14 @@ Cursor chat execution uses the bidirectional HTTP/2 `agent.v1.AgentService/Run` 
 - Native HTTP/2 retains the existing Cursor headers and Node TLS validation. It currently cannot implement the configured proxy/relay transports, so a resolved per-account/environment proxy, relay or `strictProxy` requirement fails **before any direct dial**, without exposing proxy credentials. The shared per-account `noProxy`, environment `NO_PROXY` and loopback exclusions still govern non-strict requests. There is no direct fallback around a required proxy.
 
 Field numbers/types are pinned to the generated descriptors in the [official Cursor CLI `2026.10.16-e3cb207`](https://downloads.cursor.com/lab/2026.10.16-e3cb207/linux/x64/agent-cli-package.tar.gz), archive SHA-256 `3aa3f48cd7a3909a98c9b3f2a4085f0c021088bf826690b22c61f424c843e552`. [Official `@cursor/sdk@1.0.7`](https://registry.npmjs.org/@cursor/sdk/1.0.7) independently corroborates current-image/MCP-image fields, but predates the history fields used here. Offline regressions use an independent wire reader, pinned synthetic server frames and a real loopback HTTP/2 stream. These private-protocol source and loopback contracts do not establish live-provider acceptance, image understanding, model entitlement or a provider SLA.
+
+### Provider access and attempt ownership
+
+Account selection is provisional. A request owns a bounded list of candidates, the attempt window, a snapshot of the chosen account and its network policy. Slow setup, media preparation and credential refresh can change eligibility. Before a new send, the router rechecks cancellation, budget, pause, activation, locks and the applicable grant, model, quota and proxy restrictions. A stale result cannot switch the current attempt to a new destination. Parallel Fusion seats share their budget. A slow client does not create a new selection merely by delaying consumption.
+
+Typed provider evidence and replay eligibility are independent. A confirmed account hold can require an operator action even after a billable response. A filtered prompt or unsupported client can end the request without penalizing the account. Error classification uses actual envelopes, not quoted parameters, assistant text or tool output. A private marker passes trusted account decisions through the engine, never a field copied from a provider or a caller. A stale write must fail if an import, grant replacement or a different route has taken ownership.
+
+Code Assist OAuth also requires the server's [Google risk decision](audit/2026-12-22-js-router.md#google-oauth-risk), an authorized tier and a provider-issued project. Passive discovery does not enroll an account. A trusted restriction may arrive through a probe, quota read, RPC batch or late stream failure. Access-token renewal with the same grant can preserve this account decision, but not transfer it to a different registration. An ordinary model permission failure is narrower. [Operator actions](OPERATIONS.md#provider-access-decisions)
 
 ### Antigravity native Argon routing and quota
 
@@ -315,10 +323,10 @@ Usage and request logs use the same SQLite layer:
 - Native prepared statements retain a 256-template LRU working set. All adapters
   reject transaction callbacks that return a Promise or thenable and roll back
   synchronous writes before commit or nested savepoint release.
-  Asynchronous continuations must run outside transactions. Optional native
-  SQLite loads through the shared runtime resolver so missing addon files can
-  reach the existing built-in fallback; standalone tracing retains installed
-  native binaries and CLI-managed runtime resolution remains supported.
+  Asynchronous continuations must run outside transactions. The only supported
+  database implementation is the runtime’s `bun:sqlite`. An unavailable
+  driver or a damaged database is a startup failure, not permission to create
+  an unrelated empty database.
 - Usage acceptance freezes event identity, token snapshot, recorded timestamp, delivered tier and resolved quote in `usageOutbox`. A unique event index prevents replay duplication. Each bounded projection batch commits history, daily totals, lifetime counts and queue removal together. Individual savepoints keep a failed event queued for retry while other events in the batch can commit. `enqueueRequestUsage` acknowledges the outbox commit under the runtime's SQLite durability policy. `saveRequestUsage` waits for history-query visibility.
 - Usage statistics read recent attempts, chart rows, totals and latency from one deferred SQLite snapshot and aggregate those results after the read transaction closes. New quotes and daily summaries include measured nested cache tokens. Usage history keeps the provider payload and the quote recorded at acceptance. Imported daily summaries can contain totals with no corresponding history rows, so their recorded historical totals are retained.
 - New indexed record/outbox timestamps with verified explicit zones normalize
@@ -443,19 +451,28 @@ sequenceDiagram
     Prov-->>Exec: SSE/JSON response
     Exec-->>Core: response + metadata
 
-    alt 401/403
+    opt Proven uncharged rejection and renewable grant
         Core->>Exec: refreshCredentials()
-        Exec-->>Core: updated tokens
-        Core->>Exec: retry request
+        Exec-->>Core: refresh result
+        Core->>Auth: recheck account, transport and attempt window
+        opt Same eligible credential and no replay veto
+            Core->>Exec: retry within budget
+        end
     end
 
-    Core->>Stream: translate/normalize stream to client format
-    Stream-->>Client: SSE chunks / JSON response
-
-    Stream->>Usage: extract usage + persist history/log
+    Core->>Stream: parse native SSE or JSON and classify outcome
+    opt Live output
+        Stream-->>Client: translated deltas
+    end
+    Stream->>Usage: accept incurred usage with attempt ID
+    Usage-->>Stream: acceptance or local failure
+    Stream-->>Client: terminal outcome or JSON reply
 ```
 
 ### Response transport contracts
+
+- The hot path reads native streams incrementally, with bounded per-event framing and demand-aware cancellation. Invalid UTF-8 cannot be repaired into an executable tool argument. For buffered replies the body deadline and decoded-byte limit are distinct from connection and header deadlines. The authenticated Translator workbench is separate: it holds a bounded diagnostic capture until it has checked the provider's response and accepted observed usage. [Transport budgets](OPERATIONS.md#transport-budgets)
+- Responses item identity, call identity and output index serve different purposes. An argument fragment cannot authorize execution, nor can it be paired to a different pending call merely because the names match. Failed streams cannot synthesize completed tools. Typed native media and opaque signatures remain attached to their original turn and part.
 
 - PDF/document admission happens before upstream dispatch, including native
   passthrough and CLI warmup shortcuts. A route with `pdf: false` returns HTTP 400
@@ -548,7 +565,9 @@ Proactive checks in `src/sse/services/tokenRefresh.js` queue by connection throu
 
 GitHub Copilot service-token freshness uses its own expiry, independently from the OAuth `lastRefreshAt`. Adoption copies only service-token fields and synchronizes top-level/nested carriers. It does not overwrite caller proxy metadata or mark the OAuth grant refreshed. Existing policy-aware single-flight and ten-second result caches remain intact.
 
-This network-refresh queue is process-local and proactive-only; it does not serialize refresh acquisition across workers. Credential commits use expected account snapshots and persisted import revisions to reject stale results. The reactive chat path still acquires through executor `refreshCredentials()`, but a stale persistence fence prevents its retry from dispatching replaced credentials. A commit fence is not a distributed single-use OAuth acquisition lock.
+The proactive per-connection queue is process-local. The default executor also uses the common provider refresh service for reactive renewal. Concurrent consumers of the same eligible rotating grant and policy share an acquisition. One cancelled waiter does not revoke the result for its peers. Credential commits compare the original account and import revision. This is not a distributed lock: supervising two workers against the same database does not serialize their remote token exchanges.
+
+Browser callback, polling, cancellation and credential writes are scoped to the originating flow. A popup closing or an old return arriving is not proof of successful exchange. Do not persist another user’s callback or silently accept an unowned result.
 
 ## Removed Cloud Sync Boundary
 
@@ -666,7 +685,7 @@ flowchart LR
 
 ### Development worker mesh
 
-Existing host-specific SSH aliases below are operational identities, not product names; do not rename them without updating and verifying the operator's SSH configuration.
+The following is an **archived developer setup**, not the supported gateway runtime or current release runner. Its remote scripts still assume a host-specific Node environment. Use [the Bun verification guide](../tests/README.md#install-and-run) for this checkout. The SSH aliases are operational identities, not product names.
 
 `scripts/worker-mesh.mjs` manages a development-only Mutagen 0.18.1 star: the local checkout is the hub and each isolated worker workspace is a leaf. There is no worker-to-worker sync cycle or production target. SSH aliases `zen-mesh-node1` and `zen-mesh-node2` must use their expected IPs, `User root`, `BatchMode yes`, `StrictHostKeyChecking yes`, and `ForwardAgent no`; verify host keys out-of-band first. Install the official Mutagen binary and agents archive under `~/.local/share/kitsune-router-worker-mesh/tools`, verifying the release SHA256SUMS, or set `WORKER_MESH_MUTAGEN`.
 
@@ -755,8 +774,10 @@ dated metadata, not a background rewrite of historical request costs.
 The executable registry in `open-sse/executors/index.js` is authoritative.
 Specialized adapters include Antigravity, Gemini CLI, GitHub, Kiro, Codex, Cursor,
 Vertex, Qoder, CodeBuddy, OpenCode, Devin, Grok and other nonstandard transports.
-Providers absent from that registry (including ordinary compatible nodes) use
-`open-sse/executors/default.js`. Engine modules share app logging/persistence
+Registered compatible routes without a specialized adapter use
+`open-sse/executors/default.js`. Unknown names, object prototype properties
+and compatible nodes without a valid destination cannot borrow a default
+OpenAI URL. Engine modules share app logging/persistence
 imports; this directory is a responsibility boundary, not a standalone package.
 
 ## Format Translation Coverage
@@ -816,6 +837,9 @@ Primary contracts: [OpenAI Chat](https://developers.openai.com/api/reference/res
 
 ### Usage accounting across formats
 
+- A token snapshot is not a delta. Cumulative terminal counts can replace estimates, including a lower measured value. Independently supplied cache, tool-input and reasoning fields must be combined in their native convention before conversion. Total-only reports keep the total and an unknown split. This prevents a usage table, key report or monitoring client from presenting an unmeasured leg as zero.
+- A provider charge is distinct from the gateway tariff. Metered failures, disconnects and incomplete answers keep the same attempt identity through terminal callbacks. An unconfirmed delivery cannot be retried to obtain a better accounting record. [Receipt examples](audit/2026-12-25-upstream-reliability.md#usage-and-prices)
+
 - Claude prompt totals include uncached input plus cache reads and writes once. OpenAI usage details preserve supplied fields (including zero) and fill missing cache splits from native counters.
 - Gemini thought tokens belong to completion/reasoning, not prompt. Missing totals derive from prompt plus completion; supplied numeric totals remain authoritative, including zero.
 - CommandCode input totals remain cache-inclusive. Cache-write detail is exposed independently; read/write splits must not be added to inclusive prompt totals again.
@@ -841,16 +865,16 @@ The 2026-09-27–2026-10-02 upstream audit adapted [#4143](https://github.com/de
 
 ## 2) Token Expiry
 
-- pre-check and refresh with retry for refreshable providers
-- 401/403 retry after refresh attempt in core path
+- Only eligible credentials can renew. A plain API key, suspended account, rejected scope or revoked grant does not justify a refresh loop.
+- A 401 or 403 requires classification before renewal. Even a successful grant cannot authorize replay of an incurred, terminal or ambiguously delivered request.
 
 ## 3) Stream Safety
 
 - disconnect-aware stream controller with Bun & Node socket-close bridge in `custom-server.js` to abort upstream work on client hangup and retain already-incurred usage; cancellation does not prove that the provider stopped charging
 - incremental per-stream decoding handles split UTF-8, LF/CRLF/bare-CR lines, multiline SSE data, comments and fragmented events. Native Messages/Responses retain their own terminators; malformed or truncated EOF cannot fabricate successful completion.
-- valid deltas are emitted as soon as demand permits; finalization waits for durable usage acceptance. Native Gemini finish candidates retain a bounded3000ms grace for a following usage-only trailer. Caller cancellation releases readers/listeners and retains observed usage.
+- Valid deltas are emitted as soon as demand permits. Finalization waits for durable usage acceptance. Native Gemini finish candidates retain a bounded 3,000 ms grace period for a following usage-only trailer. Caller cancellation releases readers and listeners and retains observed usage.
 - Chat Completions clients receive OpenAI order: the withheld `finish_reason` frame (with any usage the upstream put on it), then a requested usage-only chunk (`choices: []`), then `[DONE]`. A usage-only trailer that arrives while a finish is still withheld is held until that finish is released. Groq's `x_groq.usage` counts the request when no top-level `usage` is present.
-- usage estimation fallback when provider usage metadata is missing; unknown or truncated accounting on an upstream HTTP error remains explicit uncertainty, not a zero-cost success. Known-usage acceptance failure is terminal503 even with concurrent cancellation; an aborted error-body read without observed usage returns499 without retry or account-health mutation.
+- Missing usage metadata may require an explicitly marked estimate. Unknown or truncated accounting on an upstream HTTP error is not zero-cost success. A failure to accept measured usage is a terminal 503 even during cancellation. An aborted error-body read without measured usage returns 499 without retry or account-health changes.
 - Codex and Qoder inspect complete SSE events before committing response headers, bounded by 1000 ms and 256 KiB. Command Code applies the same time and byte limits plus a 1,024-chunk limit to its NDJSON preamble. Reaching a limit transfers the partial frame and any outstanding read to the live stream; it does not trigger a retry. Cancellation closes the upstream reader without waiting for transport cleanup.
 - Qoder queue code `10605` returns HTTP 429 with available retry timing; quota codes `110`/`112` remain 403. Errors after output terminate in-band as structured SSE errors, never fabricated assistant text or a replayed request.
 
@@ -964,7 +988,8 @@ Environment variables actively used by code:
 - Storage: `DATA_DIR`
 - Rebrand migration: `KITSUNE_ROUTER_MIGRATE_FROM`, `KITSUNE_ROUTER_MIGRATION`; project-specific settings use `KITSUNE_ROUTER_*` and extension headers `x-kitsune-router-*`. Unprefixed operator secret values remain stable. Client provider identifiers use `kitsunerouter`, not executable `kitsune-router`; standard protocol routes are unchanged.
 - Security hashing: `API_KEY_SECRET`, `MACHINE_ID_SALT`
-- Logging: `ENABLE_REQUEST_LOGS`
+- Observability: `OBSERVABILITY_ENABLED`, `ENABLE_REQUEST_LOGS`, `KITSUNE_ROUTER_REQUEST_TIMING`, `KITSUNE_ROUTER_LOG_OMIT_SENSITIVE_HEADERS`, `KITSUNE_ROUTER_ROUTE_HEADERS`
+- Management and transport: `ENABLE_TRANSLATOR`, `KITSUNE_ROUTER_HTTP_KEEP_ALIVE_MS`, `KITSUNE_ROUTER_JSON_TIMEOUT_MS` and the per-stage settings in [Operations](OPERATIONS.md#transport-budgets)
 - SSO callback base URL: `BASE_URL`, `NEXT_PUBLIC_BASE_URL`; legacy cloud UI fields may still read `NEXT_PUBLIC_CLOUD_URL`
 - Outbound proxy: `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` and lowercase variants
 - Platform/runtime helpers (not app-specific config): `APPDATA`, `NODE_ENV`, `PORT`, `HOSTNAME`

@@ -47,11 +47,15 @@ curl --fail-with-body --silent --show-error --connect-timeout 10 --max-time 30 \
 
 JSON `model` uses the full gateway route ID; the gateway strips the provider prefix before forwarding. The remaining video request is forwarded rather than universally validated/translated. `prompt`, `duration`, `aspect_ratio`, `resolution`, `image: {url: ...}` and `video` inputs are **upstream/model-specific**. Consult returned metadata and current [xAI video API documentation](https://docs.x.ai/developers/rest-api-reference/inference/videos) when a field is not specified; do not advertise a fixed resolution/duration enum or `file_id` upload workflow without support. The gateway also preserves multipart bytes, but that does not establish an upstream upload schema.
 
-Video combos are unsupported. Submit creation once. A successful response includes an upstream `request_id` and response header **`x-kitsune-router-connection-id`**. Persist both privately; poll using that connection ID as request header **`x-connection-id`**. Do not rotate to an unrelated account to poll the same job.
+Video combos are unsupported. Submit creation once. Keep these identifiers distinct:
+
+- The success body's **`request_id`** is the upstream job ID. The gateway's `x-request-id` or an error's `request_id` is for diagnostics, not polling.
+- Save the **`x-kitsune-router-connection-id`** response header privately, and send its value as **`x-connection-id`** on each poll to the same gateway. Do not guess another account.
+- A slow creation can send HTTP 200 and leading JSON whitespace before the result. In that case the connection header may be absent. Read the complete body, reject an `error` envelope, and keep any job ID even if you need operator help to identify the creating connection. Never repeat creation just to recover a header.
 
 ## Submit once and retain a receipt
 
-The following Node 22+ ES-module example deliberately refuses to overwrite an existing receipt. A failed/ambiguous attempt leaves that file in place, preventing an accidental second submission when the script is rerun:
+Run this ES-module client with Bun or Node 22+ in a private directory. It refuses to overwrite an existing receipt. A failed or ambiguous attempt leaves that file in place, preventing a second submission when the script is rerun:
 
 ```js
 import { open } from "node:fs/promises";
@@ -63,16 +67,21 @@ const headers = { "Content-Type": "application/json" };
 if (process.env.KITSUNE_ROUTER_KEY) headers.Authorization = `Bearer ${process.env.KITSUNE_ROUTER_KEY}`;
 const receipt = await open("video-job.json", "wx", 0o600);
 try {
-  await receipt.writeFile(JSON.stringify({ state: "submission-started" }));
+  await receipt.writeFile(JSON.stringify({ base, state: "submission-started" }));
   const response = await fetch(`${base}/v1/videos/generations`, {
-    method: "POST", headers, body: JSON.stringify({ model, prompt }),
+    method: "POST", headers, body: JSON.stringify({ model, prompt }), redirect: "error",
     signal: AbortSignal.timeout(130_000),
   });
-  if (!response.ok) throw new Error(`Video submission failed: HTTP ${response.status}; do not blindly resubmit`);
+  if (!response.ok || !response.headers.get("content-type")?.includes("application/json")) {
+    await response.body?.cancel();
+    throw new Error(`Unconfirmed video submission: HTTP ${response.status}; retain the receipt`);
+  }
   const job = await response.json();
   const connectionId = response.headers.get("x-kitsune-router-connection-id");
-  if (typeof job.request_id !== "string" || !job.request_id) throw new Error("Missing request_id; inspect the submission outcome");
-  const state = { requestId: job.request_id, connectionId, state: "accepted" };
+  if (job?.error || typeof job?.request_id !== "string" || !job.request_id.trim()) {
+    throw new Error("No confirmed job ID; inspect the submission outcome");
+  }
+  const state = { base, requestId: job.request_id, connectionId, state: "accepted" };
   await receipt.truncate(0);
   await receipt.write(JSON.stringify(state, null, 2), 0, "utf8");
   if (!connectionId) throw new Error("Job ID retained, but creating connection is missing; resolve before polling");
@@ -81,7 +90,7 @@ try {
 }
 ```
 
-Do not delete or overwrite this receipt merely to make a retry succeed. On a network timeout, 5xx or malformed response, a job may already exist; inspect the gateway/provider outcome first. The gateway itself limits creation retries to rejected auth/quota paths and may refresh OAuth. It forwards `Idempotency-Key` when supplied, but does not provide local deduplication or guarantee upstream support, so the header alone is not proof a replay is safe.
+Do not delete or overwrite the receipt to make a retry succeed. The gateway requires complete UTF-8 JSON metadata from the provider, bounded to 1 MiB. A timeout, truncated response, malformed metadata or ambiguous 5xx does not tell you whether a job exists. Stop and reconcile with the operator or provider. The gateway may refresh OAuth or use another account after a pre-creation rejection. It forwards `Idempotency-Key` when supplied, but does not deduplicate locally or guarantee upstream support.
 
 ## Poll the same job within a deadline
 
@@ -91,31 +100,38 @@ Resume from the receipt instead of re-running the creation script. This example 
 import { readFile, writeFile } from "node:fs/promises";
 const base = process.env.KITSUNE_ROUTER_URL?.replace(/\/+$/, "");
 const job = JSON.parse(await readFile("video-job.json", "utf8"));
-if (!base || !job.requestId || !job.connectionId) throw new Error("A complete accepted job receipt is required");
+if (!base || job.base !== base || job.state !== "accepted" || !job.requestId || !job.connectionId) {
+  throw new Error("A complete accepted job receipt from this gateway is required");
+}
 const headers = { "x-connection-id": job.connectionId };
 if (process.env.KITSUNE_ROUTER_KEY) headers.Authorization = `Bearer ${process.env.KITSUNE_ROUTER_KEY}`;
 const deadline = Date.now() + 600_000;
 let completed = false;
-while (Date.now() < deadline) {
+while (true) {
   const remaining = deadline - Date.now();
+  if (remaining <= 0) break;
   const response = await fetch(`${base}/v1/videos/${encodeURIComponent(job.requestId)}`, {
-    headers, signal: AbortSignal.timeout(Math.min(30_000, remaining)),
+    headers, redirect: "error", signal: AbortSignal.timeout(Math.min(30_000, remaining)),
   });
-  if (!response.ok) throw new Error(`Video poll failed: HTTP ${response.status}; retain the receipt`);
+  if (!response.ok || !response.headers.get("content-type")?.includes("application/json")) {
+    await response.body?.cancel();
+    throw new Error(`Video poll failed: HTTP ${response.status}; retain the receipt`);
+  }
   const result = await response.json();
-  if (result.status === "failed" || result.error) throw new Error("Upstream video job failed; retain the receipt");
-  if (result.status === "done") {
-    if (typeof result.video?.url !== "string") throw new Error("Completed job has no video URL");
+  if (result?.status === "failed" || result?.error) throw new Error("Upstream video job failed; retain the receipt");
+  if (result?.status === "done") {
+    if (typeof result.video?.url !== "string" || !result.video.url.trim()) throw new Error("Completed job has no video URL");
     await writeFile("video-result.json", JSON.stringify(result, null, 2), { mode: 0o600, flag: "wx" });
     completed = true;
     break;
   }
+  if (!["pending", "processing"].includes(result?.status)) throw new Error("Unknown video status; retain the receipt");
   await new Promise(resolve => setTimeout(resolve, Math.min(5_000, Math.max(0, deadline - Date.now()))));
 }
 if (!completed) throw new Error("Polling deadline exceeded; job may still be running. Keep the receipt to resume later.");
 ```
 
-Poll responses are upstream JSON, commonly `status: pending`, `done` with `video.url`, or `failed` with error information; do not invent percentage progress when absent. On transient poll network/429/5xx errors, retain the receipt and use a bounded retry policy respecting `Retry-After`; polling is a GET and must not trigger another creation. A 400/404 may indicate an invalid/expired ID or wrong connection; do not create a replacement automatically. Ctrl+C/client abort stops waiting but is **not** an upstream job-cancellation API.
+`pending` and `processing` are not completion. Do not invent a percentage when none is supplied. On a transient poll failure, retain the receipt and retry the **GET only** within a deadline, respecting `Retry-After` and any `x-should-retry: false`. A 400/404 can indicate an expired ID or unavailable creating connection. A proxy, account or permission failure needs operator review, not a poll without `x-connection-id`. Ctrl+C or client abort stops waiting; it is **not** an upstream job-cancellation API.
 
 ## Download and report
 

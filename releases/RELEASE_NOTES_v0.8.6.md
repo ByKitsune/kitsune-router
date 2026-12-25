@@ -1,6 +1,7 @@
 # 🌿 ZenRouter v0.8.6 Release Notes
 
 > **Kitsune Router archive:** original ZenRouter release record; old names/artifacts and dated verification are preserved, not republished as Kitsune 0.x. Use [current docs](../docs/INSTALLATION.md) and [migration](../docs/MIGRATION.md).
+> [0.8.5 — prompt cache detection](RELEASE_NOTES_v0.8.5.md) · [0.8.7 — Claude headers and tool errors](RELEASE_NOTES_v0.8.7.md). For replay, [readable and encrypted thinking have different rules](../docs/ARCHITECTURE.md#reasoning-preservation-and-protocol-limits).
 
 ZenRouter `v0.8.6` is a stability and reliability release addressing critical protocol translation leaks, accurate token usage accounting, robust CLI configuration management, and upstream compatibility fixes.
 

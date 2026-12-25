@@ -1,5 +1,7 @@
 # Codex model and price review, 22 December 2026
 
+> The [usage contract](2026-12-25-upstream-reliability.md#usage-and-prices) now makes incomplete token splits explicit. A purchased credit or subscription equivalent is not an API invoice.
+
 ## Coverage and routing
 
 The [Codex CLI 0.179.0 model catalog](https://raw.githubusercontent.com/openai/codex/rust-v0.179.0/codex-rs/models-manager/models.json) lists 12 visible IDs. The gateway already had all 12. It also retains historical routes for saved configurations. Hidden Daybreak entries require separate approval. A CLI listing alone cannot establish a connected account's access.

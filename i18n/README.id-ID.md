@@ -2,56 +2,44 @@
 
 **Your models. Your routes.**
 
-Gateway AI local-first yang netral terhadap penyedia, dipelihara dan disponsori [ByKitsune](https://bykitsune.com). Anda memilih model, akun, dan urutan fallback. Tidak perlu akun ByKitsune atau membeli API terkelola. Permintaan tetap dikirim ke upstream yang dipilih; local-first bukan inferensi offline.
+Kitsune Router menghubungkan aplikasi Anda ke berbagai penyedia AI lewat satu gateway lokal. Anda memilih model, akun, dan urutan rute cadangan. [ByKitsune](https://bykitsune.com) memelihara dan mensponsori proyek ini, tetapi Anda tidak perlu membuat akun ByKitsune atau membeli layanan API-nya. Permintaan tetap dikirim ke penyedia yang Anda pilih, jadi menjalankan gateway secara lokal tidak berarti model bekerja luring.
 
 [English](../README.md) · [Repositori](https://github.com/ByKitsune/kitsune-router) · [Perubahan](../CHANGELOG.md) · [Migrasi](../docs/MIGRATION.md)
 
-## Penyedia resmi ByKitsune
-
-ByKitsune ditonjolkan sebagai penyedia resmi utama. Di **Providers**, pilih **Connect ByKitsune**, tambahkan kunci dari [dashboard kunci ByKitsune](https://bykitsune.com/dashboard?tab=keys), lalu pilih **Fetch Models**. Base URL API adalah `https://api.bykitsune.com/v1` dengan autentikasi Bearer; gunakan rute `bykitsune/<model-id>` dari katalog yang diambil. Akun dan urutan routing tetap Anda pilih.
-
-Integrasi ini tersedia pada source checkout saat ini.
-
 ## Status rilis dan instalasi
 
-**Kitsune Router 1.1.1**. Sebelum memasang, periksa tag rilis, versi paket npm, dan tag image container. [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [ghcr.io/bykitsune/kitsune-router:1.1.1](../DOCKER.md#run-111)
+**Kitsune Router 1.1.2** sudah terbit di [GitHub](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) dan [registri npm](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2). Gunakan **Bun 1.4.4 atau lebih baru** untuk memasang dan menjalankannya. Periksa versi dengan `bun --version`. Node.js dan npm tidak lagi didukung untuk instalasi.
 
-Kandidat sumber 1.1.2 memuat daftar versi klien yang diperiksa pada 12 Desember, pembaruan harga models.dev, dan rute GPT-6.3 Astra untuk Codex dan OpenAI API. [Versi klien](../docs/audit/2026-12-12-client-releases.md) · [Katalog dan harga](../docs/audit/2026-12-12-modelsdev-refresh.md)
-
-### Riwayat rilis November 2026
-
-**Versi 1.0.8 telah dipublikasikan melalui npm, GitHub Release, dan GHCR resmi.** [Catatan publikasi](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) memuat verifikasi integritas, provenance, serta instalasi dan runtime paket publik. Publikasi/runtime GHCR diverifikasi dengan autentikasi; grant pull anonim mengembalikan HTTP 401 tanpa membuktikan pengaturan visibilitas paket.
-
-Patch ini mempertahankan dependensi runtime SQLite/tray. Untuk npm 11.17, tinjau lifecycle CLI yang tepat mengikuti [panduan instalasi](../docs/INSTALLATION.md#npm-1117-script-review); persetujuan sekali pakai hanya berlaku pada instalasi global versi tersebut.
-
-**Riwayat 1.0.7:** npm, GHCR, dan GitHub Release terbit dari `b7f77d07`, tetapi instalasi SQLite/tray berurutan dengan `--no-save` saling memangkas dependensi. Startup offline yang diamati belum mencapai health dalam 30 detik saat memperbaiki runtime; kegagalan database permanen tidak terbukti. Tag dan artefak tetap; lihat catatan di atas.
-
-**Riwayat distribusi 1.0.2 (hasil readback pada saat itu):**
-
-**Container 1.0.2 terbit privat; akses anonim menunggu; npm terblokir.** Sumber tetap `65c8b97d`: 9.041 lulus, 100 dilewati, nol gagal. Recovery `40485038668` menerbitkan GHCR `1.0.2`/`latest`; readback terautentikasi digest/provenance/SPDX dan smoke independen image terbit lulus. Paket masih **private** pada pembacaan terakhir: pemilik memilih Public tetapi belum mengonfirmasi, grant anonim HTTP 401. npm tetap E403/readback publik HTTP 404, penggantian token pengguna belum dikonfirmasi. Perintah npm hanya setelah publikasi npm terverifikasi; sekarang gunakan sumber atau akses container privat yang diizinkan. Tidak ada GitHub Release atau deployment produksi. [Bukti 1.0.2](../releases/RELEASE_NOTES_v1.0.2.md) · [Docker](../DOCKER.md).
-
-Tag tidak dipindahkan: `v1.0.1` di `74583402` lulus SSH/CI, tetapi gate GHCR gagal sebelum login/push, tanpa image kanonis. Perintah npm publish gagal, penyebab belum diketahui; readback publik HTTP 404 pada 2026-10-27, tanpa GitHub Release. `v1.0.0` di `390a6567` tidak menerbitkan npm/GHCR setelah tes migrasi gagal. [Percobaan 1.0.1](../releases/RELEASE_NOTES_v1.0.1.md) · [Kandidat 1.0.2](../releases/RELEASE_NOTES_v1.0.2.md). Jam tes dan diagnostik npm tidak mengubah urutan atau penolakan ownership produksi. Jumlah tes lama bukan bukti 1.0.2; asal 0.x dipertahankan.
+- **Ingin memakai versi rilis?** Pilih salah satu cara menjalankan CLI di bawah.
+- **Ingin mencoba [perbaikan setelah 1.1.2](#perubahan-di-master-setelah-112)?** Jalankan kode JavaScript dari cabang `master` dan catat commit-nya. Nomor versi masih 1.1.2. Perbaikan ini belum menjadi rilis atau deployment baru.
+- **Sudah punya data?** Sebelum memasang versi baru, hentikan gateway, proses pendamping, dan semua penulis SQLite. Cadangkan **seluruh** `DATA_DIR` beserta berkas rahasia eksternal. Ikuti [panduan pembaruan](../docs/audit/2026-12-22-js-router.md#updating-a-running-source-installation), bukan langkah pembuatan rahasia baru.
 
 ### Instalasi
 
-Memerlukan **Node.js >=22.19.0**. Hanya setelah dipublikasikan:
+Untuk menjalankan versi rilis hanya di komputer ini, tanpa instalasi global:
 
 ```bash
-npm install -g @bykitsune/router@1.1.1
-kitsune-router
-# Atau: npx @bykitsune/router@1.1.1
+bunx @bykitsune/router@1.1.2 --host 127.0.0.1
 ```
 
-Dari repositori kanonis yang dikonfirmasi atau checkout yang ada, jalankan di root tanpa subdirektori `app/`:
+Atau pasang secara global. Bun hanya menjalankan skrip instalasi paket tepercaya. Tinjau `postinstall` sebelum memberi izin karena skrip ini menyiapkan data privat dan paket untuk ikon di baki sistem.
 
-Hanya untuk instalasi **baru**, buat secret sekali dalam `kitsune-router.source.env` privat di luar checkout (shell POSIX/Bun). `next dev` tidak menjalankan generator launcher; tanpa `JWT_SECRET` acak minimal 32 karakter, login gagal. Saat migrasi pertahankan `JWT_SECRET`, `API_KEY_SECRET`, `MACHINE_ID_SALT` efektif dan `DATA_DIR` absolut. Tinjau file dan ganti nilai contoh hanya untuk instalasi baru; jangan publikasikan atau commit `kitsune-router.source.env`.
+```bash
+bun add -g @bykitsune/router@1.1.2
+kitsune-router --check-install
+kitsune-router --host 127.0.0.1
+```
 
-Gunakan Bun untuk pengembangan dan produksi dari source. [Instalasi source dengan Bun](../docs/INSTALLATION.md#source-checkout)
+`--check-install` memeriksa kelengkapan paket tanpa menyalakan server. Tanpa `--host 127.0.0.1`, CLI dapat menerima koneksi dari jaringan lain.
+
+### Menjalankan kode sumber untuk pertama kali
+
+Contoh ini untuk **instalasi baru** dengan shell POSIX, dari direktori induk yang belum berisi `kitsune-router.source.env`. Jalankan perintah dari root repositori setelah `cd`. Berbeda dari CLI, `next dev` tidak membuat kunci rahasia. Login dasbor memerlukan `JWT_SECRET` acak minimal 32 karakter. Simpan berkas yang dihasilkan di luar repositori. Jangan membagikan atau memasukkannya ke Git.
 
 ```bash
 git clone https://github.com/ByKitsune/kitsune-router.git
 cd kitsune-router
-# Keep runtime secrets outside the checkout and standalone build.
+# Simpan rahasia di luar repositori dan hasil build.
 kitsune_env="$(dirname "$PWD")/kitsune-router.source.env"
 bun - "$kitsune_env" "$PWD/.data" <<'BUN'
 import { randomBytes } from "node:crypto";
@@ -67,7 +55,7 @@ try {
   writeFileSync(process.argv[2], Object.entries(values).map(([key, value]) =>
     `${key}=${JSON.stringify(value)}`).join("\n") + "\n", { flag: "wx", mode: 0o600 });
 } catch (error) {
-  if (error.code !== "EEXIST") throw error; // Preserve an existing installation.
+  if (error.code !== "EEXIST") throw error; // Jangan timpa berkas yang sudah ada.
 }
 BUN
 chmod 600 "$kitsune_env"
@@ -76,11 +64,22 @@ bun run check:deps
 bun --env-file="$kitsune_env" run dev --hostname 127.0.0.1
 ```
 
-Atur `INITIAL_PASSWORD` yang kuat sebelum membuka akses. Buka `http://localhost:20128/dashboard`, hubungkan penyedia yang diizinkan, lalu buat/salin key gateway. Base URL klien: `http://localhost:20128/v1`. Pilih model yang benar-benar terdaftar; `/api/health` bukan bukti akses upstream.
+Untuk menjalankan ulang, gunakan berkas yang sama dengan `--env-file`. Untuk [build produksi](../docs/INSTALLATION.md#source-checkout), jalankan `bun run build` tanpa membawa rahasia ke hasil build. Jalankan server dengan `HOSTNAME=127.0.0.1 bun --env-file="$kitsune_env" .next/standalone/custom-server.js`. Gunakan `DATA_DIR` absolut karena server ini berpindah direktori kerja.
 
 ## Integrasi
 
-Executable adalah **`kitsune-router`**, sedangkan key penyedia **`kitsunerouter`**. Codex memakai `~/.codex/config.toml`:
+1. Tetapkan `INITIAL_PASSWORD` yang kuat sebelum membuka akses. Buka `http://localhost:20128/dashboard`. Untuk instalasi baru dari kode sumber, gunakan kata sandi yang dibuat di berkas privat tadi.
+2. Di **Providers**, hubungkan akun yang berhak Anda gunakan. **Google dapat menangguhkan akun atau memblokirnya secara permanen** jika Anda menggunakan OAuth Gemini CLI atau Antigravity lewat gateway pihak ketiga. Keduanya nonaktif secara bawaan dan memerlukan [persetujuan eksplisit saat server dijalankan](../docs/audit/2026-12-22-js-router.md#google-oauth-risk).
+3. Di **Endpoint → API Keys**, salin atau buat **kunci API gateway**. Simpan nilainya di variabel lingkungan klien `KITSUNE_ROUTER_API_KEY`. Jangan berikan kunci penyedia atau token OAuth kepada klien. Menetapkan variabel itu saja tidak membuat kunci.
+4. Periksa gateway dan daftar model. Gunakan ID persis seperti yang dikembalikan `/v1/models` atau nama combo yang sudah Anda buat. `/api/health` tidak membuktikan bahwa akun Anda dapat memakai model tertentu. Pengujian model bisa dikenai biaya.
+
+```bash
+curl http://localhost:20128/api/health
+curl http://localhost:20128/v1/models \
+  -H "Authorization: Bearer $KITSUNE_ROUTER_API_KEY"
+```
+
+Untuk klien yang kompatibel dengan OpenAI, gunakan `http://localhost:20128/v1`. Nama perintahnya **`kitsune-router`**, tetapi ID penyedia di konfigurasi klien adalah **`kitsunerouter`**. Contoh `~/.codex/config.toml` untuk Codex:
 
 ```toml
 model_provider = "kitsunerouter"
@@ -93,17 +92,44 @@ wire_api = "responses"
 env_key = "KITSUNE_ROUTER_API_KEY"
 ```
 
-Buat combo contoh `my-route` terlebih dahulu. Variabel menyimpan key yang sudah diterbitkan, bukan membuat key. Claude Code memakai `ANTHROPIC_BASE_URL=http://localhost:20128` dan menambahkan `/v1/messages`. Tinjau preset tanpa menimpa pengaturan lain. [Contoh lengkap](../docs/INTEGRATIONS.md).
+`my-route` bukan model bawaan. Buat combo itu terlebih dahulu atau ganti dengan ID model aktif. Untuk Claude Code, gunakan `ANTHROPIC_BASE_URL=http://localhost:20128` **tanpa** `/v1` dan isi `ANTHROPIC_AUTH_TOKEN` dengan kunci gateway. Claude Code menambahkan `/v1/messages` sendiri. Tinjau perubahan tanpa menimpa pengaturan lain. [Contoh integrasi](../docs/INTEGRATIONS.md)
+
+## Penyedia resmi ByKitsune
+
+Di kode sumber saat ini, ByKitsune ditandai sebagai penyedia resmi di **Providers**. Penanda ini tidak mengubah prioritas rute. Jika Anda memilih ByKitsune, klik **Connect ByKitsune**, masukkan kunci dari [dasbor ByKitsune](https://bykitsune.com/dashboard?tab=keys), lalu pilih **Fetch Models**. Gateway memakai autentikasi Bearer ke `https://api.bykitsune.com/v1`. Di klien, gunakan rute `bykitsune/<model-id>` dari katalog akun Anda dan tetap gunakan kunci gateway.
+
+## Perubahan di `master` setelah 1.1.2
+
+- **Mengistirahatkan akun.** Di **Providers → Edit Connection → Pause routing until**, pilih waktu mendatang sesuai zona waktu peramban. Kosongkan kolom untuk melanjutkan lebih awal. Jeda hanya berlaku saat memilih akun untuk permintaan baru. Permintaan yang sudah terkirim tidak dibatalkan, dan batas kuota atau pembatasan penyedia tetap berlaku.
+- **Menelusuri permintaan yang gagal.** Jika pencatatan detail sudah aktif, ikuti tautan dari **Console log** ke **Usage → Details**. Cari nilai `x-request-id` persis, termasuk huruf besar dan kecil, untuk melihat setiap upaya dan jalur combo. [Detail permintaan](../docs/OPERATIONS.md#trace-a-failed-request) berisi metadata, bukan arsip prompt.
+- **Menghindari tagihan ganda.** Jika aliran respons terputus, status HTTP 200 saja belum membuktikan pekerjaan selesai. Periksa riwayat di penyedia sebelum mengirim ulang, terutama untuk pembuatan gambar. Jangan mengulang permintaan yang ditolak karena izin atau kebijakan lewat akun lain.
+- **Menjaga format keluaran.** Jika suatu alur kerja butuh format yang ketat, buat [pengecualian Token Saver](../docs/OPERATIONS.md#token-saver-scope) untuk combo itu saja. Pilih fitur yang ingin dilewati. Aturan tetap berlaku pada combo bertingkat dan tidak mengaktifkan fitur yang sudah dimatikan.
 
 ## Migrasi dan keamanan
 
-Hentikan gateway lama serta helper-nya, lalu cadangkan **seluruh** direktori privat. Startup dapat memigrasikan `~/.zenrouter` atau `~/.9router` ke `~/.kitsune-router` (padanan `%APPDATA%` di Windows), dengan snapshot SQLite konsisten dan verifikasi file. Sumber tetap ada; tujuan yang sudah ada tidak ditimpa. `DATA_DIR` eksplisit selalu diprioritaskan dan tidak dipindahkan.
+Pertahankan nilai `JWT_SECRET`, `API_KEY_SECRET`, `MACHINE_ID_SALT`, dan jalur absolut `DATA_DIR` yang dipakai instalasi lama. Cadangan privat harus mencakup `db/data.sqlite`, `secrets.json`, `machine-id`, `auth/`, dan `mitm/`. Ekspor basis data saja tidak cukup. Jangan mengganti salt atau sertifikat akar tepercaya hanya untuk mengubah nama aplikasi.
 
-Simpan `db/data.sqlite`, `secrets.json`, `machine-id`, `auth/`, dan `mitm/`. Jangan mengganti salt kriptografi atau root sertifikat tepercaya hanya untuk mengganti nama. Tidak semua kredensial dijamin terenkripsi saat disimpan. Variabel baru: `KITSUNE_ROUTER_*`; header: `x-kitsune-router-*`; provider: `kitsunerouter`. `/v1/*` dan port 20128 tidak berubah; alias perintah/provider lama tidak diwajibkan.
+Tanpa `DATA_DIR` eksplisit, gateway dapat menyalin data dari `~/.zenrouter` atau `~/.9router` yang sudah berhenti ke `~/.kitsune-router` (di bawah `%APPDATA%` pada Windows). Proses ini memverifikasi snapshot SQLite dan berkas salinan, mempertahankan sumber, serta tidak menimpa instalasi yang sudah ada. Jika pemeriksaan kepemilikan gagal di Linux, jangan lewati pemeriksaan itu. Setelah menghentikan proses dan membuat cadangan, gunakan `DATA_DIR` absolut untuk tetap memakai lokasi lama atau minta administrator memeriksanya.
 
-Docker tetap memakai volume/mount pada `DATA_DIR` efektif: default `/app/data` atau path absolut kustom yang didukung; hanya linux/amd64. Pada Linux terbatas, hentikan/backup lalu pakai `DATA_DIR` eksplisit ke sumber tanpa relokasi atau minta tinjauan berhak akses; jangan abaikan izin. Verifikasi image; mirror opsional. [Instalasi](../docs/INSTALLATION.md) · [Docker](../DOCKER.md) · [Operasi](../docs/OPERATIONS.md).
+Versi 1.1.2 memakai `bun:sqlite` dan [skema 8](../docs/MIGRATION.md#schema-8-client-keys-in-usage-records). Sediakan ruang untuk snapshot sebelum pembaruan. Kunci klien disamarkan di riwayat penggunaan, tetapi konfigurasi dan cadangan lama masih bisa berisi kredensial lengkap. Perbaikan di `master` tidak menaikkan versi skema. Tarif baru tidak otomatis mengubah biaya lama. Lihat pratinjau di **Usage → Update usage estimates** sebelum menerapkan perubahan. Estimasi bukan tagihan, dan harga yang tidak diketahui bukan berarti gratis.
 
-Penghematan kompresi bergantung beban kerja. Tidak ada persentase tetap, kuota tak terbatas, atau jaminan selalu tersedia. Estimasi bukan tagihan; harga tidak diketahui bukan gratis. Izin, wilayah, dan ketentuan penyedia tetap berlaku. Tidak ada endpoint Kitsune terkelola bawaan; sinkronisasi lama sudah dihapus. Gate sumber/artefak lokal tidak membuktikan publikasi registry. [Bukti 1.0.2](../releases/RELEASE_NOTES_v1.0.2.md).
+**Docker:** periksa akses, tag, dan digest `ghcr.io/bykitsune/kitsune-router` untuk `linux/amd64` secara terpisah. Rilis paket tidak menjamin image tersedia atau dapat diunduh secara anonim. Pertahankan volume lama di `DATA_DIR` yang sama (`/app/data` secara bawaan atau jalur absolut yang Anda tetapkan). Untuk akses jarak jauh, gunakan HTTPS dengan autentikasi. Tidak ada endpoint Kitsune terkelola bawaan atau sinkronisasi otomatis ke cloud. [Docker](../DOCKER.md) · [Instalasi](../docs/INSTALLATION.md) · [Operasi](../docs/OPERATIONS.md)
+
+Variabel baru memakai awalan `KITSUNE_ROUTER_*` dan header tambahan memakai `x-kitsune-router-*`. `/v1/*` dan port 20128 tetap sama. Jangan mengandalkan alias perintah atau ID penyedia lama. Penghematan kompresi bergantung pada beban kerja. Tidak ada jaminan persentase tertentu, kuota tak terbatas, atau layanan selalu tersedia. Ketentuan penyedia, termasuk izin dan wilayah, tetap berlaku.
+
+## Arsip distribusi
+
+**1.1.1:** [GitHub Release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [Paket npm](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [Docker 1.1.1](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md#run-111). Versi 1.1.2 kemudian menambahkan rute GPT-6.3 Astra untuk akun Codex dan OpenAI API yang memenuhi syarat, serta memperbarui [versi klien](../docs/audit/2026-12-12-client-releases.md) dan [katalog serta harga models.dev](../docs/audit/2026-12-12-modelsdev-refresh.md) berdasarkan pemeriksaan 12 Desember.
+
+### Riwayat rilis November 2026
+
+- **1.0.8** terbit melalui npm, GitHub Release, dan GHCR resmi. [Catatan publikasi](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) mencakup verifikasi integritas, asal paket, instalasi, dan pengujian saat dijalankan. GHCR diverifikasi dengan autentikasi. Permintaan akses anonim menghasilkan HTTP 401, tanpa membuktikan pengaturan visibilitas paket. Perbaikan mempertahankan dependensi SQLite dan baki sistem. [Persetujuan skrip npm 11.17](../docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md#npm-1117-review-and-transaction-scope) saat itu berlaku sekali untuk instalasi global versi tersebut.
+- **1.0.7** terbit dari `b7f77d07` melalui npm, GHCR, dan GitHub Release. Instalasi SQLite dan baki sistem secara berurutan dengan `--no-save` saling menghapus dependensi. Pada pengujian luring, gateway belum siap dalam 30 detik saat memperbaiki dependensi. Itu bukan bukti kerusakan permanen basis data. Tag dan artefak tetap dipertahankan.
+
+### Percobaan rilis sebelumnya
+
+- **1.0.2** (`65c8b97d`): 9.041 tes lulus, 100 dilewati, tidak ada yang gagal. Proses pemulihan `40485038668` menerbitkan GHCR `1.0.2` dan `latest`. Verifikasi digest, asal artefak, dan SPDX dengan autentikasi serta uji terpisah atas image terbit berhasil. Saat itu paket masih privat. Pemilik memilih Public, tetapi belum ada konfirmasi. Akses anonim menghasilkan HTTP 401, npm E403, dan pembacaan registri publik HTTP 404. Penggantian token belum terkonfirmasi. Tidak ada GitHub Release atau deployment produksi. [Bukti 1.0.2](../releases/RELEASE_NOTES_v1.0.2.md)
+- **[1.0.1](../releases/RELEASE_NOTES_v1.0.1.md)** (`74583402`): SSH/CI berhasil, tetapi pemeriksaan GHCR gagal sebelum login dan push. Tidak ada image resmi. Publikasi npm gagal tanpa penyebab yang diketahui, registri publik mengembalikan HTTP 404 pada 2026-10-27, dan GitHub Release tidak dibuat. **1.0.0** (`390a6567`) tidak terbit di npm atau GHCR setelah tes migrasi gagal. Tag lama tidak dipindahkan. Perbaikan jam tes dan diagnostik npm tidak mengubah urutan maupun pemeriksaan kepemilikan di produksi. Hasil tes versi lama bukan bukti untuk 1.0.2. Catatan asal versi 0.x tetap dipertahankan.
 
 ## Kredit dan lisensi
 

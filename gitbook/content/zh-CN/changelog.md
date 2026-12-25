@@ -1,8 +1,26 @@
 # 更新日志
 
-## Kitsune Router 1.1.2 — 候选源码
+## 1.1.2 发布后的源码改动（未发布）
 
-本节记录准备发布的候选源码。通过控制台备份数据库时，需要提供当前密码和有效的网关 API 密钥。Headroom 的可选组件在独立的 Python 环境中运行，其控制台链接会继续通过 Kitsune 代理访问。兼容性修复保留了 Kiro 的账户专属模型目录、Codex 的工具调用结果以及 Antigravity 报告的令牌用量。[技术更新日志](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.1.2.md)
+以下是 JavaScript `master` 对照 9Router 和 CLIProxyAPI 的后续修复，**不包含在已发布的 1.1.2 启动器中**。版本号和 SQLite schema 8 均未变化。复现问题时请注明提交 SHA；这些改动不代表发布了新镜像或部署了新服务。
+
+- [路由](/zh-CN/features/smart-routing/)：可将单个连接暂停到指定时间。重试前重新检查账户、代理和尝试预算；遇到明确的访问限制或已受理但交付结果不明的请求，不继续自动转发。
+- [工具与媒体](/zh-CN/integration/other-tools/)：修复交错的工具参数、签名和图片归属；支持符合条件的 Gemini API 密钥连接进行原生 token 计数和嵌入。支持编辑的图片路由可接收 JSON 或 multipart 请求。
+- [组合](/zh-CN/features/combos/)：组合改名时保留关联设置，可按组合分别跳过指定的 Token Saver 功能。保存时发现其他人已修改配置，请重新加载并核对。
+- [诊断](/zh-CN/troubleshooting/)：可用 `x-request-id` 在控制台和用量明细之间追踪一次请求的多次尝试。上游只报告总 token 数时，不把缺失的输入、输出明细当作零。
+
+[源码变更记录](https://github.com/ByKitsune/kitsune-router/blob/master/CHANGELOG.md#unreleased) · [从源码运行](/zh-CN/getting-started/installation/)
+
+## Kitsune Router 1.1.2 — 2026-12-23
+
+[GitHub Release v1.1.2](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) 于 08:00:10 UTC 发布；npm 仓库可查到 [@bykitsune/router@1.1.2](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2)。请用 **Bun >=1.4.4** 安装和运行。GHCR 的发布和访问权限独立核验。
+
+- 首次升级前停止所有写入进程，备份完整私有目录和外部密钥。[SQLite schema 8](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md#schema-8-client-keys-in-usage-records) 用稳定标识和掩码标签代替用量记录里的客户端密钥原文；旧备份和密钥配置仍需保密。
+- 可以限制每个模型的聊天尝试次数和发起时间，也可为 Codex、Claude Code 设置用量阈值。模型列表不再因没有活跃账户而展示所有付费路由。[并发与配额审查](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-22-reliability.md)
+- 支持按网关密钥查看用量。按当前价格更新历史估算前可预览，Codex 与 Claude Code 的 API 等值估算需单独选择，不代表订阅账单。[用量与估算](/zh-CN/features/quota-tracking/)
+- Gemini CLI 与 Antigravity OAuth 默认关闭。通过第三方网关使用它们可能导致 Google 暂停或永久封禁账户。[风险及启用条件](/zh-CN/providers/subscription/)
+
+通过控制台备份或恢复数据库时，需要有效的登录会话、当前密码和有效的网关 API 密钥。Headroom 的可选组件在独立的 Python 环境中运行，其控制台链接会继续通过 Kitsune 代理访问。兼容性修复保留了 Kiro 的账户专属模型目录、Codex 的工具调用结果以及 Antigravity 报告的令牌用量。[技术更新日志](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.1.2.md)
 
 CLI 工具页面显示经发行方核实的客户端版本。模型目录新增聊天端点和退役通知，并更新了输入、输出和缓存价格。 [客户端版本](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-12-client-releases.md) · [模型和价格](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-12-modelsdev-refresh.md)
 

@@ -2,6 +2,8 @@
 
 > **Kitsune Router archive:** dated ZenRouter audit evidence; original names, paths, hashes and results remain historical, not current verification. See [current docs](../INSTALLATION.md) and [migration](../MIGRATION.md).
 
+> The [subsequent upstream reconciliation](2026-11-17-upstream-reconciliation.md) tracks the divergent source histories. Check [current behavior](2026-12-25-upstream-reliability.md) before applying an old patch again.
+
 Source review date: **2026-10-21**. Starting Zen source:
 `e5d816b4224e64ae4ecdf2fd16b5dc1b2b454754`, based on published 0.9.13 plus
 unreleased source changes. The candidate remains unreleased until an explicit

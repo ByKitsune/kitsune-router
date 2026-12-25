@@ -4,6 +4,8 @@
 
 **Status: source verified and canonical GHCR 1.0.2 published, but the container package is private; anonymous pulls are not yet available. npm remains blocked.** Runtime source is immutable `v1.0.2` / `65c8b97d783becab3f1e1210d2ab9ce67992e13b`; PR #2 merged at `23375bf121e926f2d2b1330d3c2b8c124a639b40`. Recovery used separate tooling without a version bump or tag move. The owner selected making the package Public but has not confirmed completion; anonymous grants still return HTTP 401. Use authorized private container access or [source installation](../docs/INSTALLATION.md#source-checkout). npm publication, a GitHub Release and production deployment are not established.
 
+> **Later distribution:** the access results above belong to 1.0.2. The [1.0.5 source update](RELEASE_NOTES_v1.0.5.md#distribution-status) did not republish it. [1.0.7 and 1.0.8 have separate registry receipts](../docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md). For a new install, use the [1.1.2 launcher](../docs/INSTALLATION.md#launcher-112), not the conditional npm commands below.
+
 ## Changes in the verified source
 
 - **Deterministic cross-process cache regression:** mock only `Date` via `node:test` in the writer child to cover equal timestamps and a 1 ms difference, while retaining real cache reads and SQLite repository writes. The diagnostic at the exact 1.0.1 source showed same-millisecond writes produced `first, third, sibling`, whereas different milliseconds produced `third, first, sibling`. Both timestamp scenarios exposed the committed credential and active-state updates to the parent cache. This is a timestamp-sensitive test expectation, not evidence of stale credentials. Production priority/`updatedAt` ordering is unchanged.

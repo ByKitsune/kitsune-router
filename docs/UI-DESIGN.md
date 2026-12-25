@@ -1,8 +1,10 @@
 # Dashboard design and review
 
-This guide describes the current source UI. It does not identify a published
-package, container image or hosted deployment. Release records and immutable
-tags remain in [the changelog](../CHANGELOG.md).
+Use this guide to review the JavaScript dashboard on `master`. Timed
+connection pauses and request-ID links between Console log and Usage are
+changes **after** the [published 1.1.2 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2).
+Record the source commit, not just the version shown in the UI. See
+[the changelog](../CHANGELOG.md) for release history.
 
 ## Shared visual language
 
@@ -24,15 +26,15 @@ tags remain in [the changelog](../CHANGELOG.md).
   and backdrop blur for transient overlays, not every nested panel. Text and
   controls still need adequate contrast over the underlying content.
 - Use the official artwork documented in [BRAND.md](BRAND.md). Regenerate icons
-  with `node scripts/generate-brand-assets.mjs`; do not recreate the former
+  with `bun scripts/generate-brand-assets.mjs`; do not recreate the former
   product mark or replace provider-owned logos.
 
 ## Layout and navigation
 
 The desktop shell groups the full navigation by task. Below the 1024px desktop
-breakpoint, the quick-navigation dock provides Gateway, Providers and Usage;
-More opens the complete native-dialog drawer. The dock occupies layout space,
-including device safe-area padding, so it does not cover page controls.
+breakpoint, the dock links to **Gateway**, **Providers**, **Chat** and **Usage**.
+**More** opens the complete navigation drawer. Reserve space for the dock and
+device safe areas so the last field and action on a page remain reachable.
 
 Keep page headings, filters and primary actions usable at narrow widths. Allow
 toolbars to wrap, apply `min-width: 0` to flexible/grid children, and contain
@@ -62,6 +64,48 @@ Review long native-language labels and right-to-left scripts independently of
 the page's surrounding language. A supported locale does not by itself prove
 that every new UI sentence has a translated dictionary entry.
 
+## Provider and account decisions
+
+Place the reason and next action beside the affected connection. A color,
+a successful credential check or a model's presence in the catalog cannot
+tell the operator whether a request is allowed.
+
+- In **Providers → Edit Connection**, **Pause routing until** takes a future
+  time in the operator's local time zone. Show the scheduled end in local time.
+  Pausing affects new selections; it does not cancel requests already sent.
+  Clearing the field does not enable a disabled account or clear a model cooldown.
+  Hiding a connection in **Quota tracker** changes that view, not routing.
+- Codex and Claude Code have optional 5-hour and weekly usage caps. A blank
+  field means no operator cap for that window, not unlimited provider quota.
+  A capped connection is skipped when the limit is reached or the relevant
+  usage cannot be verified.
+- Keep **re-auth required** separate from **restricted**. For a revoked
+  credential, direct the operator to sign in again or replace it. For a
+  verified policy restriction, stop traffic and direct them to the provider
+  or organization administrator. A 403 alone does not establish suspension.
+  [Access decisions](OPERATIONS.md#provider-access-decisions)
+- Antigravity and Gemini CLI OAuth are off by default. Keep the
+  [suspension or permanent ban warning](audit/2026-12-22-js-router.md#google-oauth-risk)
+  visible before sign-in, with a clear cancel action. Server opt-in applies
+  to saved and new accounts for that profile; it is not provider permission.
+  Do not confuse these profiles with Gemini API keys or Vertex AI.
+- Clear a credential check result when its key, endpoint or transport changes.
+  A late result must not mark a reopened editor valid. Distinguish **Check**
+  from testing a model or selecting **Send** in Translator: those actions can
+  submit billable input.
+
+### Reviewing a translation without sending a request upstream
+
+In [Translator](../tests/browser/translator-workbench.spec.mjs), load a
+synthetic request and choose **Extract source → To OpenAI → Build target**.
+Stop before **Send**. Load a complete synthetic JSON or SSE reply under
+**Provider Response**, select its format and use **To OpenAI → To client**.
+Compare the result with the [client endpoint](INTEGRATIONS.md): Responses
+for Codex CLI, Messages for Claude Code, or Chat Completions for a Chat client.
+For supported tools, check that parallel calls keep distinct IDs and their
+own arguments. Never present a partial argument stream as a completed call.
+A preview does not prove the account can run the model. Keep downloads private.
+
 ## Motion and live data
 
 Use CSS entrances for initial page/section composition and Motion for dynamic
@@ -72,78 +116,109 @@ mismatches. CSS must honor `prefers-reduced-motion`; JavaScript and chart
 animation should honor the same preference.
 
 Usage numbers animate from their last displayed value when a measurement
-changes. Request rows keep stable identities. The chart is memoized so an
-unrelated activity-stream update does not restart its animation. A period
-change keeps the old plot while the next request is pending, aborts obsolete
-requests and ignores late successes and errors.
+changes. Request rows keep stable identities. An unrelated activity update must
+not restart the chart animation or move a reader following an older log line.
+When the selected period changes, keep the previous plot **with its original
+period label** pending refresh. Abort obsolete reads and ignore late successes
+and errors. Never present live activity as a selected period's totals.
 
-Keep measurement semantics intact through the visual layer: unknown prices
-are not zero, known subtotals are not complete totals, and estimates are not
-invoices. A chart gap for unspecified pricing must remain a gap. Empty, loading,
-disconnected and failed states must accurately describe what is known.
+### Reading a request
+
+From **Console log**, follow a gateway request ID to **Usage → Request details**.
+Test an exact, case-sensitive ID alongside another with the same prefix. Clear
+**Only non-zero usage** to include early failures. Open **Detail**, compare
+attempt, combo path, HTTP status and upstream request ID when present, then
+use **View in console** to return. Keep the gateway ID distinct from the
+provider's ID and the saved row ID.
+
+Request details are optional diagnostic metadata, not a prompt transcript or
+the usage ledger. Distinguish disabled recording, no matching rows, a failed
+history read and a disconnected live stream. With `KITSUNE_ROUTER_REQUEST_TIMING=1`,
+preparation and upstream-header times can appear separately from time to
+first token and total duration. Missing timings are not `0ms`.
+[Trace a failed request](OPERATIONS.md#trace-a-failed-request)
+
+### Reading usage and cost
+
+| Evidence | Display and review |
+| --- | --- |
+| Provider supplies only a total | Keep the total under **Partial usage**. Show `—` for unknown input or output. Do not guess the split, add cached tokens to inclusive input or label absent counts `0`. |
+| Local estimate or inconsistent counters | Keep **Estimated tokens** or **Invalid usage** visible in the row and drawer. Preserve measured zero. Do not infer successful completion from a positive token count or an HTTP 200 stream. |
+| Some requests lack prices | Keep gaps in the cost series. Label the **known subtotal** and number unpriced when available. A recorded `$0.00` differs from an unknown total. |
+| Subscription or current-rate comparison | Keep Codex credits separate from USD. Recording Codex and Claude Code API equivalents is opt-in, not a bill. Changing the comparison must not reprice history. Require a fresh **Preview changes** before **Apply changes** when the update scope changes. |
 
 ## Development and validation
 
-Install the locked application and test dependencies from the repository root:
+Start from a clean checkout with [isolated synthetic state](../tests/README.md#protect-local-state-and-credentials),
+a separate home and an absolute, disposable `DATA_DIR`. Keep operator `.env`
+files and provider credentials out of this environment. Do not run paid probes
+to populate a screenshot. Use [source setup](INSTALLATION.md#source-checkout)
+for a separate development server, not the test fixture's credentials.
+
+Use Bun ≥1.4.4 from the repository root. [CI](../.github/workflows/ci.yml)
+pins Bun 1.4.5 and uses Node 24.24.0 for the ESLint subprocess, not the gateway.
+Run checks and the production build sequentially:
 
 ```bash
-npm ci
-npm --prefix tests ci
+bun install --frozen-lockfile
+bun install --cwd=tests --frozen-lockfile
+bun run check:brand
+bun run check:i18n
+bun run lint -- --max-warnings=0
+(umask 022; bun --no-env-file run test --maxWorkers=4)
+bun run test:compat
+NEXT_DIST_DIR=.next-cli-build bun run build
 ```
-
-Use private installation settings for real development, or isolated synthetic
-state for automated checks as described in [tests/README.md](../tests/README.md).
-Do not run UI verification with production provider credentials or spend tokens
-merely to populate a screenshot. Label synthetic fixtures as test data in the
-evidence, and keep real empty states honest.
-
-```bash
-npm run lint -- --max-warnings=0
-npm run check:brand
-(umask 022; npm test -- --maxWorkers=4)
-npm run test:compat
-npm run build
-```
-
-Run the browser suite against the production build:
-
-```bash
-# Use an installed Chromium, or install the runner's matching browser first:
-# npm exec playwright install chromium
-PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium npm run test:ui
-```
-
-Omit the executable override when using the Playwright-managed browser. The
-runner starts a dedicated loopback standalone server with temporary state and
-generated test credentials; it does not reuse an existing signed-in server.
-Its reports and traces are written under ignored `verification/ui-playwright/`.
-Review [the browser configuration](../tests/browser/playwright.config.mjs) and
-[the isolated server helper](../scripts/ui-test-server.mjs) before changing the
-test environment or its port.
 
 The test subshell's `umask 022` allows permission fixtures to request their
 documented 0644/0640 modes; it does not change private runtime-state requirements.
-Stop a development server before building into the same `.next` directory:
-the production build clears that directory, including nested development
-outputs. Use a separate build output if concurrent workflows are required.
+Reserve a separate build directory inside the checkout. A production build
+clears its output directory, so do not share it with a running server.
+[The browser fixture](../scripts/ui-test-build.mjs) refuses a standalone build
+with embedded `.env` files. Supply the same `NEXT_DIST_DIR` to both commands.
+
+```bash
+# Install the matching Chromium if needed, then run against that build.
+bun node_modules/playwright/cli.js install chromium
+NEXT_DIST_DIR=.next-cli-build bun run test:ui
+```
+
+For an existing compatible Chromium, skip the install and set
+`PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` to its absolute executable path.
+[Playwright](../tests/browser/playwright.config.mjs) starts two dedicated
+loopback servers on ports 20130 and 20131. [The helper](../scripts/ui-test-server.mjs)
+gives each its own temporary state and synthetic credentials so database
+imports cannot invalidate sessions in unrelated checks. It does not reuse
+a signed-in dashboard. Keep reports, failure screenshots and traces under
+`verification/ui-playwright/` private.
 
 For browser review, exercise the production standalone server as well as the
 development server. Verify the application health endpoint with a real database
 read, then authenticate and visit the changed pages. Check:
 
-- Narrow phone widths, tablet widths, desktop, ultrawide and landscape/short
-  viewports; test long content and scroll positions as well as an empty database.
+- At [320×740, 390×844 and 768×1024](../tests/browser/navigation-shell.spec.mjs),
+  check all five dock targets, 44×44px minimum, and reach the last form action
+  without the dock covering it. Resize across 1024px with the drawer open.
+  Also check short landscape, desktop, ultrawide and zoomed views.
 - Light/dark modes, locally loaded fonts, reduced motion and normal motion.
 - Drawer and menu keyboard behavior, focus return, language search/selection,
   wrapping toolbars and dialogs near the viewport edge.
-- Usage chart tokens/cost toggles, period changes, null-price gaps, request-detail
-  and live-log views, with both empty and explicitly synthetic populated data.
+- Long translated labels, model IDs, tool names and combo paths. Tab through
+  dialogs and scrolled tables without losing focus, hiding the submit action
+  or requiring a hover to read a warning.
+- [Request tracing](../tests/browser/request-trace.spec.mjs),
+  [missing and estimated counters](../tests/browser/request-details-accuracy.spec.mjs)
+  and [price coverage](../tests/browser/usage-pricing-coverage.spec.mjs).
+  Switch periods and tokens/costs during a delayed refresh. Check both empty
+  and synthetic populated views, including disconnected live updates.
 - Browser exceptions, hydration warnings, failed local requests and accidental
   whole-page horizontal overflow.
 
-Record the exact source revision and test outcomes for the current run. A local
-build, browser check or Git push does not establish CI success, registry
-publication, live-provider availability or production deployment.
+Record the source revision, browser, viewport, input method, fixtures and
+observed results, including failures and untested states. Follow the
+[screenshot guidance](../images/README.md). Screenshots alone do not verify
+keyboard interaction or accessibility. Local checks do not establish CI
+success, publication, live-provider availability or production deployment.
 
 ## Dashboard composition (November 11 refactor)
 
@@ -189,9 +264,10 @@ request routing, billing arithmetic or the meaning of unknown/zero usage.
 
 ## Shared navigation directory (November 11 follow-up)
 
-Use `navigation/dashboardNavigation.js` for destination labels, groups, route
-matching and page context across the sidebar, header, page finder and mobile
-dock. Secondary pages remain discoverable; keep the Translator visibility flag
+Use [the shared navigation directory](../src/shared/components/navigation/dashboardNavigation.js)
+for destination labels, groups, route matching and page context across the
+sidebar, header, page finder and mobile dock. Secondary pages remain
+discoverable; keep the Translator visibility flag
 and existing supported media categories. The compact rail must preserve named
 links and a keyboard-accessible media menu. Current destinations should be
 revealed within the menu scrollport without changing content focus.

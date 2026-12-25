@@ -1,24 +1,32 @@
 # VPS とコンテナー
 
-リモートは**自己管理**ゲートウェイで、付属 hosted サービスではありません。localhost は要求するマシンです。ByKitsune や固定プロバイダー順序は不要です。
+別の端末から使う場合も、ゲートウェイは**利用者自身が管理**します。トンネルはそのゲートウェイへの接続手段で、設定や OAuth 情報をクラウドに同期する機能ではありません。ByKitsune アカウントも、指定のプロバイダー順序も不要です。
 
 ## ソースサービス
 
-Bun >=1.4.4、固定依存、ルート build を [手順](/ja/getting-started/installation/) に従って使います。管理サービスに非公開の絶対 `DATA_DIR`、安定秘密、強い初期パスワードを設定し、unit・image に秘密をコミットしません。
+Bun 1.4.4 以上で[ソース版の手順](/ja/getting-started/installation/)に従い、チェックアウトのルートで依存関係を固定してビルドします。実行時の環境ファイルはチェックアウト外で保護し、絶対パスの `DATA_DIR` と既存の秘密情報を使います。新規環境では強い `INITIAL_PASSWORD` を設定します。サービス定義やイメージに秘密情報を書き込まないでください。
 
 ## コンテナー
 
-Compose の例では Linux amd64 向けに `ghcr.io/bykitsune/kitsune-router:1.1.1` を指定します。
+[GitHub Release v1.1.2](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) と [npm パッケージ](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2)の公開状況から、GHCR のタグの有無や匿名で取得できるかどうかは判断できません。使用するアカウントの権限で対象のタグを調べます。
 
-**Kitsune Router 1.1.1**. インストール前にリリースタグ、npm のパッケージバージョン、コンテナイメージのタグを確認してください。 [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
+```bash
+docker buildx imagetools inspect ghcr.io/bykitsune/kitsune-router:1.1.2
+```
 
-### 1.1.1 の構成例
+`linux/amd64` とダイジェストを確認できた場合だけ、`KITSUNE_ROUTER_IMAGE` に `ghcr.io/bykitsune/kitsune-router@sha256:` と確認したハッシュをつなげて設定します。取得できなければ `latest` に切り替えず、権限・タグを確認するか[ソースからビルド](https://github.com/ByKitsune/kitsune-router/blob/master/DOCKER.md)してください。Docker Hub の公開状況も別です。
+
+### 確認したイメージを使う Compose の例
+
+新規環境では非公開の `./data` と強い `INITIAL_PASSWORD` を用意します。更新時は旧コンテナーを停止して全データをバックアップし、例の `./data` ではなく**既存のボリュームとマウント先**を使ってください。
 
 ```yaml
 services:
   kitsune-router:
-    image: ghcr.io/bykitsune/kitsune-router:1.1.1
+    image: "${KITSUNE_ROUTER_IMAGE:?Set the verified image and digest}"
     platform: linux/amd64
+    restart: unless-stopped
+    stop_grace_period: 20s
     ports:
       - "127.0.0.1:20128:20128"
     volumes:
@@ -28,11 +36,13 @@ services:
       INITIAL_PASSWORD: ${INITIAL_PASSWORD:?Set a strong dashboard password}
 ```
 
-有効 `DATA_DIR` の既存 volume/mount を保持します。既定 `/app/data`、対応する独自パスも維持できます。新しい空 volume は移行ではありません。Docker Hub への公開は、この GHCR 記録から推定しません。[Docker](https://github.com/ByKitsune/kitsune-router/blob/master/DOCKER.md)。
+コンテナー内の既定の `DATA_DIR` は `/app/data` です。独自の絶対パスで運用していた場合は、同じディレクトリにマウントします。空のボリュームへの変更は移行になりません。SQLite、秘密情報、`auth/`、証明書をまとめて保持します。[移行](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md) · [Docker](https://github.com/ByKitsune/kitsune-router/blob/master/DOCKER.md)
 
 ## 信頼境界
 
-認証 HTTPS、firewall、有限 body/timeout と SSE buffering 無効化を使います。信頼プロキシは実 peer を `X-Forwarded-For` に追加し、入力をそのまま転送しません。Headroom/MITM 制御を公開しません。`https://router.example.com/v1` は自己配置の例です。全状態を停止後に保存し、パス・秘密・証明書を保持します。[移行](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md) · [運用](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md)。デプロイ・スキャン成功の主張ではありません。
+- ホストの 20128 番ポートはループバックに限定し、ファイアウォールと認証付き HTTPS のリバースプロキシを使います。`https://router.example.com/v1` は自分の公開 URL に置き換える例です。Headroom や MITM の管理機能は外部に公開しません。
+- 信頼するプロキシは、実際の接続元アドレスを `X-Forwarded-For` の末尾に追加します。クライアントが送った値をそのまま信用しないでください。リクエストサイズと待機時間に上限を設け、SSE の応答はバッファリングしません。
+- 公開後の `master` では、`KITSUNE_ROUTER_HTTP_KEEP_ALIVE_MS` はリクエスト間の待機時間、`KITSUNE_ROUTER_STREAM_HEADERS_TIMEOUT_MS` は上流の応答ヘッダーを待つ時間です。進行中のストリームの総時間を制限する設定ではありません。[環境変数](https://github.com/ByKitsune/kitsune-router/blob/master/.env.example) · [運用](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md)
 
 ## プロバイダー用リレー
 

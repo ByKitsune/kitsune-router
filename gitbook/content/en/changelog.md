@@ -1,8 +1,24 @@
 # Changelog
 
-## Kitsune Router 1.1.2 — Source candidate
+## After 1.1.2 — JavaScript source only
 
-This entry describes the candidate source ahead of publication. Dashboard database backups require the current password and an active gateway API key. Headroom extras use an isolated Python environment, and its dashboard links stay within the Kitsune proxy. Compatibility fixes preserve Kiro account catalogs, Codex tool results and Antigravity token usage. [Technical changelog](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.1.2.md)
+The `master` branch still reports 1.1.2 and uses SQLite schema 8. These later changes are **not** a new release or deployment. Updating a checkout does not update a running server, installed launcher or container.
+
+- [Pause a connection](/en/features/smart-routing/) until a local time without disabling it. Account selection respects usage caps, retry limits and provider restrictions.
+- [Trace a request](/en/troubleshooting/) by its exact ID across the console and recorded attempts, including nested combo paths. [Exclude individual token savers](/en/features/combos/) from selected chat combos.
+- [Streaming clients](/en/integration/other-tools/) retain tool arguments and typed media across supported translations. Eligible Gemini API-key routes support native token counting and embeddings. Supported image routes accept JSON or multipart edits. An interrupted paid request is not permission to replay it.
+
+## Kitsune Router 1.1.2 — December 23, 2026
+
+[GitHub Release v1.1.2](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) · [Published @bykitsune/router@1.1.2](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2) · [Release notes](https://github.com/ByKitsune/kitsune-router/blob/master/releases/RELEASE_NOTES_v1.1.2.md)
+
+Use **Bun 1.4.4 or newer** for the launcher and gateway. Container publication is independent; [verify the image](/en/deployment/cloud/) before deploying. Stop all writers and back up the complete private data directory before upgrading. [Schema 8](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md#schema-8-client-keys-in-usage-records) replaces raw client keys in usage records with stable identifiers and masked labels. Configuration and older backups can still contain credentials.
+
+The release adds per-model attempt limits, optional Codex and Claude Code usage caps, per-key usage reports and a preview for [updating historical estimates](/en/features/quota-tracking/). Upgrading does not reprice recorded charges.
+
+### Kitsune Router 1.1.2 — Source candidate
+
+The pre-release review covered dashboard database backups, which require a signed-in session, the current password and an active gateway API key. Headroom extras use an isolated Python environment, and its dashboard links stay within the Kitsune proxy. Compatibility fixes preserve Kiro account catalogs, Codex tool results and Antigravity token usage. [Technical changelog](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.1.2.md)
 
 The CLI Tools dashboard shows the reviewed publisher version. Model discovery includes additional Chat routes, provider retirement notices and updated input, output and cache pricing. [Client versions](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-12-client-releases.md) · [Models and prices](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-12-modelsdev-refresh.md)
 

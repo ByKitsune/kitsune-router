@@ -5,7 +5,7 @@ description: Generate images through a configured Kitsune Router gateway. Discov
 
 # Kitsune Router — Image generation
 
-Use this skill for image creation. Provider-specific editing/reference-image inputs are optional capabilities, not a universal image-edit API. Setup and the other capabilities are indexed in the [entry skill](https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router/SKILL.md).
+Use this skill to create an image or edit an authorized reference. Choose **one** operation: an edit is not a generation followed by a second paid call. The `/v1/images/edits` route below is a post-1.1.2 source change; confirm support on the running gateway and selected model. Setup and other capabilities are indexed in the [entry skill](https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router/SKILL.md).
 
 ## Establish the route
 
@@ -40,7 +40,7 @@ Use the returned `params`, `options` and capabilities when present. Missing meta
 
 ## Submit one request
 
-`POST /v1/images/generations` accepts a JSON body. `model` and a nonempty `prompt` are required. `n`, `size`, `quality`, `style`, and `response_format` are adapter/model-dependent. Start with `n: 1`; do not increase count or select more expensive options without user intent.
+For a **new image**, `POST /v1/images/generations` accepts JSON. `model` and a nonempty `prompt` are required. `n`, `size`, `quality`, `style`, and `response_format` are adapter/model-dependent. Start with `n: 1`; do not increase count or select more expensive options without user intent. Run the chosen example in a fresh private directory so request and response files cannot overwrite existing work.
 
 ```bash
 : "${KITSUNE_IMAGE_PROMPT:?Set the user-authorized image description}"
@@ -54,7 +54,25 @@ Use the returned `params`, `options` and capabilities when present. Missing meta
 )
 ```
 
-A timeout bounds the client wait, not upstream billing or cancellation. Never put this POST in an automatic retry loop: the first request may already have generated an image. On a timeout, connection failure or ambiguous 5xx, preserve the failure and inspect the gateway/provider result before considering another generation. The gateway may itself use configured account/combo fallback; a single client request is not a promise of exactly one upstream attempt.
+For an **edit instead**, `POST /v1/images/edits` requires the model, nonempty edit prompt and at least one supported reference. For a local PNG, set `KITSUNE_IMAGE_FILE` to the authorized file and `KITSUNE_IMAGE_PROMPT` to the requested change. This example uploads bytes from stdin; it never sends a client filesystem path as an image URL.
+
+```bash
+: "${KITSUNE_IMAGE_FILE:?Select the authorized PNG file}"
+: "${KITSUNE_IMAGE_PROMPT:?Set the requested edit}"
+(umask 077
+  curl --fail-with-body --silent --show-error --connect-timeout 10 --max-time 300 \
+    "${kr_auth[@]}" --form-string "model=$KITSUNE_IMAGE_MODEL" \
+    --form-string "prompt=$KITSUNE_IMAGE_PROMPT" \
+    --form 'image=@-;filename=reference.png;type=image/png' \
+    "$kr_base/v1/images/edits" --output image-response.json < "$KITSUNE_IMAGE_FILE"
+)
+```
+
+- Let curl/FormData set the multipart boundary. For multiple supported references, repeat `image` or `image[]` in order. Do not repeat scalar fields such as `prompt`.
+- For JSON, use `image` for a single reference or `images` for an ordered array. A supported inline reference can be a `data:image/png;base64,` URL followed by the actual encoded PNG. Use `mask` only where supported: native OpenAI GPT Image edits can accept a mask; Codex Images does not. Never drop a rejected reference or mask to force a prompt-only submission.
+- For gateway-side inline conversion, budget at most 16 references, 10 MiB per image and 32 MiB decoded in total. Model limits may be lower. The separate 32 MiB request limit includes multipart overhead or base64 expansion. Remote downloads use at most three concurrent slots; required account proxies can prevent guarded downloads. Use authorized inline bytes when available, never disable network protections.
+
+A timeout bounds the client wait, not upstream billing or cancellation. Do not retry either POST automatically. A lost response, failed asset download, late stream error or ambiguous 5xx can follow accepted work. Preserve the request ID and any returned generation ID privately, then check the existing outcome. A single client request can already involve several account or combo attempts.
 
 ## Validate and deliver
 
@@ -64,12 +82,12 @@ A normalized JSON success generally has this shape; URLs and embedded bytes depe
 {"created":1735000000,"data":[{"url":"https://example.invalid/generated-image.png"}]}
 ```
 
-Alternatively an item contains `b64_json`, and may include `revised_prompt`. Check HTTP success, parse JSON, require a nonempty `data` array, then validate each returned artifact. Do not print an entire base64 payload or include private prompts/returned signed URLs in logs.
+Alternatively an item contains `b64_json`, and may include `revised_prompt`. A slow JSON request can send HTTP 200 and leading whitespace before the result. Wait for the complete document, reject an `error` envelope, require a nonempty `data` array, then validate each artifact. Never log base64, private prompts or signed URLs.
 
 - For `b64_json`, decode to a private temporary file, validate recognizable image magic bytes/MIME, then atomically rename to a user-approved unused destination with the matching extension.
 - For `url`, treat it as an untrusted, potentially expiring download address. Download only an expected HTTPS image destination; do not attach the gateway Authorization header to that different host. Reject unexpected schemes, private/local targets and unsafe redirects. Check the downloaded bytes before presenting a file.
-- Query `?response_format=binary` asks for one image as raw bytes. A requested `n > 1` is rejected before dispatch, and a provider returning multiple images is an error rather than silently truncating the result. A rejected remote-image download is also an error; inspect HTTP status and `Content-Type` before saving any body as an image. Actual PNG/JPEG/WebP content and MIME must agree. This query is separate from an adapter's JSON-body `response_format` option.
-- Requesting `Accept: text/event-stream` is supported only by adapters that implement image streaming. Parse their terminal/error events; the default JSON flow does not need SSE. Do not treat a partial event as a completed image.
+- Query `?response_format=binary` asks for one image as raw bytes. A requested `n > 1` is rejected before dispatch, and a provider returning multiple images is an error rather than silently truncating the result. A rejected remote-image download is also an error; inspect HTTP status and `Content-Type` before saving any body as an image. Actual PNG/JPEG/WebP/GIF content and MIME must agree. This query is separate from an adapter's JSON-body `response_format` option.
+- Request `Accept: text/event-stream` only for adapters that implement it. Native Codex Images can wrap a final JSON result in `event: done` or report `event: error`. A partial event, interrupted body or HTTP 200 alone is not a completed image.
 
 Report the saved artifact(s), requested model and any material limitation. Do not claim a model interpreted a reference image or that usage is free solely because generation returned successfully.
 

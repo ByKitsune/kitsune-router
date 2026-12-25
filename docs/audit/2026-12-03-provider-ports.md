@@ -1,5 +1,7 @@
 # Provider issue reconciliation, December 3, 2026
 
+> For newer account-scoped discovery and authenticated probe behavior, use [the updated operator guidance](../OPERATIONS.md#health-and-model-discovery). A successful credential check is not an inference test.
+
 This follow-up covers selected issues opened from November 25 through December 3. It compares reported failures with pinned source and local routing contracts. Issue status, merge status and local verification have separate evidence. [December 2 roadmap](2026-12-02-production-roadmap.md)
 
 ## Source pins

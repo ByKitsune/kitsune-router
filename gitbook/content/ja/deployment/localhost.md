@@ -1,20 +1,33 @@
 # ローカル配置
 
-画面と API は **20128** を共有し、既定 3000 ではありません。
+画面と API は既定で同じポート **20128** を使います。手元の端末だけで利用する場合は、ランチャーの待ち受け先に `127.0.0.1` を明示します。ローカルで起動しても、選択した外部プロバイダーには入力が送信されます。
 
-**Kitsune Router 1.1.1**. インストール前にリリースタグ、npm のパッケージバージョン、コンテナイメージのタグを確認してください。 [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
+## 1.1.2 のローカル利用
 
-## 1.1.1 のローカル利用
-
-- Dashboard: `http://localhost:20128/dashboard`
-- API: `http://localhost:20128/v1`
-- Health: `http://localhost:20128/api/health`
-- State: `~/.kitsune-router` または `%APPDATA%\kitsune-router`
+[インストール](/ja/getting-started/installation/)済みのグローバル版を Bun 1.4.4 以上で起動する例です。初回起動前に強い `INITIAL_PASSWORD` を設定し、更新の場合は旧サービスの停止とバックアップを先に済ませます。
 
 ```bash
-DATA_DIR=/absolute/private/path kitsune-router
+kitsune-router --host 127.0.0.1
 ```
 
-明示 `DATA_DIR` は優先され、移動しません。ランチャーか `Ctrl+C` で停止し、広範囲 kill・同時書き込みを避けます。SQLite・秘密・識別子・auth・証明書を停止後に全体保存し、稼働中への復元や権限緩和をしません。
+| 用途 | 接続先 |
+| --- | --- |
+| ダッシュボード | `http://localhost:20128/dashboard` |
+| OpenAI 互換 API | `http://localhost:20128/v1` |
+| ゲートウェイとストレージの状態 | `http://localhost:20128/api/health` |
 
-移行は停止済み `~/.zenrouter`/`~/.9router` を検証コピーし、原本保持・上書き拒否します。[ガイド](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)。ソルト・信頼根を保持し、強い初期パスワードを設定します。ソースは絶対パスを使い、古い Node 20/`db.json` 手順でなく [運用](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md) と `.env.example` を参照してください。
+ダッシュボードのログインとモデル API の認証は別です。クライアントには専用のゲートウェイキーを設定します。別端末の `localhost` はその端末自身です。接続できない場合は無認証でポートを開放せず、[リモート利用の手順](/ja/deployment/cloud/)を確認してください。
+
+## 保存先と停止手順
+
+既定の保存先は `~/.kitsune-router`、Windows では `%APPDATA%\kitsune-router` です。独自の `DATA_DIR` を使う場合は、上の起動コマンドの代わりに次を使います。例のパスを実際の非公開ディレクトリの絶対パスに置き換えてください。
+
+```bash
+DATA_DIR=/absolute/private/path kitsune-router --host 127.0.0.1
+```
+
+`DATA_DIR` の指定は自動移動より優先されます。停止済みの `~/.zenrouter` や `~/.9router` から自動移行する場合は、空の保存先を先に作らず、[移行ガイド](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)で条件を確認します。元のデータは保持され、既存データへの上書きは行いません。
+
+停止はランチャーの終了操作か `Ctrl+C` で行い、終了を待ちます。利用中の SQLite ファイルだけをコピーせず、全プロセスを止めてから秘密情報・識別子・認証ファイル・証明書を含む保存先全体をバックアップします。作業中の DB や WAL は削除しないでください。
+
+[運用ガイド](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md) · [環境変数一覧](https://github.com/ByKitsune/kitsune-router/blob/master/.env.example)

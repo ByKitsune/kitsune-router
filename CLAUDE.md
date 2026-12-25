@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Source version **1.1.2**. [Technical changelog](docs/CHANGELOG_v1.1.2.md) · [Published 1.1.1 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1)
+Source version **1.1.2**, with subsequent work on `master`. [Published 1.1.2 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) · [Technical changelog](docs/CHANGELOG_v1.1.2.md) · [Later routing, access and accounting changes](docs/audit/2026-12-25-upstream-reliability.md)
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
@@ -17,7 +17,7 @@ The code lives in `src/` (Next.js app + dashboard/compat APIs), `open-sse/` (the
 
 ### Identity and migration contract
 
-- Keep the root, CLI, tests and GitBook manifests and lockfiles on the same release version. Validate them with `node scripts/check-release-version.mjs`.
+- Keep the root, CLI, tests and GitBook manifests and lockfiles on the same release version. Validate them with `bun scripts/check-release-version.mjs`.
 - **Kitsune Router — Your models. Your routes.** Maintained/sponsored by [ByKitsune](https://bykitsune.com); provider-neutral and local-first, with no mandatory ByKitsune account or preferred provider order.
 - Target repository: `https://github.com/ByKitsune/kitsune-router`; npm `@bykitsune/router`; executable `kitsune-router`; canonical image `ghcr.io/bykitsune/kitsune-router`. **Client provider keys are `kitsunerouter`**, not the hyphenated executable or a bare JavaScript identifier with a hyphen.
 
@@ -60,7 +60,7 @@ HOSTNAME=127.0.0.1 bun --env-file="$kitsune_env" .next/standalone/custom-server.
 ```
 
 - All ports are aligned to **20128** (dashboard at `/dashboard`, API at `/v1`). The standalone server reads `PORT` from its process environment and ignores CLI args; load the external env file explicitly and keep `DATA_DIR` ABSOLUTE when running the standalone/bun build (it chdirs into `.next/standalone`; a relative DATA_DIR silently creates a fresh empty DB).
-- Source development and builds use Bun >=1.4.4. Frozen Bun installs import the committed npm lockfiles. Node.js/npm are no longer supported; do not reintroduce Node-only scripts or fallbacks.
+- Source development and builds use Bun >=1.4.4 and the committed `bun.lock` files. Node.js/npm are not supported runtime alternatives; do not reintroduce Node-only scripts or fallbacks. The dev-only ESLint subprocess and named compatibility fixtures use CI’s separate Node toolchain.
 - Lint: `bun run lint -- --max-warnings=0`. The composed runner applies Oxlint's Next.js policies (`.oxlintrc.json`) and ESLint's React/import/accessibility policies (`eslint.config.mjs`). Running ESLint alone does not cover the Next.js rules. Run `bun run lint:policy` after changing either policy or the runner.
 
 CLI package (`cli/`):
@@ -71,13 +71,13 @@ bun run cli:pack       # Bun build plus package tarball from root
 cd cli && bun run dev  # Bun watch mode
 ```
 
-Tests (Vitest lives in `tests/`, an **independent** ESM package, also exposed by root `npm test`):
+Tests (Vitest runs under Bun from `tests/`, an **independent** ESM package, also exposed by root `bun run test`):
 
 ```bash
 bun install --frozen-lockfile              # Install application dependencies first
-cd tests && bun install --frozen-lockfile  # Install the isolated Vitest project
-bunx vitest run                       # all tests; auto-discovers tests/vitest.config.js
-bunx vitest run unit/capabilities.test.js   # single file (path relative to tests/)
+bun install --cwd=tests --frozen-lockfile  # Install the isolated Vitest project
+bun run test                               # all default Vitest files
+bun run test tests/unit/capabilities.test.js  # single file from repository root
 ```
 
 > From the repository root, use `bun run test` after installing both dependency sets, or `bun run --cwd=tests test`. The committed Vitest configuration resolves the repository root and `open-sse`/`@/` aliases regardless of the invocation directory. It does not load repository `.env` files (`envDir: false`); supply synthetic configuration or deliberate live-test opt-ins explicitly through the process environment. Do not point test state at a production `DATA_DIR`.
@@ -131,8 +131,9 @@ old processes and external tools before switching engines/hosts. [SQLite ownersh
   on the busy timeout, even with passive checkpoints. Check the loaded SQLite
   engine for the WAL-reset fix on every participant. Route selection mutexes and
   pending requests are process-local. Active usage streams poll for committed
-  sibling writes. The CLI launcher can stop another
-  instance, so supervise deliberate replicas as separate production servers.
+  sibling writes. Supervise deliberate replicas as separate production servers.
+  Current launchers only manage their own child; a foreign listener is a bind
+  conflict, not permission to sweep processes or delete a PID record.
   [Shared deployment requirements](docs/INSTALLATION.md#shared-sqlite-state-on-one-host)
 - `custom-server.js` owns managed process shutdown: stop scheduling/admission, close management subscriptions, drain HTTP, flush durable usage, flush best-effort logs, close upstream pools, then checkpoint/close SQLite within one deadline. Direct adapter consumers retain their independent lifecycle by default.
 - Native prepared-statement caches retain at most 256 SQL templates with LRU
@@ -150,6 +151,9 @@ old processes and external tools before switching engines/hosts. [SQLite ownersh
   reprice old costs/quotes or invent times for unknown legacy timestamps. Existing state upgrades additively; failed fresh JSON import must
   retain sources and withhold schema/import stamps. An established schema upgrade
   requires a verified rollback snapshot before applying changes.
+- The active [schema target is 8, ledger 5](docs/MIGRATION.md#schema-8-client-keys-in-usage-records). Never write a raw gateway API key into usage history, daily totals or queued receipts. Preserve incomplete token splits, measured zeroes, credit units, actual charges and tariff estimates separately.
+- Server-side account restrictions require trusted, complete provider evidence and a matching credential/import fence. An ordinary request rejection, an ambiguous relay 403 or a quoted diagnostic cannot establish a ban. Respect client cancellation and no-replay decisions throughout dispatch, credential renewal, account selection and combo fallback.
+
 - Codex images use native JSON `images/generations` or `images/edits` under the
   Codex backend. Registered legacy text-image aliases map explicitly to
   `gpt-image-2`; do not route them by stripping `-image` into a text Responses

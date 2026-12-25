@@ -1,5 +1,7 @@
 # OpenCode public chat catalogs, 22 December 2026
 
+> Current [discovery and access guidance](../OPERATIONS.md#health-and-model-discovery) separates a cached catalog, an eligible model and a service refusal. Catalog presence cannot confer access to a free tier.
+
 [OpenCode Zen](https://opencode.ai/zen/v1/models) returned 94 chat models and [OpenCode Go](https://opencode.ai/zen/go/v1/models) returned 33. The checked-in snapshot includes five earlier identifiers per product for saved requests. Two subsequent public downloads of each product matched all normalized chat records, including identifiers, transport formats, text rates and limits. Other catalog types, including embeddings and video, stay outside the chat importer. No authenticated inference was attempted.
 
 ## Additions

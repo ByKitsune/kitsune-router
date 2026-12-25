@@ -1,5 +1,7 @@
 # 9Router issue review and JavaScript changes, December 22, 2026
 
+> The [next tracker reconciliation](2026-12-25-upstream-reliability.md#scope-and-counts) also covers CLIProxyAPI. A PR and its issue do not count as two fixed issues.
+
 We compared Kitsune [fdad0fb3](https://github.com/ByKitsune/kitsune-router/commit/fdad0fb344d0f3cb89f39232dce7d6773d6eb3c8) with the [9Router changelog through 0.6.5](https://github.com/decolua/9router/blob/e6214d74f5830fb8f2301cdf449d471031f0e154/CHANGELOG.md). The nine November and December entries are 0.5.116, 0.5.119, 0.5.123, 0.5.128, 0.5.131, 0.6.1, 0.6.2, 0.6.3 and 0.6.5. The [commit history](https://github.com/decolua/9router/commits/e6214d74f5830fb8f2301cdf449d471031f0e154/) includes 102 commits in November and 153 through December 22. We used the release notes and commit subjects to select changes for code comparison. The upstream revision is unchanged since the [transport review](2026-12-22-upstream-transport.md).
 
 See the [follow-up audit](2026-12-22-reliability.md) for subsequent tests, fixes and optional routing controls.

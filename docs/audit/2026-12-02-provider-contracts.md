@@ -1,5 +1,7 @@
 # Provider compatibility review, December 2, 2026
 
+> Later [provider and translator checks](2026-12-25-upstream-reliability.md#translation-and-tools) separate native and translated routes, including a provider that chooses a different endpoint per model.
+
 The review covers releases and public inference contracts observed on December 2, 2026 UTC. Model availability, protocol compatibility, and account entitlement require separate evidence. Gateway tests use synthetic credentials and mock upstream responses.
 
 ## Publisher releases

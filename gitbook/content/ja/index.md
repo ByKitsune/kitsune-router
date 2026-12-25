@@ -2,17 +2,14 @@
 
 **Your models. Your routes.** [ByKitsune](https://bykitsune.com) が保守・支援する、プロバイダー中立・ローカルファーストの AI ゲートウェイです。モデル、アカウント、フォールバック順序は利用者が選択します。ByKitsune アカウントやホスト型 API 購入は不要です。設定した上流へリクエストを送信するため、オフライン推論ではありません。
 
-## 公式 ByKitsune プロバイダー
-
-ByKitsune は主要な公式プロバイダーとして一覧の先頭に表示されます。**Providers** で **Connect ByKitsune** を選び、[ByKitsune のキー管理画面](https://bykitsune.com/dashboard?tab=keys)から取得したキーを追加して、**Fetch Models** を選択します。API ベース URL は `https://api.bykitsune.com/v1`、認証は Bearer です。取得した `bykitsune/<model-id>` ルートを使用してください。アカウントとルーティング順序は引き続き利用者が選択します。
-
-この連携は現在のソースコード向けです。
-
 ## 公開状況
 
-**Kitsune Router 1.1.1**. インストール前にリリースタグ、npm のパッケージバージョン、コンテナイメージのタグを確認してください。 [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
+2026年12月23日に [GitHub Release v1.1.2](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) が公開されました。npm レジストリの [@bykitsune/router@1.1.2](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2) は **Bun 1.4.4 以上**でインストール・実行します。コンテナーは別配布です。使用前に GHCR のタグとダイジェストを確認してください。
 
-[1.1.1 の変更点](/ja/changelog/)
+[変更履歴](/ja/changelog/)では公開版と、その後の JavaScript 版 `master` の修正を分けています。ソースのバージョン表記も 1.1.2 ですが、新しいパッケージの公開や稼働環境への反映を意味しません。Rust 版は別ブランチです。
+
+- 初めて使う場合は[クイックスタート](/ja/getting-started/quick-start/)で接続先を登録し、クライアント用のゲートウェイキーを用意します。
+- 既存環境を更新する場合は、[インストールと移行](/ja/getting-started/installation/)を先に確認してください。1.1.2 では初回起動時に古い SQLite のスキーマを更新します。
 
 | 対象 | 識別子 |
 | --- | --- |
@@ -22,8 +19,14 @@ ByKitsune は主要な公式プロバイダーとして一覧の先頭に表示�
 | ツールのプロバイダーキー | `kitsunerouter` |
 | 正規イメージ | `ghcr.io/bykitsune/kitsune-router` |
 
+## 公式 ByKitsune プロバイダー
+
+現行ソースの **Providers** では ByKitsune を先頭に案内しています。表示順はルーティングの優先順位ではありません。利用する場合だけ **Connect ByKitsune** を選び、[キー管理画面](https://bykitsune.com/dashboard?tab=keys)で発行した上流キーを登録して **Fetch Models** を実行します。上流のベース URL は `https://api.bykitsune.com/v1`、認証は Bearer です。クライアントにはゲートウェイの URL とキー、取得した `bykitsune/<model-id>` を指定します。
+
 ## 機能と制限
 
-ルート別制限を持つプロトコル変換、任意のコンボ・アカウント選択、ローカル SQLite、任意の圧縮を提供します。無制限枠、固定削減率、常時稼働は保証しません。概算は請求書ではなく、不明な価格は無料ではありません。旧クラウド同期は削除済みで、リモート利用は認証 HTTPS を備えた自己管理サービスです。
+[クライアント](/ja/integration/other-tools/)からは、単一モデルの ID または自分で作った[コンボ](/ja/features/combos/)を指定できます。プロトコル変換の範囲や、使えるツール・添付形式は送信先によって異なります。[ルーティング](/ja/features/smart-routing/)や任意の圧縮で、無制限の利用枠、一定の削減率、常時稼働が保証されるわけではありません。[使用量の概算](/ja/features/quota-tracking/)は請求書ではなく、価格不明は無料を意味しません。
 
-[開始](/ja/getting-started/quick-start/) · [インストール](/ja/getting-started/installation/) · [連携](/ja/integration/other-tools/) · [移行](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)。MIT と上流の著作権表示、ZenRouter/9Router の貢献者への謝辞を保持します。[LICENSE](https://github.com/ByKitsune/kitsune-router/blob/master/LICENSE)。
+設定・使用量はローカルの SQLite に保存します。旧クラウド同期は削除済みです。[リモート利用](/ja/deployment/cloud/)には、自分で管理する認証付き HTTPS が必要です。
+
+[移行ガイド](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md) · [MIT ライセンスと上流の著作権表示](https://github.com/ByKitsune/kitsune-router/blob/master/LICENSE)。ZenRouter/9Router の貢献者の皆さまに感謝します。

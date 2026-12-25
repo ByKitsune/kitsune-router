@@ -20,6 +20,33 @@ and the relevant trust boundary. Do not put live keys, cookies, tokens,
 private state, customer request contents or working exploit details in a public
 issue. Ordinary non-sensitive bugs can use the repository's Issues page.
 
+For a routing incident, include the server-generated `x-request-id`, endpoint,
+time with time zone, HTTP status and whether output or a tool call had
+already started. Remove verification and appeal links, query strings,
+tunnel names, screenshots of account lists, raw request logs, prompt or
+tool content and database exports. If a credential was disclosed, revoke
+it with its issuer and replace it in dependent clients. Deleting a log
+entry is not revocation.
+
+## Provider access and diagnostics
+
+**Provider policy still applies.** In particular, Google may suspend or ban an
+account for third-party Code Assist OAuth use. Use the provider's supported
+client or an independently authorized API. [Google risk and scope](docs/audit/2026-12-22-js-router.md#google-oauth-risk)
+
+On current `master`, a verified restriction stops automatic use of the
+affected credential. A rejected prompt, incomplete response or relay error
+is not evidence of a permanent ban. Resolve holds through the provider or
+organization, not by changing headers, proxies or account rotation. Check
+[the action guide](docs/OPERATIONS.md#provider-access-decisions) before
+reenrolling an account or sending a potentially billable request again.
+
+The optional Translator workspace can send edited input with stored
+credentials. Leave `ENABLE_TRANSLATOR` unset unless its operators are
+trusted. Keep browser exports private and inspect old server captures when
+upgrading. Restrict access to compression helpers and any service receiving
+prompt data. [Diagnostic retention](docs/OPERATIONS.md#logging-bounds-and-sharing)
+
 ## Deployment and update guidance
 
 Set strong private credentials before exposing the gateway. Keep the complete

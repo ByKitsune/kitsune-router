@@ -6,6 +6,8 @@ including Undici **8.12.4** and Node **>=22.19.0**. Publication requires exact-s
 CI and a normally installed CI-candidate smoke; actual channel availability and
 final-artifact evidence are recorded in the [publication receipt](audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md).
 
+> The fixes below apply to the [1.0.7 installer failure](CHANGELOG_v1.0.7.md#actual-107-publication-and-known-installer-limitation). For later databases, follow [1.1.0's schema 5 index changes](CHANGELOG_v1.1.0.md#storage-and-runtime) through the [schema 8 key conversion](MIGRATION.md#schema-8-client-keys-in-usage-records). Current installations use `bun:sqlite`, not the managed native module described here.
+
 ## Managed runtime dependency retention
 
 SQLite and tray share the launcher's private runtime project. The 1.0.8 change
@@ -56,7 +58,7 @@ offline CLI starts pass with retained managed dependencies/state, zero observed
 startup npm calls and zero runtime warnings/errors. These results bind to the
 exact committed CI candidate; actual registry/release archive and container
 verification remain separate in the publication receipt. For registry installs,
-use the [npm 11.17 guidance](INSTALLATION.md#npm-1117-script-review), not the
+use the [npm 11.17 guidance](audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md#npm-1117-review-and-transaction-scope), not the
 candidate's local-file selector.
 
 ## Historical working-tree verification boundary

@@ -1,6 +1,7 @@
 # ZenRouter 0.9.7 technical changelog
 
 > **Kitsune Router archive:** this dated ZenRouter record keeps its original names, artifacts and evidence; it is not current installation or verification guidance. See [current docs](INSTALLATION.md) and [migration](MIGRATION.md).
+> For the next published audit fixes, go to [0.9.9](CHANGELOG_v0.9.9.md); [0.9.8](../releases/RELEASE_NOTES_v0.9.8.md) was backfilled later. The Node requirement below predates the [switch to Bun-only installation and SQLite](audit/2026-12-13-pure-bun.md).
 
 Release date: **2026-10-06** · Previous release: **0.9.6**.
 

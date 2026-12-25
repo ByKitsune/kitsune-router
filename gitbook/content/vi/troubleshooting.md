@@ -1,18 +1,14 @@
 # Khắc phục sự cố
 
-**Kitsune Router 1.1.1**. Trước khi cài, hãy kiểm tra thẻ phát hành, phiên bản gói npm và thẻ ảnh container. [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
-
-Thu thập version/SHA hiện tại, `DATA_DIR` tuyệt đối, route và lỗi đã xóa secret. Không xóa trạng thái, thay toàn config hay lộ key vì đổi tên.
+Ghi lại phiên bản gói hoặc commit `master`, thời điểm, ID tuyến, mã HTTP và `x-request-id` của gateway nếu có. **Nếu đã nhận một phần kết quả hoặc không rõ tác vụ đã được nhận chưa, đừng gửi lại ngay.** Kiểm tra trạng thái tác vụ và chi phí ở nhà cung cấp trước.
 
 ## Startup và di chuyển
 
-- Chạy `npm view @bykitsune/router@1.1.1 dist.integrity` để kiểm tra gói trong registry đã cấu hình.
-- Chạy `docker buildx imagetools inspect ghcr.io/bykitsune/kitsune-router:1.1.1` để kiểm tra digest và nền tảng với quyền truy cập registry hiện tại.
-- Node cũ: >=22.19.0; migration cần snapshot SQLite native Node/Bun hỗ trợ, không raw-copy không an toàn.
-- Cổng bận: API/dashboard cùng 20128. Xác định chủ và dừng nhẹ nhàng, không `pkill`/`kill -9` diện rộng.
-- Trạng thái trống: kiểm tra path/mount `/app/data`; `DATA_DIR` rõ ràng không được tự chuyển.
-- Bị từ chối migration: dừng nguồn/helper, kiểm tra an toàn, integrity, ownership, target. Không xóa lock mù quáng. [Hướng dẫn](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md).
-- Linux hạn chế: production vẫn fail-closed nếu ownership same-UID không đọc được. Test cô lập không cho phép migration non-root chung. Sau dừng/backup, dùng `DATA_DIR` giữ nguồn không chuyển hoặc nhờ review đặc quyền; không bỏ qua permission. Smoke UID 65534 giới hạn không chứng minh hỗ trợ chung hay tag cuối.
+- **Không chạy được:** dùng `bun --version` để kiểm tra Bun 1.4.4 trở lên. Với gói 1.1.2 cài toàn cục, chạy `bun pm -g ls` rồi `kitsune-router --check-install`. Nếu thiếu tệp máy chủ, [cài lại đúng gói hoặc dựng lại từ mã nguồn](/vi/getting-started/installation/) mà không xóa dữ liệu. Với Docker, [kiểm tra thẻ, nền tảng và digest](/vi/deployment/cloud/) riêng.
+- **Cổng bận:** API và bảng điều khiển dùng chung cổng 20128. Xác định tiến trình giữ cổng, dừng đúng dịch vụ bằng cách thông thường hoặc chọn cổng khác. Không dừng hàng loạt tiến trình.
+- **Không đăng nhập được vào bảng điều khiển:** bản chạy từ mã nguồn cần `JWT_SECRET` mạnh, ít nhất 32 ký tự. Kiểm tra tệp môi trường có được nạp không. Khi nâng cấp, giữ nguyên bí mật cũ. Đăng nhập lại sau khi đổi mật khẩu hoặc khôi phục cơ sở dữ liệu.
+- **Mất danh sách tài khoản:** kiểm tra `DATA_DIR` tuyệt đối và volume thật gắn vào `/app/data` hoặc đường dẫn tùy chỉnh. Nếu chỉ định `DATA_DIR`, gateway không tự chuyển dữ liệu từ thư mục khác. Không tạo trạng thái mới đè lên bản cũ.
+- **Chuyển đổi bị từ chối:** dừng cả gateway cũ và các tiến trình phụ trợ, sao lưu đầy đủ rồi kiểm tra dung lượng, tính toàn vẹn, quyền sở hữu và thư mục đích. Không xóa tệp khóa hoặc WAL. Trên Linux bị hạn chế quyền, nếu không xác minh được tiến trình cùng UID, hãy giữ dữ liệu tại chỗ bằng `DATA_DIR` tuyệt đối sau khi dừng và sao lưu, hoặc nhờ quản trị viên kiểm tra. [Hướng dẫn di chuyển](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md).
 
 ## Client
 
@@ -22,6 +18,21 @@ curl http://localhost:20128/v1/models \
   -H "Authorization: Bearer $KITSUNE_ROUTER_API_KEY"
 ```
 
-Khóa gateway, không refresh token. OpenAI dùng `/v1`; Claude Code origin; Codex TOML `kitsunerouter`/Responses. Lệnh `kitsune-router`; giữ cài đặt khác.
+`/api/health` trả 503 khi bộ nhớ lưu trữ không đáp ứng. Nếu kiểm tra này thành công nhưng `/v1/models` trả 401, kiểm tra biến `KITSUNE_ROUTER_API_KEY` của máy khách chứa khóa gateway còn hoạt động. Không dùng mật khẩu, cookie trình duyệt hay token của nhà cung cấp. [Claude Code](/vi/integration/claude-code/) tự thêm `/v1/messages`; [Codex](/vi/integration/codex/) dùng `/v1` và `wire_api = "responses"`.
 
-404/410 kiểm tra model; 429/503 tôn trọng reset/retry/cancel. Tài liệu/tham số không hỗ trợ cần thay đổi tường minh, không bỏ âm thầm. Giá chưa rõ không miễn phí, estimate không phải hóa đơn. Không đính thư mục, `.env`, key, chứng chỉ. [Issue](https://github.com/ByKitsune/kitsune-router/issues) cần tái hiện tối thiểu đã ẩn dữ liệu. [Vận hành](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md).
+| Triệu chứng | Việc cần làm |
+| --- | --- |
+| 400, `unsupported_parameter` | Xem vị trí trường bị từ chối. Sửa yêu cầu hoặc chọn tuyến hỗ trợ tài liệu, công cụ hay tham số đó. Không tự bỏ nội dung hoặc tăng giới hạn trả phí. |
+| 401/403 tại nhà cung cấp | Phân biệt khóa bị thu hồi, yêu cầu xác minh, chính sách tổ chức, nội dung bị từ chối và lỗi relay. Chỉ đăng nhập lại khi cần. Không đổi tài khoản để lách hạn chế. Với Gemini CLI hoặc Antigravity, đọc [cảnh báo OAuth](/vi/providers/subscription/). |
+| 404/410 | So sánh ID và loại dịch vụ với danh mục của đúng kết nối, kiểm tra lịch ngừng cung cấp. Một tài khoản không có quyền không có nghĩa mô hình đã bị ngừng trên toàn hệ thống. |
+| 429/503 khi suy luận | Kiểm tra hạn mức, số dư, kết nối bị tạm dừng và thời điểm đặt lại. Tôn trọng `Retry-After`. Nếu `x-should-retry: false`, dừng thử lại. |
+| `usage_acceptance_failed` | Gateway không ghi nhận được mức sử dụng. Kiểm tra dung lượng và lỗi SQLite; đừng chuyển tài khoản hay gửi lại tác vụ có thể đã tính phí. |
+| HTTP 200 nhưng luồng bị cắt | Kiểm tra sự kiện kết thúc hoặc lỗi trong luồng và bộ đệm SSE của proxy. Không thực thi lệnh gọi công cụ có đối số chưa đầy đủ. Với ảnh hoặc video, tra mã tác vụ nếu đã nhận được. |
+
+## Tra một yêu cầu trên `master` sau 1.1.2
+
+1. Trong **Console log**, nhập chính xác `x-request-id` hoặc chọn mã đó để mở **Usage → Request details**. Dùng mã của gateway, không dùng **Upstream request ID**. Xem lần thử, đường đi qua combo, trạng thái HTTP và thời gian.
+2. Nếu không thấy gì, xóa các bộ lọc khác, kể cả **Only non-zero usage**. Kiểm tra **Profile → Enable Observability**. Tùy chọn này ghi siêu dữ liệu, không lưu nội dung lời nhắc và không khôi phục các lần gọi đã bỏ qua. `OBSERVABILITY_ENABLED` và `ENABLE_REQUEST_LOGS` có thể ghi đè lựa chọn trên giao diện.
+3. Nếu cần tách thời gian chuẩn bị và thời gian chờ tiêu đề nhà cung cấp, đặt `KITSUNE_ROUTER_REQUEST_TIMING=1` trong môi trường máy chủ. Không bật `KITSUNE_ROUTER_ROUTE_HEADERS=1` nếu máy khách không được phép thấy tên tuyến. `KITSUNE_ROUTER_LOG_OMIT_SENSITIVE_HEADERS=1` bỏ cả tên tiêu đề nhạy cảm khỏi các tệp nhật ký yêu cầu mới, không sửa các tệp đã có.
+
+Chỉ gửi [báo cáo lỗi](https://github.com/ByKitsune/kitsune-router/issues) với ví dụ tối thiểu đã ẩn dữ liệu. Không đính kèm lời nhắc thật, mã nguồn riêng, URL OAuth, cookie, khóa, `.env`, bản sao lưu hoặc chứng chỉ riêng. [Hướng dẫn vận hành](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md).

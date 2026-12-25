@@ -1,5 +1,7 @@
 # Token Saver component notices
 
+**Local modifications.** Kitsune Router adapts the filters and prompt projections to provider-specific request bodies. Its gateway also controls exclusions for named combos. These integration choices are local, not claims about the upstream releases. [Component versions and source comparison](../../docs/audit/2026-12-12-token-saver-components.md) · [Operator controls](../../docs/OPERATIONS.md#token-saver-scope)
+
 The RTK-inspired JavaScript filters are modified adaptations of work from the RTK contributors under the Apache License, Version 2.0. [RTK source and license](https://github.com/rtk-ai/rtk/blob/b3693b49c56ce2bf8d6529600a8a586345a6f226/LICENSE)
 
 The Caveman-inspired prompt projection is a modified adaptation under the Apache License, Version 2.0.

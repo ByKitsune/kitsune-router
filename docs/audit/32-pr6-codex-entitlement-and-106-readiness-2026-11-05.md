@@ -1,5 +1,7 @@
 # PR #6 Codex entitlement routing and 1.0.6 readiness — 2026-11-05
 
+> For current eligibility, see [Codex model and price distinctions](2026-12-22-codex-pricing.md). An unavailable model, account suspension and depleted allowance require different actions.
+
 This **pre-bump source review** was captured while root, CLI, tests and
 documentation manifests and lockfiles identified version **1.0.5**. The closing
 record below documents the subsequent green gate and source-version change. PR [#6](https://github.com/ByKitsune/kitsune-router/pull/6),

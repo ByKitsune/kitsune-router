@@ -4,17 +4,21 @@
 
 Kitsune Router 是由 [ByKitsune](https://bykitsune.com) 维护/赞助的中立、本地优先 AI 网关，延续 ZenRouter/9Router。**Your models. Your routes.** 请求走你配置的上游，不自动发送到赞助方。
 
-## 1.1.1 发布了吗？
+## 为什么安装了 1.1.2 却看不到新选项？
 
-**Kitsune Router 1.1.1**. 安装前请核对发布标签、npm 包版本和容器镜像标签。 [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
+[1.1.2](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) 已发布，使用 Bun >=1.4.4 安装和运行 [@bykitsune/router@1.1.2](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2)。发布后的 JavaScript `master` 仍显示这个版本号。例如，**Pause routing until** 属于后续源码改动。请核对实际启动的程序和提交 SHA，不能只看版本号。更新工作副本不会自动替换全局安装或容器。[更新日志](/zh-CN/changelog/) · [镜像核验](/zh-CN/deployment/cloud/)
 
 ## 需要账户或指定顺序吗？
 
-无需 ByKitsune 账户。按你选择的上游账户和组合顺序使用；各提供商权限、订阅、地域、条款仍适用。
+无需 ByKitsune 账户。按你选择的上游账户和组合顺序使用；各提供商权限、订阅、地域、条款仍适用。通过第三方网关使用 Gemini CLI 或 Antigravity OAuth 可能导致 Google 账户暂停或永久封禁，默认关闭。[了解授权风险](/zh-CN/providers/subscription/)
+
+## 为什么能看到模型却不能调用？
+
+模型目录、已保存的组合和当前账户权限不同。一个组合可以仍在列表中，但其成员都不可用。先核对完整路由 ID、服务类型和当前账户，再检查禁用状态、冷却时间、用量阈值及是否需要重新登录。**Test model** 会发出真实请求，可能计费。[排查步骤](/zh-CN/troubleshooting/)
 
 ## 免费或无限吗？
 
-软件采用 MIT；上游、硬件、配额和可用性是独立成本/限制。无固定压缩节省或无限推理保证。估算不是账单，未知价格不是零。
+软件采用 MIT 许可证。上游可能按请求或订阅计费，本地推理也需要硬件。压缩不保证固定节省比例，免费额度不保证持续可用。若上游只报告总 token 数，无法据此拆分输入和输出费用；[用量页](/zh-CN/features/quota-tracking/)的已知小计不等于完整账单。
 
 ## 配置如何变化？
 
@@ -22,6 +26,8 @@ Kitsune Router 是由 [ByKitsune](https://bykitsune.com) 维护/赞助的中立�
 
 ## 数据和云服务？
 
-停止旧写入者后整目录备份。迁移验证快照/文件、保留原件、不覆盖目标，`DATA_DIR` 优先。保留秘密、身份、auth 和证书，不因改名换盐或信任根。云同步已移除，无默认托管服务；不是所有凭据都保证静态加密。见 [迁移](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md) 与 [运维](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md)。
+云同步已移除，也没有默认托管服务。SQLite schema 8 会在用量记录中隐藏客户端密钥原文，但配置、导出和旧备份仍可能包含完整凭据。先停写，再备份整个 `DATA_DIR` 及外部密钥。目录迁移会验证快照和文件、保留原件，不覆盖已有目标。保留原来的加密盐、机器身份和信任根。[迁移说明](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)
 
-历史测试数量不证明当前源代码；最终验证需绑定 SHA，合成测试也不证明实时权限或计费。
+## 提示词会发给谁？
+
+推理内容会发给所选上游；若配置了回退，其他获准的成员也可能接收请求。外部压缩服务可能收到提示词和工具结果，不希望发送给它时请关闭相应功能。当前源码可以[按组合排除指定压缩功能](/zh-CN/features/combos/)。请求明细是可选的诊断元数据，不是提示词备份。日志和手动下载的诊断文件仍应保密。[运维与隐私](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md#diagnose-safely)

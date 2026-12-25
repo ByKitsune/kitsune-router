@@ -8,8 +8,12 @@ API key: 発行済みゲートウェイキー
 Model: 有効な正確 ID または作成済みコンボ
 ```
 
-許可上流・キー・`/v1/models` を確認します。役割ごとに設定し、チャットが埋め込み・補完も自動提供するとは考えません。
+## 役割ごとにモデルを選ぶ
 
-識別子 **`kitsunerouter`**、実行コマンド **`kitsune-router`**。他のプロバイダー・context・editor 設定を保ち、キーはコミットしません。
+- **チャット**：認証付き `/v1/models` の `id` を接頭辞も含めて指定するか、作成済みのチャット用コンボを使います。
+- **埋め込み**：**Media providers → Embedding** で接続を確認し、`/v1/models/embedding` で対応する ID を探します。OpenAI 互換の埋め込み先は `/v1/embeddings` です。チャットと同名でも用途が一致するとは限りません。
+- **補完**：使用中の Continue が送る形式とルートの対応を確認します。チャットが成功してもコード補完の動作までは確認できません。
 
-`/api/health` や一覧は権限・媒体対応を証明しません。実プロトコルを確認し、クライアントとゲートウェイで有料再試行を重複させないでください。リモートは自己管理 HTTPS `/v1` で ByKitsune 必須ではありません。[詳細](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md) · [診断](/ja/troubleshooting/)。
+索引作成だけが失敗したら、まず埋め込み用の接続・権限・モデル ID を調べます。確認用には機密情報を含まない小さなファイルを使い、プロジェクト全体を外部サービスに送信してよいか判断してから索引を作成してください。
+
+カスタムプロバイダー識別子は **`kitsunerouter`**、実行コマンドは **`kitsune-router`** です。ほかのプロバイダー、コンテキスト、エディターの設定は残し、キーはコミットしません。リモートでは自己管理の認証付き HTTPS `/v1` を使います。ByKitsune アカウントは不要です。[連携の詳細](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md) · [診断](/ja/troubleshooting/)

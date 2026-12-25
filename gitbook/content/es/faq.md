@@ -1,29 +1,33 @@
 # Preguntas frecuentes
 
-**Kitsune Router 1.1.1**. Consulta la etiqueta de la versión, el paquete npm exacto y la imagen etiquetada antes de instalar. [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
-
 ## ¿Qué es?
 
-Gateway neutral y local-first mantenido/patrocinado por [ByKitsune](https://bykitsune.com), continuación de ZenRouter/9Router. **Your models. Your routes.** Usa tus upstreams, no envía automáticamente al patrocinador.
+Kitsune Router reúne tus proveedores de IA detrás de una API y un panel locales. Es la continuación de ZenRouter/9Router, mantenida y patrocinada por [ByKitsune](https://bykitsune.com). Una solicitud se dirige a la ruta que configures, no automáticamente al patrocinador.
 
-## ¿Está disponible 1.1.1?
+## ¿Qué versión debo instalar?
 
-Ejecuta `npm view @bykitsune/router@1.1.1 dist.integrity` para consultar el paquete en tu registro. Ejecuta `docker buildx imagetools inspect ghcr.io/bykitsune/kitsune-router:1.1.1` para comprobar el digest y la plataforma con tu acceso al registro.
+La [versión 1.1.2](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) y el [paquete del registro npm](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2) están publicados. El lanzador y el servidor usan **Bun 1.4.4 o posterior**. Para una instalación nueva en tu equipo, sigue el [inicio rápido](/es/getting-started/quick-start/). Si usas Docker, [verifica el digest y la plataforma](/es/deployment/cloud/) por separado.
+
+¿Ves `1.1.2` pero falta una opción? La rama `master` mantiene ese número después de la publicación. Compara el commit del servidor en ejecución con el [registro de cambios](/es/changelog/). Actualizar el repositorio no sustituye un lanzador instalado ni un contenedor.
 
 ## ¿Cuenta u orden obligatorio?
 
-No requiere ByKitsune. Elige cuentas y combos; permisos, planes, regiones y términos upstream siguen aplicándose.
+No necesitas una cuenta de ByKitsune. Elige las cuentas y el orden de los [combos](/es/features/combos/). Siguen vigentes los permisos, las regiones y las condiciones de cada proveedor. El uso de OAuth de Gemini CLI o Antigravity en software de terceros puede provocar la suspensión o pérdida permanente de la cuenta. Consulta las [alternativas y condiciones](/es/providers/subscription/).
 
 ## ¿Gratis o ilimitado?
 
-MIT licencia el software, no elimina costes de proveedores/hardware ni cuotas. Compresión sin ahorro fijo; estimaciones no son facturas, desconocido no es cero.
+La licencia MIT cubre el software, no el hardware ni las tarifas o cuotas de los proveedores. La compresión no garantiza un ahorro fijo. En [Uso](/es/features/quota-tracking/), un subtotal conocido no incluye las solicitudes sin precio; una tarifa desconocida no equivale a cero.
+
+## ¿Por qué veo un modelo que no puedo usar?
+
+El catálogo puede incluir rutas sin credenciales y combos guardados aunque en ese momento no haya una cuenta apta. Comprueba el servicio, el ID exacto, las restricciones y el estado de la conexión en **Providers**. Una prueba del modelo puede consumir cuota. [Solución de problemas](/es/troubleshooting/)
 
 ## ¿Qué cambia?
 
-Paquete `@bykitsune/router`, comando `kitsune-router`, proveedor `kitsunerouter`, variables `KITSUNE_ROUTER_*`, cabeceras `x-kitsune-router-*`. `/v1/*`, `/v1beta/*` y 20128 no cambian; no se exige alias antiguo. [Integración](/es/integration/other-tools/).
+El paquete se llama `@bykitsune/router`, el comando es `kitsune-router` y el identificador de proveedor en las herramientas es `kitsunerouter`. No confundas ese identificador con la clave secreta que se emite en **Endpoint → API Keys**. Las variables propias del proyecto usan `KITSUNE_ROUTER_*` y las cabeceras, `x-kitsune-router-*`. Se conservan `/v1/*`, `/v1beta/*` y el puerto 20128. [Integraciones](/es/integration/other-tools/)
 
 ## ¿Datos y nube?
 
-Detén escritores y respalda todo. La migración verifica snapshot/archivos, conserva originales, no sobrescribe y respeta `DATA_DIR`. Conserva secretos, identidad, auth, sales y certificados. Sin sincronización antigua ni servicio alojado por defecto. No toda credencial tiene garantía de cifrado en reposo. [Migración](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md) · [Operación](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md).
+La configuración y el uso se guardan en `DATA_DIR/db/data.sqlite`. No hay sincronización automática con la nube ni servicio alojado por defecto. Los proveedores y los servicios de compresión que actives pueden recibir contenido de las solicitudes.
 
-Las pruebas históricas no verifican la fuente actual; se requiere evidencia del SHA final. Sintéticos no prueban permisos ni facturación real.
+El esquema 8 enmascara las claves de cliente en el historial de uso, pero no cifra toda la base ni borra secretos de copias anteriores. Para exportar o restaurar desde el panel necesitas una sesión, la contraseña actual y una clave activa del gateway. Tras restaurar, vuelve a iniciar sesión. La exportación no sustituye una copia privada de todo el directorio y de los secretos externos con el servicio detenido. [Migración](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md) · [Operación](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md)

@@ -1,6 +1,8 @@
 # Kitsune Router 1.0.1 technical changelog — attempted release
 
-**Status: immutable tag retained; publication not established.** `v1.0.1` remains at **`745834026a5a9f55dffce40c0ad01bf3106e8237`**. PR #1 merged to master at `ce752a9f`. No canonical GHCR 1.0.1 image was published, npm's publish command failed, and no GitHub Release 1.0.1 was created. [Attempt record](../releases/RELEASE_NOTES_v1.0.1.md) · [Current 1.0.2 follow-up](CHANGELOG_v1.0.2.md) · [Complete changelog](../CHANGELOG.md) · [Migration](MIGRATION.md).
+**Status: immutable tag retained; publication not established.** `v1.0.1` remains at **`745834026a5a9f55dffce40c0ad01bf3106e8237`**. PR #1 merged to master at `ce752a9f`. No canonical GHCR 1.0.1 image was published, npm's publish command failed, and no GitHub Release 1.0.1 was created. [Attempt record](../releases/RELEASE_NOTES_v1.0.1.md) · [1.0.2 follow-up](CHANGELOG_v1.0.2.md) · [Complete changelog](../CHANGELOG.md) · [Migration](MIGRATION.md).
+
+> For the failed container gate, [1.0.2 reproduces the two timestamp orderings](CHANGELOG_v1.0.2.md#deterministic-timestamp-coverage-not-a-production-ordering-change). That test correction is separate from the [npm publication diagnostics](CHANGELOG_v1.0.2.md#npm-diagnostic-follow-up).
 
 ## Immutable attempt boundary
 

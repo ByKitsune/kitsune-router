@@ -5,9 +5,9 @@ A combo is a named route containing models you select. It lets clients use one s
 ## Create a route
 
 1. Connect permitted upstreams and inspect currently enabled models.
-2. Open the dashboard's Combos section and create a distinct name, for example `my-route`.
-3. Add exact model IDs and select the strategy/order exposed by your installed version. Review capabilities and account eligibility for every possible member.
-4. Save, then request `my-route` as the model in an OpenAI-compatible client or a dashboard tool preset.
+2. Open **Combos & adapters** and create a distinct chat route, for example `my-route`.
+3. Add exact model IDs and choose the strategy and order. Review tool, media and privacy requirements for every possible destination.
+4. Save, then send this body to `POST /v1/chat/completions` with your gateway key or set `my-route` as your client's model.
 
 ```json
 {
@@ -17,7 +17,17 @@ A combo is a named route containing models you select. It lets clients use one s
 }
 ```
 
-This is a request example, not a database/import schema. Create the combo first. Avoid recursive/cyclic configurations; review nested routes and their conservative limits rather than assuming the largest member's context or tools apply to every member.
+Create the combo first. Avoid cycles when nesting routes: a member's context size or tool support does not carry over to the others. A combo can appear in `/v1/models` even if none of its members currently has an eligible account.
+
+## Follow a fallback
+
+Ordered fallback tries eligible members in sequence. A Fusion panel can start several paid model calls for one request. Set **Routing Strategy → Chat attempt limits** for the appropriate provider or combo; a tighter parent rule applies to nested members too. An attempt window doesn't cancel work already in progress.
+
+The response's `model` can still say `my-route`. On post-1.1.2 source, use the [request ID](/en/troubleshooting/) in **Usage → Request details** to inspect recorded attempts and the nested combo path.
+
+## Skip a token saver for a route
+
+On post-1.1.2 source, open **Token saver → Combo exclusions**, name a rule, select the chat combos and the savers to skip, then choose **Save rule**. For example, skip compression for a code-review combo while keeping it elsewhere. Rules follow combo IDs across renames and apply through nested routes. They never enable a saver that is off globally. Review which external services may receive content before enabling them.
 
 ## Choose deliberately
 

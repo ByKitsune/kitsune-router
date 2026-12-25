@@ -1,8 +1,6 @@
 # Localhost Deployment
 
-**Kitsune Router 1.1.1**. Check the release tag, the exact npm package and the versioned image before installation. [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
-
-The dashboard and API share port **20128**. The npm launcher requires Node.js 22.19.0 or later. Use Bun for the source checkout.
+The dashboard and API share port **20128**. After [installing the 1.1.2 launcher](/en/getting-started/installation/) with Bun 1.4.4 or newer, set a strong `INITIAL_PASSWORD` privately and bind explicitly to loopback:
 
 ```bash
 kitsune-router --host 127.0.0.1
@@ -16,13 +14,19 @@ kitsune-router --host 127.0.0.1
 ## Explicit state
 
 ```bash
-DATA_DIR=/absolute/private/path kitsune-router
+DATA_DIR=/absolute/private/path kitsune-router --host 127.0.0.1
 ```
 
-Explicit `DATA_DIR` is authoritative and not relocated. Stop gracefully through the launcher or `Ctrl+C`; do not use broad process-kill recipes or run concurrent writers. Back up the whole stopped directory: SQLite plus secrets, machine identity, auth and optional certificates. Do not restore by blindly copying over active state or relaxing permissions.
+Use this **instead of** the first command, replacing the path with your actual directory. An explicit `DATA_DIR` skips relocation, not schema upgrades. If the dashboard appears empty, check the path and service user before adding accounts. The launcher can stop another instance; it is not a replica supervisor.
+
+Stop gracefully through the launcher or `Ctrl+C`. Before upgrades, stop all writers and back up the whole private directory: SQLite and its sidecars, secrets, machine identity, auth keys and optional certificates. Keep matching external secrets with the backup.
 
 ## Migration
 
 Default startup can verify/copy stopped `~/.zenrouter` or `~/.9router` into `~/.kitsune-router`, preserving originals and refusing existing destination overwrite. Review [migration](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md) first. Existing crypto derivation inputs and trusted certificate roots stay unchanged.
 
-Set a strong `INITIAL_PASSWORD` before exposure. For source deployments use an absolute `DATA_DIR` and explicit `PORT`/base URL; consult [operations](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md) and `.env.example`, not old Node 20/`db.json` instructions. No ByKitsune account is required.
+## What stays local?
+
+Loopback limits inbound access. Prompts still go to the configured upstream, and optional external token savers may process content. Choose a [local model](/en/providers/free/) and review enabled services if data must stay on this machine. An editor feature running elsewhere cannot reach your `localhost`; use an [authenticated HTTPS deployment](/en/deployment/cloud/) rather than opening the dashboard port.
+
+For a source build use `HOSTNAME=127.0.0.1`, an absolute `DATA_DIR` and the external environment described in [installation](/en/getting-started/installation/). No ByKitsune account is required.

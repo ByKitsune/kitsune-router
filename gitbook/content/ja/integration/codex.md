@@ -4,7 +4,7 @@
 
 ## 設定
 
-`config.json` でなく `~/.codex/config.toml` にマージします。
+既存の `~/.codex/config.toml` をバックアップし、次の項目だけを反映します。`config.json` ではありません。`CODEX_HOME` を変更している場合は、Codex とゲートウェイの両方から同じ既存ディレクトリを参照できるようにしてください。
 
 ```toml
 model_provider = "kitsunerouter"
@@ -17,8 +17,14 @@ wire_api = "responses"
 env_key = "KITSUNE_ROUTER_API_KEY"
 ```
 
-先に `my-route` を作るか正確な有効 ID を指定します。非公開変数には発行済みキーを保持し、変数はキーを作成しません。プリセットは固定 Authorization を書く場合があるためファイルを秘密として扱い、他設定・ディレクトリ全体は置換しません。
+`KITSUNE_ROUTER_API_KEY` にはゲートウェイで発行したキーを非公開の環境で設定します。変数を定義するだけではキーは発行されません。プリセットでは同じゲートウェイの保存済み認証情報を再利用できるため、設定ファイルを共有しないでください。`auth.json` やほかのプロバイダー、エージェントの設定を削除する必要はありません。
 
-`/api/health` と認証付き `/v1/models` を確認し、`codex --model my-route`。リモートは自己管理 HTTPS `/v1` で、localhost はクラウドではありません。モデル表は権限・速度・請求を証明せず、非対応文書・制御は拒否される場合があります。[連携詳細](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md) · [速度](https://github.com/ByKitsune/kitsune-router/blob/master/docs/PROCESSING-SPEED.md) · [移行](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)。
+## モデルの選び方
 
-GPT-6.3 Astra を使うには、Codex アカウントで `cx/gpt-6.3-astra` を、OpenAI API キーで `openai/gpt-6.3-astra` を選択します。選んだルートを利用できるか、アカウントで確認してください。
+Codex の選択画面には同梱のモデル一覧が表示されることがあります。ゲートウェイの認証付き `/v1/models` で有効な ID を調べ、`model` または `codex --model` に直接指定してください。`codex --model my-route` を使う場合は、先に Responses に対応する[コンボ](/ja/features/combos/)を作成します。
+
+GPT-6.3 Astra なら、Codex 契約は `cx/gpt-6.3-astra`、OpenAI API キーは `openai/gpt-6.3-astra` を選びます。表示名が同じでも契約・上限・料金は別です。1.1.2 公開後の `master` で Codex 接続のモデルを絞っている場合は、指定した ID 自体が対象か確認してください。別の派生モデルまで自動で許可されるわけではありません。
+
+`/api/health` の成功は上流の権限や PDF 対応を保証しません。応答が途中で切れたら、同じツール操作や有料生成を再送する前に[実行状況を確認](/ja/troubleshooting/)します。リモートには自分で管理する認証付き HTTPS の `/v1` を使います。
+
+[連携詳細](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md) · [処理速度](https://github.com/ByKitsune/kitsune-router/blob/master/docs/PROCESSING-SPEED.md) · [移行](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)

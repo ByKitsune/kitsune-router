@@ -1,26 +1,29 @@
 # Bắt đầu nhanh
 
-**Kitsune Router 1.1.1**. Trước khi cài, hãy kiểm tra thẻ phát hành, phiên bản gói npm và thẻ ảnh container. [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
+Hướng dẫn này chạy [bản phát hành 1.1.2](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) trên máy cá nhân, không bao gồm các thay đổi sau đó trên `master`. Nếu đã có dữ liệu, hãy [dừng và sao lưu trước khi nâng cấp](/vi/getting-started/installation/).
 
-**Your models. Your routes.** Launcher npm cần Node.js 22.19.0 trở lên. Dùng Bun khi chạy từ mã nguồn.
+Cài **Bun 1.4.4 trở lên**. Lần đầu, đặt `INITIAL_PASSWORD` mạnh trong môi trường riêng trước khi chạy:
 
 ```bash
-npx @bykitsune/router@1.1.1 --host 127.0.0.1
+bun --version
+bunx @bykitsune/router@1.1.2 --host 127.0.0.1
 ```
 
 ## Thiết lập
 
-1. Đặt `INITIAL_PASSWORD` mạnh trong môi trường riêng, mở `http://localhost:20128/dashboard`.
-2. Kết nối upstream được phép qua OAuth/API key. Gateway không cấp gói thuê bao hay quota vô hạn.
-3. Tạo/sao chép khóa gateway và giữ trong biến client `KITSUNE_ROUTER_API_KEY`. Biến không tự tạo khóa.
-4. Chọn model thật sự có trong danh mục hoặc tạo combo ví dụ `my-route`.
+1. Mở `http://127.0.0.1:20128/dashboard` và đăng nhập. Mật khẩu và cookie của trình duyệt dùng để quản trị.
+2. Trong **Providers**, kết nối dịch vụ bạn được phép dùng. Chỉ nhập khóa nhà cung cấp tại kết nối đó hoặc dùng quy trình OAuth chính thức. Với Gemini CLI và Antigravity, hãy đọc [cảnh báo đình chỉ tài khoản và yêu cầu chấp thuận](/vi/providers/subscription/) trước khi chọn OAuth.
+3. Trong **Endpoint → API Keys**, sao chép một khóa gateway đang hoạt động hoặc tạo khóa riêng cho công cụ. Lưu khóa trong biến `KITSUNE_ROUTER_API_KEY` của ứng dụng khách. Tên biến không tự tạo khóa.
+4. Chạy các lệnh sau trong môi trường của ứng dụng khách để kiểm tra gateway và xem danh sách mô hình. Chưa cần gửi yêu cầu suy luận.
 
 ```bash
-curl http://localhost:20128/api/health
-curl http://localhost:20128/v1/models \
+curl http://127.0.0.1:20128/api/health
+curl http://127.0.0.1:20128/v1/models \
   -H "Authorization: Bearer $KITSUNE_ROUTER_API_KEY"
 ```
 
-Health chỉ kiểm tra gateway/lưu trữ, không xác nhận quyền upstream. Base OpenAI-compatible `http://localhost:20128/v1`. Khóa provider **`kitsunerouter`**, lệnh **`kitsune-router`**. Xem [Codex](/vi/integration/codex/) và [Claude Code](/vi/integration/claude-code/).
+`/api/health` chỉ kiểm tra gateway và bộ nhớ lưu trữ. Nếu `/v1/models` trả 401, kiểm tra khóa gateway trong đúng tiến trình khách. Nếu thiếu mô hình, kiểm tra kết nối và loại dịch vụ trong **Providers**. Danh sách không cam kết tài khoản có quyền gọi từng mô hình.
 
-Trước nâng cấp, dừng gateway/helper cũ, sao lưu cả thư mục riêng và đọc [di chuyển](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md). Không thay volume bằng bản trống hoặc đổi salt/chứng chỉ chỉ vì tên mới.
+Dùng đúng ID được trả về hoặc [tạo combo](/vi/features/combos/) trước khi dùng tên như `my-route`. Với [Codex](/vi/integration/codex/) và công cụ tương thích OpenAI, đặt URL cơ sở là `http://127.0.0.1:20128/v1`; [Claude Code](/vi/integration/claude-code/) tự thêm `/v1/messages`. Khi cần định danh nhà cung cấp tùy chỉnh, dùng `kitsunerouter`, không phải tên lệnh `kitsune-router`.
+
+**Lần thử mô hình thật có thể mất phí.** Chỉ gửi nội dung không nhạy cảm sau khi đã kiểm tra điều khoản và đồng ý với chi phí. Nếu kết nối bị ngắt, đối chiếu [lịch sử sử dụng](/vi/features/quota-tracking/) và tài khoản nhà cung cấp trước khi gửi lại.

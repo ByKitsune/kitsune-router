@@ -1,29 +1,35 @@
 # Bienvenido a Kitsune Router
 
-**Kitsune Router 1.1.1**. Consulta la etiqueta de la versión, el paquete npm exacto y la imagen etiquetada antes de instalar. [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
+**Your models. Your routes.** Kitsune Router conecta tus herramientas de IA con los modelos que elijas a través de una API local. Tú decides qué cuentas usar y en qué orden probar las alternativas. [ByKitsune](https://bykitsune.com) mantiene y patrocina el proyecto; no necesitas una cuenta de ByKitsune ni comprar sus servicios.
 
-**Your models. Your routes.** Gateway de IA local-first y neutral entre proveedores, mantenido y patrocinado por [ByKitsune](https://bykitsune.com). Elige tus modelos, cuentas y orden de fallback, sin cuenta ByKitsune ni compra obligatoria. Las solicitudes siguen llegando a los upstreams configurados; no es inferencia offline.
+Para empezar con la **versión publicada 1.1.2**, usa [Bun 1.4.4 o posterior](/es/getting-started/installation/). El panel está en `http://127.0.0.1:20128/dashboard` y la base para clientes compatibles con OpenAI es `http://127.0.0.1:20128/v1`.
+
+- [Inicio rápido](/es/getting-started/quick-start/): conecta un proveedor, obtén una clave del gateway y consulta los modelos.
+- [Codex CLI](/es/integration/codex/), [Claude Code](/es/integration/claude-code/) y [otros clientes](/es/integration/other-tools/): elige la URL y el protocolo adecuados.
+- [Combos](/es/features/combos/) y [enrutamiento](/es/features/smart-routing/): configura alternativas para un modelo o reparte solicitudes entre cuentas.
 
 ## Proveedor oficial ByKitsune
 
-ByKitsune aparece destacado como proveedor oficial principal. En **Providers**, selecciona **Connect ByKitsune**, añade una clave del [panel de claves de ByKitsune](https://bykitsune.com/dashboard?tab=keys) y selecciona **Fetch Models**. La base de la API es `https://api.bykitsune.com/v1`, con autenticación Bearer; usa las rutas `bykitsune/<model-id>` del catálogo obtenido. Tú sigues eligiendo las cuentas y el orden de las rutas.
-
-Esta integración corresponde al código fuente actual.
+En el código fuente actual, **Providers → Connect ByKitsune** permite añadir una clave del [panel de ByKitsune](https://bykitsune.com/dashboard?tab=keys). Pulsa **Fetch Models** para ver las rutas `bykitsune/<model-id>` disponibles con esa clave. La integración usa `https://api.bykitsune.com/v1` con autenticación Bearer. Que el panel destaque al proveedor oficial no le da prioridad en tus rutas.
 
 ## Estado de publicación
 
-[Cambios en 1.1.1](/es/changelog/)
+[GitHub Release v1.1.2](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) · [Paquete 1.1.2 del registro npm](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2) · [Registro de cambios](/es/changelog/)
+
+La rama `master` de JavaScript y Bun incluye cambios posteriores a la etiqueta aunque aún indica `1.1.2`. Identifica esas compilaciones por su commit. Los cambios de la rama no actualizan una instalación ni suponen otra publicación o despliegue. La imagen de contenedor se publica por separado: [comprueba su etiqueta y su digest](/es/deployment/cloud/).
 
 | Superficie | Destino |
 | --- | --- |
 | Repositorio | [ByKitsune/kitsune-router](https://github.com/ByKitsune/kitsune-router) |
 | npm | `@bykitsune/router` |
 | Comando | `kitsune-router` |
-| Clave de proveedor | `kitsunerouter` |
+| Identificador de proveedor en el cliente | `kitsunerouter` |
 | Imagen canónica | `ghcr.io/bykitsune/kitsune-router` |
 
 ## Capacidades y límites
 
-Traducción de protocolos con límites por ruta, combos y cuentas configurables, uso local en SQLite y compresión opcional. No garantiza cuotas ilimitadas, ahorro fijo ni disponibilidad continua. Estimaciones no son facturas; desconocido no es gratis. Se eliminó la sincronización antigua; el acceso remoto requiere tu propio servicio con autenticación y HTTPS.
+La configuración y el uso se guardan en SQLite en tu equipo. Las solicitudes sí llegan al proveedor elegido y, si activas un servicio de compresión, este puede recibir el contenido. No hay sincronización automática con la nube. Para el [acceso remoto](/es/deployment/cloud/) necesitas tu propio servicio HTTPS con autenticación.
 
-[Inicio rápido](/es/getting-started/quick-start/) · [Instalación](/es/getting-started/installation/) · [Integraciones](/es/integration/other-tools/) · [Migración](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md). Se mantienen licencia MIT, avisos y créditos ZenRouter/9Router: [LICENSE](https://github.com/ByKitsune/kitsune-router/blob/master/LICENSE).
+Las herramientas y los formatos admitidos dependen de cada ruta. La compresión no garantiza un ahorro fijo ni el enrutamiento garantiza cuota o disponibilidad. En [Cuota y uso](/es/features/quota-tracking/) puedes distinguir estimaciones, cargos y costes desconocidos.
+
+¿Ya usabas ZenRouter o 9Router? Lee la [guía de migración](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md) antes de iniciar el servicio. Se conservan la [licencia MIT, los avisos y los créditos](https://github.com/ByKitsune/kitsune-router/blob/master/LICENSE).

@@ -19,6 +19,8 @@ for actual channel availability and final-artifact verification.
   at 30 seconds per delay. Do not repeat publish/tag writes; retain original bytes
   on exhaustion and keep auth/network/malformed failures terminal.
 
+> **Later runtime changes:** [1.1.0](RELEASE_NOTES_v1.1.0.md) moved the production gateway to Bun. [1.1.2](../docs/INSTALLATION.md#launcher-112) requires Bun for the launcher too. The npm lifecycle and native SQLite installation evidence below belongs to 1.0.8.
+
 ## Recorded validation and release gates
 
 The retention/script-policy cluster passes **34 focused tests under npm 11.17**,

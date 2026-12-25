@@ -1,5 +1,7 @@
 # Responses tool selection and replay, December 22, 2026
 
+> See the [later translation matrix](2026-12-25-upstream-reliability.md#translation-and-tools) for typed errors, parallel reply ordering and stricter malformed-input handling. Unsupported schemas are not silently loosened.
+
 ## Upstream comparison
 
 - [9Router #4601](https://github.com/decolua/9router/pull/4601) and [4f40dfc](https://github.com/decolua/9router/commit/4f40dfc48bc35c92497ee3fa8c438026f719af9d) informed the namespace round trips. [#4810](https://github.com/decolua/9router/pull/4810) supplied the mixed Antigravity case with a parameter literally named `encrypted`.

@@ -2,54 +2,66 @@
 
 **Your models. Your routes.** Maintained and sponsored by [ByKitsune](https://bykitsune.com).
 
-The 1.1.1 image runs Bun and native SQLite on linux/amd64. [1.1.1 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1)
+The [1.1.2 GitHub release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) and [npm registry package](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2) are published. Neither verifies a container. The [Bun launcher](cli/README.md) is a separate package; the container runs the standalone gateway directly. For changes on `master` after the tag, [build this checkout](#build-from-this-checkout) and record the commit.
 
-## Run 1.1.1
+**Upgrading?** Stop the existing gateway and helpers through their service manager, then [back up the entire installation](#keep-all-persistent-state) before starting a replacement. Record the image digest, volume or bind mount, absolute `DATA_DIR` and private environment. The fresh examples below must not replace an existing installation's storage.
 
-Set `INITIAL_PASSWORD` in the invoking environment. Keep the same volume and effective data directory when upgrading.
+<a id="run-111"></a>
+
+## Run a verified image
+
+Check the requested tag with your registry access **before** changing the running service:
 
 ```bash
+docker buildx imagetools inspect ghcr.io/bykitsune/kitsune-router:1.1.2
+```
+
+Verify the intended image and `linux/amd64` platform. If the tag or digest cannot be verified, do not substitute `latest`; use a reviewed local build or the [published launcher](docs/INSTALLATION.md). For a fresh install, export `gateway_digest` with the verified `sha256:…` digest and `INITIAL_PASSWORD` with a strong, unique dashboard password in your private shell environment. Use an unused container name, volume and port.
+
+```bash
+: "${INITIAL_PASSWORD:?Export a strong dashboard password}"
 docker run -d --name kitsune-router \
   --platform linux/amd64 \
   -p 127.0.0.1:20128:20128 \
   -v kitsune-router-data:/app/data \
-  -e DATA_DIR=/app/data \
-  -e INITIAL_PASSWORD \
-  --stop-timeout 20 \
-  --restart unless-stopped \
-  ghcr.io/bykitsune/kitsune-router:1.1.1
+  -e DATA_DIR=/app/data -e INITIAL_PASSWORD \
+  --stop-timeout 20 --restart unless-stopped \
+  "ghcr.io/bykitsune/kitsune-router@${gateway_digest:?Export the verified digest}"
 ```
 
-Using the registry access confirmed for your account, inspect the versioned image:
+The gateway listens on `0.0.0.0:20128` **inside** the container. The example publishes only on host loopback. For remote access, require authenticated HTTPS, enforce gateway keys with `REQUIRE_API_KEY=true` and review the proxy and firewall policy. Restrict Docker administration access: container environment values can be inspected.
 
-```bash
-docker buildx imagetools inspect ghcr.io/bykitsune/kitsune-router:1.1.1
-```
+<a id="compose-111"></a>
 
-Use the digest returned by the inspection command to pin the 1.1.1 image.
+### Compose with a pinned image
 
-Open the dashboard at `http://localhost:20128/dashboard`. Point clients at
-`http://localhost:20128/v1`. The example publishes to loopback. To provide
-remote access, configure an authenticated HTTPS endpoint.
-
-### Compose 1.1.1
+The repository's [docker-compose.yml](docker-compose.yml) references `:latest`; it does not build the checkout. With the same exported values, save this override as `compose.pin.yaml` next to it. Use Compose with support for optional `env_file` entries.
 
 ```yaml
 services:
   kitsune-router:
-    image: ghcr.io/bykitsune/kitsune-router:1.1.1
+    image: "ghcr.io/bykitsune/kitsune-router@${gateway_digest:?Export the verified digest}"
     platform: linux/amd64
-    restart: unless-stopped
-    stop_grace_period: 20s
-    ports:
-      - "127.0.0.1:20128:20128"
-    volumes:
-      - ./data:/app/data
     environment:
-      DATA_DIR: /app/data
-      PORT: "20128"
-      INITIAL_PASSWORD: ${INITIAL_PASSWORD:?Set a strong dashboard password}
+      INITIAL_PASSWORD: "${INITIAL_PASSWORD:?Set a strong dashboard password}"
 ```
+
+Before startup, check the volume mapping. The base file mounts the named volume `kitsune-router-data` at `/app/data`. Set `KITSUNE_ROUTER_DATA_VOLUME` to the **existing volume name** when reusing one. If you used the earlier `./data:/app/data` example, keep that bind mount instead. Switching to a named volume does not copy your files.
+
+Compose explicitly sets `DATA_DIR=/app/data`, `PORT=20128` and `HOSTNAME=0.0.0.0` even if the optional project `.env` says otherwise. Keep that file private. Reuse the same override on subsequent Compose commands.
+
+```bash
+docker compose -f docker-compose.yml -f compose.pin.yaml up -d
+```
+
+### Connect clients and check access
+
+Open `http://127.0.0.1:20128/dashboard`, connect a provider you may use, and issue a **gateway** API key. Keep upstream keys and refresh tokens on the server. Configure clients on the host, not in the container's home directory.
+
+- [Codex CLI](docs/INTEGRATIONS.md#codex-cli) uses `kitsunerouter`, `http://127.0.0.1:20128/v1` and the Responses protocol. OpenAI-compatible Chat clients normally use the same base with Chat Completions.
+- [Claude Code](docs/INTEGRATIONS.md#claude-code) takes `http://127.0.0.1:20128` and appends `/v1/messages`. Translation does not grant model access or make every tool available on every route. Use an enabled model ID from `/v1/models` or a configured combo.
+
+**Third-party Antigravity or Gemini CLI OAuth can lead to suspension or a permanent ban.** Both profiles default to off. Review [Google OAuth risk](docs/audit/2026-12-22-js-router.md#google-oauth-risk) before deciding. An operator's explicit `KITSUNE_GOOGLE_OAUTH_RISK_ACCEPTED` launch setting names `antigravity`, `gemini-cli` or both, comma-separated. It applies to **all existing and new accounts** of those profiles. A mounted `DATA_DIR/.env` cannot grant consent. To change the choice, update the container environment and recreate the service with the same state. Consent does not supply Google permissions, a project or an eligible tier. An official client or a separate Gemini API key is a different access path.
 
 ## Keep all persistent state
 
@@ -65,11 +77,15 @@ The image defaults to `DATA_DIR=/app/data`. Mount the **effective `DATA_DIR`**, 
 └── mitm/                 # optional certificate/private-key state
 ```
 
-Stop the service and its helpers before taking a private full-directory backup. A database-only export is not a credential/certificate backup. Never copy a live SQLite file with ordinary file copying. Do not expose state through a web directory or commit it.
+Stop all writers and helpers before taking a private full-directory backup. Keep any SQLite sidecars with the database and save external environment files and overrides separately. A database-only export is not a credential/certificate backup. Never copy a live SQLite file with ordinary file copying. Do not expose state through a web directory or commit it.
+
+Version 1.1.2 upgrades older databases to [schema 8](docs/MIGRATION.md#schema-8-client-keys-in-usage-records); this checkout retains it. Allow disk space for the verified pre-upgrade snapshot, WAL and replacement index. Usage records retain masked labels and stable key identities. Configuration, old backups and SQLite pages can still contain credentials. The conversion does not reprice history.
+
+The [source entrypoint](Dockerfile) creates the state directory, recursively changes its ownership to `bun:bun`, then runs the gateway as `bun`. Mount only a dedicated directory. A read-only mount, forced user or filesystem that denies ownership changes can prevent startup. Review the mount and service permissions rather than widening access or pointing at an empty directory.
 
 When moving from ZenRouter/9Router, **keep the existing volume and explicit `DATA_DIR`**. Host-side automatic discovery cannot see a legacy directory that is not mounted. Renaming a Compose volume creates new state; it does not migrate it. Existing crypto salts and trusted certificate roots must remain usable. See [MIGRATION.md](docs/MIGRATION.md).
 
-If restricted Linux process visibility prevents ownership verification, do not bypass the denial. Stop/back up the source, retain the old state in place via explicit `DATA_DIR` and its matching mount, or obtain privileged review. The test harness change does not grant general non-root relocation permission.
+If restricted Linux process visibility prevents ownership verification during relocation, stop and back up the source. Keep the old state in place via explicit `DATA_DIR` and its matching mount, or obtain an operator review of inspection permissions. Do not remove ownership markers to force a move.
 
 ### Runtime secrets across CLI and container upgrades
 
@@ -83,39 +99,72 @@ When overriding the source image's command, retain the preload with `bun --no-en
 
 ## Operations
 
+Check the local gateway and inspect logs privately:
+
 ```bash
+curl -fsS http://127.0.0.1:20128/api/health
 docker logs --tail 100 kitsune-router
-docker stop --timeout 20 kitsune-router
-docker start kitsune-router
 ```
 
-Redact credentials and private payloads before sharing logs. To upgrade, stop and back up first, pull the verified new version, and recreate the service with **the same mount and secrets**. Do not delete volumes. Rollback requires stopping the new writer and using the original state; new activity is not automatically merged back.
+Health checks the gateway and storage, not provider access. Verify login, keys, model discovery and **Usage → Usage by API Key** after an upgrade. If authorized, make a small request on the intended route; it can incur charges. For Codex, Claude Code and other providers, a missing model permission is not proof of an account ban. Honor account restrictions and [check the reason](docs/OPERATIONS.md#provider-access-decisions) before reconnecting. If a stream or tool call broke off, check the request ID, provider activity and recorded usage before considering a retry. A total token count alone cannot establish the input/output split or exact cost.
+
+Redact credentials and private payloads before sharing logs. `docker stop --timeout 20 kitsune-router` stops the example at its default deadline; `docker start kitsune-router` starts **that same container**, not a new image or environment. To upgrade, stop and back up first, then recreate with the verified new image and **the same mount and secrets**. Never delete the volume. For [rollback](docs/MIGRATION.md#rollback), stop the new writer, preserve newer activity separately and use a compatible copy of the original state. Later writes do not merge back.
 
 The gateway has up to 15 seconds to drain active HTTP requests and pending accounting before closing SQLite. The supplied Compose configuration gives Docker 20 seconds. If you raise `KITSUNE_ROUTER_SHUTDOWN_DEADLINE_MS`, set `KITSUNE_ROUTER_STOP_GRACE_PERIOD` in Compose or `--stop-timeout` for Docker to the application deadline rounded up to seconds plus at least five seconds. Docker returns as soon as the process exits.
 
 Project-specific variables use `KITSUNE_ROUTER_*`; `DATA_DIR`, `JWT_SECRET`, `API_KEY_SECRET`, `MACHINE_ID_SALT` and other unprefixed settings retain their meanings. Keep existing values. Consult [.env.example](.env.example) for supported settings rather than reusing a historical environment matrix.
 
+### Connection and queue limits in this checkout
+
+These are settings for the **current source build**, not a compatibility promise for a tagged image. Supply server variables through the service environment, a private Compose `.env` or Docker's `--env-file`; recreate the container to apply changes. Set ingress proxy limits separately. [Transport budgets](docs/OPERATIONS.md#transport-budgets)
+
+| Where pressure occurs | Controls and defaults |
+| --- | --- |
+| Between client requests | `KITSUNE_ROUTER_HTTP_KEEP_ALIVE_MS` defaults to 65,000 ms idle. The server sets its incoming header timeout to at least 66,000 ms and at least one second above keep-alive. |
+| HTTP uploads | `KITSUNE_ROUTER_HTTP_MAX_BODY_BYTES` defaults to 128 MiB; encoded inference requests still cap at 32 MiB. `KITSUNE_ROUTER_HTTP_BODY_DEADLINE_MS` defaults to 30,000 ms. |
+| Legacy `Upgrade: h2c` | The listener handles the request as HTTP/1.1, not a native HTTP/2 session. `KITSUNE_ROUTER_H2C_MAX_BODY_BYTES` defaults to 16 MiB, subject to the HTTP caps and a shared 64 MiB reservation per listener. `KITSUNE_ROUTER_H2C_READ_DEADLINE_MS` defaults to 30,000 ms. |
+| New upstream connections | `KITSUNE_ROUTER_MAX_CONNECTING_PER_ORIGIN` limits simultaneous dials, at most `UPSTREAM_CONNECTIONS_PER_ORIGIN` (50 by default). `UPSTREAM_MAX_QUEUED_PER_ORIGIN` and `UPSTREAM_MAX_QUEUED_TOTAL` default to 256 and 2,048 per process. |
+| Waiting for upstream response headers | `FETCH_CONNECT_TIMEOUT_MS` defaults to 60,000 ms, separate from `UPSTREAM_CONNECT_TIMEOUT_MS` for socket setup. `KITSUNE_ROUTER_STREAM_HEADERS_TIMEOUT_MS` follows the **upstream** streaming format, even for a JSON client. `KITSUNE_ROUTER_MINIMAX_CODE_HEADERS_TIMEOUT_MS` targets both MiniMax Code regions. An explicit provider timeout takes precedence. |
+| Recording usage | `USAGE_ADMISSION_MAX_EVENTS` and `USAGE_ADMISSION_MAX_BYTES` bound active plus waiting submissions per process (4,096 events and 16 MiB by default), not historical retention. |
+
+Idle, connection and response-header limits are **not** wall-clock limits on an answer already streaming. `STREAM_FIRST_CHUNK_TIMEOUT_MS` and `STREAM_STALL_TIMEOUT_MS` govern the first body chunk and gaps between chunks. A timeout does not prove a POST was never accepted.
+
+For diagnosis, `KITSUNE_ROUTER_REQUEST_TIMING=1` enables aggregate phase timings. Leave `KITSUNE_ROUTER_ROUTE_HEADERS` off unless all clients may see the selected route names. `KITSUNE_ROUTER_LOG_OMIT_SENSITIVE_HEADERS=1` omits sensitive and internal header names from new request-log files; it does not change HTTP traffic or clean up old logs.
+
 ## Optional Headroom sidecar
 
-The Compose gateway starts on its own with `docker compose up -d`. To add Headroom, run `docker compose --profile headroom up -d` and enable it in the dashboard's Token Saver controls. The profile uses the verified `ghcr.io/headroomlabs-ai/headroom:0.46.0` image by digest. The sidecar shares the gateway's network namespace and listens on the internal loopback at `http://127.0.0.1:8787`. Set `HEADROOM_URL` to use a separately managed instance. Compression savings depend on the workload.
+The gateway runs without Headroom. To add it to the pinned Compose setup:
+
+```bash
+docker compose -f docker-compose.yml -f compose.pin.yaml --profile headroom up -d
+```
+
+The profile pins `ghcr.io/headroomlabs-ai/headroom:0.46.0` by digest and shares the gateway's network namespace at `http://127.0.0.1:8787`. Set `HEADROOM_URL` for a separately managed instance. Review which prompt data that service may receive before enabling Headroom in **Token Saver**. Compression savings depend on the workload.
 
 ## Build from this checkout
 
-The source image runs Bun 1.4.5 and uses its built-in `bun:sqlite` driver by default. Run from the repository root with a disposable state volume for evaluation.
+The [Dockerfile](Dockerfile) pins Bun 1.4.5, installs from the frozen lockfile and builds the standalone server with isolated build state. The only SQLite driver is `bun:sqlite`. Keep operator state and secrets out of the build context. From the repository root, use an unused host port and a separate evaluation volume; export a fresh `INITIAL_PASSWORD` privately first.
 
 ```bash
+: "${INITIAL_PASSWORD:?Export a strong evaluation password}"
 docker build -t kitsune-router:local .
-docker run --rm -p 127.0.0.1:20128:20128 \
+docker run --rm -p 127.0.0.1:20130:20128 \
   -v kitsune-router-evaluation:/app/data \
-  -e DATA_DIR=/app/data -e INITIAL_PASSWORD \
+  -e DATA_DIR=/app/data -e INITIAL_PASSWORD --stop-timeout 20 \
   kitsune-router:local
 ```
 
-`./start.sh` builds before stopping the current container and reuses `KITSUNE_ROUTER_DATA_VOLUME` (default `kitsune-router-data`). It reads the selected env file (`KITSUNE_ROUTER_ENV_FILE`, otherwise the checkout's `.env`) without executing it. An exported `DATA_DIR` takes precedence over that file; if neither supplies one, the target is `/app/data`. The script passes the resolved path explicitly to Docker and mounts the same volume at **that exact path**, so a source-style `.env` with `DATA_DIR=/var/lib/kitsune-router` remains persistent. This setting is a path **inside the container**, not a host bind-mount path. Relative, non-normalized and unusable mount targets are rejected before the running container is stopped. Docker env-file values are literal: do not quote or interpolate `DATA_DIR` there.
+Open `http://127.0.0.1:20130/dashboard` for this example. `--rm` removes the container, **not** the named evaluation volume.
+
+### Updating a locally built container
+
+[`./start.sh`](start.sh) is a **replacement** command, not an isolated test. It builds `KITSUNE_ROUTER_IMAGE` (default `ghcr.io/bykitsune/kitsune-router:local`) locally before stopping the container named by `KITSUNE_ROUTER_CONTAINER` (default `kitsune-router`). Verify that you own that container and its named volume, stop writers and back up first. Do not use it to take over a Compose deployment, a bind-mounted installation or another service with the same name.
+
+Export host controls in the invoking shell. The script passes `KITSUNE_ROUTER_ENV_FILE` (default: the checkout's `.env`, if present) to Docker. Put server settings such as `INITIAL_PASSWORD` in this private file, not just the shell. Docker reads literal `KEY=value` lines; do not quote or interpolate `DATA_DIR`. An exported `DATA_DIR` wins over the file, then the default is `/app/data`. The script mounts `KITSUNE_ROUTER_DATA_VOLUME` (default `kitsune-router-data`) at that exact absolute **container** path. It rejects relative, non-normalized or unusable targets before stopping a running container.
 
 Compose and `./start.sh` publish the gateway on `127.0.0.1:20128` by default. Set `KITSUNE_ROUTER_BIND_ADDRESS` and `KITSUNE_ROUTER_PORT` for a different host interface or port. The container keeps internal port 20128.
 
-The update script waits for the previous container using its own configured application shutdown deadline and preserves any longer Docker stop timeout. The replacement takes its deadline from the invoking environment or selected environment file and gets a matching Docker stop timeout. The script retains the stopped previous container until the replacement passes a local `/api/health` check. On failure it removes the replacement and restores the previous container's name. It restarts a previously running container only when the SQLite schema and migration stamps match the readback taken before startup. If that generation changed or cannot be verified, both the stopped container and current persistent state are available for recovery from your verified full-state backup.
+The script honors the old container's application drain deadline and any longer Docker stop timeout. It sets the replacement's stop timeout from the new deadline (exported value first, then the selected file). It retains the previous container until the candidate passes a local `/api/health` check. After a failed start it tries to remove only the candidate and restore the old name. A previously stopped container stays stopped. If the candidate might have written state, the script restarts a previously running container only if it can verify the same SQLite schema and version stamps. This check cannot undo data changes or replace a backup.
 
 If recovery leaves a stopped container with a `-previous-` suffix, inspect its mount and the replacement's health before removing the stopped container by name. Use `docker container rm <previous-container>` to keep the persistent volume. If the update detected a changed SQLite generation, preserve a separate copy of the current stopped volume and restore a verified backup compatible with the old image before starting it.
 
@@ -125,5 +174,6 @@ When switching from a historical container, set `KITSUNE_ROUTER_CONTAINER` and `
 
 | Versions | Record |
 | --- | --- |
+| 1.1.1 | [Release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) and [original Docker instructions](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md#run-111), including the earlier Compose bind mount. |
 | 1.0.6–1.0.8 | Published image digests, installer behavior, runtime checks and registry access observations. [Publication record](docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) |
 | 1.0.0–1.0.2 | Immutable tags, local and published image identities, migration tests and the original npm and GHCR results. [1.0.2 changelog](docs/CHANGELOG_v1.0.2.md) |

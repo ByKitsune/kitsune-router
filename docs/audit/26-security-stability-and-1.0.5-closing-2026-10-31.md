@@ -1,5 +1,7 @@
 # October 31 security/stability closing and source 1.0.5
 
+> For deployments after 1.0.5, see the [1.0.6–1.0.8 publication record](33-1.0.6-publication-and-registry-verification-2026-11-05.md) and [current upgrade procedure](../MIGRATION.md).
+
 Review date: **2026-10-31, Asia/Jakarta**. Source base:
 `52e74934351c5f07efd071c7f76628af971e159a`.
 This is the closing source revision, directly from 1.0.2 to **1.0.5** across all

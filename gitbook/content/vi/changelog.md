@@ -1,8 +1,25 @@
 # Nhật ký thay đổi
 
-## Kitsune Router 1.1.2 — Mã nguồn chuẩn bị phát hành
+## Chưa phát hành — JavaScript trên `master` sau 1.1.2
 
-Mục này mô tả mã nguồn đang được chuẩn bị để phát hành. Để sao lưu cơ sở dữ liệu từ bảng điều khiển, cần nhập mật khẩu hiện tại và một khóa API gateway đang hoạt động. Các tùy chọn bổ sung của Headroom dùng môi trường Python riêng, còn các liên kết trên bảng điều khiển Headroom đi qua proxy của Kitsune. Các bản sửa tương thích giữ đúng danh mục mô hình theo tài khoản Kiro, kết quả công cụ Codex và số token Antigravity báo cáo. [Nhật ký kỹ thuật](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.1.2.md)
+Ngày 25 tháng 12 năm 2026, mã nguồn đã tiếp nhận có chọn lọc các sửa đổi từ việc đối chiếu 9Router và CLIProxyAPI. Đây không phải bản phát hành mới, bản cập nhật của gói 1.1.2 hay thông báo triển khai. Các thay đổi này giữ nguyên schema 8 và không tự định giá lại lịch sử.
+
+- Có thể [tạm dừng một kết nối](/vi/features/smart-routing/) đến giờ địa phương đã chọn. Gateway kiểm tra lại điều kiện sử dụng trước khi thử tiếp, dừng khi có xác nhận tài khoản bị đình chỉ hoặc yêu cầu bị chặn theo chính sách, và không tự gửi lại tác vụ đã được nhận hoặc chưa rõ kết quả.
+- Giữ riêng ID, đối số và kết quả của các lệnh gọi công cụ đan xen, cùng chữ ký và nội dung đa phương tiện trên các tuyến hỗ trợ. Thêm thao tác đếm token và tạo embedding cho kết nối Gemini dùng khóa API đủ điều kiện. Một số tuyến sửa ảnh nhận cả JSON và multipart.
+- [Combo](/vi/features/combos/) có thể loại trừ từng công cụ tiết kiệm token, kể cả khi lồng nhau. [Chi tiết yêu cầu](/vi/troubleshooting/) cho phép đối chiếu mã yêu cầu với các lần thử và đường đi qua combo. Số token thành phần hoặc đơn giá bị thiếu không được coi là 0.
+- Kiểm tra thông tin xác thực tách biệt với thử mô hình có thể mất phí. Trong Translator, xem trước chạy trên gateway; **Send** dùng kết nối thật. Trình khởi chạy từ mã nguồn có thể chạy ở chế độ tiền cảnh dưới sự quản lý của dịch vụ.
+
+## Kitsune Router 1.1.2 — ngày 23 tháng 12 năm 2026
+
+[GitHub Release v1.1.2](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) · [@bykitsune/router@1.1.2](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2) · [Ghi chú phát hành](https://github.com/ByKitsune/kitsune-router/blob/master/releases/RELEASE_NOTES_v1.1.2.md)
+
+Trình khởi chạy và máy chủ yêu cầu Bun 1.4.4 trở lên và dùng `bun:sqlite`. Trước khi [nâng cấp](/vi/getting-started/installation/), dừng mọi tiến trình ghi và sao lưu toàn bộ thư mục dữ liệu riêng. Schema 8 dùng ID và nhãn đã che cho khóa trong lịch sử sử dụng; tệp cấu hình và bản sao lưu cũ vẫn có thể chứa khóa đầy đủ. Việc xuất bản ảnh container được kiểm tra riêng.
+
+Bản này cho phép đặt số lần thử theo mô hình, hạn mức cho tài khoản Codex và Claude Code, xem mức sử dụng theo từng khóa và xem trước thay đổi ước tính chi phí. Hãy đọc [cảnh báo OAuth của Google](/vi/providers/subscription/) trước khi chọn Gemini CLI hoặc Antigravity.
+
+### Kitsune Router 1.1.2 — Mã nguồn chuẩn bị phát hành
+
+Các ghi chép trong giai đoạn chuẩn bị được giữ lại dưới đây. Để sao lưu cơ sở dữ liệu từ bảng điều khiển, cần nhập mật khẩu hiện tại và một khóa API gateway đang hoạt động. Các tùy chọn bổ sung của Headroom dùng môi trường Python riêng, còn các liên kết trên bảng điều khiển Headroom đi qua proxy của Kitsune. Các bản sửa tương thích giữ đúng danh mục mô hình theo tài khoản Kiro, kết quả công cụ Codex và số token Antigravity báo cáo. [Nhật ký kỹ thuật](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.1.2.md)
 
 Bảng công cụ CLI hiển thị phiên bản đã xác minh từ nhà phát hành. Danh mục bổ sung các tuyến chat, lịch ngừng cung cấp và cập nhật giá đầu vào, đầu ra và bộ nhớ đệm. [Phiên bản ứng dụng](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-12-client-releases.md) · [Danh mục và giá](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-12-modelsdev-refresh.md)
 

@@ -6,6 +6,8 @@ translation/SSE, CLI packaging and stable dependency work into the repaired
 production publication path. The reviewed dependency graph still includes
 Undici **8.12.4** and supports Node **>=22.19.0**.
 
+> **Upgrading an affected CLI:** a successful 1.0.7 registry install did not establish that the launcher could start. [1.0.8 corrected dependency retention](RELEASE_NOTES_v1.0.8.md#actual-publication-and-public-package-verification). Today's [Bun launcher](../docs/INSTALLATION.md#launcher-112) uses built-in SQLite; do not apply these old npm approval steps to it.
+
 ## Corrected release environment
 
 Both npm/GitHub Release and GHCR workflows install the locked Chromium after

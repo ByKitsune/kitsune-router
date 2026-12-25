@@ -1,5 +1,7 @@
 # Provider request safety and catalog refresh — 2026-11-04
 
+> The [current web-routing contract](../WEB-SEARCH.md) and [remote image limits](../OPERATIONS.md#image-references) specify when a route must refuse an unsafe network path.
+
 Review date uses Asia/Jakarta. Source base:
 `aad493863fc12385edbdefe555642179a5ce3d55`.
 This review replaces fabricated request material with original provider data,

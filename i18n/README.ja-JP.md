@@ -6,50 +6,40 @@
 
 [English](../README.md) · [リポジトリ](https://github.com/ByKitsune/kitsune-router) · [変更履歴](../CHANGELOG.md) · [移行](../docs/MIGRATION.md)
 
-## 公式 ByKitsune プロバイダー
-
-ByKitsune は主要な公式プロバイダーとして一覧の先頭に表示されます。**Providers** で **Connect ByKitsune** を選び、[ByKitsune のキー管理画面](https://bykitsune.com/dashboard?tab=keys)から取得したキーを追加して、**Fetch Models** を選択します。API ベース URL は `https://api.bykitsune.com/v1`、認証は Bearer です。取得した `bykitsune/<model-id>` ルートを使用してください。アカウントとルーティング順序は引き続き利用者が選択します。
-
-この連携は現在のソースコード向けです。
-
 ## リリース状況とインストール
 
-**Kitsune Router 1.1.1**. インストール前にリリースタグ、npm のパッケージバージョン、コンテナイメージのタグを確認してください。 [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [ghcr.io/bykitsune/kitsune-router:1.1.1](../DOCKER.md#run-111)
+**Kitsune Router 1.1.2** は [GitHub](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) と [npm レジストリ](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2) で公開済みです。インストール・実行には **Bun 1.4.4 以上**が必要です。`bun --version` で確認してください。Node.js と npm を使う手順はサポートしていません。
 
-### 2026年11月の配布履歴
+JavaScript 版の `master` にはタグ作成後の修正も入っています。バージョン表示は同じ 1.1.2 ですが、新たなリリースやデプロイではありません。修正を試す場合はソースから起動し、使用したコミットを記録してください。
 
-**1.0.8 は npm・GitHub Release・正規 GHCR に公開済みです。** SQLite/tray の依存保持を修正しています。公開物の識別子、検証結果と取得方法は [公開確認記録](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)を参照してください。GHCR の匿名 pull-grant では HTTP 401 を観測しており、認証付き取得とは別に扱います。この応答だけでは visibility が private とも、公開ワークフローの書込権限が不足したとも判断しません。
-
-**公開 npm 版の確認:** Node 24.19.0／npm 11.17.0 で、レジストリー上の正確な `@bykitsune/router@1.0.8` に対する一度限りのスクリプト承認を使った通常のグローバルインストールを確認しました。その後のオフライン CLI 起動 2 回、help/version、キー・セッション・mode 0600 の秘密情報の保持、後片付けが成功し、警告・エラーや起動時 npm 実行は観測されませんでした。確認した環境の結果と限界は上の記録を参照してください。
-
-**1.0.7 の履歴：** `b7f77d07` から npm・GHCR・GitHub Release が公開されましたが、SQLite と tray の連続した `--no-save` インストールが互いの依存関係を削除します。観測したオフライン起動は runtime 修復中に 30 秒以内に health に達しませんでした。確定的な DB 障害が証明されたわけではありません。タグと公開物は変更せず、詳細は上の記録に保持します。
-
-**1.0.2 の配布履歴（当時の読戻し結果）：**
-
-**1.0.2 コンテナは private で配布済み、匿名 pull は未確認、npm はブロック中です。** 不変ソース `65c8b97d`：9,041 成功、100 skip、失敗ゼロ。Recovery `40485038668` が GHCR `1.0.2`/`latest` を配布し、認証付き digest/provenance/SPDX 読戻しと配布イメージ独立 smoke に成功しました。最新確認では **private** のまま：所有者は Public 変更を選びましたが完了未確認、匿名 grant HTTP 401。npm は E403/公開読戻し HTTP 404、token 交換も未確認です。npm コマンドは npm 配布確認後のみ使用し、当面はソースか許可済み private コンテナアクセスを利用してください。GitHub Release・production 配備なし。[1.0.2 証拠](../releases/RELEASE_NOTES_v1.0.2.md) · [Docker](../DOCKER.md)。
-
-旧タグは移動しません。`v1.0.1` は `74583402` で SSH/CI に成功しましたが、GHCR ゲートは login/push 前に失敗し、正規イメージは未公開です。npm publish も失敗し原因は未確定、2026-10-27 の公開読戻しは HTTP 404、GitHub Release も未作成です。`v1.0.0` は `390a6567` に固定され、移行テスト失敗後 npm/GHCR 未公開です。[1.0.1 記録](../releases/RELEASE_NOTES_v1.0.1.md) · [1.0.2 草案](../releases/RELEASE_NOTES_v1.0.2.md)。テスト用時計と npm 診断の改善は本番の並び順・所有権拒否を変えません。旧件数は新版の証拠ではなく、0.x 出典も保持します。
+**既存環境を更新する場合**は、インストール前にゲートウェイ、補助プロセス、データベースに書き込むツールを停止し、非公開の `DATA_DIR` 全体と外部の秘密情報をバックアップします。[更新手順](../docs/audit/2026-12-22-js-router.md#updating-a-running-source-installation)に従い、新規用の鍵生成処理は実行しないでください。
 
 ### インストール
 
-必要環境は **Node.js >=22.19.0**。公開後のみ使用してください。
+公開版をこの端末からだけ利用するには、次のコマンドで起動します。
 
 ```bash
-npm install -g @bykitsune/router@1.1.1
-kitsune-router
-# または: npx @bykitsune/router@1.1.1
+bunx @bykitsune/router@1.1.2 --host 127.0.0.1
 ```
 
-確認済みの正規リポジトリか既存チェックアウトから、ルートで実行します。`app/` サブディレクトリはありません。
+グローバルにインストールする場合は次の手順を使います。Bun がインストールスクリプトを実行するのは信頼済みのパッケージだけです。許可する前に、非公開データとトレイ用パッケージを準備する `postinstall` の内容を確認してください。
 
-**新規**インストールだけで、チェックアウト外の非公開 `kitsune-router.source.env` に秘密を一度生成します（POSIX shell/Bun）。`next dev` はランチャーの生成処理を使わず、32 文字以上の強い `JWT_SECRET` がなければログイン失敗します。移行時は有効な既存 `JWT_SECRET`、`API_KEY_SECRET`、`MACHINE_ID_SALT` と絶対 `DATA_DIR` を保持します。例の値を変更するのは新規だけとし、`kitsune-router.source.env` を公開・コミットしないでください。
+```bash
+bun add -g @bykitsune/router@1.1.2
+kitsune-router --check-install
+kitsune-router --host 127.0.0.1
+```
 
-ソースからの開発と本番運用には Bun を使用してください。 [Bun でのソースインストール](../docs/INSTALLATION.md#source-checkout)
+`--check-install` は起動せずにサーバーの配布ファイルを確認します。`--host` を省くと外部からも接続できる場合があります。
+
+### ソースから新規に起動する場合
+
+以下は POSIX シェルで開発サーバーを起動する例です。親ディレクトリに既存の `kitsune-router.source.env` がない場所で実行します。`next dev` は CLI と違って秘密情報を生成しません。ダッシュボードへのログインにはランダムな 32 文字以上の `JWT_SECRET` が必要です。作成したファイルはリポジトリの外で非公開のまま保管し、再起動時にも使います。
 
 ```bash
 git clone https://github.com/ByKitsune/kitsune-router.git
 cd kitsune-router
-# Keep runtime secrets outside the checkout and standalone build.
+# リポジトリやビルド成果物に秘密情報を含めない。
 kitsune_env="$(dirname "$PWD")/kitsune-router.source.env"
 bun - "$kitsune_env" "$PWD/.data" <<'BUN'
 import { randomBytes } from "node:crypto";
@@ -65,7 +55,7 @@ try {
   writeFileSync(process.argv[2], Object.entries(values).map(([key, value]) =>
     `${key}=${JSON.stringify(value)}`).join("\n") + "\n", { flag: "wx", mode: 0o600 });
 } catch (error) {
-  if (error.code !== "EEXIST") throw error; // Preserve an existing installation.
+  if (error.code !== "EEXIST") throw error; // 既存ファイルは上書きしない。
 }
 BUN
 chmod 600 "$kitsune_env"
@@ -74,11 +64,16 @@ bun run check:deps
 bun --env-file="$kitsune_env" run dev --hostname 127.0.0.1
 ```
 
-外部公開前に強い `INITIAL_PASSWORD` を設定してください。`http://localhost:20128/dashboard` で利用権のあるプロバイダーを接続し、ゲートウェイキーを作成・取得します。クライアントの基底 URL は `http://localhost:20128/v1`。実際の一覧からモデルを選びます。`/api/health` は上流の利用権を証明しません。
+[本番用の手順](../docs/INSTALLATION.md#source-checkout)では秘密情報を含めずに `bun run build` を実行し、`HOSTNAME=127.0.0.1 bun --env-file="$kitsune_env" .next/standalone/custom-server.js` で起動します。サーバーが作業ディレクトリを変更するため、`DATA_DIR` には絶対パスを指定します。
 
 ## 連携
 
-実行コマンドは **`kitsune-router`**、プロバイダー識別子は **`kitsunerouter`** です。Codex は `~/.codex/config.toml` を使用します。
+1. 公開前に強い `INITIAL_PASSWORD` を設定します。`http://localhost:20128/dashboard` を開き、**Providers** で利用権のあるアカウントを接続します。
+2. **Gemini CLI または Antigravity の OAuth を第三者のゲートウェイ経由で使うと、Google がアカウントを一時停止または永久に利用停止にする可能性があります。** どちらも既定では無効で、[起動時に明示的な同意](../docs/audit/2026-12-22-js-router.md#google-oauth-risk)が必要です。
+3. **Endpoint → API Keys** で発行済みの**ゲートウェイキー**をコピーするか、新しく作成します。クライアントの `KITSUNE_ROUTER_API_KEY` に設定するのはこのキーです。上流の API キーや OAuth トークンは渡しません。
+4. ベース URL を `http://localhost:20128/v1` に設定し、認証付きの `GET /v1/models` から正確なモデル ID を選びます。`/api/health` ではモデルの利用権までは確認できません。実際のモデルテストには料金がかかる場合があります。
+
+実行コマンドは **`kitsune-router`**、クライアント側のプロバイダー識別子は **`kitsunerouter`** です。Codex の `~/.codex/config.toml` の例：
 
 ```toml
 model_provider = "kitsunerouter"
@@ -91,17 +86,45 @@ wire_api = "responses"
 env_key = "KITSUNE_ROUTER_API_KEY"
 ```
 
-例の `my-route` は事前に作成するコンボです。環境変数には発行済みゲートウェイキーを入れます。変数設定だけでキーは作成されません。Claude Code は `ANTHROPIC_BASE_URL=http://localhost:20128` に `/v1/messages` を追加します。他の設定を残し、プリセットの変更を確認してください。[詳細例](../docs/INTEGRATIONS.md)。
+`my-route` は組み込みモデルではありません。同名のコンボを作成するか、有効なモデル ID に置き換えてください。環境変数を設定するだけではキーは発行されません。Claude Code には `ANTHROPIC_BASE_URL=http://localhost:20128` を指定し、`ANTHROPIC_AUTH_TOKEN` にゲートウェイキーを設定します。`/v1/messages` は自動で付加されます。既存の設定を残し、変更点を確認してください。[連携例](../docs/INTEGRATIONS.md)
+
+## 公式 ByKitsune プロバイダー
+
+現在のソースでは ByKitsune が公式プロバイダーとして一覧の先頭に表示されます。表示順は接続やルーティングの優先順位を変えません。利用する場合は **Providers → Connect ByKitsune** で[キー管理画面](https://bykitsune.com/dashboard?tab=keys)のキーを追加し、**Fetch Models** を選択します。ゲートウェイは `https://api.bykitsune.com/v1` に Bearer 認証で接続します。クライアントでは取得した一覧の `bykitsune/<model-id>` を指定してください。
+
+## 1.1.2 公開後の `master` での運用
+
+- **アカウントを一時的に外す：** **Providers → Edit Connection → Pause routing until** でブラウザーの現地時刻を使い、将来の日時を指定します。空欄に戻すと早めに解除できます。送信済みの処理は止まりません。無効化、利用上限、プロバイダーによる制限は別々に適用されます。
+- **途中で切れた応答を調べる：** 詳細記録が有効だった場合、**Console log** から **Usage → Details** を開き、`x-request-id` を大文字・小文字も含めて完全一致で検索します。[試行履歴とコンボの経路](../docs/OPERATIONS.md#trace-a-failed-request)を確認できます。プロンプトの保管場所ではありません。
+- **重複課金を防ぐ：** HTTP 200 でもストリームが完了したとは限りません。処理が受理されたか不明なら、再送前にプロバイダーの履歴を確認します。権限やポリシーによる拒否を、別のアカウントで繰り返さないでください。
+- **特定のコンボだけ圧縮を避ける：** [Token Saver の除外ルール](../docs/OPERATIONS.md#token-saver-scope)で対象のコンボと省略する機能を選びます。入れ子のコンボにも適用され、無効な機能を有効にはしません。
 
 ## 移行と安全性
 
-旧ゲートウェイと補助プロセスを停止し、非公開データディレクトリ**全体**をバックアップします。起動時に `~/.zenrouter` または `~/.9router` を `~/.kitsune-router` へ移行できます（Windows は `%APPDATA%` 内）。一貫した SQLite スナップショットとコピーを検証し、元データを残し、既存の移行先は上書きしません。明示的な `DATA_DIR` は優先され、移動しません。
+更新時は以前の `JWT_SECRET`、`API_KEY_SECRET`、`MACHINE_ID_SALT` と `DATA_DIR` の絶対パスを維持します。`db/data.sqlite` に加えて `secrets.json`、`machine-id`、`auth/`、`mitm/` も保存します。名称変更のために暗号用ソルトや信頼済みルート証明書を交換しないでください。
 
-`db/data.sqlite`、`secrets.json`、`machine-id`、`auth/`、`mitm/` を保持してください。改名のために暗号ソルトや信頼済みルート証明書を交換してはいけません。すべての認証情報の保存時暗号化は保証していません。新しい設定は `KITSUNE_ROUTER_*`、拡張ヘッダーは `x-kitsune-router-*`、識別子は `kitsunerouter`。`/v1/*` とポート 20128 は不変で、旧コマンド・識別子の互換エイリアスは必須ではありません。
+`DATA_DIR` を明示するとその場所が優先され、移動しません。未指定の場合は停止済みの `~/.zenrouter` または `~/.9router` から `~/.kitsune-router` へ移行できます（Windows は `%APPDATA%` 配下）。SQLite スナップショットの整合性とコピー内容を確認し、元データを残します。既存環境は上書きしません。Linux で所有権の確認ができない場合は、停止・バックアップ後に元の場所を `DATA_DIR` に指定するか、管理者に確認を依頼してください。権限エラーを無視してはいけません。
 
-Docker は有効 `DATA_DIR` に既存 volume/mount を保持します。既定 `/app/data` または対応する独自絶対パスで、linux/amd64 のみです。制限 Linux は停止・保存後に明示 `DATA_DIR` で移動せず使うか特権レビューを依頼し、権限エラーを無視しません。image を確認し mirror は任意。[インストール](../docs/INSTALLATION.md) · [Docker](../DOCKER.md) · [運用](../docs/OPERATIONS.md)。
+1.1.2 は `bun:sqlite` と[スキーマ 8](../docs/MIGRATION.md#schema-8-client-keys-in-usage-records)を使います。更新用スナップショットの空き容量を確保してください。使用履歴ではキーがマスクされますが、設定や古いバックアップに完全な認証情報が残ることがあります。公開後の修正でスキーマは変わりません。単価を更新しても過去の費用は自動で書き換わりません。変更前に **Usage → Update usage estimates** でプレビューを確認してください。概算は請求書ではなく、料金不明は無料という意味ではありません。
 
-圧縮効果は処理内容次第です。固定削減率、無制限枠、常時稼働は保証しません。概算は請求書ではなく、不明な料金は無料ではありません。上流の権限・地域・規約は引き続き適用されます。既定のホスト型 Kitsune サービスはなく、旧クラウド同期は削除済みです。ソースやローカル成果物の検証は registry 公開の証明ではありません。[1.0.2 証拠](../releases/RELEASE_NOTES_v1.0.2.md)。
+**Docker：** `ghcr.io/bykitsune/kitsune-router`（`linux/amd64`）のタグ、ダイジェスト、取得権限は別途確認します。npm での公開はイメージの公開や匿名取得を保証しません。同じボリュームを従来の `DATA_DIR`（既定は `/app/data`、変更時は指定した絶対パス）にマウントしてください。リモート接続には認証付き HTTPS を使用します。既定のホスト型サービスはなく、旧クラウド同期は廃止されました。[Docker](../DOCKER.md) · [インストール](../docs/INSTALLATION.md) · [運用](../docs/OPERATIONS.md)
+
+新しい環境変数は `KITSUNE_ROUTER_*`、拡張ヘッダーは `x-kitsune-router-*` です。`/v1/*` とポート 20128 は変わりません。旧コマンド名や旧識別子のエイリアスには依存しないでください。圧縮効果は処理内容によって変わります。固定の削減率、無制限の利用枠、常時稼働は保証しません。プロバイダーの権限・地域制限・利用規約に従ってください。
+
+## 過去の配布記録
+
+**1.1.1：** [GitHub Release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [npm パッケージ](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [当時の Docker 手順](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md#run-111) · [日本語の変更履歴](../gitbook/content/ja/changelog.md)
+
+### 2026年11月の配布履歴
+
+- **1.0.8** は npm・GitHub Release・正規 GHCR に公開され、SQLite とトレイの依存関係が維持されるようになりました。[公開確認記録](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)に識別子、検証結果、取得方法があります。認証付きの取得とは別に、匿名取得の権限要求では HTTP 401 が返りました。これだけではパッケージの公開設定や公開ワークフローの書き込み権限は判断できません。
+- **当時の npm 版の確認：** Node 24.19.0／npm 11.17.0 で `@bykitsune/router@1.0.8` だけに一度限りのスクリプト実行を許可し、通常のグローバルインストールを確認しました。オフラインでの CLI 起動 2 回、help/version、キー・セッション・権限 0600 の秘密情報の保持、後片付けに成功しました。警告、エラー、起動時の npm 実行は観測されませんでした。現在のインストール手順ではありません。
+- **1.0.7** は `b7f77d07` から npm・GHCR・GitHub Release に公開されました。SQLite とトレイを続けて `--no-save` でインストールすると、互いの依存関係が削除されました。オフライン起動時の自動修復中に 30 秒以内にヘルスチェックが成功しなかったものの、恒久的な DB 障害を示す結果ではありません。タグと配布物は変更していません。
+
+### それ以前の公開結果
+
+- **1.0.2** は `65c8b97d` で 9,041 件成功、100 件スキップ、失敗なし。復旧処理 `40485038668` が GHCR `1.0.2` と `latest` を公開し、認証付きでダイジェスト・来歴・SPDX を確認しました。配布イメージの独立した動作確認にも成功しました。当時の設定は非公開のままで、所有者が Public を選んだものの変更完了は未確認でした。匿名取得の権限要求は HTTP 401、npm は E403、公開照会は HTTP 404 でトークン交換も未確認です。GitHub Release の作成も本番デプロイもありませんでした。[1.0.2 の記録](../releases/RELEASE_NOTES_v1.0.2.md)
+- **[1.0.1](../releases/RELEASE_NOTES_v1.0.1.md)** は `74583402` で SSH/CI に成功しましたが、ログイン・プッシュ前に GHCR の検査が失敗し、正規イメージは公開されませんでした。npm への公開も原因不明で失敗し、2026-10-27 の公開照会は HTTP 404 でした。GitHub Release も作成されませんでした。**1.0.0**（`390a6567`）は移行テストの失敗後、npm・GHCR に未公開です。旧タグは移動しません。テスト用時計と npm 診断の修正は本番の並び順や所有権の判定を変えていません。旧テスト件数は 1.0.2 の証拠ではなく、0.x の出典も保持しています。
 
 ## 謝辞とライセンス
 

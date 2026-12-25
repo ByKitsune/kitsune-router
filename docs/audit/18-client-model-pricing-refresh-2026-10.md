@@ -2,6 +2,8 @@
 
 > **Kitsune Router archive:** dated ZenRouter audit evidence; original names, paths, hashes and results remain historical, not current verification. See [current docs](../INSTALLATION.md) and [migration](../MIGRATION.md).
 
+> The [client version review](2026-12-12-client-releases.md) and [pricing review](2026-12-22-model-pricing.md) use different sources. Updating a client label does not change a recorded price.
+
 Review date: **2026-10-21**. Starting source and deployed production revision:
 `04c0bf77c3d0b287a438566e504d72b81e6e081b`.
 

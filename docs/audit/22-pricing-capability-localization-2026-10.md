@@ -1,5 +1,7 @@
 # Pricing, capability and localization follow-up — October 2026
 
+> For current price and capability comparisons, use [the model inventory](2026-12-22-model-pricing.md). [Dashboard language verification](../../tests/README.md#full-verification-gates) is a separate check.
+
 This review starts from Kitsune Router `a1400d7a`. It follows the
 [2026-10-29 upstream review](21-upstream-9router-2026-10-29.md) without changing
 that report's historical source pins, results or deferred candidates. The work

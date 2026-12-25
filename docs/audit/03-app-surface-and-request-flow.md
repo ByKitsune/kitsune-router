@@ -2,6 +2,8 @@
 
 > **Kitsune Router archive:** dated ZenRouter audit evidence; original names, paths, hashes and results remain historical, not current verification. See [current docs](../INSTALLATION.md) and [migration](../MIGRATION.md).
 
+> The developer workspace now uses browser file selection instead of shared server replay files. For request IDs and the metadata operators can inspect, see [diagnostic logging](../OPERATIONS.md#logging-bounds-and-sharing).
+
 Audit date 2026-10-13 · commit `2c61f4f1` (`master`) · version **0.9.7** · static reading only (no deps installed, no build, no tests).
 
 Scope of this document:

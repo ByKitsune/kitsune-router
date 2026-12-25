@@ -6,6 +6,8 @@
 
 Kitsune Router is the provider-neutral, local-first continuation of ZenRouter/9Router, maintained and sponsored by [ByKitsune](https://bykitsune.com). You choose models, accounts and routing order. No ByKitsune account or hosted API purchase is required; configured upstreams still receive your inference requests.
 
+> **If migration stops on process inspection:** this patch changed the test harness, not ownership checks. Stop the old gateway and back up its state. See [migration controls for restricted hosts](../docs/MIGRATION.md#operator-controls) before choosing an absolute `DATA_DIR` to keep the installation in place.
+
 ## Why 1.0.1 instead of replacing 1.0.0?
 
 The immutable [`v1.0.0` tag](https://github.com/ByKitsune/kitsune-router/tree/v1.0.0) remains at **`390a65677c06a30084386d2a2adf8b0c48709281`**. Its workflow failed on the non-root process-ownership scan, before npm/GHCR publication. **No npm 1.0.0 package or canonical GHCR 1.0.0 image was published.** A source tag is not a published registry artifact.

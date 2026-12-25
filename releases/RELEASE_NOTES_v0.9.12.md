@@ -1,6 +1,7 @@
 # ZenRouter 0.9.12 release notes
 
 > **Kitsune Router archive:** original ZenRouter release record; old names/artifacts and dated verification are preserved, not republished as Kitsune 0.x. Use [current docs](../docs/INSTALLATION.md) and [migration](../docs/MIGRATION.md).
+> [0.9.13](RELEASE_NOTES_v0.9.13.md) corrected the dashboard's Antigravity Claude test budget, not an account permission problem. Third-party Antigravity OAuth requires [explicit opt-in and risks suspension](../docs/audit/2026-12-22-js-router.md#google-oauth-risk).
 
 **2026-10-19** · Previous release: **0.9.11** · Requires **Node.js >=22.19.0**.
 

@@ -1,15 +1,26 @@
 # Integración con Continue
 
-Los formatos Continue cambian entre versiones. Usa sus ajustes OpenAI-compatible actuales; no sobrescribas todo con un JSON/YAML antiguo.
+En Continue, configura por separado el chat, el autocompletado y la generación de vectores para el índice. Los formatos de configuración cambian entre versiones. Usa los ajustes compatibles con OpenAI de tu versión y conserva los demás proveedores y fuentes de contexto.
 
 ```text
-API base: http://localhost:20128/v1
-API key: clave del gateway emitida
-Model: ID habilitado exacto o combo creado
+API base: http://127.0.0.1:20128/v1
+API key: clave activa del gateway
+Model: ID exacto de una ruta compatible con la tarea
 ```
 
-Conecta un upstream permitido, crea la clave y consulta `/v1/models`. Configura cada rol por separado: una ruta de chat no proporciona automáticamente embeddings/autocompletado.
+Obtén la clave en **Endpoint → API Keys** y guárdala en el entorno privado del cliente, no en la configuración compartida del proyecto. Si Continue se ejecuta en otro equipo, usa tu propia base HTTPS con `/v1`.
 
-Identificador **`kitsunerouter`**; ejecutable **`kitsune-router`**. Revisa presets y conserva proveedores/contexto/editor; no comprometas claves en Git.
+## El chat funciona pero el índice falla
 
-Health `/api/health` no prueba permisos ni medios. Prueba el protocolo requerido y evita multiplicar reintentos pagados entre cliente/gateway. Remoto: tu HTTPS `/v1`, sin cuenta ByKitsune requerida. [Referencia](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md) · [Diagnóstico](/es/troubleshooting/).
+Comprueba los modelos de vectores con la misma clave que usa Continue:
+
+```bash
+curl -fsS http://127.0.0.1:20128/v1/models/embedding \
+  -H "Authorization: Bearer ${KITSUNE_ROUTER_API_KEY:?Falta la clave del gateway}"
+```
+
+1. Para el chat, selecciona un ID de `/v1/models` o un [combo de chat](/es/features/combos/). Para el índice, selecciona una ruta de vectores que admita `POST /v1/embeddings`. No reutilices el nombre del modelo de chat por semejanza.
+2. Si usas [Ollama Local](/es/providers/free/), verifica que el modelo exacto está instalado en el servidor de Ollama y que la conexión está activa.
+3. Prueba primero con un fragmento sin datos sensibles. Antes de indexar el proyecto entero, revisa qué proveedor recibirá el código y qué coste puede tener. Prueba el autocompletado aparte: una respuesta de chat no valida ese protocolo.
+
+[Referencia](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md) · [Diagnóstico](/es/troubleshooting/)

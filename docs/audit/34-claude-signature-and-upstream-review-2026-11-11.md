@@ -1,5 +1,7 @@
 # Claude signature integrity and selective upstream review — 2026-11-11
 
+> For newer signature handling see [Google protocol checks](data/google-protocol-review-20261104.md) and [current translation limits](2026-12-25-upstream-reliability.md#translation-and-tools). Signatures stay opaque and bound to their original parts.
+
 ## Scope and evidence
 
 Base Kitsune source: `7f33c4db098e4e84d07314465293fdcd80ac44d6` (1.0.8).

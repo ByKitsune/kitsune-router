@@ -1,8 +1,32 @@
 # Client and model catalog reconciliation
 
-For the current source tree, use the [client release comparison](audit/2026-12-12-client-releases.md), the [models.dev pricing and capability refresh](audit/2026-12-12-modelsdev-refresh.md), and the [December 16, 2026 refresh](audit/2026-12-16-modelsdev-refresh.md) (Codex-to-OpenAI capability mapping, healthcare/dated GPT-4o/Copilot GPT-6/Cerebras registrations, and the all-provider pricing audit). The [December 6 gateway registrations](audit/2026-12-06-gateway-models.md) and [hosted provider changes](audit/2026-12-06-hosted-provider-routes.md) document the earlier catalog expansion. The counts and source versions below describe the October 6 review.
+A model can appear in a client picker, the router's registry or an account's live catalog without being available for this request. Check the **provider, full native model ID, service kind and account** before changing a route or its limits.
 
-Research date: 2026-10-06 (Asia/Jakarta). Source baseline: `ff469a0768a854ebe7d6d5936702c669c5cd91f5`.
+## Reading discovery on master
+
+These are the JavaScript source rules, including changes after [v1.1.2](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2). The inventories below are historical.
+
+| Question | Where to look | What the result means |
+| --- | --- | --- |
+| What can I select? | `GET /v1/models` for chat, or `/v1/models/{kind}` with `image`, `image-to-text`, `embedding`, `stt`, `tts`, `music`, `video` or `web` | Advertised routes, not a health check. `web` combines search and fetch. A speech or embedding entry is not a chat capability. |
+| Is this exact route advertised? | `GET /v1/models/{provider}/{model}` | Keep nested namespaces and tags intact. A `404 model_not_found` here is not a retirement notice and does not delete a saved alias. |
+| What does a model accept? | `GET /v1/models/info?id=gemini/gemini-2.5-flash-lite&kind=stt` | A passive reference lookup. Specify `kind` for duplicate IDs. Its `endpoint` describes the gateway service, not the upstream transport. Built-in facts can be available before any connection exists. |
+| Which Gemini methods can the client call? | `GET /v1beta/models` or `/v1beta/models/{id}` | Read `supportedGenerationMethods`. Translated generation does not imply a native tokenizer or embedding route. |
+| Which claim is being compared? | [Publisher releases](../open-sse/config/clientReleases.json), [wire versions](../open-sse/config/clientVersions.js) and authenticated dashboard `/api/models` | The publisher inventory records Codex 0.179.0 and Claude Code 2.1.355; the corresponding account transport pins are 0.177.4 and 2.1.346. Public metadata omits private audit paths and build evidence. Neither version pair describes the locally installed client. |
+
+**When lists differ.** [Discovery](../src/app/api/v1/models/route.js) combines explicit model selections across active connections. An unrestricted sibling can contribute additional models. At most one suitable unrestricted account supplies live metadata for a provider, not a union of every account's grants. A complete empty list is different from an unavailable catalog. A replacement key, workspace or transport must not inherit another credential's live result. A temporary cooldown need not remove a suggestion; disabled, restricted and reauthentication-required accounts do not contribute. Credential-free routes and virtual web services can appear before setup.
+
+**When a listed route is refused.** On Codex and Antigravity a nonempty [account selection](../src/shared/utils/enabledModels.js) also restricts dispatch to the resolved selector. A Codex base ID, its `-review` alias and its speed variants are separate selections, even when the upstream model is identical. Do not treat other providers' suggestion lists as universal access controls. Native Gemini count and embedding actions make their own account and model checks. A saved alias or a custom declaration cannot grant upstream permission. For Google Code Assist OAuth, read the [suspension and permanent-ban warning](audit/2026-12-22-js-router.md#google-oauth-risk) before considering any connection.
+
+**When limits disagree.** Inspect `context_length`, `max_input_tokens` and `max_completion_tokens` independently. A missing ceiling is unknown. `thinking.levels` describes selectable effort, not a token limit or [processing speed](PROCESSING-SPEED.md). An embedding dimension is a vector length. A [chat combo](../src/app/api/v1/models/comboLimits.js) uses the smallest applicable limit for each field across its resolved members. An unknown participating limit can suppress that field; an explicit combo cap can supply a missing value or lower a known one, never raise a smaller route ceiling.
+
+For example, the December review publishes the OpenAI specification on `cx/gpt-6.1-sol` as a **reference** (1,050,000 / 922,000 / 128,000), not as a measured ChatGPT account limit. The 0.160.0 CLI snapshot below and the later 0.177.0 catalog report different default contexts. Use the installed client for compaction settings. Codex does not acquire OpenAI PDF support or API billing through the catalog mapping. For `ag/claude-sonnet-5-5`, the registry now maps the base ID to the high tier, but the plan, document support and price must not be inferred from the Anthropic API. [GPT-6.2 comparison](GPT-6.2.md) · [Public metadata cases](../tests/unit/public-model-contracts.test.js)
+
+## Dated evidence
+
+The [client release comparison](audit/2026-12-12-client-releases.md), [wire refresh](audit/2026-12-13-client-wire-refresh.md), [models.dev pricing and capability refresh](audit/2026-12-12-modelsdev-refresh.md) and [December 16, 2026 refresh](audit/2026-12-16-modelsdev-refresh.md) cover later changes, including Codex-to-OpenAI capability mapping, healthcare, dated GPT-4o, Copilot GPT-6 and Cerebras registrations and the all-provider pricing audit. The [December 6 gateway registrations](audit/2026-12-06-gateway-models.md) and [hosted provider changes](audit/2026-12-06-hosted-provider-routes.md) document the earlier expansion.
+
+Research date for the following baseline: 2026-10-06 (Asia/Jakarta). Source baseline: `ff469a0768a854ebe7d6d5936702c669c5cd91f5`.
 
 For the later all-registry pricing/capability review and runtime-localization
 follow-up, see [audit 22](audit/22-pricing-capability-localization-2026-10.md).
@@ -11,9 +35,9 @@ dated inventories below; neither snapshot establishes account access or invoices
 
 ## Scope and evidence
 
-The baseline inventory contains 119 active provider definitions and 1,044 static provider/model rows. The resulting registry contains 1,164 rows: 120 additions (100 chat, 8 image, 6 embedding, 6 TTS), with no baseline rows removed. Reviewed factual metadata has 342 exact provider/model records across 36 providers. Some factual records describe compatibility variants rather than standalone registry rows.
+The October 6 baseline inventory contained 119 active provider definitions and 1,044 static provider/model rows. The resulting registry contained 1,164 rows: 120 additions (100 chat, 8 image, 6 embedding, 6 TTS), with no baseline rows removed. Reviewed factual metadata covered 342 exact provider/model records across 36 providers. Some records described compatibility variants rather than standalone registry rows.
 
-`model-catalog-coverage.json` enumerates every current static row and explicitly marks rows not individually reverified. Enumeration is exhaustive; internet verification of every historical value is **not** complete. The 827 preserved, individually unverified rows are not certified accurate. Separate media research enumerated 70 providers and 288 provider/kind/ID definitions, including voice/language surrogates rather than only independent models.
+`model-catalog-coverage.json` enumerated every static row in that review and explicitly marked rows not individually reverified. Enumeration was exhaustive; internet verification of every historical value was **not** complete. The 827 preserved, individually unverified rows are not certified accurate. Separate media research enumerated 70 providers and 288 provider/kind/ID definitions, including voice/language surrogates rather than only independent models.
 
 The fetched models.dev catalog contains provider-scoped limits, modalities, costs and tier information. It is a comparison source, not proof that an IDE subscription or individual account can serve a model.[1]
 
@@ -25,7 +49,7 @@ GPT-6.1 Sol's OpenAI API specification is **1,050,000 total context**, **922,000
 
 The official Codex `rust-v0.160.0` model catalog instead declares **272,000 default context** and **872,000 maximum configurable context** for this model. The protocol calls the latter the “Maximum context window allowed for config overrides”; it separately defines 95% effective context and a 90% automatic-compaction threshold.[3][4]
 
-Consequently, Kitsune Router does not relabel the API limit as an independently proven Codex backend limit. The selected Codex configuration value remains separate from API maxima in `metadata.limits`; unverified route input/output maxima are `null` and omitted from top-level numeric limit fields. Account-supplied live metadata and explicit operator declarations can override the static reference without crossing provider boundaries.
+At this baseline, the selected Codex configuration value remained separate from API maxima in `metadata.limits`; unverified route input/output maxima were `null` and omitted from top-level numeric fields. The later [December comparison](audit/2026-12-16-modelsdev-refresh.md) supersedes that display rule for models with public specification references. A live CLI `context_window` is not a replacement for the referenced model window. Operator declarations remain scoped to the provider, model and service.
 
 ## Client updates
 
@@ -37,7 +61,7 @@ Consequently, Kitsune Router does not relabel the API limit as an independently 
 - Copilot chat/models API identity follows the bundled `copilot-api` versioned behavior; token/user-info retains its different API date.[18]
 - Antigravity IDE, CLI and Hub remain distinct release lines. Updating a CLI changelog reference does not change the IDE fingerprint or enable account-gated models.[20]
 
-Codex, Cursor, Kiro IDE, Grok stable, Zed, OpenCode and Qoder pins were researched and retained where unchanged. Trae, Windsurf and Devin source definitions remain inactive. Protocol-specific checksum/signing identities and unverified bundled runtime pins were not guessed from unrelated package releases.
+Codex, Cursor, Kiro IDE, Grok stable, Zed, OpenCode and Qoder pins were researched and retained where unchanged. Trae, Windsurf and Devin source definitions were inactive at that baseline. Protocol-specific checksum/signing identities and unverified bundled runtime pins were not guessed from unrelated package releases.
 
 ## Consistency repairs
 
@@ -53,17 +77,17 @@ Codex, Cursor, Kiro IDE, Grok stable, Zed, OpenCode and Qoder pins were research
 
 xAI's documented long-context boundary is inclusive; Gemini pricing distinguishes output thinking, cached reads and time-based storage. These cannot be represented by a universal cache-write multiplier.[6][7]
 
-DeepSeek publishes peak and off-peak schedules. The recorded reference rates and schedule are preserved, but automatic time-of-day billing selection remains a limitation rather than a claim that one flat price is universally correct.[5]
+DeepSeek publishes peak and off-peak schedules. The October 6 implementation retained the rates and schedule but did not select them automatically.[5] See the [October 29 addendum](#2026-10-29-source-follow-up-addendum) for the later recorded-time selection.
 
 Subscription quotas, regional CNY tariffs, images, characters, duration and modality-specific token prices remain labelled in `metadata.billing`. Only compatible USD-per-million-token quotes enter the token calculator. Unknown tariffs are shown as “Not specified,” not as zero/free; numeric usage costs remain local estimates, not guaranteed upstream invoices.
 
-OpenAI image pricing separates text/image input and image output. Gemini Embedding 2's input allowance and embedding dimensions are not completion-token limits; Kitsune Router's existing adapter is text-only even though the native model supports more modalities.[10][11]
+OpenAI image pricing separates text/image input and image output. Gemini Embedding 2's input allowance and embedding dimensions are not completion-token limits.[10][11] The Gemini adapter for `/v1/embeddings` takes text. The separate [native Gemini actions](../src/app/api/v1beta/models/nativeActions.js) on `master` accept structured `content.parts` for eligible Gemini API-key models; supported media still depends on the model.
 
 ## New-model safety and explicit deferrals
 
 OpenCode Go additions use documented model-specific Messages or Responses endpoints, not a blanket Chat Completions route.[9]
 
-Antigravity documentation advertises plan-gated Claude 5.5 models, but the exact internal IDs and account limits were not independently established; they were not fabricated from Anthropic API names.[8]
+Antigravity documentation advertised plan-gated Claude 5.5 models, but the October review did not independently establish the exact internal IDs or account limits.[8] The [later registry entries](../open-sse/providers/registry/antigravity.js) describe routing, not authenticated access.
 
 Cohere output ceilings are corrected from its model reference, but additional Aya models remain deferred because the documented compatibility endpoint differs from the pre-existing registry transport.[12][19]
 
@@ -77,7 +101,7 @@ Other explicit gaps are preserved in the coverage file and research handoff:
 
 ## Verification
 
-All tests use isolated HOME/DATA_DIR, fresh test secrets and live-provider flags disabled. New behavior has ordinary RED/GREEN regression evidence. Verification includes full Vitest, zero-warning ESLint, production Next build, provider/alias/OAuth baselines, real built-server model/pricing API reads, SQLite custom-limit read-back, and a Chromium pricing form smoke with intercepted save. No provider inference is required for these checks.
+The October review used isolated HOME/DATA_DIR, fresh test secrets and disabled live-provider flags. It recorded RED/GREEN regression evidence, full Vitest, zero-warning ESLint, a production Next build, provider/alias/OAuth baselines, built-server model/pricing API reads, SQLite custom-limit read-back and a Chromium pricing form smoke with intercepted save. These were not provider inference checks or validation of the current branch.
 
 The exact final gate totals and reviewed source hashes are recorded in the external handoff, so later review corrections do not leave a stale count in this document.
 
@@ -130,7 +154,7 @@ The [test guide](../tests/README.md) lists the reproducible gates. The [lifecycl
 
 ## 2026-10-29 source follow-up addendum
 
-This addendum describes the current worktree, not a rewrite of the dated records above or evidence of a new release, deployment, live-provider entitlement or invoice. Pricing remains subject to final integration verification.
+This addendum describes the October 29 worktree, not a rewrite of the dated records above or evidence of a new release, deployment, live-provider entitlement or invoice. Pricing was still subject to final integration verification.
 
 ### Pricing scope and coverage tradeoff
 
@@ -138,7 +162,7 @@ Provider billing resolution no longer uses unscoped generic vendor-family fallba
 
 The earlier selected [models.dev](https://models.dev/api.json) snapshot references use exact provider/product and literal model IDs, not generic family matches. Verification against the captured payload found 146 distinct matching provider/model pairs across 149 registry rows with catalog costs under the selected product mappings; all are included among 163 extracted references. This does not claim coverage of other products, dynamic models, or later catalog changes. References are informational and are not account invoices, entitlements or availability claims. A narrower opt-in set of 16 text-only hosted pairs may provide input/output estimates for recorded timestamps from the captured observation until strictly before 24 hours later. The capture time is `2026-10-28T18:11:32.422Z`; estimates are not backdated and expire after that window. Other route-specific quotes and operator overrides are separate. Unverified used cost components remain `null`, so a known subtotal is not necessarily a complete total.
 
-`node scripts/verify-modelsdev-pricing.mjs --extraction-only` checks the compact extraction's integrity; providing the original captured JSON additionally checks its pinned hash and snapshot coverage. The compact extraction cannot independently establish the full payload's provenance, completeness or estimate eligibility, and a later download of the changing endpoint cannot reproduce the original snapshot by itself.
+From a source checkout, `bun scripts/verify-modelsdev-pricing.mjs --extraction-only` checks the compact extraction against the historical registry. Pass the original captured JSON path instead of `--extraction-only` to check its pinned hash and snapshot coverage. The compact extraction cannot independently establish the full payload's provenance, completeness or estimate eligibility, and a later download of the changing endpoint cannot reproduce the original snapshot by itself.
 
 The DeepSeek time-of-day limitation in the 2026-10-06 record is historical. Current source implements recorded-time native schedule selection for reviewed DeepSeek routes, with a finite reviewed holiday calendar; unreviewed or invalid inputs can remain unknown. The earlier OpenCode Go endpoint statement also describes its dated additions: the current registry has per-model `supportedFormats` and `targetFormat`, including Chat-only and multi-endpoint models. Neither change proves a live account's billing or access.
 
@@ -157,7 +181,7 @@ all 1,302 registry rows against the pinned official source reconstruction at
 It corrects unsupported generic numeric capability defaults and exact-product
 Boolean mismatches while preserving qualified primary-source limits and unknowns.
 
-The fresh pricing observation has 1,411 exact reference IDs across 30 products;
+The observation captured for that audit had 1,411 exact reference IDs across 30 products;
 297 configured rows have a reference. These are coverage counts, not invoice
 proof. The eligibility rules admit 359 public text-token IDs, including dynamic
 catalog entries, rather than promoting subscription, media, conditional or
@@ -175,3 +199,5 @@ prices after a newer observation applies. Operator overrides and recorded
 history remain separate. The source reconstruction was used because this
 environment's direct API request returned HTTP 403; synthetic refresh tests are not
 live HTTP acceptance evidence.
+
+On `master`, **Usage at current rates** compares retained request history with current rates. It does not by itself change the stored estimate. Daily summaries can cover more requests than the remaining history. Under **Update usage estimates**, preview the selected period before applying any changes. Recording Codex and Claude Code API equivalents for new requests is a separate opt-in. Neither these USD comparisons nor the separate Codex purchased-credit estimate establishes a subscription charge. Missing measurements or prices must not become free usage. [Usage and tier accounting](PROCESSING-SPEED.md#eligibility-and-cost)

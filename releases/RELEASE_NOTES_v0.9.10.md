@@ -1,6 +1,7 @@
 # ZenRouter 0.9.10 release notes
 
 > **Kitsune Router archive:** original ZenRouter release record; old names/artifacts and dated verification are preserved, not republished as Kitsune 0.x. Use [current docs](../docs/INSTALLATION.md) and [migration](../docs/MIGRATION.md).
+> The fixes described as pending below shipped in **0.9.11**. See [Gemini project eligibility](RELEASE_NOTES_v0.9.11.md#model-limits-lifecycle-and-billing) and the [latency window correction](../docs/CHANGELOG_v0.9.11.md#include-the-post-0910-corrections). Neither change is in 0.9.10.
 
 **2026-10-16** · Previous release: **0.9.9** · Requires **Node.js >=22.19.0**.
 

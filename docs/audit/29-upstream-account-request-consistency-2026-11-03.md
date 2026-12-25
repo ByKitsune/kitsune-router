@@ -1,5 +1,7 @@
 # Upstream review: account request and connection consistency — 2026-11-03
 
+> For contemporary concurrency guarantees, see [account balancing](../LOAD-BALANCING.md) and [request-time access checks](2026-12-25-upstream-reliability.md#google-authorization). A late result cannot be applied to a replacement grant.
+
 Review date uses Asia/Jakarta; Kitsune source base is
 `5412f00462855fcefc38cd7c5ac4a48ecdeaf6b8`. This follow-up fixes verified local
 request/validation gaps while retaining the fork's prior protocol and security

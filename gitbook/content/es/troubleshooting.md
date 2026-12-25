@@ -1,27 +1,40 @@
 # Solución de problemas
 
-**Kitsune Router 1.1.1**. Consulta la etiqueta de la versión, el paquete npm exacto y la imagen etiquetada antes de instalar. [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
-
-Recoge versión/SHA actual, `DATA_DIR` absoluto, ruta y error saneado. No borres estado, sustituyas toda configuración o publiques secretos por un cambio de marca.
+Identifica primero qué se está ejecutando: el [paquete 1.1.2](/es/getting-started/installation/), un contenedor con un digest concreto o una compilación de `master`. Las compilaciones posteriores a la etiqueta pueden mostrar el mismo número de versión. Anota el commit, la hora, la ruta y el error sin datos privados.
 
 ## Inicio y migración
 
-- Ejecuta `npm view @bykitsune/router@1.1.1 dist.integrity` para consultar el paquete en tu registro.
-- Ejecuta `docker buildx imagetools inspect ghcr.io/bykitsune/kitsune-router:1.1.1` para comprobar el digest y la plataforma con tu acceso al registro.
-- Node antiguo: >=22.19.0; migración requiere snapshot SQLite nativo Node/Bun compatible, no copia cruda insegura.
-- Puerto ocupado: dashboard/API comparten 20128. Identifica y detén al dueño limpiamente, no `pkill`/`kill -9` amplios.
-- Estado vacío: revisa ruta/montaje `/app/data`; `DATA_DIR` explícito evita reubicación.
-- Migración rechazada: detén origen/helpers y revisa integridad, seguridad, propiedad y destino. No borres locks a ciegas. [Guía](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md).
-- Linux restringido: producción sigue fail-closed ante propiedad same-UID ilegible; aislar tests no autoriza migración non-root general. Tras detener/respaldar, usa `DATA_DIR` sin reubicar o revisión privilegiada. No ignores permisos; el smoke limitado UID 65534 no certifica soporte general ni el tag final.
+- **El lanzador no arranca.** Comprueba `bun --version` (mínimo 1.4.4), `bun pm -g ls` y, si lo instalaste globalmente, `kitsune-router --check-install`. La última orden comprueba los archivos, no la conexión al proveedor. Para Docker, comprueba [la etiqueta, el acceso a GHCR y la plataforma](/es/deployment/cloud/).
+- **Puerto ocupado.** El panel y la API comparten 20128. Identifica qué servicio escucha y detenlo de forma ordenada si procede. No cierres todos los procesos de Bun.
+- **Falla el acceso al panel desde el código fuente.** Comprueba que se cargó el archivo privado correcto y que `JWT_SECRET` tiene al menos 32 caracteres. No regeneres secretos de una instalación existente. Tras cambiar la contraseña o restaurar la base, vuelve a iniciar sesión.
+- **El estado parece vacío.** Detén el servicio y comprueba el usuario, la ruta absoluta de `DATA_DIR` y el montaje (`/app/data` por defecto en Docker). El servidor independiente cambia de directorio. No inicialices otras credenciales sobre la instalación que intentas recuperar.
+- **La migración se detiene.** Para los procesos antiguos y sus auxiliares. Comprueba el espacio, los permisos y la integridad del origen y del destino. La actualización necesita una copia verificada mediante `bun:sqlite`. No borres bloqueos, archivos WAL ni marcas de migración. En Linux, si no puedes verificar qué proceso tiene abierta la base, conserva los datos en su ubicación con `DATA_DIR` absoluto tras detener y respaldar todo, o solicita una revisión de permisos. [Recuperación](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)
 
 ## Cliente
 
 ```bash
-curl http://localhost:20128/api/health
-curl http://localhost:20128/v1/models \
-  -H "Authorization: Bearer $KITSUNE_ROUTER_API_KEY"
+curl -i http://127.0.0.1:20128/api/health
+curl -i http://127.0.0.1:20128/v1/models \
+  -H "Authorization: Bearer ${KITSUNE_ROUTER_API_KEY:?Falta la clave del gateway}"
 ```
 
-Clave del gateway, no refresh token. OpenAI usa `/v1`; Claude Code el origen; Codex TOML con `kitsunerouter`/Responses. Comando `kitsune-router`; conserva otros ajustes.
+| Síntoma | Qué hacer |
+| --- | --- |
+| `/api/health` devuelve 503 | Comprueba el almacenamiento local y el registro de arranque antes de cambiar de proveedor. |
+| `/v1/models` devuelve 401 | Usa una clave activa de **Endpoint → API Keys**, no la contraseña del panel, el ID de la clave ni un token OAuth del proveedor. |
+| Ruta inexistente, 404 o 410 | Comprueba la base del cliente y el ID exacto del servicio. [Claude Code](/es/integration/claude-code/) añade `/v1/messages`; [Codex](/es/integration/codex/) usa `/v1` y Responses. Revisa las retiradas de modelos y los miembros de cada combo. |
+| Parámetro o adjunto rechazado | Identifica el campo y selecciona una ruta compatible con ese formato. No elimines documentos ni modifiques límites de pago sin revisar la solicitud. |
+| Acceso denegado por el proveedor | Consulta el motivo en **Providers**. Reautoriza una credencial revocada. Ante una suspensión, una política de la organización o una restricción regional, detén el tráfico y consulta al proveedor. No cambies de identidad ni de proxy para repetirlo. |
+| 429 o 503 durante la generación | Comprueba la cuota, los límites de la cuenta y la capacidad del servicio. Respeta `Retry-After` cuando se permita reintentar. Con `x-should-retry: false` no repitas la petición automáticamente. |
 
-404/410: modelo exacto; 429/503: respeta reset/reintentos/cancelación. Parámetros/documentos incompatibles requieren cambio explícito, no pérdida silenciosa. Desconocido no es gratis y estimación no es factura. No adjuntes directorios, `.env`, claves o certificados. [Issues](https://github.com/ByKitsune/kitsune-router/issues) con reproducción mínima saneada. [Operación](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md).
+## La respuesta se corta o faltan detalles
+
+Aunque la respuesta HTTP empiece con 200, el flujo puede terminar con un error. Si ya hubo salida, una llamada a una herramienta o un posible cargo, consulta el estado de la operación y el uso antes de repetirla. Esto también se aplica a las imágenes y a las solicitudes canceladas.
+
+En el código fuente posterior a 1.1.2:
+
+1. Conserva `x-request-id`. En **Console log**, abre el enlace de la solicitud o pega el ID exacto en **Usage → Details → Request ID**, respetando mayúsculas y minúsculas. Desmarca **Only non-zero usage** para ver también rechazos tempranos.
+2. Compara los intentos, el recorrido del combo y el modelo elegido. Los detalles son metadatos opcionales, no una copia de la conversación. Si no se registraron, revisa **Profile → Observability** para futuras solicitudes. `OBSERVABILITY_ENABLED` prevalece sobre `ENABLE_REQUEST_LOGS` y sobre la preferencia del panel.
+3. Para distinguir la preparación de la espera de cabeceras del proveedor, activa `KITSUNE_ROUTER_REQUEST_TIMING=1` y reinicia el servicio. Esos tiempos no miden la llegada del primer token. Revisa los [plazos de cada fase](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md#transport-budgets) antes de ampliar ninguno.
+
+Si activas registros en archivos, `KITSUNE_ROUTER_LOG_OMIT_SENSITIVE_HEADERS=1` omite los nombres de cabeceras sensibles y de control en los registros nuevos. No protege archivos antiguos. Para [informar de un problema](https://github.com/ByKitsune/kitsune-router/issues), prepara una reproducción mínima con datos ficticios, sin conversaciones, cookies, claves, enlaces firmados, archivos `.env`, certificados ni directorios privados. [Diagnóstico seguro](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md#trace-a-failed-request)

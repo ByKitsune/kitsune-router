@@ -84,6 +84,12 @@ a missing registration cannot masquerade as successful passthrough.
 - Multi-format providers are model-specific: inspect `opencode-go` registry `supportedFormats` and `targetFormat` rather than assuming one format per model family. Also test `github` (runtime `/chat/completions` → `/responses`) and `xiaomi-tokenplan` (Claude alias) at their actual transport boundaries.
 - `gemini`/`gemini-cli`: inspect all system instructions and typed history, not just the final user message. Include tool images and compaction-shaped inputs.
 
+### Cross-endpoint regression matrix
+
+For each affected endpoint, compare the final provider request and the client’s native JSON, SSE or NDJSON envelope. Include an unchanged same-format request, translated history with two interleaved calls of the same name, and a typed result containing both media and ordinary JSON. Verify output order, call ownership, aliases and termination, not just the text. Split a multibyte character and an argument at transport boundaries.
+
+Exercise a genuine refusal, an incomplete tool and a failure after usage. Confirm no executable tool is invented, no automatic paid replay occurs, and the same measured counters reach storage once. Keep cache reads inside inclusive prompt totals, reasoning inside completion totals, and a missing split distinct from zero. See the [offline test selection](../README.md#regression-coverage) and [current limits](../../docs/audit/2026-12-25-upstream-reliability.md#limits-and-remaining-work).
+
 ## 8. Historical expected failures and current explicit limits
 
 The October reconciliation replaces the former three expected-failure markers
