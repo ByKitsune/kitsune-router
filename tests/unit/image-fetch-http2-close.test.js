@@ -2,8 +2,9 @@ import { createSecureServer } from "node:http2";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import certificates from "../helpers/mitm-certificates.cjs";
 
-// Production, December 24 2026: every image URL that answered 404 over HTTP/2
-// left `AssertionError: false == true` from Undici as an uncaught exception.
+// Production logged `AssertionError: false == true` from Undici's HTTP/2 client
+// as an uncaught exception. An image host that answers over HTTP/2 with an
+// error page or a redirect gives the same stack on Bun.
 // Keep Undici, TLS and the image fetch real; only DNS and the CA are synthetic.
 const HOST = "images.example";
 const edge = vi.hoisted(() => ({ ca: "" }));
