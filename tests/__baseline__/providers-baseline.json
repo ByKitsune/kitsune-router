@@ -793,61 +793,17 @@
     ]
   },
   "opencode-go": {
-    "baseUrl": "https://opencode.ai/zen/go/v1/chat/completions",
+    "format": "openai",
+    "baseUrl": "https://opencode.ai/inference/go/openai/v1/chat/completions",
     "headers": {
       "User-Agent": "kitsune-router"
     },
-    "format": "openai",
+    "auth": {
+      "combined": true,
+      "header": "Authorization",
+      "scheme": "bearer"
+    },
     "transports": [
-      {
-        "format": "openai",
-        "baseUrl": "https://opencode.ai/zen/go/v1/chat/completions",
-        "headers": {
-          "User-Agent": "kitsune-router"
-        },
-        "auth": {
-          "combined": true,
-          "header": "Authorization",
-          "scheme": "bearer"
-        }
-      },
-      {
-        "format": "claude",
-        "baseUrl": "https://opencode.ai/zen/go/v1/messages",
-        "headers": {
-          "User-Agent": "kitsune-router"
-        },
-        "auth": {
-          "combined": true,
-          "header": "x-api-key",
-          "scheme": "raw",
-          "anthropicVersion": true
-        }
-      },
-      {
-        "format": "openai-responses",
-        "baseUrl": "https://opencode.ai/zen/go/v1/responses",
-        "headers": {
-          "User-Agent": "kitsune-router"
-        },
-        "auth": {
-          "combined": true,
-          "header": "Authorization",
-          "scheme": "bearer"
-        }
-      },
-      {
-        "format": "gemini",
-        "baseUrl": "https://opencode.ai/inference/go/google/v1beta/models",
-        "headers": {
-          "User-Agent": "kitsune-router"
-        },
-        "auth": {
-          "combined": true,
-          "header": "x-goog-api-key",
-          "scheme": "raw"
-        }
-      },
       {
         "format": "openai",
         "baseUrl": "https://opencode.ai/inference/go/openai/v1/chat/completions",
@@ -858,22 +814,7 @@
           "combined": true,
           "header": "Authorization",
           "scheme": "bearer"
-        },
-        "modelIds": [
-          "minimax-m3.1-flash",
-          "iceman-contributor-free",
-          "hy4",
-          "longcat-2.5",
-          "step-5",
-          "hy4-flash",
-          "beam-contributor",
-          "glm-5.4",
-          "minimax-m4",
-          "deepseek-v4.1-flash-fast",
-          "glm-5.3-fast",
-          "kimi-k3.1-pro-fast",
-          "kimi-k3.2-flash"
-        ]
+        }
       },
       {
         "format": "openai-responses",
@@ -885,12 +826,7 @@
           "combined": true,
           "header": "Authorization",
           "scheme": "bearer"
-        },
-        "modelIds": [
-          "subq-savant-1.4-free",
-          "muse-ember-1.1",
-          "muse-ember-1.1-free"
-        ]
+        }
       },
       {
         "format": "claude",
@@ -903,11 +839,7 @@
           "header": "x-api-key",
           "scheme": "raw",
           "anthropicVersion": true
-        },
-        "modelIds": [
-          "qwen4-max",
-          "minimax-m4"
-        ]
+        }
       },
       {
         "format": "gemini",
@@ -919,17 +851,15 @@
           "combined": true,
           "header": "x-goog-api-key",
           "scheme": "raw"
-        },
-        "modelIds": [
-          "gemini-4-argon"
-        ]
+        }
       }
     ]
   },
   "opencode": {
     "baseUrl": "https://opencode.ai",
     "headers": {
-      "User-Agent": "kitsune-router"
+      "User-Agent": "kitsune-router",
+      "Authorization": "Bearer public"
     },
     "noAuth": true,
     "format": "openai"
@@ -945,7 +875,6 @@
       "header": "Authorization",
       "scheme": "bearer"
     },
-    "authProbeModel": "deepseek-v4.1-flash",
     "transports": [
       {
         "format": "openai",

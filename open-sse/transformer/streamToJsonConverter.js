@@ -3,8 +3,9 @@ import { consumeSSEStream, parseSSEEvent, streamEventPayload, SSE_COMPLETION_GRA
 import { createResponsesStreamState } from "../utils/responsesStreamHelpers.js";
 import { extractResponseError } from "../translator/concerns/responseError.js";
 import { STREAM_STALL_TIMEOUT_MS } from "../config/runtimeConfig.js";
+import { OPENCODE_QUOTA_PROVIDERS } from "../config/errorConfig.js";
 
-export async function convertResponsesStreamToJson(stream, { signal, onAbort, onActivity, stallTimeoutMs = STREAM_STALL_TIMEOUT_MS } = {}) {
+export async function convertResponsesStreamToJson(stream, { signal, onAbort, onActivity, provider, stallTimeoutMs = STREAM_STALL_TIMEOUT_MS } = {}) {
   let response = { id: `resp_${Date.now()}`, object: "response", created_at: Math.floor(Date.now() / 1000), status: "in_progress" };
   const state = createResponsesStreamState({ collectOutput: true });
   let serviceTier;
@@ -23,7 +24,9 @@ export async function convertResponsesStreamToJson(stream, { signal, onAbort, on
       return !state.hasFinalUsage;
     }
     serviceTier = getResponseServiceTier(parsed) ?? serviceTier;
-    const error = extractResponseError(parsed);
+    // Preserve OpenCode quota metadata attached to an error frame before
+    // reducing the stream to a single Responses object.
+    const error = extractResponseError(parsed, OPENCODE_QUOTA_PROVIDERS.has(provider) ? provider : null);
     if (parsed.response && typeof parsed.response === "object") {
       // Queue/creation metadata does not establish the delivered pricing tier.
       const { service_tier: _provisionalTier, usage: _usage, ...snapshot } = parsed.response;

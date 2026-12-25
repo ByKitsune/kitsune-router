@@ -46,16 +46,18 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
-async function dispatch({ source = "openai", model = "glm-5.3", ua, rawHeaders, provider = "opencode-go" } = {}) {
+async function dispatch({ source = "openai", model = "glm-5.3", ua, rawHeaders, provider = "opencode-go",
+  connectionId = "synthetic-account", apiKey, extraBody, credentials = { apiKey: "synthetic-provider-key", providerSpecificData: {} } } = {}) {
   const body = source === "openai-responses"
     ? { input: "fixture", max_output_tokens: 32 }
     : source === "gemini"
       ? { contents: [{ role: "user", parts: [{ text: "fixture" }] }], generationConfig: { maxOutputTokens: 32 } }
       : { messages: [{ role: "user", content: "fixture" }], max_tokens: 32 };
   const headers = rawHeaders || { ...(ua ? { "user-agent": ua } : {}), authorization: "Bearer incoming-secret", "x-opencode-session": "caller-session" };
+  Object.assign(body, extraBody);
   const result = await handleChatCore({
     body: { model, stream: false, ...body }, modelInfo: { provider, model },
-    credentials: { apiKey: "synthetic-provider-key", providerSpecificData: {} }, connectionId: "synthetic-account",
+    credentials, connectionId, apiKey,
     sourceFormatOverride: source, userAgent: ua,
     clientRawRequest: { endpoint: source === "claude" ? "/v1/messages" : source === "openai-responses" ? "/v1/responses" : "/v1/chat/completions", headers, body },
     log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn() },
@@ -77,7 +79,7 @@ describe("Go transport identity and subscription notice", () => {
   });
 
   it("describes quota references and the opt-in Extra Usage balance fallback", () => {
-    expect(goRegistry.display.notice.text).toContain("https://opencode.ai/v2/docs/console/go/");
+    expect(goRegistry.display.notice.text).toContain("https://opencode.ai/docs/console/go/");
     expect(goRegistry.display.notice.text).toMatch(/quota|allowance/i);
     expect(goRegistry.display.notice.text).toMatch(/Extra Usage/);
     expect(goRegistry.display.notice.text).toMatch(/enabled/i);
@@ -93,7 +95,7 @@ describe("Go transport identity and subscription notice", () => {
   ])("keeps caller identity and auth on %s → %s", async (source, model, path) => {
     const caller = "real-coding-client/2.4";
     const wire = await dispatch({ source, model, ua: caller });
-    expect(wire.url).toBe(`https://opencode.ai/zen/go/v1/${path}`); // Existing config, not a live-compatibility claim.
+    expect(wire.url).toBe(`https://opencode.ai/inference/go/${path === "messages" ? "anthropic" : "openai"}/v1/${path}`);
     expect(wire.headers.get("user-agent")).toBe(caller);
     if (path === "messages") expect(wire.headers.get("x-api-key")).toBe("synthetic-provider-key");
     else expect(wire.headers.get("authorization")).toBe("Bearer synthetic-provider-key");
@@ -133,6 +135,54 @@ describe("Go transport identity and subscription notice", () => {
     expect(resolveTransport("opencode-go", "openai").headers).not.toHaveProperty("x-opencode-session");
   });
 
+  it.each(["opencode-go", "opencode-zen"])("keeps native fork affinity and the selected key separate on %s", async provider => {
+    const rawHeaders = new Headers({
+      "User-Agent": "opencode/latest/2.6.7/cli", "x-opencode-session-id": "child",
+      "x-opencode-session": "parent", "x-session-affinity": "parent", "x-opencode-project": "private-project",
+      authorization: "Bearer router-secret", cookie: "private",
+    });
+    const wire = await dispatch({ provider, rawHeaders });
+    expect(wire.headers.get("user-agent")).toBe("opencode/latest/2.6.7/cli");
+    expect(wire.headers.get("x-opencode-session")).toBe("parent");
+    expect(wire.headers.get("authorization")).toBe("Bearer synthetic-provider-key");
+    expect(JSON.stringify([...wire.headers])).not.toMatch(/private|router-secret|child|Bearer public/);
+  });
+
+  it.each([
+    [{ "X-Claude-Code-Session-Id": "caller-conversation" }, {}],
+    [{ session_id: "caller-conversation" }, {}],
+    [{ "x-opencode-session": "caller-conversation" }, {}],
+    [{}, { prompt_cache_key: "caller-conversation" }],
+    [{}, { metadata: { session_id: "caller-conversation" } }],
+  ])("keeps stable opaque Go IDs scoped to the caller and connection: %j %j", async (rawHeaders, extraBody) => {
+    const options = { rawHeaders, extraBody, ua: "coding-agent/1", apiKey: "router-key" };
+    const id = async extra => (await dispatch({ ...options, ...extra })).headers.get("x-opencode-session");
+    const session = await id();
+    expect(session).toMatch(/^ses_[0-9a-f]{32}$/);
+    expect(await id({ model: "gpt-6-luna", source: "openai-responses" })).toBe(session);
+    expect(await id({ connectionId: "other-account" })).not.toBe(session);
+    expect(await id({ apiKey: "other-key" })).not.toBe(session);
+    expect(await id({ provider: "opencode-zen" })).toBeNull();
+    expect(JSON.stringify(proxyAwareFetch.mock.calls.map(([, init]) => init.headers))).not.toMatch(/caller-conversation|router-key/);
+  });
+
+  it("never derives a conversation from transient IDs, a user, or invalid headers", async () => {
+    const wire = await dispatch({
+      rawHeaders: { "x-client-request-id": "one-request", "x-session-id": "one, two", "x-claude-code-session-id": "x".repeat(257) },
+      extraBody: { metadata: { user_id: "fixture-user" } }, ua: "editor/1.7", apiKey: "fixture",
+    });
+    expect(wire.headers.has("x-opencode-session")).toBe(false);
+  });
+
+  it("keeps conversations distinct when two prompts share a cache key", async () => {
+    const identify = async (conversation_id, prompt_cache_key) => (await dispatch({
+      rawHeaders: {}, extraBody: { conversation_id, prompt_cache_key }, apiKey: "fixture",
+    })).headers.get("x-opencode-session");
+    const id = await identify("conversation-a", "shared");
+    expect(id).toBe(await identify("conversation-a", "changed"));
+    expect(id).not.toBe(await identify("conversation-b", "shared"));
+  });
+
   it("does not replace a more specific transport identity", async () => {
     const transport = resolveTransport("opencode-go", "openai");
     const previous = transport.headers;
@@ -146,10 +196,12 @@ describe("Go transport identity and subscription notice", () => {
   });
 
   it("keeps concurrent caller identities request-local", async () => {
-    await Promise.all([dispatch({ ua: "editor-a/1" }), dispatch({ ua: "editor-b/1" })]);
+    const credentials = Object.freeze({ apiKey: "synthetic-provider-key" });
+    await Promise.all([dispatch({ ua: "editor-a/1", credentials }), dispatch({ ua: "editor-b/1", credentials })]);
     const agents = proxyAwareFetch.mock.calls.map(([, init]) => new Headers(init.headers).get("user-agent"));
     expect(agents.sort()).toEqual(["editor-a/1", "editor-b/1"]);
     expect(resolveTransport("opencode-go", "openai").headers["User-Agent"]).toBe(BRAND.binary);
+    expect(credentials).toEqual({ apiKey: "synthetic-provider-key" });
   });
 
   it("keeps Go caller forwarding separate from OpenAI's gateway identity", async () => {

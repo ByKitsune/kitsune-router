@@ -15,6 +15,7 @@ import { getProviderIconSrc, markProviderIconMissing } from "@/shared/utils/prov
 import { Card, Button, Modal, OAuthModal, KiroOAuthWrapper, CursorAuthModal, ZedAuthModal, IFlowCookieModal, GitLabAuthModal, Select, EditConnectionModal, NoAuthProxyCard, ConfirmModal } from "@/shared/components";
 import { OAUTH_PROVIDERS, APIKEY_PROVIDERS, FREE_PROVIDERS, FREE_TIER_PROVIDERS, WEB_COOKIE_PROVIDERS, getProviderAlias, isOpenAICompatibleProvider, isAnthropicCompatibleProvider } from "@/shared/constants/providers";
 import { getConnectionHoldStatus } from "@/shared/utils/connectionStatus";
+import { connectionValidationResult, isOpenCodeKeyProvider } from "@/shared/utils/connectionValidation";
 import { UPSTREAM_ACCOUNT_POLICY_DENIED } from "open-sse/config/errorConfig.js";
 import { routableAccount } from "@/shared/utils/enabledModels.js";
 import { getModelsByProviderId, getModelKind, filterAdvertisedModels } from "@/shared/constants/models";
@@ -876,6 +877,7 @@ function ProviderDetail({ providerId }) {
 
     let passed = 0;
     let failed = 0;
+    let warnings = 0;
 
     try {
       for (let index = 0; index < connections.length; index += 1) {
@@ -886,6 +888,7 @@ function ProviderDetail({ providerId }) {
             completed: index,
             passed,
             failed,
+            warnings,
             stopped: true,
           });
           break;
@@ -898,43 +901,42 @@ function ProviderDetail({ providerId }) {
           [connection.id]: { state: "testing", error: null },
         }));
 
+        let outcome;
+        const openCode = isOpenCodeKeyProvider(connection.provider);
         try {
           const res = await fetch(`/api/providers/${encodeURIComponent(connection.id)}/test`, { method: "POST", signal });
           const data = await res.json();
           if (signal.aborted) return;
-          const valid = res.ok && data.valid === true;
-
-          if (valid) {
-            passed += 1;
+          if (openCode && data?.code === UPSTREAM_ACCOUNT_POLICY_DENIED) {
+            outcome = { state: "failed", code: UPSTREAM_ACCOUNT_POLICY_DENIED };
+          } else if (openCode) {
+            const result = connectionValidationResult(connection.provider, res.ok, data);
+            outcome = { state: result.variant === "error" ? "failed" : result.variant, label: result.label };
           } else {
-            failed += 1;
-          }
-
-          setOneByOneResults((prev) => ({
-            ...prev,
-            [connection.id]: {
+            const valid = res.ok && data.valid === true;
+            outcome = {
               state: valid ? "success" : "failed",
               error: valid ? null : (data.error || null),
               code: valid ? null : data.code,
-            },
-          }));
+            };
+          }
         } catch (error) {
           if (signal.aborted) return;
-          failed += 1;
-          setOneByOneResults((prev) => ({
-            ...prev,
-            [connection.id]: {
-              state: "failed",
-              error: error.message || "Test failed",
-            },
-          }));
+          outcome = openCode
+            ? { state: "warning", label: connectionValidationResult(connection.provider, false).label }
+            : { state: "failed", error: error.message || "Test failed" };
         }
+        if (outcome.state === "success") passed++;
+        else if (outcome.state === "warning") warnings++;
+        else failed++;
+        setOneByOneResults((prev) => ({ ...prev, [connection.id]: outcome }));
 
         setOneByOneSummary({
           total: connections.length,
           completed: index + 1,
           passed,
           failed,
+          warnings,
           stopped: false,
         });
 
@@ -1911,6 +1913,7 @@ function ProviderDetail({ providerId }) {
                     <span>Completed: {oneByOneSummary.completed}</span>
                     <span>Passed: {oneByOneSummary.passed}</span>
                     <span>Failed: {oneByOneSummary.failed}</span>
+                    {oneByOneSummary.warnings > 0 && <span><span>Warning</span>: {oneByOneSummary.warnings}</span>}
                     {oneByOneSummary.stopped && (
                       <span className="text-amber-600 dark:text-amber-400">Stopped</span>
                     )}

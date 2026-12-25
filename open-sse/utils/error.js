@@ -2,7 +2,7 @@ import { googleRpcError } from "../services/googleEligibility.js";
 import {
   CLAUDE_EXTRA_USAGE_DENIAL, ERROR_TYPES, DEFAULT_ERROR_MESSAGES, GOOGLE_QUOTA_RESET_HINTS,
   GOOGLE_RPC_HTTP, GOOGLE_RPC_STATUSES, GROQ_REQUEST_TOKEN_BUDGET_CODE, MAX_RATE_LIMIT_COOLDOWN_MS,
-  NON_RETRYABLE_ROUTER_CODES, OPENCODE_FREE_LIMIT_MESSAGE, OPENCODE_QUOTA_CODES, OPENCODE_QUOTA_PROVIDERS, REQUEST_REFUSAL_PATTERN,
+  NON_RETRYABLE_ROUTER_CODES, OPENCODE_LIMIT_CODES, OPENCODE_OVERLOAD_CODE, OPENCODE_QUOTA_PROVIDERS, REQUEST_REFUSAL_PATTERN,
   UPSTREAM_ACCOUNT_POLICY_DENIED, UPSTREAM_REQUEST_BLOCKED, UPSTREAM_ERROR_BODY_TIMEOUT_MS, UPSTREAM_ERROR_DETAIL_LIMITS,
 } from "../config/errorConfig.js";
 import { HTTP_STATUS } from "../config/runtimeConfig.js";
@@ -17,8 +17,11 @@ import { ACCESS_DECISION, classifyProviderAccess } from "../services/providerAcc
 import { mergeUsageSnapshot } from "./usageTracking.js";
 import { redactClientDiagnostic, safeClientMessage, sanitizeClientError } from "./clientErrors.js";
 import { readAntigravityPolicyDenial } from "./antigravityPolicy.js";
+import { classifyOpenCodeQuota, isOpenCodeOverload, openCodeDeadline, openCodeRetryAt } from "./opencodeQuota.js";
+import { parseQuotaTimestamp } from "./quotaTimestamp.js";
 
 export { extractResetsAtMs } from "../services/accountFallback.js";
+export { openCodeRetryAt, parseQuotaTimestamp };
 
 export const MAX_UPSTREAM_ERROR_BYTES = 8192;
 export const MAX_UPSTREAM_ACCOUNTING_BYTES = 128 * 1024;
@@ -485,8 +488,34 @@ export async function parseUpstreamError(response, executor = null, onResponseBo
       ...([401, 403].includes(response.status) ? { requestScoped: true } : {}) };
   }
   if (OPENCODE_QUOTA_PROVIDERS.has(executor?.provider) && RESET_BEARING_STATUSES.has(response.status)) {
-    const openCode = parseOpenCodeQuota(response, capture.complete && !capture.truncated ? bodyText : "");
-    if (openCode) return { statusCode: response.status, message: message || DEFAULT_ERROR_MESSAGES[response.status], ...diagnostics, ...openCode };
+    const now = Date.now();
+    const headerReset = openCodeRetryAt(response, now);
+    const openCode = diagnosticComplete && classifyOpenCodeQuota(response.status, parsed ?? bodyText, headerReset, now);
+    if (openCode) return { ...diagnostics, ...openCode };
+    if (executor.provider === "opencode" && response.status === 429 && diagnosticComplete && isOpenCodeOverload(bodyText)) {
+      return { ...diagnostics, statusCode: 429, code: OPENCODE_OVERLOAD_CODE, type: "server_error",
+        message: "The inference service is overloaded. Please try again later.", resetsAtMs: headerReset };
+    }
+    const hint = diagnosticComplete ? extractResetsAtMs(null, message, now) : null;
+    if (response.status === 429 || hint || response.headers.has("retry-after") || response.headers.has("retry-after-ms")) {
+      // An invalid/contradictory envelope cannot label itself as one of the
+      // confirmed conditions shown by the dashboard.
+      if (OPENCODE_LIMIT_CODES.has(diagnostics.code)) delete diagnostics.code;
+      if (response.status === 429 && (diagnostics.param || diagnostics.type === ERROR_TYPES[400].type)) {
+        return { statusCode: 429, ...diagnostics, message: message || DEFAULT_ERROR_MESSAGES[429],
+          resetsAtMs: headerReset, requestScoped: true, noReplay: true };
+      }
+      const messageReset = openCodeDeadline(hint, now);
+      const resetsAtMs = headerReset ?? messageReset;
+      // Later routing layers also parse retry wording. Never let a rejected
+      // interval reappear in an account lock or the client's Retry-After.
+      const safe = hint && !messageReset ? null : message;
+      const throttle = response.status === 429 || classifyAvailabilityError(response.status, message, diagnostics).kind === "quota";
+      const reason = throttle && (!safe || /^rate limit exceeded\.?$/i.test(safe))
+        ? `The upstream service rate limited this request. ${resetsAtMs ? "Wait until the reported reset." : "No reset time was provided."}`
+        : safe || DEFAULT_ERROR_MESSAGES[response.status];
+      return { statusCode: response.status, ...diagnostics, message: reason, resetsAtMs };
+    }
   }
   const structuredReset = routing?.resetsAtMs ? routing : null;
   let structuredHeaderReset = structuredReset ? extractResetsAtMs(response, null) : null;
@@ -697,20 +726,6 @@ export function parseGoogleRetryDeadline(status, error, now = Date.now()) {
   };
 }
 
-export function parseQuotaTimestamp(value) {
-  if (typeof value !== "string") return null;
-  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/.exec(value);
-  if (!match) return null;
-  const [, year, month, day, hour, minute, second, fraction, zone] = match;
-  const y = Number(year), m = Number(month), d = Number(day);
-  if (y < 1 || m < 1 || m > 12 || d < 1 || d > new Date(Date.UTC(y, m, 0)).getUTCDate() ||
-      Number(hour) > 23 || Number(minute) > 59 || Number(second) > 59 ||
-      (zone !== "Z" && (Number(zone.slice(1, 3)) > 23 || Number(zone.slice(4)) > 59))) return null;
-  const parsed = Date.parse(value);
-  if (!Number.isFinite(parsed)) return null;
-  return parsed + (fraction?.length > 3 && /[1-9]/.test(fraction.slice(3)) ? 1 : 0);
-}
-
 const DETAIL_PATH_SEGMENT = /^[A-Za-z0-9_.-]{1,64}$/;
 
 // FastAPI-style errors use `detail`: a string, or a list of { loc, msg, type }.
@@ -819,50 +834,6 @@ function readDiagnostics(response, json, bodyText) {
 // because several providers (Anthropic org limits, Antigravity quota) report
 // quota exhaustion there instead of 429, and 402 for credit/billing resets.
 const RESET_BEARING_STATUSES = new Set([402, 403, 429, 500, 502, 503, 504, 529]);
-
-export function openCodeRetryAt(response, now = Date.now()) {
-  const millis = response.headers.get("retry-after-ms")?.trim();
-  const millisecondReset = /^\d+$/.test(millis || "") ? now + Number(millis) : null;
-  if (millisecondReset > now && Number.isFinite(new Date(millisecondReset).getTime())) return millisecondReset;
-  const standardReset = retryAfterDateMs(response.headers.get("retry-after"), now);
-  return standardReset !== null && Number.isFinite(new Date(standardReset).getTime()) ? standardReset : null;
-}
-
-function parseOpenCodeQuota(response, bodyText) {
-  const now = Date.now();
-  const headerReset = openCodeRetryAt(response, now);
-  let body;
-  try { body = JSON.parse(bodyText); } catch { /* A proxy may return a non-JSON error. */ }
-  const error = body?.error;
-  const info = error?.status === "RESOURCE_EXHAUSTED" && error?.code === response.status && Array.isArray(error.details)
-    ? error.details.slice(0, GOOGLE_QUOTA_RESET_HINTS.maxDetails).find(detail =>
-      detail?.["@type"] === GOOGLE_QUOTA_RESET_HINTS.errorInfoType && detail.domain === "opencode.ai")
-    : null;
-  const subtype = info?.reason ?? error?.type ?? error?.code;
-  const metadata = info?.metadata ?? body?.metadata;
-  const metadataReset = parseQuotaTimestamp(metadata?.resetsAt);
-  const resetsAtMs = headerReset ?? (metadataReset > now ? metadataReset : null);
-
-  if (response.status === 429) {
-    const quota = (code, message) => ({ type: "rate_limit_error", code, message, resetsAtMs });
-    switch (subtype) {
-      case "FreeUsageLimitError":
-        return quota(OPENCODE_QUOTA_CODES.free, OPENCODE_FREE_LIMIT_MESSAGE);
-      case "GoUsageLimitError": {
-        const window = ["5 hour", "weekly", "monthly"].includes(metadata?.limitName) ? `${metadata.limitName.replace(" ", "-")} ` : "";
-        return quota(OPENCODE_QUOTA_CODES.go, `The ${window}plan usage limit was reached. Check your plan usage for the reset time.`);
-      }
-      case "BudgetLimitError":
-        return metadata?.coverage === "models"
-          ? quota(OPENCODE_QUOTA_CODES.modelBudget, "The spend limit for this model was reached. Choose another model or wait for the limit to reset.")
-          : quota(OPENCODE_QUOTA_CODES.workspaceBudget, "The workspace spend limit was reached. Model use can resume after the spend limit resets.");
-    }
-  }
-  if (response.status === 402 && subtype === "CreditLimitExceeded") {
-    return { type: "billing_error", code: "insufficient_credits", message: "The upstream account has insufficient credits.", resetsAtMs };
-  }
-  return headerReset ? { resetsAtMs: headerReset } : null;
-}
 
 function safeDiagnostic(value) {
   return redactClientDiagnostic(value) || undefined;

@@ -17,6 +17,7 @@ import { validateAudioKey } from "@/lib/network/audioKeyValidation.js";
 import { validateOpenCodeKey } from "open-sse/services/opencodeValidation.js";
 import { validateVertexConnection } from "open-sse/services/vertexProject.js";
 import { KITSUNE_API_USER_AGENT, PUBLIC_API_ORIGINS } from "open-sse/config/clientVersions.js";
+import { fetchProbe } from "../[id]/test/probeTransport.js";
 
 // Probe a webSearch/webFetch provider using its searchConfig/fetchConfig.
 // Returns true if API key is accepted (status !== 401 && !== 403).
@@ -133,6 +134,13 @@ export async function POST(request) {
       // Bind every probe, including fallback requests, to the same saved route.
       // A missing selected pool must never fall back to the default egress.
       const validationSignal = AbortSignal.any([request.signal, AbortSignal.timeout(10000)]);
+      if (provider === "opencode-go" || provider === "opencode-zen") {
+        const result = await validateOpenCodeKey(provider, apiKey,
+          (url, init) => fetchProbe(url, init, { signal: init.signal, proxy: proxyOptions, request }),
+          { signal: validationSignal });
+        if (request.signal.aborted) return NextResponse.json({ valid: false, error: "Client Closed Request" }, { status: 499 });
+        return NextResponse.json(result, { headers: { "Cache-Control": "no-store" } });
+      }
       const fetch = (url, options = {}) => proxyAwareFetch(url, {
         ...options,
         redirect: "error",
@@ -458,14 +466,6 @@ export async function POST(request) {
           } else {
             isValid = res.ok;
           }
-          break;
-        }
-
-        case "opencode-go":
-        case "opencode-zen": {
-          const result = await validateOpenCodeKey(provider, apiKey, fetch);
-          isValid = result.valid;
-          error = result.error;
           break;
         }
 

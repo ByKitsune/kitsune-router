@@ -10,8 +10,9 @@ import { getModelTargetFormat, getModelSupportedFormats } from "../../open-sse/c
 import { resolveTransport } from "../../open-sse/services/provider.js";
 
 const additions = [
-  [opencode, ["fledge-alpha-free", "ling-3.1-flash-free", "longcat-2.5-preview-free", "space-bunny-free", "mimo-v2.6-flash-free"], "https://opencode.ai/zen/v1/chat/completions"],
-  [go, ["mimo-v2.6-pro", "mimo-v2.6-flash", "longcat-2.5-preview-free", "space-bunny-free", "kimi-k3", "deepseek-v4.1-flash"], "https://opencode.ai/zen/go/v1/chat/completions"],
+  [opencode, ["fledge-alpha-free", "ling-3.1-flash-free", "longcat-2.5-preview-free", "space-bunny-free"], "https://opencode.ai/inference/v1/chat/completions"],
+  [opencode, ["mimo-v2.6-flash-free", "deepseek-v4.1-flash-free"], "https://opencode.ai/inference/openai/v1/chat/completions"],
+  [go, ["mimo-v2.6-pro", "mimo-v2.6-flash", "longcat-2.5-preview-free", "space-bunny-free", "kimi-k3", "deepseek-v4.1-flash"], "https://opencode.ai/inference/go/openai/v1/chat/completions"],
   [clinepass, ["cline-pass/glm-5.3", "cline-pass/glm-5.3-flash", "cline-pass/kimi-k3", "cline-pass/deepseek-v4.1-flash", "cline-pass/qwen3.8-max", "cline-pass/muse-spark-1.3-contributor"], "https://api.cline.bot/api/v1/chat/completions"],
   [morph, ["morph-kimik3", "morph-glm53-744b", "morph-glm53flash", "morph-dsv41flash"], "https://api.morphllm.com/v1/chat/completions"],
 ];

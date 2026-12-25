@@ -2,8 +2,8 @@ import { readModelCatalogResponse } from "open-sse/utils/modelCatalog.js";
 
 const PROBE_TIMEOUT_MS = 15_000;
 
-export function probeSignal(callerSignal) {
-  const timeout = AbortSignal.timeout(PROBE_TIMEOUT_MS);
+export function probeSignal(callerSignal, timeoutMs = PROBE_TIMEOUT_MS) {
+  const timeout = AbortSignal.timeout(timeoutMs);
   return callerSignal ? AbortSignal.any([callerSignal, timeout]) : timeout;
 }
 

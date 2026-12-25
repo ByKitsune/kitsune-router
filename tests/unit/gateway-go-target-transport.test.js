@@ -26,6 +26,7 @@ vi.mock("../../open-sse/executors/index.js", () => ({
   }),
 }));
 
+vi.mock("../../open-sse/providers/declaredCaps.js", () => ({ getDeclaredModelCaps: async () => undefined }));
 vi.mock("../../open-sse/utils/requestLogger.js", () => ({
   createRequestLogger: async () => ({
     logClientRawRequest: vi.fn(),
@@ -97,7 +98,7 @@ describe("researched Go additions dispatch to documented endpoint", () => {
         connectionId: "gateway-pending-offline", sourceFormatOverride: source,
         log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn() },
       });
-      expect(captured.url).toBe(`https://opencode.ai/zen/go/v1/${path}`);
+      expect(captured.url).toBe(`https://opencode.ai/inference/go/${target === "claude" ? "anthropic" : "openai"}/v1/${path}`);
       if (target === "claude") expect(captured.headers["x-api-key"]).toBe("offline-fixture");
       else expect(captured.headers.Authorization).toBe("Bearer offline-fixture");
       expect(captured.body).toHaveProperty(target === "claude" ? "messages" : "input");

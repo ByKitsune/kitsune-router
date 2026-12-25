@@ -12,7 +12,9 @@ import { dbg } from "../utils/debugLog.js";
 import { ANTHROPIC_API_VERSION } from "../providers/shared.js";
 import { resolveOpenAICompatibleApiType } from "../services/provider.js";
 import { stripUnsupportedParams } from "../translator/concerns/paramSupport.js";
-import { openCodeRetryAt, parseUpstreamErrorBody } from "../utils/error.js";
+import { parseErrorJson, parseUpstreamErrorBody } from "../utils/error.js";
+import { classifyOpenCodeQuota, openCodeRetryAt } from "../utils/opencodeQuota.js";
+import { classifyAvailabilityError } from "../services/accountFallback.js";
 import { providerNodeEndpoint } from "../utils/providerNodeUrl.js";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -158,17 +160,28 @@ export class BaseExecutor {
       if (!withinBudget && !alternate) return false;
       // Inspect only a response that might be discarded for a second POST,
       // including URL fallback when status retries are disabled.
+      let inspectedText;
       if (response) {
-        if (OPENCODE_QUOTA_PROVIDERS.has(this.provider) && openCodeRetryAt(response)) return DEFER_RETRY_TO_ROUTER;
-        if (await inspectRetryResponse(response, this.provider, signal) === null) return DEFER_RETRY_TO_ROUTER;
+        const openCode = OPENCODE_QUOTA_PROVIDERS.has(this.provider);
+        // Even a deadline too distant to persist locally vetoes an immediate replay.
+        if (openCode && openCodeRetryAt(response, Date.now(), Infinity)) return DEFER_RETRY_TO_ROUTER;
+        inspectedText = await inspectRetryResponse(response, this.provider, signal);
+        if (inspectedText === null) return DEFER_RETRY_TO_ROUTER;
         signal?.throwIfAborted();
         if (attemptBudget?.expired()) return DEFER_RETRY_TO_ROUTER;
+        // Relays can wrap a real quota denial in a transient HTTP status.
+        // Let the normal handler read the original response before another POST.
+        if (openCode && response.status >= 500) {
+          const failure = parseErrorJson(inspectedText) ?? inspectedText;
+          if (classifyOpenCodeQuota(response.status, failure) ||
+              classifyAvailabilityError(response.status, failure).kind === "quota") return DEFER_RETRY_TO_ROUTER;
+        }
       }
       if (attempts <= 0 || (!withinBudget && !this.computeRetryDelay)) return false;
       // Hook: subclass may derive delay from the response (headers/body). null → skip retry, use fallback.
       let waitMs = delayMs;
       if (response && this.computeRetryDelay) {
-        const dynamic = await this.computeRetryDelay(response, retryAttemptsByUrl[urlIndex] + 1, delayMs, { signal, withinBudget });
+        const dynamic = await this.computeRetryDelay(response, retryAttemptsByUrl[urlIndex] + 1, delayMs, { signal, withinBudget, inspectedText });
         if (dynamic === false || dynamic === DEFER_RETRY_TO_ROUTER) return dynamic;
         if (dynamic != null) waitMs = dynamic;
       }

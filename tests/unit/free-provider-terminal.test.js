@@ -51,7 +51,8 @@ describe("OpenCode Free request refusals", () => {
     const { response } = await executor.execute({ ...options, model: "big-pickle" });
     expect(retryVetoed(response)).toBe(true);
     const error = await parseUpstreamError(response, executor);
-    expect(error.statusCode).toBe(403);
+    expect(error).toMatchObject({ statusCode: 403, code: "upstream_request_blocked", noReplay: true, requestScoped: true });
+    expect(error.message).toContain("official client");
     expect(error.providerAccessFailure).toBeUndefined();
     expect(proxyAwareFetch).toHaveBeenCalledOnce();
   });

@@ -25,7 +25,7 @@ describe.each(formats)("OpenCode free GLM hosted Chat body from %s", format => {
     const body = translate(format, effortFields(format, effort));
     const executor = new OpenCodeExecutor();
     const sent = executor.transformRequest(MODEL, body, false, { connectionId: "synthetic-free-glm" });
-    expect(executor.buildUrl(MODEL)).toBe("https://opencode.ai/zen/v1/chat/completions");
+    expect(executor.buildUrl(MODEL)).toBe("https://opencode.ai/inference/v1/chat/completions");
     expect(sent.model).toBe("glm-5.3-flash-free");
     expect(sent.reasoning_effort).toBe(effort);
     expect(sent).not.toHaveProperty("thinking");

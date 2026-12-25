@@ -7,8 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // Its listed Chat URL is https://opencode.ai/inference/go/openai/v1/chat/completions.
 // Provider-scoped capabilities come from the captured models.dev catalog
 // (2026-10-29, sha256 a0af14e6709252ef4da167c43df2de1926e6116b0204859fe3c9e865dea5a38a).
-// The /zen URL asserted below is the existing repository configuration, not a
-// claim that its legacy compatibility or any account entitlement was verified.
+// These offline checks do not establish account entitlement.
 // Free-tier Chat is not inferred to work outside OpenCode:
 // https://opencode.ai/v2/docs/console/api/inference/#authentication
 const io = vi.hoisted(() => ({
@@ -451,7 +450,7 @@ describe("Go Kimi deferred tools at the public Messages boundary", () => {
     expect(body).toEqual(before);
     expect(io.sent).toHaveLength(1);
     const { url, body: wire } = io.sent[0];
-    expect(url).toBe("https://opencode.ai/zen/go/v1/chat/completions");
+    expect(url).toBe("https://opencode.ai/inference/go/openai/v1/chat/completions");
     expect(io.sent[0].headers["user-agent"]).toBe("synthetic-client");
     expect(wire).toMatchObject({ model: "kimi-k3.1-pro", reasoning_effort: "high", max_tokens: 37,
       tools: [{ type: "function", function: { name: "lookup", description: "Existing tool", parameters: existing.input_schema } }] });

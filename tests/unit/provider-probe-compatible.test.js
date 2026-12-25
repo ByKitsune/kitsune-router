@@ -15,6 +15,7 @@ vi.mock("open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: io.proxy, getE
 vi.mock("@/sse/handlers/chat.js", () => ({ handleChat: io.chat }));
 
 import { POST as single } from "@/app/api/providers/[id]/test/route.js";
+import { POST as validate } from "@/app/api/providers/validate/route.js";
 import { POST as models } from "@/app/api/providers/[id]/test-models/route.js";
 import { POST as model } from "@/app/api/models/test/route.js";
 
@@ -107,8 +108,8 @@ describe("saved credential destination and disclosure", () => {
     for (const mock of [io.policy, io.public, io.local, io.proxy, io.update]) expect(mock).not.toHaveBeenCalled();
   });
 
-  it.each(["grok-web", "opencode-go", "opencode-zen"])("does not verify %s via a paid prompt or a public catalog", async provider => {
-    io.read.mockResolvedValue({ ...selected, provider });
+  it("does not verify grok-web via a paid prompt or a public catalog", async () => {
+    io.read.mockResolvedValue({ ...selected, provider: "grok-web" });
     expect(await (await run(single)).json()).toMatchObject({ valid: false, inconclusive: true });
     for (const mock of [io.public, io.local, io.proxy, io.update]) expect(mock).not.toHaveBeenCalled();
   });
@@ -139,6 +140,95 @@ describe("saved credential destination and disclosure", () => {
     const { testSingleConnection } = await import("@/app/api/providers/[id]/test/testUtils.js");
     expect(await testSingleConnection("conn", { selected: { ...selected, apiKey: "old" } })).toMatchObject({ valid: false, statusCode: 409 });
     expect(io.public).not.toHaveBeenCalled();
+    expect(io.update).not.toHaveBeenCalled();
+  });
+});
+
+describe.each([["saved", single], ["unsaved", validate]])("OpenCode %s key checks", (_, handler) => {
+  const meter = { status: "ok", percent: 0, resetsAt: "2027-01-01T00:00:00Z" };
+  const usage = { rolling: meter, weekly: meter, monthly: meter };
+  const opencode = { id: "opencode", name: "private-workspace", models: {} };
+  const policy = { connectionProxyEnabled: true, connectionProxyUrl: "http://private-proxy.invalid", strictProxy: true };
+  function check(provider, signal, fields = {}) {
+    const connection = { ...selected, provider, ...fields };
+    io.read.mockResolvedValue(connection);
+    return run(handler, signal, connection);
+  }
+
+  it.each([
+    ["opencode-go", "https://opencode.ai/inference/go/v1/usage",
+      { usage: { ...usage, monthly: { ...meter, percent: 100, status: "rate-limited" } } }, "plan_usage_limit"],
+    ["opencode-zen", "https://opencode.ai/console/api/v1/models", { opencode }, "no_accessible_models"],
+  ])("uses the configured proxy once and reports limited %s availability without health changes", async (provider, url, data, code) => {
+    io.policy.mockResolvedValue(policy);
+    io.proxy.mockResolvedValue(Response.json(data));
+    const result = await (await check(provider)).json();
+    expect(result).toMatchObject({ valid: true, error: null, code });
+    expect(JSON.stringify(result)).not.toContain("private");
+    expect(io.proxy).toHaveBeenCalledExactlyOnceWith(url, expect.objectContaining({
+      method: "GET", redirect: "error", cache: "no-store", signal: expect.any(AbortSignal),
+      headers: { Authorization: "Bearer private-proof", Accept: "application/json", "User-Agent": "kitsune-router" },
+    }), policy);
+    expect(io.proxy.mock.calls[0][1].body).toBeUndefined();
+    for (const mock of [io.public, io.local, io.loopback, io.update]) expect(mock).not.toHaveBeenCalled();
+  });
+
+  it.each(["opencode-go", "opencode-zen"])("keeps %s ambiguous responses inconclusive", async provider => {
+    const valid = provider === "opencode-go" ? { usage } : { opencode };
+    for (const [response, statusCode] of [
+      ...[403, 429, 503].map(status => [Response.json({ error: { message: "private-proof" } }, { status }), status]),
+      [new Response(null, { status: 307, headers: { location: "https://private.invalid" } }), 502],
+      [Response.json(valid, { headers: { "content-length": "99999" } }), 502],
+      [Response.json(valid, { headers: { "content-range": "bytes 0-99/300" } }), 502],
+      [catalog(["example"]), 502], [Response.json({}), 502],
+    ]) {
+      io.public.mockResolvedValueOnce(response);
+      const report = await (await check(provider)).json();
+      expect(report).toMatchObject({ valid: false, inconclusive: true, statusCode });
+      expect(JSON.stringify(report)).not.toContain("private");
+    }
+    expect(io.public.mock.calls.every(([, , options]) => options.maxRedirects === 0)).toBe(true);
+    for (const mock of [io.local, io.proxy, io.loopback, io.update]) expect(mock).not.toHaveBeenCalled();
+  });
+
+  it("cancels a pending metadata read without updating health", async () => {
+    const controller = new AbortController();
+    const cancel = vi.fn();
+    io.public.mockResolvedValue(new Response(new ReadableStream({
+      pull() { controller.abort(new Error("private-reason")); }, cancel,
+    }, { highWaterMark: 0 }), { headers: { "content-type": "application/json" } }));
+    expect((await check("opencode-go", controller.signal)).status).toBe(499);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(io.public.mock.calls[0][1].signal.aborted).toBe(true);
+    expect(io.update).not.toHaveBeenCalled();
+  });
+
+  it("does not fall back to direct egress after a proxy failure", async () => {
+    io.policy.mockResolvedValue(policy);
+    io.proxy.mockRejectedValue(new Error("[ProxyFetch] private-proxy"));
+    const report = await (await check("opencode-zen")).json();
+    expect(report).toMatchObject({ valid: false, inconclusive: true, statusCode: 503 });
+    expect(JSON.stringify(report)).not.toContain("private");
+    expect(io.proxy).toHaveBeenCalledOnce();
+    for (const mock of [io.public, io.local, io.loopback, io.update]) expect(mock).not.toHaveBeenCalled();
+  });
+
+  it("distinguishes an explicit invalid key from missing read permission", async () => {
+    io.public.mockResolvedValue(Response.json({ error: { message: "private-proof" } }, { status: 401 }));
+    const report = await (await check("opencode-zen")).json();
+    expect(report).toMatchObject({ valid: false, statusCode: 401 });
+    expect(report.inconclusive).toBeUndefined();
+    expect(JSON.stringify(report)).not.toContain("private");
+    if (handler === single) {
+      expect(io.update).toHaveBeenCalledWith(selected.id, expect.objectContaining({ testStatus: "error", errorCode: 401 }), expect.anything());
+    } else expect(io.update).not.toHaveBeenCalled();
+  });
+
+  it("does not release existing locks or backoff after a successful Go read", async () => {
+    for (const fields of [{ backoffLevel: 3 }, { modelLock_example: "2099-01-01T00:00:00Z" }, { rateLimitedUntil: "2099-01-01T00:00:00Z" }]) {
+      io.public.mockResolvedValueOnce(Response.json({ usage }));
+      expect(await (await check("opencode-go", undefined, fields)).json()).toMatchObject({ valid: true, error: null });
+    }
     expect(io.update).not.toHaveBeenCalled();
   });
 });

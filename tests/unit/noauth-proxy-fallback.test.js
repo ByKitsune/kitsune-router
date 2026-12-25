@@ -40,6 +40,7 @@ beforeAll(async () => {
 });
 
 beforeEach(async () => {
+  adapter.run("DELETE FROM _meta WHERE key = ?", ["provider-cooldown:opencode-free"]);
   for (const pool of await db.getProxyPools()) await db.deleteProxyPool(pool.id);
   await db.updateSettings({ providerStrategies: {}, requireApiKey: false, rtkEnabled: false, enableObservability: false });
   vi.spyOn(Math, "random").mockReturnValue(0);
@@ -376,6 +377,36 @@ describe("real no-auth proxy transport", () => {
     expect(await db.getProviderConnections()).toEqual([]);
   });
 
+  it("stops SDK retries on a generic OpenCode 429 without blocking a later request or the gateway limiter", async () => {
+    const hits = [];
+    await relayPools((id, _req, res) => {
+      hits.push(id);
+      if (hits.length === 1) {
+        res.writeHead(429, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { type: "rate_limit_error", message: "Rate limit exceeded" } }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }] }));
+    });
+    const first = await handleChat(request(AbortSignal.timeout(3000), "big-pickle", "oc"));
+    expect(first.status).toBe(429);
+    expect(first.headers.get("x-should-retry")).toBe("false");
+    expect(first.headers.has("retry-after")).toBe(false);
+    expect((await first.json()).error.code).toBe("rate_limit_exceeded");
+    expect(hits).toHaveLength(1);
+    const limited = await handleChat(request(AbortSignal.timeout(3000)), null, undefined, {
+      admission: { settings: {}, rateLimit: { allowed: false, limit: 1, remaining: 0, resetSeconds: 10 } },
+    });
+    expect(limited.status).toBe(429);
+    expect(limited.headers.has("x-should-retry")).toBe(false);
+    expect(limited.headers.get("retry-after")).toBe("10");
+    const next = await handleChat(request(AbortSignal.timeout(3000), "big-pickle"));
+    expect(next.status).toBe(200);
+    expect(next.headers.has("x-should-retry")).toBe(false);
+    expect(hits).toHaveLength(2);
+  });
+
   it("does not dispatch an already-cancelled chat request", async () => {
     const hits = [];
     await relayPools(id => hits.push(id));
@@ -421,6 +452,7 @@ describe("real no-auth proxy transport", () => {
       const response = await handleChat(request(AbortSignal.timeout(2000), "deepseek-v4.1-flash", paid));
       expect(response.status).toBe(429);
       expect(response.headers.get("retry-after")).toBe("60");
+      expect(response.headers.get("x-should-retry")).toBe("false");
       expect((await response.json()).error.code).toBe(code);
       expect(hits).toHaveLength(1);
     } finally {
@@ -459,16 +491,342 @@ describe("real no-auth proxy transport", () => {
     }
   });
 
+  it("retains the first Free denial within a combo even if its deadline passes during an independent attempt", async () => {
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    const hits = [];
+    await relayPools((_id, _req, res, body) => {
+      hits.push(body.model);
+      if (body.model === "big-pickle") {
+        res.writeHead(429, { "Content-Type": "application/json", "Retry-After": "1" });
+        res.end(JSON.stringify({ error: { type: "FreeUsageLimitError" } }));
+      } else if (body.model === "glm-5.3") {
+        clock.mockReturnValue(now + 2000);
+        res.writeHead(429, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { type: "GoUsageLimitError" } }));
+      } else {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ choices: [{ index: 0, message: { role: "assistant", content: "new request" }, finish_reason: "stop" }] }));
+      }
+    });
+    const combo = await db.createCombo({ name: "free-scope", models: ["oc/big-pickle", "ocg/glm-5.3", "opencode/deepseek-v4.1-flash-free"] });
+    const connection = await db.createProviderConnection({
+      provider: "opencode-go", authType: "apikey", name: "separate-go", apiKey: "synthetic", providerSpecificData: { proxyPoolId: "alpha" },
+    });
+    try {
+      const response = await handleChat(request(AbortSignal.timeout(3000), combo.name, null));
+      expect(response.status).toBe(429);
+      expect(hits).toEqual(["big-pickle", "glm-5.3"]);
+      const next = await handleChat(request(AbortSignal.timeout(3000), "deepseek-v4.1-flash-free"));
+      expect(next.status).toBe(200);
+      expect(hits).toEqual(["big-pickle", "glm-5.3", "deepseek-v4.1-flash-free"]);
+    } finally {
+      await db.deleteProviderConnection(connection.id);
+      await db.deleteCombo(combo.id);
+    }
+  });
+
+  it("keeps the OpenCode v2 child and parent affinity separate on the published Free Chat route", async () => {
+    const hits = [];
+    await relayPools((_id, req, res, body) => {
+      hits.push({ headers: req.headers, body });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ id: "offline", object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }] }));
+    });
+    const modelId = "deepseek-v4.1-flash-free";
+    const messages = [{ role: "system", content: "Caller instructions" }, { role: "user", content: "fixture" }];
+    const tools = [{ type: "function", function: { name: "Lookup", parameters: { type: "object", properties: {} } } }];
+    const client = {
+      "user-agent": "opencode/fixture/2.6.7/cli", "x-opencode-session-id": "child",
+      "x-opencode-parent-session-id": "parent", "x-opencode-session": "parent",
+      "x-session-affinity": "parent", "x-session-id": "parent",
+    };
+    const response = await handleChat(new Request("http://localhost/v1/chat/completions", {
+      method: "POST", signal: AbortSignal.timeout(3000),
+      headers: { ...client, "Content-Type": "application/json", Authorization: "Bearer synthetic-gateway-key", Cookie: "private=true" },
+      body: JSON.stringify({ model: `oc/${modelId}`, messages, tools, tool_choice: "none", reasoning_effort: "low", max_tokens: 128, stream: false }),
+    }));
+    expect(response.status).toBe(200);
+    expect(hits).toHaveLength(1);
+    expect(hits[0].headers).toMatchObject({ ...client, "x-parent-session-id": "parent",
+      "x-relay-target": "https://opencode.ai", "x-relay-path": "/inference/openai/v1/chat/completions" });
+    expect(hits[0].headers).toMatchObject({ authorization: "Bearer public", accept: "text/event-stream" });
+    for (const name of ["cookie", "x-api-key", "x-opencode-request"]) expect(hits[0].headers).not.toHaveProperty(name);
+    expect(hits[0].body).toMatchObject({ model: modelId, messages, tools, tool_choice: "none", reasoning_effort: "low", max_tokens: 128, stream: true });
+  });
+
+  it("retries a transient overload on the same relay, aggregates SSE and records the single delivered result", async () => {
+    const hits = [];
+    await relayPools((id, req, res, body) => {
+      hits.push({ id, body, path: req.headers["x-relay-path"] });
+      if (hits.length === 1) {
+        res.writeHead(429, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { type: "server_error", message: "The inference service is overloaded. Please try again later." } }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const chunks = [
+        { choices: [{ index: 0, delta: { role: "assistant", content: "resumed" }, finish_reason: null }] },
+        { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+        { choices: [], usage: { prompt_tokens: 11, completion_tokens: 2, total_tokens: 13 } },
+      ];
+      res.end(chunks.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join("") + "data: [DONE]\n\n");
+    });
+    const id = "flint-v1.1-free";
+    const response = await handleChat(request(AbortSignal.timeout(4000), id, "oc"));
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toContain("application/json");
+    expect(await response.json()).toMatchObject({
+      model: `oc/${id}`, choices: [{ message: { content: "resumed" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 11, completion_tokens: 2, total_tokens: 13 },
+    });
+    expect(hits).toHaveLength(2);
+    expect(hits[0]).toEqual(hits[1]);
+    expect(hits[1]).toMatchObject({ body: { model: id, stream: true }, path: "/inference/openai/v1/chat/completions" });
+    const { flushUsageQueue } = await import("@/lib/usageDb.js");
+    await flushUsageQueue();
+    expect(adapter.all("SELECT promptTokens, completionTokens FROM usageHistory WHERE model = ?", [id]))
+      .toEqual([{ promptTokens: 11, completionTokens: 2 }]);
+  });
+
+  it("routes independent Go dashboard tests with scoped sessions and key separation", async () => {
+    const { pingModelByKind } = await import("@/app/api/models/test/ping.js");
+    const hits = [];
+    await relayPools((id, req, res, body) => {
+      hits.push({ id, headers: req.headers, body });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ id: "test", object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }] }));
+    });
+    const connection = await db.createProviderConnection({
+      provider: "opencode-go", authType: "apikey", name: "go-fixture", apiKey: "go-synthetic-key",
+      providerSpecificData: { proxyPoolId: "alpha" },
+    });
+    try {
+      for (let i = 0; i < 2; i++) {
+        const result = await pingModelByKind("ocg/glm-5.3", "llm", undefined, { requiredConnectionId: connection.id });
+        expect(result).toMatchObject({ ok: true, status: 200 });
+      }
+      expect(hits).toHaveLength(2);
+      for (const { id, headers, body } of hits) {
+        expect(id).toBe("alpha");
+        expect(headers).toMatchObject({
+          "user-agent": expect.stringMatching(/^kitsune-router\/\d+\.\d+\.\d+$/),
+          "x-opencode-session": expect.stringMatching(/^ses_[0-9a-f]{32}$/),
+          "x-relay-path": "/inference/go/openai/v1/chat/completions",
+          authorization: "Bearer go-synthetic-key",
+        });
+        expect(headers).not.toHaveProperty("x-session-id");
+        expect(body).toMatchObject({ model: "glm-5.3", stream: false, max_tokens: 1024 });
+      }
+      expect(hits[0].headers["x-opencode-session"]).not.toBe(hits[1].headers["x-opencode-session"]);
+    } finally {
+      await db.deleteProviderConnection(connection.id);
+    }
+  });
+
+  it("distinguishes a real Free limit and a local cooldown in the dashboard's loopback test", async () => {
+    const { pingModelByKind } = await import("@/app/api/models/test/ping.js");
+    const hits = [];
+    await relayPools((_id, req, res) => {
+      hits.push(req.headers);
+      res.writeHead(429, { "Content-Type": "application/json", "Retry-After": "60" });
+      res.end(JSON.stringify({ error: { type: "FreeUsageLimitError", message: "private-diagnostic" } }));
+    });
+    const gateway = await listen(createServer(async (req, res) => {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const result = await handleChat(new Request(`http://localhost${req.url}`, {
+        method: "POST", headers: req.headers, body: Buffer.concat(chunks), signal: AbortSignal.timeout(3000),
+      }));
+      res.writeHead(result.status, Object.fromEntries(result.headers));
+      res.end(await result.text());
+    }));
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    const first = await pingModelByKind("oc/big-pickle", "llm", gateway);
+    expect(first).toMatchObject({ status: 429, code: "free_usage_limit", retryAfterSeconds: 60 });
+    expect(first.error).toContain("OpenCode Free usage limit reached.");
+    clock.mockReturnValue(now + 3000);
+    const second = await pingModelByKind("oc/deepseek-v4.1-flash-free", "llm", gateway);
+    expect(second).toMatchObject({ status: 429, code: "free_usage_limit", retryAfterSeconds: 57 });
+    expect(second.error).toContain("No new request was sent upstream.");
+    expect(JSON.stringify([first, second])).not.toContain("private-diagnostic");
+    expect(hits).toHaveLength(1);
+    expect(hits[0].authorization).toBe("Bearer public");
+    expect(hits[0]).not.toHaveProperty("x-kitsune-router-cli-token");
+  });
+
+  it("stops a pending overload retry if another request establishes a Free cooldown", async () => {
+    const { recordOpenCodeFreeCooldown } = await import("@/sse/services/opencodeFreeCooldown.js");
+    const hits = [];
+    const started = Promise.withResolvers();
+    await relayPools((id, _req, res) => {
+      hits.push(id);
+      res.writeHead(429, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { type: "server_error", message: "The inference service is overloaded." } }));
+      started.resolve();
+    });
+    const pending = handleChat(request(AbortSignal.timeout(4000), "flint-v1.1-free"));
+    await started.promise;
+    await recordOpenCodeFreeCooldown(Date.now() + 60_000);
+    const response = await pending;
+    expect(response.status).toBe(429);
+    expect((await response.json()).error).toMatchObject({
+      code: "free_usage_limit", message: expect.stringContaining("No new request was sent"),
+    });
+    expect(hits).toHaveLength(1);
+  });
+
+  it.each([
+    ["quota with retry veto", "http", false],
+    ["typed quota wrapped in 503", "wrapped", false],
+    ["embedded JSON", "json", false],
+    ["embedded JSON with a reset header", "json-header", false],
+    ["embedded JSON during stream setup", "json-header", true],
+    ["buffered Chat SSE", "sse", false],
+    ["buffered Chat SSE with a reset header", "sse-header", false],
+    ["live Chat SSE with a reset header", "sse-header", true],
+    ["buffered Chat choice error", "choice", false],
+    ["live Chat SSE", "sse", true],
+    ["live Chat choice error", "choice", true],
+    ["buffered Responses SSE", "responses", false],
+    ["live Responses SSE", "responses", true],
+  ])("shares a verified Free reset from %s without sending again", async (_name, kind, stream) => {
+    const hits = [];
+    const now = Date.now();
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const error = { type: "FreeUsageLimitError", message: "private-raw-detail" };
+    const header = kind.endsWith("-header") ? { "retry-after-ms": "48000" } : {};
+    const metadata = { resetsAt: new Date(now + (kind.endsWith("-header") ? 15_000 : 48_000)).toISOString(), workspace: "private-workspace" };
+    await relayPools((id, _req, res) => {
+      hits.push(id);
+      if (["http", "wrapped", "json", "json-header"].includes(kind)) {
+        res.writeHead(kind === "http" ? 429 : kind === "wrapped" ? 503 : 200, {
+          "Content-Type": "application/json", ...header, ...(kind === "http" && { "x-should-retry": "false" }),
+        });
+        res.end(JSON.stringify({ type: "error", error, metadata }));
+        return;
+      }
+      const frame = kind === "responses"
+        ? { type: "response.failed", response: { id: "resp_quota", status: "failed", error,
+            metadata: { resetsAt: new Date(now + 3600_000).toISOString() } }, metadata }
+        : kind === "choice" ? { choices: [{ index: 0, delta: { error: { ...error, metadata } } }] }
+          : { type: "error", error, metadata };
+      res.writeHead(200, { "Content-Type": "text/event-stream", ...header });
+      res.end(`data: ${JSON.stringify(frame)}\n\ndata: [DONE]\n\n`);
+    });
+    const id = kind === "responses" ? "muse-ember-1.1-free" : "big-pickle";
+    const first = await handleChat(new Request("http://localhost/v1/chat/completions", {
+      method: "POST", signal: AbortSignal.timeout(4000), headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: `oc/${id}`, stream, messages: [{ role: "user", content: "fixture" }] }),
+    }));
+    if (stream && kind !== "json-header") {
+      expect(first.status).toBe(200);
+      const wire = await first.text();
+      expect(wire).toContain("free_usage_limit");
+      expect(wire).not.toMatch(/private-|noReplay|resetsAtMs|"finish_reason":"stop"/);
+    } else {
+      expect(first.status).toBe(429);
+      expect(first.headers.get("retry-after")).toBe("48");
+      expect(first.headers.get("x-should-retry")).toBe("false");
+      expect((await first.json()).error.code).toBe("free_usage_limit");
+    }
+    const next = await handleChat(request(AbortSignal.timeout(2000), "another-model"));
+    expect(next.status).toBe(429);
+    expect(next.headers.get("retry-after")).toBe("48");
+    expect(next.headers.get("x-should-retry")).toBe("false");
+    expect((await next.json()).error.message).toContain("No new request was sent");
+    expect(hits).toHaveLength(1);
+    expect(await db.getProviderConnections()).toEqual([]);
+  });
+
+  it.each([true, false])("ignores echoed Chat metadata on a quota in a choice (stream=%s)", async stream => {
+    const now = Date.now();
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const metadata = { resetsAt: new Date(now + 86400_000).toISOString() };
+    const frame = { object: "chat.completion.chunk", metadata, choices: [
+      { index: 0, delta: { error: { type: "FreeUsageLimitError" } } },
+    ] };
+    await relayPools((_id, _req, res) => {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.end(`data: ${JSON.stringify(frame)}\n\ndata: [DONE]\n\n`);
+    });
+    const first = await handleChat(new Request("http://localhost/v1/chat/completions", {
+      method: "POST", signal: AbortSignal.timeout(3000), headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "oc/big-pickle", stream, metadata, messages: [{ role: "user", content: "fixture" }] }),
+    }));
+    expect(await first.text()).toContain("free_usage_limit");
+    const next = await handleChat(request(AbortSignal.timeout(2000), "big-pickle"));
+    expect(next.status).toBe(429);
+    expect(next.headers.get("retry-after")).toBeNull();
+    expect((await next.json()).error.message).toContain("No new request was sent");
+  });
+
+  it("does not let a malformed stored deadline or a diagnostic code alone block every Free request", async () => {
+    const key = "provider-cooldown:opencode-free";
+    const until = Date.now() * 2;
+    adapter.run("INSERT INTO _meta(key, value) VALUES(?, ?)", [key, JSON.stringify({ until, resetsAtMs: until })]);
+    const hits = [];
+    await relayPools((id, _req, res) => {
+      hits.push(id);
+      res.writeHead(429, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { type: "invalid_request_error", param: "messages", code: "free_usage_limit", message: "Invalid input" } }));
+    });
+    for (const id of ["big-pickle", "mimo-v2.6-flash-free"]) {
+      const response = await handleChat(request(AbortSignal.timeout(2000), id));
+      expect(response.status).toBe(429);
+    }
+    expect(hits).toHaveLength(2);
+  });
+
+  it("stops after a late quota frame, retains partial output and records the measured usage exactly once", async () => {
+    const hits = [];
+    const id = "iceman-free";
+    await relayPools((poolId, _req, res) => {
+      hits.push(poolId);
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const events = [
+        { choices: [{ index: 0, delta: { role: "assistant", content: "Partial text" } }] },
+        { type: "error", error: { type: "FreeUsageLimitError", message: "private message" },
+          usage: { prompt_tokens: 17, completion_tokens: 3, total_tokens: 20 }, metadata: { workspace: "private workspace" } },
+        { choices: [{ index: 0, delta: { content: "must not appear" }, finish_reason: "stop" }] },
+      ];
+      res.end(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join("") + "data: [DONE]\n\n");
+    });
+    const first = await handleChat(new Request("http://localhost/v1/chat/completions", {
+      method: "POST", signal: AbortSignal.timeout(3000), headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: `oc/${id}`, stream: true, messages: [{ role: "user", content: "fixture" }] }),
+    }));
+    expect(first.status).toBe(200);
+    const wire = await first.text();
+    expect(wire).toContain("Partial text");
+    expect(wire.match(/free_usage_limit/g)).toHaveLength(1);
+    expect(wire).not.toMatch(/private|must not appear|"finish_reason":"stop"/);
+    const next = await handleChat(request(AbortSignal.timeout(2000), "big-pickle"));
+    expect(next.status).toBe(429);
+    expect(next.headers.get("retry-after")).toBeNull();
+    expect(hits).toHaveLength(1);
+    const { flushUsageQueue } = await import("@/lib/usageDb.js");
+    await flushUsageQueue();
+    expect(adapter.all("SELECT promptTokens, completionTokens FROM usageHistory WHERE model = ?", [id]))
+      .toEqual([{ promptTokens: 17, completionTokens: 3 }]);
+  });
+
   it("pauses Free requests across models and relays until the upstream allowance resets", async () => {
     const hits = [];
     await relayPools((id, _req, res) => {
       hits.push(id);
+      if (hits.length > 1) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ id: "after-reset", object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content: "resumed" }, finish_reason: "stop" }] }));
+        return;
+      }
       res.writeHead(429, { "Content-Type": "application/json", "retry-after-ms": "-1", "retry-after": "60" });
       res.end(JSON.stringify({ error: { type: "FreeUsageLimitError", message: "Rate limit exceeded." } }));
     });
     const now = Date.now();
     const clock = vi.spyOn(Date, "now").mockReturnValue(now);
-    const firstResponse = await handleChat(request(AbortSignal.timeout(2000)));
+    const firstResponse = await handleChat(request(AbortSignal.timeout(2000), "deepseek-v4.1-flash-free"));
     expect(firstResponse.status).toBe(429);
     expect(firstResponse.headers.get("retry-after")).toBe("60");
     expect((await firstResponse.json()).error.code).toBe("free_usage_limit");
@@ -477,12 +835,13 @@ describe("real no-auth proxy transport", () => {
     const secondResponse = await handleChat(request(AbortSignal.timeout(2000), "other-free-fixture"));
     expect(secondResponse.status).toBe(429);
     expect(secondResponse.headers.get("retry-after")).toBe("55");
-    expect((await secondResponse.json()).error.code).toBe("free_usage_limit");
+    expect((await secondResponse.json()).error).toMatchObject({ code: "free_usage_limit", message: expect.stringContaining("No new request was sent") });
     expect(hits).toHaveLength(1);
 
     clock.mockReturnValue(now + 60_001);
-    const resumed = await handleChat(request(AbortSignal.timeout(2000), "other-free-fixture"));
-    expect(resumed.status).toBe(429);
+    const resumed = await handleChat(request(AbortSignal.timeout(2000), "deepseek-v4.1-flash-free"));
+    expect(resumed.status).toBe(200);
+    expect((await resumed.json()).choices[0].message.content).toBe("resumed");
     expect(hits).toHaveLength(2);
     expect(await db.getProviderConnections()).toEqual([]);
   });

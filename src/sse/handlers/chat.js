@@ -21,13 +21,14 @@ import { getDisabledByProvider } from "@/lib/disabledModelsDb";
 import { createDisabledModelMatcher, disabledModelProviderKeys } from "@/shared/utils/disabledModels.js";
 import { getModelInfo, getComboModels, resolveModelCapabilities } from "../services/model.js";
 import { getOpenCodeFreeCooldown, recordOpenCodeFreeCooldown } from "../services/opencodeFreeCooldown.js";
+import { OPENCODE_QUOTA } from "open-sse/utils/opencodeQuota.js";
 import { handleChatCore, createChatRoutingFailure } from "open-sse/handlers/chatCore.js";
 import { DEFAULT_HEADROOM_URL } from "@/lib/headroom/detect";
 import { getTransform as getPxpipeTransform } from "@/lib/pxpipe/loader.js";
 import { appendPxpipeEvent } from "@/lib/pxpipe/events.js";
 import { createClaudeAccessError, createErrorResult, errorResponse, modelRetiredResponse, unavailableResponse } from "open-sse/utils/error.js";
 import { recordClaudeAccessFailure } from "../services/claudeConnectionState.js";
-import { MIXED_COOLDOWN_MESSAGE, OPENCODE_FREE_LIMIT_MESSAGE, OPENCODE_QUOTA_CODES, OPENCODE_QUOTA_PROVIDERS, UPSTREAM_ACCOUNT_POLICY_DENIED } from "open-sse/config/errorConfig.js";
+import { MIXED_COOLDOWN_MESSAGE, OPENCODE_FREE_COOLDOWN_MESSAGE, OPENCODE_QUOTA_CODES, OPENCODE_QUOTA_PROVIDERS, UPSTREAM_ACCOUNT_POLICY_DENIED } from "open-sse/config/errorConfig.js";
 import { handleComboChat, handleFusionChat, detectRequiredCapabilities, mediaCompatibleModels } from "open-sse/services/combo.js";
 import { classifyAvailabilityError } from "open-sse/services/accountFallback.js";
 import { augmentModelsWithCapacityAdapter, withCapacityAdapterStripping, getActiveAdapterStrategy, getCapacityAdapterModels } from "open-sse/services/capacityAdapter.js";
@@ -103,6 +104,13 @@ function withRateLimitHeaders(response, limitInfo, route = null) {
     // Never let advisory headers break a response.
     return response;
   }
+}
+
+function freeCooldownResponse(cooldown, rateLimit, trace) {
+  trace.openCodeThrottled = true;
+  log.debug("QUOTA", "OpenCode Free: active local cooldown; skipped upstream dispatch");
+  const { response } = createErrorResult(429, OPENCODE_FREE_COOLDOWN_MESSAGE, cooldown.resetsAtMs, { code: OPENCODE_QUOTA_CODES.free });
+  return withRateLimitHeaders(response, rateLimit);
 }
 
 function logGoogleDenial(connectionId, access) {
@@ -270,6 +278,12 @@ async function handleCorrelatedChat(request, clientRawRequest, serverRequestId, 
     // surviving answer. Never count executor-internal transport retries twice.
     if (correlationContext.exposeRoutes && correlationContext.attempts && response?.ok) {
       response.headers.set("x-kitsune-router-attempts", String(correlationContext.attempts));
+    }
+    // OpenCode CLI retries even a generic 429. Stop the SDK only after
+    // independent combo routes have had their chance. The inbound gateway
+    // limiter and other providers can use the same public error code.
+    if (response?.status === 429 && correlationContext.openCodeThrottled) {
+      response.headers.set("x-should-retry", "false");
     }
     return correlateResponse(response, serverRequestId, correlationContext.sourceFormat);
   } catch (error) {
@@ -543,7 +557,7 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
   // unknown/unavailable — getProviderCredentials only honors ids that are in
   // the resolved provider's active, unexcluded, unlocked selectable set, so a
   // pinned id can never select a cross-provider account.
-  const requiredConnectionId = requestContext.requiredConnectionId;
+  const { requiredConnectionId, trace } = requestContext;
   const preferredConnectionId = requiredConnectionId || request?.headers?.get("x-connection-id") || null;
   const modelResolutionDone = startRequestPhase("model_resolution");
   let modelInfo;
@@ -650,10 +664,7 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
     }
 
     const freeCooldown = provider === "opencode" ? await getOpenCodeFreeCooldown() : null;
-    if (freeCooldown) {
-      const { response } = createErrorResult(429, OPENCODE_FREE_LIMIT_MESSAGE, freeCooldown.resetsAtMs, { code: OPENCODE_QUOTA_CODES.free });
-      return withRateLimitHeaders(response, rateLimit);
-    }
+    if (freeCooldown) return freeCooldownResponse(freeCooldown, rateLimit, trace);
 
     if (attemptBudget && (attemptBudget.expired() || (!pendingRetry && attemptBudget.atLimit()))) return exhausted();
     const selectionDone = startRequestPhase("provider_selection");
@@ -685,6 +696,7 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
         const errorMsg = lastError || credentials.lastError || "Unavailable";
         const status = Number(credentials.lastErrorCode) === 429
           ? HTTP_STATUS.RATE_LIMITED : HTTP_STATUS.SERVICE_UNAVAILABLE;
+        if (status === 429 && OPENCODE_QUOTA_PROVIDERS.has(provider)) trace.openCodeThrottled = true;
         log.warn("CHAT", `[${provider}/${model}] ${errorMsg} (${credentials.retryAfterHuman})`);
         // The client gets a neutral message: the previous body embedded
         // `[provider/model]` plus the raw upstream error text, which leaked both
@@ -833,12 +845,19 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
     const chatSettings = settings;
     const providerThinking = (chatSettings.providerThinking || {})[provider] || null;
     const providerServiceTier = (chatSettings.providerServiceTier || {})[provider]?.mode || null;
-    const checkAdmission = credentials._healthWriteFence
-      ? () => revalidateAccountAdmission(credentials, refreshedCredentials, model) : null;
+    // A sibling request can establish a Free limit during translation or
+    // overload backoff. Recheck it at the same boundary as account eligibility.
+    let newFreeCooldown;
+    const checkAdmission = provider === "opencode" || credentials._healthWriteFence ? async () => {
+      if (provider === "opencode") {
+        newFreeCooldown = await getOpenCodeFreeCooldown();
+        if (newFreeCooldown) return false;
+      }
+      return !credentials._healthWriteFence || revalidateAccountAdmission(credentials, refreshedCredentials, model);
+    } : null;
     const pxpipeTransform = pxpipeEnabled ? await getPxpipeTransform() : null;
     if (request?.signal?.aborted) return withRateLimitHeaders(errorResponse(499, "Client Closed Request"), rateLimit);
     if (attemptBudget?.expired()) return exhausted();
-    const trace = requestContext.trace;
     const attempt = ++trace.attempts;
     const context = { requestId: clientRawRequest.serverRequestId, attempt, comboPath: comboScope.ancestors };
     const result = await requestLogContext.run(context, handleChatCore, {
@@ -907,6 +926,10 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
       // possible; the account is still marked so the NEXT request uses another
       // one. A client disconnect never reaches here (it takes the abort path).
       onStreamFailed: async ({ error: streamError = "upstream stream failed", status, errorCode, resetsAtMs, claudeAccessFailure, providerAccessFailure }) => {
+        if (provider === "opencode" && status === 429 && errorCode === OPENCODE_QUOTA_CODES.free) {
+          if (!request?.signal?.aborted) await recordOpenCodeFreeCooldown(resetsAtMs);
+          return;
+        }
         if (googleOAuth && status === 403) {
           await denyGoogleAccess(errorCode, providerAccessFailure);
           return;
@@ -954,6 +977,9 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
     if (request?.signal?.aborted && result.diagnostics?.code === "usage_acceptance_failed") {
       log.error("CHAT", "Durable usage acceptance failed after client cancellation");
     }
+    if (newFreeCooldown && result.credentialsSuperseded && !request?.signal?.aborted) {
+      return freeCooldownResponse(newFreeCooldown, rateLimit, trace);
+    }
     if (result.staleAdmission) {
       if (requiredConnectionId) return withRateLimitHeaders(errorResponse(409, "The selected connection changed"), rateLimit);
       excludeConnectionIds.add(credentials.connectionId);
@@ -987,7 +1013,33 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
       result.response.headers.set("x-should-retry", "false");
       return withRateLimitHeaders(result.response, rateLimit);
     }
+    const openCodeThrottle = result.status === 429 && OPENCODE_QUOTA_PROVIDERS.has(provider);
+    if (openCodeThrottle) trace.openCodeThrottled = true;
     if (requiredConnectionId || result.diagnostics?.requestScoped === true) return withRateLimitHeaders(result.response, rateLimit);
+    // Keep the first refusal for aliases and nested combos even if a short
+    // deadline expires while another model is running. A later independent
+    // request rechecks the actual deadline.
+    if (openCodeThrottle && !request?.signal?.aborted && !result.credentialsSuperseded) {
+      const quotaCode = result.diagnostics?.[OPENCODE_QUOTA];
+      const scope = quotaCode === OPENCODE_QUOTA_CODES.modelBudget ? `${provider}/${stripThinkingSuffix(model)}` : provider;
+      const veto = result.response?.headers?.get("x-should-retry") === "false";
+      const recorded = requestContext.openCodeThrottles ??= new Map();
+      if (!recorded.has(scope)) recorded.set(scope, {
+        error: result.error, resetsAtMs: result.resetsAtMs,
+        diagnostics: veto ? { ...result.diagnostics, noReplay: true } : result.diagnostics,
+      });
+      // A replay veto can accompany a verified quota. Remember the reset
+      // before returning the original response, including embedded failures.
+      if (provider === "opencode" && quotaCode === OPENCODE_QUOTA_CODES.free) {
+        await recordOpenCodeFreeCooldown(result.resetsAtMs);
+        return withRateLimitHeaders(result.response, rateLimit);
+      }
+      if (quotaCode && veto) {
+        await markAccountUnavailable(credentials.connectionId, result.status, { code: quotaCode, message: result.error },
+          provider, model, result.resetsAtMs, entitlementContext, credentials._healthWriteFence);
+        return withRateLimitHeaders(result.response, rateLimit);
+      }
+    }
     if (result.credentialsSuperseded === true || result.response?.headers?.get("x-should-retry") === "false") return withRateLimitHeaders(result.response, rateLimit);
 
     // Client abort: client disconnected / cancelled. Do not lock account or retry/fallback.
@@ -995,16 +1047,6 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
     if (isClientAborted) {
       log.warn("CHAT", "Client aborted before upstream completion");
       return withRateLimitHeaders(result.response || errorResponse(499, "Client Closed Request"), rateLimit);
-    }
-    if (requestContext && result.status === 429 && OPENCODE_QUOTA_PROVIDERS.has(provider)) {
-      const scope = result.diagnostics?.code === OPENCODE_QUOTA_CODES.modelBudget ? `${provider}/${stripThinkingSuffix(model)}` : provider;
-      (requestContext.openCodeThrottles ??= new Map()).set(scope, {
-        error: result.error, resetsAtMs: result.resetsAtMs, diagnostics: result.diagnostics,
-      });
-    }
-    if (provider === "opencode" && result.status === 429 && result.diagnostics?.code === OPENCODE_QUOTA_CODES.free) {
-      await recordOpenCodeFreeCooldown(result.resetsAtMs);
-      return withRateLimitHeaders(result.response, rateLimit);
     }
     if (result.accountServiceTierDenied === true) {
       // Skip only this account for this request, keeping the selected tier.

@@ -12,6 +12,7 @@ import { QODER_CLIENT_TYPE, QODER_IDE_VERSION, QODER_JOB_TOKEN_EXCHANGE_URL, QOD
 import { assessGoogleEligibility, googleRpcError } from "open-sse/services/googleEligibility.js";
 import { readAntigravityPolicyDenial } from "open-sse/utils/antigravityPolicy.js";
 import { classifyProviderAccess } from "open-sse/services/providerAccess.js";
+import { validateOpenCodeKey } from "open-sse/services/opencodeValidation.js";
 import { classifyClaudeRequestDenial, claudeAccessDetails } from "open-sse/services/claudeAccountPolicy.js";
 import { getCodexAccountId } from "open-sse/services/usage/codex.js";
 import { validToken } from "open-sse/services/tokenRefresh/grant.js";
@@ -178,10 +179,7 @@ function accountProbe(connection, oauth) {
       return { url: `${base}/api/tags`, custom: true, catalog: true, auth: token ? bearer(token) : {} };
     }
     case "xiaomi-tokenplan": return { url: `${resolveXiaomiTokenplanBaseUrl(connection)}/models`, catalog: true };
-    // These catalogs are public. A 200 here cannot verify a saved key, and
-    // exchanging the key for a real generation would charge the account.
-    case "opencode-go":
-    case "opencode-zen":
+    // A public catalog cannot verify a saved key.
     case "grok-web": return null;
   }
   if (oauth && Object.hasOwn(OAUTH_PROFILES, provider)) return OAUTH_PROFILES[provider];
@@ -200,6 +198,15 @@ function accountProbe(connection, oauth) {
 
 export async function checkAccount(connection, context, oauth) {
   const { provider, accessToken, apiKey } = connection;
+  if (provider === "opencode-go" || provider === "opencode-zen") {
+    if (oauth) return inconclusive("OpenCode verification requires an API key.", 400);
+    const result = await validateOpenCodeKey(provider, apiKey,
+      (url, init) => fetchProbe(url, init, { ...context, signal: init.signal }), { signal: context.signal });
+    // Read access alone cannot release inference backoff or establish availability.
+    // testSingleConnection omits skipped from the report and skips the health write.
+    if (result.valid && (result.code || connection.backoffLevel > 0)) return { ...result, skipped: true };
+    return result;
+  }
   if (oauth && (provider === "gemini-cli" || provider === "antigravity")) {
     return probeCloudCodeAssistAccess(connection, context);
   }

@@ -5,6 +5,8 @@ import { appendRequestLog } from "@/lib/usageDb.js";
 import { extractUsage, mergeUsage, mergeUsageSnapshot, hasValidUsage, estimateInputTokens, estimateOutputTokens, formatUsage, logUsage, COLORS } from "./usageTracking.js";
 import { codexQuotaCode, codexQuotaResetAtMs } from "./codexQuota.js";
 import { ACCESS_DECISION } from "../services/providerAccess.js";
+import { OPENCODE_QUOTA } from "./opencodeQuota.js";
+import { PROVIDERS } from "../config/providers.js";
 import { hasValuableContent, hasSemanticContent, hasChatDeltaText, normalizeResponseIdentity, formatSSE } from "./streamHelpers.js";
 import { createResponsesStreamState, isOpenAIResponsesTerminalEvent } from "./responsesStreamHelpers.js";
 import { createSSEParser, parseSSEEvent, streamEventPayload, createEventTransform, SSE_COMPLETION_GRACE_MS, SSE_LIMITS } from "./sse.js";
@@ -155,6 +157,7 @@ export function createSSEStream(options = {}) {
   } = options;
 
   const passthrough = mode === STREAM_MODE.PASSTHROUGH || sourceFormat === targetFormat;
+  const liftReasoningAliases = passthrough && sourceFormat === FORMATS.OPENAI && PROVIDERS[provider]?.quirks?.reasoningAliasFields;
   const state = mode === STREAM_MODE.TRANSLATE ? {
     ...initState(sourceFormat), provider, toolNameMap,
     customToolNames: new Set(Array.from(customToolNames || [], name => toolNameMap?.get(name) || name)),
@@ -291,10 +294,10 @@ export function createSSEStream(options = {}) {
     streamErrorMessage = sanitizeClientError({ message: message || "Upstream stream failed" }, { providerIds: [provider] }).message;
     const quota = provider === "codex" && streamErrorStatus === 429 ? codexQuotaCode(error) : null;
     providerAccessFailure = error?.[ACCESS_DECISION];
-    streamErrorCode = quota || (providerAccessFailure ? error.code : null);
+    streamErrorCode = quota || error?.[OPENCODE_QUOTA] || (providerAccessFailure ? error.code : null);
     requestScopedFailure = failure?.requestScoped === true;
     if (quota) streamErrorResetsAtMs = codexQuotaResetAtMs(error);
-    if (googleInput) {
+    if (googleInput || error?.[OPENCODE_QUOTA]) {
       if (Number.isFinite(failure?.resetsAtMs)) streamErrorResetsAtMs = failure.resetsAtMs;
     }
     claudeAccessFailure = failure?.claudeAccessFailure ?? null;
@@ -308,7 +311,7 @@ export function createSSEStream(options = {}) {
     }
     // A rejected attempt may echo its entire request alongside the error.
     // Rebuild that rejection from trusted status fields, not a shallow spread.
-    if (failure.error?.[ACCESS_DECISION] || failure.requestScoped || failure.claudeAccessFailure) {
+    if (failure.error?.[ACCESS_DECISION] || failure.error?.[OPENCODE_QUOTA] || failure.requestScoped || failure.claudeAccessFailure) {
       const native = responses && responsesFormat(sourceFormat);
       const sequenced = native && Number.isSafeInteger(data.sequence_number) && data.sequence_number >= 0;
       if (native && data.type === "error") {
@@ -352,7 +355,9 @@ export function createSSEStream(options = {}) {
   const clientFailure = failure => {
     const item = responseErrorToClient(sourceFormat, failure, responses || state);
     if (responses && item?.data?.response) {
-      if (responses.usage && !failure.requestScoped && !failure.error?.[ACCESS_DECISION]) item.data.response.usage = responses.usage;
+      if (responses.usage && !failure.requestScoped && !failure.error?.[ACCESS_DECISION] && !failure.error?.[OPENCODE_QUOTA]) {
+        item.data.response.usage = responses.usage;
+      }
       if (responses.nextSequence !== undefined) item.data.sequence_number = responses.nextSequence;
     }
     return item;
@@ -549,6 +554,12 @@ export function createSSEStream(options = {}) {
         if (Array.isArray(choice.delta?.tool_calls) && choice.delta.tool_calls.length === 0) delete choice.delta.tool_calls;
         normalizeTypedContent(choice.delta);
         const delta = choice.delta;
+        // Some hosted Chat models (e.g. MiMo) send only reasoning_details.
+        // Preserve those records, exposing just their readable text to SDKs.
+        if (liftReasoningAliases && delta && !delta.reasoning_content) {
+          const text = extractReasoningText(delta);
+          if (text) delta.reasoning_content = text;
+        }
         if (!atEOFTail && typeof delta?.reasoning === "string" && delta.reasoning_content === undefined) delta.reasoning_content = delta.reasoning;
         else if (!atEOFTail && typeof delta?.reasoning_content === "string" && delta.reasoning === undefined) delta.reasoning = delta.reasoning_content;
       }
@@ -609,7 +620,7 @@ export function createSSEStream(options = {}) {
       const terminal = clientFailure(info);
       // Reclassifying a sanitized client envelope as upstream evidence
       // could discard the verified refusal code or its measured usage.
-      if (info.googleRpc || info.requestScoped || info.error?.[ACCESS_DECISION]) {
+      if (info.googleRpc || info.requestScoped || info.error?.[ACCESS_DECISION] || info.error?.[OPENCODE_QUOTA]) {
         normalizeResponseIdentity(terminal, responseModel, responseIdentity);
         emit(controller, formatSSE(terminal, sourceFormat));
       } else {
@@ -791,6 +802,8 @@ export function createSSEStream(options = {}) {
         const error = choice?.error || choice?.delta?.error;
         if (error) {
           captureUsage(parsed);
+          // Chat chunk metadata can echo caller fields. Only the error owns
+          // a quota deadline, just as in the buffered response path.
           const failure = extractResponseError({ error, usage: parsed.usage }, provider);
           await fail(failure.error.message, controller, failure);
           return;

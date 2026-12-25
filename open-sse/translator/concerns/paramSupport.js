@@ -70,9 +70,11 @@ const STRIP_RULES = [
   // "integer above maximum value, expected <= 32768". Pin an explicit endpoint cap;
   // min() with the model ceiling still applies if a variant's own limit is lower.
   { provider: "volcengine-ark", match: /kimi/i, maxOutputCap: 32768, clampToModelMaxOutput: true },
-  // OpenCode zen /v1/responses endpoint (e.g. muse models) returns HTTP 400
-  // when max_tokens is supplied — it derives the cap from reasoning_effort.
-  { provider: "opencode", match: /muse/i, drop: ["max_tokens", "max_completion_tokens", "max_output_tokens"] },
+  // The legacy Muse endpoint rejects explicit caps (#3509). Current published
+  // Responses models support max_output_tokens, including Muse Ember.
+  { provider: "opencode", match: model => /^muse[-_]/i.test(model)
+      && getReviewedModelMetadata("opencode", stripThinkingSuffix(model))?.limits?.scope !== "publisher-hosted-catalog",
+    drop: ["max_tokens", "max_completion_tokens", "max_output_tokens"] },
   // OpenAI gpt-5.4-mini / newer models: max_tokens is deprecated and rejected with 400.
   // Translate max_tokens -> max_completion_tokens.
   // Must be provider-agnostic: gateways like openrouter/vercel also proxy gpt-5.4-mini (#3587).

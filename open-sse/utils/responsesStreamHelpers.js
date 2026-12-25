@@ -3,6 +3,7 @@ import { FORMATS } from "../translator/formats.js";
 import { formatSSE } from "./streamHelpers.js";
 import { parseSSEEvent, SSE_LIMITS } from "./sse.js";
 import { MAX_UPSTREAM_ACCOUNTING_BYTES } from "./error.js";
+import { ERROR_EVENT_METADATA } from "../config/errorConfig.js";
 import { reportedUsageCost } from "../translator/concerns/usage.js";
 
 // Responses API events that signal the stream has reached a terminal state
@@ -169,6 +170,7 @@ export function createResponsesStreamState({ collectOutput = false } = {}) {
           return {
             type: "response.failed",
             ...(failureSequence !== undefined ? { sequence_number: failureSequence } : {}),
+            ...(data.object == null && data.metadata && { [ERROR_EVENT_METADATA]: data.metadata }),
             response: { ...response, ...(responseId ? { id: responseId } : {}), status: "failed", error, ...(usage ? { usage } : {}) },
           };
         }

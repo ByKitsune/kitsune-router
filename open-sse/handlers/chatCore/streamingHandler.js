@@ -6,6 +6,7 @@ import { isCodeBuddyNDJSON, normalizeCodeBuddyFrame } from "../../utils/codebudd
 import { pipeWithDisconnect } from "../../utils/streamHandler.js";
 import { PROVIDERS } from "../../config/providers.js";
 import { STREAM_STALL_TIMEOUT_MS, STREAM_FIRST_CHUNK_TIMEOUT_MS } from "../../config/runtimeConfig.js";
+import { OPENCODE_QUOTA_PROVIDERS } from "../../config/errorConfig.js";
 import { buildRequestDetail, extractUsageFromResponse, saveUsageRecord, formatDoneLine } from "./requestDetail.js";
 import { saveRequestDetail } from "@/lib/usageDb.js";
 import { SSE_HEADERS_CORS as SSE_HEADERS } from "../../utils/sseConstants.js";
@@ -350,7 +351,8 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
           ...(streamMeta.claudeAccessFailure ? { claudeAccessFailure: streamMeta.claudeAccessFailure } : {}),
           ...(streamMeta.providerAccessFailure ? { providerAccessFailure: streamMeta.providerAccessFailure } : {}),
         })).catch(logFailure);
-        if (streamMeta.providerAccessFailure || streamMeta.claudeAccessFailure) restrictionWrite = recorded;
+        if (streamMeta.providerAccessFailure || streamMeta.claudeAccessFailure ||
+            (streamMeta.status === 429 && OPENCODE_QUOTA_PROVIDERS.has(provider))) restrictionWrite = recorded;
       } catch (err) {
         logFailure(err);
       }

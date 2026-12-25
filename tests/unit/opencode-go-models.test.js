@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { PROVIDER_MODELS, getModelSupportedFormats } from "../../open-sse/config/providerModels.js";
 import { PROVIDERS } from "../../open-sse/config/providers.js";
+import { DefaultExecutor } from "../../open-sse/executors/default.js";
+import { ANTHROPIC_API_VERSION } from "../../open-sse/providers/shared.js";
 import { resolveTransport } from "../../open-sse/services/provider.js";
 
 // Models configured on the Chat Completions lane; other lanes are not inferred.
@@ -36,10 +38,11 @@ describe("OpenCode Go model catalog", () => {
       "hy4-preview", "hy3", "space-bunny",
       // First-party Go catalog rows not already covered by a legacy declaration.
       "minimax-m3.1-flash", "iceman-contributor-free", "gemini-4-argon", "hy4", "qwen4-max",
-      "longcat-2.5", "step-5", "hy4-flash", "beam-contributor", "glm-5.4", "minimax-m4", "subq-savant-1.4-free",
+      "longcat-2.5", "step-5", "hy4-flash", "beam-contributor", "glm-5.4", "minimax-m4",
       "muse-ember-1.1", "deepseek-v4.1-flash-fast", "glm-5.3-fast", "kimi-k3.1-pro-fast", "kimi-k3.2-flash",
-      // Retain earlier public IDs for saved routes, including the separate free SKU.
-      "muse-ember-1.1-free",
+      "subq-savant-1.4", "subq-savant-1.5",
+      // Retain the distinct free IDs for saved routes.
+      "subq-savant-1.4-free", "muse-ember-1.1-free",
       "step-5-preview", "beam-free", "longcat-2.5-free", "hy4-flash-free",
     ]);
   });
@@ -59,8 +62,7 @@ describe("OpenCode Go per-model supportedFormats", () => {
       .toBe(`https://opencode.ai/inference/go/openai/v1/${path}`);
   });
 
-  it("selects the Go Responses endpoint for SubQ Savant's literal Go model ID", () => {
-    const model = "subq-savant-1.4-free";
+  it.each(["subq-savant-1.4-free", "subq-savant-1.4", "subq-savant-1.5"])("selects Go Responses for %s", model => {
     expect(getModelSupportedFormats("opencode-go", model)).toEqual(["openai-responses"]);
     expect(resolveTransport("opencode-go", "openai-responses", model)?.baseUrl)
       .toBe("https://opencode.ai/inference/go/openai/v1/responses");
@@ -87,27 +89,38 @@ describe("OpenCode Go per-model supportedFormats", () => {
 
 describe("OpenCode Go multi-endpoint transports", () => {
   it("declares Chat, Messages, Responses and Gemini transports", () => {
-    const formats = PROVIDERS["opencode-go"].transports.filter(t => !t.modelIds).map(t => t.format);
-    expect(formats).toEqual(["openai", "claude", "openai-responses", "gemini"]);
+    const formats = PROVIDERS["opencode-go"].transports.map(t => t.format);
+    expect(formats).toEqual(["openai", "openai-responses", "claude", "gemini"]);
   });
 
   it("resolveTransport picks the endpoint matching the client sourceFormat", () => {
-    expect(resolveTransport("opencode-go", "claude").baseUrl).toBe("https://opencode.ai/zen/go/v1/messages");
-    expect(resolveTransport("opencode-go", "openai-responses").baseUrl).toBe("https://opencode.ai/zen/go/v1/responses");
-    expect(resolveTransport("opencode-go", "openai").baseUrl).toBe("https://opencode.ai/zen/go/v1/chat/completions");
+    expect(resolveTransport("opencode-go", "claude").baseUrl).toBe("https://opencode.ai/inference/go/anthropic/v1/messages");
+    expect(resolveTransport("opencode-go", "openai-responses").baseUrl).toBe("https://opencode.ai/inference/go/openai/v1/responses");
+    expect(resolveTransport("opencode-go", "openai").baseUrl).toBe("https://opencode.ai/inference/go/openai/v1/chat/completions");
+    expect(resolveTransport("opencode-go", "gemini").baseUrl).toBe("https://opencode.ai/inference/go/google/v1beta/models");
   });
 
-  it("uses x-api-key + anthropicVersion on the claude transport", () => {
-    const t = resolveTransport("opencode-go", "claude");
-    expect(t.auth.header).toBe("x-api-key");
-    expect(t.auth.anthropicVersion).toBe(true);
+  it.each([
+    [undefined, "authorization", "Bearer fixture"],
+    ["openai", "authorization", "Bearer fixture"],
+    ["openai-responses", "authorization", "Bearer fixture"],
+    ["claude", "x-api-key", "fixture"],
+    ["gemini", "x-goog-api-key", "fixture"],
+  ])("sends only the protocol credentials and version for %s", (format, header, value) => {
+    const executor = new DefaultExecutor("opencode-go");
+    const runtimeTransport = resolveTransport("opencode-go", format);
+    const headers = new Headers(executor.buildHeaders({ apiKey: "fixture", runtimeTransport }, false));
+    for (const key of ["authorization", "x-api-key", "x-goog-api-key"]) {
+      expect(headers.get(key)).toBe(key === header ? value : null);
+    }
+    expect(headers.get("anthropic-version")).toBe(format === "claude" ? ANTHROPIC_API_VERSION : null);
   });
 });
 
 describe("OpenCode Go per-model transport guard (chatCore logic)", () => {
   it("routes MiniMax/Qwen + claude-format client to /messages", () => {
     for (const m of CLAUDE_CAPABLE) {
-      expect(pickTransport("opencode-go", "claude", "opencode-go", m)?.baseUrl).toBe("https://opencode.ai/zen/go/v1/messages");
+      expect(pickTransport("opencode-go", "claude", "opencode-go", m)?.baseUrl).toBe("https://opencode.ai/inference/go/anthropic/v1/messages");
     }
   });
 
@@ -119,7 +132,7 @@ describe("OpenCode Go per-model transport guard (chatCore logic)", () => {
 
   it("routes DeepSeek + responses-format client to /responses", () => {
     for (const m of RESPONSES_CAPABLE) {
-      expect(pickTransport("opencode-go", "openai-responses", "opencode-go", m)?.baseUrl).toBe("https://opencode.ai/zen/go/v1/responses");
+      expect(pickTransport("opencode-go", "openai-responses", "opencode-go", m)?.baseUrl).toBe("https://opencode.ai/inference/go/openai/v1/responses");
     }
   });
 

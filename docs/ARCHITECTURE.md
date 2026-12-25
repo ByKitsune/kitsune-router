@@ -406,7 +406,13 @@ upstream adaptations and their remaining boundaries are recorded in the
 
 Native Antigravity uses its established CLI transport profile for inference, usage, project discovery and probes. The IDE has its own profile for opt-in MITM compatibility. The December 2 Antigravity product matrix lists Argon and Gemini 3.8 Flash for Gemini Enterprise. Authenticated account availability remains independent. [December 2 provider review](audit/2026-12-02-provider-contracts.md)
 
-The OpenCode Free executor forwards the native caller’s session and parent-session aliases and only the tools declared in the request. Calls from other clients carry the Kitsune Router user agent. A throttle stops implicit account retries, and a sequential combo can continue on a route outside the reported quota scope. Devin initializes ACP with integer major version `1` and `clientCapabilities`; incompatible peers terminate through the subprocess cleanup path.
+OpenCode Free (`oc/`) selects the published API and limits from the [bundled catalog](../open-sse/providers/metadata/opencodeCatalogData.js). Saved IDs without a published route use the matching `/inference/v1/` compatibility path. The Free executor sends OpenCode's [signed-out public credential](https://github.com/anomalyco/opencode/blob/v2.6.7/packages/core/src/plugin/provider/opencode.ts#L502-L507) and requests SSE. The gateway aggregates the result for JSON callers. A downstream gateway key never becomes the upstream credential.
+
+[OpenCode V2](https://github.com/anomalyco/opencode/blob/v2.6.7/packages/core/src/session/model-request.ts#L537-L550) can use a parent or fork source for cache affinity while the child has its own session ID. Kitsune preserves the native user agent, the two distinct values and the caller's tools. Other Free requests identify Kitsune Router. Go accepts other coding agents: explicit conversation identifiers are scoped to the connection and gateway key before transmission. Go and paid Zen use their own configured keys.
+
+The [9Router v0.6.5 executor](https://github.com/decolua/9router/blob/e6214d74f5830fb8f2301cdf449d471031f0e154/open-sse/executors/opencode.js#L478-L507) distinguishes a temporary inference overload from free quota exhaustion. Kitsune applies that backoff only to a complete, recognized overload with no reset, replay veto or evidence of work. Each retry uses the same session and network route and checks the caller signal, attempt window and Free cooldown. Confirmed usage limits stop implicit retries. A configured sequential combo can still select an independent destination when replay is safe. [Troubleshooting OpenCode 429s](OPERATIONS.md#opencode-rate-limits)
+
+Devin initializes ACP with integer major version `1` and `clientCapabilities`; incompatible peers terminate through the subprocess cleanup path.
 
 
 ## 5) Legacy Cloud Sync

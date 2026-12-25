@@ -5,7 +5,11 @@ import { sanitizeClientError } from "../../utils/clientErrors.js";
 import { classifyClaudeRequestDenial, claudeAccessDetails } from "../../services/claudeAccountPolicy.js";
 import { toOpenAIUsage } from "./usage.js";
 import { toResponsesUsage } from "./responsesUsage.js";
-import { ERROR_TYPES, GOOGLE_QUOTA_RESET_HINTS, GOOGLE_RPC_HTTP, GOOGLE_RPC_STATUSES } from "../../config/errorConfig.js";
+import {
+  ERROR_EVENT_METADATA, ERROR_TYPES, GOOGLE_QUOTA_RESET_HINTS, GOOGLE_RPC_HTTP, GOOGLE_RPC_STATUSES,
+  OPENCODE_FREE_LIMIT_MESSAGE, OPENCODE_QUOTA_CODES, OPENCODE_QUOTA_PROVIDERS,
+} from "../../config/errorConfig.js";
+import { classifyOpenCodeQuota, OPENCODE_QUOTA } from "../../utils/opencodeQuota.js";
 import { codexQuotaCode } from "../../utils/codexQuota.js";
 import { classifyProviderAccess, ACCESS_DECISION } from "../../services/providerAccess.js";
 
@@ -79,15 +83,19 @@ export function extractResponseError(chunk, provider = null) {
   if (!error && (data.type === "response.failed" || data.response?.status === "failed")) {
     error = data.response?.error || { message: "Upstream response failed without error details", type: "server_error", code: "upstream_error" };
   }
+  if (!error && OPENCODE_QUOTA_PROVIDERS.has(provider) && Array.isArray(data.choices)) {
+    for (const choice of data.choices) {
+      error = choice?.error || choice?.delta?.error;
+      if (error) break;
+    }
+  }
   if (!error) return null;
   error = typeof error === "object" ? error : { message: String(error) };
   const status = errorStatus(error);
   // A native error event may only carry a provider code. Never use the
   // generic 502 fallback as if it were a confirmed status from Anthropic.
-  const claudeAccessFailure = provider === "claude" ? classifyClaudeRequestDenial(
-    status === 502 && error.status == null && error.status_code == null && error.statusCode == null ? 200 : status,
-    data,
-  ) : null;
+  const reported = status === 502 && error.status == null && error.status_code == null && error.statusCode == null ? 200 : status;
+  const claudeAccessFailure = provider === "claude" ? classifyClaudeRequestDenial(reported, data) : null;
   if (claudeAccessFailure) {
     const { status: failureStatus, clientCode, clientMessage } = claudeAccessDetails(claudeAccessFailure);
     return { error: { type: ERROR_TYPES[failureStatus].type, code: clientCode, message: clientMessage }, status: failureStatus,
@@ -102,6 +110,21 @@ export function extractResponseError(chunk, provider = null) {
     return { error: blocked, status: denial.status, usage, flat,
       ...(denial.requestScoped && { requestScoped: true }) };
   }
+  if (OPENCODE_QUOTA_PROVIDERS.has(provider)) {
+    // Only the error or failure event owns quota metadata. A Responses
+    // snapshot can echo arbitrary caller metadata, including "resetsAt".
+    const metadata = data[ERROR_EVENT_METADATA] ?? (data.object == null && !data.choices ? data.metadata : null);
+    const quota = error[OPENCODE_QUOTA] ? error
+      : classifyOpenCodeQuota(reported, { error, metadata });
+    if (quota) {
+      // An error inside a successful HTTP body can follow partial generation.
+      // Keep the typed evidence for cooldowns without authorizing a replay.
+      // A frame alone cannot determine whether an HTTP reset was supplied.
+      const message = quota.code === OPENCODE_QUOTA_CODES.free ? OPENCODE_FREE_LIMIT_MESSAGE : quota.message;
+      return { error: { ...quota, message, noReplay: true }, status: quota.statusCode, flat, usage,
+        resetsAtMs: quota.resetsAtMs, ...(quota.requestScoped && { requestScoped: true }) };
+    }
+  }
   return { error, status, response: data.response, usage: data.usage, flat };
 }
 
@@ -115,7 +138,7 @@ export function responseErrorToClient(format, failure, state) {
   const { response } = failure;
   // Google routing fields (quota/eligibility evidence, reset instants) are
   // internal. Never forward them with a translated terminal error.
-  const error = failure.googleRpc || failure.error?.[ACCESS_DECISION] || failure.requestScoped
+  const error = failure.googleRpc || failure.error?.[ACCESS_DECISION] || failure.error?.[OPENCODE_QUOTA] || failure.requestScoped
     ? sanitizeClientError(failure.error, { status: failure.status }) : failure.error;
   if (format === FORMATS.GEMINI) {
     return geminiResponseError(failure.error, failure.status ?? errorStatus(error), error.message);
@@ -123,7 +146,7 @@ export function responseErrorToClient(format, failure, state) {
   // Do not forward private fields found beside counters in a refused reply.
   const raw = failure.usage;
   const usage = response?.usage ? toOpenAIUsage(response.usage, "responses")
-    : raw && (failure.requestScoped || failure.error?.[ACCESS_DECISION] || failure.claudeAccessFailure)
+    : raw && (failure.requestScoped || failure.error?.[ACCESS_DECISION] || failure.error?.[OPENCODE_QUOTA] || failure.claudeAccessFailure)
       ? toOpenAIUsage(raw, raw.input_tokens != null || raw.output_tokens != null ? "responses" : "openai") : raw;
   if (format === FORMATS.CLAUDE) {
     const status = Number(failure.status ?? errorStatus(error));

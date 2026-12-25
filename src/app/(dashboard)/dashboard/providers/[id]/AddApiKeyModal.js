@@ -6,7 +6,7 @@ import { Button, Badge, Input, Modal, Select } from "@/shared/components";
 import { AI_PROVIDERS } from "@/shared/constants/providers";
 import { planBulkAdd } from "@/shared/utils/bulkAdd";
 import { withConnectionBaseUrl } from "@/shared/utils/connectionBaseUrl";
-import { buildConnectionValidationPayload } from "@/shared/utils/connectionValidation";
+import { buildConnectionValidationPayload, connectionValidationResult, isOpenCodeKeyProvider } from "@/shared/utils/connectionValidation";
 
 const BULK_PLACEHOLDER = `name1|sk-key1\nname2|sk-key2\nsk-key-only-auto-named`;
 
@@ -158,12 +158,12 @@ export default function AddApiKeyModal({ isOpen, provider, providerName, isCompa
       });
       const data = await res.json();
       if (controller.signal.aborted || validationRequest.current !== controller) return null;
-      const valid = res.ok && data.valid === true;
-      setValidationState({ key: validationKey, result: valid ? "success" : "failed" });
-      return valid;
+      const result = connectionValidationResult(provider, res.ok, data);
+      setValidationState({ key: validationKey, result });
+      return result.variant === "success";
     } catch {
       if (controller.signal.aborted || validationRequest.current !== controller) return null;
-      setValidationState({ key: validationKey, result: "failed" });
+      setValidationState({ key: validationKey, result: connectionValidationResult(provider, false) });
       return false;
     } finally {
       if (validationRequest.current === controller) {
@@ -223,6 +223,7 @@ export default function AddApiKeyModal({ isOpen, provider, providerName, isCompa
     setBulkResult(null);
     let success = 0;
     let failed = 0;
+    const notices = new Map();
     try {
       for (const entry of plan) {
         if (!isCurrent()) return;
@@ -230,7 +231,7 @@ export default function AddApiKeyModal({ isOpen, provider, providerName, isCompa
           // Validate each key before saving so bulk-added connections get a
           // real status (active/unknown) like single adds, instead of a
           // hardcoded "unknown" that never flips until a manual test.
-          let isValid = false;
+          let result;
           try {
             const vres = await fetch("/api/providers/validate", {
               method: "POST",
@@ -244,9 +245,9 @@ export default function AddApiKeyModal({ isOpen, provider, providerName, isCompa
               signal: controller.signal,
             });
             const vdata = await vres.json().catch(() => ({}));
-            isValid = vres.ok && vdata.valid === true;
+            result = connectionValidationResult(provider, vres.ok, vdata);
           } catch {
-            isValid = false;
+            result = connectionValidationResult(provider, false);
           }
           if (!isCurrent()) return;
           const res = await fetch("/api/providers", {
@@ -258,13 +259,17 @@ export default function AddApiKeyModal({ isOpen, provider, providerName, isCompa
               name: entry.name,
               priority: 1,
               proxyPoolId: formData.proxyPoolId === NONE_PROXY_POOL_VALUE ? null : formData.proxyPoolId,
-              testStatus: isValid ? "active" : "unknown",
+              testStatus: result.variant === "success" ? "active" : "unknown",
               ...(entry.providerSpecificData ? { providerSpecificData: entry.providerSpecificData } : {}),
             }),
             signal: controller.signal,
           });
-          if (res.ok) success++;
-          else failed++;
+          if (res.ok) {
+            success++;
+            if (isOpenCodeKeyProvider(provider) && result.variant !== "success") {
+              notices.set(result.label, (notices.get(result.label) || 0) + 1);
+            }
+          } else failed++;
         } catch {
           failed++;
         }
@@ -272,7 +277,7 @@ export default function AddApiKeyModal({ isOpen, provider, providerName, isCompa
       if (!isCurrent()) return;
       bulkRequest.current = null;
       setSaving(false);
-      setBulkResult({ success, failed });
+      setBulkResult({ success, failed, notices: [...notices] });
     } finally {
       if (bulkRequest.current === controller) bulkRequest.current = null;
       // Cancel stops future dispatch; it cannot undo an acknowledged mutation.
@@ -313,8 +318,11 @@ export default function AddApiKeyModal({ isOpen, provider, providerName, isCompa
               onChange={(e) => setBulkText(e.target.value)}
             />
             {bulkResult && (
-              <div className={`text-sm font-medium ${bulkResult.failed > 0 ? "text-yellow-400" : "text-green-400"}`}>
+              <div role="status" className={`text-sm font-medium ${bulkResult.failed || bulkResult.notices.length ? "text-yellow-400" : "text-green-400"}`}>
                 ✓ {bulkResult.success} added{bulkResult.failed > 0 ? `, ✗ ${bulkResult.failed} failed` : ""}
+                {bulkResult.notices.map(([label, count]) => (
+                  <div key={label}><span>{label}</span>: {count}</div>
+                ))}
               </div>
             )}
             <div className="flex gap-2">
@@ -421,8 +429,8 @@ export default function AddApiKeyModal({ isOpen, provider, providerName, isCompa
           </p>
         )}
         {validationResult && (
-          <Badge variant={validationResult === "success" ? "success" : "error"}>
-            {validationResult === "success" ? "Valid" : "Invalid"}
+          <Badge variant={validationResult.variant}>
+            <span role="status">{validationResult.label}</span>
           </Badge>
         )}
         {error && (

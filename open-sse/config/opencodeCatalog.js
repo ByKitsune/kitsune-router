@@ -1,10 +1,7 @@
 export const OPENCODE_CATALOG_URLS = Object.freeze({
-  zen: "https://opencode.ai/zen/v1/models",
-  go: "https://opencode.ai/zen/go/v1/models",
+  zen: "https://opencode.ai/inference/v1/models",
+  go: "https://opencode.ai/inference/go/v1/models",
 });
-
-// Verified with the Console model table. Existing Free Chat routes keep their legacy aliases.
-export const OPENCODE_FREE_PUBLISHED_CHAT_MODELS = new Set(["flint-v1.1-free"]);
 
 const formats = {
   "chat-completions": { format: "openai", path: "openai/v1", suffix: "/chat/completions", auth: "Authorization", scheme: "bearer" },
@@ -64,6 +61,9 @@ export function normalizeOpenCodeModel(row, product) {
   const reasoning = row.capabilities?.reasoning;
   const efforts = Array.isArray(reasoning?.effort) ? reasoning.effort.filter(effort => EFFORTS.has(effort)) : [];
   const pricing = textPricing(row.cost?.text);
+  const choices = row.api?.["chat-completions"]?.capabilities?.tools?.choice;
+  const autoOnly = product === "zen" && supportedFormats[0] === formats["chat-completions"].format
+    && Array.isArray(choices) && choices.length === 1 && choices[0] === "auto" && isFreeOpenCodeModel({ pricing });
   return {
     id: row.id, name: typeof row.name === "string" && row.name ? row.name : row.id,
     targetFormat: supportedFormats[0], supportedFormats,
@@ -75,6 +75,7 @@ export function normalizeOpenCodeModel(row, product) {
       audioInput: modalities(input, "audio"), videoInput: modalities(input, "video"),
       imageOutput: modalities(output, "image"), audioOutput: modalities(output, "audio"),
       tools: boolean(row.capabilities?.tools?.supported), reasoning: boolean(reasoning?.supported),
+      ...(autoOnly && { toolChoiceAutoOnly: true }),
       temperature: boolean(row.capabilities?.temperature), structuredOutput: boolean(row.capabilities?.structured_output),
       ...(efforts.length && { thinkingEffortSupported: true, thinkingEfforts: efforts }),
       ...(typeof reasoning?.toggle === "boolean" ? { thinkingCanDisable: reasoning.toggle }
@@ -92,6 +93,19 @@ export function isFreeOpenCodeModel(model) {
   );
 }
 
+// The published API paths are authoritative. Older IDs without a current
+// catalog route use the V2 compatibility endpoint in their original format.
+export function usesPublishedOpenCodeFreeRoute(model) {
+  return isFreeOpenCodeModel(model) && (model.targetFormat === formats.responses.format ||
+    (model.targetFormat === formats["chat-completions"].format && !model.retainedSource));
+}
+
+export const OPENCODE_FREE_COMPAT_PATHS = Object.freeze({
+  [formats["chat-completions"].format]: "/inference/v1/chat/completions",
+  [formats.responses.format]: "/inference/v1/responses",
+  [formats.messages.format]: "/inference/v1/messages",
+});
+
 const NON_CHAT_TYPES = new Set(["decision", "embedding", "image", "realtime", "speech", "transcription", "video"]);
 
 export function normalizeOpenCodeChatModels(rows, product) {
@@ -105,8 +119,16 @@ export function normalizeOpenCodeChatModels(rows, product) {
   return models;
 }
 
-export function getOpenCodeRegistryModel({ id, name, targetFormat, supportedFormats }) {
-  return { id, name, targetFormat, supportedFormats };
+export function getOpenCodeRegistryModel(model) {
+  const { id, name, targetFormat, supportedFormats, retainedSource } = model;
+  // Go can also list zero-rate models. Only hide saved Free routes from the
+  // public catalog, including snapshots captured at the former Zen URL.
+  const savedFree = retainedSource && (retainedSource.url === OPENCODE_CATALOG_URLS.zen
+    || retainedSource.url === "https://opencode.ai/zen/v1/models") && isFreeOpenCodeModel(model);
+  return {
+    id, name, targetFormat, supportedFormats,
+    ...(savedFree && { deprecated: true, deprecationNotice: "Unlisted by OpenCode. Kept for saved routes." }),
+  };
 }
 
 // These earlier Chat Completions IDs can still appear in saved conversations.

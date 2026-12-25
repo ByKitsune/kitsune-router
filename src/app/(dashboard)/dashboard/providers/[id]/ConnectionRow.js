@@ -143,8 +143,12 @@ function ConnectionRow({ connection, proxyPools, isOAuth, isFirst, isLast, index
             <span className="text-xs text-text-muted">#{connection.priority}</span>
             {connection.globalPriority != null && <span className="text-xs text-text-muted">Auto: {connection.globalPriority}</span>}
             {testState && (
-              <Badge variant={({ success: "success", failed: "error", testing: "primary" })[testState] || "default"} size="sm">
-                <span className="truncate" title={testError || undefined}>{testError ? `failed: ${testError}` : testState}</span>
+              <Badge variant={({ success: "success", failed: "error", testing: "primary", warning: "warning" })[testState] || "default"} size="sm">
+                {oneByOneStatus.label ? (
+                  <span role="status">{oneByOneStatus.label}</span>
+                ) : (
+                  <span className="truncate" title={testError || undefined}>{testError ? `failed: ${testError}` : testState}</span>
+                )}
               </Badge>
             )}
           </div>
@@ -259,6 +263,7 @@ ConnectionRow.propTypes = {
   onDelete: PropTypes.func.isRequired,
   oneByOneStatus: PropTypes.shape({
     state: PropTypes.string,
+    label: PropTypes.string,
     error: PropTypes.string,
     code: PropTypes.string,
   }),

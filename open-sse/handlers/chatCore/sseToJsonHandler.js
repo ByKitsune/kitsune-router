@@ -439,7 +439,7 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, pr
   // provider still receives chat SSE chunks, which must go through the standard path.
   if (targetFormat === FORMATS.OPENAI_RESPONSES || targetFormat === FORMATS.CODEX) {
     try {
-      const jsonResponse = decloakOpenAIChunk(await convertResponsesStreamToJson(providerResponse.body, { signal, onAbort, onActivity }), toolNameMap);
+      const jsonResponse = decloakOpenAIChunk(await convertResponsesStreamToJson(providerResponse.body, { signal, onAbort, onActivity, provider }), toolNameMap);
       const usage = jsonResponse.usage || {};
       const recordedUsage = extractUsageFromResponse(jsonResponse);
       ctx.serviceTier = getServiceTierAccounting(provider, serviceTier || { requestedServiceTier: body?.service_tier }, jsonResponse);

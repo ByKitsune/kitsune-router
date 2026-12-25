@@ -14,7 +14,7 @@ export default {
     website: "https://opencode.ai/zen",
     notice: { apiKeyUrl: "https://opencode.ai/auth" },
   },
-  transport: { ...transports.find(({ format }) => format === "openai"), authProbeModel: "deepseek-v4.1-flash" },
+  transport: transports.find(({ format }) => format === "openai"),
   transports,
   models: [
     ...openCodeZenCatalog.models.filter(model => !isFreeOpenCodeModel(model)).map(getOpenCodeRegistryModel),

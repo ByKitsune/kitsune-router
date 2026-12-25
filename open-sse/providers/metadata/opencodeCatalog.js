@@ -1,4 +1,4 @@
-import { isFreeOpenCodeModel } from "../../config/opencodeCatalog.js";
+import { isFreeOpenCodeModel, usesPublishedOpenCodeFreeRoute } from "../../config/opencodeCatalog.js";
 import { openCodeGoCatalog, openCodeZenCatalog } from "./opencodeCatalogData.js";
 
 const catalogDocs = "https://opencode.ai/docs/console/models";
@@ -19,9 +19,8 @@ export function applyOpenCodeCatalog(metadata) {
       const goPlan = product === "go";
       const keepVerifiedQuote = goPlan && previous.billing?.invoiceVerified === true;
       const pricing = keepVerifiedQuote ? previous.pricing : goPlan ? unknownCashRates : quote;
-      // The old routes still use the legacy Zen transport. Retain the reviewed
-      // limits on those routes when the new endpoint publishes different bounds.
-      const legacyRoute = provider !== "opencode-zen" && previous.capabilities;
+      const publishedFree = !goPlan && usesPublishedOpenCodeFreeRoute(model);
+      const legacyRoute = provider !== "opencode-zen" && !publishedFree && previous.capabilities;
       table[model.id] = {
         ...previous,
         description: model.description || previous.description,
@@ -46,7 +45,7 @@ export function applyOpenCodeCatalog(metadata) {
               : "Published Zen API text token rates. A connected account determines access and applicable charges.",
         },
         limits: {
-          ...previous.limits,
+          ...(!publishedFree && previous.limits),
           ...(!legacyRoute && {
             scope: "publisher-hosted-catalog", catalogProvider: product === "go" ? "opencode-go" : "opencode",
             catalogModelId: model.id, catalogAsOf: source.verifiedAtUtc.slice(0, 10), unverifiedCapabilityFields: [],

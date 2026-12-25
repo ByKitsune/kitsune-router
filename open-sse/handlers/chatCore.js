@@ -2,7 +2,8 @@ import { AttemptWindowExpired, checkAttemptWindow } from "../services/attemptBud
 import { OPENAI_BLOCK } from "../translator/schema/index.js";
 import { detectFormat, getTargetFormat, resolveTransport, isOpenAICompatible } from "../services/provider.js";
 import { resolveCopilotWire, validateCopilotRequest } from "../services/copilotWire.js";
-import { readNativeOpenCodeHeaders } from "../utils/opencodeClientHeaders.js";
+import { goConversationId, readNativeOpenCodeHeaders } from "../utils/opencodeClientHeaders.js";
+import { OPENCODE_QUOTA, openCodeRetryAt } from "../utils/opencodeQuota.js";
 import { rejectGoKimiDeferredTools, translateRequest } from "../translator/index.js";
 import { claude56Family } from "../translator/concerns/claude56.js";
 import { applyThinking, extractThinking, parseSuffix, stripThinkingSuffix } from "../translator/concerns/thinkingUnified.js";
@@ -60,7 +61,7 @@ import { hasIncurredUsage } from "../utils/incurredUsage.js";
 import { refreshAccessDecision } from "../services/providerAccess.js";
 import { getThinkingContext, setThinkingContext } from "../translator/concerns/thinking.js";
 import { startRequestPhase } from "../utils/requestTiming.js";
-import { IMAGE_PREFETCH_FAILURE, REQUEST_SAFETY_ERROR_CODES, REQUEST_SAFETY_ERROR_MESSAGES, UPSTREAM_ACCOUNT_POLICY_DENIED } from "../config/errorConfig.js";
+import { IMAGE_PREFETCH_FAILURE, OPENCODE_QUOTA_PROVIDERS, REQUEST_SAFETY_ERROR_CODES, REQUEST_SAFETY_ERROR_MESSAGES, UPSTREAM_ACCOUNT_POLICY_DENIED } from "../config/errorConfig.js";
 
 function localCapacityFailure(error) {
   return error?.code !== UPSTREAM_DELIVERY_UNCONFIRMED &&
@@ -146,10 +147,15 @@ function goCallerUserAgent(clientRawRequest, userAgent) {
   return value;
 }
 
-function goTransportWithCaller(provider, targetTransport, targetFormat, clientRawRequest, userAgent) {
-  if (provider !== "opencode-go") return targetTransport;
+function openCodeTransportWithCaller(provider, targetTransport, targetFormat, clientRawRequest, userAgent, body, connectionId, apiKey) {
+  if (provider !== "opencode-go" && provider !== "opencode-zen") return targetTransport;
   const caller = goCallerUserAgent(clientRawRequest, userAgent);
-  if (!caller) return targetTransport;
+  const native = caller && readNativeOpenCodeHeaders(clientRawRequest?.headers);
+  const isNative = native && native["user-agent"] === caller;
+  if (provider === "opencode-zen" && !isNative) return targetTransport;
+  const session = isNative ? native["x-opencode-session"]
+    : goConversationId(clientRawRequest?.headers, clientRawRequest?.body ?? body, connectionId, apiKey);
+  if (!caller && !session) return targetTransport;
   const config = PROVIDERS[provider];
   const transport = targetTransport || { ...config, format: targetFormat };
   const headerKey = Object.keys(transport.headers || {}).find(name => name.toLowerCase() === "user-agent");
@@ -157,13 +163,11 @@ function goTransportWithCaller(provider, targetTransport, targetFormat, clientRa
   const fallbackKey = Object.keys(config.headers || {}).find(name => name.toLowerCase() === "user-agent");
   if (configured && configured !== config.headers?.[fallbackKey]) return targetTransport;
   const headers = { ...transport.headers };
-  if (headerKey) delete headers[headerKey];
-  headers["User-Agent"] = caller;
-  const native = readNativeOpenCodeHeaders(clientRawRequest?.headers);
-  if (native && native["user-agent"] === caller) {
-    const session = native["x-opencode-session-id"] || native["x-opencode-session"];
-    if (session) headers["x-opencode-session"] = session;
+  if (caller) {
+    if (headerKey) delete headers[headerKey];
+    headers["User-Agent"] = caller;
   }
+  if (session) headers["x-opencode-session"] = session;
   return { ...transport, headers };
 }
 
@@ -187,6 +191,10 @@ export async function handleChatCore({
   providerServiceTier, clientSignal, proxyOptions: selectedProxyOptions = null,
 }) {
   const { provider, model } = modelInfo;
+  // Runtime transports and raw client headers belong to this request. API-key
+  // connection records can be reused across concurrent calls to different APIs.
+  const openCode = OPENCODE_QUOTA_PROVIDERS.has(provider);
+  if (openCode) credentials = { ...credentials };
   const requestStartTime = Date.now();
   // Stable per-session color so all lines of one CLI conversation share a tag
   const sessionSeed = clientRawRequest?.serverRequestId || (() => {
@@ -226,8 +234,7 @@ export async function handleChatCore({
   }
 
   const alias = PROVIDER_ID_TO_ALIAS[provider] || provider;
-  const isMuseOnOpenCode = (provider === "opencode" || alias === "oc") && /muse/i.test(model);
-  const modelTargetFormat = isMuseOnOpenCode ? FORMATS.OPENAI_RESPONSES : getModelTargetFormat(alias, model);
+  const modelTargetFormat = getModelTargetFormat(alias, model);
   // Multi-endpoint providers: pick transport matching sourceFormat → zero translation.
   // Per-model guard: only use the transport when the model declares support for that
   // sourceFormat — opencode-go models differ in endpoint support (kimi/glm only do
@@ -269,9 +276,9 @@ export async function handleChatCore({
   }
   // A model-level translation target needs its matching endpoint as well.
   // Provider-default targets already use the executor's default transport.
-  const targetTransport = goTransportWithCaller(provider,
+  const targetTransport = openCodeTransportWithCaller(provider,
     useTransport || (modelTargetFormat ? resolveTransport(provider, targetFormat, model) : null),
-    targetFormat, clientRawRequest, userAgent);
+    targetFormat, clientRawRequest, userAgent, body, connectionId ?? credentials?.connectionId, apiKey);
   if (credentials) {
     if (targetTransport) credentials.runtimeTransport = targetTransport;
     else delete credentials.runtimeTransport; // Reused credentials must not retain a prior request's endpoint.
@@ -1009,6 +1016,20 @@ export async function handleChatCore({
     return result;
   }
 
+  // HTTP 200 can still carry a quota error inside JSON or SSE. Anchor a
+  // relative header to receipt, not to the end of a long stream.
+  const openCodeReset = openCode && openCodeRetryAt(providerResponse);
+  const withQuotaHeader = result => {
+    if (openCodeReset && result.status === 429 && result.diagnostics?.[OPENCODE_QUOTA]) {
+      const seconds = Math.ceil((openCodeReset - Date.now()) / 1000);
+      if (seconds > 0) {
+        result.resetsAtMs = openCodeReset;
+        result.diagnostics.resetsAtMs = openCodeReset;
+        result.response.headers.set("Retry-After", String(seconds));
+      }
+    }
+    return result;
+  };
   const sharedCtx = { onActivity: pendingAttempt?.touch, provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, serviceTier: responseServiceTier(), usageEventId, usageTimestamp, pxpipe: pxpipeSummary, reqTag, log };
   const appendLog = (extra) => appendRequestLog({ model, provider, connectionId, ...extra }).catch(() => { });
   const finishBufferedResult = result => {
@@ -1019,8 +1040,8 @@ export async function handleChatCore({
     if (provider !== "codex") {
       // A failed conversion after HTTP success may already have incurred
       // generation. Don't replay it through another account or combo seat.
-      if (forceNodeStream || upstreamNoRetry()) result.response.headers.set("x-should-retry", "false");
-      return result;
+      if (forceNodeStream || openCode || upstreamNoRetry()) result.response.headers.set("x-should-retry", "false");
+      return withQuotaHeader(result);
     }
     // An upstream HTTP success with an invalid/failed body may already have
     // incurred work. A buffered client still gets the failure without replay.
@@ -1055,7 +1076,7 @@ export async function handleChatCore({
   if (!stream || (!clientWantsStream && providerRequiresStreaming)) {
     try {
       const result = await handleNonStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, reqLogger, toolNameMap, customToolNames, appendLog, signal: streamController.signal });
-      if (retryVetoed(result.response)) return result;
+      if (retryVetoed(result.response)) return withQuotaHeader(result);
       if (clientSignal?.aborted || streamController.signal?.aborted) return createErrorResult(499, "Client closed request");
       return finishBufferedResult(result);
     } catch (error) {
@@ -1065,19 +1086,22 @@ export async function handleChatCore({
   }
 
   // Streaming response
-  const { onStreamComplete: recordCompletion, onStreamAborted: recordAbort, streamDetailId } = buildOnStreamComplete({ ...sharedCtx, onStreamFailed });
+  const reportStreamFailure = openCodeReset && onStreamFailed
+    ? failure => onStreamFailed(failure.status === 429 && openCodeReset > Date.now()
+      ? { ...failure, resetsAtMs: openCodeReset } : failure) : onStreamFailed;
+  const { onStreamComplete: recordCompletion, onStreamAborted: recordAbort, streamDetailId } = buildOnStreamComplete({ ...sharedCtx, onStreamFailed: reportStreamFailure });
   const onStreamAborted = bindRequestLogContext(recordAbort);
   const onStreamComplete = bindRequestLogContext((...args) => {
     pendingAttempt?.finish();
     return recordCompletion(...args);
   });
   const result = await handleStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, userAgent, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, onStreamAborted, streamDetailId });
-  if ((forceNodeStream && !result.success) || upstreamNoRetry()) result.response.headers.set("x-should-retry", "false");
+  if (((forceNodeStream || openCode) && !result.success) || upstreamNoRetry()) result.response.headers.set("x-should-retry", "false");
   // Transfer ownership only for a live body. Setup errors and a stream
   // which already ended are released by the caller's normal finally path.
   if (result.success) result.contextWindow = capabilities.contextWindow;
   if (result.success && onStreamOpen && streamController.isConnected()) closeAccountStream = onStreamOpen();
-  return result;
+  return withQuotaHeader(result);
 }
 
 export function isTokenExpiringSoon(expiresAt, bufferMs = 5 * 60 * 1000) {

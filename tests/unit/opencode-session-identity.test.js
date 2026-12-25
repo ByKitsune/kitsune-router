@@ -34,6 +34,24 @@ async function execute(executor, rawHeaders, extraBody = {}) {
 }
 
 describe("OpenCode upstream session identity", () => {
+  it("preserves a fork's explicit cache affinity without adding a parent or sharing generic session headers", async () => {
+    const executor = new OpenCodeExecutor();
+    const fork = await execute(executor, new Headers({
+      "user-agent": "opencode/fixture/2.6.7/cli", "x-opencode-session-id": CHILD_SESSION,
+      "x-opencode-session": OTHER_SESSION, "x-session-affinity": OTHER_SESSION, "x-session-id": OTHER_SESSION,
+    }));
+    expect(fork.headers.get("x-opencode-session-id")).toBe(CHILD_SESSION);
+    for (const name of ["x-opencode-session", "x-session-affinity", "x-session-id"]) expect(fork.headers.get(name)).toBe(OTHER_SESSION);
+    expect(fork.headers.has("x-opencode-parent-session-id")).toBe(false);
+    const next = await execute(executor, {
+      "user-agent": "opencode/fixture/2.6.7/cli", "x-opencode-session-id": CHILD_SESSION,
+      "x-session-affinity": "unrelated", "x-session-id": "unrelated",
+    });
+    expect(next.headers.get("x-opencode-session")).toBe(CHILD_SESSION);
+    expect(next.headers.has("x-session-id")).toBe(false);
+    expect(next.headers.has("x-session-affinity")).toBe(false);
+  });
+
   it("preserves a namespaced native child session over a translated cache key and sends both parent aliases", async () => {
     const request = await execute(new OpenCodeExecutor(), {
       "User-Agent": "opencode/1.18.34",
@@ -113,6 +131,8 @@ describe("OpenCode upstream session identity", () => {
       "x-opencode-request": "msg_unrelated_turn",
       "x-opencode-project": "unrelated-project",
       "x-opencode-client": "unrelated-client",
+      "x-session-affinity": CHILD_SESSION,
+      "x-session-id": CHILD_SESSION,
     }, body);
 
     expect(request.headers.get("x-opencode-session-id")).toBe(baseline.headers.get("x-opencode-session-id"));
@@ -124,5 +144,7 @@ describe("OpenCode upstream session identity", () => {
     expect(request.headers.get("x-opencode-client")).toBe(baseline.headers.get("x-opencode-client"));
     expect(request.headers.has("x-opencode-parent-session-id")).toBe(false);
     expect(request.headers.has("x-parent-session-id")).toBe(false);
+    expect(request.headers.has("x-session-affinity")).toBe(false);
+    expect(request.headers.has("x-session-id")).toBe(false);
   });
 });

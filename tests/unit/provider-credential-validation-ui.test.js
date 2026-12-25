@@ -110,8 +110,8 @@ function fixture(kind = "edit", overrides = {}) {
     onSave: props.onSave, onClose: props.onClose,
     tree: () => tree,
     change(label, value) { field(label).props.onChange({ target: { value } }); return render(); },
-    async respond(index, valid, status = 200) {
-      requests[index].resolve({ ok: status >= 200 && status < 300, json: async () => ({ valid }) });
+    async respond(index, result, status = 200) {
+      requests[index].resolve({ ok: status >= 200 && status < 300, json: async () => typeof result === "boolean" ? { valid: result } : result });
       await new Promise(setImmediate); return render();
     },
     body: index => JSON.parse(requests[index].options.body),
@@ -120,6 +120,91 @@ function fixture(kind = "edit", overrides = {}) {
 }
 
 const hasValidBadge = ui => nodes(ui.tree()).some(node => node.type === "Badge" && text(node) === "Valid");
+
+describe("OpenCode metadata checks", () => {
+  const limited = { valid: true, code: "plan_usage_limit" };
+  const empty = { valid: true, code: "no_accessible_models" };
+  const denied = { valid: false, statusCode: 403, inconclusive: true, error: "private workspace" };
+  const invalid = { valid: false, statusCode: 401, error: "private key" };
+
+  it.each([
+    ["opencode-go", limited, "Go usage limit reached", "warning"],
+    ["opencode-zen", empty, "No available models", "warning"],
+    ["opencode-zen", denied, "Unable to verify", "warning"],
+    ["opencode-go", { ...denied, statusCode: 429 }, "Quota checks are rate limited. Try again later.", "warning"],
+    ["opencode-go", invalid, "Invalid", "error"],
+    ["opencode-zen", { valid: true, code: "private unknown code" }, "Unable to verify", "warning"],
+  ])("keeps %s %j distinct in Add, saved Test and replacement Check", async (provider, data, label, variant) => {
+    const connection = { id: "saved", provider, authType: "apikey", lastError: "previous error",
+      backoffLevel: 2, modelLock_example: "2099-01-01T00:00:00Z" };
+    for (const kind of ["add", "edit"]) {
+      const ui = fixture(kind, { provider, connection });
+      const check = async button => {
+        const pending = ui.button(button).props.onClick();
+        await ui.respond(ui.requests.length - 1, data);
+        await pending;
+        const badge = nodes(ui.tree()).find(node => node.type === "Badge" && text(node) === label);
+        expect(badge?.props.variant).toBe(variant);
+        expect(text(ui.tree())).not.toContain("private");
+        expect(hasValidBadge(ui)).toBe(false);
+      };
+      try {
+        if (kind === "edit") await check("Test Connection");
+        ui.change("Name", "Synthetic");
+        ui.change("API Key", "synthetic-key");
+        expect(text(ui.tree())).not.toContain(label);
+        await check("Check");
+        const saving = ui.button("Save").props.onClick();
+        await ui.respond(ui.requests.length - 1, data);
+        await saving;
+        const patch = ui.onSave.mock.calls[0][0];
+        expect(patch).toMatchObject({ testStatus: "unknown", apiKey: "synthetic-key" });
+        for (const field of ["lastError", "lastErrorAt", "backoffLevel", "rateLimitedUntil", "modelLock_example"]) {
+          expect(patch).not.toHaveProperty(field);
+        }
+      } finally { ui.close(); }
+    }
+  });
+
+  it.each(["opencode-go", "opencode-zen"])("keeps a normal successful %s check reusable for Save", async provider => {
+    const ui = fixture("edit", { connection: { id: "saved", provider, authType: "apikey" } });
+    try {
+      ui.change("API Key", "synthetic-key");
+      const pending = ui.button("Check").props.onClick();
+      await ui.respond(0, { valid: true, error: null }); await pending;
+      expect(hasValidBadge(ui)).toBe(true);
+      await ui.button("Save").props.onClick();
+      expect(ui.fetch).toHaveBeenCalledOnce();
+      expect(ui.onSave).toHaveBeenCalledWith(expect.objectContaining({ testStatus: "active" }));
+    } finally { ui.close(); }
+  });
+
+  it("aggregates only acknowledged bulk results without treating exhausted keys as active", async () => {
+    const ui = fixture("add", { provider: "opencode-go" });
+    try {
+      ui.button("Bulk Add").props.onClick(); ui.render();
+      nodes(ui.tree()).find(node => node.type === "textarea").props.onChange({ target: { value: "a|key-a\nb|key-b\nc|key-c\nd|key-d" } });
+      ui.render();
+      const saving = ui.button("Add All Keys").props.onClick();
+      for (const [i, result] of [limited, denied, invalid, true].entries()) {
+        await ui.respond(i * 2, result);
+        expect(ui.body(i * 2 + 1).testStatus).toBe(i === 3 ? "active" : "unknown");
+        await ui.respond(i * 2 + 1, true, 201);
+      }
+      await saving;
+      for (const label of ["Go usage limit reached", "Unable to verify", "Invalid"]) expect(text(ui.tree())).toContain(`${label}: 1`);
+      expect(text(ui.tree())).not.toContain("private");
+    } finally { ui.close(); }
+  });
+
+  it("only accepts matching provider codes and never interprets dashboard HTTP failures as key rejection", () => {
+    for (const [ok, data] of [[true, empty], [false, invalid], [false, { valid: true }], [true, null],
+      [true, { valid: true, inconclusive: true }], [true, { valid: true, error: "private" }]]) {
+      expect(validation.connectionValidationResult("opencode-go", ok, data)).toEqual({ variant: "warning", label: "Unable to verify" });
+    }
+    expect(validation.connectionValidationResult("openai", true, limited).variant).toBe("success");
+  });
+});
 
 describe("provider credential checks match the saved connection draft", () => {
   it("revalidates a replacement key instead of reusing the previous key's success", async () => {

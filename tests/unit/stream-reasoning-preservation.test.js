@@ -55,6 +55,17 @@ const reasoningShapes = [
   ] }],
 ];
 
+it("surfaces readable MiMo details on OpenCode Free without exposing opaque blocks as text", async () => {
+  const reasoning_details = [
+    { type: "reasoning.encrypted", data: "opaque", text: "not-readable" },
+    { type: "reasoning.text", text: "First " }, { type: "reasoning.summary", summary: "step" },
+  ];
+  const result = await collect(frame(chunk({ reasoning_details })) + frame(chunk({ content: "Answer" })) + frame(finish),
+    { mode: "passthrough", provider: "opencode", model: "mimo-v2.6-flash-free" }, true);
+  expect(result.payloads[0].choices[0].delta).toMatchObject({ reasoning_details, reasoning_content: "First step" });
+  expect(result.completion.value.thinking).toBe("First step");
+});
+
 describe.each(["passthrough", "translate"])("%s OpenAI reasoning preservation", (mode) => {
   it.each(reasoningShapes)("preserves %s through reasoning, tools, answer and late usage", async (_name, reasoning) => {
     const calls = [

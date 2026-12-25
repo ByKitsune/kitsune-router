@@ -5,6 +5,7 @@ import { openCodeGoCatalog } from "../metadata/opencodeCatalogData.js";
 // https://opencode.ai/v2/docs/console/go/#where-can-i-use-it
 // This identifies the router, not an OpenCode/free-tier client fingerprint.
 const routerHeaders = Object.freeze({ "User-Agent": BRAND.binary });
+const transports = openCodeTransports("go", routerHeaders);
 
 const provider = {
   id: "opencode-go",
@@ -21,29 +22,19 @@ const provider = {
     textIcon: "OC",
     website: "https://opencode.ai/auth",
     notice: {
-      text: "OpenCode Go: $10/month. Go Plus: $40/month. Go Teams: $20/member/month with a two-member minimum. Token reference rates measure plan quota. Extra Usage can draw from the Console balance after plan limits are reached and is enabled by default for Teams. https://opencode.ai/v2/docs/console/go/",
+      text: "OpenCode Go: $10/month. Go Plus: $40/month. Go Teams: $20/member/month. Token reference rates measure plan quota. Use balance (Extra Usage) can draw from the Console balance after plan limits are reached and is enabled by default for Teams. https://opencode.ai/docs/console/go/",
       apiKeyUrl: "https://opencode.ai/auth",
     },
   },
   category: "apikey",
-  transport: {
-    baseUrl: "https://opencode.ai/zen/go/v1/chat/completions",
-    headers: routerHeaders,
-  },
-  // Multi-endpoint: pick the transport matching the client sourceFormat to skip
-  // translation. Guarded per-model by `supportedFormats` (see chatCore) because
-  // opencode-go models differ in endpoint support.
-  transports: [
-    { format: "openai", baseUrl: "https://opencode.ai/zen/go/v1/chat/completions", headers: routerHeaders, auth: { combined: true, header: "Authorization", scheme: "bearer" } },
-    { format: "claude", baseUrl: "https://opencode.ai/zen/go/v1/messages", headers: routerHeaders, auth: { combined: true, header: "x-api-key", scheme: "raw", anthropicVersion: true } },
-    { format: "openai-responses", baseUrl: "https://opencode.ai/zen/go/v1/responses", headers: routerHeaders, auth: { combined: true, header: "Authorization", scheme: "bearer" } },
-    ...openCodeTransports("go", routerHeaders).filter(({ format }) => format === "gemini"),
-  ],
+  // chatCore guards source-format passthrough with each model's supportedFormats.
+  transport: transports.find(({ format }) => format === "openai"),
+  transports,
   models: [
     { id: "glm-5.3-flash", name: "GLM 5.3 Flash (Vision)", supportedFormats: ["openai"] },
     // 9Router 2aa99d9f; ID and native Chat lane rechecked against
     // https://opencode.ai/v2/docs/console/go/ and the captured catalog. The
-    // configured /zen endpoint's live compatibility and account access are unverified.
+    // configured endpoint's live compatibility and account access are unverified.
     { id: "glm-5.3", name: "GLM 5.3", targetFormat: "openai", supportedFormats: ["openai"] },
     { id: "glm-5.2", name: "GLM 5.2", supportedFormats: ["openai"], deprecated: true, deprecationNotice: "Unlisted in the current OpenCode Go catalog and marked deprecated by models.dev." },
     { id: "glm-5.1", name: "GLM 5.1", supportedFormats: ["openai"] },
@@ -92,10 +83,6 @@ const provider = {
 const existingIds = new Set(provider.models.map(({ id }) => id));
 const publishedModels = openCodeGoCatalog.models.filter(({ id }) => !existingIds.has(id));
 provider.models.push(...publishedModels.map(getOpenCodeRegistryModel));
-for (const transport of openCodeTransports("go", routerHeaders)) {
-  const modelIds = publishedModels.filter(model => model.supportedFormats.includes(transport.format)).map(model => model.id);
-  if (modelIds.length) provider.transports.push({ ...transport, modelIds });
-}
 provider.models.push(...unlistedOpenCodeChatModels(["step-5-preview", "beam-free", "longcat-2.5-free", "hy4-flash-free"], openCodeGoCatalog));
 
 export default provider;

@@ -212,7 +212,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
     const onAbort = snapshot => acceptUsageRecord({ provider, model, tokens: extractUsageFromResponse(snapshot), connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp, endpoint: clientRawRequest?.endpoint, status: "aborted", silent: true, serviceTier: getServiceTierAccounting(provider, serviceTier || { requestedServiceTier: body?.service_tier }, snapshot) });
     try {
       if (targetFormat === FORMATS.OPENAI_RESPONSES) {
-        responseBody = await convertResponsesStreamToJson(providerResponse.body, { signal, onAbort, onActivity });
+        responseBody = await convertResponsesStreamToJson(providerResponse.body, { signal, onAbort, onActivity, provider });
       } else {
         const aggregationState = createSSEAggregationState(targetFormat, sourceFormat, model, requestedChoices);
         const parsed = await convertSSEToOpenAIResponse(providerResponse.body, model, targetFormat, aggregationState, { signal, onAbort, onActivity, provider, ndjson });

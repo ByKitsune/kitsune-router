@@ -2,6 +2,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const state = vi.hoisted(() => ({ fetch: vi.fn() }));
 vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: (...args) => state.fetch(...args) }));
+// The registry matrix must never load operator overrides or open the host DB.
+vi.mock("../../open-sse/providers/declaredCaps.js", () => ({ getDeclaredModelCaps: async () => undefined }));
 vi.mock("@/lib/usageDb.js", () => ({
   trackPendingRequest: vi.fn(), appendRequestLog: vi.fn(async () => {}), saveRequestDetail: vi.fn(async () => {}), saveRequestUsage: vi.fn(async () => {}),
   enqueueRequestUsage: vi.fn(async entry => ({ accepted: true, eventId: entry.eventId })),
@@ -47,7 +49,9 @@ describe("documented OpenCode routes through real request preparation and execut
     expect(result.success).toBe(true);
     expect(state.fetch).toHaveBeenCalledTimes(1);
     const [url, options] = state.fetch.mock.calls[0];
-    const base = provider === "opencode" ? "https://opencode.ai/zen/v1" : "https://opencode.ai/zen/go/v1";
+    const publishedFree = model === "nemotron-3.5-lightning-free";
+    const base = provider === "opencode-go" ? `https://opencode.ai/inference/go/${path === "messages" ? "anthropic" : "openai"}/v1`
+      : publishedFree ? "https://opencode.ai/inference/openai/v1" : "https://opencode.ai/inference/v1";
     expect(url).toBe(`${base}/${path}`);
     const body = JSON.parse(options.body);
     expect(body.model).toBe(model);
@@ -58,8 +62,9 @@ describe("documented OpenCode routes through real request preparation and execut
       expect(headers.get(path === "messages" ? "x-api-key" : "authorization")).toBe(path === "messages" ? "synthetic-key" : "Bearer synthetic-key");
     }
     const metadata = getReviewedModelMetadata(provider, model);
-    expect(metadata.limits).toMatchObject({ scope: "publisher-documented-hosted-route", authenticatedRouteVerified: false });
-    expect(metadata.capabilities).toMatchObject({ contextWindow: null, maxInput: null, maxOutput: null });
+    expect(metadata.limits).toMatchObject({ scope: publishedFree ? "publisher-hosted-catalog" : "publisher-documented-hosted-route", authenticatedRouteVerified: false });
+    expect(metadata.capabilities).toMatchObject(publishedFree ? { contextWindow: 262144, maxInput: null, maxOutput: 262144 }
+      : { contextWindow: null, maxInput: null, maxOutput: null });
     const quote = getPricingForModel(provider, model);
     expect(quote?.input ?? null).toBe(provider === "opencode" ? 0 : null);
     expect(quote?.output ?? null).toBe(provider === "opencode" ? 0 : null);

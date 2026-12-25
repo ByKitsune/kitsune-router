@@ -48,6 +48,29 @@ async function dashboard(page, provider, count = 1) {
   return { accounts, models, add, edits, tests, errors, reject: value => { reject = value; } };
 }
 
+test("OpenCode Free shows the quota reset and clears the warning after a successful model test", async ({ page }) => {
+  await page.route("**/api/providers/suggested-models?*", route => route.fulfill({ json: { data: [] } }));
+  const { models, errors } = await dashboard(page, "opencode", 0);
+  let attempts = 0;
+  const diagnostic = "HTTP 429: OpenCode Free usage limit reached. Retry after 57s.";
+  await page.route("**/api/models/test", route => {
+    expect(route.request().postDataJSON()).toMatchObject({ model: "oc/big-pickle", kind: "llm" });
+    attempts++;
+    return route.fulfill({ json: attempts === 1 ? {
+      ok: false, status: 429, code: "free_usage_limit", retryAfterSeconds: 57, error: diagnostic,
+    } : { ok: true, status: 200 } });
+  });
+  const row = models.getByRole("group", { name: "oc/big-pickle", exact: true });
+  const testModel = row.getByRole("button", { name: "Test oc/big-pickle" });
+  await testModel.click();
+  await expect(models.getByRole("alert")).toHaveText(diagnostic);
+  await testModel.click();
+  await expect(row.getByRole("status")).toHaveText("Model is reachable");
+  await expect(models.getByRole("alert")).toHaveCount(0);
+  expect(attempts).toBe(2);
+  expect(errors).toEqual([]);
+});
+
 test("typed custom probes, failed writes and model filters preserve service identity", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   const { models, add, edits, tests, errors, reject } = await dashboard(page, "groq");

@@ -15,6 +15,9 @@ describe("official gateway lifecycle and subscription notices", () => {
   it("states prices for the Go, Go Plus and Go Teams plans", () => {
     expect(go.display.notice.text).toContain("Go: $10/month");
     expect(go.display.notice.text).toContain("Go Plus: $40/month");
-    expect(go.display.notice.text).toContain("Go Teams: $20/member/month with a two-member minimum");
+    // The Console now allows a single Go Teams member.
+    // https://opencode.ai/docs/console/go/#how-it-works
+    expect(go.display.notice.text).toContain("Go Teams: $20/member/month");
+    expect(go.display.notice.text).not.toContain("two-member minimum");
   });
 });

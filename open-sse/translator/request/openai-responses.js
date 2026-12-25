@@ -4,56 +4,19 @@
  * Responses API uses: { input: [...], instructions: "..." }
  * Chat API uses: { messages: [...] }
  */
-import { createHash } from "node:crypto";
 import { register } from "../index.js";
 import { FORMATS } from "../formats.js";
 import { convertResponsesApiFormat, isVisibleResponsePart, normalizeToolParameters, visibleResponseContent } from "../formats/responsesApi.js";
 import { isCodexAudioRoute, isInlineChatWav } from "../concerns/requestMedia.js";
 import { encodeDataUri } from "../concerns/image.js";
-import { ROLE, OPENAI_BLOCK, CLAUDE_BLOCK, RESPONSES_ITEM, RESPONSES_TOOL, TOOL_ERROR_PREFIX } from "../schema/index.js";
+import { ROLE, OPENAI_BLOCK, RESPONSES_ITEM, RESPONSES_TOOL, TOOL_ERROR_PREFIX } from "../schema/index.js";
 import { normalizeMediaPart, splitToolResultContent } from "../concerns/multimodal.js";
 import { expandToolResultMessages } from "../concerns/toolCall.js";
 import { translateOpenAIToolChoice } from "../concerns/openAIToolChoice.js";
 import { readOutputTokenCap } from "../formats/maxTokens.js";
-import { splitToolCallId } from "../concerns/thoughtSignature.js";
+import { responsesCallIdMapper } from "../concerns/responsesCallId.js";
 import { isGpt62Model, usesOpenAIModernPromptCache } from "../../config/models.js";
 import { stripThinkingSuffix } from "../concerns/thinkingUnified.js";
-
-const MAX_CALL_ID_LEN = 64;
-
-function callIdMapper(messages) {
-  const reserved = new Set();
-  const reserve = id => { if (typeof id === "string" && id.length <= MAX_CALL_ID_LEN) reserved.add(id); };
-  for (const message of messages) {
-    for (const call of message.tool_calls || []) reserve(call?.id);
-    reserve(message.tool_call_id);
-    for (const block of Array.isArray(message.content) ? message.content : []) {
-      if (block?.type === CLAUDE_BLOCK.TOOL_RESULT) reserve(block.tool_use_id);
-    }
-  }
-  const aliases = new Map();
-  return id => {
-    if (typeof id !== "string" || id.length <= MAX_CALL_ID_LEN) return id;
-    if (splitToolCallId(id).thoughtSignature) {
-      const error = new Error("unsupported_parameter: A signed Gemini tool ID cannot fit this destination's call_id limit without losing its opaque signature. Use a native Google route or resend history with a supported continuity representation.");
-      error.code = "unsupported_parameter";
-      error.param = "tool_calls.id";
-      throw error;
-    }
-    if (aliases.has(id)) return aliases.get(id);
-    const hash = createHash("sha256").update(id).digest("hex").slice(0, 16);
-    let candidate = `${id.slice(0, MAX_CALL_ID_LEN - hash.length - 1)}_${hash}`;
-    let suffix = 2;
-    while (reserved.has(candidate)) {
-      const tail = `_${hash}_${suffix++}`;
-      candidate = `${id.slice(0, MAX_CALL_ID_LEN - tail.length)}${tail}`;
-    }
-    aliases.set(id, candidate);
-    reserved.add(candidate);
-    return candidate;
-  };
-}
-
 
 export function openaiResponsesToOpenAIRequest(model, body, stream) {
   return convertResponsesApiFormat(body, { model, stream });
@@ -122,7 +85,7 @@ export function openaiToOpenAIResponsesRequest(model, body, stream, credentials,
   const usePositionedInstructions = provider === "openai" && isGpt62Model(stripThinkingSuffix(model));
   let hasSystemMessage = false;
   const messages = body.messages || [];
-  const clampCallId = callIdMapper(messages);
+  const clampCallId = responsesCallIdMapper({ messages });
   let customCalls;
   let pendingToolMedia = [];
   const flushToolMedia = () => {

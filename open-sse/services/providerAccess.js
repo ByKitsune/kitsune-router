@@ -43,6 +43,21 @@ const requestRefusal = () => ({ status: 403, code: UPSTREAM_REQUEST_BLOCKED,
 // outrank prose; messages, rejected parameters, details and tool outputs are
 // never searched for substrings. A generic 403 is not a permanent diagnosis.
 export function classifyProviderAccess(provider, status, body) {
+  // A relay may wrap a typed Free refusal as a 5xx. It cannot be repaired by
+  // another send or another egress, and says nothing about account health.
+  if (provider === "opencode" && (status === 200 || status === 403 || status === 429 || status >= 500)) {
+    const error = body?.error ?? body?.response?.error ?? (status === 403 ? body : null);
+    if (error?.type === "FreeTierError") {
+      if (error.message === "OpenCode's free tier can only be used from within OpenCode.") {
+        return { ...requestRefusal(), message: "This free model requires an eligible session in the official client." };
+      }
+      if (error.message === "Forbidden, OpenCode Free Model Gateway Detect Abuse Traffic") return requestRefusal();
+    }
+  }
+  if (provider === "opencode-go" && (status === 400 || status === 200) && body?.error?.type === "MissingSessionID") {
+    return { ...requestRefusal(), status: 400, code: "missing_session_id",
+      message: "The selected model requires a stable conversation session ID." };
+  }
   if (status !== 200 && status !== 400 && status !== 401 && status !== 403) return null;
   const google = googleOAuthProfile(provider);
   if (google) {
@@ -85,8 +100,6 @@ export function classifyProviderAccess(provider, status, body) {
   }
   if (provider === "codex" && (status === 403 || status === 200) && error.type === "forbidden_error" &&
       /^this account only allows codex official clients\.?$/i.test(typeof error.message === "string" ? error.message.trim() : "")) return requestRefusal();
-  if (provider === "opencode" && status === 403 && error.type === "FreeTierError" &&
-      error.message === "Forbidden, OpenCode Free Model Gateway Detect Abuse Traffic") return requestRefusal();
   if (status === 400 || code === "") return null;
   if (SUSPENDED.has(code)) return providerAccessDetails("account_suspended", provider);
   if (DEACTIVATED.has(code)) return providerAccessDetails("account_deactivated", provider);

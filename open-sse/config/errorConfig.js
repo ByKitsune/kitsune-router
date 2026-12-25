@@ -34,11 +34,26 @@ export const FALLBACK_SCOPE = { ACCOUNT: "account", COMBO: "combo" };
 export const OPENCODE_QUOTA_PROVIDERS = new Set(["opencode", "opencode-go", "opencode-zen"]);
 export const OPENCODE_QUOTA_CODES = {
   free: "free_usage_limit",
+  freeGoActive: "free_limit_go_active",
   go: "plan_usage_limit",
   modelBudget: "model_budget_limit",
   workspaceBudget: "workspace_budget_limit",
 };
-export const OPENCODE_FREE_LIMIT_MESSAGE = "Free usage limit reached. Wait for the allowance to reset or choose another provider.";
+export const OPENCODE_FREE_LIMIT_ERROR = "FreeUsageLimitError";
+export const OPENCODE_FREE_LIMIT_PREFIX = "Free usage limit reached.";
+export const OPENCODE_FREE_LIMIT_MESSAGE = `${OPENCODE_FREE_LIMIT_PREFIX} Wait for the allowance to reset or choose another provider.`;
+export const OPENCODE_FREE_LIMIT_NO_RESET_MESSAGE = `${OPENCODE_FREE_LIMIT_PREFIX} No reset time was provided. Check free access in the official client.`;
+export const OPENCODE_FREE_COOLDOWN_MESSAGE = `${OPENCODE_FREE_LIMIT_PREFIX} Free requests are temporarily paused. No new request was sent upstream.`;
+// 9Router v0.6.5: one initial send and up to seven same-session overload retries.
+export const OPENCODE_FREE_OVERLOAD = Object.freeze({ attempts: 7, delayMs: 800, maxDelayMs: 4000, jitterMs: 250 });
+export const OPENCODE_OVERLOAD_CODE = "inference_overloaded";
+export const OPENCODE_LIMIT_CODES = new Set([...Object.values(OPENCODE_QUOTA_CODES), OPENCODE_OVERLOAD_CODE]);
+// Preserve metadata from the failure event across Responses normalization.
+// response.metadata is caller-controlled and must never supply a retry time.
+export const ERROR_EVENT_METADATA = Symbol("errorEventMetadata");
+// The longest documented billing window is a calendar month. Reject epochs
+// mislabelled as relative delays instead of persisting a multi-year lock.
+export const OPENCODE_MAX_RESET_MS = 32 * 24 * 60 * 60 * 1000;
 // Missing authentic continuity/account binding cannot be repaired by replaying
 // the same history on another credential or silently generating replacement data.
 export const REQUEST_SAFETY_ERROR_MESSAGES = {

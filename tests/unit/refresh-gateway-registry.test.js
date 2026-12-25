@@ -95,7 +95,10 @@ describe("public gateway catalog at the client registry boundary", () => {
     expect(getModelTargetFormat("oc", "deepseek-v4.1-flash-free")).toBe("openai");
     expect(getModelSupportedFormats("oc", "deepseek-v4.1-flash-free")).toEqual(["openai"]);
     const { getCapabilitiesForModel } = await import("../../open-sse/providers/capabilities.js");
-    expect(getCapabilitiesForModel("opencode", "deepseek-v4.1-flash-free")).toMatchObject({ audioInput: false, videoInput: false, imageOutput: false, audioOutput: false });
+    expect(getCapabilitiesForModel("opencode", "deepseek-v4.1-flash-free")).toMatchObject({
+      contextWindow: 200000, maxInput: null, maxOutput: 32000, thinkingEfforts: ["low", "high", "max"],
+      audioInput: false, videoInput: false, imageOutput: false, audioOutput: false,
+    });
   });
 
   it("uses the NVIDIA Super VL request schema for video input and its completion ceiling", async () => {

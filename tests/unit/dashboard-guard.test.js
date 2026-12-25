@@ -71,6 +71,17 @@ describe("dashboard guard public LLM API access", () => {
     expect(mocks.validateApiKey).not.toHaveBeenCalled();
   });
 
+  it.each(["/api/providers/validate", "/api/providers/fixture/test", "/api/models/test"])(
+    "requires dashboard authorization for %s even with an inference key",
+    async pathname => {
+      mocks.validateApiKey.mockResolvedValue(true);
+      const incoming = request(pathname, { host: "router.example.com", authorization: "Bearer sk-synthetic" });
+      const denied = await proxy({ ...incoming, method: "POST" });
+      expect(denied.status).toBe(401);
+      expect(mocks.validateApiKey).not.toHaveBeenCalled();
+    },
+  );
+
   it("rejects remote Host-spoof when real peer IP is non-loopback", async () => {
     const response = await proxy(localRequest("/v1/chat/completions", {
       host: "localhost",

@@ -19,26 +19,30 @@ If prompts must stay local, review every fallback destination and optional exter
 
 ## OpenCode
 
-The `oc/` prefix selects the Free route. The official Zen catalog listed nine chat models with zero text input and output rates on December 3, 2026.
+The `oc/` prefix selects the Free route. The [official catalog](https://opencode.ai/inference/v1/models) listed these nine chat models with zero text input and output rates on December 25, 2026:
 
 - `big-pickle`
 - `deepseek-v4.1-flash-free`
-- `flint-40b-free`
+- `flint-v1.1-free`
 - `hy4-flash-free`
 - `iceman-free`
 - `mimo-v2.6-flash-free`
+- `muse-ember-1.1-free`
 - `nemotron-3.5-lightning-free`
 - `nemotron-3.5-super-vl-free`
-- `seaglass-alpha-free`
 
-This is a historical list. The [December 22 catalog review](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-22-opencode-models.md) no longer found `seaglass-alpha-free` in public discovery. That alone proves neither retirement nor access. Check your current catalog before choosing a route.
+Catalogs change. Kitsune retains previously listed IDs for saved requests, including `seaglass-alpha-free` and `subq-savant-1.4-free`. Check current discovery before choosing a new route.
 
-The Console guide publishes separate API-key endpoints. The Free route uses its Zen endpoint and returns upstream access denials. Native OpenCode calls retain supplied session metadata and tools. Other clients identify the gateway as Kitsune Router. [OpenCode Zen catalog](https://opencode.ai/zen/v1/models) · [Console model guide](https://opencode.ai/v2/docs/console/models/)
+[OpenCode restricts free chat models to its own client](https://opencode.ai/docs/console/api/inference/#authentication). To check `oc/big-pickle` from OpenCode, register it under the Kitsune provider and select `kitsunerouter/oc/big-pickle`. Requests retain the client's user agent, session, cache affinity and tools. The dashboard's **Test model** button sends a separate request as Kitsune Router. Access through a gateway still depends on OpenCode.
 
-The separate `ocg/` route uses a Go subscription. Go listed `iceman-contributor-free` and `beam-contributor` with zero token reference rates. Go uses the native OpenCode conversation’s supplied session header for routing and caching. Go access and plan limits apply. Iceman is a limited-time contributor offer. Its prompts and completions may be used to improve the model. Beam requires the workspace to allow training, retains data for 30 days and has regional restrictions. [OpenCode Go catalog](https://opencode.ai/zen/go/v1/models) · [Go subscription](https://opencode.ai/v2/docs/console/go/)
+The separate `ocg/` route uses a Go subscription. Go uses a stable conversation ID for routing and caching. Other coding agents should supply their session ID with each turn. Go listed `iceman-contributor-free` and `beam-contributor` with zero token reference rates. Iceman is a limited-time contributor offer. Its prompts and completions may be used to improve the model. Beam requires the workspace to allow training, retains data for 30 days and has regional restrictions. [OpenCode Go catalog](https://opencode.ai/inference/go/v1/models) · [Go subscription](https://opencode.ai/docs/console/go/)
 
 ## Limits
 
 On a 429, honor `Retry-After` when the provider supplies a usable reset. A missing deadline is not immediate permission to retry. The OpenCode Free route does not rotate identities to work around a throttle. Do not switch proxies to evade a quota or policy refusal. A listed model is not proof a particular account can call it.
+
+After a `free_usage_limit` response, Kitsune pauses Free requests across models and relays until the reported reset, or for 30 seconds if no reset is available. During that pause, the 429 message says “No new request was sent upstream.” The 30-second pause is local and does not predict when free access will resume.
+
+An explicit `inference_overloaded` response can trigger a bounded retry in the same session. A generic 429 does not trigger this retry. [OpenCode rate-limit diagnostics](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md#opencode-rate-limits)
 
 No ByKitsune account is required. You control provider order and deployment. See [routing](/en/features/smart-routing/) and [usage](/en/features/quota-tracking/) for known/unknown quota and price behavior; unknown cost is not free.

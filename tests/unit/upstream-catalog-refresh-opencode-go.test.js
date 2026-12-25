@@ -34,7 +34,7 @@ import { buildModelsList } from "../../src/app/api/v1/models/route.js";
 
 const MODEL = "glm-5.3";
 const KIMI = "kimi-k3.1-pro";
-const CHAT_URL = "https://opencode.ai/zen/go/v1/chat/completions";
+const CHAT_URL = "https://opencode.ai/inference/go/openai/v1/chat/completions";
 
 beforeEach(() => {
   vi.clearAllMocks();

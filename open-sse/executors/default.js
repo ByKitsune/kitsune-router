@@ -21,6 +21,7 @@ import { prepareServiceTierRequest } from "../providers/serviceTiers.js";
 import { FORMATS } from "../translator/formats.js";
 import { normalizeSessionId } from "../utils/sessionManager.js";
 import { validateGoogleThoughtSignatures } from "../translator/concerns/thoughtSignature.js";
+import { prepareOpenCodeResponses } from "../translator/concerns/opencodeResponses.js";
 
 // Per-connection set of `anthropic-beta` flags the upstream rejected for that
 // account. Process-local by design: getProviderCredentials() rebuilds
@@ -126,6 +127,11 @@ export class DefaultExecutor extends BaseExecutor {
     let transformed = this.applyJsonSchemaFallback(requestBody);
 
     if (transformed && typeof transformed === "object") {
+      if ((this.provider === "opencode-go" || this.provider === "opencode-zen")
+          && credentials?.runtimeTransport?.format === FORMATS.OPENAI_RESPONSES) {
+        transformed = { ...transformed };
+        prepareOpenCodeResponses(transformed);
+      }
       // quirk: some openai-compatible providers reject Anthropic's client_metadata field
       const quirks = this.config.quirks;
       if (quirks?.dropClientMetadata && transformed.client_metadata !== undefined) {

@@ -669,6 +669,11 @@ function applyFormat(fmt, body, cfg, caps, supportedLevels, display, provider, i
       // on opencode-go, probed live) 400 on "max" — clamp to high when the declared
       // levels exclude it.
       const level = toLevel(eff);
+      // OpenCode Free publishes its own effort levels, including low on Flash.
+      if (provider === "opencode" && caps.thinkingEfforts?.includes(level)) {
+        body.reasoning_effort = level;
+        break;
+      }
       // Native API mapping differs from MiMo and reseller deepseek-format
       // contracts. Do not change those routes based on DeepSeek's own docs.
       const want = provider === "deepseek"

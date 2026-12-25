@@ -1,13 +1,13 @@
 import { test, expect } from "@playwright/test";
 import { UI_TEST_PASSWORD } from "./test-settings.mjs";
 
-async function openCredentialEditor(page, validate, openEdit = true) {
+async function openCredentialEditor(page, validate, openEdit = true, provider = "selfhosted-stt") {
   const login = await page.request.post("/api/auth/login", { data: { password: UI_TEST_PASSWORD } });
   expect(login.status()).toBe(200);
   const checks = [], updates = [], creates = [], errors = [];
   page.on("pageerror", error => errors.push(error.message));
   let connection = {
-    id: "synthetic-media-connection", provider: "selfhosted-stt", authType: "apikey",
+    id: "synthetic-media-connection", provider, authType: "apikey",
     name: "Synthetic media account", isActive: true, priority: 1, testStatus: "active",
     providerSpecificData: {
       baseUrl: "http://speech-old.invalid/v1/audio/transcriptions",
@@ -48,7 +48,7 @@ async function openCredentialEditor(page, validate, openEdit = true) {
       await route.fulfill({ status: 404, json: { error: "Unconfigured synthetic provider endpoint" } });
     }
   });
-  await page.goto("/dashboard/providers/selfhosted-stt");
+  await page.goto(`/dashboard/providers/${provider}`);
   const edit = page.getByRole("group", { name: "Synthetic media account", exact: true }).getByRole("button", { name: "Edit", exact: true });
   await expect(edit).toBeVisible();
   if (openEdit) await edit.click();
@@ -56,6 +56,28 @@ async function openCredentialEditor(page, validate, openEdit = true) {
   if (openEdit) await expect(dialog).toBeVisible();
   return { checks, updates, creates, errors, dialog, edit };
 }
+
+test("Go usage limits are warnings and an inconclusive replacement preserves health fields", async ({ page }) => {
+  const ui = await openCredentialEditor(page, route => route.fulfill({ json: {
+    valid: false, inconclusive: true, statusCode: 403, error: "private workspace",
+  } }), false, "opencode-go");
+  await page.route("**/api/providers/synthetic-media-connection/test", route => route.fulfill({ json: {
+    valid: true, code: "plan_usage_limit", error: null,
+  } }));
+  await page.getByRole("button", { name: "Test Connection One-by-One" }).click();
+  await expect(page.getByText("Go usage limit reached", { exact: true })).toBeVisible();
+  await expect(page.getByText("Passed: 0", { exact: true })).toBeVisible();
+  await ui.edit.click();
+  await ui.dialog.getByLabel("API Key", { exact: true }).fill("synthetic-go-key");
+  await ui.dialog.getByRole("button", { name: "Check", exact: true }).click();
+  await expect(ui.dialog.getByText("Unable to verify", { exact: true })).toBeVisible();
+  await expect(ui.dialog).not.toContainText("private workspace");
+  await ui.dialog.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(ui.dialog).not.toBeVisible();
+  expect(ui.updates[0]).toMatchObject({ apiKey: "synthetic-go-key", testStatus: "unknown" });
+  expect(ui.updates[0]).not.toHaveProperty("lastError");
+  expect(ui.errors).toEqual([]);
+});
 
 test("editing a checked key resets its status and Save validates the same endpoint and proxy settings", async ({ page }) => {
   const ui = await openCredentialEditor(page, (route, payload) => route.fulfill({ json: {

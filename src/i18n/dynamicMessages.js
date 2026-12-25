@@ -27,6 +27,7 @@ export const DYNAMIC_UI_MESSAGES = [
   "Failed to import models",
   "Failed to remove model.",
   "Failed: {count}",
+  "Go usage limit reached",
   "Gemini",
   "Groq connected. No rate-limit data reported for this key yet.",
   "Hosted Model Requests",

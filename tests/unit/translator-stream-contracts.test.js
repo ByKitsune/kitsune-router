@@ -356,7 +356,7 @@ describe("real same-format stream consumer wiring", () => {
       expect(output.find(event => event.type === "response.custom_tool_call_input.done")).toMatchObject({ input: PROGRAM, item_id: "ctc_native", output_index: 1 });
       expect(output.some(event => event.choices)).toBe(false);
     }
-    expect(socket.requests[0].path).toBe("/opencode-go/zen/go/v1/responses");
+    expect(socket.requests[0].path).toBe("/opencode-go/inference/go/openai/v1/responses");
     expect(socket.requests[0].body.previous_response_id).toBe("resp_previous_contract");
   });
 });
@@ -664,7 +664,7 @@ describe("declared GPT Responses, Claude Messages and CN Chat transports over HT
     }, false);
     expect(result.success).toBe(true);
     expect((await result.response.json()).output[0].content[0].text).toBe("Continued.");
-    expect(socket.requests[0].path).toBe("/opencode-go/zen/go/v1/responses");
+    expect(socket.requests[0].path).toBe("/opencode-go/inference/go/openai/v1/responses");
     expect(socket.requests[0].body).toMatchObject({ input, previous_response_id: "resp_previous_deepseek", store: false, reasoning: { effort: "high" } });
     expect(socket.requests[0].body.input).toHaveLength(3);
     expect(socket.requests[0].body).not.toHaveProperty("messages");

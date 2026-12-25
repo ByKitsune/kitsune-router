@@ -10,7 +10,7 @@ import Badge from "@/shared/components/Badge";
 import { isOpenAICompatibleProvider, isAnthropicCompatibleProvider, AI_PROVIDERS } from "@/shared/constants/providers";
 import Select from "@/shared/components/Select";
 import { withConnectionBaseUrl } from "@/shared/utils/connectionBaseUrl";
-import { buildConnectionValidationPayload } from "@/shared/utils/connectionValidation";
+import { buildConnectionValidationPayload, connectionValidationResult } from "@/shared/utils/connectionValidation";
 
 function localMinute(date) {
   return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
@@ -152,11 +152,11 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
       const res = await fetch(`/api/providers/${connection.id}/test`, { method: "POST", signal: controller.signal });
       const data = await res.json();
       if (!controller.signal.aborted && testRequest.current === controller) {
-        setTestResult({ key: validationKey, result: res.ok && data.valid ? "success" : "failed" });
+        setTestResult({ key: validationKey, result: connectionValidationResult(connection.provider, res.ok, data, "Failed") });
       }
     } catch {
       if (!controller.signal.aborted && testRequest.current === controller) {
-        setTestResult({ key: validationKey, result: "failed" });
+        setTestResult({ key: validationKey, result: connectionValidationResult(connection.provider, false, null, "Failed") });
       }
     } finally {
       if (testRequest.current === controller) {
@@ -181,12 +181,12 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
       });
       const data = await res.json();
       if (controller.signal.aborted || validationRequest.current !== controller) return null;
-      const valid = res.ok && data.valid === true;
-      setValidationState({ key: validationKey, result: valid ? "success" : "failed" });
-      return valid;
+      const result = connectionValidationResult(connection.provider, res.ok, data);
+      setValidationState({ key: validationKey, result });
+      return result.variant === "success";
     } catch {
       if (controller.signal.aborted || validationRequest.current !== controller) return null;
-      setValidationState({ key: validationKey, result: "failed" });
+      setValidationState({ key: validationKey, result: connectionValidationResult(connection.provider, false) });
       return false;
     } finally {
       if (validationRequest.current === controller) {
@@ -236,7 +236,7 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
       }
       if (!isOAuth && formData.apiKey) {
         updates.apiKey = formData.apiKey;
-        const isValid = validationResult === "success" ? true : await validateCredentials();
+        const isValid = validationResult?.variant === "success" ? true : await validateCredentials();
         // Closing the dialog or changing its connection cancels this Save too.
         if (isValid === null) return;
         updates.testStatus = isValid ? "active" : "unknown";
@@ -333,8 +333,8 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
               </div>
             </div>
             {validationResult && (
-              <Badge variant={validationResult === "success" ? "success" : "error"}>
-                {validationResult === "success" ? "Valid" : "Invalid"}
+              <Badge variant={validationResult.variant}>
+                <span role="status">{validationResult.label}</span>
               </Badge>
             )}
           </>
@@ -391,13 +391,13 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
         )}
 
         {!isCompatible && !isAzure && !isCloudflareAi && (
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
             <Button onClick={handleTest} variant="secondary" disabled={testing || saving || validating || hasCredentialEdits}>
               {testing ? "Testing..." : "Test Connection"}
             </Button>
             {currentTestResult && (
-              <Badge variant={currentTestResult === "success" ? "success" : "error"}>
-                {currentTestResult === "success" ? "Valid" : "Failed"}
+              <Badge variant={currentTestResult.variant}>
+                <span role="status">{currentTestResult.label}</span>
               </Badge>
             )}
           </div>

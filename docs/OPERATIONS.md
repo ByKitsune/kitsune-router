@@ -141,6 +141,22 @@ Use the exact provider, service and model ID from discovery. Two keys can expose
 
 When editing a combo, check the effective context, input and output limits separately. An unknown value is not an unlimited allowance. Renaming a route updates dependent combo members and named routing settings. If deletion is refused, check parent combos, judges and capability adapters first. A concurrent edit returns 409 instead of silently replacing the newer configuration.
 
+### OpenCode rate limits
+
+Check the route first. `oc/` selects Free, `ocg/` selects Go and `opencode-zen/` selects paid Zen. [Free chat requires an eligible OpenCode client](https://opencode.ai/docs/console/api/inference/#authentication). A dashboard **Test model** request is a separate conversation. To check an actual OpenCode session, select the same route in [OpenCode V2](INTEGRATIONS.md#opencode).
+
+| Result | What to do |
+| --- | --- |
+| `free_usage_limit` | Wait for `Retry-After` if supplied. Kitsune shares this pause across Free models and relays. “No new request was sent upstream” means the gateway answered from its stored cooldown. Without a reset, the local pause is 30 seconds; the provider's reset time is unknown. |
+| `inference_overloaded` | The service explicitly reported overload. The Free adapter allows up to eight sends including the original, with about 20 seconds of backoff in total. A provider deadline, cancellation or a shorter operator budget can end this earlier. |
+| `rate_limit_exceeded` | The request was throttled. This alone does not identify a spent Free allowance. Check the request ID in the gateway logs and respect any retry time. |
+| `free_limit_go_active` | The service reported an active subscription. Choose a covered Go model if you intend to use it. Kitsune does not switch billing products automatically. |
+| `plan_usage_limit`, `model_budget_limit`, `workspace_budget_limit` | Check the Go allowance or the applicable Console spend limit. A working API key can still be out of quota. |
+
+If a request encounters an OpenCode throttle and ends in HTTP 429, Kitsune returns `x-should-retry: false` so the CLI can stop its retry loop. This happens after any eligible independent combo routes have been considered. `Retry-After`, when present, still tells you when to start a new request.
+
+**Test connection** reads [Go usage](https://opencode.ai/docs/console/go/#usage) or the [authenticated Console model list](https://opencode.ai/docs/console/api/models/#console-model-list). It sends no generation. A Zen service account needs Models Read permission. A successful read proves access to that endpoint only. Use **Test model** deliberately because it sends inference traffic.
+
 ## Per-key usage reports
 
 Open **Endpoint → API Keys → Show usage** to see today, 30 days and all retained history for each key. The **Key ID** is the identifier to use in filters. It is not the secret key you send to `/v1`. Keep the dashboard cookie jar private. Use a signed-in dashboard session or the local CLI's `x-kitsune-router-cli-token`, not an inference bearer key, for these management calls.

@@ -5,7 +5,7 @@ import { canonicalizeProviderId } from "../providers/identity.js";
 // PROVIDER_MODELS now built from providers/registry (transport + models co-located)
 import { PROVIDER_MODELS } from "../providers/index.js";
 import { modelKind, modelQuotaFamily, modelStrip, modelTargetFormat, modelSupportedFormats, normalizeModelId } from "../providers/models/schema.js";
-import { CODEX_REVIEW_SUFFIX } from "../providers/models/helpers.js";
+import { CODEX_REVIEW_SUFFIX, opencodeFamilyFormats } from "../providers/models/helpers.js";
 import { isModelDiscoverable } from "../providers/modelLifecycle.js";
 export { PROVIDER_MODELS };
 
@@ -87,7 +87,13 @@ export function findModelName(aliasOrId, modelId) {
 export function getModelTargetFormat(aliasOrId, modelId) {
   const models = PROVIDER_MODELS[aliasOrId];
   if (!models) return null;
-  return modelTargetFormat(findModel(models, modelId, aliasOrId));
+  const model = findModel(models, modelId, aliasOrId);
+  // One fallback for both request translation and the Free executor. Never
+  // let a family guess override an exact catalog entry.
+  if (!model && aliasOrId === "oc" && /^muse(?:$|[-_])/i.test(modelId)) {
+    return opencodeFamilyFormats(modelId)?.targetFormat ?? null;
+  }
+  return modelTargetFormat(model);
 }
 
 // Declared upstream formats for a model (registry `supportedFormats`). Drives the

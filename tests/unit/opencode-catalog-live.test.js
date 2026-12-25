@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { getProviderModels, getModelTargetFormat } from "../../open-sse/config/providerModels.js";
-import { isFreeOpenCodeModel, normalizeOpenCodeChatModels, normalizeOpenCodeModel } from "../../open-sse/config/opencodeCatalog.js";
+import { filterAdvertisedModels, getProviderModels, getModelTargetFormat } from "../../open-sse/config/providerModels.js";
+import { getOpenCodeRegistryModel, isFreeOpenCodeModel, normalizeOpenCodeChatModels, normalizeOpenCodeModel, OPENCODE_CATALOG_URLS } from "../../open-sse/config/opencodeCatalog.js";
+import { getCapabilitiesForModel } from "../../open-sse/providers/capabilities.js";
 import { DefaultExecutor } from "../../open-sse/executors/default.js";
 import { OpenCodeExecutor } from "../../open-sse/executors/opencode.js";
 import { openCodeGoCatalog, openCodeZenCatalog } from "../../open-sse/providers/metadata/opencodeCatalogData.js";
@@ -10,6 +11,53 @@ import { resolveTransport } from "../../open-sse/services/provider.js";
 import { validateOpenCodeKey } from "../../open-sse/services/opencodeValidation.js";
 
 describe("first-party OpenCode catalogs", () => {
+  it("captures the public inference catalogs and registers the new SubQ Responses models", () => {
+    expect(OPENCODE_CATALOG_URLS).toEqual({
+      zen: "https://opencode.ai/inference/v1/models",
+      go: "https://opencode.ai/inference/go/v1/models",
+    });
+    expect(openCodeZenCatalog.source.url).toBe(OPENCODE_CATALOG_URLS.zen);
+    expect(openCodeGoCatalog.source.url).toBe(OPENCODE_CATALOG_URLS.go);
+    for (const id of ["subq-savant-1.4", "subq-savant-1.5"]) {
+      const row = openCodeGoCatalog.models.find(model => model.id === id);
+      expect(row).toMatchObject({ targetFormat: "openai-responses", pricing: { input: 0.1, output: 0.5, cached: 0.01 } });
+      expect(row.retainedSource).toBeUndefined();
+      expect(getModelTargetFormat("opencode-go", id)).toBe("openai-responses");
+    }
+  });
+
+  it("advertises listed Free chat models while preserving saved routes and prior evidence", () => {
+    const advertised = filterAdvertisedModels("oc", getProviderModels("oc")).map(model => model.id);
+    expect(advertised.sort()).toEqual([
+      "big-pickle", "deepseek-v4.1-flash-free", "flint-v1.1-free", "hy4-flash-free", "iceman-free",
+      "mimo-v2.6-flash-free", "muse-ember-1.1-free", "nemotron-3.5-lightning-free", "nemotron-3.5-super-vl-free",
+    ]);
+    const id = "subq-savant-1.4-free";
+    expect(getModelTargetFormat("oc", id)).toBe("openai-responses");
+    expect(getReviewedModelMetadata("oc", id).provenance.catalog.verifiedAtUtc).toBe("2026-12-22T16:52:29.302Z");
+    const saved = openCodeZenCatalog.models.find(model => model.id === id);
+    const retained = url => getOpenCodeRegistryModel({ ...saved, retainedSource: { url } });
+    expect(retained(OPENCODE_CATALOG_URLS.zen).deprecated).toBe(true);
+    expect(retained(OPENCODE_CATALOG_URLS.go).deprecated).toBeUndefined();
+    expect(getOpenCodeRegistryModel(openCodeZenCatalog.models.find(model => model.id === "claude-sonnet-4-5")).deprecated).toBeUndefined();
+  });
+
+  it("uses hosted input modalities and only explicit auto-only Chat declarations", () => {
+    expect(getCapabilitiesForModel("opencode", "nemotron-3.5-super-vl-free").vision).toBe(false);
+    expect(getCapabilitiesForModel("opencode", "mimo-v2.6-flash-free").vision).toBe(true);
+    expect(openCodeZenCatalog.models.filter(row => row.capabilities.toolChoiceAutoOnly).map(row => row.id))
+      .toEqual(["mimo-v2.6-flash-free"]);
+    expect(getReviewedModelMetadata("oc", "mimo-v2.6-flash-free").capabilities.toolChoiceAutoOnly).toBe(true);
+    const normalize = (choice, price = 0) => normalizeOpenCodeModel({
+      id: "fixture", type: "chat", cost: { text: { input: { price }, output: { price } } },
+      api: { "chat-completions": { base_url: "https://opencode.ai/inference/openai/v1", capabilities: { tools: { choice } } } },
+    }, "zen").capabilities.toolChoiceAutoOnly;
+    expect(normalize(["auto"])).toBe(true);
+    expect(normalize(["auto"], 1)).toBeUndefined();
+    expect(normalize(["auto", "none", "required", "tool"])).toBeUndefined();
+    expect(normalize(undefined)).toBeUndefined();
+  });
+
   it.each([
     ["deepseek-v4.1-flash", 0.3, 0.12], ["glm-5.3", 1.4, 0.56],
     ["gemini-4-argon", 2, 4], ["gemini-4-carbon", 2, 4],
@@ -51,11 +99,13 @@ describe("first-party OpenCode catalogs", () => {
     expect(resolveTransport("opencode-go", format, id).baseUrl).toBe(`https://opencode.ai/inference/go/openai/v1/${path}`);
   });
 
-  it("uses the publisher endpoints for the new OpenCode Free routes", () => {
+  it("uses the publisher endpoints for listed OpenCode Free models and keeps saved legacy routes", () => {
     const executor = new OpenCodeExecutor();
     expect(executor.buildUrl("flint-v1.1-free")).toBe("https://opencode.ai/inference/openai/v1/chat/completions");
+    expect(executor.buildUrl("deepseek-v4.1-flash-free(high)")).toBe("https://opencode.ai/inference/openai/v1/chat/completions");
     expect(executor.buildUrl("muse-ember-1.1-free")).toBe("https://opencode.ai/inference/openai/v1/responses");
-    expect(executor.buildUrl("big-pickle")).toBe("https://opencode.ai/zen/v1/chat/completions");
+    expect(executor.buildUrl("big-pickle")).toBe("https://opencode.ai/inference/openai/v1/chat/completions");
+    expect(executor.buildUrl("seaglass-alpha-free")).toBe("https://opencode.ai/inference/v1/chat/completions");
   });
   it("registers every captured route under its own billing product", () => {
     const free = new Set(getProviderModels("oc").map(model => model.id));
@@ -126,21 +176,28 @@ describe("first-party OpenCode catalogs", () => {
     expect(resolveTransport("opencode-go", "claude", model).baseUrl).toBe("https://opencode.ai/inference/go/anthropic/v1/messages");
   });
 
-  it("reports the Go session restriction as an unverified connection", async () => {
-    const result = await validateOpenCodeKey("opencode-go", "fixture", async (_url, { headers }) => {
+  it("checks Go usage without starting a generation or inventing a session", async () => {
+    const result = await validateOpenCodeKey("opencode-go", "fixture", async (url, { headers, method, body }) => {
+      expect(url).toBe("https://opencode.ai/inference/go/v1/usage");
+      expect(method).toBe("GET");
+      expect(body).toBeUndefined();
       expect(headers.Authorization).toBe("Bearer fixture");
       expect(headers).not.toHaveProperty("x-opencode-session");
-      return Response.json({ error: { type: "MissingSessionID" } }, { status: 400 });
+      const meter = { status: "ok", percent: 0, resetsAt: "2027-01-01T00:00:00.000Z" };
+      return Response.json({ usage: { rolling: meter, weekly: meter, monthly: meter } });
     });
-    expect(result).toMatchObject({ valid: false, error: expect.stringContaining("requires a supported client session") });
+    expect(result).toEqual({ valid: true, error: null });
   });
 
-  it("probes an authenticated paid Zen route", async () => {
-    const result = await validateOpenCodeKey("opencode-zen", "fixture", async (url, { body, headers }) => {
-      expect(url).toBe("https://opencode.ai/inference/openai/v1/chat/completions");
+  it("checks Zen through the authenticated Console list", async () => {
+    const result = await validateOpenCodeKey("opencode-zen", "fixture", async (url, { method, body, headers }) => {
+      expect(url).toBe("https://opencode.ai/console/api/v1/models");
+      expect(method).toBe("GET");
+      expect(body).toBeUndefined();
       expect(headers.Authorization).toBe("Bearer fixture");
-      expect(JSON.parse(body).model).toBe("deepseek-v4.1-flash");
-      return Response.json({ object: "chat.completion" });
+      return Response.json({ opencode: { id: "opencode", name: "Workspace", models: {
+        example: { id: "example", name: "Example", type: "chat" },
+      } } });
     });
     expect(result).toEqual({ valid: true, error: null });
   });

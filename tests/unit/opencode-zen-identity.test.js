@@ -7,7 +7,7 @@ describe("OpenCode Free outbound identity", () => {
 
   it.each([{}, { "user-agent": "editor/1.0" }, { "user-agent": "unrelated-opencode/1.0" }])("uses router identity for independent callers", rawHeaders => {
     const headers = executor.buildHeaders({ rawHeaders: { ...rawHeaders, authorization: "Bearer downstream-key", "x-opencode-session": "unrelated" } }, true);
-    expect(headers).toEqual({ "User-Agent": BRAND.binary, "Content-Type": "application/json", "Accept": "text/event-stream" });
+    expect(headers).toEqual({ "User-Agent": BRAND.binary, Authorization: "Bearer public", "Content-Type": "application/json", "Accept": "text/event-stream" });
   });
 
   it("reads native metadata from Headers with an explicit allowlist", () => {
@@ -17,7 +17,7 @@ describe("OpenCode Free outbound identity", () => {
     });
     expect(executor.buildHeaders({ rawHeaders }, false)).toEqual({
       "User-Agent": "opencode/2.1.3", "x-opencode-request": "original-request",
-      "Content-Type": "application/json", "Accept": "*/*",
+      "Content-Type": "application/json", "Accept": "*/*", Authorization: "Bearer public",
     });
   });
 
