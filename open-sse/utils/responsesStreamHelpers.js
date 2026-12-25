@@ -52,21 +52,31 @@ function mergeResponsesUsage(previous, next) {
   return merged;
 }
 
+// A stream may begin with the failure itself, without response.created.
+function consistentFailureIds(data, id) {
+  return (id == null || (typeof id === "string" && !!id.trim())) &&
+    (data.response?.id == null || data.response.id === id) &&
+    (data.response_id == null || data.response_id === id) &&
+    (data.error?.response_id == null || data.error.response_id === id) &&
+    (data.response?.error?.response_id == null || data.response.error.response_id === id);
+}
+
 // Only a terminal error may consume lookahead. Codex can send the receipt
 // in a companion response.failed. Do not wait for more bytes, cross DONE,
 // or borrow usage from another error or response in the same transport read.
 function pairedFailureReceipt(data, responseId, events) {
   const error = data.error ?? data.response?.error ?? data;
   const code = error.code ?? error.error_code;
-  const id = data.response_id ?? error.response_id ?? responseId;
-  if (!events || (id && responseId && id !== responseId) || (code == null && !error.message)) return null;
+  const id = responseId ?? data.response?.id ?? data.response_id ?? error.response_id;
+  if (!events || !consistentFailureIds(data, id) || (code == null && !error.message)) return null;
   try {
     const frame = events.next().value;
     if (!frame || frame.data.length > MAX_UPSTREAM_ACCOUNTING_BYTES) return null;
     const next = parseSSEEvent(frame);
     const response = next.response;
     if (getOpenAIResponsesEventName(frame.event, next) !== "response.failed" || !response?.error ||
-        (response.status != null && response.status !== "failed") || (id && response.id !== id)) return null;
+        (response.status != null && response.status !== "failed") || (id != null && response.id !== id) ||
+        !consistentFailureIds(next, response.id)) return null;
     const other = response.error;
     if ((other.code ?? other.error_code) !== code || (code == null && error.message !== other.message)) return null;
     return response.usage ?? next.usage ?? other.usage;

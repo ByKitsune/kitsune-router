@@ -132,6 +132,31 @@ describe("Responses payload identity and terminal evidence", () => {
     expect(wire.match(/"code":"invalid_prompt"/g)).toHaveLength(1);
   });
 
+  it.each([
+    ["matching IDs", {}, "resp_current", {}, true],
+    ["different response", {}, "resp_elsewhere", {}, false],
+    ["conflicting first envelope", { response_id: "resp_elsewhere" }, "resp_elsewhere", {}, false],
+    ["conflicting companion", {}, "resp_current", { response_id: "resp_elsewhere" }, false],
+    ["conflicting error identity", {}, "resp_current", { error: { response_id: "resp_elsewhere" } }, false],
+  ])("binds paired receipts without a startup event: %s", async (_case, first, id, companion, accepted) => {
+    const error = { code: "invalid_prompt", message: "Prompt declined." };
+    const wire = frame({ type: "error", response: { id: "resp_current", status: "failed", error }, ...first })
+      + frame({ type: "response.failed", ...companion, response: { id, status: "failed", error, usage } });
+    const streamed = await run(new Response(wire).body);
+    const buffered = await convertResponsesStreamToJson(new Response(wire).body);
+    expect(streamed.outcome).toMatchObject({ failed: true, status: 400, requestScoped: true });
+    expect(buffered).toMatchObject({ id: "resp_current", status: "failed", error: { code: error.code } });
+    if (accepted) {
+      expect(streamed.tokens).toMatchObject(chatUsage);
+      expect(streamed.output.at(-1).usage).toMatchObject(usage);
+      expect(buffered.usage).toMatchObject(usage);
+    } else {
+      expect(streamed.tokens).toBeNull();
+      expect(streamed.output.at(-1)).not.toHaveProperty("usage");
+      expect(buffered).not.toHaveProperty("usage");
+    }
+  });
+
   it.each(["different response", "different rejection", "after DONE", "malformed companion"])(
     "never borrows a failed receipt from %s", async kind => {
       const error = { code: "invalid_prompt", message: "Prompt declined." };
