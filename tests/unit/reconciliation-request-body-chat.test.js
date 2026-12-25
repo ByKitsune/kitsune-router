@@ -66,7 +66,7 @@ vi.mock("@/sse/utils/logger.js", () => ({
 }));
 
 import { handleChat } from "../../src/sse/handlers/chat.js";
-import { consume, rateLimitKey, resetRateLimiter, RATE_LIMIT_BURST } from "../../src/lib/rateLimit/v1Limiter.js";
+import { consume, rateLimitKey, resetRateLimiter, RATE_LIMIT_BURST, RATE_LIMIT_RPM } from "../../src/lib/rateLimit/v1Limiter.js";
 
 function request(body, encoding, { path = "/v1/responses", headers = {}, signal } = {}) {
   return new Request(`http://localhost${path}`, {
@@ -321,13 +321,29 @@ describe("G07 compressed JSON at the shared chat boundary", () => {
     expect(fixture.validate).toHaveBeenCalledWith("pending-fixture");
   });
 
-  it("applies the attributable rate bucket before reading/decompressing", async () => {
-    for (let index = 0; index < RATE_LIMIT_BURST; index++) consume(rateLimitKey("limited-fixture"));
+  it.each(["burst", "minute"])("rejects a key at its %s limit before decoding or dispatch without blocking another key", async limit => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const key = rateLimitKey("limited-fixture");
+    const used = limit === "burst" ? RATE_LIMIT_BURST : RATE_LIMIT_RPM;
+    for (let index = 0; index < used; index++) {
+      if (index && index % RATE_LIMIT_BURST === 0) vi.setSystemTime(Date.now() + 1000);
+      consume(key);
+    }
     const upload = unreadBody();
     const response = await handleChat(request(upload.stream, "zstd", { headers: { authorization: "Bearer limited-fixture" } }));
     expect(response.status).toBe(429);
+    expect(response.headers.get("x-ratelimit-remaining")).toBe(String(Math.max(0, RATE_LIMIT_RPM - used)));
+    expect(Number(response.headers.get("retry-after"))).toBeGreaterThan(0);
     expect((await response.json()).error.code).toBe("rate_limit_exceeded");
     expect(upload.reads()).toBe(0);
+    expect(fixture.decoders).toHaveLength(0);
+    for (const stage of [fixture.combos, fixture.modelInfo, fixture.select, fixture.dispatch, fixture.health]) {
+      expect(stage).not.toHaveBeenCalled();
+    }
+    const allowed = await handleChat(request('{"model":"codex/fixture","input":[]}', undefined,
+      { headers: { authorization: "Bearer another-fixture" } }));
+    expect(allowed.status).toBe(200);
+    expect(fixture.dispatch).toHaveBeenCalledOnce();
   });
 
   it.each(["gzip", "br", "deflate", "unknown", "zstd, identity", "zstd, zstd"])("returns an honest 415 for undeclared/stacked support: %s", async encoding => {

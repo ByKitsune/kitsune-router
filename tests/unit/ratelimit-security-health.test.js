@@ -127,15 +127,7 @@ describe("inbound rate limiter (P03-A)", () => {
     expect(consume(rateLimitKey("sk-after"), start + 61_000).allowed).toBe(true);
   });
 
-  it("is wired into the chat handler before any upstream work", () => {
-    const source = readFileSync(join(ROOT, "src/sse/handlers/chat.js"), "utf8");
-    expect(source).toMatch(/consume\(apiKey \? rateLimitKey\(apiKey\)/);
-    // Must refuse before dispatch.
-    const limitIdx = source.indexOf("rateLimitedResponse(rateLimit");
-    const dispatchIdx = source.indexOf("await handleChatCore(");
-    expect(limitIdx).toBeGreaterThan(-1);
-    expect(dispatchIdx).toBeGreaterThan(limitIdx);
-  });
+  // The live handler's admission order is covered in reconciliation-request-body-chat.test.js.
 });
 
 describe("CORS allowlist (P03-B)", () => {

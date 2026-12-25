@@ -3,6 +3,7 @@ import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import vm from "node:vm";
+import { startLocalServer } from "../../src/lib/oauth/utils/server.js";
 
 // Resolve repo-root paths relative to this test file (CWD-independent).
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -121,38 +122,52 @@ describe("AUDIT-003: Proxy URL validation", () => {
 });
 
 // ============================================================
-// AUDIT-018 (#1972): XSS escaping in OAuth callback
+// AUDIT-018 (#1972): The callback must never render provider input.
 // ============================================================
-describe("AUDIT-018: XSS escaping in OAuth callback", () => {
-  it("source should contain escapeHtml function", () => {
-    const source = fs.readFileSync(
-      path.resolve(repoRoot, "src/lib/oauth/utils/server.js"),
-      "utf-8"
-    );
-    expect(source).toContain("function escapeHtml");
+describe("AUDIT-018: OAuth callback privacy", () => {
+  const state = "opaque-receipt-state";
+  const proof = `local-canary<&"'>`;
+  async function callback(server, params, status) {
+    const url = `http://127.0.0.1:${server.port}/callback?${new URLSearchParams(params)}`;
+    const response = await fetch(url, { redirect: "error" });
+    const html = await response.text();
+    expect(response.status).toBe(status);
+    expect(response.headers.get("content-type")).toMatch(/^text\/html/);
+    expect(response.headers.get("cache-control")).toContain("no-store");
+    expect(response.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(response.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+    expect(html).not.toMatch(/opaque-receipt-state|local-canary|foreign-state/);
+    return html;
+  }
+
+  it("does not reflect markup, identifiers or error details from the provider", async () => {
+    const server = await startLocalServer({ state, provider: "codex" });
+    try {
+      const html = await callback(server, { state, error: "access_denied", error_description: proof }, 400);
+      expect(html).toContain("Authorization was declined");
+      expect(html).not.toContain("<script");
+      expect(await server.result).toEqual({ error: "Authorization was declined. Start a new login to try again." });
+    } finally { server.close(); }
   });
 
-  it("should escape ampersand, angle brackets, and quotes", () => {
-    const source = fs.readFileSync(
-      path.resolve(repoRoot, "src/lib/oauth/utils/server.js"),
-      "utf-8"
-    );
-    expect(source).toContain("&amp;");
-    expect(source).toContain("&lt;");
-    expect(source).toContain("&gt;");
-    expect(source).toContain("&quot;");
-    expect(source).toContain("&#39;");
+  it("keeps the listener available for its owner after a foreign callback", async () => {
+    const server = await startLocalServer({ state, provider: "codex" });
+    try {
+      const html = await callback(server, { state: "foreign-state", code: proof }, 400);
+      expect(html).toContain("Invalid callback");
+      expect(html).not.toContain("<script");
+      await callback(server, { state, code: "valid" }, 200);
+      expect(await server.result).toEqual({ state, code: "valid" });
+    } finally { server.close(); }
   });
 
-  it("should use safeMessage in rendered HTML, not raw message", () => {
-    const source = fs.readFileSync(
-      path.resolve(repoRoot, "src/lib/oauth/utils/server.js"),
-      "utf-8"
-    );
-    expect(source).toContain("safeMessage");
-    expect(source).toContain("${safeMessage}");
-    // Should NOT use raw message in HTML body
-    expect(source).not.toContain("<p>${message}</p>");
+  it("delivers an opaque code only to the terminal, not the confirmation page", async () => {
+    const server = await startLocalServer({ state, provider: "codex" });
+    try {
+      const html = await callback(server, { state, code: proof }, 200);
+      expect(html).toContain("Authorization received");
+      expect(await server.result).toEqual({ state, code: proof });
+    } finally { server.close(); }
   });
 });
 

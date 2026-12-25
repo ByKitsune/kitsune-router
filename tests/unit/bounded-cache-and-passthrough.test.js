@@ -16,10 +16,14 @@
 // A future maintainer could modify `applyErrorState` believing it was the live
 // account-health path, when the real one is
 // src/sse/services/auth.js `markAccountUnavailable`.
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { getClaudeUsage } from "../../open-sse/services/usage/claude.js";
 import { setBounded, sweepExpired, CACHE_LIMITS } from "../../open-sse/utils/boundedCache.js";
+
+const upstream = vi.hoisted(() => vi.fn());
+vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: upstream }));
 
 const ROOT = new URL("../..", import.meta.url).pathname;
 
@@ -79,8 +83,6 @@ describe("bounded cache helper (P10-E)", () => {
 describe("the previously unbounded caches are now bounded (P10-E)", () => {
   const CASES = [
     ["open-sse/executors/default.js", "rejectedBetaByConnection", "CACHE_LIMITS.rejectedBeta"],
-    ["open-sse/services/usage/claude.js", "usageCache", "CACHE_LIMITS.usageCache"],
-    ["open-sse/services/usage/claude.js", "oauthCooldown", "CACHE_LIMITS.oauthCooldown"],
   ];
 
   it.each(CASES)("%s writes %s through setBounded", (rel, mapName, limit) => {
@@ -90,6 +92,44 @@ describe("the previously unbounded caches are now bounded (P10-E)", () => {
     expect(rawWrites, `${mapName} still uses a raw .set()`).toHaveLength(0);
     expect(source).toContain(limit);
     expect(source).toMatch(/setBounded\(/);
+  });
+});
+
+describe("Claude quota cache bounds under credential rotation (P10-E)", () => {
+  const otherRoute = { proxyPoolId: "other-pool" };
+  const quota = used => Response.json({ five_hour: { utilization: used } });
+  afterEach(() => { upstream.mockReset(); });
+
+  it("evicts only the oldest observation when another transport fills the next slot", async () => {
+    const poll = async (id, route) => {
+      const result = await getClaudeUsage(`usage-${id}`, route);
+      return result.quotas["session (5h)"].used;
+    };
+    upstream.mockResolvedValueOnce(quota(11)).mockImplementation(() => quota(22));
+    for (let i = 0; i < CACHE_LIMITS.usageCache; i++) await poll(i);
+
+    upstream.mockResolvedValueOnce(quota(33)).mockImplementation(() => quota(44));
+    expect(await poll(0)).toBe(11);
+    expect(await poll(0, otherRoute)).toBe(33);
+    expect(await poll(1)).toBe(22);
+    expect(await poll(0, otherRoute)).toBe(33);
+    expect(await poll(0)).toBe(44);
+  });
+
+  it("bounds OAuth throttles by token and transport without discarding newer cooldowns", async () => {
+    // Strict checks share the OAuth cooldown but never read cached data or try legacy endpoints.
+    const probe = (id, route) => getClaudeUsage(`limited-${id}`, route, { strict: true });
+    upstream.mockImplementation(() => new Response(null, { status: 429 }));
+    for (let i = 0; i < CACHE_LIMITS.oauthCooldown; i++) await probe(i);
+
+    expect(await probe(0)).toMatchObject({ httpStatus: 429 });
+    expect(upstream).toHaveBeenCalledTimes(CACHE_LIMITS.oauthCooldown);
+    await probe(0, otherRoute);
+
+    upstream.mockImplementation(() => quota(35));
+    expect(await probe(0, otherRoute)).toMatchObject({ httpStatus: 429 });
+    expect(await probe(1)).toMatchObject({ httpStatus: 429 });
+    expect((await probe(0)).quotas["session (5h)"].used).toBe(35);
   });
 });
 

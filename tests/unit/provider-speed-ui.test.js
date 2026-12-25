@@ -90,6 +90,7 @@ function fixture({ provider = "openai", googleEnabled = false, settings = {}, cu
       }
     },
   };
+  const providerAccounts = () => accounts ?? [{ id: "fixture-account", provider: currentProvider, name: "Fixture account", isActive: true }];
   const response = (data, status = 200) => new Response(JSON.stringify(data), { status });
   const dispatch = async (url, options = {}) => {
     const method = options.method || "GET";
@@ -104,16 +105,23 @@ function fixture({ provider = "openai", googleEnabled = false, settings = {}, cu
       return response(savedSettings);
     }
     if (url === `/api/oauth/${currentProvider}/risk-status`) return response({ provider: currentProvider, enabled: googleEnabled });
-    if (url === "/api/providers") return response({ connections: accounts || [{ id: "fixture-account", provider: currentProvider, name: "Fixture account", isActive: true }] });
+    if (url === "/api/providers") return response({ connections: providerAccounts() });
+    if (method === "PUT" && url.startsWith("/api/providers/") && typeof body?.isActive === "boolean") {
+      const saved = providerAccounts();
+      const index = saved.findIndex(account => `/api/providers/${encodeURIComponent(account.id)}` === url);
+      if (index < 0) return response({ error: "Connection not found" }, 404);
+      const connection = { ...saved[index], isActive: body.isActive };
+      accounts = saved.with(index, connection);
+      return response({ connection });
+    }
     if (url === "/api/provider-nodes") return response({ nodes: [] });
     if (url === "/api/proxy-pools?isActive=true") return response({ proxyPools: [] });
     if (url === "/api/models/alias") return response({ aliases: {} });
     if (url === "/api/models/custom") return response({ models: customModels });
     if (url.startsWith("/api/models/disabled?")) return response({ ids: [] });
     if (url === "/api/providers/fixture-account/models") return response({ models: catalog || models });
-    if (url.startsWith("/api/providers/") && method === "PUT") return response({});
-    if (url.startsWith("/api/providers/") && url.endsWith("/models")) return response({ models: await accountCatalogs[url.split("/")[3]] });
-    if (url === "/api/models/test") return response({ ok: true });
+    if (url.startsWith("/api/providers/") && url.endsWith("/models")) return response({ models: accountCatalogs[url.split("/")[3]] || [] });
+    if (url === "/api/models/test" && method === "POST") return response({ ok: true });
     throw new Error(`Unexpected request ${method} ${url}`);
   };
   const fetch = async (url, options = {}) => {
@@ -157,7 +165,7 @@ function fixture({ provider = "openai", googleEnabled = false, settings = {}, cu
         if (id === "@/shared/components") return ui;
         if (id === "@/shared/hooks/useCopyToClipboard") return { useCopyToClipboard: () => ({ copied: null, copy: (value) => copies.push(value) }) };
         if (id === "@/shared/hooks/useModelCaps") return { useModelCaps: () => ({ getCaps: () => null }) };
-        if (id === "@/shared/constants/models") return { ...modelConstants, getModelsByProviderId: () => models, getModelKind: () => "llm" };
+        if (id === "@/shared/constants/models") return { ...modelConstants, getModelsByProviderId: () => models };
         if (id === "@/shared/constants/providers") return providers;
         if (id === "@/shared/utils/providerIcon") return providerIcon;
         if (id === "@/shared/utils/providerCustomModels") return providerCustomModels;
@@ -228,15 +236,32 @@ function text(tree) {
   if (Array.isArray(tree)) return tree.map(text).join("");
   if (tree == null || typeof tree === "boolean") return "";
   if (typeof tree !== "object") return String(tree);
+  if (tree.props?.["aria-hidden"] === "true") return "";
   return text(typeof tree.type === "function" ? tree.type(tree.props) : tree.props?.children);
 }
 const speedSelect = (tree) => nodes(tree).find((node) => node.type === "select" && node.props["aria-label"] === "Processing speed");
-const thinkingSelect = (tree) => nodes(tree).find((node) => node.type === "select" && text(node).includes("Thinking:"));
-const row = (tree, id = "gpt-6.1-sol") => nodes(tree).find((node) => node.type?.name === "ModelRow" && node.props.model.id === id);
-const testButton = (tree, id) => {
-  const model = row(tree, id);
-  return nodes(model).find((node) => node.type === "button" && node.props.onClick === model.props.onTest);
-};
+const thinkingSelect = (tree) => nodes(tree).find((node) => node.type === "select" && node.props["aria-label"] === "Thinking (provider default)");
+const openaiRoute = "openai/gpt-6.1-sol";
+const codexRoute = "cx/gpt-6.1-sol";
+const row = (tree, route) => nodes(tree).find(node => node.props.role === "group" && node.props["aria-label"] === route);
+const modelAction = (card, action) => nodes(card).find(node =>
+  node.type === "button" && node.props["aria-label"] === `${action} ${card.props["aria-label"]}`);
+const testButton = (tree, route = openaiRoute) => modelAction(row(tree, route), "Test");
+
+function testModel(tree, route = openaiRoute) {
+  const button = testButton(tree, route);
+  expect(button, `Test ${route}`).toBeDefined();
+  expect(button.props.disabled).toBe(false);
+  return button.props.onClick();
+}
+
+function expectModelTest(tree, { route = openaiRoute, testing = false, disabled = testing, status = "" } = {}) {
+  const card = row(tree, route);
+  const button = modelAction(card, "Test");
+  expect(text(button)).toBe(testing ? "Testing..." : "Test");
+  expect(button.props.disabled).toBe(disabled);
+  expect(text(nodes(card).find(node => node.props.role === "status"))).toBe(status);
+}
 const patches = (page) => page.requests.filter((request) => request.url === "/api/settings" && request.method === "PATCH");
 const tests = (page) => page.requests.filter((request) => request.url === "/api/models/test");
 
@@ -247,11 +272,11 @@ describe("Provider processing speed UI", () => {
       { id: "gpt-4o", name: "Deprecated model" },
     ] });
     const tree = await page.mount();
-    expect(row(tree, "gpt-4o")).toBeUndefined();
-    expect(row(tree, "gpt-6.1-sol")).toBeDefined();
+    expect(row(tree, "openai/gpt-4o")).toBeUndefined();
+    expect(row(tree, openaiRoute)).toBeDefined();
     expect(speedSelect(tree).props.disabled).toBe(false);
-    await testButton(tree).props.onClick();
-    expect(tests(page).at(-1).body.model).toBe("openai/gpt-6.1-sol");
+    await testModel(tree);
+    expect(tests(page).at(-1).body).toEqual({ model: openaiRoute, kind: "llm", service_tier: "auto" });
   });
 
   it.each(["openai", "codex"])("loads %s speed separately from thinking and labels its limits", async (provider) => {
@@ -316,11 +341,11 @@ describe("Provider processing speed UI", () => {
       providerServiceTier: { openai: { mode } },
     } });
     const tree = await page.mount();
-    await testButton(tree).props.onClick();
-    expect(tests(page).at(-1).body).toEqual({ model: "openai/gpt-6.1-sol(high)", kind: "llm", service_tier: mode });
-    const copyButton = nodes(row(tree)).find((node) => node.type === "button" && text(node).includes("content_copy"));
-    copyButton.props.onClick();
-    expect(page.copies).toEqual(["openai/gpt-6.1-sol(high)"]);
+    const route = "openai/gpt-6.1-sol(high)";
+    await testModel(tree, route);
+    expect(tests(page).at(-1).body).toEqual({ model: route, kind: "llm", service_tier: mode });
+    modelAction(row(tree, route), "Copy").props.onClick();
+    expect(page.copies).toEqual([route]);
   });
 
   it("uses the same test payload for a custom model", async () => {
@@ -329,15 +354,25 @@ describe("Provider processing speed UI", () => {
       providerServiceTier: { openai: { mode: "ultrafast" } },
     } });
     const tree = await page.mount();
-    await testButton(tree, "gpt-6-astra").props.onClick();
+    await testModel(tree, "openai/gpt-6-astra(high)");
     expect(tests(page).at(-1).body).toEqual({ model: "openai/gpt-6-astra(high)", kind: "llm", service_tier: "ultrafast" });
+  });
+
+  it("keeps chat speed and thinking out of a custom embedding probe", async () => {
+    const page = fixture({ customModels: [{ providerAlias: "openai", id: "text-embedding-3-small", type: "embedding" }], settings: {
+      providerThinking: { openai: { mode: "high" } },
+      providerServiceTier: { openai: { mode: "ultrafast" } },
+    } });
+    const tree = await page.mount();
+    await testModel(tree, "openai/text-embedding-3-small");
+    expect(tests(page).at(-1).body).toEqual({ model: "openai/text-embedding-3-small", kind: "embedding" });
   });
 
   it("marks an incompatible model unsupported without downgrading the chosen tier", async () => {
     const page = fixture({ settings: { providerServiceTier: { openai: { mode: "ultrafast" } } } });
     const tree = await page.mount();
-    expect(testButton(tree, "gpt-6-luna").props.disabled).toBe(true);
-    expect(text(row(tree, "gpt-6-luna"))).toMatch(/Ultrafast.*not supported/i);
+    expect(testButton(tree, "openai/gpt-6-luna").props.disabled).toBe(true);
+    expect(text(row(tree, "openai/gpt-6-luna"))).toMatch(/Ultrafast.*not supported/i);
     expect(speedSelect(tree).props.value).toBe("ultrafast");
     expect(testButton(tree).props.disabled).toBe(false);
   });
@@ -347,8 +382,8 @@ describe("Provider processing speed UI", () => {
       { id: "gpt-6.1-sol", name: "GPT-6.1 Sol", service_tiers: [{ id: "priority", name: "Fast" }] },
     ] });
     const tree = await page.mount();
-    expect(testButton(tree).props.disabled).toBe(true);
-    expect(text(row(tree))).toMatch(/Ultrafast.*not supported/i);
+    expect(testButton(tree, codexRoute).props.disabled).toBe(true);
+    expect(text(row(tree, codexRoute))).toMatch(/Ultrafast.*not supported/i);
     expect(speedSelect(tree).props.value).toBe("ultrafast");
   });
 
@@ -362,13 +397,12 @@ describe("Provider processing speed UI", () => {
       accountCatalogs: { "next-account": [{ id: "gpt-6.1-sol", service_tiers: [{ id: "ultrafast" }] }] },
     });
     const tree = await page.mount();
-    expect(testButton(tree).props.disabled).toBe(false);
-    expect(text(row(tree))).not.toMatch(/not supported/i);
+    expect(text(row(tree, codexRoute))).not.toMatch(/not supported/i);
     expect(text(tree)).toMatch(/entitlement.*unverified/i);
-    expect(testButton(tree, "gpt-6-luna").props.disabled).toBe(true);
+    expect(testButton(tree, "cx/gpt-6-luna").props.disabled).toBe(true);
     expect(page.requests.filter((request) => request.url.endsWith("/models")).map((request) => request.url)).toEqual(["/api/providers/fixture-account/models"]);
-    await testButton(tree).props.onClick();
-    expect(tests(page).at(-1).body.service_tier).toBe("ultrafast");
+    await testModel(tree, codexRoute);
+    expect(tests(page).at(-1).body).toEqual({ model: codexRoute, kind: "llm", service_tier: "ultrafast" });
   });
 
   it("bounds large connection lists and keeps the original priority indexes (#6100)", async () => {
@@ -450,29 +484,37 @@ describe("Provider processing speed UI", () => {
   });
 
   it("does not reuse the previous account's speed catalog while the next account is loading", async () => {
-    let resolveCatalog;
-    const nextCatalog = new Promise((resolve) => { resolveCatalog = resolve; });
     const page = fixture({ provider: "codex", settings: { providerServiceTier: { codex: { mode: "ultrafast" } } },
       accounts: [
         { id: "fixture-account", provider: "codex", name: "First", isActive: true },
         { id: "next-account", provider: "codex", name: "Next", isActive: false },
       ],
       catalog: [{ id: "gpt-6.1-sol", service_tiers: [] }],
-      accountCatalogs: { "next-account": nextCatalog },
+      accountCatalogs: { "next-account": [
+        { id: "gpt-6.1-sol", service_tiers: [{ id: "ultrafast" }] },
+        { id: "gpt-6-astra", service_tiers: [] },
+      ] },
     });
+    const nextCatalog = page.hold("GET", "/api/providers/next-account/models");
     let tree = await page.mount();
-    expect(text(row(tree))).toMatch(/not supported/i);
+    expect(text(row(tree, codexRoute))).toMatch(/not supported/i);
+    expect(testButton(tree, codexRoute).props.disabled).toBe(true);
     const nextAccount = nodes(tree).find((node) => node.type === "ConnectionRow" && node.props.connection.id === "next-account");
     await nextAccount.props.onToggleActive("next-account", true);
     tree = await page.flush();
     const firstAccount = nodes(tree).find((node) => node.type === "ConnectionRow" && node.props.connection.id === "fixture-account");
     await firstAccount.props.onToggleActive("fixture-account", false);
     tree = await page.flush();
-    expect(text(row(tree))).not.toMatch(/not supported/i);
+    expect(nextCatalog.used).toBe(true);
+    expect(text(row(tree, codexRoute))).not.toMatch(/not supported/i);
+    expect(testButton(tree, codexRoute).props.disabled).toBe(false);
     expect(text(tree)).toMatch(/entitlement.*unverified/i);
-    resolveCatalog([{ id: "gpt-6.1-sol", service_tiers: [{ id: "ultrafast" }] }]);
+    expect(row(tree, "cx/gpt-6-astra")).toBeUndefined();
+    nextCatalog.release();
     tree = await page.flush();
-    expect(testButton(tree).props.disabled).toBe(false);
+    expect(testButton(tree, "cx/gpt-6-astra").props.disabled).toBe(true);
+    await testModel(tree, codexRoute);
+    expect(tests(page).at(-1).body).toEqual({ model: codexRoute, kind: "llm", service_tier: "ultrafast" });
   });
 
   it.each([true, "network"])("shows an initial settings read failure instead of presenting Auto as loaded (%s)", async (failure) => {
@@ -483,15 +525,16 @@ describe("Provider processing speed UI", () => {
     expect(nodes(tree).some((node) => node.props.role === "alert" && /load.*settings/i.test(text(node)))).toBe(true);
     // A network failure also prevents the account list from loading, so Test
     // can be absent entirely; it must never remain actionable.
-    expect(testButton(tree)?.props.disabled).not.toBe(false);
+    const button = testButton(tree);
+    if (button || failure !== "network") expect(button?.props.disabled).toBe(true);
   });
 
   it("omits speed controls and the native tier for unrelated providers", async () => {
     const page = fixture({ provider: "anthropic" });
     const tree = await page.mount();
     expect(speedSelect(tree)).toBeUndefined();
-    await testButton(tree).props.onClick();
-    expect(tests(page).at(-1).body).not.toHaveProperty("service_tier");
+    await testModel(tree, "anthropic/gpt-6.1-sol");
+    expect(tests(page).at(-1).body).toEqual({ model: "anthropic/gpt-6.1-sol", kind: "llm" });
   });
 
   it("reloads the next provider's selection without carrying the prior speed", async () => {
@@ -500,8 +543,8 @@ describe("Provider processing speed UI", () => {
     expect(speedSelect(tree)).toBeDefined();
     tree = await page.navigate("codex");
     expect(speedSelect(tree).props.value).toBe("default");
-    await testButton(tree).props.onClick();
-    expect(tests(page).at(-1).body).toEqual({ model: "cx/gpt-6.1-sol", kind: "llm", service_tier: "default" });
+    await testModel(tree, codexRoute);
+    expect(tests(page).at(-1).body).toEqual({ model: codexRoute, kind: "llm", service_tier: "default" });
   });
 
   it.each(["success", "http-error", "network-error"])("ignores a pre-save refresh's delayed %s after speed was saved", async (result) => {
@@ -519,7 +562,7 @@ describe("Provider processing speed UI", () => {
     expect(speedSelect(tree).props.value).toBe("fast");
     expect(speedSelect(tree).props.disabled).toBe(false);
     expect(nodes(tree).some((node) => node.props.role === "alert")).toBe(false);
-    await testButton(tree).props.onClick();
+    await testModel(tree);
     expect(tests(page).at(-1).body.service_tier).toBe("fast");
   });
 
@@ -570,15 +613,15 @@ describe("Provider processing speed UI", () => {
     tree = await page.flush();
     expect(speedSelect(tree).props.value).toBe("ultrafast");
     expect(speedSelect(tree).props.disabled).toBe(false);
-    await testButton(tree).props.onClick();
-    expect(tests(page).at(-1).body).toEqual({ model: "cx/gpt-6.1-sol", kind: "llm", service_tier: "ultrafast" });
+    await testModel(tree, codexRoute);
+    expect(tests(page).at(-1).body).toEqual({ model: codexRoute, kind: "llm", service_tier: "ultrafast" });
   });
 
   it.each(["success", "http-error", "network-error"])("discards a prior tier's delayed test %s", async (result) => {
     const page = fixture({ settings: { providerServiceTier: { openai: { mode: "default" } } } });
     let tree = await page.mount();
     const response = page.hold("POST", "/api/models/test");
-    const testing = testButton(tree).props.onClick();
+    const testing = testModel(tree);
     expect(response.used).toBe(true);
     tree = await page.change(speedSelect(tree), "ultrafast");
     if (result === "http-error") response.respond({ ok: false, error: "Old model test failed" }, 400);
@@ -586,8 +629,7 @@ describe("Provider processing speed UI", () => {
     else response.release();
     await testing;
     tree = await page.flush();
-    expect(row(tree).props.testStatus).toBeUndefined();
-    expect(row(tree).props.isTesting).toBe(false);
+    expectModelTest(tree);
     expect(nodes(tree).some((node) => node.props.role === "alert")).toBe(false);
   });
 
@@ -595,7 +637,8 @@ describe("Provider processing speed UI", () => {
     const page = fixture();
     let tree = await page.mount();
     const response = page.hold("POST", "/api/models/test");
-    const testing = testButton(tree).props.onClick();
+    const testing = testModel(tree);
+    expect(response.used).toBe(true);
     const save = page.hold("PATCH", "/api/settings");
     const saving = speedSelect(tree).props.onChange({ target: { value: "ultrafast" } });
     await page.flush();
@@ -603,8 +646,7 @@ describe("Provider processing speed UI", () => {
     response.release();
     await testing;
     tree = await page.flush();
-    expect(row(tree).props.testStatus).toBeUndefined();
-    expect(row(tree).props.isTesting).toBe(false);
+    expectModelTest(tree, { disabled: true });
     save.release();
     await saving;
   });
@@ -613,22 +655,21 @@ describe("Provider processing speed UI", () => {
     const page = fixture();
     let tree = await page.mount();
     const oldResponse = page.hold("POST", "/api/models/test");
-    const oldTest = testButton(tree).props.onClick();
+    const oldTest = testModel(tree);
+    expect(oldResponse.used).toBe(true);
     tree = await page.change(speedSelect(tree), "ultrafast");
     const newResponse = page.hold("POST", "/api/models/test");
-    const newTest = testButton(tree).props.onClick();
+    const newTest = testModel(tree);
     expect(newResponse.used).toBe(true);
     oldResponse.respond({ ok: false, error: "Old failure" }, 400);
     await oldTest;
     tree = await page.flush();
-    expect(row(tree).props.isTesting).toBe(true);
-    expect(row(tree).props.testStatus).toBeUndefined();
+    expectModelTest(tree, { testing: true });
     expect(nodes(tree).some((node) => node.props.role === "alert")).toBe(false);
     newResponse.release();
     await newTest;
     tree = await page.flush();
-    expect(row(tree).props.isTesting).toBe(false);
-    expect(row(tree).props.testStatus).toBe("ok");
+    expectModelTest(tree, { status: "Model is reachable" });
   });
 
   it("does not dispatch a retained Test callback for an outdated selection", async () => {
@@ -638,7 +679,7 @@ describe("Provider processing speed UI", () => {
     tree = await page.change(speedSelect(tree), "ultrafast");
     await oldTest();
     expect(tests(page)).toHaveLength(0);
-    await testButton(tree).props.onClick();
+    await testModel(tree);
     expect(tests(page).at(-1).body.service_tier).toBe("ultrafast");
   });
 
@@ -646,20 +687,21 @@ describe("Provider processing speed UI", () => {
     const page = fixture();
     let tree = await page.mount();
     const response = page.hold("POST", "/api/models/test");
-    const testing = testButton(tree).props.onClick();
+    const testing = testModel(tree);
+    expect(response.used).toBe(true);
     tree = await page.change(thinkingSelect(tree), "high");
     response.release();
     await testing;
     tree = await page.flush();
-    expect(row(tree).props.testStatus).toBeUndefined();
-    expect(row(tree).props.isTesting).toBe(false);
+    expectModelTest(tree, { route: "openai/gpt-6.1-sol(high)" });
   });
 
   it.each(["speed", "thinking"])("invalidates pending tests when persisted %s defaults change on refresh", async (setting) => {
     const page = fixture();
     let tree = await page.mount();
     const response = page.hold("POST", "/api/models/test");
-    const testing = testButton(tree).props.onClick();
+    const testing = testModel(tree);
+    expect(response.used).toBe(true);
     page.replaceSettings(setting === "speed"
       ? { providerServiceTier: { openai: { mode: "ultrafast" } } }
       : { providerThinking: { openai: { mode: "high" } } });
@@ -669,8 +711,7 @@ describe("Provider processing speed UI", () => {
     response.respond({ ok: false, error: "Old test result" }, 400);
     await testing;
     tree = await page.flush();
-    expect(row(tree).props.testStatus).toBeUndefined();
-    expect(row(tree).props.isTesting).toBe(false);
+    expectModelTest(tree, { route: setting === "speed" ? openaiRoute : "openai/gpt-6.1-sol(high)" });
     expect(nodes(tree).some((node) => node.props.role === "alert")).toBe(false);
   });
 
@@ -678,21 +719,21 @@ describe("Provider processing speed UI", () => {
     const page = fixture();
     const tree = await page.mount();
     const oldResponse = page.hold("POST", "/api/models/test");
-    const oldTest = testButton(tree).props.onClick();
+    const oldTest = testModel(tree);
+    expect(oldResponse.used).toBe(true);
     let nextTree = await page.navigate("codex");
     const newResponse = page.hold("POST", "/api/models/test");
-    const newTest = testButton(nextTree).props.onClick();
+    const newTest = testModel(nextTree, codexRoute);
     expect(newResponse.used).toBe(true);
     oldResponse.respond({ ok: false, error: "Old provider failed" }, 400);
     await oldTest;
     nextTree = await page.flush();
-    expect(row(nextTree).props.isTesting).toBe(true);
-    expect(row(nextTree).props.testStatus).toBeUndefined();
+    expectModelTest(nextTree, { route: codexRoute, testing: true });
     expect(nodes(nextTree).some((node) => node.props.role === "alert")).toBe(false);
     newResponse.release();
     await newTest;
     nextTree = await page.flush();
-    expect(row(nextTree).props.testStatus).toBe("ok");
+    expectModelTest(nextTree, { route: codexRoute, status: "Model is reachable" });
   });
 });
 
