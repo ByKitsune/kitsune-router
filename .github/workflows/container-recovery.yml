@@ -83,7 +83,7 @@ jobs:
       - name: Run required tagged-source Usage browser regressions first
         if: steps.source-browser.outputs.required == 'true'
         working-directory: release-source
-        run: npm test -- --maxWorkers=1 tests/unit/upstream-usage-dashboard-browser.test.js
+        run: npm test -- tests/unit/upstream-usage-dashboard-browser.test.js
 
       - name: Verify exact immutable release source with its original gates
         run: bun release-tools/scripts/recover-container-release.mjs source-gate

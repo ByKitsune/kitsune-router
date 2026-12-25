@@ -80,6 +80,9 @@ bun run test tests/unit/vision-capability-routing.test.js
 
 The independent test package uses the same configuration via `bun --cwd=tests run test`.
 
+Vitest and Playwright choose their worker counts automatically on each machine.
+Local runs, CI and release checks use the runners' defaults.
+
 Root, `tests/`, `cli/` and `gitbook/` have independent lockfiles. The small
 `package.json` files inside source directories declare module type rather than
 separate installable applications. After a dependency refresh, install the

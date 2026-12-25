@@ -40,7 +40,7 @@ describe("Playwright color environment", () => {
     writeFileSync(config, `
       import { normalizePlaywrightColorEnvironment } from ${JSON.stringify(normalizer)};
       normalizePlaywrightColorEnvironment(process.env);
-      export default { testDir: ${JSON.stringify(directory)}, workers: 1, reporter: "list" };
+      export default { testDir: ${JSON.stringify(directory)}, reporter: "list" };
     `);
     writeFileSync(join(directory, "color.spec.mjs"), `
       import playwright from ${JSON.stringify(playwright)};

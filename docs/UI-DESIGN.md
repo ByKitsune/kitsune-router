@@ -165,7 +165,7 @@ bun install --cwd=tests --frozen-lockfile
 bun run check:brand
 bun run check:i18n
 bun run lint -- --max-warnings=0
-(umask 022; bun --no-env-file run test --maxWorkers=4)
+(umask 022; bun --no-env-file run test)
 bun run test:compat
 NEXT_DIST_DIR=.next-cli-build bun run build
 ```

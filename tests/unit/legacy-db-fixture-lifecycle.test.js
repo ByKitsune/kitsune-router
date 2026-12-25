@@ -19,7 +19,7 @@ function runFixture({ invalidRoot = false } = {}) {
   const child = spawnSync(process.execPath, [
     resolve(root, "tests/node_modules/vitest/vitest.mjs"), "run",
     "tests/unit/reconciliation-metrics-cost-coverage.test.js", "--config", "tests/vitest.config.js",
-    "--maxWorkers=1", "--no-file-parallelism", "--testNamePattern=reports wholly unpriced usage",
+    "--testNamePattern=reports wholly unpriced usage",
     "--reporter=json", `--outputFile=${report}`,
   ], {
     cwd: root, encoding: "utf8", timeout: 20000,

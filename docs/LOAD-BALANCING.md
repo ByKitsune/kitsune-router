@@ -98,7 +98,7 @@ A late response must not clear a newer restriction or mark a replacement credent
 From a source checkout with [test dependencies](../tests/README.md) installed, run:
 
 ```sh
-bun run test --maxWorkers=1 tests/unit/account-load-balancing.test.js
+bun run test tests/unit/account-load-balancing.test.js
 ```
 
 The [local fixture](../tests/unit/account-load-balancing.test.js) holds headers until 24 requests overlap. It expects eight assignments to each of three synthetic accounts and 24 executor calls for Automatic, Least busy and Round Robin (sticky limit 20). It also checks equal timestamps, cancellation and reservation release. It needs no provider credentials.

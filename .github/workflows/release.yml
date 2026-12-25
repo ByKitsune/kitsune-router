@@ -81,7 +81,7 @@ jobs:
         run: bun node_modules/playwright/cli.js install --with-deps chromium
 
       - name: Run synthetic Usage browser regressions first
-        run: bun run test -- --maxWorkers=1 tests/unit/upstream-usage-dashboard-browser.test.js
+        run: bun run test tests/unit/upstream-usage-dashboard-browser.test.js
 
       - name: Verify exact source with shared CI gates
         run: bun scripts/release-publication-helpers.mjs verify-source

@@ -5,14 +5,14 @@ import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 
 describe("publication browser prerequisites", () => {
-  it.each(["release", "docker-publish"])("%s installs the locked browser in isolated HOME and requires browser coverage before full verification", name => {
+  it.each(["ci", "release", "docker-publish"])("%s installs the locked browser in isolated HOME and requires browser coverage before full verification", name => {
     const workflow = readFileSync(resolve(import.meta.dirname, `../../.github/workflows/${name}.yml`), "utf8");
     const blocks = workflow.split(/(?=      - name: )/);
     const install = blocks.find(block => block.includes("- name: Install Chromium for isolated browser checks\n"));
     const first = blocks.find(block => block.includes("- name: Run synthetic Usage browser regressions first\n"));
     expect(workflow).toContain('KITSUNE_REQUIRE_BROWSER_TESTS: "1"');
     expect(install).toContain("run: bun node_modules/playwright/cli.js install --with-deps chromium\n");
-    expect(first).toContain("run: bun run test -- --maxWorkers=1 tests/unit/upstream-usage-dashboard-browser.test.js\n");
+    expect(first).toContain("run: bun run test tests/unit/upstream-usage-dashboard-browser.test.js\n");
     for (const block of [install, first]) {
       expect(block).not.toMatch(/\n        (?:if|continue-on-error):/);
       expect(block).not.toMatch(/\bHOME:|PLAYWRIGHT_BROWSERS_PATH|--skip|--passWithNoTests/);
@@ -44,7 +44,7 @@ describe("publication browser prerequisites", () => {
       expect(block).not.toMatch(/continue-on-error|--skip|--passWithNoTests/);
     }
     expect(install).toContain("run: node node_modules/playwright/cli.js install --with-deps chromium\n");
-    expect(first).toContain("run: npm test -- --maxWorkers=1 tests/unit/upstream-usage-dashboard-browser.test.js\n");
+    expect(first).toContain("run: npm test -- tests/unit/upstream-usage-dashboard-browser.test.js\n");
     expect(gate).toContain("run: bun release-tools/scripts/recover-container-release.mjs source-gate\n");
     expect(gate).not.toMatch(/\n        if:|GITHUB_SHA:|--skip/);
     const dependencies = workflow.indexOf("- name: Install locked release-source dependencies\n");

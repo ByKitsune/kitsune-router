@@ -223,6 +223,9 @@ describe("workflow source verification actually gates publication", { timeout: 2
     expect(browserFirst).toBeGreaterThan(browserInstall);
     expect(f.calls[browserFirst].browserReady).toBe(true);
     expect(sourceTest).toBeGreaterThan(browserFirst);
+    expect(f.calls[sourceTest].args).toEqual([
+      "run", "test", "--", "--reporter=default", "--reporter=json", `--outputFile=${resolve(f.dir, `verification/${f.sha}/vitest.json`)}`,
+    ]);
     const build = f.calls.findIndex(c => c.args?.includes("build"));
     const runtime = f.calls.findIndex(c => c.gate === "runtime");
     const publish = f.calls.findIndex(c => c.args?.includes("fixture-publish"));

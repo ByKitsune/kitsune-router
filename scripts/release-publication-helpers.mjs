@@ -60,7 +60,7 @@ export function verifySource({ cwd = process.cwd(), env = process.env, command: 
   assert.equal(run("git", ["rev-parse", "HEAD"], { cwd, env }).trim(), env.GITHUB_SHA, "Verification checkout SHA mismatch");
   execute("bun", ["run", "check:brand"]);
   execute("bun", ["run", "lint", "--", "--max-warnings=0"]);
-  execute("bun", ["run", "test", "--", "--maxWorkers=2", "--reporter=default", "--reporter=json", `--outputFile=${report}`]);
+  execute("bun", ["run", "test", "--", "--reporter=default", "--reporter=json", `--outputFile=${report}`]);
   execute("bun", ["tests/__baseline__/verify-no-regression.mjs", report]);
   const reportSha256 = createHash("sha256").update(readFileSync(report)).digest("hex");
   execute("bun", ["run", "test:compat"]);

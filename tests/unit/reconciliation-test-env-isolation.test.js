@@ -71,7 +71,7 @@ it('discovers the fixture and records its actual environment without starting pr
   const report = resolve(directory, "vitest.json");
   const result = spawnSync(process.execPath, [
     "--no-env-file", resolve(root, "tests/node_modules/vitest/vitest.mjs"), "run", "--config", fromTests ? "vitest.config.js" : "tests/vitest.config.js",
-    "--maxWorkers=1", "--reporter=json", `--outputFile=${report}`,
+    "--reporter=json", `--outputFile=${report}`,
   ], { cwd: fromTests ? resolve(directory, "tests") : directory, env, encoding: "utf8", timeout: 15000 });
   expect(result.status, result.stdout + result.stderr).toBe(0);
   const results = JSON.parse(readFileSync(report, "utf8"));

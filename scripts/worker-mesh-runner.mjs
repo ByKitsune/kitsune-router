@@ -19,7 +19,7 @@ const workspace = `${ROOT}/workspace`;
 const tasks = {
   deps: [["npm", ["ci", "--no-audit", "--no-fund"], workspace], ["npm", ["ci", "--no-audit", "--no-fund"], `${workspace}/tests`]],
   build: [["npm", ["run", "build"], workspace]],
-  test: [["node", ["node_modules/vitest/vitest.mjs", "run", "--maxWorkers=3", "--reporter=default", "--reporter=json", `--outputFile=${dir}/results.json`, ...args], `${workspace}/tests`]],
+  test: [["node", ["node_modules/vitest/vitest.mjs", "run", "--reporter=default", "--reporter=json", `--outputFile=${dir}/results.json`, ...args], `${workspace}/tests`]],
   lint: [["node", ["node_modules/eslint/bin/eslint.js", "."], workspace]],
   audit: [["npm", ["audit", "--json"], workspace], ["npm", ["audit", "--json"], `${workspace}/tests`], ["npm", ["audit", "--json"], `${workspace}/cli`]],
   smoke: [["node", ["-e", "console.log('worker smoke stdout'); console.error('worker smoke stderr'); setTimeout(() => { console.log('worker smoke recovered'); process.exit(7); }, 2200)"], workspace]],
