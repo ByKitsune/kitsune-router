@@ -131,6 +131,10 @@ export async function fetchImageAsBase64(imageUrl, options = {}) {
 
     // Pin connect to the validated IP so no second DNS resolution can rebind (TOCTOU fix).
     dispatcher = new Agent({
+      // Offer only HTTP/1.1 via ALPN. On Bun, destroying an Undici HTTP/2
+      // client with an unread error, redirect or aborted download can assert
+      // outside the fetch promise.
+      allowH2: false,
       connect: {
         lookup(_host, options, callback) {
           if (options.all) callback(null, pinnedIps);

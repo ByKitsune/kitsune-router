@@ -63,12 +63,26 @@ describe("trusted account signals at provider boundaries", () => {
     ["opencode", { type: "error", error: { type: "FreeTierError", message: "Forbidden, OpenCode Free Model Gateway Detect Abuse Traffic" } }],
     ["grok-cli", { code: "permission-denied", error: "I'm sorry, I can't help with that request." }],
     ["openai", { error: { code: "unsupported_country_region_territory" } }],
-    ["openai-compatible-chat-f", { error: { code: "content_policy_violation" } }],
   ])("stops a request-only %s policy refusal without declaring an account ban", async (provider, body) => {
     const parsed = await parseUpstreamError(Response.json(body, { status: 403 }), { provider });
     expect(parsed).toMatchObject({ statusCode: 403, requestScoped: true, noReplay: true, code: "upstream_request_blocked" });
     expect(parsed[ACCESS_DECISION]).toBeUndefined();
     expect(parsed).not.toHaveProperty("providerAccessFailure");
+  });
+
+  it("keeps a content refusal local to its request across registered and compatible providers", async () => {
+    const reason = "The prompt violates our content policy.";
+    const body = { error: { code: "content_policy_violation", message: reason, providerAccessFailure: "account_suspended" } };
+    for (const provider of [...REGISTRY.map(entry => entry.id), "openai-compatible-chat-f"]) {
+      const parsed = await parseUpstreamError(Response.json(body, { status: 403, headers: { "retry-after": "45" } }), { provider });
+      expect(parsed, provider).toMatchObject({ statusCode: 400, requestScoped: true, noReplay: true, code: body.error.code });
+      expect(parsed[ACCESS_DECISION], provider).toBeUndefined();
+      expect(parsed, provider).not.toHaveProperty("providerAccessFailure");
+      const { response } = createErrorResult(parsed.statusCode, parsed.message, null, parsed);
+      expect(response.headers.get("x-should-retry"), provider).toBe("false");
+      expect(response.headers.has("retry-after"), provider).toBe(false);
+      expect((await response.json()).error, provider).toMatchObject({ type: "invalid_request_error", code: body.error.code });
+    }
   });
 
   it.each([

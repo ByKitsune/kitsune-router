@@ -116,6 +116,23 @@ describe("legacy Codex image SSE completion and ownership", () => {
     expect(onUsage).toHaveBeenCalledExactlyOnceWith(usage, { status: "error" });
   });
 
+  it.each([
+    ["response.failed", { error: { message: "This content was flagged for possible cybersecurity risk." } }, "bad_request"],
+    ["response.incomplete", { incomplete_details: { reason: "content_filter", input: "private input" } }, "content_filter"],
+    ["response.image_generation_call.partial_image", { error: { code: "moderation_blocked" } }, "moderation_blocked"],
+  ])("honors a %s refusal after an earlier image and metered progress", async (type, response, code) => {
+    const source = upstream([imageDone + inProgressUsage + event(type, { response, partial_image_b64: image }) + imageDone], { close: true });
+    const onUsage = vi.fn(), onRequestSuccess = vi.fn(), onAccessDenied = vi.fn();
+    const { sseResponse } = await codex.parseResponse(source.response, { streamToClient: true, onUsage, onRequestSuccess, onAccessDenied });
+    const wire = await sseResponse.text();
+    expect(wire).not.toMatch(/event: done|private input|b64_json/);
+    expect(wire.match(/^event: error$/gm)).toHaveLength(1);
+    expect(JSON.parse(wire.split("event: error\ndata: ")[1])).toMatchObject({ code, type: "invalid_request_error" });
+    expect(onUsage).toHaveBeenCalledExactlyOnceWith(usage, { status: "error" });
+    expect(onRequestSuccess).not.toHaveBeenCalled();
+    expect(onAccessDenied).not.toHaveBeenCalled();
+  });
+
   it("releases a pending upstream read on ordinary Error abort even when cancel never acknowledges", async () => {
     const source = upstream([inProgressUsage], { hungCancel: true });
     const caller = new AbortController();

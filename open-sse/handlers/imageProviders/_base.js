@@ -1,12 +1,15 @@
 // Shared helpers for image provider adapters
 import { setTimeout as delay } from "node:timers/promises";
 import { canonicalizeUsage, extractUsage } from "../../utils/usageTracking.js";
-import { MAX_UPSTREAM_ERROR_BYTES, parseUpstreamError } from "../../utils/error.js";
+import { MAX_UPSTREAM_ERROR_BYTES, parseUpstreamError, requestRefusalDetails } from "../../utils/error.js";
+import { sanitizeClientError } from "../../utils/clientErrors.js";
 import { mediaBodyChunks, readMediaBody } from "../../utils/mediaBody.js";
 import { detectImageMime, fetchImageAsBase64, parseDataUri } from "../../translator/concerns/image.js";
 import { discardAccountResponse, hasAccountProxyPolicy } from "../../utils/accountTransport.js";
 import { codexQuotaCode, codexQuotaResetAtMs } from "../../utils/codexQuota.js";
 import { isRequestValidationError } from "../../services/accountFallback.js";
+import { classifyProviderAccess } from "../../services/providerAccess.js";
+import { IMAGE_MODEL_REJECTION_CODES } from "../../config/codexImage.js";
 import { hasResponseWork } from "../../utils/incurredUsage.js";
 import { hasExplicitVeto, retryVetoed } from "../../config/accountTransport.js";
 import { unmarkedManagedRelayDenials } from "../../config/managedRelay.js";
@@ -64,9 +67,26 @@ export async function fetchImageProvider(transport, url, init = {}) {
   }
 }
 
+// Only inspect protocol error fields in a completed JSON body or SSE event.
+export function imageProviderDenial(provider, value) {
+  const error = value?.error ?? value?.response?.error ?? (value?.type === "error" ? value : null);
+  const refusal = error && requestRefusalDetails(error, provider);
+  if (refusal) return refusal;
+  const denied = classifyProviderAccess(provider, 200, value);
+  if (denied || provider !== "codex" || !IMAGE_MODEL_REJECTION_CODES.has(error?.code)) return denied;
+
+  // In-band model denials have no HTTP status to carry the distinction between
+  // an unsupported model, a missing model and an account's model entitlement.
+  const explicit = Number(error.status ?? error.status_code ?? error.statusCode);
+  const status = [400, 403, 404, 422].includes(explicit) ? explicit
+    : error.code === "model_not_found" ? 404
+    : ["model_not_supported", "unsupported_model"].includes(error.code) ? 400 : 403;
+  return { ...sanitizeClientError(error, { status, providerIds: [provider] }), status, requestScoped: true, noReplay: true };
+}
+
 export function reportedImageUsage(value) {
-  const raw = value?.response?.usage ?? value?.usage ?? value?.usageMetadata ?? value?.usage_metadata ??
-    value?.response?.usageMetadata ?? value?.response?.usage_metadata;
+  const raw = value?.response?.usage ?? value?.usage ?? value?.error?.usage ?? value?.response?.error?.usage ??
+    value?.usageMetadata ?? value?.usage_metadata ?? value?.response?.usageMetadata ?? value?.response?.usage_metadata;
   if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.estimated === true) return null;
   // A provider can report an exact aggregate without giving a split. Retain
   // only that measurement; do not infer token prices from an image count.

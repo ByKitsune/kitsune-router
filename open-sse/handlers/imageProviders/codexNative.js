@@ -1,11 +1,11 @@
-import { decodeImageBase64, readImageProviderJson, reportedImageUsage } from "./_base.js";
+import { decodeImageBase64, imageProviderDenial, readImageProviderJson, reportedImageUsage } from "./_base.js";
 import { imageReferences, nativeEditBody } from "./references.js";
 import { imageFailureStatus } from "./lifecycle.js";
 import { CODEX_IMAGES_BASE_URL, CODEX_IMAGE_DEFAULT_MODEL, CODEX_IMAGE_NATIVE_MODEL, CODEX_IMAGE_LEGACY_MODEL,
   CODEX_IMAGE_MAX_COUNT, CODEX_IMAGE_MAX_REFERENCES, CODEX_IMAGE_FORMATS, CODEX_IMAGE_QUALITIES, CODEX_IMAGE_BACKGROUNDS } from "../../config/codexImage.js";
 import { parseUpstreamErrorBody } from "../../utils/error.js";
 import { sanitizeClientError } from "../../utils/clientErrors.js";
-import { ACCESS_DECISION, classifyProviderAccess } from "../../services/providerAccess.js";
+import { ACCESS_DECISION } from "../../services/providerAccess.js";
 
 export function codexImagesUrl(body = {}) {
   return `${CODEX_IMAGES_BASE_URL}/${imageReferences(body, CODEX_IMAGE_MAX_REFERENCES).length ? "edits" : "generations"}`;
@@ -36,15 +36,16 @@ export function buildCodexImageBody(model, body, { clientSignal, transport } = {
 async function readNative(response, options) {
   const value = await readImageProviderJson(response, options.clientSignal);
   options.observeUsage?.(value);
-  const usage = reportedImageUsage(value);
+  const usage = options.deferUsage ? null : reportedImageUsage(value);
   try {
-    const denied = classifyProviderAccess("codex", 200, value);
+    const denied = imageProviderDenial("codex", value);
     if (denied) {
       if (options.streamToClient && denied[ACCESS_DECISION] && !options.clientSignal?.aborted) await options.onAccessDenied?.(denied[ACCESS_DECISION]);
       throw Object.assign(new Error(denied.message), denied);
     }
-    if (value.error) {
-      const diagnostic = parseUpstreamErrorBody(response, JSON.stringify({ error: value.error }));
+    const upstreamError = value.error ?? value.response?.error;
+    if (upstreamError) {
+      const diagnostic = parseUpstreamErrorBody(response, JSON.stringify({ error: upstreamError }));
       throw Object.assign(new Error(diagnostic.message || "Codex image generation failed"), { ...diagnostic, upstreamStatus: 502 });
     }
     if (value.success === false || !Number.isSafeInteger(value.created) || value.created < 0 || !Array.isArray(value.data) || !value.data.length ||
@@ -52,12 +53,19 @@ async function readNative(response, options) {
       throw Object.assign(new Error("Codex Images API did not return a completed image"), { code: "image_not_returned" });
     }
   } catch (error) {
-    if (usage && !options.deferUsage) await options.onUsage?.(usage, { status: imageFailureStatus(options.clientSignal) });
+    if (usage) await options.onUsage?.(usage, { status: imageFailureStatus(options.clientSignal) });
     throw error;
   }
-  if (usage && !options.deferUsage) await options.onUsage?.(usage);
+  if (usage) await options.onUsage?.(usage);
   options.clientSignal?.throwIfAborted();
   return value;
+}
+
+export function codexImageErrorFrame(error) {
+  const source = error?.name === "TimeoutError"
+    ? { message: "Image provider response timed out", code: "upstream_timeout" } : error;
+  const { message, code, type } = sanitizeClientError(source, { status: error?.status || 502, providerIds: ["codex"] });
+  return `event: error\ndata: ${JSON.stringify({ message, code, type })}\n\n`;
 }
 
 export async function parseNativeCodexImage(response, options) {
@@ -79,10 +87,7 @@ export async function parseNativeCodexImage(response, options) {
         if (cancelled) return;
         if (signal.aborted) destination.error(signal.reason);
         else {
-          const { message, code } = error?.name === "TimeoutError"
-            ? { message: "Image provider response timed out", code: "upstream_timeout" }
-            : sanitizeClientError(error, { status: 502, providerIds: ["codex"] });
-          destination.enqueue(encoder.encode(`event: error\ndata: ${JSON.stringify({ message, code })}\n\n`));
+          destination.enqueue(encoder.encode(codexImageErrorFrame(error)));
           destination.close();
         }
       }

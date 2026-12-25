@@ -121,13 +121,15 @@ describe("Perplexity web transport ownership and SSE", () => {
   it("preserves usage and a typed denial when the web endpoint returns HTTP 200 JSON instead of SSE", async () => {
     proxyAwareFetch.mockResolvedValueOnce(Response.json({
       status: "FAILED", error_code: "content_policy_violation", error_message: "private", usage,
-    }));
+    }, { headers: { "retry-after": "20" } }));
     const { response } = await web.execute(options);
-    expect(response.status).toBe(403);
+    expect(response.status).toBe(400);
     expect(retryVetoed(response)).toBe(true);
+    expect(response.headers.has("retry-after")).toBe(false);
     const body = await response.json();
     expect(body.usage).toEqual(usage);
-    expect(extractResponseError(body, "perplexity-web")).toMatchObject({ status: 403, requestScoped: true });
+    expect(extractResponseError(body, "perplexity-web")).toMatchObject({ status: 400, requestScoped: true,
+      error: { type: "invalid_request_error", code: "content_policy_violation" } });
     expect(JSON.stringify(body)).not.toContain("private");
   });
 

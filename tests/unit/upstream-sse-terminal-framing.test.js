@@ -115,6 +115,43 @@ describe("Responses payload identity and terminal evidence", () => {
     expect(typed.wire).not.toMatch(/response.failed|private/);
   });
 
+  it.each(["error", "nested", "response.failed"])("retains a native %s refusal's discriminator and sequence without echoing the request", async shape => {
+    const start = frame({ ...snapshot({ status: "in_progress" }, "response.created"), sequence_number: 0 });
+    const error = { code: "invalid_prompt", message: "Prompt declined.", details: { input: "private-sample" } };
+    const terminal = shape === "response.failed" ? snapshot({ status: "failed", error, instructions: "private-instruction" }, shape)
+      : shape === "nested" ? { type: "error", error } : { type: "error", ...error };
+    const { output, outcome, wire, tokens } = await run(start + frame({
+      ...terminal, sequence_number: 1, usage: { ...usage, diagnostic: "private-receipt" },
+    }));
+    expect(output.at(-1)).toMatchObject({ type: terminal.type, sequence_number: 1 });
+    const diagnostic = output.at(-1).response?.error ?? output.at(-1).error ?? output.at(-1);
+    expect(diagnostic.code).toBe("invalid_prompt");
+    expect(outcome).toMatchObject({ failed: true, status: 400, requestScoped: true });
+    expect(tokens).toMatchObject(chatUsage);
+    expect(wire).not.toMatch(/private-|stream_disconnected|response\.completed/);
+    expect(wire.match(/"code":"invalid_prompt"/g)).toHaveLength(1);
+  });
+
+  it.each(["different response", "different rejection", "after DONE", "malformed companion"])(
+    "never borrows a failed receipt from %s", async kind => {
+      const error = { code: "invalid_prompt", message: "Prompt declined." };
+      const start = frame(snapshot({ status: "in_progress" }, "response.created")) + frame({ type: "error", error });
+      const tail = frame(snapshot({
+        id: kind === "different response" ? "resp_elsewhere" : "resp_current", status: "failed",
+        error: kind === "different rejection" ? { code: "account_suspended" } : error, usage,
+      }, "response.failed"));
+      const wire = start + (kind === "after DONE" ? "data: [DONE]\n\n" : "")
+        + (kind === "malformed companion" ? "data: {broken\n\n" : "") + tail;
+      const result = await run(new Response(wire).body);
+      expect(result.tokens).toBeNull();
+      expect(result.outcome).toMatchObject({ failed: true, status: 400, requestScoped: true });
+      expect(result.output.at(-1)).toMatchObject({ type: "error", error: { code: error.code } });
+      const buffered = await convertResponsesStreamToJson(new Response(wire).body);
+      expect(buffered).toMatchObject({ status: "failed", error: { code: error.code } });
+      expect(buffered).not.toHaveProperty("usage");
+    },
+  );
+
   it.each(["", "data: [DONE]\n\n"])("does not promote a partial payload at tail %j", async tail => {
     const input = frame(snapshot({ status: "in_progress" }, "response.created")) +
       frame({ type: "response.output_text.delta", delta: "kept", sequence_number: 4 }, "response.completed") + tail;

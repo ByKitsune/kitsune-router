@@ -847,7 +847,7 @@ Primary contracts: [OpenAI Chat](https://developers.openai.com/api/reference/res
 
 ### Multimodal translation and capability routing
 
-- **Remote image URLs and inline base64**: Remote HTTP image URLs dispatched to Claude are prefetched and converted to inline base64 data URIs before reaching Anthropic's Messages API (which strictly forbids `source.type: "url"`). Claude requests with remote images preserve `OPENAI_BLOCK.IMAGE_URL` when bridging through OpenAI.
+- **Remote image URLs and inline base64**: Remote image URLs dispatched to Claude are prefetched and converted to inline base64 before reaching the Messages API. The translation downloader uses HTTP/1.1 to avoid an HTTP/2 teardown assertion when an error body is abandoned on Bun. DNS pinning, public-address checks, redirect restrictions, deadlines, byte limits and signature checks still apply. Claude requests with remote images preserve `OPENAI_BLOCK.IMAGE_URL` when bridging through OpenAI.
 - **Multimodal tool outputs**: Screenshots and images remain typed media through the internal bridge. Destination serializers lower them after the corresponding contiguous tool replies, preserving order, occurrence ownership and raw call IDs. Native Gemini ingress retains explicitly supplied reused IDs; outbound Gemini serialization disambiguates wire IDs without changing ingress history. Image-only tool results must not become prose or an empty success.
 - **Documents and video**: Claude PDF blocks map to supported OpenAI `file`/Responses `input_file` representations; Gemini retains supported typed `inlineData`/`fileData`. Unsupported destination mappings, unresolved opaque IDs and overlong signed IDs fail explicitly. Do not silently replace media with descriptive placeholders or base64 text. An operator-selected modality strip is a distinct explicit policy, not translation support.
 - **Combo and fusion modality safety**: `detectRequiredCapabilities` scans the entire conversation history (including tool results and earlier user turns) so that follow-up turns never fall back to text-only models when media is present. In fusion mode, media blocks are stripped from the judge prompt so text-only judges evaluate clean text answers without crashing (Issue #3375).
@@ -861,6 +861,7 @@ The 2026-09-27–2026-10-02 upstream audit adapted [#4143](https://github.com/de
 - account fallback before failing request
 - combo model fallback when current model/provider path is exhausted
 - upstream error text comes from `error.message`, `message`, a string `error`, or `detail` (a string, or `msg` with a short `loc` path from a list), after redaction and the public length limit
+- a confirmed content rejection in a complete provider error becomes HTTP 400 before delivery, or one terminal error in the client's dialect after streaming begins. Use the provider's refusal code or narrowly matched wording when no specific code is present. Do not replay the request, change accounts, switch combo members, refresh credentials or apply cooldown. Record incurred usage once. A normal `content_filter` finish reason or an assistant refusal is not an error envelope.
 - an error body without readable text keeps `HTTP <status>` for the client; the operator log adds its size, content type and top-level JSON key names, never values
 
 ## 2) Token Expiry

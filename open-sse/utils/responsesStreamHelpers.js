@@ -1,7 +1,8 @@
 // Helpers for OpenAI Responses API streaming termination + event framing
 import { FORMATS } from "../translator/formats.js";
 import { formatSSE } from "./streamHelpers.js";
-import { SSE_LIMITS } from "./sse.js";
+import { parseSSEEvent, SSE_LIMITS } from "./sse.js";
+import { MAX_UPSTREAM_ACCOUNTING_BYTES } from "./error.js";
 import { reportedUsageCost } from "../translator/concerns/usage.js";
 
 // Responses API events that signal the stream has reached a terminal state
@@ -51,6 +52,31 @@ function mergeResponsesUsage(previous, next) {
   return merged;
 }
 
+// Only a terminal error may consume lookahead. Codex can send the receipt
+// in a companion response.failed. Do not wait for more bytes, cross DONE,
+// or borrow usage from another error or response in the same transport read.
+function pairedFailureReceipt(data, responseId, events) {
+  const error = data.error ?? data.response?.error ?? data;
+  const code = error.code ?? error.error_code;
+  const id = data.response_id ?? error.response_id ?? responseId;
+  if (!events || (id && responseId && id !== responseId) || (code == null && !error.message)) return null;
+  try {
+    const frame = events.next().value;
+    if (!frame || frame.data.length > MAX_UPSTREAM_ACCOUNTING_BYTES) return null;
+    const next = parseSSEEvent(frame);
+    const response = next.response;
+    if (getOpenAIResponsesEventName(frame.event, next) !== "response.failed" || !response?.error ||
+        (response.status != null && response.status !== "failed") || (id && response.id !== id)) return null;
+    const other = response.error;
+    if ((other.code ?? other.error_code) !== code || (code == null && error.message !== other.message)) return null;
+    return response.usage ?? next.usage ?? other.usage;
+  } catch (error) {
+    if (!(error instanceof SyntaxError || error instanceof RangeError || error instanceof TypeError)) throw error;
+    // An invalid suffix cannot turn a known refusal into a disconnect.
+    return null;
+  }
+}
+
 // One lifecycle for native SSE, translated SSE and forced JSON. The input is
 // owned by JSON.parse. Hold only completed items, never partial tool arguments
 // or text deltas, when repairing an omitted/empty terminal output snapshot.
@@ -73,7 +99,14 @@ export function createResponsesStreamState({ collectOutput = false } = {}) {
     get terminal() { return terminal; },
     get hasFinalUsage() { return completeUsage(terminalUsage); },
     completedItems,
-    observe(eventName, data, chars) {
+    observe(eventName, data, chars, bufferedEvents) {
+      // Some gateways put the diagnostic type directly in event:error.
+      // A real response.* delta still wins over a stray SSE field.
+      if (eventName === "error" && !data.error && !data.response && typeof data.type === "string" &&
+          /^(?:invalid_request|invalid_argument|bad_request|[a-z_]+_error)$/.test(data.type) &&
+          (data.code != null || typeof data.message === "string")) {
+        data = { type: "error", error: data, sequence_number: data.sequence_number };
+      }
       // A native, typed error is already part of the Responses protocol.
       // A gateway's bare {error: …} envelope needs a response.failed event.
       const type = !data.type && data.error ? "response.failed" : getOpenAIResponsesEventName(eventName, data);
@@ -84,7 +117,13 @@ export function createResponsesStreamState({ collectOutput = false } = {}) {
       const cancelled = type === "response.cancelled" || status === "cancelled";
       const failed = type === "response.failed" || status === "failed" || cancelled ||
         data.error || (!incomplete && response?.error);
-      const report = response?.usage ?? data.usage;
+      let report = response?.usage ?? data.usage;
+      if (type === "error" || failed) {
+        report ??= data.error?.usage ?? response?.error?.usage;
+        if (!completeUsage(report) && (type === "error" || data.error)) {
+          report = mergeResponsesUsage(report, pairedFailureReceipt(data, responseId, bufferedEvents));
+        }
+      }
 
       // During terminal grace only usage and real failures belong to this
       // result. A repeated completion must not erase its output or change an
@@ -104,7 +143,10 @@ export function createResponsesStreamState({ collectOutput = false } = {}) {
       if (typeof response?.id === "string" && response.id) responseId = response.id;
       if (Number.isSafeInteger(data.sequence_number)) sequence = data.sequence_number;
       usage = mergeResponsesUsage(usage, report);
-      if (type === "error") return data;
+      if (type === "error") {
+        if (usage) data.usage = usage;
+        return data;
+      }
       if (failed || OPENAI_RESPONSES_TERMINAL_EVENTS.has(type)) {
         const invalid = !response || (response.output != null && !Array.isArray(response.output)) ||
           (status != null && status !== "completed" && status !== "incomplete");

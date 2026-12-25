@@ -2,10 +2,10 @@ import { createErrorResult, formatProviderError } from "../utils/error.js";
 import { HTTP_STATUS } from "../config/runtimeConfig.js";
 import { refreshWithRetry } from "../services/tokenRefresh.js";
 import { isRequestValidationError } from "../services/accountFallback.js";
-import { ACCESS_DECISION, classifyProviderAccess, providerAccessDetails, refreshAccessDecision } from "../services/providerAccess.js";
+import { ACCESS_DECISION, providerAccessDetails, refreshAccessDecision } from "../services/providerAccess.js";
 import { getExecutor } from "../executors/index.js";
 import { getImageAdapter } from "./imageProviders/index.js";
-import { decodeImageBase64, parseMediaError, reportedImageUsage, readImageUrl, fetchImageProvider, readImageProviderJson } from "./imageProviders/_base.js";
+import { decodeImageBase64, imageProviderDenial, parseMediaError, reportedImageUsage, readImageUrl, fetchImageProvider, readImageProviderJson } from "./imageProviders/_base.js";
 import { createAccountTransport, discardAccountResponse, isAccountRoutingFailure } from "../utils/accountTransport.js";
 import { createImageDeadline, imageFailureStatus, imageInterruption, waitForImage } from "./imageProviders/lifecycle.js";
 import { prepareImageRequest } from "./imageProviders/references.js";
@@ -92,7 +92,7 @@ async function runImageAttempt({
     // Some asynchronous APIs can return a job alongside an error. Once an
     // identifier or polling route exists, submitting on another account may
     // create a second billable job even if token usage is not reported.
-    if (!submissionAccepted && [value, value?.data, value?.result, value?.response, value?.error].some(acceptedImageWork)) {
+    if (!submissionAccepted && [value, value?.data, value?.result, value?.response, value?.error, value?.response?.error].some(acceptedImageWork)) {
       submissionAccepted = true;
     }
     const usage = reportedImageUsage(value) || reportedImageUsage(value?.result) || reportedImageUsage(value?.error);
@@ -157,7 +157,7 @@ async function runImageAttempt({
   };
   const finishBody = async responseBody => {
     observeUsage(responseBody);
-    const denied = classifyProviderAccess(provider, 200, responseBody);
+    const denied = imageProviderDenial(provider, responseBody);
     if (denied) {
       await acceptUsage(measured, { status: "error" });
       return rejection(denied.status, denied.message, false, denied);
@@ -324,6 +324,8 @@ async function runImageAttempt({
         onUsage: acceptUsage, onAccessDenied, observeUsage, clientSignal, url, requestBody, model, body, transport,
       });
       if (parsed?.sseResponse) {
+        // The image submission is already accepted, even if its first frame fails.
+        parsed.sseResponse.headers.set("x-should-retry", "false");
         imageDeadline.ownStream(onImageStream);
         return { success: true, response: parsed.sseResponse };
       }

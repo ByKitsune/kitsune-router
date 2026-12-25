@@ -3,15 +3,19 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 
 // Parser cases plus the real handleChat, auth, core and executor for the client
 // response and operator log. Only storage, logging and the HTTP edge are replaced.
-const fixture = vi.hoisted(() => ({ base: "", reply: null }));
+const fixture = vi.hoisted(() => ({ base: "", reply: null, requests: 0, write: vi.fn(async (_id, patch) => patch) }));
 const connection = vi.hoisted(() => () => ({
   id: "groq-offline", provider: "groq", apiKey: "offline", authType: "apikey", isActive: true, providerSpecificData: {},
 }));
 const logger = vi.hoisted(() => ({ errorLine: vi.fn() }));
 vi.mock("@/lib/localDb", () => ({
   getProviderConnections: async ({ provider } = {}) => provider === "groq" ? [connection()] : [],
-  getProviderConnectionById: async id => id === "groq-offline" ? connection() : null,
-  updateProviderConnection: async () => null,
+  getProviderConnectionById: async id => {
+    if (id !== "groq-offline") return null;
+    const account = connection();
+    return { ...account, _writeFence: { importRevision: 7, connection: account } };
+  },
+  updateProviderConnection: fixture.write,
   getSettings: async () => ({ requireApiKey: false }),
   isApiKeyRequired: () => false,
   validateApiKey: async () => false,
@@ -47,7 +51,8 @@ vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
 
 import { BaseExecutor } from "../../open-sse/executors/base.js";
 import { CodexExecutor } from "../../open-sse/executors/codex.js";
-import { parseUpstreamError } from "../../open-sse/utils/error.js";
+import { ACCESS_DECISION } from "../../open-sse/services/providerAccess.js";
+import { parseUpstreamError, requestRefusalDetails } from "../../open-sse/utils/error.js";
 import { handleChat } from "../../src/sse/handlers/chat.js";
 
 const parse = (body, { status = 400, executor = new CodexExecutor() } = {}) =>
@@ -110,12 +115,76 @@ describe("upstream error detail", () => {
   });
 });
 
+describe("bounded prompt refusal diagnostics", () => {
+  const flagged = "This content was flagged for possible cybersecurity risk.";
+  const stock = "Invalid prompt: your prompt was flagged as potentially violating our usage policy.";
+
+  it("distinguishes a string refusal message from a typed string code", async () => {
+    const parsed = await parse({ error: flagged }, { status: 503 });
+    expect(parsed).toMatchObject({ statusCode: 400, code: "bad_request", message: flagged, requestScoped: true, noReplay: true });
+  });
+
+  it("gives a trusted credential decision precedence over a conflicting wrapped refusal", async () => {
+    const parsed = await parse({ error: "api_key_revoked", data: { error: { code: "invalid_prompt", message: flagged } } }, { status: 401 });
+    expect(parsed[ACCESS_DECISION]).toBe("credential_revoked");
+    expect(parsed).toMatchObject({ statusCode: 401, code: "upstream_reauthentication_required", noReplay: true });
+    expect(parsed.requestScoped).not.toBe(true);
+    expect(parsed.message).toBe("The upstream credential must be renewed.");
+  });
+
+  it.each(["account_suspended", "api_key_revoked", "quota_exceeded", "model_not_found", "server_error"])(
+    "never treats a string-shaped %s code as a prompt decision", error => {
+      expect(requestRefusalDetails({ error, message: flagged }, "codex")).toBeNull();
+    },
+  );
+
+  it.each([
+    [429, { code: "quota_exceeded", message: flagged }],
+    [401, { code: "token_expired", message: stock }],
+    [404, { code: "model_not_found", message: flagged }],
+    [503, { code: "server_error", message: stock }],
+    [503, { message: `The tool said "${flagged}"` }],
+    [503, { message: "Your account was flagged for potentially high-risk cyber activity." }],
+  ])("preserves HTTP %i without inferring a refusal from misleading prose: %j", async (status, error) => {
+    const parsed = await parse({ error }, { status, executor: new BaseExecutor("fixture", {}) });
+    expect(parsed.statusCode).toBe(status);
+    expect(parsed.code).toBe(error.code);
+    expect(parsed.requestScoped).not.toBe(true);
+    expect(parsed[ACCESS_DECISION]).toBeUndefined();
+  });
+
+  it.each([
+    ["private address", "The upstream service refused this prompt."],
+    ["Your prompt was flagged under OpenAI usage policies.", "Your prompt was flagged under upstream usage policies."],
+    ["The prompt violates our content policy.", "The prompt violates our content policy."],
+    [flagged, flagged],
+  ])("keeps a 403 content policy rejection request-scoped with only a public reason: %s", async (message, expected) => {
+    const parsed = await parse({ error: { code: "content_policy_violation", message, providerAccessFailure: "account_suspended" } }, { status: 403 });
+    expect(parsed).toMatchObject({ statusCode: 400, code: "content_policy_violation", type: "invalid_request_error",
+      message: expected, noReplay: true, requestScoped: true });
+    expect(parsed[ACCESS_DECISION]).toBeUndefined();
+    expect(parsed.providerAccessFailure).toBeUndefined();
+  });
+
+  it.each([
+    [`${stock} request_body: your prompt was flagged for private-canary`, stock],
+    [`${flagged} Invalid prompt: your prompt was flagged for private-canary`, flagged],
+    [`${stock} "payload": this content was flagged for private-canary`, stock],
+    [`${stock} request_body: private\u2028canary`, stock],
+    ["Input: your prompt was flagged for private-canary", "The upstream service refused this prompt."],
+  ])("preserves only an initial stock prefix and never the labelled request: %s", async (message, expected) => {
+    const parsed = await parse({ error: { code: "invalid_prompt", message } }, { status: 503 });
+    expect(parsed).toMatchObject({ statusCode: 400, message: expected, noReplay: true, requestScoped: true });
+  });
+});
+
 describe("upstream error reason in the client response and operator log", () => {
   let server;
   beforeAll(async () => {
     server = createServer(async (request, response) => {
       for await (const _chunk of request) { /* Drain request. */ }
-      response.writeHead(400, { "Content-Type": fixture.reply.type });
+      fixture.requests++;
+      response.writeHead(fixture.reply.status, { "Content-Type": fixture.reply.type, "x-request-id": "fixture-upstream" });
       response.end(fixture.reply.body);
     });
     await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -125,19 +194,34 @@ describe("upstream error reason in the client response and operator log", () => 
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
   });
-  beforeEach(() => { vi.clearAllMocks(); });
+  beforeEach(() => { vi.clearAllMocks(); fixture.requests = 0; });
 
-  async function send(type, body) {
-    fixture.reply = { type, body };
+  async function send(type, body, status = 400) {
+    fixture.reply = { type, body, status };
     const response = await handleChat(new Request("http://localhost/v1/chat/completions", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ model: "groq/openai/gpt-oss-20b", messages: [{ role: "user", content: "private prompt" }] }),
     }));
     const text = await response.text();
-    expect(response.status).toBe(400);
+    expect(response.status).toBe(status);
     expect(logger.errorLine).toHaveBeenCalledOnce();
-    return { error: JSON.parse(text).error, text, logged: logger.errorLine.mock.calls[0][2] };
+    return { error: JSON.parse(text).error, text, logged: logger.errorLine.mock.calls[0][2], headers: response.headers };
   }
+
+  it("applies a confirmed suspension once to the selected credential despite refusal wording", async () => {
+    const { error, text, logged, headers } = await send("application/json", JSON.stringify({
+      error: "account_suspended", message: "This content was flagged for possible cybersecurity risk.",
+    }), 403);
+    expect(fixture.requests).toBe(1);
+    expect(headers.get("x-should-retry")).toBe("false");
+    expect(error).toEqual({ code: "upstream_account_restricted", type: "permission_error",
+      message: "The upstream account is restricted.", request_id: headers.get("x-request-id"), upstream_request_id: "fixture-upstream" });
+    expect(text).not.toMatch(/account_suspended|providerAccessFailure|accessDecision|noReplay|flagged|cybersecurity/);
+    expect(logged).not.toMatch(/flagged|cybersecurity/);
+    expect(fixture.write).toHaveBeenCalledExactlyOnceWith("groq-offline",
+      expect.objectContaining({ isActive: false, testStatus: "restricted", providerAccessFailure: "account_suspended", errorCode: 403 }),
+      expect.objectContaining({ expected: expect.objectContaining({ importRevision: 7, connection: connection() }) }));
+  });
 
   it("returns and logs a detail reason without a body diagnostic", async () => {
     const { error, logged } = await send("application/json", '{"detail":"Unsupported parameter: truncation"}');

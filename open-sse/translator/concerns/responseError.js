@@ -1,6 +1,6 @@
 import { FORMATS } from "../formats.js";
 import { googleRpcError } from "../../services/googleEligibility.js";
-import { googleInBandFailure } from "../../utils/error.js";
+import { googleInBandFailure, requestRefusalDetails } from "../../utils/error.js";
 import { sanitizeClientError } from "../../utils/clientErrors.js";
 import { classifyClaudeRequestDenial, claudeAccessDetails } from "../../services/claudeAccountPolicy.js";
 import { toOpenAIUsage } from "./usage.js";
@@ -70,6 +70,7 @@ export function extractResponseError(chunk, provider = null) {
     if (rpc) return googleInBandFailure(data, provider, errorStatus(rpc, true), rpc);
   }
   let error = data.error;
+  if (!error && data.type === "error") error = data.response?.error;
   const flat = data.type === "error" && !error;
   if (flat) {
     const { type: _type, sequence_number: _sequence, ...details } = data;
@@ -93,9 +94,12 @@ export function extractResponseError(chunk, provider = null) {
       usage: data.usage, claudeAccessFailure };
   }
   const denial = classifyProviderAccess(provider, 200, data);
+  const usage = data.response?.usage ?? data.usage ?? error.usage;
+  const refusal = !denial?.[ACCESS_DECISION] && requestRefusalDetails(error, provider);
+  if (refusal) return { error: refusal, status: refusal.status, requestScoped: true, flat, usage };
   if (denial) {
     const blocked = { ...denial, type: ERROR_TYPES[denial.status].type };
-    return { error: blocked, status: denial.status, usage: data.usage ?? data.response?.usage, flat,
+    return { error: blocked, status: denial.status, usage, flat,
       ...(denial.requestScoped && { requestScoped: true }) };
   }
   return { error, status, response: data.response, usage: data.usage, flat };
@@ -116,7 +120,11 @@ export function responseErrorToClient(format, failure, state) {
   if (format === FORMATS.GEMINI) {
     return geminiResponseError(failure.error, failure.status ?? errorStatus(error), error.message);
   }
-  const usage = response?.usage ? toOpenAIUsage(response.usage, "responses") : failure.usage;
+  // Do not forward private fields found beside counters in a refused reply.
+  const raw = failure.usage;
+  const usage = response?.usage ? toOpenAIUsage(response.usage, "responses")
+    : raw && (failure.requestScoped || failure.error?.[ACCESS_DECISION] || failure.claudeAccessFailure)
+      ? toOpenAIUsage(raw, raw.input_tokens != null || raw.output_tokens != null ? "responses" : "openai") : raw;
   if (format === FORMATS.CLAUDE) {
     const status = Number(failure.status ?? errorStatus(error));
     const type = CLAUDE_ERROR_TYPES.has(error.type) ? error.type

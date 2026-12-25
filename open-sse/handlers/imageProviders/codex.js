@@ -1,14 +1,13 @@
 // Native Codex Images requests. Legacy Responses SSE decoding remains accepted.
 import { randomUUID } from "node:crypto";
-import { decodeImageBase64, nowSec, reportedImageUsage } from "./_base.js";
+import { decodeImageBase64, imageProviderDenial, nowSec, reportedImageUsage } from "./_base.js";
 import { IMAGE_RESPONSE_BODY_TIMEOUT_MS, MAX_IMAGE_RESPONSE_BYTES } from "../../config/mediaConfig.js";
 import { imageFailureStatus } from "./lifecycle.js";
-import { sanitizeClientError } from "../../utils/clientErrors.js";
 import { CODEX_USER_AGENT, CODEX_CLI_VERSION } from "../../config/clientVersions.js";
-import { buildCodexImageBody, codexImagesUrl, parseNativeCodexImage } from "./codexNative.js";
+import { buildCodexImageBody, codexImageErrorFrame, codexImagesUrl, parseNativeCodexImage } from "./codexNative.js";
 import { createSSEParser, parseSSEEvent, SSE_LIMITS } from "../../utils/sse.js";
-import { parseUpstreamErrorBody } from "../../utils/error.js";
-import { ACCESS_DECISION, classifyProviderAccess } from "../../services/providerAccess.js";
+import { parseUpstreamErrorBody, requestRefusalDetails } from "../../utils/error.js";
+import { ACCESS_DECISION } from "../../services/providerAccess.js";
 
 const CODEX_VERSION = CODEX_CLI_VERSION;
 const CODEX_ORIGINATOR = "codex_cli_rs";
@@ -98,7 +97,7 @@ function createImageReader(response, { log, clientSignal, onUsage, onAccessDenie
     const data = parseSSEEvent(event);
     if (data.done) { terminal = true; return []; }
     const eventName = event.event || data.type;
-    const next = normalizeResponsesUsage(data?.response?.usage ?? data?.usage);
+    const next = normalizeResponsesUsage(data?.response?.usage ?? data?.usage ?? data?.error?.usage ?? data?.response?.error?.usage);
     const tier = data?.response?.service_tier ?? data?.service_tier;
     if (next && typeof tier === "string" && /^[a-z_0-9-]{1,40}$/i.test(tier)) next.actualServiceTier = tier;
     if (next && (!usage || !next.token_counts_partial || usage.token_counts_partial)) usage = next;
@@ -108,19 +107,23 @@ function createImageReader(response, { log, clientSignal, onUsage, onAccessDenie
         ["failed", "incomplete", "cancelled"].includes(responseState) || data.error || data?.response?.error) {
       failed = true;
       const raw = data?.response?.error || data.error || data?.response?.incomplete_details || data;
-      const denial = classifyProviderAccess("codex", 200, { type: "error", error: raw });
+      // A finish reason can signal a content filter, never a credential hold.
+      const denial = raw === data?.response?.incomplete_details
+        ? requestRefusalDetails({ code: raw.reason }, "codex")
+        : imageProviderDenial("codex", { type: "error", error: raw });
       const diagnostic = denial || parseUpstreamErrorBody(response, JSON.stringify({ error: raw }));
-      const message = `Codex did not return a completed image.${diagnostic.message ? ` ${diagnostic.message}` : ""}`;
+      const message = denial?.message || `Codex did not return a completed image.${diagnostic.message ? ` ${diagnostic.message}` : ""}`;
       failure ||= Object.assign(new Error(message), { ...diagnostic, message });
       terminal = true;
-    }
-    const acceptImage = item => {
-      if (item?.type === "image_generation_call" && decodeImageBase64(item.result)) imageB64 = item.result;
-    };
-    if (eventName === "response.output_item.done") acceptImage(data.item);
-    if (["response.completed", "response.done"].includes(eventName) || ["response.completed", "response.done"].includes(data.type)) {
-      for (const item of data?.response?.output || data?.output || []) acceptImage(item);
-      terminal = true;
+    } else {
+      const acceptImage = item => {
+        if (item?.type === "image_generation_call" && decodeImageBase64(item.result)) imageB64 = item.result;
+      };
+      if (eventName === "response.output_item.done") acceptImage(data.item);
+      if (["response.completed", "response.done"].includes(eventName) || ["response.completed", "response.done"].includes(data.type)) {
+        for (const item of data?.response?.output || data?.output || []) acceptImage(item);
+        terminal = true;
+      }
     }
     // Stage labels are protocol names, never arbitrary upstream strings.
     let stage = "response.in_progress";
@@ -135,7 +138,7 @@ function createImageReader(response, { log, clientSignal, onUsage, onAccessDenie
       lastProgress = Date.now();
       frames.push(["progress", { stage, bytesReceived }]);
     }
-    if (eventName === "response.image_generation_call.partial_image" && typeof data.partial_image_b64 === "string" && data.partial_image_b64) {
+    if (!failed && eventName === "response.image_generation_call.partial_image" && typeof data.partial_image_b64 === "string" && data.partial_image_b64) {
       frames.push(["partial_image", { b64_json: data.partial_image_b64, index: data.partial_image_index }]);
     }
     return frames;
@@ -249,16 +252,14 @@ function buildSseResponse(providerResponse, options) {
           controller.enqueue(encoder.encode(`event: done\ndata: ${JSON.stringify(imageResult(chunk))}\n\n`));
         } else {
           const error = chunk.error || { message: "Image provider did not return a completed image.", code: "image_not_returned" };
-          const { message, code } = sanitizeClientError(error, { status: 502 });
-          controller.enqueue(encoder.encode(`event: error\ndata: ${JSON.stringify({ message, code })}\n\n`));
+          controller.enqueue(encoder.encode(codexImageErrorFrame(error)));
         }
         controller.close();
       } catch (error) {
         if (cancelled) return;
         if (options.clientSignal?.aborted) controller.error(error);
         else {
-          const { message, code } = sanitizeClientError(imageStreamError(providerResponse, error), { status: 502 });
-          controller.enqueue(encoder.encode(`event: error\ndata: ${JSON.stringify({ message, code })}\n\n`));
+          controller.enqueue(encoder.encode(codexImageErrorFrame(imageStreamError(providerResponse, error))));
           controller.close();
         }
       }

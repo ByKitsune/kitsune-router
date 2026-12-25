@@ -8,6 +8,7 @@ import { reasoningDelta } from "../concerns/reasoning.js";
 import { toOpenAIFinish } from "../concerns/finishReason.js";
 import { classifyProviderAccess } from "../../services/providerAccess.js";
 import { sanitizeClientError } from "../../utils/clientErrors.js";
+import { requestRefusalDetails } from "../../utils/error.js";
 import { parseSSEEvent, SSE_LIMITS } from "../../utils/sse.js";
 import { parseChatToolInput } from "../../utils/chatToolCalls.js";
 
@@ -107,6 +108,11 @@ function wireError(event) {
   // Only an error frame can carry access evidence. Preserve its allowlisted
   // native code for the downstream classifier, not private decision fields.
   const denial = classifyProviderAccess(FORMATS.COMMANDCODE, explicit ? Number(explicit) : 200, { type: "error", error: raw });
+  // Preserve a native content code for both the preflight HTTP projection
+  // and the late SSE path. Access checks may already have hidden private prose.
+  const refusal = requestRefusalDetails(raw, FORMATS.COMMANDCODE);
+  if (refusal) return { statusCode: refusal.status, type: refusal.type,
+    code: refusal.code, message: denial?.message ?? refusal.message };
   if (denial) return { statusCode: denial.status, message: denial.message,
     code: raw.code ?? raw.error_code ?? (typeof raw.error === "string" ? raw.error : raw.type) };
   const safe = sanitizeClientError(raw, { status: Number(explicit) || 502 });

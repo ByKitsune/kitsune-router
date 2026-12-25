@@ -2,20 +2,20 @@ import { googleRpcError } from "../services/googleEligibility.js";
 import {
   CLAUDE_EXTRA_USAGE_DENIAL, ERROR_TYPES, DEFAULT_ERROR_MESSAGES, GOOGLE_QUOTA_RESET_HINTS,
   GOOGLE_RPC_HTTP, GOOGLE_RPC_STATUSES, GROQ_REQUEST_TOKEN_BUDGET_CODE, MAX_RATE_LIMIT_COOLDOWN_MS,
-  NON_RETRYABLE_ROUTER_CODES, OPENCODE_FREE_LIMIT_MESSAGE, OPENCODE_QUOTA_CODES, OPENCODE_QUOTA_PROVIDERS,
+  NON_RETRYABLE_ROUTER_CODES, OPENCODE_FREE_LIMIT_MESSAGE, OPENCODE_QUOTA_CODES, OPENCODE_QUOTA_PROVIDERS, REQUEST_REFUSAL_PATTERN,
   UPSTREAM_ACCOUNT_POLICY_DENIED, UPSTREAM_REQUEST_BLOCKED, UPSTREAM_ERROR_BODY_TIMEOUT_MS, UPSTREAM_ERROR_DETAIL_LIMITS,
 } from "../config/errorConfig.js";
 import { HTTP_STATUS } from "../config/runtimeConfig.js";
-import { classifyAvailabilityError, extractResetsAtMs, isRequestValidationError, retryAfterDateMs } from "../services/accountFallback.js";
+import { classifyAvailabilityError, extractResetsAtMs, isRequestRefusal, isRequestValidationError, retryAfterDateMs } from "../services/accountFallback.js";
 import { classifyClaudeRequestDenial, claudeAccessDetails } from "../services/claudeAccountPolicy.js";
 import { hasInvalidUsageCounters, reportedUsageCost, toOpenAIUsage } from "../translator/concerns/usage.js";
 import { ollamaUsage } from "../translator/concerns/ollamaUsage.js";
 import { hasIncurredUsage, hasResponseWork } from "./incurredUsage.js";
 import { hasExplicitVeto, retryVetoResponses } from "../config/accountTransport.js";
 import { unmarkedManagedRelayDenials } from "../config/managedRelay.js";
-import { classifyProviderAccess } from "../services/providerAccess.js";
+import { ACCESS_DECISION, classifyProviderAccess } from "../services/providerAccess.js";
 import { mergeUsageSnapshot } from "./usageTracking.js";
-import { redactClientDiagnostic, sanitizeClientError } from "./clientErrors.js";
+import { redactClientDiagnostic, safeClientMessage, sanitizeClientError } from "./clientErrors.js";
 import { readAntigravityPolicyDenial } from "./antigravityPolicy.js";
 
 export { extractResetsAtMs } from "../services/accountFallback.js";
@@ -149,10 +149,12 @@ function accountingEvidence(value, provider) {
   };
   const result = project(value);
   if (!result) return null;
-  // Some gateways attach the receipt to the typed error itself. Never
-  // recurse into rejected input, quoted error text or provider diagnostics.
-  if (value.usage == null && value.response?.usage == null && value.error?.usage != null) {
-    const nested = boundedUsageFields(value.error.usage);
+  // Native response and envelope receipts outrank either error-local
+  // fallback. Never search rejected input, tool examples or diagnostics.
+  if (value.usage == null) {
+    // extractUsage checks response.usage first and falls through on an
+    // empty native report, but not on a measured zero.
+    const nested = boundedUsageFields(value.error?.usage ?? value.response?.error?.usage);
     if (nested) result.usage = nested;
   }
   // Inference errors can carry a native usage report outside the common
@@ -221,8 +223,8 @@ export function googleErrorAccounting(body) {
     if (hasResponseWork(source)) generated = true;
     const tier = source.response?.service_tier ?? source.service_tier;
     if (typeof tier === "string" && tier.length <= 128) serviceTier = tier;
-    if (source.usage || source.usageMetadata || source.usage_metadata ||
-        source.response?.usage || source.response?.usageMetadata || source.response?.usage_metadata) {
+    if (source.usage || source.usageMetadata || source.usage_metadata || source.error?.usage ||
+        source.response?.usage || source.response?.usageMetadata || source.response?.usage_metadata || source.response?.error?.usage) {
       const next = mergeUsageSnapshot(usage, accountingEvidence(source));
       if (next === null) uncertain = true;
       usage = next;
@@ -336,6 +338,41 @@ function isGroqRequestOverTokenBudget({ message, code, type }) {
   return Number.isSafeInteger(limit) && Number.isSafeInteger(requested) && limit > 0 && requested > limit;
 }
 
+const REFUSED_PROMPT = "The upstream service refused this prompt.";
+
+function publicPolicyReason(message) {
+  return REQUEST_REFUSAL_PATTERN.test(message) ||
+    /^(?:your|this|the) (?:prompt|request|content) (?:was flagged under|violates) (?:our|the|upstream) (?:usage|safety|content) polic(?:y|ies)\.?$/i.test(message) ||
+    /^(?:(?:(?:the |this )?(?:prompt|request|content|image generation)) (?:was )?)?(?:refused|declined|blocked|rejected)\.?$/i.test(message);
+}
+
+// Only pass the provider's actual error object, not an assistant reply or
+// rejected request. Keep the public reason, never the surrounding document.
+export function requestRefusalDetails(error, provider) {
+  // A string error can be a provider code alongside a separate message.
+  // That code is authoritative even when the prose resembles a refusal.
+  const text = typeof error?.error === "string" ? error.error.trim() : "";
+  const stringCode = /^[a-z][\w.-]{0,127}$/i.test(text) ? text : undefined;
+  const code = error?.code ?? error?.error_code ?? stringCode;
+  const message = typeof error === "string" ? error : error?.message ?? error?.detail ?? (stringCode ? undefined : text);
+  const type = error?.type ?? error?.status;
+  if (!isRequestRefusal({ code, type, message })) return null;
+  const status = HTTP_STATUS.BAD_REQUEST;
+  // Exempt only the initial stock prefix. A later request_body: or input:
+  // label still starts private data even if its value repeats that wording.
+  const reason = safeClientMessage(message, { providerIds: provider ? [provider] : [], fallback: REFUSED_PROMPT })
+    .replace(/^(invalid prompt:\s*your prompt was flagged\b)|["']?\b(?:(?:original|rejected|invalid)[ _-]+)?(?:prompt|input|user[ _-]*message|request[ _-]*body|payload)["']?\s*[:=].*$/gis, "$1")
+    .trimEnd();
+  const publicCode = code?.trim().toLowerCase() || ERROR_TYPES[status].code;
+  // A content-policy diagnostic may contain private account data even
+  // without a label. Apply the same rule before and after stream handoff.
+  const showReason = reason && (publicCode !== "content_policy_violation" || publicPolicyReason(reason));
+  return {
+    status, statusCode: status, type: ERROR_TYPES[status].type, code: publicCode,
+    message: showReason ? reason : REFUSED_PROMPT, noReplay: true, requestScoped: true,
+  };
+}
+
 function requestRejection(status, body, text) {
   const error = body?.error;
   const message = typeof error?.message === "string" ? error.message.trim() : "";
@@ -391,7 +428,7 @@ export async function parseUpstreamError(response, executor = null, onResponseBo
     // hint, grant renewal or provider-specific routing code.
     const candidate = framed && capture.body === bodyText ? googleRpcError(parsed)?.message ?? parsed?.message ?? bodyText : "";
     const diagnostic = readDiagnostics(response, undefined, typeof candidate === "string" ? candidate : "");
-    if (!diagnostic.message) unreadErrorBodies.set(response, describeErrorBody(response, capture));
+    if (!diagnostic.message) unreadErrorBodies.set(response, describeErrorBody(response, capture, parsed));
     return { statusCode: response.status, message: diagnostic.message || DEFAULT_ERROR_MESSAGES[response.status],
       request_id: diagnostic.request_id, noReplay: true, requestScoped: true };
   }
@@ -399,7 +436,7 @@ export async function parseUpstreamError(response, executor = null, onResponseBo
   // promote an independently parseable prefix into routing evidence.
   const generic = readDiagnostics(response, diagnosticComplete ? parsed : undefined, bodyText);
   if (!complete || accounting?.generated || accounting?.uncertain || hasExplicitVeto(parsed)) generic.noReplay = true;
-  if (!generic.message) unreadErrorBodies.set(response, describeErrorBody(response, capture));
+  if (!generic.message) unreadErrorBodies.set(response, describeErrorBody(response, capture, parsed));
   if (inspectExtraUsage && isClaudeExtraUsageDenial(parsed)) {
     return {
       statusCode: response.status, type: ERROR_TYPES[HTTP_STATUS.PAYMENT_REQUIRED].type,
@@ -415,11 +452,16 @@ export async function parseUpstreamError(response, executor = null, onResponseBo
   }
   const policyDenial = inspectPolicyDenial && readAntigravityPolicyDenial(parsed, executor.provider, response.status);
   if (policyDenial) return { ...policyDenial, statusCode: response.status, request_id: generic.request_id };
-  if (complete && !inspectPolicyDenial) {
-    const denial = classifyProviderAccess(executor?.provider, response.status, parsed);
-    if (denial) {
+  if (complete) {
+    const denial = !inspectPolicyDenial && classifyProviderAccess(executor?.provider, response.status, parsed);
+    const source = !denial?.[ACCESS_DECISION] && (googleRpcError(parsed) ?? parsed ?? (diagnosticComplete ? bodyText : null));
+    const refusal = source && requestRefusalDetails(source, executor?.provider);
+    const failure = refusal || denial;
+    if (failure) {
       retryVetoResponses.add(response);
-      return { ...denial, type: ERROR_TYPES[denial.status].type, statusCode: denial.status, request_id: generic.request_id };
+      // An accounting-only capture can establish a refusal, not public text.
+      if (refusal && !diagnosticComplete) refusal.message = REFUSED_PROMPT;
+      return { ...failure, type: ERROR_TYPES[failure.status].type, statusCode: failure.status, request_id: generic.request_id };
     }
   }
   const rejection = diagnosticComplete && requestRejection(response.status, parsed, bodyText);
@@ -690,19 +732,16 @@ function readErrorDetail(detail) {
 // diagnostics: size, media type and top-level key names, without any value.
 const unreadErrorBodies = new WeakMap();
 
-function describeErrorBody(response, { body, bytes, complete, truncated }) {
+function describeErrorBody(response, { bytes, complete, truncated }, json) {
   const mediaType = (response.headers.get("content-type") || "").split(";", 1)[0].trim();
   let keys = "none";
-  try {
-    const json = JSON.parse(body);
-    if (json && typeof json === "object" && !Array.isArray(json)) {
-      const names = Object.keys(json);
-      const { keys: limit } = UPSTREAM_ERROR_DETAIL_LIMITS;
-      keys = names.slice(0, limit)
-        .map(name => DETAIL_PATH_SEGMENT.test(name) && safeDiagnostic(name) === name ? name : "[unprintable]")
-        .concat(names.length > limit ? [`+${names.length - limit} more`] : []).join(", ") || "none";
-    }
-  } catch { /* Not JSON: the size and media type still identify the shape. */ }
+  if (bytes <= MAX_UPSTREAM_ERROR_BYTES && json && typeof json === "object" && !Array.isArray(json)) {
+    const names = Object.keys(json);
+    const { keys: limit } = UPSTREAM_ERROR_DETAIL_LIMITS;
+    keys = names.slice(0, limit)
+      .map(name => DETAIL_PATH_SEGMENT.test(name) && safeDiagnostic(name) === name ? name : "[unprintable]")
+      .concat(names.length > limit ? [`+${names.length - limit} more`] : []).join(", ") || "none";
+  }
   return `${bytes}${truncated || !complete ? "+" : ""} bytes, content-type ${/^[\w.+-]{1,64}\/[\w.+-]{1,64}$/.test(mediaType) ? mediaType : "unknown"}, JSON keys: ${keys}`;
 }
 
@@ -725,6 +764,8 @@ export function parseUpstreamErrorBody(response, bodyText) {
 export function googleInBandFailure(data, provider, status, rpc) {
   const accounting = googleErrorAccounting(data);
   const policy = readAntigravityPolicyDenial(data, provider);
+  const refusal = !policy && requestRefusalDetails(rpc, provider);
+  if (refusal) return { status: refusal.status, error: refusal, googleRpc: true, usage: accounting.usage, requestScoped: true };
   const routing = policy || googleErrorRouting(provider, status, rpc);
   if (policy) status = 403;
   else if (routing?.googleQuota) status = 429;

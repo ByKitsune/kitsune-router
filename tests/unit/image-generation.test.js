@@ -510,6 +510,25 @@ describe("handleImageGenerationCore", () => {
     expect(result.error).toContain("Rate limit exceeded");
   });
 
+  it("preserves a request refusal in a successful OpenAI Images HTTP envelope", async () => {
+    global.fetch.mockResolvedValueOnce(Response.json({
+      error: { code: "image_content_policy_violation", message: "Image generation was refused.", input: "private" },
+      usage: { input_tokens: 7, output_tokens: 0, total_tokens: 7 },
+    }));
+    const onUsage = vi.fn();
+    const result = await handleImageGenerationCore({
+      body: { prompt: "private" }, modelInfo: { provider: "openai", model: "gpt-image-2" },
+      credentials: { apiKey: "test-key" }, onUsage,
+    });
+    expect(result).toMatchObject({ success: false, status: 400, requestRejected: true, allowAccountFallback: false });
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    expect((await result.response.json()).error).toMatchObject({
+      code: "image_content_policy_violation", type: "invalid_request_error", message: "Image generation was refused.",
+    });
+    expect(onUsage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ total_tokens: 7 }), { status: "error" });
+    expect(global.fetch).toHaveBeenCalledOnce();
+  });
+
   it("handles network errors", async () => {
     global.fetch.mockRejectedValueOnce(new Error("Network timeout"));
 

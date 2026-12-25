@@ -13,11 +13,11 @@ export async function convertResponsesStreamToJson(stream, { signal, onAbort, on
   const fail = (message, error = null) => {
     failure ||= error || { type: "stream_error", code: "stream_disconnected", message };
   };
-  const processEvent = event => {
+  const processEvent = (event, bufferedEvents) => {
     const data = event.data.trim();
     if (!data) return;
     if (data === "[DONE]") return false;
-    const parsed = state.observe(event.event, streamEventPayload(event, parseSSEEvent(event)), event.data.length);
+    const parsed = state.observe(event.event, streamEventPayload(event, parseSSEEvent(event)), event.data.length, bufferedEvents);
     if (!parsed) {
       serviceTier = getResponseServiceTier(state.terminal) ?? serviceTier;
       return !state.hasFinalUsage;

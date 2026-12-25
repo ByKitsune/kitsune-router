@@ -163,6 +163,7 @@ function failureResponse(failure, upstream, mayRetry = false) {
   const { statusCode, message, type } = parseCommandCodeError(failure);
   const headers = new Headers();
   for (const field of ["retry-after", "retry-after-ms", "x-request-id"]) {
+    if (statusCode === 400 && field !== "x-request-id") continue;
     const value = upstream.headers.get(field);
     if (value) headers.set(field, value);
   }

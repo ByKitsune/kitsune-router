@@ -8,7 +8,7 @@ import { RETRY_INSPECTION, retryVetoResponses, unconfirmedDelivery } from "../co
 import { unmarkedManagedRelayDenials } from "../config/managedRelay.js";
 import { UPSTREAM_JSON_MAX_BYTES, UPSTREAM_JSON_TIMEOUT_MS } from "../config/runtimeConfig.js";
 import { readMediaBody } from "../utils/mediaBody.js";
-import { completeErrorFraming, MAX_UPSTREAM_ACCOUNTING_BYTES, parseErrorJson } from "../utils/error.js";
+import { completeErrorFraming, MAX_UPSTREAM_ACCOUNTING_BYTES, parseErrorJson, requestRefusalDetails } from "../utils/error.js";
 import { classifyProviderAccess } from "../services/providerAccess.js";
 import { FORMATS } from "../translator/formats.js";
 import { OPENAI_BLOCK, OPENAI_FINISH, ROLE } from "../translator/schema/index.js";
@@ -139,6 +139,10 @@ function providerFailure(event, httpStatus) {
   const numericStatus = [raw?.statusCode, raw?.status_code, raw?.status]
     .find(status => (typeof status === "number" || typeof status === "string") && /^[45]\d{2}$/.test(status));
   const error = { code, type: raw?.type, statusCode: numericStatus };
+  const refusal = requestRefusalDetails({ ...error, message: raw?.error_message ?? raw?.message }, "perplexity-web");
+  // The web endpoint embeds private query/session data in error_message.
+  if (refusal) return { statusCode: refusal.status, type: refusal.type, code: refusal.code,
+    message: "The upstream service refused this prompt." };
   const denial = classifyProviderAccess("perplexity-web", httpStatus ?? 200, { error });
   const status = denial?.status ?? httpStatus ?? extractResponseError({ error }).status;
   const message = denial?.message ?? (status === 401 ? "Upstream authentication failed. Check your session."
@@ -154,6 +158,7 @@ function providerFailure(event, httpStatus) {
 function errorResponse(error, usage, upstream) {
   const headers = new Headers({ "x-should-retry": "false" });
   for (const name of ["retry-after", "retry-after-ms", "x-request-id"]) {
+    if (error.statusCode === 400 && name !== "x-request-id") continue;
     const value = upstream?.headers.get(name);
     if (value) headers.set(name, value);
   }

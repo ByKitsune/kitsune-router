@@ -5,6 +5,7 @@ const state = vi.hoisted(() => ({
   nativeFetch: globalThis.fetch,
   credentials: null,
   secondCredentials: null,
+  comboModels: null,
   executor: null,
   getProviderCredentials: vi.fn(),
   markAccountUnavailable: vi.fn(),
@@ -29,7 +30,7 @@ vi.mock("@/sse/services/tokenRefresh.js", () => ({
 }));
 vi.mock("@/sse/services/model.js", () => ({
   getModelInfo: async route => ({ provider: "codex", model: route.split("/").slice(1).join("/") }),
-  getComboModels: async () => null,
+  getComboModels: async () => state.comboModels,
 }));
 vi.mock("@/lib/localDb", () => ({ getSettings: async () => ({}), isApiKeyRequired: () => false }));
 vi.mock("@/lib/usageDb.js", () => ({ enqueueRequestUsage: state.enqueueRequestUsage }));
@@ -56,6 +57,7 @@ const invoke = (model = "gpt-image-2", extra = {}) => handleImageGenerationCore(
 
 beforeEach(() => {
   unexpectedEgress = [];
+  state.comboModels = null;
   for (const value of Object.values(state)) if (vi.isMockFunction(value)) value.mockReset();
   state.credentials = {
     connectionId: "synthetic-codex-native-account",
@@ -282,6 +284,17 @@ describe("Codex native Images API rather than a guessed text-model Responses req
     expect(route.requests).toHaveLength(1);
   });
 
+  it("does not read a revised prompt as a provider refusal", async () => {
+    const payload = {
+      created: responseBody.created,
+      data: [{ b64_json: image, revised_prompt: "This content was flagged for possible cybersecurity risk." }],
+    };
+    await relay((_request, response) => response.end(JSON.stringify(payload)));
+    const result = await invoke();
+    expect(result.success).toBe(true);
+    expect(await result.response.json()).toEqual(payload);
+  });
+
   it("rejects an unsupported reference field before submitting a text-only image job", async () => {
     const route = await relay();
     const result = await invoke("gpt-image-2", {
@@ -373,6 +386,112 @@ describe("Codex native Images API rather than a guessed text-model Responses req
     expect(onRequestSuccess).not.toHaveBeenCalled();
     expect(route.requests).toHaveLength(1);
     expect(state.refreshCredentials).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["moderation_blocked", 400],
+    ["server_error", 502],
+  ])("reports %s inside an HTTP 200 body as HTTP %i", async (code, status) => {
+    await relay((_request, response) => response.end(JSON.stringify({ error: { code, message: "The image was not generated." } })));
+    const result = await invoke();
+    expect(result).toMatchObject({ success: false, status, allowAccountFallback: false });
+    expect((await result.response.json()).error).toMatchObject({ code, message: "The image was not generated." });
+  });
+});
+
+describe("Codex image request refusals on the public route", () => {
+  const prompt = "private image input";
+  const request = stream => handleImageGeneration(new Request("http://localhost/v1/images/generations", {
+    method: "POST", body: JSON.stringify({ model: state.comboModels ? "image-combo" : "cx/gpt-image-2", prompt, stream }),
+  }));
+
+  beforeEach(() => {
+    state.comboModels = ["cx/gpt-image-2", "cx/gpt-5.5-image"];
+    state.refreshCredentials.mockResolvedValue({ accessToken: "synthetic-refreshed-token" });
+  });
+
+  function expectTerminal(route, response) {
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(response.headers.has("retry-after")).toBe(false);
+    expect(response.headers.has("x-quota-reset-at")).toBe(false);
+    expect(route.requests).toHaveLength(1);
+    expect(state.getProviderCredentials).toHaveBeenCalledOnce();
+    expect(state.refreshCredentials).not.toHaveBeenCalled();
+    expect(state.updateProviderCredentials).not.toHaveBeenCalled();
+    expect(state.markAccountUnavailable).not.toHaveBeenCalled();
+    expect(state.clearAccountError).not.toHaveBeenCalled();
+    expect(unexpectedEgress).toEqual([]);
+  }
+
+  it.each([
+    [401, "moderation_blocked"], [403, "content_policy_violation"],
+    [429, "image_content_policy_violation"], [502, "invalid_prompt"],
+  ])("does not renew credentials, lock, replay or schedule an HTTP %i %s", async (status, code) => {
+    const route = await relay((_request, response) => {
+      response.statusCode = status;
+      response.setHeader("retry-after", "120");
+      response.setHeader("x-codex-primary-reset-at", String(Math.ceil(Date.now() / 1000) + 120));
+      response.end(JSON.stringify({ error: {
+        code, type: "invalid_request", message: "Your prompt was flagged under OpenAI usage policies.",
+        input: prompt, providerAccessFailure: "account_suspended",
+      } }));
+    });
+    const response = await request(false);
+    expect(response.status).toBe(400);
+    const { error } = await response.json();
+    expect(error).toEqual({
+      code, type: "invalid_request_error", message: "Your prompt was flagged under upstream usage policies.",
+      request_id: response.headers.get("x-request-id"),
+    });
+    expectTerminal(route, response);
+    expect(state.enqueueRequestUsage).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["application/json", false, true], ["application/json", true, true], ["application/json", true, false],
+    ["text/event-stream", false, true], ["text/event-stream", true, true], ["text/event-stream", true, false],
+  ])("retains the typed %s refusal and charges measured work once (client stream=%s, combo=%s)", async (contentType, stream, combo) => {
+    if (!combo) state.comboModels = null;
+    const route = await relay((_request, response) => {
+      const error = {
+        code: "moderation_blocked", message: `The image was not generated. prompt: "${prompt}"`,
+        providerAccessFailure: "account_suspended", details: { input: prompt, private: "internal annotation" },
+        usage: { input_tokens: 9, output_tokens: 0, total_tokens: 9, diagnostics: "internal receipt" },
+      };
+      response.setHeader("content-type", contentType);
+      if (contentType === "application/json") response.end(JSON.stringify({ error }));
+      else response.end('event: response.created\ndata: {"response":{"status":"in_progress"}}\n\n'
+        + `event: response.failed\ndata: ${JSON.stringify({ response: { status: "failed", error } })}\n\n`);
+    });
+    const response = await request(stream);
+    expect(response.status).toBe(stream ? 200 : 400);
+    const wire = await response.text();
+    expect(wire).not.toMatch(/private image input|internal annotation|internal receipt|account_suspended|event: done/);
+    if (stream) expect(wire.match(/^event: error$/gm)).toHaveLength(1);
+    const error = stream ? JSON.parse(wire.split("event: error\ndata: ")[1]) : JSON.parse(wire).error;
+    expect(error).toMatchObject({ code: "moderation_blocked", type: "invalid_request_error", message: "The image was not generated." });
+    expectTerminal(route, response);
+    expect(state.enqueueRequestUsage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      status: "error", connectionId: state.credentials.connectionId,
+      tokens: expect.objectContaining({ prompt_tokens: 9, completion_tokens: 0, total_tokens: 9 }),
+    }));
+    expect(JSON.stringify(state.enqueueRequestUsage.mock.calls)).not.toMatch(/internal receipt|private image input/);
+  });
+
+  it.each([
+    ["account_suspended", 403, "upstream_account_restricted"],
+    ["official_client_required", 403, "upstream_request_blocked"],
+    ["model_access_denied", 403, "model_access_denied"],
+    ["server_error", 502, "server_error"],
+  ])("does not mistake an in-band %s for a prompt refusal", async (code, status, publicCode) => {
+    const route = await relay((_request, response) => response.end(JSON.stringify({ error: {
+      code, message: "Your prompt was flagged as potentially violating our usage policy.",
+    } })));
+    const result = await invoke();
+    expect(result).toMatchObject({ success: false, status, allowAccountFallback: false });
+    expect((await result.response.json()).error.code).toBe(publicCode);
+    expect(result.diagnostics.providerAccessFailure).toBe(code === "account_suspended" ? "account_suspended" : undefined);
+    expect(route.requests).toHaveLength(1);
   });
 });
 

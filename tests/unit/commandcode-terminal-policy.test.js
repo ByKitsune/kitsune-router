@@ -57,14 +57,20 @@ describe("CommandCode authoritative failures before and after stream commitment"
     expect(observed.usage).toMatchObject(measured);
   });
 
-  it.each(["account_suspended", "content_policy_violation"])("retains typed %s evidence but not diagnostic data", async code => {
+  it.each([
+    ["account_suspended", 403, "upstream_account_restricted"],
+    ["content_policy_violation", 400, "content_policy_violation"],
+  ])("retains typed %s evidence but not diagnostic data", async (code, status, publicCode) => {
     const failure = { type: "error", error: { code, statusCode: 403, message: "private diagnostic", details: "private details" }, usage };
-    const response = await execute(new Response(packet(failure)));
-    expect(response.status).toBe(403);
+    const response = await execute(new Response(packet(failure), { headers: { "retry-after": "45" } }));
+    expect(response.status).toBe(status);
+    if (status === 400) expect(response.headers.has("retry-after")).toBe(false);
     expect(retryVetoed(response)).toBe(true);
-    const diagnostic = await parseUpstreamError(response, command);
+    let observed;
+    const diagnostic = await parseUpstreamError(response, command, body => { observed = body; });
+    expect(observed.usage).toMatchObject(measured);
     expect(diagnostic.noReplay).toBe(true);
-    expect(diagnostic.code).toBe(code === "account_suspended" ? "upstream_account_restricted" : "upstream_request_blocked");
+    expect(diagnostic.code).toBe(publicCode);
     expect(diagnostic.providerAccessFailure).toBe(code === "account_suspended" ? code : undefined);
     expect(JSON.stringify(diagnostic)).not.toContain("private");
   });

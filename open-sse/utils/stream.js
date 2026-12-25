@@ -309,22 +309,38 @@ export function createSSEStream(options = {}) {
     // A rejected attempt may echo its entire request alongside the error.
     // Rebuild that rejection from trusted status fields, not a shallow spread.
     if (failure.error?.[ACCESS_DECISION] || failure.requestScoped || failure.claudeAccessFailure) {
+      const native = responses && responsesFormat(sourceFormat);
+      const sequenced = native && Number.isSafeInteger(data.sequence_number) && data.sequence_number >= 0;
+      if (native && data.type === "error") {
+        // Preserve a typed Responses error, not the provider's entire event.
+        const error = sanitizeClientError(failure.error, { providerIds: [provider], status: failure.status });
+        const payload = failure.flat ? { ...error, type: "error" } : { type: "error", error };
+        const report = toResponsesUsage(failure.usage, true);
+        if (report) payload.usage = report;
+        if (sequenced) payload.sequence_number = data.sequence_number;
+        return data === chunk ? payload : { event: "error", data: payload };
+      }
       const item = responseErrorToClient(sourceFormat, failure, responses ?? state ?? {});
-      if (item?.event && item.data) return data === chunk ? item.data : item;
+      if (item?.event && item.data) {
+        if (sequenced) item.data.sequence_number = data.sequence_number;
+        return data === chunk ? item.data : item;
+      }
       return data === chunk ? item : { ...chunk, data: item };
     }
+    // Untyped 400 responses are request errors, not generic server faults.
+    const options = { providerIds: [provider], ...(failure.status === 400 && { status: 400 }) };
     let safe;
     if (sourceFormat === FORMATS.GEMINI) {
       const { message } = sanitizeClientError(failure.error, { status: failure.status, providerIds: [provider] });
       safe = geminiResponseError(failure.error, failure.status, message);
     } else if (failure.flat) {
-      safe = { ...sanitizeClientError(failure.error, { providerIds: [provider] }), type: "error",
+      safe = { ...sanitizeClientError(failure.error, options), type: "error",
         ...(Number.isSafeInteger(data.sequence_number) ? { sequence_number: data.sequence_number } : {}) };
     } else {
       safe = data.type === "error" ? { type: data.type,
         ...(Number.isSafeInteger(data.sequence_number) ? { sequence_number: data.sequence_number } : {}) } : { ...data };
-      if (data.error) safe.error = sanitizeClientError(data.error, { providerIds: [provider] });
-      if (data.response?.error) safe.response = { ...data.response, error: sanitizeClientError(data.response.error, { providerIds: [provider] }) };
+      if (data.error) safe.error = sanitizeClientError(data.error, options);
+      if (data.response?.error) safe.response = { ...data.response, error: sanitizeClientError(data.response.error, options) };
     }
     return data === chunk ? safe : { ...chunk, data: safe };
   };
@@ -336,7 +352,7 @@ export function createSSEStream(options = {}) {
   const clientFailure = failure => {
     const item = responseErrorToClient(sourceFormat, failure, responses || state);
     if (responses && item?.data?.response) {
-      if (responses.usage) item.data.response.usage = responses.usage;
+      if (responses.usage && !failure.requestScoped && !failure.error?.[ACCESS_DECISION]) item.data.response.usage = responses.usage;
       if (responses.nextSequence !== undefined) item.data.sequence_number = responses.nextSequence;
     }
     return item;
@@ -347,7 +363,7 @@ export function createSSEStream(options = {}) {
   const parseEvent = event => {
     const parsed = streamEventPayload(event, parseSSEEvent(event, parseOptions));
     if (codeBuddy) return normalizeCodeBuddyFrame(parsed);
-    if (responses) return responses.observe(event.event, parsed, event.data.length);
+    if (responses) return responses.observe(event.event, parsed, event.data.length, eventIterator);
     return googleInput ? normalizeGeminiFrame(parsed) : parsed;
   };
   const upstreamFailure = parsed => extractResponseError(parsed, provider) ||
@@ -591,10 +607,9 @@ export function createSSEStream(options = {}) {
     } else {
       const info = failure || { error: { type: "stream_error", code: "stream_disconnected", message }, status: 502 };
       const terminal = clientFailure(info);
-      // A Google RPC failure has already been classified and sanitized by
-      // responseErrorToClient. Treating the new client envelope as another
-      // upstream RPC would discard the verified policy code and usage.
-      if (info.googleRpc) {
+      // Reclassifying a sanitized client envelope as upstream evidence
+      // could discard the verified refusal code or its measured usage.
+      if (info.googleRpc || info.requestScoped || info.error?.[ACCESS_DECISION]) {
         normalizeResponseIdentity(terminal, responseModel, responseIdentity);
         emit(controller, formatSSE(terminal, sourceFormat));
       } else {

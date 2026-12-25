@@ -24,7 +24,7 @@ import { isRequestValidationError } from "../services/accountFallback.js";
 import { classifyProviderAccess } from "../services/providerAccess.js";
 import { codexQuotaCode, codexQuotaResetAtMs, codexRetryHints } from "../utils/codexQuota.js";
 import { redactClientDiagnostic } from "../utils/clientErrors.js";
-import { completeErrorFraming, MAX_UPSTREAM_ERROR_BYTES, parseErrorJson } from "../utils/error.js";
+import { completeErrorFraming, MAX_UPSTREAM_ERROR_BYTES, parseErrorJson, requestRefusalDetails } from "../utils/error.js";
 import { hasResponseWork } from "../utils/incurredUsage.js";
 import { createSSEParser, parseSSEEvent } from "../utils/sse.js";
 import { dbg } from "../utils/debugLog.js";
@@ -274,6 +274,9 @@ function codexSseFailure(type, error, now) {
   // Ask the same classifier as HTTP and late-stream errors. Pass only native
   // evidence to Core so a provider cannot inject an internal account decision.
   const denial = classifyProviderAccess("codex", 200, { error });
+  const refusal = !denial?.providerAccessFailure && requestRefusalDetails(error, "codex");
+  if (refusal) return { matched: refusal.code, status: refusal.status, message: refusal.message,
+    errorCode: refusal.code, veto: true };
   if (denial) {
     const rawCode = error.code ?? error.error_code ?? (typeof error.error === "string" ? error.error : error.type);
     // The exact official-client refusal has no native code. It is never
@@ -281,10 +284,6 @@ function codexSseFailure(type, error, now) {
     const typed = denial.requestScoped ? classifyProviderAccess("codex", 200, { error: { code: rawCode } }) : denial;
     const code = denial.requestScoped && !typed?.requestScoped ? "official_client_required" : rawCode.trim().toLowerCase();
     return { matched: code, status: denial.status, message: denial.message, errorCode: code, veto: true };
-  }
-  if (error.code === "cyber_policy") {
-    return { matched: error.code, status: HTTP_STATUS.BAD_REQUEST, message: "The upstream service does not permit this request.",
-      errorCode: error.code, veto: true };
   }
 
   const text = typeof error.message === "string" ? error.message : typeof error.detail === "string" ? error.detail : "";
@@ -490,6 +489,7 @@ export class CodexExecutor extends BaseExecutor {
     let ended = false;
     let readError = null;
     let failure = null;
+    let pairedReceipt = false;
     let startupId = null;
     let accepted = false;
 
@@ -501,7 +501,12 @@ export class CodexExecutor extends BaseExecutor {
       const type = getOpenAIResponsesEventName(name, data);
       const snapshot = data.response;
       const error = data.error ?? snapshot?.error;
-      if (hasCodexWork(data, error)) return true;
+      if (hasCodexWork(data, error)) {
+        // Keep both halves in the same parser window if the bounded peek
+        // already read the receipt from a second queued transport chunk.
+        pairedReceipt = !!failure && type === "response.failed" && !!(snapshot?.usage || data.usage || error?.usage);
+        return true;
+      }
       if (type === "response.created" || type === "response.in_progress" || type === "response.queued") {
         if (error || data.item || data.part || data.delta ||
             (snapshot?.status != null && !["in_progress", "queued"].includes(snapshot.status))) return true;
@@ -636,7 +641,11 @@ export class CodexExecutor extends BaseExecutor {
     };
     const replacementBody = new ReadableStream({
       start(controller) {
-        for (const chunk of chunks) controller.enqueue(chunk);
+        if (pairedReceipt && chunks.length > 1 && received <= CODEX_SSE_PEEK_BYTES) {
+          controller.enqueue(Buffer.concat(chunks, received));
+        } else {
+          for (const chunk of chunks) controller.enqueue(chunk);
+        }
         if (ended) {
           finish();
           controller.close();

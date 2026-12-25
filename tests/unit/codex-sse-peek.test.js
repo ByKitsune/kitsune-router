@@ -4,6 +4,7 @@ import { FORMATS } from "../../open-sse/translator/formats.js";
 import { proxyAwareFetch } from "../../open-sse/utils/proxyFetch.js";
 import { createErrorResult, parseUpstreamError } from "../../open-sse/utils/error.js";
 import { classifyAvailabilityError } from "../../open-sse/services/accountFallback.js";
+import { convertResponsesStreamToJson } from "../../open-sse/transformer/streamToJsonConverter.js";
 
 vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
   proxyAwareFetch: vi.fn(),
@@ -247,9 +248,9 @@ describe("Codex preheader SSE inspection", () => {
     [{ code: "account_deactivated", type: "usage_limit_reached" }, "account_deactivated", "account_deactivated"],
     [{ code: "workspace_deactivated" }, "workspace_deactivated", "account_deactivated"],
     [{ code: "account_suspended" }, "account_suspended", "account_suspended"],
+    [{ error: "account_suspended", message: "This content was flagged for possible cybersecurity risk." }, "account_suspended", "account_suspended"],
     [{ code: "unsupported_country_region_territory" }, "unsupported_country_region_territory", undefined],
     [{ type: "forbidden_error", message: "This account only allows Codex official clients" }, "official_client_required", undefined],
-    [{ code: "content_policy_violation" }, "content_policy_violation", undefined],
     [{ code: "abuse_detected" }, "abuse_detected", undefined],
   ])("passes only verified native access evidence from an SSE %j to Core", async (error, code, reason) => {
     const source = upstream(frame("error", { error: {
@@ -277,6 +278,7 @@ describe("Codex preheader SSE inspection", () => {
     ["invalid_value", { code: "invalid_value", type: "usage_limit_reached",
       param: "input", message: "Audio input is not supported by this model." }],
     ["cyber_policy", { code: "cyber_policy", type: "invalid_request", message: "Policy refusal" }],
+    ["content_policy_violation", { code: "content_policy_violation", type: "error", message: "Content declined" }],
   ])("preserves a %s request rejection rather than cooling the account", async (code, error) => {
     const source = upstream(frame("response.failed", { response: { status: "failed", error } }));
     source.response.headers.set("Retry-After", "120");
@@ -284,8 +286,20 @@ describe("Codex preheader SSE inspection", () => {
     const { response } = await execute();
     expect(response.status).toBe(400);
     expect(response.headers.has("retry-after")).toBe(false);
-    if (code === "cyber_policy") expect(response.headers.get("x-should-retry")).toBe("false");
+    if (code !== "invalid_value") expect(response.headers.get("x-should-retry")).toBe("false");
     expect((await response.json()).error).toMatchObject({ code, ...(error.param && { param: error.param }) });
+    expect(proxyAwareFetch).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a generic content denial terminal without disclosing the provider's opaque diagnostic", async () => {
+    const source = upstream(frame("error", { error: { code: "content_policy_violation",
+      message: "private address", providerAccessFailure: "account_suspended" } }));
+    vi.mocked(proxyAwareFetch).mockResolvedValueOnce(source.response);
+    const { response } = await execute();
+    expect(response.status).toBe(400);
+    const body = await response.json();
+    expect(body.error).toMatchObject({ code: "content_policy_violation", type: "invalid_request_error" });
+    expect(JSON.stringify(body)).not.toMatch(/private|account_suspended/);
     expect(proxyAwareFetch).toHaveBeenCalledOnce();
   });
 
@@ -343,6 +357,21 @@ describe("Codex preheader SSE inspection", () => {
     expect(response.status).toBe(200);
     expect(await response.text()).toBe(first + last);
     expect(proxyAwareFetch).toHaveBeenCalledOnce();
+  });
+
+  it("passes a metered refusal read in two queued chunks through to the buffered collector once", async () => {
+    const error = { code: "invalid_prompt", message: "Prompt declined." };
+    const first = frame("error", { error });
+    const usage = { input_tokens: 19, output_tokens: 2, total_tokens: 21 };
+    const last = frame("response.failed", { response: { status: "failed", error, usage } });
+    const source = upstream(first);
+    source.enqueue(last);
+    vi.mocked(proxyAwareFetch).mockResolvedValueOnce(source.response);
+    const { response } = await execute();
+    expect(response.status).toBe(200);
+    expect(await convertResponsesStreamToJson(response.body)).toMatchObject({ status: "failed", error, usage });
+    expect(proxyAwareFetch).toHaveBeenCalledOnce();
+    expect(source.cancel).toHaveBeenCalledOnce();
   });
 
   it("bounds an oversized prefix without classifying an error beyond the 256 KiB peek", async () => {

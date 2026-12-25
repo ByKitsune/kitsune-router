@@ -5,6 +5,7 @@ import { hasIncurredUsage, hasResponseWork } from "./incurredUsage.js";
 import { mediaBodyChunks } from "./mediaBody.js";
 import { extractUsage } from "./usageTracking.js";
 import { classifyProviderAccess } from "../services/providerAccess.js";
+import { isRequestRefusal } from "../services/accountFallback.js";
 
 function veto(response) {
   retryVetoResponses.add(response);
@@ -37,14 +38,21 @@ export async function inspectRetryResponse(response, provider, signal) {
     parts.push(decoder.decode());
   } catch (error) {
     signal?.throwIfAborted();
-    // Bare gateway rejections can have an empty or unfinished plain-text
-    // body. Preserve the configured status policy, never on a JSON prefix.
-    if (error?.code === "media_body_timeout" && !structured && !length &&
-        !/^\s*(?:[\[{]|upstream|data:|event:|:)/i.test(parts.join(""))) return "";
+    // A stalled gateway may send no body or just a bare rejection. Anything
+    // else can still be the beginning of a refusal, not permission to replay.
+    if (error?.code === "media_body_timeout" && !structured && length === 0 && completeErrorFraming(response, bytes)) {
+      if (bytes === 0) return "";
+      const text = parts.join("");
+      // Require ASCII bytes throughout, including any undecoded UTF-8 tail.
+      if (text.length === bytes && /^(?:retry|fallback|(?:server )?(?:busy|overloaded)|bad gateway|service unavailable|gateway timeout|too many requests)$/i.test(text.trim())) return "";
+    }
     return veto(response);
   }
   const text = parts.join("");
   const body = parseErrorJson(text);
+  // Transport retries precede the normal error handler. A prompt refusal
+  // packaged as an overload cannot authorize even one other HTTP submission.
+  if (isRequestRefusal(body ?? text)) return veto(response);
   if (body === undefined) {
     return (structured && text.trim()) || /^\s*(?:[\[{]|upstream error:|data:|event:|:)/i.test(text) ? veto(response) : text;
   }

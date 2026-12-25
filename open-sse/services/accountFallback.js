@@ -1,7 +1,7 @@
 import {
   ERROR_RULES, CLIENT_REFUSAL_TEXTS, BACKOFF_CONFIG, TRANSIENT_COOLDOWN_MS, MAX_RATE_LIMIT_COOLDOWN_MS,
   FALLBACK_SCOPE, NON_RETRYABLE_ROUTER_CODES, REQUEST_SAFETY_ERROR_CODES, GROQ_REQUEST_TOKEN_BUDGET_CODE,
-  CODEX_SUBSCRIPTION_SHARING_QUOTA_CODE, CONTEXT_OVERFLOW,
+  CODEX_SUBSCRIPTION_SHARING_QUOTA_CODE, CONTEXT_OVERFLOW, REQUEST_REFUSAL_CODES, REQUEST_REFUSAL_PATTERN,
 } from "../config/errorConfig.js";
 import { getModelUpstreamId, getModelQuotaFamily, PROVIDER_ID_TO_ALIAS } from "../config/providerModels.js";
 import { googleRpcError } from "./googleEligibility.js";
@@ -32,9 +32,12 @@ function errorEvidence(value, diagnostics = {}) {
   const veto = hasExplicitVeto(source);
   if (source && typeof source === "object") source = googleRpcError(source) || source;
   const scalar = value => typeof value === "string" ? value.trim().toLowerCase() : "";
+  const rawCode = diagnostics.code ?? source?.code ?? source?.error_code;
   return {
-    message: typeof source?.message === "string" ? source.message : typeof source?.detail === "string" ? source.detail : typeof source === "string" ? source : "",
-    code: scalar(diagnostics.code ?? source?.code ?? source?.error_code),
+    message: typeof source?.message === "string" ? source.message : typeof source?.detail === "string" ? source.detail
+      : typeof source?.error === "string" ? source.error : typeof source === "string" ? source : "",
+    code: scalar(rawCode),
+    hasCode: rawCode != null && rawCode !== "",
     type: scalar(diagnostics.type ?? source?.type ?? source?.status),
     details: source?.details,
     requestScoped: diagnostics.requestScoped === true || source?.requestScoped === true,
@@ -67,6 +70,19 @@ export function isGoogleMonthlyAllowanceDenial(status, errorText) {
     (text.includes("google ai ultra") && text.includes("wait for it to reset"));
 }
 
+// A specific server, quota, billing or credential diagnostic always outranks
+// matching prose. Never scan a rejected parameter or nested tool output.
+const GENERIC_REQUEST_TYPES = new Set(["", "error", "response.failed", "invalid_request", "invalid_request_error",
+  "invalid_argument", "bad_request", "bad_request_error", "permission_error", "permission_denied", "forbidden_error"]);
+function refusalEvidence(evidence) {
+  if (evidence.hasCode) return REQUEST_REFUSAL_CODES.has(evidence.code);
+  return GENERIC_REQUEST_TYPES.has(evidence.type) && REQUEST_REFUSAL_PATTERN.test(evidence.message.trimStart());
+}
+
+export function isRequestRefusal(errorText, diagnostics = {}) {
+  return refusalEvidence(errorEvidence(errorText, diagnostics));
+}
+
 export function isRequestValidationError(status, errorText, diagnostics = {}) {
   return validationEvidence(Number(status), errorEvidence(errorText, diagnostics));
 }
@@ -85,7 +101,10 @@ function isNativeContextOverflow(status, { message, type, code }) {
 }
 
 function validationEvidence(status, evidence, unquoted) {
-  if (evidence.requestScoped || evidence.code === "client_not_allowed") return true;
+  // The HTTP/stream boundary classifies untyped prose once, while it still
+  // has the complete error. A later health notification can contain only
+  // the message of a typed server failure. Never reinterpret that as a refusal.
+  if (evidence.requestScoped || evidence.code === "client_not_allowed" || REQUEST_REFUSAL_CODES.has(evidence.code)) return true;
   if (status === 429 && evidence.code === "request_rate_limited") return true;
   if (status === 403) {
     const text = unquoted ?? unquotedDiagnostic(evidence.message).toLowerCase();

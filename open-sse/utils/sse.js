@@ -264,7 +264,8 @@ export async function consumeSSEStream(stream, onEvent, { mode = "sse", signal, 
       }
       if (result.done) {
         eof = true;
-        for (const event of parser.end()) if (onEvent(event) === false) break;
+        const tail = parser.end();
+        for (const event of tail) if (onEvent(event, tail) === false) break;
         break;
       }
       if (result.value.byteLength === 0 || result.value === "") {
@@ -276,8 +277,11 @@ export async function consumeSSEStream(stream, onEvent, { mode = "sse", signal, 
       if (idleTimeoutMs > 0) idleDeadline = Date.now() + idleTimeoutMs;
       onActivity?.();
       let stop = false;
-      for (const event of parser.feed(result.value)) {
-        if (onEvent(event) === false) { stop = true; break; }
+      // A terminal consumer may inspect a paired accounting frame from
+      // these bytes. Never read the network to look past a failed response.
+      const events = parser.feed(result.value);
+      for (const event of events) {
+        if (onEvent(event, events) === false) { stop = true; break; }
       }
       if (stop) break;
     }

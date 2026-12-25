@@ -11,7 +11,7 @@ const { BaseExecutor } = await import("../../open-sse/executors/base.js");
 const { AntigravityExecutor } = await import("../../open-sse/executors/antigravity.js");
 const { DefaultExecutor } = await import("../../open-sse/executors/default.js");
 const { MAX_UPSTREAM_ACCOUNTING_BYTES } = await import("../../open-sse/utils/error.js");
-const { retryVetoResponses } = await import("../../open-sse/config/accountTransport.js");
+const { RETRY_INSPECTION, retryVetoResponses } = await import("../../open-sse/config/accountTransport.js");
 
 function res(status) {
   return new Response(null, { status });
@@ -24,6 +24,7 @@ function makeExec(config) {
 }
 
 const creds = { apiKey: "k" };
+const refusal = "This content was flagged for possible cybersecurity risk.";
 
 beforeEach(() => fetchMock.mockReset());
 
@@ -36,6 +37,77 @@ describe("BaseExecutor.execute — retry by status (config-driven)", () => {
     expect(out.response.headers.get("retry-after")).toBe("60");
     expect(retryVetoResponses.has(out.response)).toBe(false);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [503, "application/json", JSON.stringify({ error: { code: "moderation_blocked" } })],
+    [502, "application/json", JSON.stringify({ error: { message: refusal } })],
+    [503, "application/json", JSON.stringify({ error: refusal })],
+    [429, "text/plain", "We've limited access to this content for safety reasons."],
+  ])("does not resubmit an HTTP %i prompt refusal to this or another URL (case %#)", async (status, type, body) => {
+    const ex = makeExec({ baseUrls: ["https://a.test/api", "https://b.test/api"], retry: { [status]: { attempts: 2, delayMs: 0 } } });
+    fetchMock.mockResolvedValueOnce(new Response(body, { status, headers: { "content-type": type } })).mockResolvedValue(res(200));
+    const { response } = await ex.execute({ model: "m", body: {}, stream: false, credentials: creds });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(retryVetoResponses.has(response)).toBe(true);
+    expect(await response.text()).toBe(body);
+  });
+
+  it.each([
+    [503, "server_error"],
+    [429, "quota_exceeded"],
+  ])("honors HTTP %i code %s over refusal wording in a string error", async (status, code) => {
+    const ex = makeExec({ baseUrl: "https://a.test/api", retry: { [status]: { attempts: 1, delayMs: 0 } } });
+    fetchMock.mockResolvedValueOnce(Response.json({ code, error: refusal }, { status })).mockResolvedValueOnce(res(200));
+    const { response } = await ex.execute({ model: "m", body: {}, credentials: creds });
+    expect(response.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    [502, {}],
+    [503, { "content-type": "text/plain" }],
+    [429, {}],
+  ])("preserves a partial HTTP %i refusal across the gateway inspection deadline", async (status, headers) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const ex = makeExec({ baseUrls: ["https://a.test/api", "https://b.test/api"], retry: { [status]: { attempts: 2, delayMs: 0 } } });
+      const encoder = new TextEncoder();
+      let source;
+      const original = new Response(new ReadableStream({
+        start(controller) {
+          source = controller;
+          controller.enqueue(encoder.encode("This content was flagged for possible"));
+        },
+      }), { status, headers });
+      fetchMock.mockResolvedValueOnce(original).mockResolvedValue(res(200));
+      const pending = ex.execute({ model: "m", body: {}, credentials: creds });
+      await vi.advanceTimersByTimeAsync(RETRY_INSPECTION.untypedTimeoutMs);
+      const result = await pending;
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(result.skipAccountRetry).toBe(true);
+      expect(result.response).toBe(original);
+      expect(retryVetoResponses.has(original)).toBe(true);
+      await vi.advanceTimersByTimeAsync(50);
+      source.enqueue(encoder.encode(" cybersecurity risk."));
+      source.close();
+      expect(await result.response.text()).toBe(refusal);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(["", "busy"])("keeps status retries for a stalled gateway with only %j", async text => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const ex = makeExec({ baseUrl: "https://a.test/api", retry: { 503: { attempts: 1, delayMs: 0 } } });
+      const body = new ReadableStream({
+        start(controller) { if (text) controller.enqueue(new TextEncoder().encode(text)); },
+      });
+      fetchMock.mockResolvedValueOnce(new Response(body, { status: 503, headers: { "content-type": "text/plain" } })).mockResolvedValueOnce(res(200));
+      const pending = ex.execute({ model: "m", body: {}, credentials: creds });
+      await vi.advanceTimersByTimeAsync(RETRY_INSPECTION.untypedTimeoutMs + 1);
+      expect((await pending).response.status).toBe(200);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally { vi.useRealTimers(); }
   });
 
   it("checks account eligibility again before spending a retry", async () => {

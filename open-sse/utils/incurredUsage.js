@@ -42,7 +42,8 @@ export function hasIncurredUsage(usage) {
 export function hasResponseWork(source) {
   if (!source || typeof source !== "object") return false;
   const nested = source.response;
-  if (workInEnvelope(source) || workInEnvelope(nested) || workInEnvelope(source.error) || workInEnvelope(source.data)) return true;
+  if (workInEnvelope(source) || workInEnvelope(nested) || workInEnvelope(source.error) ||
+      workInEnvelope(nested?.error) || workInEnvelope(source.data)) return true;
   // Only documented response envelopes, never arbitrary error text, echoed
   // requests, tool inputs or nested examples, can veto a repeated POST.
   if (source.prompt_eval_count !== undefined || source.eval_count !== undefined || source.prompt_eval_cached_count !== undefined) {

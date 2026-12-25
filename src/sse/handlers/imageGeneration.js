@@ -185,12 +185,7 @@ async function dispatchImage(body, settings, options) {
   clientSignal.throwIfAborted();
   const attempt = async (input, route) => {
     try {
-      const response = await handleSingleModelImage(input, route, options);
-      if (comboModels && response.ok && response.headers.get("content-type")?.includes("text/event-stream")) {
-        // A committed image stream is terminal, not a chat empty-stream retry.
-        response.headers.set("x-should-retry", "false");
-      }
-      return response;
+      return await handleSingleModelImage(input, route, options);
     } catch {
       if (clientSignal.aborted) return imageInterruption(clientSignal).response;
       // A storage or account-state exception after dispatch is not proof that

@@ -1,20 +1,27 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const io = vi.hoisted(() => ({ execute: vi.fn(), enqueue: vi.fn() }));
+const io = vi.hoisted(() => ({ execute: vi.fn(), refresh: vi.fn(), enqueue: vi.fn() }));
 vi.mock("@/lib/usageDb.js", () => ({ trackPendingRequest() {}, appendRequestLog: async () => {}, saveRequestDetail: async () => {}, enqueueRequestUsage: io.enqueue, saveRequestUsage: io.enqueue }));
-vi.mock("open-sse/executors/index.js", () => ({ getExecutor: () => ({ noAuth: true, execute: io.execute }) }));
+vi.mock("open-sse/executors/index.js", () => ({ getExecutor: provider => ({
+  provider, execute: io.execute, canRefreshCredentials: credentials => !!credentials.refreshToken, refreshCredentials: io.refresh,
+}) }));
 vi.mock("open-sse/providers/declaredCaps.js", () => ({ getDeclaredModelCaps: async () => undefined }));
 vi.mock("open-sse/utils/requestLogger.js", () => ({ createRequestLogger: async () => ({ logClientRawRequest() {}, logRawRequest() {}, logTargetRequest() {}, logProviderResponse() {}, logConvertedResponse() {}, logError() {} }) }));
 vi.mock("open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: async () => { throw new Error("Unexpected network"); } }));
 
 import { handleChatCore } from "open-sse/handlers/chatCore.js";
+import { retryVetoed } from "open-sse/config/accountTransport.js";
 import { UPSTREAM_ACCOUNT_POLICY_DENIED, UPSTREAM_ERROR_BODY_TIMEOUT_MS } from "open-sse/config/errorConfig.js";
 import { MAX_UPSTREAM_ACCOUNTING_BYTES, MAX_UPSTREAM_ERROR_BYTES, parseUpstreamError } from "open-sse/utils/error.js";
 import { calculateCostBreakdown } from "open-sse/providers/pricing.js";
 import { hasInvalidUsageCounters } from "open-sse/translator/concerns/usage.js";
 import { extractUsageFromResponse } from "open-sse/handlers/chatCore/requestDetail.js";
 
-beforeEach(() => { io.execute.mockReset(); io.enqueue.mockReset().mockImplementation(async entry => ({ accepted: true, eventId: entry.eventId })); });
+beforeEach(() => {
+  io.execute.mockReset();
+  io.refresh.mockReset().mockResolvedValue({ accessToken: "renewed-fixture-token" });
+  io.enqueue.mockReset().mockImplementation(async entry => ({ accepted: true, eventId: entry.eventId }));
+});
 afterEach(() => { vi.restoreAllMocks(); });
 
 function dispatch(extra = {}) {
@@ -121,6 +128,26 @@ describe("bounded private HTTP-error accounting", () => {
     expect(JSON.stringify(parsed)).not.toContain("private-long-diagnostic");
     expect(JSON.stringify(parsed)).not.toContain("privateData");
     expect(response.body.locked).toBe(false);
+  });
+
+  it("keeps a refusal beyond 8 KiB terminal without exposing its accounting-only diagnostics", async () => {
+    const errorLine = vi.fn();
+    io.execute.mockResolvedValueOnce(executorResponse({
+      padding: "x".repeat(9 * 1024), privateKey: "private-value",
+      error: { code: "invalid_prompt", message: "private-accounting-only", request_id: "private-request", param: "private-param",
+        usage: { input_tokens: 9, output_tokens: 2, note: "private-usage" } },
+    }, 503));
+    const result = await dispatch({ log: { debug() {}, info() {}, warn() {}, error() {}, line() {}, errorLine } });
+    expect(result.response.status).toBe(400);
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    const { error } = await result.response.json();
+    expect(error).toEqual({ code: "invalid_prompt", type: "invalid_request_error",
+      message: "The upstream service refused this prompt.", request_id: result.response.headers.get("x-request-id") });
+    expect(result.diagnostics.requestScoped).toBe(true);
+    expect(io.execute).toHaveBeenCalledOnce();
+    expect(io.enqueue).toHaveBeenCalledOnce();
+    expect(io.enqueue.mock.calls[0][0]).toMatchObject({ status: "error", tokens: { prompt_tokens: 9, completion_tokens: 2, total_tokens: 11 } });
+    expect(JSON.stringify([error, result.diagnostics, io.enqueue.mock.calls, errorLine.mock.calls])).not.toContain("private");
   });
 
   it.each([true, false])("requires EOF before trusting an exact-size accounting document (complete=%s)", async complete => {
@@ -286,15 +313,67 @@ describe("bounded private HTTP-error accounting", () => {
     expect(JSON.stringify(projection)).not.toContain("private-canary");
   });
 
-  it("protects typed error accounting, not a request echo or its embedded tool examples", async () => {
-    const usage = { input_tokens: 9, output_tokens: 7, output_tokens_details: { thinking_tokens: 4 } };
+  it.each(["error", "response.error"])("projects only %s accounting, not echoed input or private fields", async location => {
+    const usage = { input_tokens: 9, output_tokens: 7, note: "private", output_tokens_details: { thinking_tokens: 4, debug: "private" } };
+    const error = { usage, request: { usage: { input_tokens: 999 } }, message: "private" };
+    const body = location === "error" ? { error } : { response: { status: "failed", usage: {}, error } };
     const observed = vi.fn();
-    await parseUpstreamError(Response.json({ error: { usage, request: { usage: { input_tokens: 999 } } } }, { status: 502 }),
-      { provider: "claude" }, observed);
+    await parseUpstreamError(Response.json(body, { status: 502 }), { provider: "claude" }, observed);
+    expect(observed).toHaveBeenCalledOnce();
     expect(extractUsageFromResponse(observed.mock.calls[0][0])).toMatchObject({ prompt_tokens: 9, completion_tokens: 7,
       reasoning_tokens: 4, total_tokens: 16 });
-    expect(JSON.stringify(observed.mock.calls)).not.toContain("999");
+    expect(JSON.stringify(observed.mock.calls)).not.toMatch(/999|private/);
   });
+
+  it.each([
+    [401, "token_expired", 401],
+    [503, "invalid_prompt", 400],
+  ])("settles response.error.usage once without refreshing or replaying HTTP %i %s", async (status, code, expected) => {
+    const upstream = executorResponse({ type: "response.failed", response: { status: "failed", error: {
+      code, message: "Request declined", request: { usage: { input_tokens: 999 } },
+      usage: { input_tokens: 9, output_tokens: 2, private: "not-a-counter",
+        input_tokens_details: { cached_tokens: 5, private: "not-a-counter" } },
+    } } }, status);
+    io.execute.mockResolvedValueOnce(upstream);
+    const result = await dispatch({ credentials: { accessToken: "fixture", refreshToken: "renewable-fixture" } });
+    expect(io.refresh).not.toHaveBeenCalled();
+    expect(io.execute).toHaveBeenCalledOnce();
+    expect(retryVetoed(upstream.response)).toBe(true);
+    expect(result.response.status).toBe(expected);
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    const { error } = await result.response.json();
+    expect(error.code).toBe(code);
+    expect(io.enqueue).toHaveBeenCalledOnce();
+    expect(io.enqueue.mock.calls[0][0]).toMatchObject({ status: "error",
+      tokens: { prompt_tokens: 9, completion_tokens: 2, cached_tokens: 5, total_tokens: 11 } });
+    expect(JSON.stringify([error, io.enqueue.mock.calls])).not.toMatch(/not-a-counter|private/);
+  });
+
+  it("prefers a native Responses receipt over envelope and error-local copies, including measured zero", async () => {
+    io.execute.mockResolvedValueOnce(executorResponse({
+      type: "response.failed", usage: { input_tokens: 12, output_tokens: 5 },
+      response: { status: "failed", usage: { input_tokens: 7, output_tokens: 0 },
+        error: { code: "invalid_prompt", usage: { input_tokens: 9, output_tokens: 2 } } },
+    }, 503));
+    const result = await dispatch();
+    expect(result.response.status).toBe(400);
+    expect(io.enqueue).toHaveBeenCalledOnce();
+    expect(io.enqueue.mock.calls[0][0]).toMatchObject({ status: "error", tokens: { prompt_tokens: 7, completion_tokens: 0, total_tokens: 7 } });
+  });
+
+  it("still renews a rejected 401 when only an echoed request contains an example receipt", async () => {
+    io.execute.mockResolvedValueOnce(executorResponse({ type: "response.failed", response: { status: "failed",
+      error: { code: "token_expired", request: { response: { error: { usage: { input_tokens: 999 } } } } },
+    } }, 401)).mockResolvedValueOnce(executorResponse({ error: { code: "invalid_parameter", message: "Unsupported parameter" } }, 400));
+    const result = await dispatch({ credentials: { accessToken: "fixture", refreshToken: "renewable-fixture" } });
+    expect(io.refresh).toHaveBeenCalledOnce();
+    expect(io.execute).toHaveBeenCalledTimes(2);
+    expect(io.execute.mock.calls[1][0].credentials.accessToken).toBe("renewed-fixture-token");
+    expect(result.response.status).toBe(400);
+    expect((await result.response.json()).error.code).toBe("invalid_parameter");
+    expect(io.enqueue).not.toHaveBeenCalled();
+  });
+
   it("will not replay a nominal success that returned a metered, incomplete batch of choices", async () => {
     io.execute.mockResolvedValueOnce({ ...executorResponse({ choices: [{ index: 0, message: { role: "assistant", content: "only one choice" } }],
       usage: { prompt_tokens: 2, completion_tokens: 3, total_tokens: 5 } }, 200), transformedBody: { n: 2 } });
@@ -331,6 +410,17 @@ describe("bounded private HTTP-error accounting", () => {
     expect(result.response.headers.get("x-should-retry")).toBe("false");
     expect(io.enqueue.mock.calls[0][0]).toMatchObject({ tokens: { prompt_tokens: 17, completion_tokens: 9 } });
     expect(JSON.stringify(io.enqueue.mock.calls)).not.toContain("private-canary");
+  });
+
+  it("retains the one error-local receipt in a bounded Google HTTP batch", async () => {
+    const observed = vi.fn();
+    const response = Response.json([{ response: { error: { code: 503, status: "UNAVAILABLE",
+      usage: { input_tokens: 6, output_tokens: 2, extra: "private" } } } }], { status: 503 });
+    const parsed = await parseUpstreamError(response, { provider: "gemini" }, observed);
+    expect(parsed.noReplay).toBe(true);
+    expect(observed).toHaveBeenCalledOnce();
+    expect(extractUsageFromResponse(observed.mock.calls[0][0])).toMatchObject({ prompt_tokens: 6, completion_tokens: 2, total_tokens: 8 });
+    expect(JSON.stringify(observed.mock.calls)).not.toContain("private");
   });
 
   it("keeps envelope-level Google usage aliases in the accounting projection", async () => {
