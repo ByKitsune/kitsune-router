@@ -8,6 +8,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 ## [Unreleased]
 
 - Read the `detail` text or validation list that some upstream services return instead of `error.message`. Clients and logs now show that reason after the usual redaction and length limit. If an upstream error still has no readable message, the operator log records only its size, content type and top-level JSON key names.
+- Return HTTP 400 with the upstream text when a provider refuses the content of a prompt, for example with `invalid_prompt`, `cyber_policy` or `content_policy_violation`. In a stream that has already started, the text arrives in the error event. Such a refusal no longer counts as a provider failure, so it does not make the account unavailable and is not sent again through another account. Server errors, quota and account notices keep their handling.
 - Fetch remote images over HTTP/1.1. On Bun, an image host that answered over HTTP/2 with an error page or a redirect caused an uncaught `AssertionError` in the server log.
 - Send the lowest supported reasoning effort to Groq GPT-OSS and Muse Spark Open when a client turns reasoning off, and keep other efforts within the levels Groq publishes for each model. Groq previously rejected `none` with HTTP 400.
 

@@ -1,4 +1,4 @@
-import { ERROR_RULES, BACKOFF_CONFIG, TRANSIENT_COOLDOWN_MS, MAX_RATE_LIMIT_COOLDOWN_MS, FALLBACK_SCOPE, NON_RETRYABLE_ROUTER_CODES, REQUEST_SAFETY_ERROR_CODES, GROQ_REQUEST_TOKEN_BUDGET_CODE, CODEX_SUBSCRIPTION_SHARING_QUOTA_CODE } from "../config/errorConfig.js";
+import { ERROR_RULES, BACKOFF_CONFIG, TRANSIENT_COOLDOWN_MS, MAX_RATE_LIMIT_COOLDOWN_MS, FALLBACK_SCOPE, NON_RETRYABLE_ROUTER_CODES, REQUEST_SAFETY_ERROR_CODES, REQUEST_REFUSAL_CODES, REQUEST_REFUSAL_PATTERN, GROQ_REQUEST_TOKEN_BUDGET_CODE, CODEX_SUBSCRIPTION_SHARING_QUOTA_CODE } from "../config/errorConfig.js";
 import { getModelUpstreamId, getModelQuotaFamily, PROVIDER_ID_TO_ALIAS } from "../config/providerModels.js";
 
 const QUOTA_CODES = new Set(["rate_limit", "rate_limit_exceeded", "quota_exceeded", "quota_exhausted", "insufficient_quota", "usage_limit_reached", "resource_exhausted", "too_many_requests", CODEX_SUBSCRIPTION_SHARING_QUOTA_CODE]);
@@ -50,10 +50,17 @@ export function isGoogleMonthlyAllowanceDenial(status, errorText) {
     (text.includes("google ai ultra") && text.includes("wait for it to reset"));
 }
 
+/** True when the upstream refused the request's content, whatever status or stream event carried it. */
+export function isRequestRefusal(errorText, diagnostics = {}) {
+  const { code, message } = errorEvidence(errorText, diagnostics);
+  return code ? REQUEST_REFUSAL_CODES.has(code) : REQUEST_REFUSAL_PATTERN.test(message.trim());
+}
+
 export function isRequestValidationError(status, errorText, diagnostics = {}) {
-  if (Number(status) === 413) return errorEvidence(errorText, diagnostics).code === GROQ_REQUEST_TOKEN_BUDGET_CODE;
-  if (Number(status) !== 400 && Number(status) !== 422) return false;
   const evidence = errorEvidence(errorText, diagnostics);
+  if (REQUEST_REFUSAL_CODES.has(evidence.code)) return true;
+  if (Number(status) === 413) return evidence.code === GROQ_REQUEST_TOKEN_BUDGET_CODE;
+  if (Number(status) !== 400 && Number(status) !== 422) return false;
   if (REQUEST_VALIDATION_CODES.has(evidence.code)) return true;
   const message = unquotedDiagnostic(evidence.message);
   return /\b(?:invalid|unsupported|unknown|unrecognized|unexpected|missing|malformed)\s+(?:(?:request|input|body)\s+)?(?:role|parameter|param|field|value|argument|property|enum|messages?|json)\b|\b(?:role|parameter|param|field|argument|property|enum|messages?)\s+(?:is |was )?(?:invalid|unsupported|unknown|not allowed|not supported|must\b)|\b(?:improperly formed request|expected one of|received value)\b/i.test(message);

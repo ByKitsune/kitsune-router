@@ -47,6 +47,15 @@ export const REQUEST_SAFETY_ERROR_MESSAGES = {
   provider_project_required: "The selected connection is missing a required project binding. Reconnect the account or complete project setup before retrying.",
 };
 export const REQUEST_SAFETY_ERROR_CODES = new Set(Object.keys(REQUEST_SAFETY_ERROR_MESSAGES));
+// The upstream refused the content of one request. The caller has to change the
+// prompt; no other account, retry or cooldown can change the verdict.
+export const REQUEST_REFUSAL_CODES = new Set([
+  "invalid_prompt", "bio_policy", "cyber_policy", "misalignment_policy_violation",
+  "content_policy_violation", "image_content_policy_violation", "moderation_blocked", "content_filter",
+]);
+// Used only when the error has no code. The subject must be the request, so a
+// notice about a flagged or limited account never matches.
+export const REQUEST_REFUSAL_PATTERN = /^(?:\[\d{3}\]:\s*)?(?:invalid prompt:\s*)?(?:(?:your|this|the) (?:prompt|request|content) (?:was|has been) flagged (?:as|for) (?:possibl[ey]|potential(?:ly)?)\b|we['’]ve limited access to this content for safety reasons\b)/i;
 export const UPSTREAM_ACCOUNT_POLICY_DENIED = "upstream_account_policy_denied";
 export const NON_RETRYABLE_ROUTER_CODES = new Set(["usage_acceptance_failed", "usage_accounting_uncertain", "upstream_incomplete_choices", UPSTREAM_ACCOUNT_POLICY_DENIED, ...REQUEST_SAFETY_ERROR_CODES]);
 export const UPSTREAM_ERROR_BODY_TIMEOUT_MS = 10_000;

@@ -837,6 +837,7 @@ The 2026-09-27–2026-10-02 upstream audit adapted [#4143](https://github.com/de
 - account fallback before failing request
 - combo model fallback when current model/provider path is exhausted
 - upstream error text comes from `error.message`, `message`, a string `error`, or `detail` (a string, or `msg` with a short `loc` path from a list), after redaction and the public length limit
+- a refusal of the request content (`REQUEST_REFUSAL_CODES`, or its fixed wording when the error has no code) is HTTP 400 from any status or stream event: no other account or combo model, no cooldown and no token refresh
 - an error body without readable text keeps `HTTP <status>` for the client; the operator log adds its size, content type and top-level JSON key names, never values
 
 ## 2) Token Expiry

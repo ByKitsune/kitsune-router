@@ -374,6 +374,16 @@ describe("Codex native Images API rather than a guessed text-model Responses req
     expect(route.requests).toHaveLength(1);
     expect(state.refreshCredentials).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ["moderation_blocked", 400],
+    ["server_error", 502],
+  ])("reports %s inside an HTTP 200 body as HTTP %i", async (code, status) => {
+    await relay((_request, response) => response.end(JSON.stringify({ error: { code, message: "The image was not generated." } })));
+    const result = await invoke();
+    expect(result).toMatchObject({ success: false, status, allowAccountFallback: false });
+    expect((await result.response.json()).error).toMatchObject({ code, message: "The image was not generated." });
+  });
 });
 
 describe("Codex model and entitlement errors stay terminal on the public image route", () => {

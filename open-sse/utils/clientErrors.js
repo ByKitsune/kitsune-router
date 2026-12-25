@@ -137,7 +137,7 @@ export function safeClientMessage(upstreamMessage, options = {}) {
 
   // A provider name must not turn a useful parameter/quota constraint into an
   // opaque HTTP 400. Retain the constraint, not the internal routing identity.
-  if (!/\b(?:must|minimum|maximum|parameter|unsupported|quota|rate limit|usage limit|credits?|exceed|reduce|increase|not supported|not entitled)\b/i.test(message)) return fallback;
+  if (!/\b(?:flagged|usage polic(?:y|ies)|must|minimum|maximum|parameter|unsupported|quota|rate limit|usage limit|credits?|exceed|reduce|increase|not supported|not entitled)\b/i.test(message)) return fallback;
   let neutral = message.replace(new RegExp(INTERNAL_PROVIDER_NAMES.source, "gi"), "upstream")
     .replace(/\b(?:AgentService|ChatService)\b/gi, "transport")
     .replace(/provider:\s*[a-z0-9_-]+/gi, "upstream")

@@ -1,6 +1,7 @@
 import { createErrorResult, formatProviderError } from "../utils/error.js";
 import { HTTP_STATUS } from "../config/runtimeConfig.js";
 import { refreshWithRetry } from "../services/tokenRefresh.js";
+import { isRequestRefusal } from "../services/accountFallback.js";
 import { getExecutor } from "../executors/index.js";
 import { getImageAdapter } from "./imageProviders/index.js";
 import { decodeImageBase64, parseMediaError, reportedImageUsage, readImageUrl, fetchImageProvider, readImageProviderJson } from "./imageProviders/_base.js";
@@ -90,7 +91,8 @@ export async function handleImageGenerationCore({
       return { ...createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Remote image download rejected or unavailable"), localFailure: true };
     }
     const upstreamStatus = Number(error?.upstreamStatus ?? error?.status);
-    const status = Number.isInteger(upstreamStatus) && upstreamStatus >= 400 && upstreamStatus < 600
+    const status = isRequestRefusal(error) ? HTTP_STATUS.BAD_REQUEST
+      : Number.isInteger(upstreamStatus) && upstreamStatus >= 400 && upstreamStatus < 600
       ? upstreamStatus : HTTP_STATUS.BAD_GATEWAY;
     return rejection(status, formatProviderError(error, provider, model, status), error?.allowAccountFallback === true, error);
   };

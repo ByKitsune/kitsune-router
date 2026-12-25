@@ -1,7 +1,7 @@
 import { googlePolicyDenial } from "../services/googleEligibility.js";
 import { CLAUDE_EXTRA_USAGE_DENIAL, ERROR_TYPES, DEFAULT_ERROR_MESSAGES, GOOGLE_QUOTA_RESET_HINTS, GROQ_REQUEST_TOKEN_BUDGET_CODE, MAX_RATE_LIMIT_COOLDOWN_MS, NON_RETRYABLE_ROUTER_CODES, OPENCODE_FREE_LIMIT_MESSAGE, OPENCODE_QUOTA_CODES, OPENCODE_QUOTA_PROVIDERS, UPSTREAM_ACCOUNT_POLICY_DENIED, UPSTREAM_ERROR_BODY_TIMEOUT_MS, UPSTREAM_ERROR_DETAIL_LIMITS } from "../config/errorConfig.js";
 import { HTTP_STATUS } from "../config/runtimeConfig.js";
-import { classifyAvailabilityError, extractResetsAtMs, isRequestValidationError, retryAfterDateMs } from "../services/accountFallback.js";
+import { classifyAvailabilityError, extractResetsAtMs, isRequestRefusal, isRequestValidationError, retryAfterDateMs } from "../services/accountFallback.js";
 import { classifyClaudeRequestDenial, claudeAccessDetails } from "../services/claudeAccountPolicy.js";
 import { reportedUsageCost } from "../translator/concerns/usage.js";
 import { redactClientDiagnostic, sanitizeClientError } from "./clientErrors.js";
@@ -278,6 +278,10 @@ export async function parseUpstreamError(response, executor = null, onResponseBo
     generic.code = GROQ_REQUEST_TOKEN_BUDGET_CODE;
   }
   const { message, ...diagnostics } = generic;
+  // A content refusal is the caller's to fix, even when it arrives as 403 or 5xx.
+  if (isRequestRefusal(message, diagnostics)) {
+    return { statusCode: HTTP_STATUS.BAD_REQUEST, message, ...diagnostics };
+  }
   // Validation diagnostics are authoritative even when rejected input contains
   // quoted quota/reset phrases or a provider-specific parser would expand them.
   if (isRequestValidationError(response.status, message, diagnostics)) {

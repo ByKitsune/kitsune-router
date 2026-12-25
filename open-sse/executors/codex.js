@@ -18,7 +18,7 @@ import { getThinkingLevels } from "../providers/thinkingLevels.js";
 import { getThinkingContext, setThinkingContext } from "../translator/concerns/thinking.js";
 import { CODEX_SSE_PEEK_TIMEOUT_MS, DEFAULT_RETRY_CONFIG, HTTP_STATUS, resolveRetryEntry } from "../config/runtimeConfig.js";
 import { ERROR_TYPES } from "../config/errorConfig.js";
-import { isRequestValidationError, retryAfterDateMs } from "../services/accountFallback.js";
+import { isRequestRefusal, isRequestValidationError, retryAfterDateMs } from "../services/accountFallback.js";
 import { codexQuotaCode, codexQuotaResetAtMs } from "../utils/codexQuota.js";
 import { dbg } from "../utils/debugLog.js";
 import { resolveSessionId } from "../utils/sessionManager.js";
@@ -499,7 +499,8 @@ export class CodexExecutor extends BaseExecutor {
       // overflow as `response.failed` too, and matching that generic pattern
       // first is what converted a client error into a retryable 503/502.
       const validationCode = isRequestValidationError(400, null, { code: diagnostic.code }) ? diagnostic.code : null;
-      const clientHit = validationCode || CODEX_SSE_CLIENT_ERROR_PATTERNS.find(pattern => lowerError.includes(pattern));
+      const clientHit = validationCode || CODEX_SSE_CLIENT_ERROR_PATTERNS.find(pattern => lowerError.includes(pattern))
+        || (isRequestRefusal(diagnostic) ? "request_refused" : null);
       if (clientHit) {
         matched = clientHit;
         clientError = { errorCode: validationCode, param: typeof diagnostic.param === "string" ? diagnostic.param : null };

@@ -255,17 +255,19 @@ export function createSSEStream(options = {}) {
     const data = chunk?.data && typeof chunk.data === "object" ? chunk.data : chunk;
     const failure = extractResponseError(streamEventPayload({ event: eventName }, data), provider);
     if (!failure) return chunk;
+    // An untyped request error must not default to a server fault.
+    const options = { providerIds: [provider], ...(failure.status === 400 ? { status: failure.status } : {}) };
     let safe;
     if (sourceFormat === FORMATS.GEMINI) {
       const { message } = sanitizeClientError(failure.error, { status: failure.status, providerIds: [provider] });
       safe = geminiResponseError(failure.error, failure.status, message);
     } else if (failure.flat) {
-      safe = { ...sanitizeClientError(failure.error, { providerIds: [provider] }), type: "error",
+      safe = { ...sanitizeClientError(failure.error, options), type: "error",
         ...(Number.isSafeInteger(data.sequence_number) ? { sequence_number: data.sequence_number } : {}) };
     } else {
       safe = { ...data };
-      if (data.error) safe.error = sanitizeClientError(data.error, { providerIds: [provider] });
-      if (data.response?.error) safe.response = { ...data.response, error: sanitizeClientError(data.response.error, { providerIds: [provider] }) };
+      if (data.error) safe.error = sanitizeClientError(data.error, options);
+      if (data.response?.error) safe.response = { ...data.response, error: sanitizeClientError(data.response.error, options) };
     }
     return data === chunk ? safe : { ...chunk, data: safe };
   };

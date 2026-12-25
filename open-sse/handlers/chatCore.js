@@ -14,7 +14,7 @@ import { UPSTREAM_DELIVERY_UNCONFIRMED } from "../config/accountTransport.js";
 import { ManagedRelayConfigurationError, unmarkedManagedRelayDenials } from "../config/managedRelay.js";
 import { safeRefreshErrorType } from "../utils/oauthDiagnostics.js";
 import { refreshWithRetry } from "../services/tokenRefresh.js";
-import { isPermanentAuthDenial, retryAfterDateMs } from "../services/accountFallback.js";
+import { isPermanentAuthDenial, isRequestRefusal, retryAfterDateMs } from "../services/accountFallback.js";
 import { codexQuotaCode, codexQuotaResetAtMs } from "../utils/codexQuota.js";
 import { createRequestLogger } from "../utils/requestLogger.js";
 import { getModelTargetFormat, getModelSupportedFormats, getModelStrip, getModelUpstreamId, getModelType, PROVIDER_ID_TO_ALIAS } from "../config/providerModels.js";
@@ -721,6 +721,7 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
     // Refresh expired OAuth before dispatch. Do not replay a rejected prompt.
     permanentDenial ||= ["antigravity", "gemini-cli", "gemini"].includes(provider) ||
       Boolean(providerErrorDiagnostics.claudeAccessFailure) || providerErrorDiagnostics.code === UPSTREAM_ACCOUNT_POLICY_DENIED ||
+      isRequestRefusal(providerErrorDiagnostics) ||
       permanentDenialEvidence(providerResponse.status, null, providerErrorDiagnostics);
     const alreadyIncurred = incurredUsage && (incurredUsage.prompt_tokens > 0 || incurredUsage.completion_tokens > 0 || incurredUsage.cost > 0 || incurredUsage.usage_invalid || incurredUsage.cache_write_invalid);
     const knownQuota = providerErrorDiagnostics.googleQuota === true ||

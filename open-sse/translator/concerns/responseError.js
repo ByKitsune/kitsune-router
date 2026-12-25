@@ -4,6 +4,7 @@ import { classifyClaudeRequestDenial, claudeAccessDetails } from "../../services
 import { toOpenAIUsage } from "./usage.js";
 import { ERROR_TYPES } from "../../config/errorConfig.js";
 import { codexQuotaCode } from "../../utils/codexQuota.js";
+import { isRequestRefusal } from "../../services/accountFallback.js";
 
 const STATUS_BY_TYPE = new Map();
 const STATUS_BY_CODE = new Map();
@@ -47,6 +48,7 @@ const GEMINI_ERROR_STATUSES = new Set([
 
 function errorStatus(error) {
   const codexQuota = codexQuotaCode(error);
+  if (!codexQuota && isRequestRefusal(error)) return 400;
   // Some SSE providers serialize the HTTP status as a string. Accept only
   // three decimal digits; malformed values still use the existing safe fallback.
   for (const raw of [error.status, error.status_code, error.statusCode, error.code]) {
