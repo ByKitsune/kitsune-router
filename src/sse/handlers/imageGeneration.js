@@ -36,6 +36,17 @@ import { imageFailureStatus, imageInterruption, runImageRequest, waitForImage } 
 // Providers that don't require credentials (noAuth)
 const NO_AUTH_PROVIDERS = new Set(["sdwebui", "comfyui"]);
 
+// Never convert a failed local state operation into a provider error, expose
+// storage diagnostics, or let it authorize a second paid submission.
+async function imageAccountState(write) {
+  try {
+    return await write();
+  } catch {
+    log.error("IMAGE", "Could not update or verify image account state");
+    throw Object.assign(new Error(publicMessage("internal")), { code: "image_account_state_failed" });
+  }
+}
+
 // Each accepted image response contributes one request. Codex can deliver
 // measured usage before its terminal event. Stream creation alone is not a
 // completion, so only the terminal success callback may fill in a missing row.
@@ -70,10 +81,13 @@ function imageUsageRecorder({ provider, model, connectionId, apiKey, endpoint, c
       const input = usage?.prompt_tokens;
       const output = usage?.completion_tokens;
       if (usage?.estimated === true || usage?.usage_invalid || usage?.cache_write_invalid) return;
-      if (usage?.token_counts_partial === true && input === undefined && output === undefined) {
-        if (!Number.isSafeInteger(usage.total_tokens) || usage.total_tokens <= 0) return;
+      if (usage?.token_counts_missing === true) {
+        if (!Number.isFinite(usage.cost) || usage.cost < 0) return;
+      } else if (usage?.token_counts_partial === true) {
+        if (!Number.isSafeInteger(usage.total_tokens) || usage.total_tokens <= 0 ||
+            [input, output].some(n => n !== undefined && (!Number.isSafeInteger(n) || n < 0 || n > usage.total_tokens))) return;
       } else if (!Number.isSafeInteger(input) || input < 0 || !Number.isSafeInteger(output) || output < 0 ||
-          !Number.isSafeInteger(input + output) || input + output === 0) return;
+          !Number.isSafeInteger(input + output) || (input + output === 0 && usage.total_tokens !== 0)) return;
       return submit(usage, clientSignal?.aborted ? imageFailureStatus(clientSignal) : terminal.status || "success");
     },
     complete() {
@@ -218,7 +232,10 @@ const handleSingleModelImage = withAccountLoad(async (accountLoad, body, modelSt
   const { provider, model } = modelInfo;
   if (requiresOfficialAgent(provider)) return officialAgentResponse();
   const retirement = getRetiredModelResponse(provider, model, "image");
-  if (retirement) return retirement;
+  if (retirement) {
+    retirement.headers.set("x-should-retry", "false");
+    return retirement;
+  }
 
   // noAuth providers — no credential needed
   if (NO_AUTH_PROVIDERS.has(provider)) {
@@ -305,27 +322,27 @@ const handleSingleModelImage = withAccountLoad(async (accountLoad, body, modelSt
       clientSignal,
       imageDeadline,
       proxyOptions,
-      checkAdmission: credentials._healthWriteFence ? () => revalidateAccountAdmission(credentials, refreshedCredentials, model) : null,
+      checkAdmission: credentials._healthWriteFence ? () => imageAccountState(() => revalidateAccountAdmission(credentials, refreshedCredentials, model)) : null,
       googleAccess: provider === "antigravity" ? {
         connectionId: credentials.connectionId, projectId: credentials.projectId, policy: googlePolicy,
       } : undefined,
       onCredentialsRefreshed: async (newCreds) => {
-        const committed = await updateProviderCredentials(credentials.connectionId, {
+        const committed = await imageAccountState(() => updateProviderCredentials(credentials.connectionId, {
           ...newCreds,
           existingProviderSpecificData: credentials.providerSpecificData,
-        }, { expected: refreshedCredentials._writeFence });
+        }, { expected: refreshedCredentials._writeFence }));
         clientSignal.throwIfAborted();
         if (committed === false) throw Object.assign(new Error("Credentials changed during refresh"), { code: "STALE_CONNECTION_WRITE" });
         refreshedCredentials = { ...refreshedCredentials, ...newCreds };
       },
       onImageStream: accountLoad.until,
-      onAccessDenied: reason => recordProviderAccessFailure(credentials.connectionId, reason,
-        { ...(credentials._healthWriteFence ?? refreshedCredentials._writeFence), signal: clientSignal }),
+      onAccessDenied: reason => imageAccountState(() => recordProviderAccessFailure(credentials.connectionId, reason,
+        { ...(credentials._healthWriteFence ?? refreshedCredentials._writeFence), signal: clientSignal })),
       onUsage: recorder.onUsage,
       onRequestSuccess: async () => {
         await recorder.complete();
         clientSignal.throwIfAborted();
-        await clearAccountError(credentials.connectionId, credentials, model);
+        await imageAccountState(() => clearAccountError(credentials.connectionId, credentials, model));
       }
     });
     if (!result.success && result.allowAccountFallback !== true) result.response.headers.set("x-should-retry", "false");

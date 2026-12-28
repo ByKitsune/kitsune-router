@@ -47,9 +47,7 @@ describe("openaiToClaudeRequest", () => {
 
 describe("openaiToClaudeResponse", () => {
   it("omits empty Read pages tool argument before emitting Claude input deltas", () => {
-    // Since arg buffering landed (48253186), tool arguments are accumulated
-    // and sanitized once at finish_reason — the pages:"" strip must hold
-    // there, before the single input_json_delta is emitted.
+    // Read arguments are sanitized once at the actual stream boundary.
     const state = { toolCalls: new Map() };
     const chunk = {
       id: "chatcmpl-test",
@@ -74,7 +72,7 @@ describe("openaiToClaudeResponse", () => {
       }]
     };
 
-    const result = openaiToClaudeResponse(chunk, state) || [];
+    const result = [...openaiToClaudeResponse(chunk, state), ...openaiToClaudeResponse(null, state)];
     const inputDelta = result.find(event => event.delta?.type === "input_json_delta");
 
     expect(inputDelta).toBeDefined();

@@ -29,7 +29,7 @@ vi.mock("@/lib/localDb", () => ({
 }));
 
 vi.mock("@/sse/services/model.js", () => ({
-  getModelInfo: async () => ({ provider: "codex", model: "gpt-5.6-sol-image" }),
+  getModelInfo: async () => ({ provider: "codex", model: "gpt-5.5-image" }),
   getComboModels: async () => null,
 }));
 
@@ -75,7 +75,7 @@ describe("Codex image usage persistence (#4643)", () => {
 
   it("does not submit a diagnostic image to an account other than the one selected", async () => {
     const response = await handleImageGeneration(new Request("http://localhost/v1/images/generations", {
-      method: "POST", body: JSON.stringify({ model: "cx/gpt-5.6-sol-image", prompt: "fixture" }),
+      method: "POST", body: JSON.stringify({ model: "cx/gpt-5.5-image", prompt: "fixture" }),
     }), { requiredConnectionId: "connection-b" });
     expect(response.status).toBe(409);
     expect(mocks.handleImageGenerationCore).not.toHaveBeenCalled();
@@ -98,7 +98,7 @@ describe("Codex image usage persistence (#4643)", () => {
     await handleImageGeneration(new Request("http://localhost/v1/images/generations", {
       method: "POST",
       headers: { Authorization: "Bearer client-key" },
-      body: JSON.stringify({ model: "cx/gpt-5.6-sol-image", prompt: "draw a cat" }),
+      body: JSON.stringify({ model: "cx/gpt-5.5-image", prompt: "draw a cat" }),
     }));
 
     expect(mocks.enqueueRequestUsage).toHaveBeenCalledTimes(1);
@@ -106,7 +106,7 @@ describe("Codex image usage persistence (#4643)", () => {
       eventId: expect.stringMatching(/^[0-9a-f-]{36}$/),
       timestamp: expect.any(String),
       provider: "codex",
-      model: "gpt-5.6-sol-image",
+      model: "gpt-5.5-image",
       connectionId: "connection-a",
       apiKey: "client-key",
       endpoint: "/v1/images/generations",
@@ -129,13 +129,13 @@ describe("Codex image usage persistence (#4643)", () => {
 
     await handleImageGeneration(new Request("http://localhost/v1/images/generations", {
       method: "POST",
-      body: JSON.stringify({ model: "cx/gpt-5.6-sol-image", prompt: "draw a cat" }),
+      body: JSON.stringify({ model: "cx/gpt-5.5-image", prompt: "draw a cat" }),
     }));
 
     expect(mocks.enqueueRequestUsage).toHaveBeenCalledTimes(1);
     expect(mocks.enqueueRequestUsage.mock.calls[0][0]).toMatchObject({
       tokens: { token_counts_missing: true }, status: "success", apiKey: "client-key",
-      model: "gpt-5.6-sol-image", connectionId: "connection-a",
+      model: "gpt-5.5-image", connectionId: "connection-a",
     });
     expect(mocks.enqueueRequestUsage.mock.calls[0][0].tokens).not.toHaveProperty("prompt_tokens");
   });
@@ -147,7 +147,7 @@ describe("Codex image usage persistence (#4643)", () => {
       return { success: true, response: Response.json({ data: [{ b64_json: "image" }] }) };
     });
     await handleImageGeneration(new Request("http://localhost/v1/images/generations", {
-      method: "POST", body: JSON.stringify({ model: "cx/gpt-5.6-sol-image", prompt: "fixture" }),
+      method: "POST", body: JSON.stringify({ model: "cx/gpt-5.5-image", prompt: "fixture" }),
     }));
     expect(mocks.enqueueRequestUsage).toHaveBeenCalledOnce();
     expect(mocks.enqueueRequestUsage.mock.calls[0][0].tokens).toEqual({ total_tokens: 42, token_counts_partial: true });
@@ -161,7 +161,7 @@ describe("Codex image usage persistence (#4643)", () => {
 
     await handleImageGeneration(new Request("http://localhost/v1/images/generations", {
       method: "POST",
-      body: JSON.stringify({ model: "cx/gpt-5.6-sol-image", prompt: "draw a cat" }),
+      body: JSON.stringify({ model: "cx/gpt-5.5-image", prompt: "draw a cat" }),
     }));
 
     expect(mocks.enqueueRequestUsage).not.toHaveBeenCalled();
@@ -180,7 +180,7 @@ describe("Codex image usage persistence (#4643)", () => {
     });
     let settled = false;
     const pending = handleImageGeneration(new Request("http://localhost/v1/images/generations", {
-      method: "POST", body: JSON.stringify({ model: "cx/gpt-5.6-sol-image", prompt: "fixture" }),
+      method: "POST", body: JSON.stringify({ model: "cx/gpt-5.5-image", prompt: "fixture" }),
     })).then(response => { settled = true; return response; });
     await vi.waitFor(() => expect(accept).toBeTypeOf("function"));
     expect(settled).toBe(false);
@@ -200,7 +200,7 @@ describe("Codex image usage persistence (#4643)", () => {
       catch (error) { return { success: false, status: 502, error: error.message, response: Response.json({ error: error.message }, { status: 502 }) }; }
     });
     const response = await handleImageGeneration(new Request("http://localhost/v1/images/generations", {
-      method: "POST", body: JSON.stringify({ model: "cx/gpt-5.6-sol-image", prompt: "fixture" }),
+      method: "POST", body: JSON.stringify({ model: "cx/gpt-5.5-image", prompt: "fixture" }),
     }));
     expect(response.status).toBe(503);
     expect(await response.text()).not.toContain("private database path");
@@ -215,7 +215,7 @@ describe("Codex image usage persistence (#4643)", () => {
       return { success: true, response: Response.json({ data: [{ b64_json: "image" }] }) };
     });
     for (let i = 0; i < 2; i++) await handleImageGeneration(new Request("http://localhost/v1/images/generations", {
-      method: "POST", body: JSON.stringify({ model: "cx/gpt-5.6-sol-image", prompt: "fixture" }),
+      method: "POST", body: JSON.stringify({ model: "cx/gpt-5.5-image", prompt: "fixture" }),
     }));
     expect(mocks.enqueueRequestUsage).toHaveBeenCalledTimes(2);
     expect(mocks.enqueueRequestUsage.mock.calls[0][0].eventId).not.toBe(mocks.enqueueRequestUsage.mock.calls[1][0].eventId);

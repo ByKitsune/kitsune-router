@@ -312,6 +312,37 @@ test("routing settings preserve other rules and remove a per-provider attempt li
   await expectNoPageOverflow(page);
 });
 
+test("Claude usage-credit protection round trips independently of the weekly cap", async ({ page }) => {
+  const account = { provider: "claude", id: "guard-test", authType: "oauth", name: "Protected account", isActive: true,
+    priority: 1, quotaCaps: { weekly: 75 }, testStatus: "active" };
+  const edits = [];
+  await page.route("**/api/providers", route => route.fulfill({ json: { connections: [account] } }));
+  await page.route("**/api/providers/guard-test/**", route => route.fulfill({ json: { models: [] } }));
+  await page.route("**/api/providers/guard-test", route => {
+    const changes = route.request().postDataJSON();
+    edits.push(changes);
+    Object.assign(account, changes);
+    return route.fulfill({ json: { connection: account } });
+  });
+  await page.goto("/dashboard/providers/claude");
+  const edit = page.getByRole("group", { name: account.name, exact: true }).getByRole("button", { name: "Edit", exact: true });
+  const dialog = page.getByRole("dialog", { name: "Edit Connection" });
+  const guard = dialog.getByRole("checkbox", { name: "Require Claude usage credits to be off" });
+  const save = dialog.getByRole("button", { name: "Save", exact: true });
+  await edit.click();
+  await expect(guard).not.toBeChecked();
+  await guard.check();
+  await save.click();
+  await expect(dialog).toBeHidden();
+  expect(edits[0]).toEqual({ name: account.name, priority: 1, quotaCaps: { weekly: 75, requireExtraUsageOff: true } });
+  await edit.click();
+  await expect(guard).toBeChecked();
+  await guard.uncheck();
+  await save.click();
+  await expect(dialog).toBeHidden();
+  expect(edits[1].quotaCaps).toEqual({ weekly: 75 });
+});
+
 test("connection editor saves and clears strict usage caps without including credentials", async ({ page }) => {
   const account = { provider: "codex", id: "cap-fixture", authType: "oauth", name: "Quota fixture", isActive: true, priority: 1,
     quotaCaps: { weekly: 50 }, testStatus: "active" };
@@ -331,6 +362,7 @@ test("connection editor saves and clears strict usage caps without including cre
   const weekly = dialog.getByLabel("Weekly usage cap (%)");
   const session = dialog.getByLabel("5-hour usage cap (%)");
   await expect(weekly).toHaveValue("50");
+  await expect(dialog.getByRole("checkbox", { name: "Require Claude usage credits to be off" })).toHaveCount(0);
   const save = dialog.getByRole("button", { name: "Save", exact: true });
   await session.fill("101");
   await expect(save).toBeDisabled();

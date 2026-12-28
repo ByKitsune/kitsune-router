@@ -50,7 +50,8 @@ export function lowerResponsesNamespaces(body) {
   const allowed = choice?.type === RESPONSES_TOOL.ALLOWED_TOOLS
     ? choice.allowed_tools ?? choice : null;
   const selectors = Array.isArray(allowed?.tools) ? allowed.tools : [choice];
-  const scoped = entries.some(t => t?.type === RESPONSES_TOOL.NAMESPACE || t?.namespace != null)
+  const scoped = choice?.type === RESPONSES_TOOL.NAMESPACE ||
+    entries.some(t => t?.type === RESPONSES_TOOL.NAMESPACE || t?.namespace != null)
     || history.some(item => item?.namespace != null) || choice?.namespace != null
     || selectors.some(tool => tool?.namespace != null || tool?.function?.namespace != null || tool?.custom?.namespace != null);
   // Claude narrows before the Chat pivot, so it must see the winning
@@ -156,7 +157,8 @@ export function lowerResponsesNamespaces(body) {
   }
   function resolveSelector(tool) {
     const name = tool?.function?.name ?? tool?.name;
-    if (tool?.custom != null || tool?.function?.namespace != null || (tool?.name != null && tool.name !== name)) unsupported("tool_choice");
+    if (tool?.custom != null || tool?.function?.namespace != null || (tool?.name != null && tool.name !== name)
+        || tool?.tools != null || tool?.allowed_tools != null || tool?.mode != null) unsupported("tool_choice");
     if (tool?.namespace == null) return tool;
     if (!named.has(tool.type) || !valid(tool.namespace) || !valid(name) ||
         (tool.function != null && (tool.type !== RESPONSES_TOOL.FUNCTION || !valid(tool.function.name)))) unsupported("tool_choice");
@@ -167,7 +169,9 @@ export function lowerResponsesNamespaces(body) {
 
   let selectedNames;
   if (allowed) {
-    if (choice.namespace != null || allowed.namespace != null || !Array.isArray(allowed.tools)) unsupported("tool_choice");
+    if (choice.namespace != null || allowed.namespace != null || !Array.isArray(allowed.tools) ||
+        choice.name != null || choice.function != null || choice.custom != null ||
+        allowed.name != null || allowed.function != null || allowed.custom != null) unsupported("tool_choice");
     // Leave mode/shape and declaration validation to the target's existing
     // allowlist policy. Keep the original type until the Chat pivot.
     const tools = allowed.tools.map(resolveSelector);
@@ -181,7 +185,7 @@ export function lowerResponsesNamespaces(body) {
       tool?.type === choice.type && (tool.function?.name ?? tool.name) === name)) unsupported("tool_choice");
     body.tool_choice = selected;
     selectedNames = new Set([name]);
-  } else if (choice?.namespace != null) {
+  } else if (choice?.namespace != null || choice?.type === RESPONSES_TOOL.NAMESPACE) {
     unsupported("tool_choice");
   } else if (choice === "none" || choice?.type === "none") {
     selectedNames = new Set();

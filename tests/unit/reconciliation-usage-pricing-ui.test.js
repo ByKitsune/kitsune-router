@@ -8,6 +8,7 @@ import vm from "node:vm";
 import * as formatting from "../../src/shared/utils/format.js";
 import * as costs from "../../src/shared/utils/cost.js";
 import { translate } from "../../src/i18n/runtime.js";
+import { BRAND } from "../../branding/identity.mjs";
 
 const require = createRequire(import.meta.url);
 const babel = require("next/dist/compiled/babel/core");
@@ -25,6 +26,7 @@ function component(relativePath, extra = "") {
     require(id) {
       if (id === "react") return React;
       if (id === "@/i18n/runtime") return { translate };
+      if (id === "@/shared/constants/config") return { BRAND };
       if (id === "react/jsx-runtime") return require(id);
       if (id === "prop-types") return require(id);
       if (id === "next/link") return { __esModule: true, default: ({ children, ...props }) => React.createElement("a", props, children) };
@@ -42,13 +44,14 @@ function component(relativePath, extra = "") {
 }
 
 const UsageTable = component("../../src/app/(dashboard)/dashboard/usage/components/UsageTable.js").default;
+const UsageKeyReport = component("../../src/app/(dashboard)/dashboard/usage/components/UsageKeyReport.js").default;
 const UsageCost = component("../../src/shared/components/UsageCost.js").default;
 const UsagePricingCoverage = component("../../src/shared/components/UsagePricingCoverage.js").default;
 const OverviewCards = component("../../src/app/(dashboard)/dashboard/usage/components/OverviewCards.js").default;
 // Exercise the existing real aggregation functions without adding test-only
 // exports or reproducing their implementation in a fixture.
-const { groupDataByKey, sortData } = component("../../src/shared/components/UsageStats.js",
-  "\nmodule.exports.groupDataByKey = groupDataByKey; module.exports.sortData = sortData;");
+const { groupDataByKey, usageRows } = component("../../src/shared/components/UsageStats.js",
+  "\nmodule.exports.groupDataByKey = groupDataByKey; module.exports.usageRows = usageRows;");
 
 function renderCosts(summary) {
   return renderToStaticMarkup(React.createElement(UsageTable, {
@@ -120,14 +123,14 @@ describe("usage costs retain known estimates beside unpriced requests", () => {
   });
 
   it("merges coverage across provider rows without turning the nullable total into a partial invoice", () => {
-    const rows = sortData({
+    const rows = usageRows({
       standard: { rawModel: "gpt-6.1-sol", provider: "codex", requests: 10, promptTokens: 1000, completionTokens: 10,
         cost: null, inputCost: null, cachedCost: 0.25, outputCost: null,
         costCoverage: { totalCost: { knownCost: 3.5, unknownRequests: 2 } } },
       compatible: { rawModel: "gpt-6.1-sol", provider: "custom", requests: 3, promptTokens: 100, completionTokens: 1,
         cost: 1.5, inputCost: 1, cachedCost: 0, outputCost: 0.5,
         costCoverage: { totalCost: { knownCost: 1.5, unknownRequests: 0 } } },
-    }, {}, "rawModel", "asc");
+    });
     const groups = groupDataByKey(rows, "rawModel", "rawModel", "asc");
     expect(groups).toHaveLength(1);
     expect(groups[0].summary.totalCost).toBeNull();
@@ -158,32 +161,69 @@ describe("usage costs retain known estimates beside unpriced requests", () => {
   });
 
   it("keeps a recorded legacy total without inventing its component rates", () => {
-    const rows = sortData({ legacy: { requests: 1, cost: 12, promptTokens: 900, cachedTokens: 0, completionTokens: 100 } }, {}, "rawModel", "asc");
+    const rows = usageRows({ legacy: { requests: 1, cost: 12, promptTokens: 900, cachedTokens: 0, completionTokens: 100 } });
     expect(rows[0]).toMatchObject({ totalCost: 12, inputCost: null, cachedCost: 0, outputCost: null });
-    const stored = sortData({ recorded: { requests: 1, cost: 12, promptTokens: 900, cachedTokens: 100, completionTokens: 100,
-      inputCost: 2, cachedCost: null, outputCost: 0 } }, {}, "rawModel", "asc");
+    const stored = usageRows({ recorded: { requests: 1, cost: 12, promptTokens: 900, cachedTokens: 100, completionTokens: 100,
+      inputCost: 2, cachedCost: null, outputCost: 0 } });
     expect(stored[0]).toMatchObject({ totalCost: 12, inputCost: 2, cachedCost: null, outputCost: 0 });
   });
 
   it("does not turn absent legacy costs or unmeasured token components into recorded zeroes", () => {
-    const rows = sortData({ legacy: { requests: 1, promptTokens: 900, completionTokens: 100 } }, {}, "rawModel", "asc");
+    const rows = usageRows({ legacy: { requests: 1, promptTokens: 900, completionTokens: 100 } });
     expect(rows[0]).toMatchObject({ totalCost: null, inputCost: null, cachedCost: null, outputCost: null });
-    const hiddenUnits = sortData({ media: { requests: 1, cost: 12, promptTokens: 0, cachedTokens: 0, completionTokens: 0 } }, {}, "rawModel", "asc");
+    const hiddenUnits = usageRows({ media: { requests: 1, cost: 12, promptTokens: 0, cachedTokens: 0, completionTokens: 0 } });
     expect(hiddenUnits[0]).toMatchObject({ totalCost: 12, inputCost: null, cachedCost: 0, outputCost: null });
-    const unused = sortData({ empty: { requests: 1, cost: 0, promptTokens: 0, cachedTokens: 0, completionTokens: 0,
-      inputCost: 0, cachedCost: 0, outputCost: 0 } }, {}, "rawModel", "asc");
+    const unused = usageRows({ empty: { requests: 1, cost: 0, promptTokens: 0, cachedTokens: 0, completionTokens: 0,
+      inputCost: 0, cachedCost: 0, outputCost: 0 } });
     expect(unused[0]).toMatchObject({ totalCost: 0, inputCost: 0, cachedCost: 0, outputCost: 0 });
   });
 
   it.each(["requests", "totalTokens", "cachedTokens"])("ranks groups using their displayed %s total", field => {
-    const rows = sortData({
-      left: { rawModel: "small", requests: 4, promptTokens: 4, cachedTokens: 4, cost: 0 },
-      middle: { rawModel: "combined", requests: 3, promptTokens: 3, cachedTokens: 3, cost: 0 },
-      right: { rawModel: "combined", requests: 2, promptTokens: 2, cachedTokens: 2, cost: 0 },
-    }, {}, field, "desc");
+    const rows = usageRows({
+      left: { rawModel: "small", requests: 4, promptTokens: 4, cachedTokens: 4, completionTokens: 0, cost: 0 },
+      middle: { rawModel: "combined", requests: 3, promptTokens: 3, cachedTokens: 3, completionTokens: 0, cost: 0 },
+      right: { rawModel: "combined", requests: 2, promptTokens: 2, cachedTokens: 2, completionTokens: 0, cost: 0 },
+    });
     const groups = groupDataByKey(rows, "rawModel", field, "desc");
     expect(groups.map(g => g.summary[field])).toEqual([5, 4]);
     expect(groups[0].items.map(i => i.key)).toEqual(["middle", "right"]);
+  });
+
+  it("does not publish partial last-period splits as complete totals in a grouped row", () => {
+    const rows = usageRows({
+      native: { rawModel: "shared", requests: 1, promptTokens: 18, completionTokens: 2, cachedTokens: 0 },
+      legacy: { rawModel: "shared", requests: 1, promptTokens: 0 },
+      measured: { rawModel: "free", requests: 1, promptTokens: 0, completionTokens: 0, cachedTokens: 0 },
+    });
+    const groups = groupDataByKey(rows, "rawModel", "totalTokens", "desc");
+    expect(groups[0]).toMatchObject({ groupLabel: "free", summary: { totalTokens: 0, cachedTokens: 0 } });
+    expect(groups[1].summary).toMatchObject({ requests: 2, promptTokens: 18, completionTokens: null, totalTokens: null, cachedTokens: null });
+  });
+
+  it("keeps a key's displayed estimate stable when a detail sort reverses fractional charges", () => {
+    const rows = usageRows({
+      first: { rawModel: "a", keyId: "team", requests: 1, cost: 0.006 },
+      next: { rawModel: "b", keyId: "team", requests: 1, cost: 0.005 },
+      last: { rawModel: "c", keyId: "team", requests: 1, cost: 0.004 },
+    });
+    const ascending = groupDataByKey(rows, "keyName", "rawModel", "asc")[0];
+    const descending = groupDataByKey(rows, "keyName", "rawModel", "desc")[0];
+    expect(ascending.items[0].rawModel).toBe("a");
+    expect(descending.items[0].rawModel).toBe("c");
+    expect(formatting.fmtCost(descending.summary.totalCost)).toEqual(formatting.fmtCost(ascending.summary.totalCost));
+    expect(descending.summary.costCoverage.totalCost).toEqual(ascending.summary.costCoverage.totalCost);
+  });
+
+  it("keeps unidentified masked buckets separate without splitting the explicit keyless group", () => {
+    const rows = usageRows({
+      "legacy-private-a": { keyName: "shared***", requests: 1, cost: 1 },
+      "legacy-private-b": { keyName: "shared***", requests: 1, cost: 2 },
+      localA: { apiKeyKey: "local-no-key", requests: 1, cost: 3 },
+      localB: { apiKeyKey: "local-no-key", requests: 2, cost: 4 },
+    });
+    const groups = groupDataByKey(rows, "keyName", "cost", "asc");
+    expect(groups.map(group => group.summary.totalCost)).toEqual([1, 2, 7]);
+    expect(groups.map(group => group.groupKey).join(" ")).not.toContain("legacy-private");
   });
 
   it("sorts groups using the visible fallback labels and missing date values", () => {
@@ -197,10 +237,10 @@ describe("usage costs retain known estimates beside unpriced requests", () => {
   });
 
   it("keeps same-named connections separate while displaying friendly account labels", () => {
-    const rows = sortData({
+    const rows = usageRows({
       first: { accountName: "main", connectionId: "first-connection", rawModel: "synthetic", provider: "bykitsune", requests: 1, cost: 2 },
       second: { accountName: "main", connectionId: "second-connection", rawModel: "synthetic", provider: "bykitsune", requests: 1, cost: 5 },
-    }, {}, "accountName", "asc");
+    });
     const groups = groupDataByKey(rows, "accountName", "accountName", "asc");
     expect(groups).toHaveLength(2);
     expect(groups.map(group => group.summary.totalCost)).toEqual([2, 5]);
@@ -230,6 +270,29 @@ describe("usage costs retain known estimates beside unpriced requests", () => {
 });
 
 describe("usage overview measurements", () => {
+  it("keeps unused keys and incomplete paid usage separate in the configured-key report", () => {
+    const html = renderToStaticMarkup(React.createElement(UsageKeyReport, {
+      open: true, scoped: true, selected: { keyName: "Team", keyId: "used" }, periodLabel: "30D",
+      fetching: false, onToggle() {}, onSelect() {}, onRefresh() {},
+      rows: [
+        { keyName: "Team", keyId: "idle", requests: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0, cost: 0, lastUsed: null },
+        { keyName: "Team", keyId: "used", requests: 3, totalTokens: 502, cost: null,
+          costCoverage: { totalCost: { knownCost: 1.25, unknownRequests: 2 } } },
+      ],
+    }));
+    const [idle, used] = html.split("<tbody")[1].split("<tr>").slice(1);
+    expect(idle).toContain('aria-pressed="false"');
+    expect(idle).toContain("idle");
+    expect(idle).toContain("$0.00");
+    expect(idle).toContain("Never");
+    expect(used).toContain('aria-pressed="true"');
+    expect(used).toContain("used");
+    expect(used).toContain("502");
+    expect(used).toContain("$1.25");
+    expect(used).toContain("2 unpriced");
+    expect(used).not.toContain("$0.00");
+  });
+
   it("keeps a reported total visible without inventing input, output or price", () => {
     const html = renderToStaticMarkup(React.createElement(OverviewCards, { stats: {
       totalRequests: 1, totalPromptTokens: null, totalCompletionTokens: null, totalTokens: 73291,

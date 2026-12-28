@@ -29,6 +29,66 @@ beforeEach(async () => {
 afterEach(() => vi.restoreAllMocks());
 
 describe("Qoder PAT credential recovery", () => {
+  it.each(["http", "json", "sse"])("drops only the rejected %s job for a later authorized request, without replaying inference", async format => {
+    const { QoderExecutor } = await import("../../open-sse/executors/qoder.js");
+    const credentials = { id: "alpha", apiKey: "pt-expired-job" };
+    const sibling = { ...credentials, id: "beta" };
+    const rejection = { code: "105", message: "Login expired" };
+    const upstream = format === "http" ? json({ error: { code: 403, message: JSON.stringify(rejection) } }, 403)
+      : format === "json" ? json(rejection) : new Response(`data: ${JSON.stringify({ statusCodeValue: 403, body: rejection })}\n\n`,
+        { headers: { "content-type": "text/event-stream" } });
+    mocks.fetch.mockResolvedValueOnce(jobToken("jt-beta")).mockResolvedValueOnce(json({ id: "beta" }))
+      .mockResolvedValueOnce(jobToken("jt-alpha-old")).mockResolvedValueOnce(json({ id: "alpha" }))
+      .mockResolvedValueOnce(json({ chat: [{ key: "auto" }] })).mockResolvedValueOnce(upstream)
+      .mockResolvedValueOnce(jobToken("jt-alpha-new")).mockResolvedValueOnce(json({ id: "alpha" }));
+    expect((await resolveQoderCredentials(sibling)).accessToken).toBe("jt-beta");
+    const { response } = await new QoderExecutor().execute({ model: "auto", credentials, body: { messages: [] } });
+    expect(response.status).toBe(403);
+    expect(mocks.fetch).toHaveBeenCalledTimes(6);
+    expect((await resolveQoderCredentials(credentials)).accessToken).toBe("jt-alpha-new");
+    expect((await resolveQoderCredentials(sibling)).accessToken).toBe("jt-beta");
+    expect(mocks.fetch).toHaveBeenCalledTimes(8);
+    await response.body.cancel();
+  });
+
+  it("does not expire the replacement job when a delayed refusal belongs to the previous one", async () => {
+    const { invalidateQoderJobToken } = await import("../../open-sse/services/qoderModels.js");
+    const credentials = { apiKey: "pt-stale-refusal" };
+    mocks.fetch.mockResolvedValueOnce(jobToken("jt-first")).mockResolvedValueOnce(json({ id: "user" }))
+      .mockResolvedValueOnce(jobToken("jt-second")).mockResolvedValueOnce(json({ id: "user" }));
+    const first = await resolveQoderCredentials(credentials);
+    invalidateQoderJobToken(first);
+    const current = await resolveQoderCredentials(credentials);
+    invalidateQoderJobToken(first);
+    expect((await resolveQoderCredentials(credentials)).accessToken).toBe(current.accessToken);
+    expect(mocks.fetch).toHaveBeenCalledTimes(4);
+  });
+
+  it("treats a relative lifetime as seconds and does not reuse explicitly expired jobs", async () => {
+    const now = vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
+    const credentials = { apiKey: "pt-relative" };
+    mocks.fetch.mockResolvedValueOnce(json({ token: "jt-first", expires_in: 3600 })).mockResolvedValueOnce(json({ id: "user" }))
+      .mockResolvedValueOnce(json({ token: "jt-expired", expires_in: 0 }));
+    expect((await resolveQoderCredentials(credentials)).accessToken).toBe("jt-first");
+    now.mockReturnValue(1_800_000_600_000);
+    expect((await resolveQoderCredentials(credentials)).accessToken).toBe("jt-first");
+    now.mockReturnValue(1_800_003_600_000);
+    await expect(resolveQoderCredentials(credentials)).rejects.toThrow("invalid job lifetime");
+    expect(mocks.fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it("never warms a job from a partial, conflicting or rejected exchange", async () => {
+    const credentials = { apiKey: "pt-incomplete" };
+    for (const body of [json({ token: "jt-wrong" }, 206), json({ token: "jt-wrong", error: { code: 105 } }),
+      new Response('{"token":"jt-wrong"}', { headers: { "content-length": "500" } })]) {
+      mocks.fetch.mockResolvedValueOnce(body);
+      await expect(resolveQoderCredentials(credentials)).rejects.toThrow();
+    }
+    mocks.fetch.mockResolvedValueOnce(jobToken("jt-complete")).mockResolvedValueOnce(json({ id: "user" }));
+    expect((await resolveQoderCredentials(credentials)).accessToken).toBe("jt-complete");
+    expect(mocks.fetch).toHaveBeenCalledTimes(5);
+  });
+
   it("recovers identity on the next request without exchanging a valid job token again", async () => {
     mocks.fetch
       .mockResolvedValueOnce(jobToken())

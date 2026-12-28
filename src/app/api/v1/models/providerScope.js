@@ -1,17 +1,21 @@
 import { AI_PROVIDERS } from "@/shared/constants/providers";
+import { isConnectionPaused } from "@/shared/utils/quotaCaps.js";
 import { connectionModelSelection, enabledModelId, hasAccountModelAllowlist } from "@/shared/utils/enabledModels.js";
 import { catalogAllowed, catalogProvider } from "open-sse/services/catalogAccess.js";
 import { canonicalizeProviderId } from "open-sse/providers/identity.js";
+import { EFFORT_LEVELS } from "open-sse/translator/concerns/thinking.js";
 
-const credentialFree = Object.keys(AI_PROVIDERS).filter(id => AI_PROVIDERS[id].noAuth);
+const credentialFree = new Set(Object.keys(AI_PROVIDERS).filter(id => AI_PROVIDERS[id].noAuth));
 
 // Repository order decides the public prefix and which unrestricted account
 // may supply a live catalog. A cooldown is not a permanent loss of the model.
-export function activeProviderConnections(connections) {
+export function activeProviderConnections(connections, now = Date.now()) {
   const providers = new Map();
+  const configuredFree = new Set();
   for (const connection of connections) {
     const id = catalogProvider(connection.provider);
-    if (!catalogAllowed(connection, id)) continue;
+    if (credentialFree.has(id)) configuredFree.add(id);
+    if (!catalogAllowed(connection, id) || isConnectionPaused(connection, now)) continue;
     let group = providers.get(id);
     if (!group) {
       group = { primary: connection, unrestricted: null, selections: null };
@@ -20,9 +24,10 @@ export function activeProviderConnections(connections) {
     if (connectionModelSelection(connection)) (group.selections ??= []).push(connection);
     else (group.unrestricted ??= []).push(connection);
   }
-  // A free tier is not the same as a credential-free provider.
+  // Virtual routes are defaults for absent configuration, not a way to
+  // resurrect a provider whose only configured rows are inactive or held.
   for (const id of credentialFree) {
-    if (!providers.has(id)) providers.set(id, null);
+    if (!configuredFree.has(id)) providers.set(id, null);
   }
   return providers;
 }
@@ -61,10 +66,18 @@ export function findAdvertisedModel(rows, id) {
     && row.id === row.owned_by + suffix);
 }
 
+const efforts = new Set([...EFFORT_LEVELS, "none", "auto", "thinking", "ultra"]);
+
+export function validThinkingLevels(levels) {
+  return Array.isArray(levels) && levels.length <= efforts.size && levels.every(level => efforts.has(level));
+}
+
 export function advertisedThinking(capabilities) {
   const levels = capabilities?.thinkingEfforts;
-  if (!capabilities?.reasoning || !Array.isArray(levels) || !levels.length) return;
-  const selectable = capabilities.thinkingCanDisable === false && levels.includes("none")
-    ? levels.filter(level => level !== "none") : levels;
+  if (capabilities?.reasoning !== true || !validThinkingLevels(levels) || !levels.length) return;
+  const fixed = capabilities.fixedThinkingEffort;
+  const selectable = fixed || (capabilities.thinkingCanDisable === false && levels.includes("none"))
+    ? levels.filter(level => (!fixed || level === fixed) && (level !== "none" || capabilities.thinkingCanDisable !== false))
+    : levels;
   if (selectable.length) return { levels: selectable };
 }

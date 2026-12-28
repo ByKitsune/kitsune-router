@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState, useEffect, useRef } from "react";
+import { createContext, memo, useContext, useMemo, useState, useEffect, useRef } from "react";
 import PropTypes from "prop-types";
 import Image from "next/image";
 import {
@@ -14,7 +14,7 @@ import {
 import "@xyflow/react/dist/style.css";
 import "./topology.css";
 import ProviderIcon from "@/shared/components/ProviderIcon";
-import { buildLayout, withActivity } from "./providerTopologyLayout";
+import { buildLayout } from "./providerTopologyLayout";
 
 // React Flow 13 uses pixel units for numeric padding. Preserve the old 0.12
 // viewport margin as a percentage (0.12 / (2 * (1 + 0.12)) per side).
@@ -28,23 +28,31 @@ const STATUS = {
   recent: "Last used provider", connected: "Connected provider",
 };
 
+// Stream updates repaint the cards and edges, not React Flow's geometry.
+const Activity = createContext(null);
+
+function useProviderState(provider) {
+  return useContext(Activity).states.get(provider) || "connected";
+}
+
 function handles(type) {
   return [Position.Top, Position.Bottom, Position.Left, Position.Right].map(position => (
-    <Handle key={position} type={type} position={position} id={position} className="!bg-transparent !border-0 !w-0 !h-0" />
+    <Handle key={position} type={type} position={position} id={position} />
   ));
 }
 const providerHandles = handles("target");
 const routerHandles = handles("source");
 
 function ProviderNode({ data }) {
-  const { label, color, imageUrl, textIcon, state, phase } = data;
-  return (
+  const { label, color, imageUrl, textIcon, phase } = data;
+  const state = useProviderState(data.provider);
+  return <>
+    {providerHandles}
     <div
-      className="topology-provider flex h-full w-full items-center gap-2.5 rounded-2xl border bg-surface px-3.5 py-2.5"
+      className="topology-provider nopan flex h-full w-full items-center gap-2.5 rounded-2xl border bg-surface px-3.5 py-2.5"
       data-state={state}
       style={{ "--provider-accent": color, "--topology-phase": `${phase}s` }}
     >
-      {providerHandles}
       <div aria-hidden="true" className="topology-provider-icon flex h-7 w-7 shrink-0 items-center justify-center rounded-lg">
         <ProviderIcon key={imageUrl} src={imageUrl} alt="" size={24} className="rounded-sm object-contain" fallbackText={textIcon} fallbackColor={color} />
       </div>
@@ -54,7 +62,7 @@ function ProviderNode({ data }) {
       <span className="sr-only">{STATUS[state]}</span>
       <span aria-hidden="true" title={STATUS[state]} className="topology-provider-status pointer-events-auto ml-auto size-1.5 shrink-0 rounded-full" />
     </div>
-  );
+  </>;
 }
 
 ProviderNode.propTypes = {
@@ -62,16 +70,16 @@ ProviderNode.propTypes = {
 };
 
 // Ambient connection motion stays distinct from actual request activity.
-function RouterNode({ data }) {
-  const powering = (data.activeCount || 0) > 0;
-  return (
+function RouterNode() {
+  const { activeCount } = useContext(Activity);
+  return <>
+    {routerHandles}
     <div
-      className="topology-hub relative z-[1] flex h-full w-full items-center justify-center rounded-2xl border px-3 py-3.5"
-      data-state={powering ? "active" : "connected"}
+      className="topology-hub nopan relative z-[1] flex h-full w-full items-center justify-center rounded-2xl border px-3 py-3.5"
+      data-state={activeCount > 0 ? "active" : "connected"}
     >
       <span aria-hidden="true" className="topology-hub-orbit topology-hub-orbit-outer" />
       <span aria-hidden="true" className="topology-hub-orbit topology-hub-orbit-inner" />
-      {routerHandles}
 
       <Image
         src="/icons/logo.svg"
@@ -84,18 +92,14 @@ function RouterNode({ data }) {
       <span className="text-xs font-bold text-text-main sm:text-sm">
         Kitsune Router
       </span>
-      {data.activeCount > 0 && (
+      {activeCount > 0 && (
         <span title="Active providers" className="topology-hub-count ml-2 rounded-full px-1.5 py-0.5 text-xs font-bold text-primary">
-          {data.activeCount}
+          {activeCount}
         </span>
       )}
     </div>
-  );
+  </>;
 }
-
-RouterNode.propTypes = {
-  data: PropTypes.object.isRequired,
-};
 
 // One CSS-driven flow layer per edge; React never updates on animation frames.
 function TopologyEdge({
@@ -108,18 +112,14 @@ function TopologyEdge({
   targetPosition,
   data,
 }) {
-  const [edgePath] = getBezierPath({
-    sourceX,
-    sourceY,
-    sourcePosition,
-    targetX,
-    targetY,
-    targetPosition,
-  });
+  const state = useProviderState(data.provider);
+  const [edgePath] = useMemo(() => getBezierPath({
+    sourceX, sourceY, sourcePosition, targetX, targetY, targetPosition,
+  }), [sourceX, sourceY, sourcePosition, targetX, targetY, targetPosition]);
   return (
     <g
       className="topology-connection"
-      data-state={data.state}
+      data-state={state}
       style={{ "--topology-phase": `${data.phase}s` }}
     >
       <BaseEdge id={id} path={edgePath} className="topology-connection-base" />
@@ -151,19 +151,30 @@ export default function ProviderTopology(props) {
       </div>
     );
   }
-  return <RoutingMap {...props} />;
+  return (
+    <Activity.Provider value={props.activity}>
+      <RoutingMap providers={props.providers} />
+    </Activity.Provider>
+  );
 }
 
-function RoutingMap({ providers, activeRequests = [], lastProvider = "", errorProvider = "" }) {
-  const [compact, setCompact] = useState(false);
-  const layout = useMemo(() => buildLayout(providers, compact), [providers, compact]);
-  const { nodes, edges } = useMemo(
-    () => withActivity(layout, activeRequests, lastProvider, errorProvider),
-    [layout, activeRequests, lastProvider, errorProvider]
+function TopologyLegend() {
+  const { activeCount } = useContext(Activity);
+  return (
+    <div className="topology-legend pointer-events-none absolute right-3 top-3 z-10 flex items-center gap-3 rounded-full border border-border-subtle px-3 py-1.5 text-[10px] font-medium text-text-muted">
+      <span className="flex items-center gap-1.5"><span className="topology-legend-connected size-1.5 rounded-full" aria-hidden="true" />Connected</span>
+      {activeCount > 0 && <span className="flex items-center gap-1.5"><span className="size-1.5 rounded-full bg-primary" aria-hidden="true" />Active</span>}
+    </div>
   );
+}
+
+const RoutingMap = memo(function RoutingMap({ providers }) {
+  const [compact, setCompact] = useState(false);
+  const { nodes, edges } = useMemo(() => buildLayout(providers, compact), [providers, compact]);
   const [reduceMotion, setReduceMotion] = useState(false);
   const [flow, setFlow] = useState(null);
   const containerRef = useRef(null);
+  const fitted = useRef(null);
   const [inView, setInView] = useState(false);
   const [pageVisible, setPageVisible] = useState(true);
   const motionRunning = !reduceMotion && inView && pageVisible;
@@ -206,7 +217,14 @@ function RoutingMap({ providers, activeRequests = [], lastProvider = "", errorPr
         setCompact(narrow);
         return;
       }
-      frame = requestAnimationFrame(() => flow.fitView(fitOpts));
+      // A hidden panel reports 0 × 0, then its previous size. Don't undo a
+      // reader's zoom or pan unless the actual geometry changed while hidden.
+      const last = fitted.current;
+      if (last?.width === width && last.height === height && last.count === providers.length) return;
+      frame = requestAnimationFrame(() => {
+        fitted.current = { width, height, count: providers.length };
+        void flow.fitView(fitOpts);
+      });
     });
     observer.observe(containerRef.current);
     return () => {
@@ -225,10 +243,7 @@ function RoutingMap({ providers, activeRequests = [], lastProvider = "", errorPr
       aria-label="Routing map"
       role="region"
     >
-      <div className="topology-legend pointer-events-none absolute right-3 top-3 z-10 flex items-center gap-3 rounded-full border border-border-subtle px-3 py-1.5 text-[10px] font-medium text-text-muted">
-        <span className="flex items-center gap-1.5"><span className="topology-legend-connected size-1.5 rounded-full" aria-hidden="true" />Connected</span>
-        {nodes[0].data.activeCount > 0 && <span className="flex items-center gap-1.5"><span className="size-1.5 rounded-full bg-primary" aria-hidden="true" />Active</span>}
-      </div>
+      <TopologyLegend />
       <ReactFlow
         nodes={nodes}
         edges={edges}
@@ -256,7 +271,8 @@ function RoutingMap({ providers, activeRequests = [], lastProvider = "", errorPr
       </ReactFlow>
     </div>
   );
-}
+}, (a, b) => a.providers === b.providers || (a.providers.length === b.providers.length &&
+  a.providers.every((provider, i) => provider === b.providers[i])));
 
 ProviderTopology.propTypes = {
   providers: PropTypes.arrayOf(PropTypes.shape({
@@ -266,11 +282,8 @@ ProviderTopology.propTypes = {
     name: PropTypes.string,
     apiType: PropTypes.string,
   })),
-  activeRequests: PropTypes.arrayOf(PropTypes.shape({
-    provider: PropTypes.string,
-    model: PropTypes.string,
-    account: PropTypes.string,
-  })),
-  lastProvider: PropTypes.string,
-  errorProvider: PropTypes.string,
+  activity: PropTypes.shape({
+    states: PropTypes.instanceOf(Map).isRequired,
+    activeCount: PropTypes.number.isRequired,
+  }).isRequired,
 };

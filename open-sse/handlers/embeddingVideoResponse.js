@@ -9,19 +9,38 @@ import { permitsRefresh, validToken } from "../services/tokenRefresh/grant.js";
 import { reportedUsageCost } from "../translator/concerns/usage.js";
 import { hasResponseWork } from "../utils/incurredUsage.js";
 import {
-  completeErrorFraming, createErrorResult, extractResetsAtMs, googleErrorRouting, MAX_UPSTREAM_ACCOUNTING_BYTES,
+  completeErrorFraming, createErrorResult, extractResetsAtMs, googleErrorRouting, hasChallengeHeader, isEdgeChallenge, isHtmlResponse, MAX_UPSTREAM_ACCOUNTING_BYTES,
   MAX_UPSTREAM_ERROR_BYTES, parseErrorJson, parseUpstreamErrorBody,
 } from "../utils/error.js";
 
 const record = value => !!value && typeof value === "object" && !Array.isArray(value);
 const count = value => Number.isSafeInteger(value) && value >= 0;
 
+// A proxy or renewal implementation can settle after its caller has stopped
+// waiting. Observe the late promise and discard unowned response bodies.
+export function awaitProvider(pending, signal, onLate) {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+    Promise.resolve(pending).then(value => {
+      signal.removeEventListener("abort", abort);
+      if (signal.aborted) onLate?.(value);
+      else resolve(value);
+    }, error => {
+      signal.removeEventListener("abort", abort);
+      reject(error);
+    });
+  });
+}
+
 // reader.cancel() also resolves pending reads with done:true. Only a naturally
 // closed, correctly framed document can supply an account verdict or usage.
 export async function readProviderDocument(response, signal, successLimit) {
   const reader = response.body?.getReader();
   if (!reader) return null;
-  const maxBytes = response.ok ? successLimit : MAX_UPSTREAM_ACCOUNTING_BYTES;
+  const success = response.ok && !hasChallengeHeader(response) && !isHtmlResponse(response);
+  const maxBytes = success ? successLimit : MAX_UPSTREAM_ACCOUNTING_BYTES;
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   const chunks = [];
   const blocks = [];
@@ -37,7 +56,7 @@ export async function readProviderDocument(response, signal, successLimit) {
     // Upstream cleanup may never acknowledge cancellation. Do not wait on it.
     void reader.cancel(signal.reason).catch(() => {});
   };
-  const timer = response.ok ? null : setTimeout(cancel, MEDIA_ERROR_BODY_TIMEOUT_MS);
+  const timer = success ? null : setTimeout(cancel, MEDIA_ERROR_BODY_TIMEOUT_MS);
   timer?.unref?.();
   signal.addEventListener("abort", cancel, { once: true });
   try {
@@ -72,7 +91,7 @@ export async function readProviderDocument(response, signal, successLimit) {
   }
 }
 
-const detailCounters = ["cached_tokens", "reasoning_tokens", "image_tokens", "text_tokens", "audio_tokens",
+const detailCounters = ["cached_tokens", "reasoning_tokens", "image_tokens", "text_tokens", "audio_tokens", "video_tokens", "file_tokens",
   "cache_creation_tokens", "cache_creation_5m_tokens", "cache_creation_1h_tokens"];
 const counters = ["prompt_tokens", "input_tokens", "completion_tokens", "output_tokens", "total_tokens",
   "cached_tokens", "reasoning_tokens", "cache_write_tokens", "cache_write_30m_tokens", "cache_write_12h_tokens",
@@ -82,6 +101,7 @@ const counters = ["prompt_tokens", "input_tokens", "completion_tokens", "output_
 // never the surrounding error, arbitrary usage extensions, or caller input.
 export function providerMeasurements(body, provider) {
   if (!body) return null;
+  let amount, measured;
   for (const source of [body, body.response, body.error, body.response?.error, body.result, body.data]) {
     if (!record(source)) continue;
     let raw = source.usage;
@@ -98,17 +118,17 @@ export function providerMeasurements(body, provider) {
     if (!raw && provider === "ollama-local" && source.prompt_eval_count != null) {
       raw = { prompt_tokens: source.prompt_eval_count, cached_tokens: source.prompt_eval_cached_count };
     }
-    if (!record(raw) || raw.estimated === true) continue;
-    const usage = {};
-    let cost = reportedUsageCost(raw);
-    // xAI Videos reports ten billion USD ticks per dollar. This is the
-    // provider's amount, not a token tariff or a charge inferred from duration.
+    if (!record(raw)) continue;
+    // A directly reported charge is independent of estimated or unavailable
+    // token counts, and can be outside the envelope carrying those counts.
     // https://docs.x.ai/developers/rest-api-reference/inference/videos
-    if (provider === "xai" && count(raw.cost_in_usd_ticks)) {
-      usage.cost_in_usd_ticks = raw.cost_in_usd_ticks;
-      cost = raw.cost_in_usd_ticks / 10_000_000_000;
+    if (provider === "xai" && count(raw.cost_in_usd_ticks) && amount?.cost_in_usd_ticks === undefined) {
+      amount = { cost_in_usd_ticks: raw.cost_in_usd_ticks, cost: raw.cost_in_usd_ticks / 10_000_000_000 };
+    } else if (!amount && reportedUsageCost(raw) !== undefined) {
+      amount = { cost: raw.cost };
     }
-    if (cost !== undefined) usage.cost = cost;
+    if (measured || raw.estimated === true) continue;
+    const usage = {};
     for (const key of counters) {
       if (count(raw[key])) usage[key] = raw[key];
       else if (raw[key] != null) usage.usage_invalid = true;
@@ -126,9 +146,11 @@ export function providerMeasurements(body, provider) {
     if (raw.token_counts_partial === true) usage.token_counts_partial = true;
     const tier = source.service_tier ?? body.service_tier ?? raw.actualServiceTier;
     if (SERVICE_TIER_WIRE_VALUES.includes(tier)) usage.actualServiceTier = tier;
-    return usage;
+    measured = usage;
   }
-  return null;
+  if (!measured) return amount ?? null;
+  if (amount) Object.assign(measured, amount);
+  return measured;
 }
 
 export function terminalFailure(status, message, usage = null, diagnostics = {}) {
@@ -142,7 +164,7 @@ function acceptedWork(value, video) {
     value.job_id != null || value.task_id != null || value.polling_url != null || value.status_url != null ||
     (video && (value.request_id != null || value.video != null)) || value.embedding != null || value.embeddings != null ||
     (Array.isArray(value.data) && value.data.length > 0) ||
-    (typeof value.status === "string" && /^(pending|processing|in_progress|queued|running|done|completed|succeeded|failed)$/i.test(value.status));
+    (typeof value.status === "string" && /^(pending|processing|in_progress|queued|running|done|completed|succeeded|failed|expired|cancelled|canceled|incomplete)$/i.test(value.status));
 }
 
 function expiredAccessToken(error) {
@@ -160,15 +182,23 @@ function expiredAccessToken(error) {
 export function providerRejection(response, document, provider, usage, credentials, video = false) {
   const status = response.status;
   const body = document?.body;
+  // An intermediary cannot supply an accepted job, grant renewal or account
+  // restriction. The caller already projected measurements from the document.
+  const intercepted = () => terminalFailure(response.ok ? HTTP_STATUS.BAD_GATEWAY : status,
+    "The upstream service did not return a valid API response.", usage, { requestScoped: true });
+  if (hasChallengeHeader(response) || isHtmlResponse(response)) return intercepted();
   if (!body) {
     const code = response.ok || status < 400 ? HTTP_STATUS.BAD_GATEWAY : status;
     return terminalFailure(code, response.ok ? "Invalid upstream JSON response" : DEFAULT_ERROR_MESSAGES[code] || "Upstream request failed");
   }
   const error = body.error ?? body.response?.error;
-  if (response.ok && error == null && body.type !== "error" && body.success !== false &&
-      body.status !== "failed" && body.response?.status !== "failed" && body.type !== "response.failed") return null;
+  const failed = value => typeof value === "string" && (/^(failed|error|expired|cancelled|canceled|incomplete)$/i.test(value.trim()) ||
+    (!video && /^(pending|processing|queued|running|in_progress)$/i.test(value.trim())));
+  if (response.ok && error == null && body.type !== "error" && body.success !== false && body.response?.success !== false &&
+      !failed(body.status) && !failed(body.response?.status) && body.type !== "response.failed" && body.type !== "response.incomplete") return null;
   const denied = classifyProviderAccess(provider, response.ok ? 200 : status, body);
   if (denied) return terminalFailure(denied.status, denied.message, usage, denied);
+  if (isEdgeChallenge(response, body, document.text)) return intercepted();
 
   const diagnostics = document.size <= MAX_UPSTREAM_ERROR_BYTES ? parseUpstreamErrorBody(response, document.text) : {};
   const validation = isRequestValidationError(response.ok ? 400 : status, diagnostics.message, diagnostics);
@@ -180,7 +210,7 @@ export function providerRejection(response, document, provider, usage, credentia
     ? googleErrorRouting(provider, status, error, response.headers) : null;
   const veto = response.ok || !evidence || validation || usage != null || google?.noReplay || google?.requestScoped ||
     retryVetoed(response) || hasExplicitVeto(body) || hasResponseWork(body) ||
-    [body, body.error, body.response, body.response?.error, body.result, body.data].some(item => acceptedWork(item, video));
+    [body, body.error, body.response, body.response?.error, body.result, body.data].some(item => acceptedWork(item, video) || hasExplicitVeto(item));
   // A conflicting policy/error code must not become an account quota merely
   // because an intermediary rewrote the outer HTTP status to 429.
   if (!veto && [400, 403, 429].includes(status)) {
@@ -209,7 +239,11 @@ export function providerRejection(response, document, provider, usage, credentia
 
 // A grant can rotate even if the client leaves during its commit. Finish the
 // conditional write, then check the same whole-attempt signal before resending.
-export async function renewForRetry({ provider, credentials, signal, beforeRefresh, onCredentialsRefreshed }, refresh) {
+export function renewForRetry(options, refresh) {
+  return awaitProvider(renewGrant(options, refresh), options.signal);
+}
+
+async function renewGrant({ provider, credentials, signal, beforeRefresh, onCredentialsRefreshed }, refresh) {
   if (!permitsRefresh(credentials)) return null;
   try {
     if (beforeRefresh) await beforeRefresh();

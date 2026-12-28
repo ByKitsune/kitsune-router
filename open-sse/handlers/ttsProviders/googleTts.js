@@ -1,23 +1,18 @@
 // Google Translate TTS (no auth) — scrape token + batchexecute RPC
 import { discardTtsBody, getTtsTransport, readTtsText, UA } from "./_base.js";
 import { audioRejection } from "../audioTransport.js";
+import { MediaBodyError } from "../../utils/mediaBody.js";
 
-const REFRESH_MS = 11 * 60 * 1000;
-const cache = { token: null, tokenTime: 0 };
 let _idx = 0;
 
 async function getToken(fetch, signal) {
-  const now = Date.now();
-  if (cache.token && now - cache.tokenTime < REFRESH_MS) return cache.token;
   const res = await fetch("https://translate.google.com/", { signal, headers: { "User-Agent": UA } });
   if (!res.ok) { discardTtsBody(res); throw new Error(`Google translate fetch failed: ${res.status}`); }
   const html = await readTtsText(res, signal);
   const fSid = html.match(/"FdrFJe":"(.*?)"/)?.[1];
   const bl = html.match(/"cfb2h":"(.*?)"/)?.[1];
   if (!fSid || !bl) throw new Error("Failed to parse Google token");
-  cache.token = { "f.sid": fSid, bl };
-  cache.tokenTime = now;
-  return cache.token;
+  return { "f.sid": fSid, bl };
 }
 
 export default {
@@ -26,7 +21,6 @@ export default {
     const { fetch, signal } = getTtsTransport(credentials, options);
     const lang = model || "en";
     const token = await getToken(fetch, signal);
-    const cleanText = text.replace(/[@^*()\\/\-_+=><"'\u201c\u201d\u3010\u3011]/g, " ").replaceAll(", ", ". ");
     const rpcId = "jQ1olc";
     const reqId = (++_idx * 100000) + Math.floor(1000 + Math.random() * 9000);
     const query = new URLSearchParams({
@@ -38,7 +32,7 @@ export default {
       _reqid: reqId,
       rt: "c",
     });
-    const payload = [cleanText, lang, null, "undefined", [0]];
+    const payload = [text, lang, null, "undefined", [0]];
     const body = new URLSearchParams();
     body.append("f.req", JSON.stringify([[[rpcId, JSON.stringify(payload), null, "generic"]]]));
     const res = await fetch(`https://translate.google.com/_/TranslateWebserverUi/data/batchexecute?${query}`, {
@@ -49,9 +43,18 @@ export default {
     });
     if (!res.ok) return audioRejection(res, "Google Speech", options);
     const data = await readTtsText(res, signal);
-    const split = JSON.parse(data.split("\n")[3]);
-    const base64 = JSON.parse(split[0][2])[0];
-    if (!base64 || base64.length < 100) throw new Error("Google TTS returned empty audio");
-    return { base64, format: "mp3" };
+    // Batch responses have a variable prelude and may include other RPCs.
+    // Only the requested entry can supply speech; never retry a null result.
+    for (const [line] of data.matchAll(/^[\t ]*\[[^\n]*/gm)) {
+      const records = JSON.parse(line);
+      const entry = records.find(record => Array.isArray(record) && record[1] === rpcId);
+      if (!entry) continue;
+      const clip = typeof entry[2] === "string" ? JSON.parse(entry[2]) : null;
+      if (Array.isArray(clip) && typeof clip[0] === "string" && clip[0].length >= 100) {
+        return { base64: clip[0], format: "mp3" };
+      }
+      break;
+    }
+    throw new MediaBodyError("invalid_media_body", "Google Translate returned no speech audio");
   },
 };

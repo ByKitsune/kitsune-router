@@ -8,11 +8,12 @@ import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { hardenEmitter } from "../../schedulerLifecycle.mjs";
 import { addNullableCost, mergeCostCoverage } from "../../../shared/utils/cost.js";
 import { canonicalizeUsage } from "../../../../open-sse/utils/usageTracking.js";
-import { PRICING_RATE_FIELDS } from "../../../../open-sse/config/pricingConfig.js";
+import { isMediaPricingUnavailable, PRICING_RATE_FIELDS } from "../../../../open-sse/config/pricingConfig.js";
 import { canonicalUsageTimestamp, isValidCivilUsageTimestamp, CANONICAL_USAGE_TIMESTAMP_SQL } from "../helpers/usageTimestamp.js";
 import { USAGE_CALENDAR_DAYS, USAGE_PERIODS, usagePeriodStart } from "../helpers/usagePeriod.js";
 import { dailyPricingBatch, hasReportedAmount, isUsd, measuredPricingTokens, revalueCandidate } from "../helpers/usageRepricing.js";
 import { maskApiKey, resolveUsageKey, usageKeyBucket } from "../helpers/usageKey.js";
+import { usageCount, usageCountSql, usageTokenMetadata } from "../helpers/usageCounters.js";
 
 // Account labels are editable and need not be unique. Keep the immutable
 // connection and exact routed model/provider in both durable and live buckets.
@@ -68,10 +69,12 @@ const requestFailureCounts = global._requestFailureCounts;
 export const statsEmitter = global._statsEmitter;
 
 function committedUsageCount(db) {
-  // A cost-only change leaves request counts unchanged. Watch its revision
-  // too, including when another process shares the database.
+  // An endpoint correction, new estimate or key removal can change a report
+  // without incrementing the lifetime count, even from a sibling worker.
   return db.get(`SELECT COALESCE((SELECT value FROM _meta WHERE key = 'totalRequestsLifetime'), '0')
-    || ':' || COALESCE((SELECT value FROM _meta WHERE key = 'usagePricingRevision'), '0') AS revision`)?.revision ?? "0:0";
+    || ':' || COALESCE((SELECT value FROM _meta WHERE key = 'usagePricingRevision'), '0')
+    || ':' || COALESCE((SELECT value FROM _meta WHERE key = 'usageEndpointRevision'), '0')
+    || ':' || COALESCE((SELECT value FROM _meta WHERE key = 'cacheRevision:apiKeys'), '0') AS revision`).revision;
 }
 
 function scheduleStatsEvent(event, delayMs = 150, db) {
@@ -136,9 +139,15 @@ function addCostComponents(target, values) {
   }
 }
 
+function recordedCost(value) {
+  return Number.isFinite(value) && value >= 0 ? value : null;
+}
+
 function readCostComponents(meta) {
   const data = parseJson(meta, {}) || {};
-  return { inputCost: data.inputCost, cachedCost: data.cachedCost, outputCost: data.outputCost };
+  const amounts = {};
+  for (const field of COMPONENT_COST_FIELDS) amounts[field] = data[field] === undefined ? undefined : recordedCost(data[field]);
+  return amounts;
 }
 
 function measuredCoverage(cost) {
@@ -180,8 +189,24 @@ function mergeTokenCoverage(target, source, direction = 1) {
 }
 
 function totalTokensOf(bucket) {
-  if (bucket.tokenCoverage?.total || bucket.totalTokens === null) return null;
-  return bucket.totalTokens ?? (bucket.promptTokens ?? 0) + (bucket.completionTokens ?? 0) + (bucket.tokenCoverage?.remainder ?? 0);
+  if (bucket.tokenCoverage?.total) return null;
+  if (bucket.totalTokens !== undefined) return bucket.totalTokens;
+  if (bucket.promptTokens === null || bucket.completionTokens === null) return null;
+  return (bucket.promptTokens ?? 0) + (bucket.completionTokens ?? 0) + (bucket.tokenCoverage?.remainder ?? 0);
+}
+
+function addProjectedMeasures(target, values) {
+  addDailyCostCoverage(target, values);
+  mergeTokenCoverage(target, values);
+  target.requests = (target.requests ?? 0) + 1;
+  target.promptTokens = addNullableCost(target.promptTokens, values.promptTokens);
+  target.completionTokens = addNullableCost(target.completionTokens, values.completionTokens);
+  target.cachedTokens = addNullableCost(target.cachedTokens, values.cachedTokens);
+  // Some retained summaries store an independent total, even when a split is
+  // unknown. Keep that total additive without reconstructing pruned requests.
+  if (Number.isFinite(target.totalTokens)) target.totalTokens += totalTokensOf(values) ?? 0;
+  target.cost = addNullableCost(target.cost, values.cost);
+  addCostComponents(target, values);
 }
 
 function addToCounter(target, key, values) {
@@ -192,19 +217,14 @@ function addToCounter(target, key, values) {
       value: { requests: 0, promptTokens: 0, completionTokens: 0, cachedTokens: 0, cost: 0, inputCost: 0, cachedCost: 0, outputCost: 0 },
     });
   }
-  addDailyCostCoverage(target[key], values);
-  mergeTokenCoverage(target[key], values);
-  target[key].requests += values.requests || 1;
-  target[key].promptTokens += values.promptTokens || 0;
-  target[key].completionTokens += values.completionTokens || 0;
-  target[key].cachedTokens += values.cachedTokens || 0;
-  target[key].cost = addNullableCost(target[key].cost, values.cost);
-  addCostComponents(target[key], values);
+  addProjectedMeasures(target[key], values);
   if (values.meta) Object.assign(target[key], values.meta);
 }
 
 function legacyCachedTokens(tokens) {
-  return tokens?.cached_tokens ?? tokens?.cache_read_input_tokens ?? tokens?.prompt_cache_hit_tokens;
+  if (tokens?.cached_tokens !== undefined) return tokens.cached_tokens;
+  if (tokens?.cache_read_input_tokens !== undefined) return tokens.cache_read_input_tokens;
+  return tokens?.prompt_cache_hit_tokens;
 }
 
 function nestedCachedTokens(tokens) {
@@ -212,13 +232,9 @@ function nestedCachedTokens(tokens) {
   return promptCached === undefined ? tokens?.input_tokens_details?.cached_tokens : promptCached;
 }
 
-function validTokenCount(raw) {
-  const count = typeof raw === "string" && raw.trim() ? Number(raw) : raw;
-  return Number.isSafeInteger(count) && count >= 0 ? count : null;
-}
-
-function reportedCachedTokens(tokens) {
-  return validTokenCount(legacyCachedTokens(tokens) ?? nestedCachedTokens(tokens)) ?? 0;
+function reportedCachedTokens(tokens, fallback = 0) {
+  const raw = legacyCachedTokens(tokens);
+  return usageCount(raw === undefined ? nestedCachedTokens(tokens) : raw) ?? fallback;
 }
 
 function dailyUsageKeys(entry) {
@@ -235,12 +251,12 @@ function dailyUsageKeys(entry) {
 
 function projectedMeasures(entry, cachedTokens) {
   const tokens = entry.tokens || {};
-  const promptTokens = validTokenCount(tokens.prompt_tokens ?? tokens.input_tokens) ?? 0;
-  const completionTokens = validTokenCount(tokens.completion_tokens ?? tokens.output_tokens) ?? 0;
+  const counts = recordedTokens(tokens, entry);
+  const promptTokens = counts.promptTokens ?? 0;
+  const completionTokens = counts.completionTokens ?? 0;
   const { cost, inputCost, cachedCost, outputCost } = entry;
   const vals = { promptTokens, completionTokens, cachedTokens, cost, inputCost, cachedCost, outputCost, costCoverage: requestCostCoverage(entry) };
-  if (tokens.token_counts_partial === true || tokens.token_counts_missing === true) {
-    const counts = recordedTokens(tokens, entry);
+  if (counts.promptTokens === null || counts.completionTokens === null || counts.cachedTokens === null || counts.totalTokens !== promptTokens + completionTokens) {
     vals.tokenCoverage = {
       prompt: Number(counts.promptTokens === null), completion: Number(counts.completionTokens === null),
       cached: Number(counts.cachedTokens === null), total: Number(counts.totalTokens === null),
@@ -252,15 +268,8 @@ function projectedMeasures(entry, cachedTokens) {
 
 function aggregateEntryToDay(day, entry, cachedTokens = reportedCachedTokens(entry.tokens)) {
   const vals = projectedMeasures(entry, cachedTokens);
-  const { promptTokens, completionTokens, cost } = vals;
-  addDailyCostCoverage(day, vals);
-  mergeTokenCoverage(day, vals);
-  day.requests = (day.requests || 0) + 1;
-  day.promptTokens = (day.promptTokens || 0) + promptTokens;
-  day.completionTokens = (day.completionTokens || 0) + completionTokens;
-  day.cachedTokens = (day.cachedTokens || 0) + cachedTokens;
-  day.cost = addNullableCost(day.cost, cost);
-  addCostComponents(day, vals);
+  day.requests ??= dailyRequests(day);
+  addProjectedMeasures(day, vals);
 
   day.byProvider ||= {};
   day.byModel ||= {};
@@ -312,38 +321,44 @@ function getConnectionMapCached(db) {
 // other cases retain the existing inclusive-input convention and aliases.
 function recordedTokens(tokens, row) {
   const incomplete = tokens.token_counts_partial === true || tokens.token_counts_missing === true;
-  const promptTokens = validTokenCount(tokens.prompt_tokens ?? tokens.input_tokens ?? (incomplete ? null : row.promptTokens ?? 0));
-  const completionTokens = validTokenCount(tokens.completion_tokens ?? tokens.output_tokens ?? (incomplete ? null : row.completionTokens ?? 0));
-  const cachedTokens = validTokenCount(legacyCachedTokens(tokens) ?? nestedCachedTokens(tokens)) ?? (incomplete ? null : 0);
-  const totalTokens = incomplete ? validTokenCount(tokens.total_tokens)
+  const promptTokens = usageCount(tokens.prompt_tokens !== undefined ? tokens.prompt_tokens
+    : tokens.input_tokens !== undefined ? tokens.input_tokens : incomplete ? null : row.promptTokens ?? 0);
+  const completionTokens = usageCount(tokens.completion_tokens !== undefined ? tokens.completion_tokens
+    : tokens.output_tokens !== undefined ? tokens.output_tokens : incomplete ? null : row.completionTokens ?? 0);
+  const cachedTokens = reportedCachedTokens(tokens, incomplete ? null : 0);
+  const totalTokens = incomplete ? usageCount(tokens.total_tokens)
     : promptTokens === null || completionTokens === null ? null : promptTokens + completionTokens;
   return { promptTokens, completionTokens, cachedTokens, totalTokens };
 }
 
-function readRecentUsage(db, keyId = null, nowIso = new Date().toISOString()) {
+function readRecentUsage(db, keyId = null, nowIso = new Date().toISOString(), since = null) {
   // The outbox commits each attempt once. The row identity distinguishes equal
   // requests, including rows committed by another process or recovered at startup.
   // For a selected key, rank IDs in the covering key/time index before
   // loading the 20 payloads. Replay can commit older timestamps last.
   // The global tail should walk rowids backwards and stop, not scan and sort
   // the entire timestamp index after applying the upper bound.
-  const eligible = `timestamp <= ? AND ${CANONICAL_USAGE_TIMESTAMP_SQL}`;
-  const tail = keyId === null ? `NOT INDEXED WHERE ${eligible} ORDER BY id DESC LIMIT ?` : `WHERE id IN (
-      SELECT id FROM usageHistory WHERE apiKeyId = ? AND ${eligible} ORDER BY id DESC LIMIT ?
+  const eligible = `${since ? "timestamp >= ? AND " : ""}timestamp <= ? AND ${CANONICAL_USAGE_TIMESTAMP_SQL}`;
+  const tail = keyId === null && !since ? `NOT INDEXED WHERE ${eligible} ORDER BY id DESC LIMIT ?` : `WHERE id IN (
+      SELECT id FROM usageHistory WHERE ${keyId === null ? "" : "apiKeyId = ? AND "}${eligible} ORDER BY id DESC LIMIT ?
     ) ORDER BY id DESC`;
+  const params = keyId === null ? [] : [keyId];
+  if (since) params.push(since);
+  params.push(nowIso, RECENT_USAGE_LIMIT);
   const rows = db.all(`SELECT id, timestamp, provider, model, endpoint, status, promptTokens, completionTokens,
-      cost, tokens, meta, ttftMs, totalMs, apiKeyId AS keyId,
+      cost, tokens, meta, ttftMs, totalMs, apiKeyId AS keyId, apiKeyDigest IS NOT NULL AS unregistered,
       (SELECT name FROM apiKeys WHERE apiKeys.id = usageHistory.apiKeyId) AS keyName
-    FROM usageHistory ${tail}`,
-    keyId === null ? [nowIso, RECENT_USAGE_LIMIT] : [keyId, nowIso, RECENT_USAGE_LIMIT]);
+    FROM usageHistory ${tail}`, params);
   return rows.map(row => {
     const tokens = parseJson(row.tokens, {}) || {};
     return {
       id: Number(row.id), timestamp: row.timestamp, model: row.model, provider: row.provider || "",
       endpoint: row.endpoint, status: row.status || "ok",
       ...recordedTokens(tokens, row),
-      ttftMs: row.ttftMs, totalMs: row.totalMs,
-      cost: row.cost, ...readCostComponents(row.meta),
+      tokenDetails: usageTokenMetadata(tokens),
+      keyType: row.keyId ? "configured" : row.unregistered ? "unregistered" : "local",
+      ttftMs: usageCount(row.ttftMs), totalMs: usageCount(row.totalMs),
+      cost: recordedCost(row.cost), ...readCostComponents(row.meta),
       ...(row.keyId ? { keyId: row.keyId, keyName: row.keyName } : {}),
       ...(Number.isFinite(tokens.cost) && tokens.cost >= 0 ? { reportedCost: tokens.cost } : {}),
       ...(tokens.estimated === true ? { estimated: true } : {}),
@@ -352,44 +367,50 @@ function readRecentUsage(db, keyId = null, nowIso = new Date().toISOString()) {
 }
 
 async function calculateCost(provider, model, tokens, timestamp) {
-  if (tokens?.token_counts_missing === true || tokens?.token_counts_partial === true || tokens?.audio_pricing_unavailable === true) {
+  if (tokens?.token_counts_missing === true || tokens?.token_counts_partial === true || isMediaPricingUnavailable(tokens)) {
     return {
       cost: null, pricing: null,
       breakdown: { inputCost: null, cachedCost: null, cacheCreationCost: null, outputCost: null, reasoningCost: null, totalCost: null },
     };
   }
+  const inputKey = tokens.prompt_tokens === undefined ? "input_tokens" : "prompt_tokens";
+  const outputKey = tokens.completion_tokens === undefined ? "output_tokens" : "completion_tokens";
+  const input = tokens[inputKey] === undefined ? undefined : usageCount(tokens[inputKey]);
+  const output = tokens[outputKey] === undefined ? undefined : usageCount(tokens[outputKey]);
   const legacyCached = legacyCachedTokens(tokens);
-  const nestedCached = legacyCached == null ? nestedCachedTokens(tokens) : undefined;
-  const cachedCount = nestedCached === undefined ? undefined : validTokenCount(nestedCached);
+  const nestedCached = legacyCached === undefined ? nestedCachedTokens(tokens) : undefined;
+  const cachedCount = legacyCached === null ? null : nestedCached === undefined ? undefined : usageCount(nestedCached);
   try {
     const [{ getPricingForModel }, { calculateCostBreakdown }] = await Promise.all([
       import("./pricingRepo.js"), import("open-sse/providers/pricing.js"),
     ]);
     const pricing = provider && model ? await getPricingForModel(provider, model, { timestamp, recordProvenance: true }) : null;
 
-    // Keep pricing math centralized, including unknown and unused tariffs.
-    // The pricing calculator reads flat cache counters. A supplied malformed
-    // nested value must reach its invalid-counter path, not its missing default.
-    const pricingTokens = cachedCount === undefined ? tokens : { ...tokens, cached_tokens: cachedCount ?? Number.NaN };
+    // A malformed leg is explicitly unknown, not absent. Let the calculator
+    // price independent components without changing the stored receipt.
+    let pricingTokens = tokens;
+    if (input !== tokens[inputKey] || output !== tokens[outputKey] || cachedCount !== undefined) {
+      pricingTokens = { ...tokens, [inputKey]: input, [outputKey]: output };
+      if (cachedCount !== undefined) pricingTokens.cached_tokens = cachedCount;
+    }
     const breakdown = calculateCostBreakdown(pricingTokens, pricing);
     return { cost: breakdown.totalCost, breakdown, pricing: structuredClone(pricing) };
   } catch (e) {
     console.error("Error calculating cost:", e);
     // A failed calculation cannot establish a used component's price. Zero
     // usage is still free, and unused components do not acquire unknown costs.
-    const input = tokens?.prompt_tokens ?? tokens?.input_tokens ?? 0;
     const cached = cachedCount === undefined ? legacyCached ?? 0 : cachedCount;
     const creation = tokens?.cache_creation_input_tokens ?? tokens?.cache_creation_tokens
       ?? (tokens?.cache_creation_5m_tokens ?? 0) + (tokens?.cache_creation_1h_tokens ?? 0);
-    const output = tokens?.completion_tokens ?? tokens?.output_tokens ?? 0;
     const reasoning = tokens?.reasoning_tokens ?? 0;
     const breakdown = {
-      inputCost: cached === null || input > cached + creation ? null : 0,
+      inputCost: input === null || cached === null || input > cached + creation ? null : 0,
       cachedCost: cached === null || cached > 0 ? null : 0,
       cacheCreationCost: creation > 0 ? null : 0,
-      outputCost: output > reasoning ? null : 0,
+      outputCost: output === null || output > reasoning ? null : 0,
       reasoningCost: reasoning > 0 ? null : 0,
-      totalCost: tokens?.usage_invalid === true || tokens?.cache_write_invalid === true || cached === null || input > 0 || output > 0 || cached > 0 || creation > 0 || reasoning > 0 || tokens?.total_tokens > 0 ? null : 0,
+      totalCost: tokens?.usage_invalid === true || tokens?.cache_write_invalid === true || input === null || output === null ||
+        cached === null || input > 0 || output > 0 || cached > 0 || creation > 0 || reasoning > 0 || tokens?.total_tokens > 0 ? null : 0,
     };
     return { cost: breakdown.totalCost, breakdown };
   }
@@ -489,22 +510,39 @@ export function trackPendingRequest(model, provider, connectionId, started, erro
   scheduleStatsEvent("pending");
 }
 
-export async function getActiveRequests() {
+function hasUsageKey(db, keyId) {
+  return Boolean(db.get("SELECT 1 FROM apiKeys WHERE id = ?", [keyId]));
+}
+
+export async function hasConfiguredUsageKey(keyId) {
+  return hasUsageKey(await getAdapter(), keyId);
+}
+
+export async function getActiveRequests(keyId = null) {
   const db = await getAdapter();
-  // One read per notification wave, not one recent-history query per tab.
-  // Drop the flight before reading so a later update always sees a fresh tail.
-  let read = pendingActivityReads.get(db);
+  // One read per scope and notification wave, not one recent-history query
+  // per tab. A later commit must always see a fresh tail.
+  let pending = pendingActivityReads.get(db);
+  if (!pending) {
+    pending = new Map();
+    pendingActivityReads.set(db, pending);
+  }
+  let read = pending.get(keyId);
   if (!read) {
     read = Promise.resolve().then(() => {
-      pendingActivityReads.delete(db);
-      return db.readTransaction(() => readActivity(db));
+      pending.delete(keyId);
+      return db.readTransaction(() => readActivity(db, keyId));
     });
-    pendingActivityReads.set(db, read);
+    pending.set(keyId, read);
   }
   return read;
 }
 
-function readActivity(db) {
+function readActivity(db, keyId) {
+  if (keyId !== null) {
+    if (!hasUsageKey(db, keyId)) return null;
+    return { activeRequests: [], recentRequests: readRecentUsage(db, keyId), errorProvider: "", pending: { byModel: {}, byAccount: {} } };
+  }
   const activeRequests = [];
   const accounts = Object.entries(pendingRequests.byAccount);
   const connectionMap = accounts.length ? getConnectionMapCached(db) : null;
@@ -540,12 +578,20 @@ function projectUsageTransaction(db, project) {
     return false;
   });
   for (const [dateKey, day] of days) {
-    db.run(`INSERT INTO usageDaily(dateKey, data) VALUES(?, ?) ON CONFLICT(dateKey) DO UPDATE SET data = excluded.data`, [dateKey, stringifyJson(day)]);
+    const saved = db.run(`INSERT INTO usageDaily(dateKey, data) VALUES(?, ?) ON CONFLICT(dateKey) DO UPDATE SET data = excluded.data`, [dateKey, stringifyJson(day)]);
+    if (saved.changes !== 1) throw new Error("Daily usage update was ignored");
   }
   if (requests) {
-    db.run(`INSERT INTO _meta(key, value) VALUES('totalRequestsLifetime', ?) ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + excluded.value`, [String(requests)]);
+    const counted = db.run(`INSERT INTO _meta(key, value) VALUES('totalRequestsLifetime', ?) ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + excluded.value`, [String(requests)]);
+    if (counted.changes !== 1) throw new Error("Lifetime usage update was ignored");
   }
   return result;
+}
+
+function recordedDay(data) {
+  const day = parseJson(data);
+  if (!day || typeof day !== "object" || Array.isArray(day)) throw new Error("Invalid recorded daily usage");
+  return day;
 }
 
 function recordProjectedUsage(db, entry, days) {
@@ -553,15 +599,17 @@ function recordProjectedUsage(db, entry, days) {
   const projectedCachedTokens = reportedCachedTokens(tokens);
   const canonical = canonicalUsageTimestamp(entry.timestamp);
   const timestamp = canonical ?? entry.timestamp ?? "";
+  const dateKey = canonical === null ? null : entry.dateKey || getLocalDateKey(timestamp);
   const sourceTimestamp = entry.sourceTimestamp ?? (canonical !== null && canonical !== entry.timestamp ? entry.timestamp : null);
   const inserted = db.run(
     `INSERT INTO usageHistory(eventId, timestamp, sourceTimestamp, provider, model, connectionId, apiKey, apiKeyId, apiKeyDigest, endpoint, promptTokens, completionTokens, cost, status, tokens, meta, ttftMs, totalMs) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(eventId) DO NOTHING`,
     [entry.eventId, timestamp, sourceTimestamp, entry.provider, entry.model, entry.connectionId,
       entry.apiKeyMasked ?? null, entry.apiKeyId ?? null, entry.apiKeyDigest ?? null, entry.endpoint,
-      tokens.prompt_tokens ?? tokens.input_tokens ?? 0, tokens.completion_tokens ?? tokens.output_tokens ?? 0,
-      entry.cost, entry.status, stringifyJson(tokens), stringifyJson({ inputCost: entry.inputCost, cachedCost: entry.cachedCost, outputCost: entry.outputCost, quote: entry.quote, dateKey: entry.dateKey, canonicalTokens: entry.canonicalTokens, projectedCachedTokens }),
-      Number.isFinite(entry.latency?.ttft) && entry.latency.ttft > 0 ? Math.round(entry.latency.ttft) : null,
-      Number.isFinite(entry.latency?.total) && entry.latency.total > 0 ? Math.round(entry.latency.total) : null]);
+      usageCount(tokens.prompt_tokens !== undefined ? tokens.prompt_tokens : tokens.input_tokens) ?? 0,
+      usageCount(tokens.completion_tokens !== undefined ? tokens.completion_tokens : tokens.output_tokens) ?? 0,
+      entry.cost, entry.status, stringifyJson(tokens), stringifyJson({ inputCost: entry.inputCost, cachedCost: entry.cachedCost, outputCost: entry.outputCost, quote: entry.quote, dateKey, canonicalTokens: entry.canonicalTokens, projectedCachedTokens }),
+      Number.isFinite(entry.latency?.ttft) && entry.latency.ttft >= 0 ? Math.round(entry.latency.ttft) : null,
+      Number.isFinite(entry.latency?.total) && entry.latency.total >= 0 ? Math.round(entry.latency.total) : null]);
   // The unique event index also covers replay from an older writer. Only
   // check history on the exceptional path so an ignored insert cannot be
   // mistaken for a duplicate and silently removed from the durable queue.
@@ -569,12 +617,11 @@ function recordProjectedUsage(db, entry, days) {
     if (db.get("SELECT 1 FROM usageHistory WHERE eventId = ?", [entry.eventId])) return false;
     throw new Error("Usage history insert was ignored");
   }
-  const dateKey = entry.dateKey || (canonical !== null ? getLocalDateKey(timestamp) : null);
   if (dateKey !== null) {
     let day = days.get(dateKey);
     if (day === undefined) {
       const row = db.get(`SELECT data FROM usageDaily WHERE dateKey = ?`, [dateKey]);
-      day = row ? parseJson(row.data, {}) : {
+      day = row ? recordedDay(row.data) : {
         requests: 0, promptTokens: 0, completionTokens: 0, cost: 0,
         costCoverage: requestCostCoverage({ cost: 0, inputCost: 0, cachedCost: 0, outputCost: 0 }),
         byProvider: {}, byModel: {}, byAccount: {}, byApiKey: {}, byEndpoint: {},
@@ -799,7 +846,7 @@ export async function enqueueRequestUsage(entry) {
   // ledger. Capture it before the first await, including during shutdown.
   const ledger = globalThis[Symbol.for("kitsunerouter.nativeUsageLedger.v1")];
   const submitted = structuredClone({
-    eventId: entry.eventId, timestamp: entry.timestamp || new Date().toISOString(), provider: entry.provider || null, model: entry.model || null,
+    eventId: entry.eventId, timestamp: entry.timestamp ?? new Date().toISOString(), provider: entry.provider || null, model: entry.model || null,
     connectionId: entry.connectionId || null, apiKey: entry.apiKey || null, endpoint: entry.endpoint || null,
     status: entry.status || "ok", tokens: entry.tokens || {}, latency: entry.latency || null,
   });
@@ -830,6 +877,12 @@ export async function enqueueRequestUsage(entry) {
       ? { token_counts_missing: true }
       : canonicalizeUsage(submitted.tokens);
     if (submitted.tokens.audio_pricing_unavailable === true && canonicalTokens) canonicalTokens.audio_pricing_unavailable = true;
+    if (submitted.tokens.video_pricing_unavailable === true && canonicalTokens) canonicalTokens.video_pricing_unavailable = true;
+    // A direct producer may report an aggregate or charge without a split.
+    // Retain its raw fields, but carry the evidence already established by
+    // canonicalization to both the quote and all downstream projections.
+    if (canonicalTokens?.token_counts_missing) submitted.tokens.token_counts_missing = true;
+    if (canonicalTokens?.token_counts_partial && submitted.tokens.total_tokens !== undefined) submitted.tokens.token_counts_partial = true;
     // Freeze the identity before pricing or queueing can yield to a key
     // rotation/import. Keep the caller's credential out of the retry snapshot.
     if (submitted.apiKey != null) {
@@ -872,6 +925,7 @@ export async function enqueueRequestUsage(entry) {
 
 function subtractProjectedMeasures(bucket, values) {
   if (bucket.tokenCoverage) mergeTokenCoverage(bucket, values, -1);
+  if (Number.isFinite(bucket.totalTokens)) bucket.totalTokens -= totalTokensOf(values) ?? 0;
   bucket.requests--;
   for (const field of ["promptTokens", "completionTokens", "cachedTokens", "cost", ...COMPONENT_COST_FIELDS]) {
     if (Number.isFinite(bucket[field]) && Number.isFinite(values[field])) bucket[field] -= values[field];
@@ -891,13 +945,17 @@ function backfillUsageEndpoint(db, eventId, endpoint) {
   db.transaction(() => {
     row = db.get(`SELECT * FROM usageHistory WHERE eventId = ?`, [eventId]);
     if (!row || row.endpoint) return;
-    db.run(`UPDATE usageHistory SET endpoint = ? WHERE eventId = ? AND endpoint IS NULL`, [endpoint, eventId]);
+    const moved = db.run(`UPDATE usageHistory SET endpoint = ? WHERE eventId = ? AND (endpoint IS NULL OR endpoint = '')`, [endpoint, eventId]);
+    if (moved.changes !== 1) throw new Error("Usage endpoint update was ignored");
+    row.endpoint = endpoint;
+    db.run(`INSERT INTO _meta(key, value) VALUES('usageEndpointRevision', '1')
+      ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1`);
     const meta = parseJson(row.meta, {});
     const dateKey = meta?.dateKey || (canonicalUsageTimestamp(row.timestamp) !== null ? getLocalDateKey(row.timestamp) : null);
     if (dateKey === null) return;
     const daily = db.get(`SELECT data FROM usageDaily WHERE dateKey = ?`, [dateKey]);
     if (!daily) return;
-    const day = parseJson(daily.data, {});
+    const day = recordedDay(daily.data);
     const oldKey = `Unknown|${row.model}|${row.provider || "unknown"}`;
     const nextKey = `${endpoint}|${row.model}|${row.provider || "unknown"}`;
     const old = day.byEndpoint?.[oldKey];
@@ -905,15 +963,17 @@ function backfillUsageEndpoint(db, eventId, endpoint) {
       const entry = { ...row, tokens: parseJson(row.tokens, {}), ...readCostComponents(row.meta) };
       // Move the contribution already included in this daily summary. Older
       // rows did not add nested cache counts, although live history can read them.
-      const cachedTokens = meta?.projectedCachedTokens ?? validTokenCount(legacyCachedTokens(entry.tokens)) ?? 0;
+      const cachedTokens = meta?.projectedCachedTokens ?? usageCount(legacyCachedTokens(entry.tokens)) ?? 0;
       const values = projectedMeasures(entry, cachedTokens);
       subtractProjectedMeasures(old, values);
       if (old.requests <= 0) delete day.byEndpoint[oldKey];
       addToCounter(day.byEndpoint, nextKey, { ...values, meta: { endpoint, rawModel: row.model, provider: row.provider } });
-      db.run(`UPDATE usageDaily SET data = ? WHERE dateKey = ?`, [stringifyJson(day), dateKey]);
+      const saved = db.run(`UPDATE usageDaily SET data = ? WHERE dateKey = ?`, [stringifyJson(day), dateKey]);
+      if (saved.changes !== 1) throw new Error("Daily usage endpoint update was ignored");
     }
   });
-  return { ...row, endpoint };
+  scheduleStatsEvent("update", COMMITTED_USAGE_DEBOUNCE_MS, db);
+  return row;
 }
 
 export async function saveRequestUsage(entry) {
@@ -1016,14 +1076,14 @@ function readCalendarWindow(db, dateStart, now) {
 }
 
 function calendarTotals(record) {
-  const day = parseJson(record.data, {});
+  const day = recordedDay(record.data);
   for (const row of record.future || []) {
     const meta = parseJson(row.meta, {});
     // Only subtract rows with a recorded projection into this exact day.
     if (meta?.dateKey !== record.dateKey) continue;
     const tokens = parseJson(row.tokens, {}) || {};
     const values = projectedMeasures({ ...row, tokens, inputCost: meta.inputCost, cachedCost: meta.cachedCost, outputCost: meta.outputCost },
-      meta.projectedCachedTokens ?? validTokenCount(legacyCachedTokens(tokens)) ?? 0);
+      meta.projectedCachedTokens ?? usageCount(legacyCachedTokens(tokens)) ?? 0);
     subtractProjectedMeasures(day, values);
     for (const [axis, key] of Object.entries(dailyUsageKeys(row))) {
       if (!day[axis] || !Object.hasOwn(day[axis], key)) continue;
@@ -1040,14 +1100,16 @@ function calendarTotals(record) {
 const INCOMPLETE_SQL = `CASE WHEN instr(tokens, '"token_counts_') AND json_valid(tokens)
   THEN json_type(tokens, '$.token_counts_partial') = 'true' OR json_type(tokens, '$.token_counts_missing') = 'true' END`;
 function splitCountSql(primary, native, stored) {
+  const fallback = `CASE WHEN timestamp IS NOT NULL AND COALESCE(${stored}, 0) BETWEEN 0 AND 9007199254740991
+    AND COALESCE(${stored}, 0) = CAST(COALESCE(${stored}, 0) AS INTEGER) THEN COALESCE(${stored}, 0) END`;
   return `CASE WHEN json_valid(tokens)
-    THEN COALESCE(json_extract(tokens, '$.${primary}'), json_extract(tokens, '$.${native}'),
-      CASE WHEN ${INCOMPLETE_SQL} THEN NULL ELSE ${stored} END)
-    ELSE ${stored} END`;
+    THEN ${usageCountSql("tokens", [primary, native], `CASE WHEN ${INCOMPLETE_SQL} THEN NULL ELSE ${fallback} END`)}
+    ELSE ${fallback} END`;
 }
 const PROMPT_SQL = splitCountSql("prompt_tokens", "input_tokens", "promptTokens");
 const COMPLETION_SQL = splitCountSql("completion_tokens", "output_tokens", "completionTokens");
-const TOTAL_SQL = `CASE WHEN ${INCOMPLETE_SQL} THEN json_extract(tokens, '$.total_tokens') ELSE (${PROMPT_SQL}) + (${COMPLETION_SQL}) END`;
+const TOTAL_SQL = `CASE WHEN ${INCOMPLETE_SQL} THEN ${usageCountSql("tokens", ["total_tokens"])} ELSE (${PROMPT_SQL}) + (${COMPLETION_SQL}) END`;
+const COST_SQL = `CASE WHEN cost BETWEEN 0 AND ${Number.MAX_VALUE} THEN cost END`;
 
 // COUNT(timestamp) excludes the unmatched side of a configured-key LEFT JOIN.
 // An empty window is zero; an unknown contribution makes just that sum null.
@@ -1061,8 +1123,8 @@ function windowMeasures(prefix, boundary) {
     ${completeSum(PROMPT_SQL, filter)} AS ${prefix}Prompt,
     ${completeSum(COMPLETION_SQL, filter)} AS ${prefix}Completion,
     ${completeSum(TOTAL_SQL, filter)} AS ${prefix}Total,
-    TOTAL(cost)${filter} AS ${prefix}KnownCost,
-    COUNT(timestamp)${filter} - COUNT(cost)${filter} AS ${prefix}Unknown`;
+    TOTAL(${COST_SQL})${filter} AS ${prefix}KnownCost,
+    COUNT(timestamp)${filter} - COUNT(${COST_SQL})${filter} AS ${prefix}Unknown`;
 }
 
 function keyWindow(row, prefix) {
@@ -1091,10 +1153,10 @@ function readKeyWindows(db, keyId, start, now, summary) {
     GROUP BY k.id ORDER BY k.createdAt, k.id`, params);
 }
 
-export async function getKeyUsage(period = "7d", keyId = null) {
+export async function getKeyUsage(period = "7d", keyId = null, range = null) {
   const db = await getAdapter();
-  const now = new Date();
-  return readKeyWindows(db, keyId, usagePeriodStart(period, now), now, false).map(row => ({
+  const now = range?.end ?? new Date();
+  return readKeyWindows(db, keyId, range?.start ?? usagePeriodStart(period, now), now, false).map(row => ({
     keyId: row.keyId, keyName: row.keyName, lastUsed: row.lastUsed, ...keyWindow(row, "period"),
   }));
 }
@@ -1117,7 +1179,7 @@ function readUsageLatency(db, dateStart, nowIso, keyId = null) {
     const row = db.get(
       `WITH histogram AS (
          SELECT ttftMs, COUNT(*) AS samples FROM usageHistory
-         ${where} AND ttftMs IS NOT NULL GROUP BY ttftMs
+         ${where} AND ttftMs BETWEEN 0 AND 9007199254740991 GROUP BY ttftMs
        ), ranked AS (
          SELECT ttftMs, samples, SUM(samples) OVER (ORDER BY ttftMs) AS cumulative,
                 SUM(samples) OVER () AS population
@@ -1145,7 +1207,7 @@ function readUsageLatency(db, dateStart, nowIso, keyId = null) {
   }
 }
 
-function readUsageStatsSnapshot(db, { now, tenMinutesAgo, dateStart, useDailySummary, keyId }) {
+function readUsageStatsSnapshot(db, { now, tenMinutesAgo, dateStart, useDailySummary, keyId, range }) {
   const nowIso = now.toISOString();
   return db.readTransaction(() => {
     // Resolve and apply the key inside one read transaction, including the
@@ -1160,11 +1222,11 @@ function readUsageStatsSnapshot(db, { now, tenMinutesAgo, dateStart, useDailySum
       keys,
       connectionMap: readConnectionLabels(db),
       nodes: db.all("SELECT id, name FROM providerNodes WHERE name IS NOT NULL"),
-      recentRequests: readRecentUsage(db, keyId, nowIso),
+      recentRequests: readRecentUsage(db, keyId, nowIso, range?.start),
       recent10: db.all(
         `SELECT substr(timestamp, 1, 16) AS minute, COUNT(*) AS requests,
                 ${completeSum(PROMPT_SQL)} AS promptTokens, ${completeSum(COMPLETION_SQL)} AS completionTokens,
-                ${completeSum(TOTAL_SQL)} AS totalTokens, ${completeSum("cost")} AS cost
+                ${completeSum(TOTAL_SQL)} AS totalTokens, ${completeSum(COST_SQL)} AS cost
            FROM usageHistory WHERE timestamp >= ? AND timestamp <= ? AND ${CANONICAL_USAGE_TIMESTAMP_SQL}${scope}
            GROUP BY minute`,
         [tenMinutesAgo.toISOString(), nowIso, ...bindings]
@@ -1190,7 +1252,7 @@ function readUsageStatsSnapshot(db, { now, tenMinutesAgo, dateStart, useDailySum
   });
 }
 
-export async function getUsageStats(period = "all", keyId = null) {
+export async function getUsageStats(period = "all", keyId = null, range = null) {
   if (!USAGE_PERIODS.has(period)) throw new RangeError("Invalid usage period");
   const db = await getAdapter();
   let pending = pendingStatsReads.get(db);
@@ -1199,14 +1261,14 @@ export async function getUsageStats(period = "all", keyId = null) {
     pendingStatsReads.set(db, pending);
   }
   const revision = readScopeRevision(db, USAGE_LABEL_SCOPES);
-  const requestKey = JSON.stringify([period, keyId]);
+  const requestKey = JSON.stringify([period, keyId, range?.start, range?.end]);
   const active = pending.get(requestKey);
   if (active?.revision === revision) return active.read;
   // Coalesce same-turn readers only until the snapshot starts. A later
   // commit must never be hidden behind a previously completed report.
   const read = Promise.resolve().then(() => {
     if (pending.get(requestKey)?.read === read) pending.delete(requestKey);
-    return calculateUsageStats(period, db, keyId);
+    return calculateUsageStats(period, db, keyId, range);
   });
   pending.set(requestKey, { revision, read });
   return read;
@@ -1249,21 +1311,22 @@ function dailyRequests(day) {
   return day.requests ?? Object.values(day.byProvider || {}).reduce((sum, p) => sum + (p.requests || 0), 0);
 }
 
-function calculateUsageStats(period, db, keyId) {
-  const now = new Date();
+function calculateUsageStats(period, db, keyId, range) {
+  const now = range?.end ?? new Date();
   const currentMinuteStart = Math.floor(now.getTime() / 60000) * 60000;
-  const tenMinutesAgo = new Date(currentMinuteStart - 9 * 60 * 1000);
+  const tenMinutesAgo = new Date(Math.max(currentMinuteStart - 9 * 60 * 1000, range ? Date.parse(range.start) : -Infinity));
   const useDailySummary = keyId === null && period !== "24h" && period !== "today";
-  const dateStart = usagePeriodStart(period, now);
-  const snapshot = readUsageStatsSnapshot(db, { now, tenMinutesAgo, dateStart, useDailySummary, keyId });
+  const dateStart = range?.start ?? usagePeriodStart(period, now);
+  const snapshot = readUsageStatsSnapshot(db, { now, tenMinutesAgo, dateStart, useDailySummary, keyId, range });
   if (!snapshot) return null;
   const { connectionMap } = snapshot;
   const providerNodeNameMap = Object.create(null);
   const apiKeyMap = Object.create(null);
   for (const node of snapshot.nodes) providerNodeNameMap[node.id] = node.name;
   for (const key of snapshot.keys) apiKeyMap[key.id] = key.name;
-  // Pending and error indicators are global rather than attributed per key.
-  const pending = keyId === null ? pendingRequests : { byModel: {}, byAccount: {} };
+  // Pending and error indicators belong to the live global view only.
+  const live = keyId === null && !range;
+  const pending = live ? pendingRequests : { byModel: {}, byAccount: {} };
 
   const totals = {
     requests: 0, promptTokens: 0, completionTokens: 0, cachedTokens: 0, totalTokens: 0, cost: 0,
@@ -1276,7 +1339,7 @@ function calculateUsageStats(period, db, keyId) {
     pending,
     activeRequests: [],
     recentRequests: snapshot.recentRequests,
-    errorProvider: keyId === null && (Date.now() - lastErrorProvider.ts < 10000) ? lastErrorProvider.provider : "",
+    errorProvider: live && (Date.now() - lastErrorProvider.ts < 10000) ? lastErrorProvider.provider : "",
   };
   if (snapshot.latency) stats.latency = snapshot.latency;
 
@@ -1336,6 +1399,7 @@ function calculateUsageStats(period, db, keyId) {
         const accountKey = modelAllocationUnknown ? JSON.stringify(["legacy-account", connId, provider, null]) : accountUsageKey(connId, rawModel, provider);
         if (!stats.byAccount[accountKey]) {
           stats.byAccount[accountKey] = { requests: 0, promptTokens: 0, completionTokens: 0, cachedTokens: 0, cost: 0, rawModel, provider: providerDisplayName, connectionId: connId, accountName, lastUsed: dateKey,
+            ...(provider !== providerDisplayName && { rawProvider: provider }),
             ...(modelAllocationUnknown ? { modelAllocationUnknown: true } : {}),
           };
         }
@@ -1386,7 +1450,7 @@ function calculateUsageStats(period, db, keyId) {
     // chronological, avoiding two Date allocations per dimension per row.
     for (const r of snapshot.history) {
       const tokens = parseJson(r.tokens, {}) || {};
-      const measures = { requests: 1, ...recordedTokens(tokens, r), cost: r.cost, ...readCostComponents(r.meta) };
+      const measures = { requests: 1, ...recordedTokens(tokens, r), cost: recordedCost(r.cost), ...readCostComponents(r.meta) };
       measures.costCoverage = requestCostCoverage(measures);
       const provider = providerNodeNameMap[r.provider] || r.provider;
       addReportMeasures(totals, measures);
@@ -1399,6 +1463,7 @@ function calculateUsageStats(period, db, keyId) {
         const accountKey = accountUsageKey(r.connectionId, r.model, r.provider);
         addReportMeasures(stats.byAccount[accountKey] ||= {
           requests: 0, rawModel: r.model, provider, connectionId: r.connectionId,
+          ...(r.provider !== provider && { rawProvider: r.provider }),
           accountName: connectionMap[r.connectionId] || `Account ${r.connectionId.slice(0, 8)}...`,
         }, measures, r.timestamp);
       }
@@ -1431,19 +1496,19 @@ function historyChart(db, starts, now, keyId) {
   if (keyId !== null) params.push(keyId);
   const windows = starts.map((_, i) => `(${i}, ?${i + 1}, ?${i + 2})`).join(", ");
   return db.all(`WITH windows(bucket, lo, hi) AS (VALUES ${windows})
-    SELECT COUNT(timestamp) AS requests, ${completeSum(TOTAL_SQL)} AS tokens, ${completeSum("cost")} AS cost
+    SELECT COUNT(timestamp) AS requests, ${completeSum(TOTAL_SQL)} AS tokens, ${completeSum(COST_SQL)} AS cost
     FROM windows LEFT JOIN usageHistory ON timestamp >= lo AND timestamp < hi AND ${CANONICAL_USAGE_TIMESTAMP_SQL}
       ${keyId === null ? "" : "AND apiKeyId = ?"}
     GROUP BY bucket ORDER BY bucket`, params);
 }
 
-export async function getChartData(period = "7d", keyId = null) {
+export async function getChartData(period = "7d", keyId = null, range = null) {
   const db = await getAdapter();
-  const now = new Date();
-  const start = usagePeriodStart(period, now);
+  const now = range?.end ?? new Date();
+  const start = range?.start ?? usagePeriodStart(period, now);
   if (start === null) throw new RangeError("Invalid chart period");
   const first = Date.parse(start);
-  const days = USAGE_CALENDAR_DAYS[period];
+  const days = range?.days ?? USAGE_CALENDAR_DAYS[period];
   const count = days ?? (period === "24h" ? 24 : Math.floor((now.getTime() - first) / HOUR_MS) + 1);
   // Calendar days are not necessarily 24 hours long. The rolling 24h view,
   // in contrast, always consists of 24 elapsed hours.
@@ -1473,13 +1538,13 @@ export async function getChartData(period = "7d", keyId = null) {
       cursor++;
       const day = calendarTotals(record);
       const coverage = day.costCoverage?.totalCost;
-      const cost = coverage && coverage.unknownRequests !== 0 ? null : day.cost ?? null;
+      const cost = coverage && coverage.unknownRequests !== 0 ? null : recordedCost(day.cost);
       return { label, requests: dailyRequests(day), tokens: totalTokensOf(day), cost };
     });
   }
 
   const rows = keyId === null ? historyChart(db, starts, now.getTime(), keyId) : db.readTransaction(() => {
-    if (!db.get("SELECT 1 FROM apiKeys WHERE id = ?", [keyId])) return null;
+    if (!hasUsageKey(db, keyId)) return null;
     return historyChart(db, starts, now.getTime(), keyId);
   });
   if (rows === null) return null;

@@ -80,19 +80,24 @@ describe("parseGrokCliBilling", () => {
       total: 100,
       remainingPercentage: 65,
     });
-    // Prepaid is remaining-balance style: 0 used of current pot
-    expect(parsed.quotas.Prepaid).toMatchObject({
-      used: 0,
-      total: 12.5,
-      remainingPercentage: 100,
-    });
+    expect(parsed.quotas.Prepaid).toEqual({ balance: 12.5, unit: "credits", isCreditBalance: true });
     expect(parsed.exhausted).toBe(false);
   });
 
-  it("marks depleted free/promo account as exhausted", () => {
+  it("distinguishes a zero spending cap from a measured exhausted pool (#4592)", () => {
     const parsed = parseGrokCliBilling(EXHAUSTED_BILLING, USER_PROFILE);
-    expect(parsed.quotas["On-demand"].remainingPercentage).toBe(0);
-    expect(parsed.exhausted).toBe(true);
+    expect(parsed.quotas).toEqual({});
+    expect(parsed.exhausted).toBe(false);
+    const limited = parseGrokCliBilling({ config: { onDemandCap: 20, onDemandUsed: 20 } });
+    expect(limited.quotas["On-demand"]).toMatchObject({ used: 20, total: 20, remainingPercentage: 0 });
+    expect(limited.exhausted).toBe(true);
+  });
+
+  it("never manufactures full headroom from absent spent fields", () => {
+    const { quotas } = parseGrokCliBilling({ monthlyLimit: 20, config: { onDemandCap: 10, credits: { total: 9 } } });
+    for (const key of ["Monthly included", "On-demand", "Credits"]) {
+      expect(quotas[key]).toMatchObject({ used: null, remainingPercentage: null });
+    }
   });
 
   it("uses subscriptionTier for plan when present", () => {
@@ -143,7 +148,8 @@ describe("parseGrokCliBilling", () => {
       used: 99,
       total: 100,
       remainingPercentage: 1,
-      resetAt: "2026-07-24T12:42:26.494Z",
+      // Billing reports .494595; a reset must never be advertised early.
+      resetAt: "2026-07-24T12:42:26.495Z",
       unlimited: false,
     });
     // productUsage must NOT become independent quota bars
@@ -262,11 +268,7 @@ describe("getUsageForProvider(grok-cli)", () => {
       total: 100,
       remainingPercentage: 65,
     });
-    expect(usage.quotas.Prepaid).toMatchObject({
-      used: 0,
-      total: 12.5,
-      remainingPercentage: 100,
-    });
+    expect(usage.quotas.Prepaid).toEqual({ balance: 12.5, unit: "credits", isCreditBalance: true });
 
     // Official CLI fingerprint headers
     const billingCall = proxyAwareFetch.mock.calls[0];
@@ -297,7 +299,7 @@ describe("getUsageForProvider(grok-cli)", () => {
     expect(proxyAwareFetch.mock.calls).toHaveLength(2);
   });
 
-  it("returns depleted on-demand bar without blocking message when cap is zero", async () => {
+  it("reports an unknown allocation when only a zero spending cap was given", async () => {
     proxyAwareFetch
       .mockResolvedValueOnce(jsonResponse(EXHAUSTED_BILLING))
       .mockResolvedValueOnce(jsonResponse(USER_PROFILE));
@@ -307,12 +309,8 @@ describe("getUsageForProvider(grok-cli)", () => {
       accessToken: "test-token",
     });
 
-    // Dashboard hides QuotaTable when `message` is set — keep message empty
-    // so the 0% bar still renders for exhausted free/promo accounts.
-    expect(usage.message).toBeUndefined();
-    expect(usage.quotas["On-demand"].remainingPercentage).toBe(0);
-    expect(usage.quotas["On-demand"].total).toBe(1);
-    // Exhausted free already has a quota bar — no gRPC fallback
+    expect(usage.quotas).toEqual({});
+    expect(usage.message).toMatch(/no quota/i);
     expect(proxyAwareFetch.mock.calls).toHaveLength(2);
   });
 
@@ -357,6 +355,19 @@ describe("getUsageForProvider(grok-cli)", () => {
     expect(grpcCall[1].headers["X-Grpc-Web"]).toBe("1");
     // Empty gRPC-web request frame is required (flag 0 + length 0)
     expect(Buffer.from(grpcCall[1].body)).toEqual(EMPTY_GRPC_WEB_FRAME);
+  });
+
+  it("keeps fractional SuperGrok headroom and discards an HTTP-level gRPC rejection", async () => {
+    for (const status of ["0", "7"]) {
+      const response = binaryResponse(buildCreditsResponseBuffer(0.9999));
+      response.headers.set("grpc-status", status);
+      proxyAwareFetch.mockResolvedValueOnce(jsonResponse(EXHAUSTED_BILLING))
+        .mockResolvedValueOnce(jsonResponse({ ...USER_PROFILE, subscriptionTier: "XPremiumPlus" }))
+        .mockResolvedValueOnce(response);
+      const usage = await getUsageForProvider({ provider: "grok-cli", accessToken: "fixture" });
+      if (status === "0") expect(usage.quotas["Weekly SuperGrok"].remainingPercentage).toBeCloseTo(0.01, 4);
+      else expect(usage.quotas).toEqual({});
+    }
   });
 
   it("keeps subscription message when REST empty and gRPC fails open", async () => {

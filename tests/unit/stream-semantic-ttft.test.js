@@ -153,7 +153,8 @@ describe("semantic streaming TTFT", () => {
     await fixture.write(5000, frame({ type, delta: '{"q":"weather"}' }));
     await fixture.write(6000, frame({
       type: "response.completed",
-      response: { id: "resp_fixture", status: "completed", usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 } },
+      response: { id: "resp_fixture", status: "completed", usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
+        output: [{ type: "function_call", id: "tool_fixture", call_id: "call_fixture", name: "lookup", arguments: '{"q":"weather"}' }] },
     }));
     const output = await fixture.close();
 
@@ -167,6 +168,9 @@ describe("semantic streaming TTFT", () => {
       if (type === "response.function_call_arguments.delta") {
         expect(deltas.flatMap((delta) => delta.tool_calls || []).some((call) => call.function?.arguments === '{"q":"weather"}')).toBe(true);
       }
+      expect(deltas.flatMap(delta => delta.tool_calls || []).filter(call => call.id)).toMatchObject([
+        { id: "call_fixture", function: { name: "lookup" } },
+      ]);
       expect(payloads(output).some((value) => value.choices?.[0]?.finish_reason === "tool_calls")).toBe(true);
       expect(output).not.toContain('"type":"response.');
       expect(output.match(/data: \[DONE\]/g)).toHaveLength(1);
@@ -187,16 +191,18 @@ describe("semantic streaming TTFT", () => {
     const fixture = streamFixture({ mode, targetFormat: FORMATS.CLAUDE, sourceFormat: mode === "passthrough" ? FORMATS.CLAUDE : FORMATS.OPENAI });
     await fixture.write(100, ": keepalive\n\n");
     await fixture.write(200, frame({ type: "message_start", message: { id: "msg_fixture", model: "offline-model", usage: { input_tokens: 10, output_tokens: 0 } } }));
-    if (data.type === "content_block_delta") {
-      const block = data.delta.partial_json !== undefined
-        ? { type: "tool_use", id: "tool_fixture", name: "", input: {} }
-        : data.delta.thinking !== undefined ? { type: "thinking", thinking: "" } : { type: "text", text: "" };
+    const toolInput = data.delta?.partial_json !== undefined;
+    if (data.type === "content_block_delta" && !toolInput) {
+      const block = data.delta.thinking !== undefined ? { type: "thinking", thinking: "" } : { type: "text", text: "" };
       await fixture.write(250, frame({ type: "content_block_start", index: 0, content_block: block }));
     }
     await fixture.write(300, frame({ type: "ping" }));
+    // A real tool opener already carries semantic output (its name).
+    if (toolInput) await fixture.write(5000, frame({ type: "content_block_start", index: 0,
+      content_block: { type: "tool_use", id: "tool_fixture", name: "lookup", input: {} } }));
     await fixture.write(5000, frame(data));
     await fixture.write(5500, frame({ type: "content_block_stop", index: 0 }));
-    const stopReason = data.delta?.partial_json !== undefined || data.content_block?.type === "tool_use" ? "tool_use" : "end_turn";
+    const stopReason = toolInput || data.content_block?.type === "tool_use" ? "tool_use" : "end_turn";
     await fixture.write(6000, frame({ type: "message_delta", delta: { stop_reason: stopReason }, usage: { output_tokens: 2 } }));
     await fixture.write(6000, frame({ type: "message_stop" }));
     const output = await fixture.close();
@@ -216,6 +222,23 @@ describe("semantic streaming TTFT", () => {
     }
     expect(db.enqueueRequestUsage).toHaveBeenCalledTimes(1);
     expect(db.enqueueRequestUsage.mock.calls[0][0].latency).toEqual({ ttft: 5000, total: 6000 });
+  });
+
+  it("times the first Claude argument delta even when a missing tool name prevents handoff", async () => {
+    const fixture = streamFixture({ mode: "translate", targetFormat: FORMATS.CLAUDE, sourceFormat: FORMATS.OPENAI });
+    await fixture.write(200, frame({ type: "message_start", message: { id: "msg_fixture", usage: { input_tokens: 10, output_tokens: 0 } } }));
+    await fixture.write(250, frame({ type: "content_block_start", index: 0,
+      content_block: { type: "tool_use", id: "tool_fixture", name: "", input: {} } }));
+    await fixture.write(5000, frame({ type: "content_block_delta", index: 0,
+      delta: { type: "input_json_delta", partial_json: '{"q":"weather"}' } }));
+    await fixture.write(5500, frame({ type: "content_block_stop", index: 0 }));
+    await fixture.write(6000, frame({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 2 } }));
+    await fixture.write(6000, frame({ type: "message_stop" }));
+    const events = payloads(await fixture.close());
+    expect(events.at(-1).error).toMatchObject({ code: "malformed_function_call" });
+    expect(events.flatMap(event => event.choices || []).some(choice => choice.delta.tool_calls || choice.finish_reason)).toBe(false);
+    expect(db.enqueueRequestUsage).toHaveBeenCalledTimes(1);
+    expect(db.enqueueRequestUsage.mock.calls[0][0]).toMatchObject({ status: "error", latency: { ttft: 5000, total: 6000 } });
   });
 
   it.each(["passthrough", "translate"])("times an EOF tail from its arrival rather than delayed flush in %s", async (mode) => {

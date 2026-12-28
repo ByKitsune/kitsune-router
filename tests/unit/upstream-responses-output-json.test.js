@@ -86,6 +86,74 @@ describe("refusal diagnostics on Responses terminals", () => {
   });
 });
 
+describe.each(["json", "sse", "forced"])("Responses tool integrity for a buffered Messages client (%s)", mode => {
+  async function convert(item, status = "completed") {
+    const response = { object: "response", id: "resp_call", status, usage, output: [
+      { type: "message", role: "assistant", content: [{ type: "output_text", text: "Progress" }] }, item,
+    ], ...(status === "incomplete" && { incomplete_details: { reason: "max_output_tokens" } }) };
+    const upstream = mode === "json" ? Response.json(response) : sse(frame({ type: `response.${status}`, response }));
+    const handler = mode === "forced" ? handleForcedSSEToJson : handleNonStreamingResponse;
+    const onRequestSuccess = vi.fn();
+    const result = await handler({ ...options(upstream, F.CLAUDE, F.OPENAI_RESPONSES), onRequestSuccess });
+    expect(enqueueRequestUsage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      status: result.success ? "ok" : "error", tokens: expect.objectContaining({ prompt_tokens: 11, completion_tokens: 4 }),
+    }));
+    expect(onRequestSuccess).toHaveBeenCalledTimes(result.success ? 1 : 0);
+    return result.response;
+  }
+  const call = { type: "function_call", call_id: "call_read", name: "read", arguments: "{}" };
+  it.each([{ arguments: "{\"private\":" }, { arguments: "[]" }, { arguments: "" }, { name: " " },
+    { call_id: null }, { call_id: null, id: "fc_wrong_kind" }, { status: "failed" }, { status: "queued" }, { status: "cancelled" },
+    { type: "custom_tool_call", input: {} }])("never manufactures an executable call for %j", async fields => {
+    const response = await convert({ ...call, ...fields });
+    expect(response.status).toBe(502);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    const payload = await response.json();
+    expect(payload.error.code).toBe("malformed_function_call");
+    expect(JSON.stringify(payload)).not.toMatch(/private|tool_use|Progress/);
+  });
+  it("keeps genuine zero-parameter calls with their provider ID", async () => {
+    const output = await (await convert(call)).json();
+    expect(output).toMatchObject({ stop_reason: "tool_use", content: [
+      { text: "Progress" }, { id: call.call_id, name: "read", type: "tool_use", input: {} },
+    ] });
+  });
+  it("retains custom input without treating it as structured JSON", async () => {
+    const input = "first line\n  {not-json}";
+    const output = await (await convert({ type: "custom_tool_call", call_id: "call_apply", name: "apply", input })).json();
+    expect(output.content.at(-1)).toEqual({ type: "tool_use", name: "apply", id: "call_apply", input: { input } });
+  });
+  it("returns partial text but no executable fragment on an explicit budget stop", async () => {
+    const output = await (await convert({ ...call, status: "incomplete", arguments: "{" }, "incomplete")).json();
+    expect(output).toMatchObject({ stop_reason: "max_tokens", content: [{ text: "Progress" }] });
+    expect(output.content).toHaveLength(1);
+  });
+});
+
+it.each(["queued", "in_progress", "cancelled", "canceled", "unknown"])(
+  "rejects a %s Responses snapshot as a final Messages turn and records only its measured usage", async status => {
+    const onRequestSuccess = vi.fn();
+    const json = { object: "response", id: "resp_not_final", status, usage, output: [
+      { type: "function_call", name: "read", call_id: "call_1", arguments: "{}" },
+    ] };
+    const result = await handleNonStreamingResponse({ ...options(Response.json(json), F.CLAUDE, F.OPENAI_RESPONSES), onRequestSuccess });
+    expect(result.response.status).toBe(502);
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    expect(await result.response.text()).not.toMatch(/tool_use|call_1/);
+    expect(onRequestSuccess).not.toHaveBeenCalled();
+    expect(enqueueRequestUsage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      status: "error", tokens: expect.objectContaining({ prompt_tokens: 11, completion_tokens: 4 }),
+    }));
+  });
+
+it("preserves a caller-requested background job ID and nonterminal native status", async () => {
+  const job = { object: "response", id: "resp_pending", status: "queued", output: [] };
+  const result = await handleNonStreamingResponse({ ...options(Response.json(job), F.OPENAI_RESPONSES, F.OPENAI_RESPONSES),
+    body: { background: true } });
+  expect(await readJSON(result)).toMatchObject(job);
+  expect(enqueueRequestUsage).not.toHaveBeenCalled();
+});
+
 it("does not report an error-less failed Responses JSON body as a successful Messages turn", async () => {
   const native = { object: "response", status: "failed", error: null, usage,
     output: [{ type: "message", content: [{ type: "output_text", text: "not a completed answer" }] }] };

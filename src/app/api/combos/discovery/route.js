@@ -2,9 +2,10 @@ import { hasValidCliToken, isAuthenticated } from "@/dashboardGuard";
 import { getCurrentModelsResponse } from "@/lib/modelsResponseCache.js";
 import { waitForProbe } from "@/lib/network/probeResponse.js";
 import { buildModelsList } from "../../v1/models/route.js";
+import { validThinkingLevels } from "../../v1/models/providerScope.js";
 
 const headers = { "Cache-Control": "private, no-store" };
-const flags = ["vision", "audioInput", "pdf", "videoInput", "reasoning"];
+const flags = ["vision", "audioInput", "pdf", "videoInput", "reasoning", "tools", "search"];
 const limits = ["context_length", "max_input_tokens", "max_completion_tokens"];
 const confidence = new Set(["inferred", "operator-declared", "primary-field-reference", "primary-reference", "catalog-reference"]);
 
@@ -15,6 +16,8 @@ function project(row) {
   for (const field of limits) {
     if (Number.isSafeInteger(row[field]) && row[field] > 0) item[field] = row[field];
   }
+  const levels = row.thinking?.levels;
+  if (levels?.length && validThinkingLevels(levels)) item.thinking = { levels };
   for (const flag of flags) {
     const value = row.capabilities?.[flag];
     if (typeof value !== "boolean") continue;

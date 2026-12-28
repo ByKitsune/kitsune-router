@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { CommandCodeExecutor } from "../../open-sse/executors/commandcode.js";
+import { CommandCodeExecutor, inspectAndWrapCommandCodeResponse } from "../../open-sse/executors/commandcode.js";
 import { parseUpstreamError } from "../../open-sse/utils/error.js";
 import { retryVetoed } from "../../open-sse/config/accountTransport.js";
 import { proxyAwareFetch } from "../../open-sse/utils/proxyFetch.js";
@@ -20,14 +20,45 @@ const finish = { type: "finish", finishReason: "stop" };
 const packet = (...frames) => frames.map(frame => typeof frame === "string" ? frame : JSON.stringify(frame)).join("\n") + "\n";
 const records = text => text.split("\n\n").filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6)));
 const command = new CommandCodeExecutor();
-async function execute(upstream, options = {}) {
+async function dispatch(upstream, options = {}) {
   proxyAwareFetch.mockResolvedValueOnce(upstream);
   const result = await command.execute({ model, body: { params: { messages: [] } }, credentials: { apiKey: "fixture" }, stream: true, ...options });
   expect(proxyAwareFetch).toHaveBeenCalledOnce();
-  return result.response;
+  return result;
+}
+
+async function execute(upstream, options) {
+  return (await dispatch(upstream, options)).response;
 }
 
 describe("CommandCode authoritative failures before and after stream commitment", () => {
+  it("allows fallback on the complete legacy service denial but not on a partial or contradicted rejection", async () => {
+    const event = { type: "error", error: { type: "server_error", statusCode: 503, isRetryable: true,
+      message: "Service temporarily unavailable. Please try again shortly." } };
+    const wire = packet({ type: "start" }, event);
+    const accepted = await inspectAndWrapCommandCodeResponse(new Response(wire), model);
+    expect(accepted.status).toBe(503);
+    expect(retryVetoed(accepted)).toBe(false);
+    for (const raw of [new Response(wire, { headers: { "content-length": "99999" } }),
+      new Response(wire + packet(text)), new Response(wire + "{partial")]) {
+      const denied = await inspectAndWrapCommandCodeResponse(raw, model);
+      expect(denied.status).toBe(503);
+      expect(retryVetoed(denied)).toBe(true);
+    }
+  });
+
+  it("observes a separately fragmented usage trailer before deciding that a service rejection is unmetered", async () => {
+    const encoder = new TextEncoder();
+    const response = await execute(new Response(new ReadableStream({ start(controller) {
+      controller.enqueue(encoder.encode(packet({ type: "error", error: unavailable })));
+      controller.enqueue(encoder.encode(packet({ type: "finish", totalUsage: usage })));
+      controller.close();
+    } })));
+    expect(response.status).toBe(503);
+    expect(retryVetoed(response)).toBe(true);
+    expect((await response.json()).usage).toEqual(measured);
+  });
+
   it.each([
     ["combined header", {}, { "x-should-retry": "true, FALSE" }],
     ["negative native hint", { error: { ...unavailable, isRetryable: false } }],
@@ -47,14 +78,34 @@ describe("CommandCode authoritative failures before and after stream commitment"
 
   it.each([200, 503])("conserves nested native usage in an HTTP %i rejection and honors Retry-After", async status => {
     const error = { type: "error", error: { ...unavailable, totalUsage: usage } };
-    const response = await execute(new Response(packet(error), { status, headers: { "content-type": "application/json", "retry-after": "120" } }));
+    const { response, skipAccountRetry } = await dispatch(new Response(packet(error), { status, headers: { "content-type": "application/json", "retry-after": "120" } }));
     expect(response.status).toBe(503);
     expect(response.headers.get("retry-after")).toBe("120");
-    expect(retryVetoed(response)).toBe(true);
-    let observed;
-    const parsed = await parseUpstreamError(response, command, body => { observed = body; });
+    expect(skipAccountRetry).toBe(true);
+    // A deadline defers the raw HTTP rejection without reading it. Core's
+    // accounting pass then establishes the terminal veto from the receipt.
+    const observed = vi.fn();
+    const parsed = await parseUpstreamError(response, command, observed);
     expect(parsed.statusCode).toBe(503);
-    expect(observed.usage).toMatchObject(measured);
+    expect(retryVetoed(response)).toBe(true);
+    expect(observed).toHaveBeenCalledOnce();
+    expect(observed.mock.calls[0][0].usage).toMatchObject(measured);
+  });
+
+  it("vetoes a metered HTTP rejection before a status retry when no deadline defers inspection", async () => {
+    const response = await execute(Response.json({ type: "error", error: { ...unavailable, totalUsage: usage } }, { status: 503 }));
+    expect(retryVetoed(response)).toBe(true);
+    expect((await response.json()).error.totalUsage).toEqual(usage);
+  });
+
+  it("defers an unmetered HTTP rejection without turning its deadline into a blanket replay veto", async () => {
+    const deadline = new Date(Date.now() + 120_000).toUTCString();
+    const { response, skipAccountRetry } = await dispatch(Response.json({ type: "error", error: unavailable },
+      { status: 503, headers: { "retry-after": deadline } }));
+    expect(skipAccountRetry).toBe(true);
+    const parsed = await parseUpstreamError(response, command);
+    expect(parsed.resetsAtMs).toBe(Date.parse(deadline));
+    expect(retryVetoed(response)).toBe(false);
   });
 
   it.each([
@@ -134,6 +185,64 @@ describe("CommandCode authoritative failures before and after stream commitment"
 });
 
 describe("CommandCode tool and usage fidelity", () => {
+  it("forces the nested NDJSON stream on both translated and native JSON-client requests without changing the caller's cap", async () => {
+    const selected = "Qwen/Qwen3.8-27B";
+    const request = { messages: [{ role: "user", content: "Hi" }], stream: false, max_completion_tokens: 384000 };
+    const translated = translateRequest(FORMATS.OPENAI, FORMATS.COMMANDCODE, selected, request, false, null, "commandcode");
+    expect(translated.params).toMatchObject({ stream: true, max_tokens: 32768 });
+    const body = { ...translated, params: { ...translated.params, stream: false, max_tokens: 384000 } };
+    const response = await execute(new Response(packet(text, finish)), { model: selected, body, stream: false });
+    expect(JSON.parse(proxyAwareFetch.mock.calls[0][1].body).params).toMatchObject({ stream: true, model: selected, max_tokens: 32768 });
+    expect(body.params).toMatchObject({ stream: false, max_tokens: 384000 });
+    expect(request.max_completion_tokens).toBe(384000);
+    expect(parseSSEToOpenAIResponse(await response.text(), selected).choices[0].message.content).toBe("partial");
+  });
+
+  it("does not reissue a native result that preceded the call snapshot", async () => {
+    const response = await execute(new Response(packet({ type: "tool-result", toolCallId: "saved", output: "hidden" },
+      { type: "tool-call", toolName: "write", toolCallId: "saved", input: {} }, finish)));
+    expect(response.status).toBe(502);
+    expect((await response.json()).error.code).toBe("malformed_function_call");
+    expect(retryVetoed(response)).toBe(true);
+  });
+
+  it.each(["tool-result", "tool-output-available", "tool-output-denied", "tool-execution-denied"])(
+    "does not hand back a tool already resolved upstream via %s", async type => {
+      const call = { type: "tool-call", toolName: "write", toolCallId: "call-saved", input: { number: 1 } };
+      const response = await execute(new Response(packet(call, { type, toolCallId: call.toolCallId, result: "private", usage }, finish)));
+      const wire = await response.text();
+      expect(wire).not.toMatch(/private|"finish_reason":"tool_calls"/);
+      expect(records(wire).at(-1)).toMatchObject({ error: { code: "malformed_function_call" }, usage: measured });
+      expect(parseSSEToOpenAIResponse(wire, model).error.code).toBe("malformed_function_call");
+    });
+
+  it.each(["network_error", "timeout", "cancelled", "failed", { unified: "error" }, { raw: "unknown" }])(
+    "never promotes the failed terminal %j to a successful tool finish", async finishReason => {
+      const response = await execute(new Response(packet({ type: "tool-call", toolName: "write", toolCallId: "c1", input: {} },
+        { type: "finish", finishReason, usage })));
+      const wire = await response.text();
+      expect(wire).not.toContain('"finish_reason":"tool_calls"');
+      expect(records(wire).at(-1)).toMatchObject({ error: { code: "stream_disconnected" }, usage: measured });
+    });
+
+  it("projects a structured AI SDK reason and joins complementary usage without double counting", async () => {
+    const response = await execute(new Response(packet(text, { type: "finish", finishReason: { unified: "length", raw: "private" },
+      usage, totalUsage: { totalTokens: 11, outputTokenDetails: { reasoningTokens: 1 }, cost: 0 } })));
+    const wire = await response.text();
+    expect(wire).not.toContain("private");
+    expect(records(wire).at(-1)).toMatchObject({
+      choices: [{ finish_reason: "length" }],
+      usage: { ...measured, completion_tokens_details: { reasoning_tokens: 1 }, cost: 0 },
+    });
+    expect(records(wire).at(-1).usage).not.toHaveProperty("token_counts_partial");
+  });
+
+  it("does not report an obsolete split for a corrected total-only terminal", () => {
+    const state = {};
+    commandCodeToOpenAIResponse({ type: "finish-step", usage }, state);
+    const last = commandCodeToOpenAIResponse({ type: "finish", totalUsage: { totalTokens: 16 } }, state)[0];
+    expect(last.usage).toEqual({ total_tokens: 16, token_counts_partial: true });
+  });
   it("preserves developer instructions, result names by ID, error status and explicit tool disabling", () => {
     const source = {
       messages: [

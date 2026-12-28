@@ -58,8 +58,9 @@ export default function CompatibleNodeCheck({ type, apiType, baseUrl, modelIdPla
         </Button>
         {result && (
           <div role="status" className="flex flex-col gap-1">
-            <Badge variant={result.valid ? "success" : "error"}>
-              {result.valid ? "Valid" : result.inconclusive ? "Unable to verify" : "Invalid"}
+            <Badge variant={result.valid ? "success" : result.inconclusive ? "warning" : "error"}>
+              {result.valid ? result.modelListed ? "Listed in catalog" : result.method ? "Valid" : "Catalog accessible"
+                : result.inconclusive ? "Unable to verify" : "Invalid"}
             </Badge>
             {result.valid && result.method && <span className="text-sm text-text-muted">
               {embedding ? `${result.dimensions} dims` : "(via inference test)"}

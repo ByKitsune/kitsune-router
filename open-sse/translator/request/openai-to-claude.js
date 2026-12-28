@@ -1,12 +1,11 @@
 import { register } from "../index.js";
 import { FORMATS } from "../formats.js";
-import { DEFAULT_MAX_TOKENS } from "../../config/runtimeConfig.js";
 import { adjustMaxTokens } from "../formats/maxTokens.js";
-import { claudeToolInput, cleanClaudeBlocks } from "../concerns/claudeContent.js";
+import { claudeToolInput, cleanClaudeBlocks, mergeClaudeCacheMarkers } from "../concerns/claudeContent.js";
 import { claudeToolChoice, claudeToolStrict, normalizeClaudeParameters, normalizeClaudeToolSchema } from "../concerns/claudeToolSchema.js";
 import { bridgeToolResult, claudeToolBatch } from "../concerns/toolCall.js";
 import { CLAUDE_INLINE_FUNCTION } from "../concerns/claudeInlineTools.js";
-import { isDeferredTool, lastCacheableToolIndex, preservesClaudeSystemMessages, usesCallerClaudeCache } from "../formats/claude.js";
+import { isDeferredTool, lastCacheableToolIndex, openAICacheMarker, preservesClaudeSystemMessages, usesCallerClaudeCache } from "../formats/claude.js";
 import { parseDataUri } from "../concerns/image.js";
 import { ROLE, OPENAI_BLOCK, CLAUDE_BLOCK, CLAUDE_TOOL_DEFINITION, RESPONSES_ITEM } from "../schema/index.js";
 import { getCapabilitiesForModel } from "../../providers/capabilities.js";
@@ -51,7 +50,7 @@ export function normalizeClaudeInputSchema(rawSchema, param = "tools") {
   return schema;
 }
 
-function instructionBlocks(message, preserveCache) {
+function instructionBlocks(message, preserveCache, param) {
   const parts = Array.isArray(message.content) ? message.content : [message.content];
   const blocks = [];
   for (const part of parts) {
@@ -64,19 +63,26 @@ function instructionBlocks(message, preserveCache) {
         input_schema: normalizeClaudeInputSchema(tool.parameters, param),
         ...(strict !== undefined ? { strict } : {}),
       };
-      blocks.push({ type: CLAUDE_BLOCK.TOOL_ADDITION, tool: { type: CLAUDE_TOOL_DEFINITION, definition } });
+      const addition = { type: CLAUDE_BLOCK.TOOL_ADDITION, tool: { type: CLAUDE_TOOL_DEFINITION, definition } };
+      if (preserveCache && part.cache_control != null) addition.cache_control = part.cache_control;
+      blocks.push(addition);
       continue;
     }
     // Only explicitly authored instructions are eligible. Never extract text
     // from tool output or other nested objects into a system prompt.
     const text = typeof part === "string" ? part
       : part?.type === OPENAI_BLOCK.TEXT || part?.type === RESPONSES_ITEM.INPUT_TEXT ? part.text : null;
-    if (typeof text !== "string" || !text.trim()) continue;
+    if (text == null || text === "") continue;
+    if (typeof text !== "string") unsupported(`${param}.content`, "Claude system text must be a string.");
     const block = { type: CLAUDE_BLOCK.TEXT, text };
-    if (preserveCache && part.cache_control) block.cache_control = part.cache_control;
+    const marker = preserveCache ? openAICacheMarker(part) : null;
+    if (marker != null) block.cache_control = marker;
     blocks.push(block);
   }
-  if (preserveCache && message.cache_control && blocks.length) blocks.at(-1).cache_control ??= message.cache_control;
+  if (preserveCache && message.cache_control != null && blocks.length) {
+    const last = blocks.at(-1);
+    last.cache_control = mergeClaudeCacheMarkers(last.cache_control, message.cache_control, param);
+  }
   return blocks;
 }
 
@@ -86,7 +92,7 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null, p
   // Cap max_tokens at the model's real output ceiling (e.g. Opus 4.8 = 128000),
   // not the conservative 64000 default — otherwise a high-output model is
   // pre-clamped here before prepareClaudeRequest's model-aware step runs.
-  const modelCeiling = getCapabilitiesForModel(null, model).maxOutput || DEFAULT_MAX_TOKENS;
+  const modelCeiling = getCapabilitiesForModel(provider, model).maxOutput;
   // Modern OpenAI caps take precedence; neither tools nor thinking may spend
   // beyond an explicit client limit. Defaults retain the shared helper policy.
   const result = {
@@ -96,7 +102,7 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null, p
   };
 
   // Temperature
-  if (body.temperature !== undefined) {
+  if (body.temperature != null) {
     result.temperature = body.temperature;
   }
 
@@ -110,7 +116,7 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null, p
   if (body.top_p != null) {
     result.top_p = body.top_p;
   }
-  if (body.top_k !== undefined) result.top_k = body.top_k;
+  if (body.top_k != null) result.top_k = body.top_k;
   // OpenAI `stop` (string or array) ⇄ Anthropic `stop_sequences` (array).
   if (body.stop !== undefined) {
     const stops = Array.isArray(body.stop) ? body.stop : [body.stop];
@@ -130,7 +136,10 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null, p
   // A caller marker selects a specific cached prefix, not a request-wide
   // billing tier. Do not move it onto later, unmarked conversation content.
   const preserveCache = usesCallerClaudeCache(FORMATS.OPENAI, FORMATS.CLAUDE, provider, body);
-  if (preserveCache && body.cache_control) result.cache_control = body.cache_control;
+  if (preserveCache && body.cache_control != null) result.cache_control = body.cache_control;
+  // The official adapters anchor once on the prepared body. A source marker
+  // removed by tool selection must not turn into a fresh default breakpoint.
+  const insertDefaults = !preserveCache && provider !== "claude" && provider !== "anthropic";
   const keepUpdates = preservesClaudeSystemMessages(credentials?.rawHeaders, provider, model);
   const systemParts = [];
   result.messages = [];
@@ -151,7 +160,7 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null, p
     for (const [index, msg] of body.messages.entries()) {
       const param = `messages.${index}`;
       if (msg?.role === ROLE.SYSTEM || msg?.role === ROLE.DEVELOPER) {
-        const content = instructionBlocks(msg, preserveCache);
+        const content = instructionBlocks(msg, preserveCache, param);
         if (!content.length) continue;
         if (!keepUpdates || !result.messages.length) {
           for (const block of content) systemParts.push(block);
@@ -170,9 +179,9 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null, p
         flushUpdates();
       }
       if (!blocks.length) continue;
-      const tail = blocks.at(-1);
-      if (preserveCache && msg.cache_control && tail.type !== CLAUDE_BLOCK.THINKING && tail.type !== CLAUDE_BLOCK.REDACTED_THINKING) {
-        tail.cache_control ??= msg.cache_control;
+      if (preserveCache && msg.cache_control != null) {
+        const tail = blocks.findLast(block => block.type !== CLAUDE_BLOCK.THINKING && block.type !== CLAUDE_BLOCK.REDACTED_THINKING);
+        if (tail) tail.cache_control = mergeClaudeCacheMarkers(tail.cache_control, msg.cache_control, param);
       }
       let turn = result.messages.at(-1);
       if (turn?.role !== role) {
@@ -190,7 +199,7 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null, p
     batch.finish();
     flushUpdates();
 
-    if (!preserveCache) {
+    if (insertDefaults) {
       for (let i = result.messages.length - 1; i >= 0; i--) {
         const message = result.messages[i];
         if (message.role !== ROLE.ASSISTANT) continue;
@@ -217,13 +226,20 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null, p
   if (systemParts.length) {
     result.system = preserveCache || provider === "claude" || provider === "anthropic"
       ? systemParts : [{ type: CLAUDE_BLOCK.TEXT, text: systemParts.map(block => block.text).join("\n") }];
-    if (!preserveCache) result.system.at(-1).cache_control = { type: "ephemeral", ttl: "1h" };
+    if (insertDefaults) result.system.at(-1).cache_control = { type: "ephemeral", ttl: "1h" };
+    if (!result.messages.length) unsupported("messages", "Send a conversation turn alongside the Claude system instructions.");
   }
 
   // Wire aliases are owned by the registry, not this format converter.
-  if (body.tools && Array.isArray(body.tools)) {
+  if (body.functions != null && body.tools != null) unsupported("functions", "Supply either functions or tools, not both.");
+  const declarations = body.tools ?? body.functions;
+  if (declarations != null) {
+    if (!Array.isArray(declarations)) unsupported("tools", "Supply an array of tool declarations.");
     result.tools = [];
-    for (const [index, tool] of body.tools.entries()) {
+    for (const [index, tool] of declarations.entries()) {
+      if (body.functions != null && (tool?.type != null || tool?.function != null)) {
+        unsupported(`functions.${index}`, "Legacy functions must be flat client function declarations.");
+      }
       // Pass-through versioned server tools. Custom declarations still need
       // JSON Schema keyword normalization on direct (e.g. Zed) calls.
       const toolType = tool?.type;
@@ -250,21 +266,23 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null, p
         input_schema: normalizeClaudeInputSchema(toolData.parameters ?? toolData.input_schema, `tools.${index}.input_schema`),
       };
       if (isDeferredTool(tool) || isDeferredTool(toolData)) claudeTool.defer_loading = true;
-      else if (preserveCache && (tool.cache_control || toolData.cache_control)) claudeTool.cache_control = tool.cache_control ?? toolData.cache_control;
+      else if (preserveCache && (tool.cache_control != null || toolData.cache_control != null)) {
+        claudeTool.cache_control = mergeClaudeCacheMarkers(tool.cache_control, toolData.cache_control, `tools.${index}`);
+      }
       const strict = claudeToolStrict(tool, `tools.${index}`);
       if (strict !== undefined) claudeTool.strict = strict;
       result.tools.push(claudeTool);
     }
 
-    if (!preserveCache) {
+    if (insertDefaults) {
       const last = lastCacheableToolIndex(result.tools);
       if (last >= 0) result.tools[last].cache_control = { type: "ephemeral", ttl: "1h" };
     }
   }
 
   // Tool choice & parallel tool calls (#4171)
-  if (body.tool_choice != null || body.parallel_tool_calls != null) {
-    result.tool_choice = claudeToolChoice(body.tool_choice, body.parallel_tool_calls, result);
+  if (body.tool_choice != null || body.parallel_tool_calls != null || body.function_call != null) {
+    result.tool_choice = claudeToolChoice(body.tool_choice, body.parallel_tool_calls, result, body.function_call);
   }
 
   // Thinking is normalized centrally by applyThinking (thinkingUnified.js) after translation.
@@ -282,6 +300,7 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null, p
 function claudeResult(block, id, param) {
   const { content, is_error } = bridgeToolResult(block, param);
   const result = { type: CLAUDE_BLOCK.TOOL_RESULT, tool_use_id: id, content, is_error };
+  if (block.toolset_name != null) result.toolset_name = block.toolset_name;
   if (!Array.isArray(content)) return result;
   for (const [index, part] of content.entries()) {
     if (part.type === CLAUDE_BLOCK.IMAGE || part.type === CLAUDE_BLOCK.DOCUMENT ||
@@ -353,10 +372,12 @@ function getContentBlocksFromMessage(msg, param, preserveCache = false) {
             });
           }
         }
-        if (preserveCache && rawPart.cache_control && blocks.length > start) blocks.at(-1).cache_control = rawPart.cache_control;
+        const marker = preserveCache ? openAICacheMarker(rawPart) : null;
+        if (marker != null && blocks.length > start) blocks.at(-1).cache_control = marker;
       }
     }
   } else if (msg.role === ROLE.ASSISTANT) {
+    if (msg.function_call != null) unsupported(`${param}.function_call`, "Use identified tool_calls and tool replies for Claude tool history.");
     if (typeof msg.reasoning_content === "string" && msg.reasoning_content &&
         !(Array.isArray(msg.content) && msg.content.some(part => part?.type === CLAUDE_BLOCK.THINKING))) {
       blocks.push({
@@ -378,6 +399,7 @@ function getContentBlocksFromMessage(msg, param, preserveCache = false) {
             unsupported(`${param}.content.${index}`, "A Claude tool call requires an identifier and name.");
           }
           blocks.push({ type: CLAUDE_BLOCK.TOOL_USE, id: part.id, name: part.name,
+            ...(part.toolset_name != null ? { toolset_name: part.toolset_name } : {}),
             input: claudeToolInput(part.input, `${param}.content.${index}.input`) });
         } else if (part.type === CLAUDE_BLOCK.THINKING || part.type === CLAUDE_BLOCK.REDACTED_THINKING) {
           // Include thinking block but strip cache_control (not allowed on thinking blocks)
@@ -388,7 +410,8 @@ function getContentBlocksFromMessage(msg, param, preserveCache = false) {
           const media = normalizeMediaPart(part);
           if (media) blocks.push(...getContentBlocksFromMessage({ role: ROLE.USER, content: [media] }, param));
         }
-        if (preserveCache && part.cache_control && blocks.length > start) blocks.at(-1).cache_control = part.cache_control;
+        const marker = preserveCache ? openAICacheMarker(part) : null;
+        if (marker != null && blocks.length > start) blocks.at(-1).cache_control = marker;
       }
     } else if (typeof msg.content === "string" && msg.content) {
       blocks.push({ type: CLAUDE_BLOCK.TEXT, text: msg.content });
@@ -407,10 +430,15 @@ function getContentBlocksFromMessage(msg, param, preserveCache = false) {
         if (typeof tc.function?.name !== "string" || !tc.function.name.trim()) {
           unsupported(`${path}.function.name`, "A Claude tool call requires a function name.");
         }
-        blocks.push({
+        const block = {
           type: CLAUDE_BLOCK.TOOL_USE, id: tc.id, name: tc.function.name,
           input: claudeToolInput(tc.function.arguments, `${path}.function.arguments`)
-        });
+        };
+        if (preserveCache && (tc.cache_control != null || tc.function.cache_control != null)) {
+          block.cache_control = mergeClaudeCacheMarkers(tc.cache_control, tc.function.cache_control, path);
+        }
+        if (tc.toolset_name != null) block.toolset_name = tc.toolset_name;
+        blocks.push(block);
       }
     }
   }

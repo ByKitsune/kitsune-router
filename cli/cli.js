@@ -39,13 +39,7 @@ const pkg = require("./package.json");
 const args = process.argv.slice(2);
 const APP_NAME = "kitsune-router";
 const videoCommand = args[0] === "xai" && args[1] === "video";
-// Informational commands never migrate state, install dependencies or create
-// secrets. They must work even when the old gateway is still running.
-if (!videoCommand && args.some(arg => arg === "--version" || arg === "-v")) {
-  console.log(pkg.version);
-  process.exit(0);
-}
-if (!videoCommand && args.some(arg => arg === "--help" || arg === "-h")) {
+function showHelp() {
   console.log(`Usage: ${APP_NAME} [options]
 
 Options:
@@ -53,10 +47,15 @@ Options:
   -H, --host <host>   Host to bind (default: 0.0.0.0)
   -n, --no-browser    Don't open browser automatically
   -l, --log           Show server logs (default: hidden)
+  --no-logs          Discard worker output even in foreground mode
   -t, --tray          Run in system tray mode (background)
+  --no-tray          Disable tray setup and Hide to Tray; keep the terminal menu
+  --disable-tray     Same as --no-tray
+  --smol             Run the Bun server with more frequent GC (not a memory limit)
   --foreground       No tray, menu or internal restarts; forward server logs
   --supervised       Same as --foreground (non-TTY runs skip UI by default)
   --skip-update      Skip the launcher's update check
+                     KITSUNE_ROUTER_DISABLE_UPDATE_CHECK=1 also disables dashboard notices
   --check-install    Verify the production server bundle without starting it
   -h, --help         Show this help message
   -v, --version      Show version
@@ -67,25 +66,20 @@ Commands:
                      (see: ${APP_NAME} xai video --help)`);
   process.exit(0);
 }
-const { resolveServerRuntime, resolveServerInterpreter, checkListenAddress, waitServerReady } = require("./hooks/serverRuntime");
-if (!videoCommand && args.includes("--check-install")) {
-  try {
-    const runtime = resolveServerRuntime(__dirname);
-    console.log(`Kitsune Router ${pkg.version}: ${runtime.serverPath}`);
-  } catch (error) {
-    console.error(`[kitsune-router] ${error.message}`);
-    process.exit(1);
-  }
-  process.exit(0);
-}
 const DEFAULT_PORT = 20128;
 const DEFAULT_HOST = "0.0.0.0";
 let port = DEFAULT_PORT;
 let host = DEFAULT_HOST;
 let foreground = false;
 let trayRequested = false;
+let noTray = false;
 let showLog = false;
+let noLogs = false;
+let smol = process.execArgv.includes("--smol");
 let skipUpdate = false;
+let help = false;
+let version = false;
+let checkInstall = false;
 
 function usageError(message) {
   console.error(`[kitsune-router] ${message}`);
@@ -108,17 +102,45 @@ if (!videoCommand) {
       }
       host = value;
     } else if (flag === "--log" || flag === "-l") showLog = true;
+    else if (flag === "--no-logs") noLogs = true;
+    else if (flag === "--smol") smol = true;
+    else if (flag === "--version" || flag === "-v") version = true;
+    else if (flag === "--help" || flag === "-h") help = true;
+    else if (flag === "--check-install") checkInstall = true;
     else if (flag === "--skip-update") skipUpdate = true;
     else if (flag === "--tray" || flag === "-t") trayRequested = true;
+    else if (flag === "--no-tray" || flag === "--disable-tray") noTray = true;
     else if (flag === "--foreground" || flag === "--supervised") foreground = true;
     else if (flag !== "--no-browser" && flag !== "-n") usageError("Unknown option. Use --help for launcher options.");
   }
   if (foreground && trayRequested) usageError("--foreground and --tray cannot be used together");
+  if (noTray && trayRequested) usageError("--no-tray and --tray cannot be used together");
+  if (noLogs && showLog) usageError("--no-logs and --log cannot be used together");
+}
+
+// Validate operands before informational exits: `--host -h` is a bad bind
+// address, not a help request. None of these commands initializes user state.
+if (version) {
+  console.log(pkg.version);
+  process.exit(0);
+}
+if (help) showHelp();
+const { resolveServerRuntime, resolveServerInterpreter, checkListenAddress, waitServerReady, waitForLauncher } = require("./hooks/serverRuntime");
+if (checkInstall) {
+  try {
+    const runtime = resolveServerRuntime(__dirname);
+    console.log(`Kitsune Router ${pkg.version}: ${runtime.serverPath}`);
+  } catch (error) {
+    console.error(`[kitsune-router] ${error.message}`);
+    process.exit(1);
+  }
+  process.exit(0);
 }
 
 // No TTY is normal under a supervisor. Only explicit intent selects a tray;
 // neither an update flag nor a graphical environment implies that intent.
-const trayMode = trayRequested || (!foreground && process.env.TRAY_MODE === "1");
+const trayMode = trayRequested || (!noTray && !foreground && process.env.TRAY_MODE === "1");
+const trayDisabled = noTray || (!trayMode && process.env.TRAY_MODE === "0");
 const interactive = !foreground && !trayMode && process.stdin.isTTY && process.stdout.isTTY;
 const supervised = !trayMode && !interactive;
 
@@ -173,7 +195,7 @@ catch (error) {
 // files with backups; it never loads launchd, runs VBS or invokes systemctl.
 try {
   const manifest = path.join(process.env.DATA_DIR, ".migration.json");
-  if (process.env.KITSUNE_ROUTER_MIGRATION !== "skip" && fs.existsSync(manifest)) {
+  if (!noTray && process.env.KITSUNE_ROUTER_MIGRATION !== "skip" && fs.existsSync(manifest)) {
     const metadata = JSON.parse(fs.readFileSync(manifest, "utf8"));
     const sourceName = path.basename(metadata.source || "").replace(/^\./, "");
     if (["zenrouter", "9router"].includes(sourceName)) {
@@ -206,25 +228,20 @@ function getDisplayHost() {
 }
 
 const RUNTIME_FLAGS = ["--no-env-file", "--dns-result-order=ipv4first"];
-
-// Compare semver versions: returns 1 if a > b, -1 if a < b, 0 if equal
-function compareVersions(a, b) {
-  const partsA = a.split(".").map(Number);
-  const partsB = b.split(".").map(Number);
-  for (let i = 0; i < 3; i++) {
-    if (partsA[i] > partsB[i]) return 1;
-    if (partsA[i] < partsB[i]) return -1;
-  }
-  return 0;
-}
+// Forward only the operator's memory preference, not arbitrary launcher
+// flags such as preload, debugger or watch options.
+if (smol) RUNTIME_FLAGS.push("--smol");
 
 // Only the interactive menu consumes this check. Never keep a server or a
 // supervisor waiting for an optional registry request.
 function checkForUpdate(signal) {
-  if (skipUpdate || !interactive) return Promise.resolve(null);
+  if (skipUpdate || !interactive || process.env.KITSUNE_ROUTER_DISABLE_UPDATE_CHECK === "1" ||
+      process.env.KITSUNE_ROUTER_INSTALL_TYPE === "docker") return Promise.resolve(null);
+  const { packageVersion } = require("./src/cli/utils/releaseVersion");
   return new Promise((resolve) => {
     const spinner = createSpinner("Checking for updates...").start();
     let resolved = false;
+    let req;
     const safetyTimeout = setTimeout(() => { req.destroy(); done(null); }, 8000);
 
     const done = (version) => {
@@ -235,32 +252,41 @@ function checkForUpdate(signal) {
       resolve(version);
     };
 
-    const req = https.get(`https://registry.npmjs.org/${pkg.name}/latest`, { timeout: 3000, signal }, (res) => {
-      let data = "";
+    const onResponse = res => {
       res.on("error", () => done(null));
       res.on("aborted", () => done(null));
+      if (res.statusCode !== 200 || res.headers["content-range"]) {
+        res.destroy();
+        return done(null);
+      }
+      const chunks = [];
+      let bytes = 0;
       res.on("data", chunk => {
-        if (data.length + chunk.length > 1024 * 1024) {
+        bytes += chunk.length;
+        if (bytes > 1024 * 1024) {
           res.destroy();
           done(null);
-        } else data += chunk;
+        } else chunks.push(chunk);
       });
       res.on("end", () => {
+        if (resolved || !res.complete) return done(null);
         try {
-          const latest = JSON.parse(data);
-          if (/^\d+\.\d+\.\d+$/.test(latest.version) && compareVersions(latest.version, pkg.version) > 0) {
-            done(latest.version);
-          } else {
-            done(null);
-          }
-        } catch (e) {
+          const latest = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, bytes)));
+          const latestVersion = packageVersion(latest, pkg.name);
+          done(latestVersion && globalThis.Bun.semver.order(latestVersion, pkg.version) > 0 ? latestVersion : null);
+        } catch {
           done(null);
         }
       });
-    });
+    };
 
-    req.on("error", () => done(null));
-    req.on("timeout", () => { req.destroy(); done(null); });
+    try {
+      req = https.get(`https://registry.npmjs.org/${pkg.name}/latest`, { timeout: 3000, signal }, onResponse);
+      req.on("error", () => done(null));
+      req.on("timeout", () => { req.destroy(); done(null); });
+    } catch {
+      done(null);
+    }
   });
 }
 
@@ -275,6 +301,8 @@ catch (error) {
   process.exit(1);
 }
 const { directory: standaloneDir, serverPath } = serverRuntime;
+const packaged = standaloneDir === path.join(__dirname, "app");
+const installType = process.env.KITSUNE_ROUTER_INSTALL_TYPE === "docker" ? "docker" : packaged ? "cli" : "source";
 
 // Show interface selection menu
 async function showInterfaceMenu(latestVersion) {
@@ -291,27 +319,16 @@ async function showInterfaceMenu(latestVersion) {
   const subtitle = `🚀 Server: \x1b[32mhttp://${displayHost}:${port}\x1b[0m${tunnelStatus}`;
 
   const menuItems = [];
-
-  if (latestVersion) {
-    menuItems.push({ label: `Update to v${latestVersion} (current: v${pkg.version})`, icon: "⬆" });
-  }
-
+  if (latestVersion) menuItems.push({ label: `Update to v${latestVersion} (current: v${pkg.version})`, action: "update" });
   menuItems.push(
-    { label: "Web UI (Open in Browser)", icon: "🌐" },
-    { label: "Terminal UI (Interactive CLI)", icon: "💻" },
-    { label: "Hide to Tray (Background)", icon: "🔔" },
-    { label: "Exit", icon: "🚪" }
+    { label: "Web UI (Open in Browser)", action: "web" },
+    { label: "Terminal UI (Interactive CLI)", action: "terminal" }
   );
+  if (!trayDisabled) menuItems.push({ label: "Hide to Tray (Background)", action: "hide" });
+  menuItems.push({ label: "Exit", action: "exit" });
 
   const selected = await selectMenu(`Choose Interface (v${pkg.version})`, menuItems, 0, subtitle);
-
-  const offset = latestVersion ? 1 : 0;
-
-  if (latestVersion && selected === 0) return "update";
-  if (selected === offset) return "web";
-  if (selected === offset + 1) return "terminal";
-  if (selected === offset + 2) return "hide";
-  return "exit";
+  return menuItems[selected]?.action ?? "exit";
 }
 
 const MAX_RESTARTS = 2;
@@ -333,6 +350,9 @@ function startServer() {
   let trayAvailable = false;
   const managed = path.basename(serverPath) === "custom-server.js";
   let interfaceStarted = false;
+  let boundAddress;
+  let handoff = process.env.KITSUNE_ROUTER_LAUNCH_HANDOFF === "1";
+  delete process.env.KITSUNE_ROUTER_LAUNCH_HANDOFF;
 
   function releaseTerminal() {
     if (!interactive) return;
@@ -368,10 +388,30 @@ function startServer() {
     process.exit(code || result.code);
   }
 
-  // A replacement launcher belongs to the updater until its own managed
-  // listener is ready. Don't orphan a booting server if that handoff fails.
+  // A replacement belongs to the old launcher until it accepts the exact
+  // listener, package and requested desktop mode. EOF before that is a stop.
   const lostParent = () => { void finish(1); };
+  if (handoff && (!managed || !process.connected)) return lostParent();
   if (managed && process.connected) process.once("disconnect", lostParent);
+
+  function confirmListener(child) {
+    const send = message => {
+      try { process.send(message, error => { if (error) lostParent(); }); }
+      catch { lostParent(); }
+    };
+    const announce = () => {
+      process.off("disconnect", lostParent);
+      send({ type: "kitsune-router:listening", port });
+    };
+    if (!handoff) return announce();
+    process.once("message", reply => {
+      if (reply?.type !== "kitsune-router:accept-handoff" || reply.port !== port ||
+          server !== child || shutdown.signal.aborted || (trayMode && !trayAvailable)) return lostParent();
+      handoff = false;
+      announce();
+    });
+    send({ type: "kitsune-router:handoff-ready", port, address: boundAddress, version: pkg.version, tray: trayMode });
+  }
 
   process.on("SIGINT", () => { void finish(); });
   process.on("SIGTERM", () => { void finish(); });
@@ -381,7 +421,7 @@ function startServer() {
   const latestVersionPromise = checkForUpdate(shutdown.signal);
   function initTrayIcon() {
     if (trayStartup) return trayStartup;
-    if (supervised || (!trayMode && process.env.TRAY_MODE === "0")) return Promise.resolve(false);
+    if (supervised || trayDisabled) return Promise.resolve(false);
     const { signal } = shutdown;
     trayStartup = (async () => {
       try {
@@ -411,7 +451,7 @@ function startServer() {
           const { initTray, killTray } = require("./src/cli/tray/tray");
           closeTray = killTray;
           initTray({
-            port,
+            port, host: boundAddress, smol,
             onQuit: () => finish(),
             onOpenDashboard: () => openBrowser(url),
             onReady: () => settle(true),
@@ -485,22 +525,28 @@ function startServer() {
           console.log(`Kitsune Router is running in tray (PID: ${process.pid}). Dashboard: ${url}`);
           return;
         }
+        if (!managed) {
+          const { pause } = require("./src/cli/utils/input");
+          await pause("This server cannot confirm a background handoff. Press Enter to return...");
+          continue;
+        }
         const stopped = await cleanup();
         if (exiting) return;
         if (stopped.code) return finish(stopped.code);
         const background = spawn(runtime.command, [
-          ...RUNTIME_FLAGS, __filename, "--tray", "--skip-update", "-p", String(port), "--host", host,
-        ], { detached: true, stdio: "ignore", windowsHide: true });
-        background.once("error", () => {
-          console.error("Background launcher could not start.");
-          void finish(1);
+          ...RUNTIME_FLAGS, __filename, "--tray", "--skip-update", "-p", String(port), "--host", boundAddress,
+        ], {
+          detached: true, stdio: ["ignore", "ignore", "ignore", "ipc"], windowsHide: true,
+          env: { ...process.env, KITSUNE_ROUTER_LAUNCH_HANDOFF: "1",
+            ...(recoveryMode ? { KITSUNE_ROUTER_DISABLE_MITM: "1" } : {}) },
         });
-        background.once("spawn", () => {
-          background.unref();
-          console.log(`Background launcher started (PID: ${background.pid}). Dashboard: ${url}`);
-          void finish();
-        });
-        return;
+        const started = await waitForLauncher(background, { port, address: boundAddress, version: pkg.version, tray: true });
+        if (!started) {
+          console.error("Background launcher did not confirm the server and tray. Restart the gateway manually.");
+          return finish(1);
+        }
+        console.log(`Background launcher started (PID: ${background.pid}). Dashboard: ${url}`);
+        return finish();
       }
     }
   }
@@ -508,7 +554,7 @@ function startServer() {
   function onCrash(code, signal, stable) {
     const reason = signal ? `signal=${signal}` : `code=${code}`;
     const failure = code > 0 && code <= 255 ? code : 1;
-    if (supervised) {
+    if (supervised || handoff) {
       console.error(`Server exited (${reason}).`);
       void finish(failure);
       return;
@@ -535,9 +581,12 @@ function startServer() {
   async function launch() {
     if (shutdown.signal.aborted) return;
     try {
-      const address = await checkListenAddress(host, port);
+      const address = await checkListenAddress(boundAddress ?? host, port);
       if (shutdown.signal.aborted) return;
-      const logs = foreground || showLog ? "inherit" : "ignore";
+      // Pin restarts and desktop handoffs to the same local interface. A DNS
+      // change must not move the listener out from under the terminal client.
+      boundAddress = address;
+      const logs = !noLogs && (foreground || showLog) ? "inherit" : "ignore";
       const child = spawn(runtime.command, [...RUNTIME_FLAGS, serverPath], {
         cwd: standaloneDir,
         // Keep the referenced server in its own POSIX process group. A
@@ -552,6 +601,7 @@ function startServer() {
           PORT: String(port),
           HOSTNAME: address,
           TRAY_MODE: trayMode ? "1" : "0",
+          KITSUNE_ROUTER_INSTALL_TYPE: installType,
           KITSUNE_ROUTER_LAUNCH_ADDRESS: address,
           ...(recoveryMode ? { KITSUNE_ROUTER_DISABLE_MITM: "1" } : {}),
         },
@@ -571,13 +621,13 @@ function startServer() {
           if (child.connected) child.send({ type: "kitsune-router:update-rejected", id: message.id, port }, () => {});
         };
         // Source builds and supervised services have an external upgrade owner.
-        if (!readyAt || supervised || stopping || update || standaloneDir !== path.join(__dirname, "app") ||
+        if (!readyAt || supervised || handoff || stopping || update || !packaged || installType === "docker" ||
             message.packageName !== pkg.name) return reject();
         try {
           const { prepareUpdate } = require(path.join(standaloneDir, "src/lib/updater/updater.js"));
           update = prepareUpdate({
             child, message, address, port, directory: __dirname, pkg, tray: trayMode || inTray,
-            showLog, recoveryMode, onCancel: () => { update = null; },
+            showLog, smol, recoveryMode, onCancel: () => { update = null; },
           });
         } catch { reject(); }
       });
@@ -615,10 +665,10 @@ function startServer() {
         return finish(1);
       }
       readyAt = Date.now();
-      if (managed && process.connected && typeof process.send === "function") {
-        process.off("disconnect", lostParent);
-        process.send({ type: "kitsune-router:listening", port }, error => { if (error) lostParent(); });
+      if (handoff && trayMode) {
+        if (!await initTrayIcon() || !trayAvailable || server !== child || shutdown.signal.aborted) return finish(1);
       }
+      if (managed && process.connected && typeof process.send === "function") confirmListener(child);
       await showInterface(reachable);
     } catch (error) {
       if (exiting) return;

@@ -1,146 +1,110 @@
 import { buildClineHeaders } from "../shared/clineAuth.js";
 import { proxyAwareFetch } from "../utils/proxyFetch.js";
+import { isAccountRoutingFailure } from "../utils/accountTransport.js";
+import { retryVetoed } from "../config/accountTransport.js";
+import { MODEL_CATALOG_TIMEOUT_MS } from "../config/modelCatalog.js";
+import { catalogModelFields, catalogRouteOptions, readCatalogPage, shareCatalogRead } from "../utils/modelCatalog.js";
+import { getDbImportGeneration } from "../../src/lib/db/helpers/importGeneration.js";
+import { catalogAllowed, catalogDenial, catalogIdentity, inspectCatalogPage, inspectCatalogResponse } from "./catalogAccess.js";
+import { getRefreshProxyKey } from "./tokenRefresh/dedup.js";
+import { refreshPolicy, validToken } from "./tokenRefresh/grant.js";
 
-const CLINEPASS_MODELS_ENDPOINT = "https://api.cline.bot/api/v1/models";
-// Cline's free tier is published here, not in /api/v1/models: the catalog
-// endpoint carries no `cline-free/*` ids at all. Cline's own SDK calls this
-// feed unauthenticated (sdk/packages/core/src/services/llms/cline-recommended-models.ts),
-// so no Authorization header is sent — adding one would only make the request
-// fail on a header the endpoint ignores.
-const CLINE_RECOMMENDED_MODELS_ENDPOINT = "https://api.cline.bot/api/v1/ai/cline/recommended-models";
-const FETCH_TIMEOUT_MS = 5000;
+const MODELS_URL = "https://api.cline.bot/api/v1/models";
+// Cline publishes clinePass[] and free[] separately from the account catalog.
+// The recommendation feed is public: never attach OAuth or API-key headers.
+const RECOMMENDATIONS_URL = "https://api.cline.bot/api/v1/ai/cline/recommended-models";
+const PASS_PREFIX = "cline-pass/";
 
-/**
- * Build request headers for the ClinePass /models endpoint (Cline's upstream API).
- * - API keys are sent as plain Bearer tokens.
- * - OAuth access tokens must carry the WorkOS `workos:` prefix (handled by buildClineHeaders).
- */
-function buildModelListHeaders(token, isApiKey) {
-  if (isApiKey) {
-    return {
-      Accept: "application/json",
-      Authorization: `Bearer ${token}`,
-    };
-  }
-  return buildClineHeaders(token, { Accept: "application/json" });
+export function isClinePassModel(id) {
+  return id.startsWith(PASS_PREFIX);
 }
 
-/**
- * Internal: fetch the raw model list from Cline's /models endpoint.
- * Returns the parsed array or null on any failure.
- */
-async function fetchClineRawModels(credentials, proxyOptions = null) {
-  const isApiKey = Boolean(credentials?.apiKey);
-  const token = isApiKey ? credentials.apiKey : credentials?.accessToken;
-  if (!token) return null;
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-
-  try {
-    const headers = buildModelListHeaders(token, isApiKey);
-
-    const response = await proxyAwareFetch(CLINEPASS_MODELS_ENDPOINT, {
-      method: "GET",
-      headers,
-      signal: controller.signal,
-    }, proxyOptions);
-
-    if (!response.ok) return null;
-
-    const json = await response.json();
-    const rawList = Array.isArray(json) ? json : json?.data;
-    return Array.isArray(rawList) ? rawList : null;
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
+function listedModels(rows, pass) {
+  if (!Array.isArray(rows)) return null;
+  const models = new Map();
+  for (const row of rows) {
+    const id = row?.id;
+    if (typeof id !== "string" || !id.trim() || id !== id.trim() || id === PASS_PREFIX) return null;
+    if (isClinePassModel(id) !== pass || models.has(id)) continue;
+    const name = typeof row.name === "string" && row.name.trim() ? row.name : id;
+    models.set(id, { id, name, ...catalogModelFields(row) });
   }
+  return models;
 }
 
-/**
- * Fetch ClinePass live model catalog from Cline's /models endpoint.
- * Returns only models with the cline-pass/ prefix.
- *
- * @param {object} credentials - Connection credentials ({ accessToken, apiKey })
- * @returns {Promise<{ models: { id: string, name: string }[] } | null>}
- */
-export async function resolveClinepassModels(credentials, { proxyOptions = null } = {}) {
-  const rawList = await fetchClineRawModels(credentials, proxyOptions);
-  if (!rawList) return null;
+async function resolveCatalog(provider, credentials, options) {
+  const { signal, isCurrent, importRevision } = options;
+  signal?.throwIfAborted();
+  const token = credentials?.apiKey || credentials?.accessToken;
+  if (!validToken(token) || !catalogAllowed(credentials, provider)) return null;
+  const pass = provider === "clinepass";
+  const generation = getDbImportGeneration();
+  const identity = catalogIdentity(credentials, importRevision);
+  const selected = refreshPolicy(credentials, options.proxyOptions);
+  const route = selected ? Object.freeze({ ...selected }) : null;
+  const routeId = getRefreshProxyKey(catalogRouteOptions(route));
+  const current = () => generation === getDbImportGeneration() && catalogAllowed(credentials, provider)
+    && identity === catalogIdentity(credentials, importRevision) && routeId === getRefreshProxyKey(catalogRouteOptions(route));
 
-  const models = rawList
-    .filter((m) => typeof m?.id === "string" && m.id.startsWith("cline-pass/"))
-    .map((m) => ({
-      id: m.id,
-      name: m.name || m.id,
-    }));
+  async function read(feed) {
+    if (isCurrent && !await isCurrent(signal)) return null;
+    signal?.throwIfAborted();
+    if (!current()) return null;
+    const url = feed ? RECOMMENDATIONS_URL : MODELS_URL;
+    const key = `${provider}:${feed}:${generation}:${identity}:${routeId}`;
+    try {
+      const rows = await shareCatalogRead(key, signal, MODEL_CATALOG_TIMEOUT_MS, async transport => {
+        const headers = { Accept: "application/json" };
+        if (!feed) {
+          if (credentials.apiKey) headers.Authorization = `Bearer ${token}`;
+          else Object.assign(headers, buildClineHeaders(token));
+        }
+        const response = await proxyAwareFetch(url, {
+          method: "GET", headers, signal: transport, redirect: "error", cache: "no-store",
+        }, route);
+        if (!feed) await inspectCatalogResponse(provider, response, transport);
+        if (!response.ok || response.redirected || transport.aborted) {
+          if (feed) void response.body?.cancel().catch(() => {});
+          transport.throwIfAborted();
+          // An unavailable public feed can fall back to the account endpoint.
+          // A refusal or retry veto is not permission for another dispatch.
+          if (!feed || response.redirected || retryVetoed(response) || [401, 403, 429].includes(response.status)) return null;
+          return new Map();
+        }
+        const data = await readCatalogPage(response, transport, undefined, undefined,
+          feed ? undefined : page => inspectCatalogPage(provider, page));
+        const list = feed ? data?.[pass ? "clinePass" : "free"] : Array.isArray(data) ? data : data?.data;
+        return listedModels(list, pass) ?? (feed ? new Map() : null);
+      });
+      return rows;
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (catalogDenial(error) || isAccountRoutingFailure(error)) throw error;
+      return feed && error?.name !== "TimeoutError" ? new Map() : null;
+    }
+  }
 
-  return models.length ? { models } : null;
+  const models = await read(pass);
+  if (!models || !current()) return null;
+  let result = models;
+  if (pass && !models.size) result = await read(false);
+  if (!pass) {
+    // A failed additive feed cannot erase a complete authenticated listing.
+    const free = await read(true);
+    if (free?.size) {
+      result = new Map(models);
+      for (const [id, row] of free) if (!result.has(id)) result.set(id, row);
+    }
+  }
+  if (isCurrent && !await isCurrent(signal)) return null;
+  signal?.throwIfAborted();
+  return result?.size && current() ? { models: structuredClone([...result.values()]) } : null;
 }
 
-/**
- * Fetch Cline's recommended-models feed and return only its `free[]` tier.
- * Returns null on any failure — the free tier is additive, so a dead feed must
- * never take the /api/v1/models catalog down with it.
- * @param {{accessToken?: string, apiKey?: string}} credentials
- * @returns {Promise<{id: string, name: string}[] | null>}
- */
-async function fetchClineFreeTierModels(proxyOptions = null) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-
-  try {
-    const response = await proxyAwareFetch(CLINE_RECOMMENDED_MODELS_ENDPOINT, {
-      method: "GET",
-      headers: { Accept: "application/json" },
-      signal: controller.signal,
-    }, proxyOptions);
-
-    if (!response.ok) return null;
-
-    const json = await response.json();
-    const free = Array.isArray(json?.free) ? json.free : [];
-    if (!free.length) return null;
-
-    return free
-      .filter((m) => typeof m?.id === "string" && m.id.trim() !== "")
-      .map((m) => ({ id: m.id, name: m.name || m.id }));
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
+export function resolveClinepassModels(credentials, options = {}) {
+  return resolveCatalog("clinepass", credentials, options);
 }
 
-/**
- * Fetch Cline live model catalog from Cline's /models endpoint.
- * Unlike resolveClinepassModels, this returns ALL models (including
- * free-tier models like z-ai/glm-5.3-flash) without the cline-pass/ prefix filter.
- *
- * @param {object} credentials - Connection credentials ({ accessToken, apiKey })
- * @returns {Promise<{ models: { id: string, name: string }[] } | null>}
- */
-export async function resolveClineModels(credentials, { proxyOptions = null } = {}) {
-  const rawList = await fetchClineRawModels(credentials, proxyOptions);
-  if (!rawList) return null;
-
-  const models = rawList
-    .filter((m) => typeof m?.id === "string" && m.id.trim() !== "")
-    .map((m) => ({
-      id: m.id,
-      name: m.name || m.id,
-    }));
-
-  // Free tier: /api/v1/models lists no `cline-free/*` ids, so merge the feed's
-  // free[] in. First writer wins on a shared id, keeping the catalog's entry
-  // for anything the two sources agree on.
-  const freeTier = await fetchClineFreeTierModels(proxyOptions);
-  const byId = new Map(models.map((m) => [m.id, m]));
-  for (const m of freeTier || []) {
-    if (!byId.has(m.id)) byId.set(m.id, m);
-  }
-  const merged = Array.from(byId.values());
-
-  return merged.length ? { models: merged } : null;
+export function resolveClineModels(credentials, options = {}) {
+  return resolveCatalog("cline", credentials, options);
 }

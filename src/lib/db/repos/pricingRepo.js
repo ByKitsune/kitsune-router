@@ -3,7 +3,9 @@ import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { makeKv } from "../helpers/kvStore.js";
 import { getScopedCache, readScopeRevision } from "../helpers/scopedCache.js";
 import { canonicalizeProviderId, getDeclaredUpstreamModelId, getProviderIdentityTokens } from "open-sse/providers/identity.js";
-import { getCustomPricingProvider, PRICING_RATE_FIELDS } from "open-sse/config/pricingConfig.js";
+import { getCustomPricingProvider, pricingTierAlias, PRICING_RATE_FIELDS } from "open-sse/config/pricingConfig.js";
+import { getCodexContextBase } from "open-sse/config/codexRateCard.js";
+import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
 import { getTimeOfUsePricing, parsePricingTimestamp } from "open-sse/config/timeOfUsePricing.js";
 import { gatewayQuote } from "open-sse/providers/metadata/gatewayQuote.js";
 import { hasModelsDevPricingEstimate, getModelsDevPricingStatus } from "open-sse/providers/metadata/modelsDevPricing.js";
@@ -25,7 +27,12 @@ export async function getSavedPricing() {
 // Shared display/billing merge: choose one saved row, exact token first. Missing
 // fields inherit static metadata, not a conflicting row saved under another alias.
 function savedQuote(userPricing, provider, model, defaultsModel) {
-  let base;
+  // Match the whole decorated ID under every provider spelling before trying
+  // the effort-free route, then the known Codex text product without [1m].
+  const plain = defaultsModel.endsWith("]") && canonicalizeProviderId(provider) === "codex"
+    ? getCodexContextBase(defaultsModel) : null;
+  const route = plain && defaultsModel.replace(/^(?:cx|codex)\//, "");
+  let base, context, unmarked;
   for (const token of getProviderIdentityTokens(provider)) {
     if (!Object.hasOwn(userPricing, token)) continue;
     const models = userPricing[token];
@@ -33,8 +40,11 @@ function savedQuote(userPricing, provider, model, defaultsModel) {
     if (Object.hasOwn(models, model)) return models[model];
     // A literal effort override under any alias beats a base-model fallback.
     if (model !== defaultsModel && base === undefined && Object.hasOwn(models, defaultsModel)) base = models[defaultsModel];
+    if (route && route !== defaultsModel && context === undefined && Object.hasOwn(models, route)) context = models[route];
+    if (plain && unmarked === undefined && Object.hasOwn(models, plain)) unmarked = models[plain];
   }
-  return base;
+  if (base !== undefined) return base;
+  return context === undefined ? unmarked : context;
 }
 
 function resolvePricing(userPricing, provider, model, resolveConst, defaultsModel = model, recordOverrideProvenance = false) {
@@ -55,11 +65,11 @@ function mergeQuote(defaults, saved, recordOverrideProvenance = false) {
     merged.provenance = { ...defaults.provenance,
       inheritedFields: defaults.provenance.inheritedFields.filter(field => !Object.hasOwn(saved, field)),
       overriddenFields };
-  } else if (recordOverrideProvenance && overriddenFields.length) {
+  } else if ((recordOverrideProvenance || defaults?.provenance?.meters) && overriddenFields.length) {
     merged.provenance = { kind: "operator-override", overriddenFields };
-    if (["codex-api-equivalent", "claude-api-equivalent"].includes(defaults?.provenance?.kind)) {
-      // Preserve the source of inherited fields, including an implied speed
-      // tier on historical Codex routes with no recorded delivered tier.
+    if (defaults?.provenance?.meters || ["codex-api-equivalent", "claude-api-equivalent"].includes(defaults?.provenance?.kind)) {
+      // Keep independent modality meters and implied subscription speed on
+      // the inherited components only. An explicit null or zero still wins.
       merged.provenance.reference = defaults.provenance;
     }
   }
@@ -87,7 +97,12 @@ function mergeQuote(defaults, saved, recordOverrideProvenance = false) {
   if (saved?.service_tiers && typeof saved.service_tiers === "object") {
     const tiers = { ...defaults?.service_tiers };
     for (const [tier, quote] of Object.entries(saved.service_tiers)) {
-      tiers[tier] = quote === null ? null : mergeQuote(defaults?.service_tiers?.[tier], quote);
+      const alias = pricingTierAlias(tier);
+      const useAlias = alias && defaults?.service_tiers && !Object.hasOwn(defaults.service_tiers, tier)
+        && Object.hasOwn(defaults.service_tiers, alias);
+      const published = defaults?.service_tiers?.[useAlias ? alias : tier];
+      tiers[tier] = quote === null ? null : mergeQuote(published, quote);
+      if (useAlias && !Object.hasOwn(saved.service_tiers, alias)) tiers[alias] = tiers[tier];
     }
     merged.service_tiers = tiers;
   }
@@ -340,7 +355,14 @@ function defaultResolver(resolveConst, node, options = {}, getReviewedModelMetad
 }
 
 function pricingModelId(provider, model, stripThinkingSuffix, hasLiteral) {
-  const base = stripThinkingSuffix(model);
+  let base = stripThinkingSuffix(model);
+  if (model.endsWith("]") && canonicalizeProviderId(provider) === "codex") {
+    const { model: inner, contextMarker } = stripModelContextMarker(model);
+    if (contextMarker) {
+      const text = stripThinkingSuffix(inner);
+      if (text !== inner) base = `${text}[${contextMarker}]`;
+    }
+  }
   // Only synthetic effort suffixes inherit the base quote (#4635). Plain
   // model IDs need no additional catalog lookup to establish this.
   return base === model || hasLiteral(provider, model) ? model : base;

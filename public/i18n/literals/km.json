@@ -1,4 +1,12 @@
 {
+  "Add all active models": "បន្ថែមម៉ូដែលសកម្មទាំងអស់",
+  "Add by ID": "បន្ថែមតាម ID",
+  "All pages": "ទំព័រទាំងអស់",
+  "Average": "មធ្យម",
+  "Provider default": "លំនាំដើមរបស់អ្នកផ្តល់សេវា",
+  "Release notes": "កំណត់ចំណាំកំណែ",
+  "Upstream API": "API របស់អ្នកផ្តល់សេវា",
+  "Weekly": "ប្រចាំសប្តាហ៍",
   "($/1M tokens). Example: An input rate of 2.50 means $2.50 per 1,000,000 input tokens.": "($/1M tokens)។ ឧទាហរណ៍៖ អត្រា input 2.50 មានន័យថា $2.50 ក្នុង input tokens ចំនួន 1,000,000",
   "($/1M tokens). Example: Input rate of 2.50 means $2.50 per 1,000,000 input tokens.": "($/1M tokens)។ ឧទាហរណ៍៖ អត្រា Input 2.50 មានន័យថា $2.50 ក្នុង input tokens ចំនួន 1,000,000",
   "(Caveman)": "(Caveman)",

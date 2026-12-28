@@ -1,11 +1,12 @@
 // HuggingFace Inference API — returns binary image
-import { nowSec, readImageProviderBytes } from "./_base.js";
-import { detectImageMime } from "../../translator/concerns/image.js";
+import { nowSec, readImageProviderBytes, readImageProviderJson } from "./_base.js";
 import { PROVIDER_MEDIA } from "../../providers/index.js";
 
 const BASE_URL = PROVIDER_MEDIA["huggingface"]?.imageConfig?.baseUrl;
 
 export default {
+  singleImage: true,
+  responseFormat: "b64_json",
   buildUrl: (model) => `${BASE_URL}/${model}`,
   buildHeaders: (creds) => {
     const headers = { "Content-Type": "application/json" };
@@ -14,12 +15,12 @@ export default {
     return headers;
   },
   buildBody: (_model, body) => ({ inputs: body.prompt }),
-  // HF returns raw image bytes — convert to b64_json
-  async parseResponse(response, { clientSignal } = {}) {
+  async parseResponse(response, { clientSignal, binaryOutput } = {}) {
+    if (response.headers.get("content-type")?.toLowerCase().includes("application/json")) {
+      return readImageProviderJson(response, clientSignal);
+    }
     const buf = await readImageProviderBytes(response, clientSignal);
-    if (!detectImageMime(buf)) throw new Error("Image provider did not return an image");
-    const base64 = buf.toString("base64");
-    return { created: nowSec(), data: [{ b64_json: base64 }] };
+    return binaryOutput ? buf : { created: nowSec(), data: [{ b64_json: buf.toString("base64") }] };
   },
   normalize: (responseBody) => responseBody,
 };

@@ -1,5 +1,5 @@
 import { hasInvalidUsageCounters } from "../translator/concerns/usage.js";
-import { ROLE } from "../translator/schema/roles.js";
+import { RESPONSES_ITEM, ROLE } from "../translator/schema/index.js";
 
 // Provider accounting only: never search prompts, choices, arbitrary error
 // text or requested budgets for words that look like a token count.
@@ -50,12 +50,10 @@ export function hasResponseWork(source) {
     if (hasInvalidUsageCounters(source, "ollama") || Number(source.prompt_eval_count) > 0 ||
         Number(source.eval_count) > 0 || Number(source.prompt_eval_cached_count) > 0) return true;
   }
-  if (source.message?.role === ROLE.ASSISTANT && (source.message.content || source.message.thinking || source.message.tool_calls?.length)) return true;
+  if (source.message?.role === ROLE.ASSISTANT && (source.message.content?.length || source.message.thinking || source.message.tool_calls?.length)) return true;
   const event = source.event;
   if (event && typeof event === "object" && (workInEnvelope(event) || workInEnvelope(event.response) ||
-      workInEnvelope(event.message) || event.type === "content_block_start" || event.type === "content_block_delta" ||
-      event.type === "response.output_item.added" || event.type === "response.output_text.delta" ||
-      event.type === "response.function_call_arguments.delta")) return true;
+      workInEnvelope(event.message))) return true;
   if (source.statusCodeValue != null && source.body) {
     let body = source.body;
     if (typeof body === "string" && body.trimStart().startsWith("{")) {
@@ -66,8 +64,28 @@ export function hasResponseWork(source) {
   return false;
 }
 
+// A relay can place an already-started event directly in an HTTP failure
+// instead of wrapping it in `event`. Never look inside input or metadata.
+const generatedEvents = new Set([
+  "content_block_start", "content_block_delta", "content_block_stop",
+  "response.output_item.added", "response.output_item.done", "response.output_text.delta", "response.output_text.done",
+  "response.function_call_arguments.delta", "response.function_call_arguments.done", "response.custom_tool_call_input.delta",
+  "response.reasoning_summary_text.delta", "response.reasoning_text.delta", "response.refusal.delta",
+  "response.image_generation_call.partial_image", "response.output_audio.delta",
+]);
+
 function workInEnvelope(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  // An empty Responses opener is still preflight, not generated content.
+  // Even such a frame can carry an independent metering report below.
+  if (generatedEvents.has(value.type) && !(value.type.endsWith(".delta") && value.delta === "")) {
+    const item = value.item;
+    if (value.type !== "response.output_item.added" || item?.type !== RESPONSES_ITEM.REASONING ||
+        !Array.isArray(item.summary) || item.summary.length || item.encrypted_content || item.content?.length) return true;
+  }
+  if (value.type === "message_start" && (hasIncurredUsage(value.message?.usage) || hasInvalidUsageCounters(value.message?.usage))) return true;
+  if (value.role === ROLE.ASSISTANT && (value.content?.length || value.thinking || value.tool_calls?.length || value.refusal)) return true;
+  if (value.object === "response" && (value.output_text || value.encrypted_content || value.refusal)) return true;
   return hasIncurredUsage(value.usage) || hasInvalidUsageCounters(value.usage)
     || (value.totalUsage && (hasIncurredUsage(value.totalUsage) || hasInvalidUsageCounters(value.totalUsage, "commandcode")))
     || hasIncurredUsage(value.usageMetadata) || hasIncurredUsage(value.usage_metadata)

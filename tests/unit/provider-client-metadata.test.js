@@ -88,6 +88,15 @@ describe("paged quota account metadata", () => {
     });
   });
 
+  it("exposes the Claude billing guard only as an enabled boolean on a Claude OAuth connection", async () => {
+    const caps = { requireExtraUsageOff: true, weekly: 80 };
+    await add("claude", { quotaCaps: caps });
+    await add("codex", { quotaCaps: caps });
+    const { connections } = await (await call()).json();
+    expect(connections.find(row => row.provider === "claude").quotaCaps).toEqual(caps);
+    expect(connections.find(row => row.provider === "codex").quotaCaps).toEqual({ weekly: 80 });
+  });
+
   it("pages the CLI's eligible accounts without dropping numeric IDs, limits, expiry or scheduling metadata", async () => {
     const fields = {
       name: "Second", email: "work@example.test", priority: 2, globalPriority: 0, defaultModel: "gpt-6.2-sol",

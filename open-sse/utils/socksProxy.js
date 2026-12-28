@@ -9,13 +9,17 @@
 import tls from "node:tls";
 import { connect, isIP } from "node:net";
 import { SocksClient } from "socks";
+import { UPSTREAM_TCP_KEEPALIVE_INITIAL_DELAY_MS } from "../config/accountTransport.js";
 
 export function isSocksProxyUrl(value) {
-  return /^socks[45]h?:\/\//i.test(String(value || ""));
+  return /^socks(?:4a?|5h?):\/\//i.test(String(value || ""));
 }
 
 function parseSocksProxy(url) {
   const parsed = new URL(url);
+  if (!isSocksProxyUrl(parsed.href) || !parsed.hostname || parsed.port === "0") {
+    throw new TypeError("Invalid SOCKS proxy URL");
+  }
   const proxy = {
     host: parsed.hostname.replace(/^\[|\]$/g, ""),
     port: Number(parsed.port) || 1080,
@@ -46,10 +50,14 @@ export function createSocksConnect(proxyUrl, connectTimeoutMs) {
       clearTimeout(timer);
       opts.signal?.removeEventListener("abort", onAbort);
       socket?.removeListener("error", finish);
+      socket?.removeListener("close", onClose);
       if (error) socket?.destroy();
       callback(error, error ? undefined : socket);
     };
-    const onAbort = () => finish(opts.signal.reason);
+    const onClose = () => finish(Object.assign(new Error("SOCKS connection closed during handshake"), {
+      code: "ECONNRESET",
+    }));
+    const onAbort = () => finish(opts.signal.reason ?? new DOMException("Aborted", "AbortError"));
     const timer = setTimeout(() => finish(Object.assign(new Error("SOCKS connection timed out"), {
       code: "UND_ERR_CONNECT_TIMEOUT",
     })), connectTimeoutMs);
@@ -58,7 +66,9 @@ export function createSocksConnect(proxyUrl, connectTimeoutMs) {
     opts.signal?.addEventListener("abort", onAbort, { once: true });
     try {
       socket = connect(proxy.port, proxy.host);
+      socket.setKeepAlive(true, UPSTREAM_TCP_KEEPALIVE_INITIAL_DELAY_MS);
       socket.once("error", finish);
+      socket.once("close", onClose);
       socket.once("connect", () => {
         if (settled) return;
         SocksClient.createConnection({
@@ -67,6 +77,7 @@ export function createSocksConnect(proxyUrl, connectTimeoutMs) {
           if (settled) return;
           if (opts.protocol !== "https:") { finish(null); return; }
           socket.removeListener("error", finish);
+          socket.removeListener("close", onClose);
           const hostname = opts.servername || opts.hostname;
           socket = tls.connect({
             socket, host: opts.hostname,
@@ -78,6 +89,7 @@ export function createSocksConnect(proxyUrl, connectTimeoutMs) {
           });
           socket.once("secureConnect", () => finish(null));
           socket.once("error", finish);
+          socket.once("close", onClose);
         }).catch(finish);
       });
     } catch (error) { finish(error); }

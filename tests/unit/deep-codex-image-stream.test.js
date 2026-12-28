@@ -64,6 +64,30 @@ describe("legacy Codex image SSE completion and ownership", () => {
     } finally { source.release(); await pending; }
   });
 
+  it("preserves every completed output once across repeated item and terminal snapshots", async () => {
+    const second = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+    const output = [image, second].map(result => ({ type: "image_generation_call", result, status: "completed" }));
+    const source = upstream([imageDone + event("response.output_item.done", { item: output[1] }) +
+      event("response.completed", { response: { output, usage: rawUsage } })], { close: true });
+    const onUsage = vi.fn();
+    const { sseResponse } = await codex.parseResponse(source.response, { streamToClient: true, onUsage });
+    const wire = await sseResponse.text();
+    expect(JSON.parse(wire.split("event: done\ndata: ")[1]).data).toEqual([{ b64_json: image }, { b64_json: second }]);
+    expect(onUsage).toHaveBeenCalledExactlyOnceWith(usage);
+  });
+
+  it.each([{ status: "failed", result: image }, { result: "broken" }])("does not report an incomplete batch as the last valid image %#", async bad => {
+    const source = upstream([event("response.completed", { response: {
+      output: [{ type: "image_generation_call", ...bad }, { type: "image_generation_call", result: image }], usage: rawUsage,
+    } })], { close: true });
+    const onUsage = vi.fn();
+    const { sseResponse } = await codex.parseResponse(source.response, { streamToClient: true, onUsage });
+    const wire = await sseResponse.text();
+    expect(wire).toContain("image_not_returned");
+    expect(wire).not.toMatch(/event: done|b64_json/);
+    expect(onUsage).toHaveBeenCalledExactlyOnceWith(usage, { status: "error" });
+  });
+
   it("reports the latest measured token counts and details in the legacy done event", async () => {
     const finalUsage = { input_tokens: 8, output_tokens: 5, total_tokens: 13,
       input_tokens_details: { cached_tokens: 3 }, output_tokens_details: { reasoning_tokens: 2 } };
@@ -152,7 +176,7 @@ describe("legacy Codex image SSE completion and ownership", () => {
   });
 
   it("retains already-received usage after a partial-image frame when downstream cancels", async () => {
-    const source = upstream([event("response.image_generation_call.partial_image", { partial_image_b64: "cGFydGlhbA==", partial_image_index: 0 }) + inProgressUsage], { hungCancel: true });
+    const source = upstream([event("response.image_generation_call.partial_image", { partial_image_b64: image, partial_image_index: 0 }) + inProgressUsage], { hungCancel: true });
     const onUsage = vi.fn();
     const { sseResponse } = await codex.parseResponse(source.response, { streamToClient: true, onUsage });
     const reader = sseResponse.body.getReader(); await reader.read();

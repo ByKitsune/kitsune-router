@@ -88,6 +88,11 @@ describe("provider-owned live catalog contracts", () => {
     ["short declaration", () => Response.json({ data: [] }, { headers: { "Content-Length": "1" } })],
     ["error envelope", () => Response.json({ error: { message: "not available" }, data: [] })],
     ["unknown cursor", () => Response.json({ data: [{ id: "partial" }], has_more: true })],
+    ["partial success", () => Response.json({ data: [], partial: true })],
+    ["negative completion", () => Response.json({ data: [], complete: false })],
+    ["inconsistent flags", () => Response.json({ data: [], has_more: false, hasMore: true })],
+    ["nested continuation", () => Response.json({ data: [], pagination: { nextCursor: "untrusted" } })],
+    ["HTTP next relation", () => Response.json({ data: [] }, { headers: { Link: '<https://other.invalid/>; rel="next"' } })],
   ])("does not replace verified availability with a %s", async (_reason, invalid) => {
     const read = options => fetchProviderLiveModels("openai", "synthetic-complete", { allowEmptyCatalog: true, ...options });
     io.fetch.mockResolvedValueOnce(Response.json({ data: [{ id: "verified" }] })).mockResolvedValueOnce(invalid());
@@ -151,6 +156,31 @@ describe("provider-owned live catalog contracts", () => {
     io.fetch.mockResolvedValueOnce(Response.json({ data: [native("complete")], has_more: false }));
     expect((await fetchProviderLiveModels("anthropic", "synthetic-incomplete"))[0].id).toBe("complete");
     expect(io.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    { data: [{ id: "continued" }] },
+    { data: [{ id: "continued" }], has_more: true, last_id: "wrong" },
+    { data: [{ id: "start" }], has_more: true, last_id: "start" },
+    { data: [{ id: "continued" }], has_more: false, partial: true },
+  ])("never replaces a known catalog with a broken cursor chain ending in %j", async tail => {
+    const read = extra => fetchProviderLiveModels("anthropic", "synthetic-broken-chain", extra);
+    io.fetch.mockResolvedValueOnce(Response.json({ data: [{ id: "known" }], has_more: false }))
+      .mockResolvedValueOnce(Response.json({ data: [{ id: "start" }], has_more: true, last_id: "start" }))
+      .mockResolvedValueOnce(Response.json(tail));
+    await read();
+    expect(await read({ useCache: false })).toBeNull();
+    expect((await read()).map(row => row.id)).toEqual(["known"]);
+    expect(io.fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not replace an entire listing with an apparent empty result from malformed method metadata", async () => {
+    const read = options => fetchProviderLiveModels("gemini", "synthetic-malformed-methods", { allowEmptyCatalog: true, ...options });
+    io.fetch.mockResolvedValueOnce(Response.json({ models: [{ name: "models/current", supportedGenerationMethods: ["generateContent"] }] }))
+      .mockResolvedValueOnce(Response.json({ models: [{ name: "models/incomplete" }] }));
+    await read();
+    expect(await read({ useCache: false })).toBeNull();
+    expect((await read()).map(row => row.id)).toEqual(["current"]);
   });
 
   it("keeps bearer credentials scoped to an OpenAI-style provider", async () => {
@@ -250,6 +280,25 @@ describe("provider-owned live catalog contracts", () => {
     io.fetch.mockResolvedValueOnce(Response.json({ data: [{ id: "fresh-openai" }] }));
     expect((await fetchProviderLiveModels("openai", "synthetic-lru"))[0].id).toBe("fresh-openai");
     expect(io.fetch).toHaveBeenCalledTimes(4);
+  });
+
+  it("reclaims each cancelled reader's slot while the original catalog is still in flight", async () => {
+    const gate = Promise.withResolvers();
+    io.fetch.mockReturnValueOnce(gate.promise);
+    const read = signal => fetchProviderLiveModels("openai", "shared-proof", { signal, throwHttpErrors: true });
+    const original = read();
+    for (let i = 0; i < 6; i++) {
+      const caller = new AbortController();
+      const pending = read(caller.signal);
+      caller.abort(new Error("departed caller"));
+      await expect(pending).rejects.toBe(caller.signal.reason);
+    }
+    const follower = read();
+    await expect(read()).rejects.toMatchObject({ status: 503 });
+    expect(io.fetch).toHaveBeenCalledOnce();
+    expect(io.fetch.mock.calls[0][1].signal.aborted).toBe(false);
+    gate.resolve(Response.json({ data: [{ id: "surviving-model" }] }));
+    expect(await Promise.all([original, follower])).toMatchObject([[{ id: "surviving-model" }], [{ id: "surviving-model" }]]);
   });
 
   it("bounds active GETs, preserves existing subscribers and releases capacity after failure", async () => {

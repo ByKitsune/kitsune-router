@@ -10,7 +10,9 @@ import { setBounded, CACHE_LIMITS } from "open-sse/utils/boundedCache.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { getDbImportGeneration } from "@/lib/db/helpers/importGeneration.js";
 import { getAntigravityUsage } from "open-sse/services/usage/google.js";
-import { isGoogleAccountPolicyReason } from "open-sse/services/googleEligibility.js";
+import { googleProjectBinding, isGoogleAccountPolicyReason } from "open-sse/services/googleEligibility.js";
+import { googleGrantFailure, waitForGoogleMetadata } from "open-sse/services/googleMetadata.js";
+import { parseQuotaTimestamp } from "open-sse/utils/quotaTimestamp.js";
 import { blockGoogleAccess } from "open-sse/services/projectId.js";
 import { createRefreshOperation, waitForRefresh } from "open-sse/services/tokenRefresh/dedup.js";
 import { recordProviderAccessFailure } from "@/sse/services/providerAccessState.js";
@@ -31,7 +33,7 @@ function publish(quotas, owner) {
 function sameOwner(owner, connection, importRevision) {
   return !owner || !connection || ((owner.importRevision == null || owner.importRevision === importRevision)
     && (owner.registration == null || owner.registration === connection.credentialEpoch)
-    && (owner.projectId == null || owner.projectId === connection.projectId)
+    && (owner.projectId == null || owner.projectId === googleProjectBinding(connection))
     && ((!connection.accessToken && importRevision == null) || owner.credential === digest([connection.id, connection.accessToken])));
 }
 // Track last refresh per connection to avoid hammering
@@ -94,7 +96,7 @@ export function getAntigravityModelQuota(quotas, model, now = Date.now(), connec
   for (const candidate of candidates) {
     const remaining = candidate?.remainingPercentage;
     if (typeof remaining !== "number" || !Number.isFinite(remaining) || remaining < 0 || remaining > 100) continue;
-    const reset = remaining === 0 ? Date.parse(candidate.resetAt) : null;
+    const reset = remaining === 0 ? parseQuotaTimestamp(candidate.resetAt) : null;
     // A stale/missing deadline cannot explain a fresh 429 or suppress strikes.
     if (remaining === 0 && (!Number.isFinite(reset) || reset <= now)) continue;
     if (!constrained || remaining < constrained.remainingPercentage) constrained = candidate;
@@ -223,24 +225,53 @@ export function getAntigravityQuotaCache() {
  * @returns {object|null} quotas map or null on failure
  */
 export async function refreshAntigravityQuota(connectionId, accessToken, providerSpecificData, healthFence = null) {
+  const observation = await refreshObservation(connectionId, accessToken, providerSpecificData, healthFence);
+  return observation?.quotas ?? null;
+}
+
+function ownsObservation(owner) {
+  return owner.version === getQuotaGeneration() && lastRefreshAt.get(owner.connectionId) === owner
+    && !requiresOfficialAgent("antigravity");
+}
+
+// A provider or pool reread may itself be asynchronous. An obsolete reader
+// must not hold a shared quota probe open for a still-current subscriber.
+async function liveFence(fence, signal = fence.signal) {
+  if (signal?.aborted) return false;
+  try {
+    return await waitForGoogleMetadata(fence.live(), signal) && !signal?.aborted;
+  } catch (error) {
+    if (signal?.aborted) return false;
+    throw error;
+  }
+}
+
+// Carry the exact observation through strike accounting. Looking it up again
+// by ID alone can charge an old failure to a replacement using the same token.
+async function refreshObservation(connectionId, accessToken, providerSpecificData, healthFence) {
   if (requiresOfficialAgent("antigravity")) return null;
   const version = getQuotaGeneration();
-  if (healthFence && (healthFence.connection.id !== connectionId || healthFence.connection.accessToken !== accessToken
-    || !await healthFence.live())) return null;
+  const account = healthFence?.connection;
+  if (healthFence && (account.id !== connectionId || account.accessToken !== accessToken
+    || !await liveFence(healthFence) || version !== getQuotaGeneration()
+    || requiresOfficialAgent("antigravity") || googleGrantFailure(account))) return null;
+  const projectId = googleProjectBinding(account, providerSpecificData);
+  if (projectId === undefined) return null;
   const now = Date.now();
   const importRevision = healthFence?.importRevision;
   const credential = digest([connectionId, accessToken]);
-  const { projectId, credentialEpoch: registration } = healthFence?.connection ?? {};
+  const registration = account?.credentialEpoch;
   const key = digest([credential, importRevision, registration, projectId, providerSpecificData]);
   const inflight = inflightRefresh.get(key);
-  if (inflight && !inflight.controller.signal.aborted) return observeQuota(inflight, healthFence);
-  if (inflightRefresh.size >= CACHE_LIMITS.usageCache) return null;
+  if (inflight && !inflight.controller.signal.aborted && ownsObservation(inflight.owner)) return observeQuota(inflight, healthFence);
 
   const previous = lastRefreshAt.get(connectionId);
-  if (previous?.key === key && now >= previous.at && now - previous.at < MIN_REFRESH_INTERVAL_MS) {
+  if (previous?.key === key && now >= previous.at && now < previous.retryAt) {
     log.debug("AG_QUOTA", `${connectionId.slice(0, 8)} | skip refresh (${Math.round((now - previous.at) / 1000)}s ago)`);
-    return quotaCache.get(connectionId) || null;
+    return { owner: previous, quotas: quotaCache.get(connectionId), denial: previous.denial };
   }
+  if (previous && previous.key !== key) inflightRefresh.get(previous.key)?.controller.abort();
+  if (inflightRefresh.size >= CACHE_LIMITS.usageCache) return null;
 
   const priorOwner = previous || quotaOwners.get(quotaCache.get(connectionId));
   if (priorOwner && (priorOwner.credential !== credential || priorOwner.importRevision !== importRevision
@@ -249,7 +280,7 @@ export async function refreshAntigravityQuota(connectionId, accessToken, provide
   }
   // Record failed probes too. The exact owner token also fences a late
   // response from an older transport or a replaced credential.
-  const owner = { connectionId, credential, importRevision, registration, projectId, key, at: now, version };
+  const owner = { connectionId, credential, importRevision, registration, projectId, key, at: now, retryAt: now + MIN_REFRESH_INTERVAL_MS, version };
   setBounded(lastRefreshAt, connectionId, owner, CACHE_LIMITS.usageCache);
   // The selected credentials contain projected pool fields; they must not
   // become a legacy fallback when the operator disables that pool.
@@ -257,7 +288,16 @@ export async function refreshAntigravityQuota(connectionId, accessToken, provide
   const policy = healthFence ? healthFence.original.providerSpecificData : data;
   const operation = createRefreshOperation(async signal => {
     const proxyCfg = await resolveConnectionProxyConfig(policy || {});
-    if (signal.aborted || version !== getQuotaGeneration() || lastRefreshAt.get(connectionId) !== owner) return null;
+    const isCurrent = async () => {
+      if (signal.aborted || !ownsObservation(owner)) return false;
+      for (const reader of operation.readers) {
+        if (!reader.fence || (await liveFence(reader.fence, reader.signal) && operation.readers.has(reader))) {
+          return !signal.aborted && ownsObservation(owner);
+        }
+      }
+      return false;
+    };
+    if (!await isCurrent()) return null;
     const proxyOptions = {
       connectionProxyEnabled: proxyCfg.connectionProxyEnabled === true,
       connectionProxyUrl: proxyCfg.connectionProxyUrl || "",
@@ -266,11 +306,12 @@ export async function refreshAntigravityQuota(connectionId, accessToken, provide
       strictProxy: proxyCfg.strictProxy === true,
     };
     return getAntigravityUsage(accessToken, data, proxyOptions, {
-      connectionId, projectId, signal, deferRestriction: !!healthFence,
+      connectionId, projectId, signal, deferRestriction: !!healthFence, googleAccount: account,
+      isCurrent: healthFence ? isCurrent : undefined,
     });
   });
   operation.owner = owner;
-  operation.observers = 0;
+  operation.readers = new Set();
   inflightRefresh.set(key, operation);
   operation.controller.signal.addEventListener("abort", () => {
     if (inflightRefresh.get(key) === operation) inflightRefresh.delete(key);
@@ -283,27 +324,43 @@ export async function refreshAntigravityQuota(connectionId, accessToken, provide
 // surviving peer's read or lend its stale write fence to that peer.
 async function observeQuota(operation, healthFence) {
   const { owner } = operation;
-  const { connectionId, key, version } = owner;
-  operation.observers++;
+  const { connectionId, key } = owner;
+  const shared = operation.controller.signal;
+  const signal = healthFence?.signal ? AbortSignal.any([shared, healthFence.signal]) : shared;
+  const reader = { fence: healthFence, signal };
+  operation.readers.add(reader);
   try {
-    const usage = await waitForRefresh(operation, healthFence?.signal);
-    if ((healthFence && !await healthFence.live()) || version !== getQuotaGeneration()
-      || healthFence?.signal?.aborted || operation.controller.signal.aborted || lastRefreshAt.get(connectionId) !== owner) return null;
+    const usage = await waitForRefresh(operation, signal);
+    if ((healthFence && !await liveFence(healthFence, signal)) || signal.aborted || !ownsObservation(owner)) return null;
     if (usage?.accountPolicyDenied === true && isGoogleAccountPolicyReason(usage.policyReason)) {
       const { policyReason } = usage;
-      owner.denial = { accountPolicyDenied: true, policyReason, httpStatus: 403, shouldFallback: false };
-      if (healthFence && !operation.recording) {
-        operation.recording = recordProviderAccessFailure(connectionId, policyReason, healthFence);
-        if (await operation.recording && version === getQuotaGeneration() && lastRefreshAt.get(connectionId) === owner) {
-          blockGoogleAccess(connectionId, healthFence.connection.accessToken, "antigravity", null, { committed: true, policyReason });
+      const denial = { accountPolicyDenied: true, policyReason, httpStatus: 403, shouldFallback: false };
+      if (healthFence) {
+        // If the persistence owner leaves before it can commit, a surviving
+        // subscriber can still present its own live registration fence.
+        let recording = operation.recording;
+        if (recording && !await waitForGoogleMetadata(recording.result, signal) && recording.signal?.aborted) {
+          if (!await liveFence(healthFence, signal) || !ownsObservation(owner)) return null;
+          if (operation.recording === recording) operation.recording = null;
         }
+        recording = operation.recording ??= {
+          signal: healthFence.signal, result: recordProviderAccessFailure(connectionId, policyReason, healthFence),
+        };
+        const saved = await waitForGoogleMetadata(recording.result, signal);
+        if (signal.aborted || !ownsObservation(owner)) return null;
+        if (!saved) return { owner, denial };
+        if (!owner.denial) blockGoogleAccess(connectionId, healthFence.connection.accessToken, "antigravity", null, { committed: true, policyReason });
       }
-      return null;
+      owner.denial = denial;
+      return { owner, denial };
     }
     if (operation.published) return operation.published;
-    // 401/403 usage responses can contain an empty quotas object plus message.
-    // Preserve known cache instead of replacing it with an upstream error response.
-    if (!usage?.quotas || usage.message) return null;
+    // A quota endpoint's own Retry-After throttles observations only. It
+    // cannot set a generation/model quota or extend a synthetic strike block.
+    if (!usage?.quotas || usage.message) {
+      if (Number.isFinite(usage?.resetsAtMs)) owner.retryAt = Math.max(owner.retryAt, usage.resetsAtMs);
+      return { owner };
+    }
 
     const now = Date.now();
     pruneExpiredStrikeBlocks(now);
@@ -312,20 +369,22 @@ async function observeQuota(operation, healthFence) {
     const quotas = { ...quotaCache.get(connectionId) };
     for (const [modelId, quota] of Object.entries(usage.quotas)) {
       const known = quotas[modelId];
-      const preserveReset = quota?.remainingPercentage === 0 && !Number.isFinite(Date.parse(quota.resetAt))
-        && known?.remainingPercentage === 0 && Date.parse(known.resetAt) > now;
-      quotas[modelId] = preserveReset ? { ...quota, resetAt: known.resetAt } : quota;
+      if (known?.remainingPercentage === 0 && parseQuotaTimestamp(known.resetAt) > now) {
+        const reset = parseQuotaTimestamp(quota.resetAt);
+        if ((reset != null && reset <= now) || (quota.remainingPercentage === 0 && !reset)) continue;
+      }
+      quotas[modelId] = quota;
     }
     publish(quotas, owner);
-    operation.published = quotas;
-    return quotas;
+    operation.published = { owner, quotas };
+    return operation.published;
   } catch {
-    if (!healthFence?.signal?.aborted && !operation.controller.signal.aborted) {
-      log.warn("AG_QUOTA", `${connectionId.slice(0, 8)} | quota refresh failed`);
-    }
-    return null;
+    if (signal.aborted || !ownsObservation(owner)) return null;
+    log.warn("AG_QUOTA", `${connectionId.slice(0, 8)} | quota refresh failed`);
+    return { owner };
   } finally {
-    if (--operation.observers === 0 && inflightRefresh.get(key) === operation) inflightRefresh.delete(key);
+    operation.readers.delete(reader);
+    if (!operation.readers.size && inflightRefresh.get(key) === operation) inflightRefresh.delete(key);
   }
 }
 
@@ -354,12 +413,11 @@ export async function handleAntigravityQuotaError(connectionId, status, model, a
   // The first 409/429 populates cache; concurrent or repeated errors reuse it.
   // Race: inflightRefresh dedups concurrent bursts, so multiple 429s arriving
   // within the same tick share one upstream call and don't amplify the storm.
-  const quotas = await refreshAntigravityQuota(connectionId, accessToken, providerSpecificData, healthFence);
-  const owner = lastRefreshAt.get(connectionId);
-  if (!owner || owner.credential !== digest([connectionId, accessToken]) || version !== getQuotaGeneration()
-    || healthFence?.signal?.aborted) return null;
-  if (owner.denial) return { ...owner.denial };
-  if (healthFence && (!await healthFence.live() || !healthFence.record("quota"))) return null;
+  const observed = await refreshObservation(connectionId, accessToken, providerSpecificData, healthFence);
+  if (!observed || !ownsObservation(observed.owner) || version !== getQuotaGeneration() || healthFence?.signal?.aborted) return null;
+  if (observed.denial) return { ...observed.denial };
+  const { owner, quotas } = observed;
+  if (healthFence && (!await liveFence(healthFence) || !ownsObservation(owner) || !healthFence.record("quota"))) return null;
   const quota = getAntigravityModelQuota(quotas || quotaCache.get(connectionId), model);
   const key = `${connectionId}|${modelKeys[0]}`;
 
@@ -415,8 +473,8 @@ export async function handleAntigravityQuotaError(connectionId, status, model, a
     return null;
   }
 
-  const resetMs = new Date(quota.resetAt).getTime();
-  if (Number.isNaN(resetMs) || resetMs <= Date.now()) {
+  const resetMs = parseQuotaTimestamp(quota.resetAt);
+  if (resetMs == null || resetMs <= Date.now()) {
     log.warn("AG_QUOTA", `${connectionId.slice(0, 8)} | UPSTREAM_${status} ${model} — resetAt ${quota.resetAt} already passed or invalid, not blocking`);
     return null;
   }

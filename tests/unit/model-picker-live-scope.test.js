@@ -10,6 +10,10 @@ import * as customPolicies from "../../src/shared/utils/providerCustomModels.js"
 import * as disabledPolicies from "../../src/shared/utils/disabledModels.js";
 import * as enabledPolicies from "../../src/shared/utils/enabledModels.js";
 import * as quotaPolicies from "../../src/shared/utils/quotaCaps.js";
+import * as identity from "../../open-sse/providers/identity.js";
+import * as capabilities from "../../open-sse/providers/capabilities.js";
+import * as reviewed from "../../open-sse/providers/metadata/reviewed.js";
+import * as verification from "../../open-sse/providers/metadata/modelsDevCapabilityResolution.js";
 
 const require = createRequire(import.meta.url);
 const babel = require("next/dist/compiled/babel/core");
@@ -22,7 +26,8 @@ const code = babel.transformSync(readFileSync(filename, "utf8"), {
 
 // Exercise the real picker and its effects. Only host rendering/capability
 // fetching is replaced; provider identity, model kinds and filtering are real.
-function picker(connections, catalogs = {}, custom = [], { disabled = {}, nodes = [], kilo = [], getCaps = () => null } = {}) {
+function picker(connections, catalogs = {}, custom = [], { disabled = {}, nodes = [], kilo = [], combos = [], getCaps = () => null } = {}) {
+  const window = new EventTarget();
   const slots = [], effects = [], cleanups = new Map();
   let cursor = 0, activeProviders = connections;
   const hooks = {
@@ -48,14 +53,15 @@ function picker(connections, catalogs = {}, custom = [], { disabled = {}, nodes 
   const fetch = vi.fn(async (url) => {
     const match = url.match(/^\/api\/providers\/([^/]+)\/models$/);
     const data = url === "/api/providers/kilo/free-models" ? { models: kilo } : match ? catalogs[match[1]] : url === "/api/models/custom" ? { models: custom }
-      : url === "/api/provider-nodes" ? { nodes } : url === "/api/models/disabled" ? { disabled } : { combos: [] };
+      : url === "/api/provider-nodes" ? { nodes } : url === "/api/models/disabled" ? { disabled } : { combos };
     if (data instanceof Error) throw data;
+    if (data instanceof Response) return data;
     return { ok: true, json: async () => await data || { models: [] } };
   });
   const jsx = (type, props) => ({ type, props: props || {} });
   const mod = { exports: {} };
   vm.runInNewContext(code, {
-    module: mod, exports: mod.exports, fetch, console, AbortController,
+    module: mod, exports: mod.exports, fetch, console, AbortController, window,
     require(id) {
       if (id === "react") return hooks;
       if (id === "react/jsx-runtime") return { jsx, jsxs: jsx };
@@ -66,6 +72,10 @@ function picker(connections, catalogs = {}, custom = [], { disabled = {}, nodes 
       if (id === "@/shared/utils/disabledModels") return disabledPolicies;
       if (id === "@/shared/utils/enabledModels") return enabledPolicies;
       if (id === "@/shared/utils/quotaCaps") return quotaPolicies;
+      if (id === "open-sse/providers/identity.js") return identity;
+      if (id === "open-sse/providers/capabilities.js") return capabilities;
+      if (id === "open-sse/providers/metadata/reviewed.js") return reviewed;
+      if (id === "open-sse/providers/metadata/modelsDevCapabilityResolution.js") return verification;
       if (id === "@/shared/hooks/useModelCaps") return { useModelCaps: () => ({ getCaps }) };
       if (["./Modal", "./ProviderIcon", "./CapacityBadges", "./ModelLifecycleBadge"].includes(id)) return { __esModule: true, default: id };
       return require(id);
@@ -79,9 +89,16 @@ function picker(connections, catalogs = {}, custom = [], { disabled = {}, nodes 
     return tree;
   }
   return {
-    fetch, onSelect, render,
+    fetch, onSelect, render, window,
     setConnections(next) { activeProviders = next; return render(); },
-    async flush(extra) { await new Promise(setImmediate); return render(extra); },
+    async flush(extra) {
+      // The disabled snapshot gates account reads. Render each completed
+      // stage, without waiting for intentionally deferred catalog promises.
+      await new Promise(setImmediate);
+      render(extra);
+      await new Promise(setImmediate);
+      return render(extra);
+    },
     close() { for (const cleanup of cleanups.values()) cleanup?.(); },
   };
 }
@@ -288,6 +305,52 @@ describe("model picker live catalogs use enabled connection scope", () => {
     } finally { ui.close(); }
   });
 
+  it("does not reintroduce live media as chat from aliases or account choices, and resets the search when changing service", async () => {
+    const account = { ...connection("one", "openai"), providerSpecificData: { enabledModels: ["opaque"] } };
+    const ui = picker([account], { one: { models: [{ id: "opaque", kind: "embedding", name: "Live vectors" }] } });
+    const options = { modelAliases: { "Friendly vectors": "openai/opaque" } };
+    try {
+      ui.render(options);
+      const chat = await ui.flush(options);
+      expect(nodes(chat).some(node => node.props?.title === "openai/opaque")).toBe(false);
+      nodes(chat).find(node => node.type === "input").props.onChange({ target: { value: "nonmatching chat search" } });
+      const media = { ...options, kindFilter: "embedding" };
+      ui.render(media);
+      const vectors = await ui.flush(media);
+      expect(nodes(vectors).find(node => node.type === "input").props.value).toBe("");
+      button(vectors, "Live vectors").props.onClick();
+      expect(ui.onSelect).toHaveBeenCalledWith(expect.objectContaining({ value: "openai/opaque", kind: "embedding" }));
+    } finally { ui.close(); }
+  });
+
+  it("uses positive live chat input facts in adapters but never borrows a speech model or overrules explicit denials", async () => {
+    const ui = picker([connection("one", "openai")], { one: { models: [
+      { id: "live", architecture: { input_modalities: ["audio", "text"] } },
+      { id: "mix", kind: "stt", caps: { audioInput: true } }, { id: "mix", kind: "llm" },
+      { id: "denied", capabilities: { audioInput: true } },
+    ] } }, [{ providerAlias: "openai", id: "denied", caps: { audioInput: false } }]);
+    const options = { capFilter: "audioInput" };
+    try {
+      ui.render(options);
+      const tree = await ui.flush(options);
+      const candidates = nodes(tree).filter(node => node.type === "button").map(node => node.props.title);
+      expect(candidates).toContain("openai/live");
+      expect(candidates).not.toContain("openai/denied");
+      expect(candidates).not.toContain("openai/mix");
+    } finally { ui.close(); }
+  });
+
+  it("fails closed before account reads when the disabled-model snapshot is malformed and enables retry", async () => {
+    const ui = picker([connection("active", "openai")], {}, [], { disabled: { openai: "invalid" } });
+    try {
+      ui.render();
+      const failed = await ui.flush();
+      expect(button(failed, "Retry")).toBeDefined();
+      expect(ui.fetch.mock.calls.some(([url]) => url.includes("/active/"))).toBe(false);
+      expect(button(failed, "GPT")).toBeUndefined();
+    } finally { ui.close(); }
+  });
+
   it("keeps custom embedding nodes out of Chat, using their safe public prefix for embeddings", async () => {
     const node = { id: "custom-embedding-fixture", prefix: "vectors", name: "Local vectors" };
     const ui = picker([connection("credential", node.id)], {}, [
@@ -346,6 +409,7 @@ describe("model picker live catalogs use enabled connection scope", () => {
     const accounts = Array.from({ length: 14 }, (_, index) => connection(String(index), "cursor"));
     const ui = picker(accounts, Object.fromEntries(accounts.map(({ id }) => [id, pending])));
     ui.render();
+    await ui.flush();
     const reads = () => ui.fetch.mock.calls.filter(([url]) => url.startsWith("/api/providers/"));
     const active = reads();
     ui.close();
@@ -355,6 +419,113 @@ describe("model picker live catalogs use enabled connection scope", () => {
     expect(active.length).toBeLessThan(accounts.length);
     expect(active.every(([, options]) => options.signal.aborted)).toBe(true);
     expect(reads()).toHaveLength(active.length);
+  });
+
+  it("waits for every active live source before bulk selection, retaining custom limits and excluding combos, disables and other services", async () => {
+    const delayed = Promise.withResolvers();
+    const options = { onSelectAll: vi.fn(), onClose: vi.fn(), modelAliases: { old: "zd/my-alias" } };
+    const ui = picker([
+      connection("active", "zed"), connection("other", "commandcode"), connection("stale", "openai"),
+      connection("disabled", "zed", false),
+    ], {
+      active: delayed.promise,
+      other: { models: [{ id: "vendor/new", type: "model", name: "Current route", max_input_tokens: 108000, max_output_tokens: 500000 }] },
+    }, [
+      { providerAlias: "oc", id: "operator-free", type: "llm", name: "Stored free", caps: { reasoning: true, contextWindow: 64321 } },
+      { providerAlias: "zd", id: "blocked", type: "llm" },
+      { providerAlias: "commandcode", id: "vendor/new", type: "llm", name: "Local name", caps: { vision: false, contextWindow: 500000 } },
+    ], { disabled: { openai: ["*"], zed: ["blocked"] }, combos: [{ name: "manual-combo", models: ["zd/observed"] }] });
+    try {
+      ui.render(options);
+      const partial = await ui.flush(options);
+      expect(button(partial, "Add all active models").props.disabled).toBe(true);
+      expect(ui.fetch.mock.calls.some(([url]) => url.includes("/stale/") || url.includes("/disabled/"))).toBe(false);
+      delayed.resolve({ models: [{ id: "observed", name: "Zed live", architecture: { input_modalities: ["image"] }, context_length: 900000 },
+        { id: "voice", type: "stt" }, { id: "blocked" }] });
+      const complete = await ui.flush(options);
+      expect(button(complete, "Add all active models").props.disabled).toBe(false);
+      button(complete, "Add all active models").props.onClick();
+      expect(options.onClose).toHaveBeenCalledOnce();
+      const [rows] = options.onSelectAll.mock.calls[0];
+      expect(rows).toContainEqual(expect.objectContaining({ providerId: "opencode", value: "oc/operator-free",
+        caps: expect.objectContaining({ contextWindow: 64321, reasoning: true }) }));
+      expect(rows).toContainEqual(expect.objectContaining({ providerId: "zed", value: "zd/my-alias" }));
+      expect(rows).toContainEqual(expect.objectContaining({ providerId: "zed", value: "zd/observed",
+        caps: expect.objectContaining({ vision: true, contextWindow: 900000 }) }));
+      const choice = rows.find(row => row.value === "cmc/vendor/new");
+      expect(choice).toMatchObject({ providerId: "commandcode", name: "Local name",
+        caps: { vision: false, contextWindow: 500000, maxInput: 108000, maxOutput: 200000 } });
+      expect(rows.map(row => row.value)).not.toContain("manual-combo");
+      expect(rows.some(row => row.providerId === "openai" || ["zd/blocked", "zd/voice"].includes(row.value))).toBe(false);
+      button(complete, "Local name").props.onClick();
+      expect(ui.onSelect).toHaveBeenCalledWith(choice);
+      button(complete, "manual-combo").props.onClick();
+      expect(ui.onSelect).toHaveBeenLastCalledWith({ id: "manual-combo", value: "manual-combo", name: "manual-combo" });
+      expect(button(ui.render(), "Add all active models")).toBeUndefined();
+    } finally { delayed.resolve({ models: [] }); ui.close(); }
+  });
+
+  it("only batches matching models, never stale or refused account catalogs", async () => {
+    const delayed = Promise.withResolvers();
+    const options = { onSelectAll: vi.fn(), onClose: vi.fn() };
+    const ui = picker([connection("first", "zed"), connection("denied", "openai"), connection("good", "commandcode")], {
+      first: delayed.promise,
+      denied: Response.json({ error: "Unavailable" }, { status: 403, headers: { "x-should-retry": "false" } }),
+      good: { models: [{ id: "vendor/first", name: "Fixture one" }, { id: "vendor/second", name: "Fixture two" }] },
+      swapped: { connectionId: "other", models: [{ id: "vendor/stale", name: "Wrong account" }] },
+    }, [{ providerAlias: "openai", id: "refused", name: "Refused", type: "llm" }]);
+    try {
+      ui.render(options);
+      expect(button(await ui.flush(options), "Refused")).toBeUndefined();
+      ui.setConnections([connection("swapped", "zed"), connection("good", "commandcode")]);
+      delayed.resolve({ models: [{ id: "vendor/stale", name: "Wrong account" }] });
+      const tree = await ui.flush(options);
+      expect(button(tree, "Wrong account")).toBeUndefined();
+      const search = nodes(tree).find(node => node.type === "input");
+      search.props.onChange({ target: { value: "commandcode/vendor/second" } });
+      const matching = button(ui.render(options), "Add matching models");
+      expect(matching.props.disabled).toBe(false);
+      matching.props.onClick();
+      expect(options.onSelectAll).toHaveBeenCalledWith([expect.objectContaining({ value: "cmc/vendor/second" })]);
+      expect(options.onClose).toHaveBeenCalledOnce();
+    } finally { delayed.resolve({ models: [] }); ui.close(); }
+  });
+
+  it("refreshes registered compatible routes without stale rows or duplicate prefixes, and treats a native object discriminator as untyped", async () => {
+    const node = { id: "openai-compatible-chat-team", prefix: "team", apiType: "chat" };
+    const registrations = [{ providerAlias: node.id, id: "opaque", type: "embedding", name: "Vector only" }];
+    const account = { ...connection("saved", node.id), providerSpecificData: { enabledModels: ["team/native", "opaque"] } };
+    const ui = picker([account], { saved: { models: [{ id: "opaque", type: "model", name: "Live vector" }] } }, registrations, { nodes: [node] });
+    try {
+      ui.render();
+      const tree = await ui.flush();
+      expect(button(tree, "Live vector")).toBeUndefined();
+      registrations.push({ providerAlias: node.id, id: "team/native", type: "imageToText", name: "Literal vision", caps: { maxInput: 12345 } });
+      ui.window.dispatchEvent(new Event("customModelChanged"));
+      expect(button(ui.render(), "native")).toBeUndefined();
+      const current = await ui.flush();
+      button(current, "Literal vision").props.onClick();
+      expect(ui.onSelect).toHaveBeenCalledWith(expect.objectContaining({ value: "team/team/native", providerId: node.id,
+        caps: expect.objectContaining({ vision: true, maxInput: 12345 }) }));
+      expect(nodes(current).some(node => node.props?.title === "team/native")).toBe(false);
+    } finally { ui.close(); }
+  });
+
+  it("preserves scope and prefers a higher priority account over a faster response for the same model", async () => {
+    const priority = Promise.withResolvers();
+    const first = { ...connection("first", "commandcode"), providerSpecificData: { enabledModels: ["vendor/choice"] } };
+    const ui = picker([first, connection("second", "commandcode")], {
+      first: priority.promise, second: { models: [{ id: "vendor/choice", name: "Fast", max_input_tokens: 40000 }] },
+    });
+    try {
+      ui.render();
+      expect(button(await ui.flush(), "Fast")).toBeDefined();
+      priority.resolve({ models: [{ id: "vendor/choice", name: "Priority", max_input_tokens: 30000 }, { id: "vendor/unselected", name: "Not selected" }] });
+      const tree = await ui.flush();
+      expect(button(tree, "Not selected")).toBeUndefined();
+      button(tree, "Priority").props.onClick();
+      expect(ui.onSelect).toHaveBeenCalledWith(expect.objectContaining({ value: "cmc/vendor/choice", caps: expect.objectContaining({ maxInput: 30000 }) }));
+    } finally { priority.resolve({ models: [] }); ui.close(); }
   });
 
   it("offers authenticated passthrough models without requiring a manual alias", async () => {

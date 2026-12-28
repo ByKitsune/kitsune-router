@@ -1,10 +1,15 @@
 import { register } from "../index.js";
-import { FORMATS } from "../formats.js";
-import { ROLE, OPENAI_BLOCK, CLAUDE_BLOCK, OPENAI_FINISH } from "../schema/index.js";
+import { FORMATS, isGoogleFormat } from "../formats.js";
+import { ROLE, OPENAI_BLOCK, CLAUDE_BLOCK, CLAUDE_STOP, OPENAI_FINISH } from "../schema/index.js";
 import { buildChunk } from "../concerns/chunk.js";
 import { mergeClaudeUsage, toOpenAIUsage } from "../concerns/usage.js";
 import { reasoningDelta } from "../concerns/reasoning.js";
 import { CLAUDE_REFUSAL_ERROR, claudeRefusalError, toOpenAIFinish } from "../concerns/finishReason.js";
+import { extractResponseError } from "../concerns/responseError.js";
+import { sanitizeClientError } from "../../utils/clientErrors.js";
+import { parseChatToolInput } from "../../utils/chatToolCalls.js";
+import { isValidStreamIndex, SSE_LIMITS } from "../../utils/sse.js";
+import { invalidClaudeTool } from "./openai-to-claude.js";
 
 // Create OpenAI chunk helper
 function createChunk(state, delta, finishReason = null) {
@@ -26,20 +31,50 @@ function observeUsage(state, current) {
   state.usage = cached === undefined ? chat : { ...chat, cached_tokens: cached };
 }
 
+export function validClaudeToolIdentity(block, ids) {
+  if (typeof block.id !== "string" || !block.id.trim() || ids.has(block.id) ||
+      typeof block.name !== "string" || !block.name.trim()) return false;
+  ids.add(block.id);
+  return true;
+}
+
 function closeToolInput(state, blockIndex, results) {
-  const toolCall = state.toolCalls?.get(blockIndex);
-  if (!toolCall) return;
+  const tool = state.toolCalls?.get(blockIndex);
+  if (!tool) return;
   state.toolCalls.delete(blockIndex);
-  if (!toolCall.hasInputDeltas) {
+  const raw = tool.parts?.join("");
+  const input = raw === undefined ? tool.input : parseChatToolInput(raw);
+  if (!input || tool.invalid) {
+    // A later native max_tokens/refusal can explain the interruption. Never
+    // retain the empty opening snapshot in place of malformed partial_json.
+    state.invalidClaudeTool = true;
+    if (state.nativeResponse) delete state.nativeResponse.content[blockIndex];
+    return;
+  }
+  if (tool.typedCall) {
+    tool.typedCall.function.arguments = raw ?? JSON.stringify(input);
+    results.push(createChunk(state, { tool_calls: [tool.typedCall] }));
+  } else if (tool.parts) {
+    if (state.nativeResponse) state.nativeResponse.content[blockIndex].input = input;
+  } else {
     results.push(createChunk(state, { tool_calls: [{
-      index: toolCall.index, function: { arguments: JSON.stringify(toolCall.input ?? {}) },
+      index: tool.index, function: { arguments: JSON.stringify(input) },
     }] }));
   }
 }
 
-function closeToolInputs(state, results) {
-  if (!state.toolCalls) return;
-  for (const index of state.toolCalls.keys()) closeToolInput(state, index, results);
+function finishMessage(state, results) {
+  if (state.finishReasonSent) return;
+  if (state.toolCalls) for (const index of state.toolCalls.keys()) closeToolInput(state, index, results);
+  const finish = state.finishReason || (state.toolCallIndex > 0 ? OPENAI_FINISH.TOOL_CALLS : OPENAI_FINISH.STOP);
+  if (state.invalidClaudeTool && finish !== OPENAI_FINISH.LENGTH && finish !== OPENAI_FINISH.CONTENT_FILTER &&
+      finish !== CLAUDE_STOP.SCHEMA_FAILED && finish !== CLAUDE_STOP.PAUSE_TURN) invalidClaudeTool();
+  const finalChunk = createChunk(state, {}, finish);
+  if (state.claudeChatUsage) finalChunk.usage = state.claudeChatUsage;
+  if (state.claudeSafeguards !== undefined) finalChunk.safeguard_results = state.claudeSafeguards;
+  if (state.nativeResponse) state.nativeResponse.content = state.nativeResponse.content.filter(Boolean);
+  results.push(finalChunk);
+  state.finishReasonSent = true;
 }
 
 function finalizeNativeBlock(message, chunks, index) {
@@ -74,11 +109,15 @@ function captureNativeClaudeResponse(chunk, state) {
         : delta?.type === "signature_delta" ? "signature"
           : delta?.type === "input_json_delta" ? "partial_json" : null;
     const fields = state.nativeBlockChunks.get(chunk.index);
+    // Client tool fragments are retained and parsed once by closeToolInput.
+    if (field === "partial_json" && message.content[chunk.index]?.type === CLAUDE_BLOCK.TOOL_USE) return;
     if (field && fields && typeof delta[field] === "string") (fields[field] ??= []).push(delta[field]);
   } else if (chunk?.type === "content_block_stop") {
     finalizeNativeBlock(message, state.nativeBlockChunks, chunk.index);
   } else if (chunk?.type === "message_delta") {
+    const stop = message.stop_reason;
     Object.assign(message, chunk.delta);
+    if (message.stop_reason == null && stop) message.stop_reason = stop;
     if (chunk.usage) {
       const usage = { ...message.usage, ...chunk.usage };
       // Preserve unrelated native metadata (server tools, service tier, etc.)
@@ -91,22 +130,38 @@ function captureNativeClaudeResponse(chunk, state) {
       message.usage = usage;
     }
   }
-  if (!chunk || chunk.type === "message_stop") {
+  if (chunk.type === "message_delta" || chunk.type === "message_stop") {
+    if (state.claudeSafeguards !== undefined) message.safeguard_results = state.claudeSafeguards;
+    else if (chunk.delta?.safeguard_results !== undefined) delete message.safeguard_results;
+  }
+  if (chunk.type === "message_stop") {
     for (const index of state.nativeBlockChunks.keys()) finalizeNativeBlock(message, state.nativeBlockChunks, index);
-    message.content = message.content.filter(Boolean);
   }
 }
 
 // Convert Claude stream chunk to OpenAI format
 export function claudeToOpenAIResponse(chunk, state) {
-  const usage = chunk?.type === "message_start" ? chunk.message?.usage : chunk?.type === "message_delta" ? chunk.usage : null;
-  if (usage) observeUsage(state, usage);
-  if (state.collectNativeResponse) captureNativeClaudeResponse(chunk, state);
+  if (state.responseErrorSent) return null;
   if (!chunk) {
-    const results = [];
-    closeToolInputs(state, results);
-    return results.length > 0 ? results : null;
+    if (chunk !== null || !state.toolCalls?.size || (state.clientFormat || state.sourceFormat) !== FORMATS.OPENAI) return null;
+    // An interrupted Chat stream can still deliver actual argument snapshots
+    // behind their openers. Never finish a tool turn or replay streamed input:
+    // the first nonempty partial_json has already discarded its snapshot.
+    const snapshots = [];
+    for (const [index, tool] of state.toolCalls) {
+      if (tool.input) closeToolInput(state, index, snapshots);
+    }
+    return snapshots.length ? snapshots : null;
   }
+  const usage = chunk.type === "message_start" ? chunk.message?.usage : chunk.type === "message_delta" ? chunk.usage : null;
+  if (usage) observeUsage(state, usage);
+  // Authority belongs only to the native Messages envelope, never to a
+  // content block, tool input, or a synthesized decision on a foreign route.
+  if (chunk.type === "message_delta" || chunk.type === "message_stop") {
+    const safeguards = chunk.safeguard_results ?? chunk.delta?.safeguard_results;
+    if (safeguards && typeof safeguards === "object") state.claudeSafeguards = safeguards;
+  }
+  if (state.collectNativeResponse) captureNativeClaudeResponse(chunk, state);
 
   const results = [];
   const event = chunk.type;
@@ -122,7 +177,7 @@ export function claudeToOpenAIResponse(chunk, state) {
 
     case "content_block_start": {
       const block = chunk.content_block;
-      if (block?.type === "server_tool_use") {
+      if (block?.type === CLAUDE_BLOCK.SERVER_TOOL_USE) {
         // Built-in tool (web search) - Claude handles internally, skip
         state.serverToolBlockIndex = chunk.index;
         break;
@@ -141,6 +196,17 @@ export function claudeToOpenAIResponse(chunk, state) {
         state.currentBlockIndex = chunk.index;
         if (typeof block.thinking === "string" && block.thinking) results.push(createChunk(state, reasoningDelta(block.thinking)));
       } else if (block?.type === CLAUDE_BLOCK.TOOL_USE) {
+        if (!isValidStreamIndex(chunk.index) || state.claudeToolBlocks?.has(chunk.index) ||
+            !validClaudeToolIdentity(block, state.claudeToolIds ??= new Set())) {
+          state.invalidClaudeTool = true;
+          state.toolCalls.delete(chunk.index);
+          if (state.nativeResponse) {
+            delete state.nativeResponse.content[chunk.index];
+            state.nativeBlockChunks.delete(chunk.index);
+          }
+          break;
+        }
+        (state.claudeToolBlocks ??= new Set()).add(chunk.index);
         const toolCallIndex = state.toolCallIndex++;
         // Restore original tool name from mapping (Claude OAuth)
         const toolName = state.toolNameMap?.get(block.name) || block.name;
@@ -153,12 +219,14 @@ export function claudeToOpenAIResponse(chunk, state) {
             arguments: ""
           }
         };
+        // GenerateContent requires an object. Do not hand its serializer
+        // an empty placeholder if a later max_tokens interrupts the JSON.
+        const typedCall = isGoogleFormat(state.clientFormat || state.sourceFormat) ? toolCall : null;
         state.toolCalls.set(chunk.index, {
-          index: toolCallIndex,
-          input: block.input && typeof block.input === "object" ? block.input : null,
-          hasInputDeltas: false,
+          index: toolCallIndex, typedCall,
+          input: block.input && typeof block.input === "object" && !Array.isArray(block.input) ? block.input : null,
         });
-        results.push(createChunk(state, { tool_calls: [toolCall] }));
+        if (!typedCall) results.push(createChunk(state, { tool_calls: [toolCall] }));
       }
       break;
     }
@@ -171,19 +239,25 @@ export function claudeToOpenAIResponse(chunk, state) {
         results.push(createChunk(state, { content: delta.text }));
       } else if (delta?.type === "thinking_delta" && delta.thinking) {
         results.push(createChunk(state, reasoningDelta(delta.thinking)));
-      } else if (delta?.type === "input_json_delta" && typeof delta.partial_json === "string") {
-        const toolCall = state.toolCalls.get(chunk.index);
-        if (toolCall) {
-          if (!delta.partial_json) break;
-          toolCall.hasInputDeltas = true;
-          toolCall.input = null;
-          results.push(createChunk(state, {
-            tool_calls: [{
-              index: toolCall.index,
-              function: { arguments: delta.partial_json }
-            }]
-          }));
+      } else if (delta?.type === "input_json_delta") {
+        const tool = state.toolCalls.get(chunk.index);
+        if (!tool) {
+          if (state.claudeToolBlocks?.has(chunk.index)) state.invalidClaudeTool = true;
+          break;
         }
+        if (typeof delta.partial_json !== "string") { tool.invalid = true; break; }
+        if (!delta.partial_json) break;
+        state.claudeInputChars = (state.claudeInputChars || 0) + delta.partial_json.length;
+        state.claudeInputParts = (state.claudeInputParts || 0) + 1;
+        if (state.claudeInputChars > SSE_LIMITS.eventChars || state.claudeInputParts > SSE_LIMITS.outputItems) {
+          throw new RangeError("Upstream tool calls exceed limit");
+        }
+        (tool.parts ??= []).push(delta.partial_json);
+        tool.input = null;
+        if (tool.typedCall) break;
+        results.push(createChunk(state, { tool_calls: [{
+          index: tool.index, function: { arguments: delta.partial_json },
+        }] }));
       }
       break;
     }
@@ -209,47 +283,29 @@ export function claudeToOpenAIResponse(chunk, state) {
 
     case "message_delta": {
       if (chunk.delta?.stop_reason) {
-        closeToolInputs(state, results);
-        state.finishReason = convertStopReason(chunk.delta.stop_reason);
-        if (state.sourceFormat === FORMATS.OPENAI_RESPONSES || state.clientFormat === FORMATS.OPENAI_RESPONSES) {
+        const responses = state.sourceFormat === FORMATS.OPENAI_RESPONSES || state.clientFormat === FORMATS.OPENAI_RESPONSES;
+        state.finishReason = responses && chunk.delta.stop_reason === CLAUDE_STOP.PAUSE_TURN
+          ? CLAUDE_STOP.PAUSE_TURN : convertStopReason(chunk.delta.stop_reason);
+        if (responses) {
           state[CLAUDE_REFUSAL_ERROR] = claudeRefusalError(chunk.delta);
         }
-        const finalChunk = createChunk(state, {}, state.finishReason);
-
-        if (state.claudeChatUsage) finalChunk.usage = state.claudeChatUsage;
-
-        if (chunk.safeguard_results !== undefined || chunk.delta?.safeguard_results !== undefined) {
-          finalChunk.safeguard_results = chunk.safeguard_results || chunk.delta?.safeguard_results;
-        }
-
-        results.push(finalChunk);
-        state.finishReasonSent = true;
+        // Registered Messages routes wait for message_stop: an error or a
+        // corrected cumulative usage frame may still follow the stop reason.
+        // Direct executor adapters have their own outer terminal envelope.
+        if (state.targetFormat !== FORMATS.CLAUDE) finishMessage(state, results);
       }
       break;
     }
 
     case "message_stop": {
-      closeToolInputs(state, results);
-      if (!state.finishReasonSent) {
-        const finishReason = state.finishReason || (state.toolCallIndex > 0 ? OPENAI_FINISH.TOOL_CALLS : OPENAI_FINISH.STOP);
-        const usageObj = state.claudeChatUsage ? { usage: state.claudeChatUsage } : {};
-        results.push({ ...createChunk(state, {}, finishReason), ...usageObj });
-        state.finishReasonSent = true;
-      }
+      finishMessage(state, results);
       break;
     }
 
     case "error": {
-      // Mid-stream upstream failure (e.g. overloaded_error, which is HTTP 529
-      // in non-streaming). Previously swallowed (no case → null), so the
-      // client saw a clean empty stream. Surface it as terminal content + STOP
-      // so combo failover and clients can tell failure from empty success.
-      const errVal = chunk.error ?? chunk.message ?? "unknown";
-      const errStr = typeof errVal === "string" ? errVal : JSON.stringify(errVal);
-      results.push(createChunk(state, { content: `\n\n[Claude error: ${errStr}]` }));
-      results.push(createChunk(state, {}, OPENAI_FINISH.STOP));
-      state.finishReason = OPENAI_FINISH.STOP;
-      state.finishReasonSent = true;
+      const failure = extractResponseError(chunk, state.provider);
+      state.responseErrorSent = true;
+      results.push({ error: sanitizeClientError(failure.error, { status: failure.status }) });
       break;
     }
 

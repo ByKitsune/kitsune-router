@@ -218,7 +218,7 @@ describe("Google tool intent at final dispatch", () => {
 
   it.each([model, "claude-sonnet-4-6"])("does not convert a disabled client web_search function to grounding on %s", async target => {
     const wire = await dispatch(F.OPENAI, "antigravity", { ...chat([fn("web_search", null), { type: "web_search" }]), tool_choice: "none" }, target);
-    expect(wire.request.tools).toEqual([{ functionDeclarations: [{ name: "web_search", description: "", parameters: { type: "object", properties: {} } }] }]);
+    expect(wire.request).not.toHaveProperty("tools");
     expect(wire.request.toolConfig).toEqual({ functionCallingConfig: { mode: "NONE" } });
   });
 
@@ -397,8 +397,8 @@ describe("Parallel tool identity and typed media", () => {
     ] }, "gemini-3.8-flash");
     expect(wire.contents[1].parts[0].thoughtSignature).toBe(signed);
     expect(wire.contents.at(-1).parts).toEqual([
-      { inlineData: { mime_type: "image/png", data: pngA } }, { text: "Explain" },
-      { functionResponse: { name: "take", response: { result: "first" } } },
+      { text: "Explain" },
+      { functionResponse: { name: "take", response: { result: "first" }, parts: [{ inlineData: { mimeType: "image/png", data: pngA } }] } },
       { functionResponse: { name: "take", response: { result: "second" } } },
     ]);
   });

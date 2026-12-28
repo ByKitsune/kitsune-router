@@ -13,9 +13,14 @@ import { createAccountTransport, isAccountRoutingFailure } from "../../utils/acc
 import { GOOGLE_RPC_HTTP, GOOGLE_RPC_STATUSES } from "../../config/errorConfig.js";
 import { googleRpcError } from "../../services/googleEligibility.js";
 import { classifyProviderAccess } from "../../services/providerAccess.js";
-import { googleInBandFailure, parseUpstreamError } from "../../utils/error.js";
-import { publicWebUrl, readWebBody } from "../fetch/webContent.js";
-import { retryVetoed } from "../../config/accountTransport.js";
+import { googleInBandFailure } from "../../utils/error.js";
+import { limitWebText, publicWebUrl, readWebBody, readWebError } from "../fetch/webContent.js";
+import { geminiGenerationFailure, geminiPromptBlock, toOpenAIFinish } from "../../translator/concerns/finishReason.js";
+import { normalizeGeminiFrame } from "../../translator/concerns/googleResponse.js";
+import { geminiAnnotations } from "../../translator/concerns/googleGrounding.js";
+import { GEMINI_FINISH, OPENAI_FINISH } from "../../translator/schema/finishReasons.js";
+import { GEMINI_ROLE, ROLE } from "../../translator/schema/roles.js";
+import { RESPONSES_ITEM } from "../../translator/schema/blocks.js";
 import { canonicalizeUsage, extractUsage } from "../../utils/usageTracking.js";
 
 // Default search model + endpoint derive from registry searchViaChat (single source)
@@ -33,16 +38,17 @@ const DEFAULT_MAX_RESULTS = 10;
  * @param {string} provider
  * @param {string} retrievedAt
  */
-function toResult(c, index, provider, retrievedAt) {
+function toResult(c, index, provider, retrievedAt, contentOptions) {
   return {
     title: typeof c.title === "string" ? c.title : "",
     url: c.url,
-    snippet: typeof c.snippet === "string" ? c.snippet : "",
+    snippet: contentOptions?.snippet !== false && typeof c.snippet === "string" ? c.snippet : "",
     position: index + 1,
     score: null,
-    published_at: null,
+    published_at: typeof c.published_at === "string" ? c.published_at : null,
     favicon_url: null,
-    content: typeof c.content === "string" ? c.content : null,
+    content: contentOptions?.full_page !== false && typeof c.content === "string"
+      ? limitWebText(c.content, contentOptions?.max_characters) : null,
     metadata: {},
     citation: { provider, retrieved_at: retrievedAt, rank: index + 1 },
     provider_raw: null
@@ -56,9 +62,7 @@ const AG_CONTEXT_BEFORE = 150;
 const AG_CONTEXT_AFTER = 250;
 
 /** Widen a grounded segment to its surrounding sentence(s) in the answer text. */
-function expandSegment(text, segment) {
-  const { startIndex, endIndex } = segment || {};
-  if (!text || !Number.isInteger(startIndex) || !Number.isInteger(endIndex)) return "";
+function expandSegment(text, startIndex, endIndex) {
   const start = Math.max(0, startIndex - AG_CONTEXT_BEFORE);
   const end = Math.min(text.length, endIndex + AG_CONTEXT_AFTER);
   let out = text.slice(start, end).trim();
@@ -80,32 +84,54 @@ function readResponsesSearch(data, provider) {
   const text = [];
   const citations = [];
   const sources = [];
-  for (const item of Array.isArray(data?.output) ? data.output : []) {
+  let refused = false;
+  let searched = false;
+  const addResults = results => {
+    if (!Array.isArray(results)) return;
+    for (const result of results) {
+      if (typeof result === "string") sources.push({ url: result });
+      else if (result?.url || result?.link) sources.push({ title: result.title, snippet: result.snippet, url: result.url || result.link });
+    }
+  };
+  if (!Array.isArray(data?.output)) throw new Error("Missing search output");
+  for (const item of data.output) {
     if (item?.type === "web_search_call") {
-      if (item.status != null && item.status !== "completed") throw new Error("Incomplete web search");
+      if (item.error != null || (item.status != null && item.status !== "completed")) throw new Error("Incomplete web search");
+      searched = true;
+      addResults(item.results);
       if (Array.isArray(item.action?.sources)) {
         for (const source of item.action.sources) {
-          if (source?.type === "url") sources.push(source);
+          if (source?.type === "url") sources.push({ url: source.url, title: source.title });
         }
       }
     }
-    if (provider === "perplexity-agent" && Array.isArray(item?.results)) {
-      for (const result of item.results) {
-        if (result?.url || result?.link) sources.push({ title: result.title, snippet: result.snippet, url: result.url || result.link });
-      }
+    if (provider === "perplexity-agent" && ["search_results", "web_search_results"].includes(item?.type)) {
+      if (item.error != null || (item.status != null && item.status !== "completed")) throw new Error("Incomplete search results");
+      addResults(item.results);
     }
-    if (item?.type !== "message" || (item.role !== "assistant" && (provider === "openai" || item.role != null))) continue;
-    if (item.status != null && item.status !== "completed") throw new Error("Incomplete web answer");
-    for (const part of Array.isArray(item.content) ? item.content : []) {
-      if (part?.type !== "output_text") continue;
-      if (typeof part.text === "string") text.push(part.text);
+    if (item?.type !== RESPONSES_ITEM.MESSAGE || (item.role !== ROLE.ASSISTANT && (provider === "openai" || item.role != null))) continue;
+    if (item.error != null || (item.status != null && item.status !== "completed") || !Array.isArray(item.content)) {
+      throw new Error("Incomplete web answer");
+    }
+    for (const part of item.content) {
+      if (part?.type === RESPONSES_ITEM.REFUSAL) refused = true;
+      if (part?.type !== RESPONSES_ITEM.OUTPUT_TEXT) continue;
+      if (typeof part.text !== "string") throw new Error("Invalid web answer");
+      text.push(part.text);
       for (const annotation of Array.isArray(part.annotations) ? part.annotations : []) {
-        if (annotation?.type === "url_citation") citations.push(annotation.url_citation ?? annotation);
+        if (annotation?.type !== "url_citation") continue;
+        const source = annotation.url_citation ?? annotation;
+        citations.push({ url: source.url, title: source.title });
       }
     }
   }
-  if (Array.isArray(data?.citations)) {
-    for (const citation of data.citations) citations.push(citation);
+  if (refused && !text.some(value => value.trim())) throw new Error("Web answer refused");
+  if (searched) addResults(data.results);
+  if (provider !== "openai" && Array.isArray(data.citations)) {
+    for (const citation of data.citations) {
+      const entry = normalizeCitation(citation);
+      if (entry) citations.push({ url: entry.url, title: entry.title });
+    }
   }
   return { text: text.join(""), citations: citations.concat(sources), tokens: data?.usage?.total_tokens };
 }
@@ -118,41 +144,80 @@ function normalizeCitation(c) {
   return null;
 }
 
+// Some Google-compatible JSON responses use web.url. Preserve this existing
+// spelling before the shared native decoder validates and indexes web.uri.
+function normalizeGoogleSearch(data) {
+  const candidate = (data?.response?.candidates ?? data?.candidates)?.[0];
+  const metadata = candidate?.groundingMetadata ?? candidate?.grounding_metadata;
+  const chunks = metadata?.groundingChunks ?? metadata?.grounding_chunks;
+  if (Array.isArray(chunks)) {
+    for (const chunk of chunks) {
+      const web = chunk?.web;
+      if (web?.uri == null && typeof web?.url === "string") web.uri = web.url;
+    }
+  }
+  return normalizeGeminiFrame(data);
+}
+
 function readGoogleAnswer(response, limit) {
   const candidate = response?.candidates?.[0];
-  const parts = candidate?.content?.parts || [];
-  const text = parts.filter(part => part?.thought !== true && typeof part?.text === "string").map(part => part.text).join("");
+  if (candidate?.content?.role != null && candidate.content.role !== GEMINI_ROLE.MODEL) throw new Error("Invalid search role");
+  if (candidate?.finishReason != null && candidate.finishReason !== GEMINI_FINISH.STOP) throw new Error("Incomplete search");
+  // Keep empty slots for hidden and non-text parts. A Segment.partIndex
+  // addresses the original part, not its rank among visible text parts.
+  const parts = (candidate?.content?.parts ?? []).map(part =>
+    (part.thought == null || part.thought === false) && typeof part.text === "string" ? part.text : "");
+  const text = parts.join("");
   const grounding = candidate?.groundingMetadata;
   const sources = new Map();
-  const byIndex = (grounding?.groundingChunks || []).map(chunk => {
+  for (const chunk of grounding?.groundingChunks ?? []) {
     const web = chunk?.web;
-    const url = web?.uri || web?.url;
-    if (!sources.has(url)) {
-      if (sources.size >= limit || !publicWebUrl(url)) return null;
+    const url = web?.uri;
+    if (!sources.has(url) && publicWebUrl(url)) {
       sources.set(url, { title: web.title || "", snippets: new Set(), contexts: new Set() });
+      if (sources.size === limit) break;
     }
-    return sources.get(url);
-  });
-  for (const support of grounding?.groundingSupports || []) {
-    const segment = support?.segment;
-    if (!segment || parts[segment.partIndex]?.thought === true) continue;
-    // A provider may also attach support metadata to hidden thought parts.
-    // Only quote evidence present in the visible answer, never raw metadata.
-    const grounded = typeof segment.text === "string" ? segment.text : "";
-    if (grounded && !text.includes(grounded)) continue;
-    const context = expandSegment(text, segment) || grounded;
-    for (const index of support.groundingChunkIndices || []) {
-      const source = Number.isInteger(index) && byIndex[index];
+  }
+  // Reuse the translator's UTF-8 byte boundary and exact quote checks.
+  // Out-of-range, stale or thought-only evidence cannot invent a citation.
+  if (sources.size) {
+    for (const { url_citation: citation } of geminiAnnotations(grounding, parts)) {
+      const source = sources.get(citation.url);
       if (!source) continue;
-      if (grounded) source.snippets.add(grounded);
-      if (context) source.contexts.add(context);
+      const { start_index: start, end_index: end } = citation;
+      source.snippets.add(text.slice(start, end));
+      source.contexts.add(expandSegment(text, start, end));
+    }
+    // Some replies supply only the literal segment, with no offsets. Keep
+    // that quote only if it is present in the indicated visible part.
+    for (const support of grounding.groundingSupports ?? []) {
+      const segment = support.segment;
+      if (!segment || segment.startIndex != null || segment.endIndex != null || typeof segment.text !== "string" ||
+          !segment.text || !Array.isArray(support.groundingChunkIndices)) continue;
+      const visible = segment.partIndex == null ? text : Number.isSafeInteger(segment.partIndex) && parts[segment.partIndex];
+      if (!visible || !visible.includes(segment.text)) continue;
+      for (const index of support.groundingChunkIndices) {
+        const source = Number.isSafeInteger(index) && sources.get(grounding.groundingChunks[index]?.web?.uri);
+        if (source) {
+          source.snippets.add(segment.text);
+          source.contexts.add(segment.text);
+        }
+      }
     }
   }
   const citations = [...sources].map(([url, source]) => ({
     url, title: source.title, snippet: joinPieces(source.snippets, " | "), content: joinPieces(source.contexts, "\n\n") || null,
   }));
-  const counts = response?.usageMetadata ?? response?.usage_metadata;
-  return { text, citations, tokens: counts?.totalTokenCount ?? counts?.total_token_count };
+  return { text, citations, tokens: response?.usageMetadata?.totalTokenCount };
+}
+
+function completedChatMessage(data, allowSearchCall = false) {
+  const choice = data?.choices?.[0];
+  const message = choice?.message;
+  if (!message || (message.role != null && message.role !== ROLE.ASSISTANT) || message.refusal || choice.error != null ||
+      (choice.finish_reason != null && choice.finish_reason !== OPENAI_FINISH.STOP &&
+        !(allowSearchCall && choice.finish_reason === OPENAI_FINISH.TOOL_CALLS))) throw new Error("Incomplete search answer");
+  return message;
 }
 
 /**
@@ -172,7 +237,7 @@ const CHAT_SEARCH_CONFIG = {
       "Content-Type": "application/json",
       "x-goog-api-key": token
     }),
-    extractAnswer: readGoogleAnswer
+    extractAnswer: (data, limit) => readGoogleAnswer(data?.response ?? data, limit)
   },
 
   antigravity: {
@@ -253,19 +318,14 @@ const CHAT_SEARCH_CONFIG = {
       Authorization: `Bearer ${token}`
     }),
     extractAnswer: (data) => {
-      const msg = data?.choices?.[0]?.message || {};
-      const text = msg.content || "";
+      const msg = completedChatMessage(data, true);
+      const text = msg.content ?? "";
       const calls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
       const citations = [];
       for (const call of calls) {
-        const argStr = call?.function?.arguments;
-        if (!argStr) continue;
-        let parsed;
-        try {
-          parsed = typeof argStr === "string" ? JSON.parse(argStr) : argStr;
-        } catch {
-          continue;
-        }
+        if (call?.function?.name !== "$web_search") throw new Error("Unexpected search tool");
+        const argStr = call.function.arguments;
+        const parsed = typeof argStr === "string" ? JSON.parse(argStr) : argStr;
         const items =
           parsed?.search_results ||
           parsed?.results ||
@@ -283,6 +343,8 @@ const CHAT_SEARCH_CONFIG = {
           }
         }
       }
+      if ((calls.length || data.choices[0].finish_reason === OPENAI_FINISH.TOOL_CALLS) &&
+          !citations.some(citation => publicWebUrl(citation.url))) throw new Error("Pending search tool");
       const tokens = data?.usage?.total_tokens;
       return { text, citations, tokens };
     }
@@ -299,12 +361,25 @@ const CHAT_SEARCH_CONFIG = {
       Authorization: `Bearer ${token}`
     }),
     extractAnswer: (data) => {
-      const msg = data?.choices?.[0]?.message || {};
-      const text = msg.content || "";
-      const raw = data?.citations || [];
-      const citations = Array.isArray(raw)
-        ? raw.map(normalizeCitation).filter(Boolean)
-        : [];
+      const msg = completedChatMessage(data);
+      if (msg.tool_calls?.length) throw new Error("Pending search tool");
+      const text = msg.content ?? "";
+      // Citations define the order. Sonar reports titles and excerpts
+      // separately, so merge only by exact URL, never by array position.
+      const sources = new Map();
+      for (const item of Array.isArray(data.citations) ? data.citations : []) {
+        const entry = normalizeCitation(item);
+        if (entry && !sources.has(entry.url)) sources.set(entry.url, { url: entry.url, title: entry.title, snippet: entry.snippet });
+      }
+      for (const item of Array.isArray(data.search_results) ? data.search_results : []) {
+        if (typeof item?.url !== "string") continue;
+        const source = sources.get(item.url) ?? { url: item.url };
+        source.title ??= item.title;
+        source.snippet ??= item.snippet;
+        source.published_at ??= item.date ?? item.last_updated;
+        sources.set(item.url, source);
+      }
+      const citations = sources.values();
       const tokens = data?.usage?.total_tokens;
       return { text, citations, tokens };
     }
@@ -340,6 +415,7 @@ export async function handleChatSearch({
   provider,
   query,
   maxResults,
+  contentOptions,
   model,
   credentials,
   log,
@@ -403,25 +479,15 @@ export async function handleChatSearch({
     });
     upstreamLatency = Date.now() - upstreamStart;
     if (!resp.ok) {
-      let uncertain = false;
-      const diagnostics = await parseUpstreamError(resp, { provider }, (evidence, capture) => {
-        uncertain = capture.uncertain;
-        if (observeUsage) observeUsage(canonicalizeUsage(extractUsage(evidence)));
-      }, { signal: requestSignal });
-      if (signal?.aborted) return cancelled();
-      if (resp.status < 400) return { success: false, status: 502, error: "Unexpected upstream response", localFailure: true, errorScope: "request" };
+      const failure = await readWebError(resp, provider, requestSignal, observeUsage);
       const denied = google && [401, 403].includes(resp.status);
-      const requestOnly = uncertain || retryVetoed(resp) || diagnostics.requestScoped === true || diagnostics.noReplay === true || denied || resp.status === 403 ||
-        (resp.status === 404 && (provider === "antigravity" || (provider === "gemini" &&
-          /models\/\S+ is not found for API version/i.test(diagnostics.message))));
       log?.warn?.("SEARCH", `[chatSearch] upstream error provider=${provider} status=${resp.status}`);
       return {
-        success: false, status: diagnostics.statusCode, diagnostics,
-        error: denied ? "Google denied search access" : diagnostics.message,
-        ...(requestOnly ? { errorScope: "request", localFailure: true } : {}),
+        ...failure, error: denied ? "Google denied search access" : failure.diagnostics.message,
+        ...(denied ? { errorScope: "request", localFailure: true } : {}),
       };
     }
-    const data = JSON.parse(await readWebBody(resp, requestSignal, REQUEST_TIMEOUT_MS));
+    let data = JSON.parse(await readWebBody(resp, requestSignal, REQUEST_TIMEOUT_MS));
     const rpc = google && googleRpcError(data);
     if (rpc) {
       const http = GOOGLE_RPC_HTTP.get(rpc.status) ?? GOOGLE_RPC_HTTP.get(GOOGLE_RPC_STATUSES[rpc.code]) ??
@@ -434,10 +500,23 @@ export async function handleChatSearch({
         localFailure: true, errorScope: "request",
       };
     }
+    if (google) data = normalizeGoogleSearch(data);
     if (observeUsage) observeUsage(canonicalizeUsage(extractUsage(data)));
     const denial = !google && classifyProviderAccess(provider, resp.status, data);
     if (denial) return { success: false, status: denial.status, error: denial.message, diagnostics: denial, localFailure: true };
-    if (data?.error || (data?.status && data.status !== "completed")) throw new Error("Incomplete search");
+    if (data?.error != null || data?.response?.error != null || data?.incomplete_details != null ||
+        data?.response?.incomplete_details != null || (data?.status != null && data.status !== "completed") ||
+        (data?.response?.status != null && data.response.status !== "completed")) throw new Error("Incomplete search");
+    if (google) {
+      const failure = geminiGenerationFailure(data, provider);
+      if (failure) return { success: false, status: failure.status, diagnostics: failure.error, error: failure.error.message,
+        localFailure: true, errorScope: "request" };
+      const candidate = (data?.response ?? data)?.candidates?.[0];
+      if (geminiPromptBlock(data) || toOpenAIFinish(candidate?.finishReason, "gemini") === OPENAI_FINISH.CONTENT_FILTER) {
+        return { success: false, status: 400, error: "The upstream service refused this search.",
+          diagnostics: { code: OPENAI_FINISH.CONTENT_FILTER }, localFailure: true, errorScope: "request" };
+      }
+    }
     answer = cfg.extractAnswer(data, limit);
     if (typeof answer.text !== "string") throw new Error("Invalid search answer");
   } catch (err) {
@@ -459,7 +538,7 @@ export async function handleChatSearch({
     const citation = normalizeCitation(entry);
     if (!publicWebUrl(citation?.url) || seen.has(citation.url)) continue;
     seen.add(citation.url);
-    results.push(toResult(citation, results.length, provider, retrievedAt));
+    results.push(toResult(citation, results.length, provider, retrievedAt, contentOptions));
     if (results.length === limit) break;
   }
 

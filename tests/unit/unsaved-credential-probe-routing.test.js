@@ -2,13 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createServer } from "node:http";
 
 const mocks = vi.hoisted(() => ({
-  getProviderNodeById: vi.fn(), getProxyPoolById: vi.fn(),
+  getProviderNodeById: vi.fn(), getProxyPoolById: vi.fn(), public: vi.fn(),
   resolveQoderCredentials: vi.fn(), resolveQoderModels: vi.fn(),
 }));
 vi.mock("@/models", () => ({
   getProviderNodeById: mocks.getProviderNodeById,
   getProxyPoolById: mocks.getProxyPoolById,
 }));
+vi.mock("@/shared/utils/ssrfGuard.js", async original => ({ ...await original(), fetchPublic: mocks.public }));
 vi.mock("open-sse/services/qoderModels.js", () => ({
   resolveQoderCredentials: mocks.resolveQoderCredentials,
   resolveQoderModels: mocks.resolveQoderModels,
@@ -23,6 +24,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   network = vi.fn().mockResolvedValue(Response.json({ data: [] }));
   vi.stubGlobal("fetch", network);
+  mocks.public.mockImplementation(network);
   mocks.getProxyPoolById.mockResolvedValue({ id: "selected", isActive: true, proxyUrl: "http://selected-proxy.example:3128" });
 });
 afterEach(() => vi.unstubAllGlobals());
@@ -111,16 +113,25 @@ describe("unsaved credential probe routing", () => {
   });
 
   it.each([
-    ["selfhosted-stt", "https://speech.example/custom/transcriptions", "https://speech.example/custom/transcriptions"],
-    ["selfhosted-stt", "https://speech.example/custom/transcriptions///", "https://speech.example/custom/transcriptions"],
-    ["selfhosted-tts", "https://speech.example", "https://speech.example/v1/audio/speech"],
-    ["selfhosted-tts", "https://speech.example/v1/", "https://speech.example/v1/audio/speech"],
-    ["selfhosted-tts", "https://speech.example/v1/audio/speech/", "https://speech.example/v1/audio/speech"],
-  ])("probes %s at the same configured endpoint as inference: %s", async (provider, baseUrl, expected) => {
+    ["selfhosted-stt", "https://speech.example/custom/v1/audio/transcriptions///", "https://speech.example/custom/v1/models"],
+    ["selfhosted-tts", "https://speech.example", "https://speech.example/v1/models"],
+    ["selfhosted-tts", "https://speech.example/v1/", "https://speech.example/v1/models"],
+    ["selfhosted-tts", "https://speech.example/v1/audio/speech/", "https://speech.example/v1/models"],
+    ["selfhosted-embedding", "https://speech.example/v1/embeddings", "https://speech.example/v1/models"],
+  ])("reads only the configured %s catalog for a standard OpenAI route: %s", async (provider, baseUrl, expected) => {
     expect(await validate({ provider, providerSpecificData: { baseUrl } })).toMatchObject({ valid: true });
-    expect(network).toHaveBeenCalledTimes(1);
-    expect(network.mock.calls[0][0]).toBe(expected);
-    expect(network.mock.calls[0][1].headers.Authorization).toBe("Bearer synthetic-key");
+    expect(mocks.public).toHaveBeenCalledExactlyOnceWith(expected, expect.objectContaining({
+      method: "GET", redirect: "error", headers: expect.objectContaining({ Authorization: "Bearer synthetic-key" }),
+    }), { maxRedirects: 0 });
+  });
+
+  it.each([
+    ["selfhosted-stt", "https://speech.example/custom/transcriptions"],
+    ["selfhosted-stt", "https://speech.example/custom/transcriptions///"],
+    ["brave-search", undefined], ["google-pse", undefined], ["commandcode", undefined],
+  ])("never submits an inference or query for %s when a safe read route is unknown", async (provider, baseUrl) => {
+    expect(await validate({ provider, providerSpecificData: { baseUrl } })).toMatchObject({ valid: false, inconclusive: true });
+    expect(network).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -146,26 +157,45 @@ describe("unsaved credential probe routing", () => {
 
   it.each([
     ["openai", "https://api.openai.com", "/v1/models"],
-    ["brave-search", "https://api.search.brave.com", "/res/v1"],
-    ["selfhosted-stt", "https://speech.example", "/transcriptions"],
+    ["xquik", "https://xquik.com", "/api/v1/credits"],
   ])("sends %s probes through the selected relay, including helper paths", async (provider, target, path) => {
     vi.unstubAllGlobals();
     const calls = [];
     const relay = await listen((incoming, response) => {
       calls.push({ target: incoming.headers["x-relay-target"], path: incoming.headers["x-relay-path"],
-        credential: incoming.headers.authorization || incoming.headers["x-subscription-token"] });
+        credential: incoming.headers.authorization || incoming.headers["x-api-key"] });
       incoming.resume();
-      response.setHeader("Content-Type", "application/json"); response.end("{}");
+      response.setHeader("Content-Type", "application/json");
+      response.end(JSON.stringify(provider === "xquik" ? { credits: 0 } : { data: [] }));
     });
     try {
       mocks.getProxyPoolById.mockResolvedValue({ id: "relay", type: "vercel", isActive: true, strictProxy: true, proxyUrl: relay.url });
       expect(await validate({ provider, proxyPoolId: "relay", providerSpecificData: { baseUrl: "https://speech.example/transcriptions" } })).toMatchObject({ valid: true });
-      expect(calls).toEqual([{ target, path, credential: provider === "brave-search" ? "synthetic-key" : "Bearer synthetic-key" }]);
+      expect(calls).toEqual([{ target, path, credential: provider === "xquik" ? "synthetic-key" : "Bearer synthetic-key" }]);
     } finally { await close(relay.server); }
+  });
+
+  it("cannot route an arbitrary self-hosted destination through a relay or silently go direct", async () => {
+    mocks.getProxyPoolById.mockResolvedValue({ id: "relay", type: "vercel", isActive: true, strictProxy: true, proxyUrl: "https://relay.invalid" });
+    const result = await validate({ provider: "selfhosted-stt", proxyPoolId: "relay",
+      providerSpecificData: { baseUrl: "https://speech.example/v1/audio/transcriptions" } });
+    expect(result).toMatchObject({ valid: false, inconclusive: true, statusCode: 503 });
+    expect(network).not.toHaveBeenCalled();
+    expect(mocks.public).not.toHaveBeenCalled();
+  });
+
+  it("never publishes credential-bearing Qoder failures", async () => {
+    mocks.resolveQoderCredentials.mockRejectedValueOnce(new Error("synthetic-key at https://private.invalid"));
+    const result = await validate({ provider: "qoder" });
+    expect(result).toMatchObject({ valid: false, inconclusive: true });
+    expect(JSON.stringify(result)).not.toMatch(/synthetic|private/);
+    expect(mocks.resolveQoderModels).not.toHaveBeenCalled();
   });
 
   it("refuses credential-bearing redirects instead of forwarding keys to a new host", async () => {
     vi.unstubAllGlobals();
+    const { fetchPublic } = await vi.importActual("@/shared/utils/ssrfGuard.js");
+    mocks.public.mockImplementation(fetchPublic);
     let forwarded = 0;
     const destination = await listen((incoming, response) => { forwarded++; incoming.resume(); response.end("{}"); });
     const origin = await listen((incoming, response) => { incoming.resume(); response.writeHead(307, { Location: destination.url }); response.end(); });

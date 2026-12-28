@@ -124,6 +124,48 @@ describe("Google error routing and billing evidence", () => {
     expect((await failure(batch({ code: 429, status: "UNAVAILABLE", message: `${reason} on model` }), 429)).parsed.googleQuota).toBe(true);
   });
 
+  it.each(["quotaMetric", "quota_metric", "quotaLimit", "quota_limit"])("recognizes an explicit flat %s without treating prose as a quota identifier", async key => {
+    const make = value => ({ code: 8, status: "RESOURCE_EXHAUSTED", details: [info("RATE_LIMIT_EXCEEDED", { [key]: value })] });
+    const denied = make("example.googleapis.com/requests");
+    expect(await executor.computeRetryDelay(Response.json(denied, { status: 429 }), 0)).toBe(DEFER_RETRY_TO_ROUTER);
+    expect((await failure(denied, 429)).parsed.googleQuota).toBe(true);
+    expect(extractResponseError(batch(denied), "antigravity")).toMatchObject({ googleQuota: true, status: 429 });
+    for (const value of [null, {}, 0, "", "hint from a quoted diagnostic"]) {
+      expect((await failure(make(value), 429)).parsed.googleQuota).not.toBe(true);
+    }
+  });
+
+  it.each(["INSUFFICIENT_CREDITS", "CREDITS_EXHAUSTED", "PREPAID_BALANCE_EXCEEDED", "PREPAID_BALANCE_EXHAUSTED",
+    "INSUFFICIENT_G1_CREDITS_BALANCE"])("does not replay, disclose or turn %s into an account restriction", async reason => {
+    const error = { code: 429, status: "RESOURCE_EXHAUSTED", message: "private third-party note",
+      details: [retry("2s"), info(reason, { email: "private@example.invalid" })] };
+    const body = batch(error);
+    expect(await executor.computeRetryDelay(Response.json(body, { status: 429 }), 0)).toBe(DEFER_RETRY_TO_ROUTER);
+    const result = await failure(body, 429, { "retry-after": "3" });
+    expect(result.response.status).toBe(503);
+    expect(result.error.code).toBe("insufficient_credits");
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    expect(result.response.headers.get("retry-after")).toBeNull();
+    const streamed = extractResponseError(body, "antigravity");
+    expect(streamed).toMatchObject({ status: 503, requestScoped: true, error: { code: "insufficient_credits", noReplay: true } });
+    expect(JSON.stringify([result.error, responseErrorToClient(FORMATS.OPENAI, streamed)])).not.toMatch(/private|@example|retryDelay|details/);
+    for (const detail of [{ ...info(reason), domain: "example.invalid" }, { ...info(reason), "@type": "example" }]) {
+      expect(extractResponseError(batch({ ...error, details: [detail] }), "antigravity").status).toBe(429);
+    }
+  });
+
+  it("treats the typed AICode model restriction as a request refusal without adopting an account penalty", async () => {
+    const blocked = { ...info("ACCESS_DENIED", { aicode_error_reason: "THIRD_PARTY_MODEL_ACCESS_RESTRICTED" }), domain: "aicode.googleapis.com" };
+    const result = await failure(batch(denial(blocked)), 403);
+    expect(result.error.code).toBe("upstream_request_blocked");
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    expect(googlePolicyDenial("antigravity", 403, batch(denial(blocked)))).toBeNull();
+    expect(extractResponseError(batch(denial(blocked, info("VALIDATION_REQUIRED"))), "antigravity").error.code)
+      .toBe("upstream_account_policy_denied");
+    expect(extractResponseError(batch(denial({ ...blocked, domain: "untrusted.example" })), "antigravity").error.code)
+      .not.toBe("upstream_request_blocked");
+  });
+
   it("does not make a domain-less hard quota replayable or trust its unverified reset map", async () => {
     const error = { code: 429, status: "RESOURCE_EXHAUSTED", details: [
       { "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "QUOTA_EXHAUSTED", metadata: { quota_reset_delay: "60s" } },

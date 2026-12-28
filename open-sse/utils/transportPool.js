@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
+import { isIP } from "node:net";
 import { UPSTREAM_TRANSPORT_CONFIG } from "../config/runtimeConfig.js";
-import { UpstreamHeadersTimeout } from "../config/accountTransport.js";
+import { UPSTREAM_TCP_KEEPALIVE_INITIAL_DELAY_MS, UpstreamHeadersTimeout, unconfirmedDelivery } from "../config/accountTransport.js";
 import { createSocksConnect, isSocksProxyUrl } from "./socksProxy.js";
 
 const STATE_KEY = Symbol.for("kitsunerouter.upstream-transport.v1");
@@ -25,6 +26,7 @@ export function createUpstreamTransportPool(config = {}) {
   for (const [name, value] of Object.entries(settings)) positiveInteger(value, name);
   const routes = new Map();
   const entries = new Set();
+  const reservations = new Set();
   const evicted = new Map();
   const excluded = new Set();
   const counters = {
@@ -55,9 +57,14 @@ export function createUpstreamTransportPool(config = {}) {
   }
 
   function scheduleIdleSweep() {
-    clearTimeout(idleTimer);
-    if (closing) return;
+    // Newly idle pools cannot expire earlier than an already scheduled sweep.
+    if (closing || idleTimer) return;
     let next = Infinity;
+    for (const route of routes.values()) {
+      if (route.kind !== "direct" && !route.origins.size) {
+        next = Math.min(next, route.lastUsed + settings.poolIdleTimeoutMs);
+      }
+    }
     for (const entry of entries) {
       if (!entry.retired && entry.active === 0 && entry.queue.length === 0) {
         next = Math.min(next, entry.lastUsed + settings.poolIdleTimeoutMs);
@@ -65,6 +72,7 @@ export function createUpstreamTransportPool(config = {}) {
     }
     if (next !== Infinity) {
       idleTimer = setTimeout(() => {
+        idleTimer = null;
         sweepIdle();
         scheduleIdleSweep();
       }, Math.max(1, next - Date.now()));
@@ -72,10 +80,30 @@ export function createUpstreamTransportPool(config = {}) {
     }
   }
 
+  function failReservation(entry, error) {
+    for (const task of [...entry.queue]) {
+      if (finishTask(entry, task, error)) task.notifyError(null, error);
+    }
+  }
+
   function finishDisposal(entry) {
     if (!entries.delete(entry)) return;
     counters.closed++;
     entry.resolveClosed();
+    const next = entry.replacement;
+    if (next) {
+      try {
+        // The limit may have shrunk while the old dispatcher was closing.
+        if (entries.size >= settings.maxLivePools) throw poolLimit();
+        openEntry(next);
+        reservations.delete(next);
+        entry.replacement = null;
+        next.predecessor = null;
+        drainQueue(next);
+      } catch (error) {
+        failReservation(next, error);
+      }
+    }
     scheduleIdleSweep();
   }
 
@@ -85,7 +113,12 @@ export function createUpstreamTransportPool(config = {}) {
     for (const dial of entry.dials.values()) dial.cancel(error);
     Promise.resolve().then(() => entry.raw.destroy(error)).then(
       () => finishDisposal(entry),
-      () => { counters.disposalErrors++; entry.destroying = false; },
+      () => {
+        counters.disposalErrors++;
+        entry.destroying = false;
+        entry.closeFailed = true;
+        if (entry.replacement) failReservation(entry.replacement, poolLimit());
+      },
     );
   }
 
@@ -93,6 +126,12 @@ export function createUpstreamTransportPool(config = {}) {
     if (!entry.retired || entry.active || entry.queue.length || entry.disposing || entry.destroying) return;
     entry.disposing = true;
     if (evicted.get(entry.identity) === entry) evicted.delete(entry.identity);
+    if (entry.predecessor) {
+      entry.predecessor.replacement = null;
+      reservations.delete(entry);
+      entry.resolveClosed();
+      return;
+    }
     Promise.resolve().then(() => entry.raw.close()).then(
       () => { if (!entry.destroying) finishDisposal(entry); },
       () => {
@@ -108,7 +147,7 @@ export function createUpstreamTransportPool(config = {}) {
     entry.route.origins.delete(entry.key);
     // A still-live stream owns a lease even after LRU eviction. A returning
     // route must share that boundary rather than opening a second pool.
-    if (allowReuse && entry.active) evicted.set(entry.identity, entry);
+    if (allowReuse && (entry.active || entry.queue.length)) evicted.set(entry.identity, entry);
     counters.retired++;
     disposeIfDrained(entry);
   }
@@ -118,12 +157,16 @@ export function createUpstreamTransportPool(config = {}) {
     for (const entry of entries) {
       if (!entry.retired && entry.active === 0 && entry.queue.length === 0 && now - entry.lastUsed >= settings.poolIdleTimeoutMs) retire(entry);
     }
+    for (const [key, route] of routes) {
+      if (route.kind !== "direct" && !route.origins.size && now - route.lastUsed >= settings.poolIdleTimeoutMs) routes.delete(key);
+    }
   }
 
   function admitRoute(spec) {
     if (closing) throw transportError("Upstream pools are closed", "UPSTREAM_POOL_CLOSED");
     let route = routes.get(spec.key);
     if (route) {
+      route.lastUsed = Date.now();
       routes.delete(spec.key);
       routes.set(spec.key, route);
       return route;
@@ -136,8 +179,9 @@ export function createUpstreamTransportPool(config = {}) {
         for (const entry of oldest.origins.values()) retire(entry, true);
       }
     }
-    route = { ...spec, origins: new Map() };
+    route = { ...spec, origins: new Map(), lastUsed: Date.now() };
     routes.set(spec.key, route);
+    if (route.kind !== "direct") scheduleIdleSweep();
     return route;
   }
 
@@ -195,6 +239,14 @@ export function createUpstreamTransportPool(config = {}) {
     };
   }
 
+  function poolLimit() {
+    return transportError("Upstream live pool limit reached", "UPSTREAM_POOL_LIMIT");
+  }
+
+  function queueLimit() {
+    return transportError("Upstream request queue limit reached", "UPSTREAM_QUEUE_LIMIT");
+  }
+
   function createEntry(route, key) {
     if (route.origins.size >= settings.maxOriginsPerRoute) retire(route.origins.values().next().value, true);
     const identity = route.key + key;
@@ -207,14 +259,22 @@ export function createUpstreamTransportPool(config = {}) {
       counters.poolHits++;
       return previous;
     }
+    // A victim still occupies a slot until close actually completes. Reserve
+    // one successor behind it, using the normal bounded, cancellable queue.
+    // Never overcommit, evict an active stream, or fail an idle-pool swap.
+    let predecessor;
     if (entries.size >= settings.maxLivePools) {
-      let idle;
       for (const candidate of entries) {
-        if (!candidate.retired && !candidate.active && !candidate.queue.length &&
-            (!idle || candidate.lastUsed < idle.lastUsed)) idle = candidate;
+        if (candidate.active || candidate.queue.length || candidate.replacement) continue;
+        if (candidate.retired) {
+          if (candidate.destroying || (candidate.disposing && !candidate.closeFailed)) {
+            predecessor = candidate;
+            break;
+          }
+        } else if (!predecessor || candidate.lastUsed < predecessor.lastUsed) predecessor = candidate;
       }
-      if (idle) retire(idle);
-      throw transportError("Upstream live pool limit reached", "UPSTREAM_POOL_LIMIT");
+      if (!predecessor) throw poolLimit();
+      if (queued >= settings.maxQueuedTotal) throw queueLimit();
     }
     const entry = {
       id: ++sequence, key, identity, route, active: 0, queue: [], tasks: new Set(), dials: new Map(),
@@ -222,6 +282,19 @@ export function createUpstreamTransportPool(config = {}) {
       connections: settings.connectionsPerOrigin, acquiring: 0, demand: 0, maxConnecting: settings.maxConnectingPerOrigin,
     };
     entry.closed = new Promise(resolve => { entry.resolveClosed = resolve; });
+    if (predecessor) {
+      entry.predecessor = predecessor;
+      predecessor.replacement = entry;
+      reservations.add(entry);
+      retire(predecessor);
+    } else openEntry(entry);
+    route.origins.set(key, entry);
+    return entry;
+  }
+
+  function openEntry(entry) {
+    const { route } = entry;
+    const keepAliveTimeout = Math.min(settings.keepAliveTimeoutMs, settings.keepAliveMaxTimeoutMs);
     const options = {
       connections: entry.connections,
       maxOrigins: 1,
@@ -231,11 +304,13 @@ export function createUpstreamTransportPool(config = {}) {
       headersTimeout: settings.headersTimeoutMs,
       // Streaming deadlines belong to the caller; keep-alive applies only to idle sockets.
       bodyTimeout: 0,
-      keepAliveTimeout: Math.min(settings.keepAliveTimeoutMs, settings.keepAliveMaxTimeoutMs),
-      keepAliveMaxTimeout: settings.keepAliveMaxTimeoutMs,
+      // A server's Keep-Alive hint may shorten but never extend local reuse.
+      keepAliveTimeout,
+      keepAliveMaxTimeout: keepAliveTimeout,
       factory(poolOrigin, poolOptions) {
         const connect = poolOptions.connect ?? undici.buildConnector({
           timeout: poolOptions.connectTimeout, allowH2: false, rejectUnauthorized: true,
+          keepAliveInitialDelay: UPSTREAM_TCP_KEEPALIVE_INITIAL_DELAY_MS,
         });
         const pool = new undici.Pool(poolOrigin, {
           ...poolOptions, connect: managedConnector(entry, connect, poolOptions.connectTimeout),
@@ -252,11 +327,18 @@ export function createUpstreamTransportPool(config = {}) {
         ? new undici.Agent({ ...options, connect: createSocksConnect(route.url, settings.connectTimeoutMs) })
         : new undici.ProxyAgent({
           ...options, uri: route.url, proxyTunnel: true,
-          proxyTls: { allowH2: false, rejectUnauthorized: true },
-          requestTls: { allowH2: false, rejectUnauthorized: true },
+          proxyTls: { allowH2: false, rejectUnauthorized: true, keepAliveInitialDelay: UPSTREAM_TCP_KEEPALIVE_INITIAL_DELAY_MS },
+          requestTls: { allowH2: false, rejectUnauthorized: true, keepAliveInitialDelay: UPSTREAM_TCP_KEEPALIVE_INITIAL_DELAY_MS },
           clientFactory(proxyOrigin, proxyOptions) {
+            // ProxyAgent passes its hostname as SNI even for a literal IP.
+            // Leave the verified TLS host intact but omit invalid IP SNI.
+            // Return the socket so Undici can cancel a pre-CONNECT dial.
+            const numericTls = proxyOrigin.protocol === "https:" && isIP(proxyOrigin.hostname.replace(/^\[|\]$/g, ""));
             const proxy = new undici.Pool(proxyOrigin, {
-              ...options, ...proxyOptions, factory: undefined, headersTimeout: options.connectTimeout,
+              ...options, factory: undefined, headersTimeout: options.connectTimeout,
+              connect: numericTls
+                ? (opts, callback) => proxyOptions.connect({ ...opts, servername: null }, callback)
+                : proxyOptions.connect,
             });
             return {
               async connect(params) {
@@ -278,13 +360,11 @@ export function createUpstreamTransportPool(config = {}) {
         }))
       : new undici.Agent(options);
     entries.add(entry);
-    route.origins.set(key, entry);
     counters.created++;
-    return entry;
   }
 
   function canStart(entry) {
-    return entry.active < entry.connections && entry.acquiring < entry.maxConnecting;
+    return !entry.predecessor && entry.active < entry.connections && entry.acquiring < entry.maxConnecting;
   }
 
   function drainQueue(entry) {
@@ -309,6 +389,13 @@ export function createUpstreamTransportPool(config = {}) {
     entry.lastUsed = Date.now();
     if (error) counters.failed++;
     else counters.completed++;
+    if (entry.predecessor) {
+      if (!entry.queue.length) {
+        retire(entry);
+        disposeIfDrained(entry);
+      }
+      return true;
+    }
     queueMicrotask(() => {
       drainQueue(entry);
       disposeIfDrained(entry);
@@ -369,6 +456,9 @@ export function createUpstreamTransportPool(config = {}) {
   function dispatch(spec, options, handler, delivery) {
     let entry;
     try {
+      // Fetch can redispatch internally (notably on HTTP 421), even for a
+      // header-only POST. A single mutation lease allows just one wire send.
+      if (delivery?.started) throw unconfirmedDelivery();
       sweepIdle();
       const route = admitRoute(spec);
       const origin = new URL(String(options.origin)).origin;
@@ -380,7 +470,7 @@ export function createUpstreamTransportPool(config = {}) {
         route.origins.set(key, entry);
       } else entry = createEntry(route, key);
       if ((!canStart(entry) || entry.queue.length) && (entry.queue.length >= settings.maxQueuedPerOrigin || queued >= settings.maxQueuedTotal)) {
-        throw transportError("Upstream request queue limit reached", "UPSTREAM_QUEUE_LIMIT");
+        throw queueLimit();
       }
     } catch (error) {
       counters.rejected++;
@@ -433,11 +523,22 @@ export function createUpstreamTransportPool(config = {}) {
     return true;
   }
 
-  async function getDispatcher({ proxyUrl = null, relayUrl = null, headersTimeoutMs = null, delivery = null } = {}) {
+  async function getDispatcher({ proxyUrl = null, relayUrl = null, headersTimeoutMs = null, delivery = null, signal = null } = {}) {
+    signal?.throwIfAborted();
     if (closing) throw transportError("Upstream pools are closed", "UPSTREAM_POOL_CLOSED");
     if (headersTimeoutMs != null) positiveInteger(headersTimeoutMs, "headersTimeoutMs");
     await loadUndici();
+    signal?.throwIfAborted();
     if (closing) throw transportError("Upstream pools are closed", "UPSTREAM_POOL_CLOSED");
+    if (proxyUrl) {
+      const parsed = URL.parse(proxyUrl);
+      if (!parsed?.hostname || !/^[a-z][\w+.-]*:\/\//i.test(proxyUrl) || parsed.port === "0" || (!parsed.username && parsed.password) ||
+          (parsed.pathname && parsed.pathname !== "/") || parsed.search || parsed.hash ||
+          (parsed.protocol !== "http:" && parsed.protocol !== "https:" && !isSocksProxyUrl(parsed.href))) {
+        throw transportError("Invalid upstream proxy URL", "UPSTREAM_INVALID_PROXY");
+      }
+      proxyUrl = parsed.href;
+    }
     const kind = proxyUrl ? "proxy" : relayUrl ? "relay" : "direct";
     const url = proxyUrl || relayUrl || "";
     if (kind === "direct" && defaultDispatcher && headersTimeoutMs == null && !delivery) return defaultDispatcher;
@@ -462,8 +563,11 @@ export function createUpstreamTransportPool(config = {}) {
       positiveInteger(value, name);
     }
     Object.assign(settings, patch);
+    clearTimeout(idleTimer);
+    idleTimer = null;
     evicted.clear();
     for (const entry of entries) retire(entry);
+    for (const entry of reservations) retire(entry);
     const scoped = [...routes.values()].filter(route => route.kind !== "direct");
     while (scoped.length > settings.maxProxyRoutes) routes.delete(scoped.shift().key);
     scheduleIdleSweep();
@@ -529,6 +633,9 @@ export function createUpstreamTransportPool(config = {}) {
     closePromise = (async () => {
       const deadline = Date.now() + timeoutMs;
       const error = transportError("Upstream pools are closing", "UPSTREAM_POOL_CLOSED");
+      for (const entry of reservations) {
+        for (const task of [...entry.queue]) task.abort(error);
+      }
       for (const entry of entries) {
         for (const task of [...entry.queue]) task.abort(error);
         retire(entry);

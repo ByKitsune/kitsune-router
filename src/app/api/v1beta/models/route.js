@@ -1,5 +1,4 @@
-import { API_CORS_HEADERS } from "@/shared/utils/cors.js";
-import { geminiModelsResponse } from "./catalog.js";
+import { GEMINI_ALLOWED_HEADERS, geminiModelsResponse } from "./catalog.js";
 
 /**
  * Handle CORS preflight
@@ -9,7 +8,7 @@ export async function OPTIONS() {
     headers: {
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Methods": "GET, OPTIONS",
-      "Access-Control-Allow-Headers": API_CORS_HEADERS["Access-Control-Allow-Headers"]
+      "Access-Control-Allow-Headers": GEMINI_ALLOWED_HEADERS
     }
   });
 }

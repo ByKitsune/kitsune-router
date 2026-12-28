@@ -1,27 +1,74 @@
 import { CLOUD_CODE_OUTPUT_SCHEMA as policy } from "../schema/structuredOutput.js";
-import { googleSchemaFields, protobufSchemaBound } from "../formats/gemini.js";
 
 const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
 function unsupported(param) {
   const error = new Error(`This destination cannot preserve ${param}. Remove unsupported schema constraints, omit ${param}, or select a destination that supports the requested structured output.`);
-  error.code = "unsupported_parameter";
-  error.param = param;
-  throw error;
+  throw Object.assign(error, { code: "unsupported_parameter", type: "invalid_request_error", status: 400, param });
 }
 
-// Separate from cleanJSONSchemaForAntigravity: that compatibility walker is
-// intentionally lossy for tools. Never reuse it for explicit output intent.
-function outputSchema(schema, param, native = false) {
+// Only the exact T-or-null case has a lossless legacy representation. In
+// particular, never pick a winner of a discriminated union or discard a
+// sibling constraint while unwrapping a nullable property.
+function nullableOutput(node, param, native) {
+  const key = node.anyOf !== undefined ? "anyOf" : "oneOf";
+  const choices = node[key];
+  if (!Array.isArray(choices) || choices.length !== 2 || !choices.every(record)) unsupported(param);
+  const nullIndex = choices.findIndex(choice => Object.keys(choice).length === 1 && (choice.type === "null" ||
+    (!native && Array.isArray(choice.type) && choice.type.length === 1 && choice.type[0] === "null")));
+  if (nullIndex < 0) unsupported(param);
+  const value = choices[1 - nullIndex];
+  if (typeof value.type !== "string" || value.nullable !== undefined || value.enum !== undefined) unsupported(param);
+  const result = { ...value, nullable: true };
+  for (const name of Object.keys(node)) {
+    if (name === key) continue;
+    if (name === "title" || name === "description") {
+      if (result[name] !== undefined && result[name] !== node[name]) unsupported(param);
+    } else if (["minimum", "maximum", "minItems", "maxItems"].includes(name)) {
+      if (result[name] !== undefined) {
+        if (!Number.isFinite(node[name]) || !Number.isFinite(result[name])) unsupported(param);
+        if (name.endsWith("Items") && (!Number.isSafeInteger(node[name]) || node[name] < 0 ||
+            !Number.isSafeInteger(result[name]) || result[name] < 0)) unsupported(param);
+        result[name] = name.startsWith("min") ? Math.max(node[name], result[name]) : Math.min(node[name], result[name]);
+        continue;
+      }
+    } else if (name !== "required" || result.required !== undefined) unsupported(param);
+    result[name] = node[name];
+  }
+  return result;
+}
+
+// Separate from the lossy tool sanitizer. Native Schema nodes arrive through
+// the Google alias codec; type arrays belong only to the JSON Schema dialect.
+export function cloudCodeOutputSchema(schema, param, native = false) {
   let nodes = 0;
   let bytes = 0;
   const charge = value => {
-    bytes += typeof value === "string" ? Buffer.byteLength(value, "utf8") + 4 : 8;
+    if (typeof value === "string") {
+      if (value.length > policy.maxBytes - bytes) unsupported(param);
+      bytes += Buffer.byteLength(value, "utf8") + 4;
+      // Even a small input string can expand sixfold in the JSON payload.
+      for (let i = 0; i < value.length; i++) {
+        const code = value.charCodeAt(i);
+        if (code === 34 || code === 92) bytes++;
+        else if (code < 32) bytes += (code >= 8 && code <= 13 && code !== 11) ? 1 : 5;
+        else if (code >= 0xd800 && code <= 0xdfff) {
+          if (value.codePointAt(i) > 0xffff) i++;
+          else bytes += 3; // JSON escapes lone UTF-16 surrogates.
+        }
+      }
+    } else bytes += 8;
     if (bytes > policy.maxBytes) unsupported(param);
   };
   const walk = (node, depth) => {
     if (++nodes > policy.maxNodes || depth > policy.maxDepth || !record(node)) unsupported(param);
-    if (native) node = googleSchemaFields(node, param);
-    for (const key of Object.keys(node)) {
+    if (node.anyOf !== undefined || node.oneOf !== undefined) {
+      nodes += 2;
+      if (nodes > policy.maxNodes || depth === policy.maxDepth) unsupported(param);
+      node = nullableOutput(node, param, native);
+      depth++;
+    }
+    for (const key in node) {
+      if (!Object.hasOwn(node, key)) continue;
       charge(key);
       if (!policy.keys.has(key)) unsupported(param);
     }
@@ -29,51 +76,69 @@ function outputSchema(schema, param, native = false) {
     let nullable = node.nullable;
     if (nullable !== undefined && typeof nullable !== "boolean") unsupported(param);
     if (Array.isArray(type)) {
-      if (native || node.enum !== undefined || type.length !== 2 || !type.includes("null") || new Set(type).size !== 2 || nullable === false) unsupported(param);
+      if (native || node.enum !== undefined || type.length !== 2 || !type.includes("null") || nullable === false) unsupported(param);
       type = type.find(value => value !== "null");
       nullable = true;
     }
-    if (typeof type !== "string" || !policy.types.has(type.toLowerCase())) unsupported(param);
-    const out = { type: type.toLowerCase() };
-    if (nullable !== undefined) out.nullable = nullable;
+    if (typeof type !== "string" || type.length > 7) unsupported(param);
+    type = type.toLowerCase();
+    if (!policy.types.has(type)) unsupported(param);
+    charge(type);
+    let out = type === node.type ? node : { ...node, type };
+    if (nullable !== node.nullable) out.nullable = nullable;
     for (const key of ["title", "description"]) {
       if (node[key] === undefined) continue;
       if (typeof node[key] !== "string") unsupported(param);
       charge(node[key]);
-      out[key] = node[key];
     }
     if (node.properties !== undefined) {
-      if (out.type !== "object" || !record(node.properties)) unsupported(param);
-      out.properties = Object.fromEntries(Object.entries(node.properties).map(([key, child]) => {
+      if (type !== "object" || !record(node.properties)) unsupported(param);
+      for (const key in node.properties) {
+        if (!Object.hasOwn(node.properties, key)) continue;
         charge(key);
-        return [key, walk(child, depth + 1)];
-      }));
+        const child = walk(node.properties[key], depth + 1);
+        if (child === node.properties[key]) continue;
+        if (out === node) out = { ...node };
+        if (out.properties === node.properties) out.properties = { ...node.properties };
+        out.properties[key] = child;
+      }
     }
     for (const key of ["required", "propertyOrdering"]) {
       if (node[key] === undefined) continue;
       const values = node[key];
-      if (out.type !== "object" || !Array.isArray(values) || new Set(values).size !== values.length ||
-          values.some(name => typeof name !== "string" || !Object.hasOwn(out.properties || {}, name))) unsupported(param);
-      out[key] = values.map(name => { charge(name); return name; });
+      if (type !== "object" || !Array.isArray(values) || values.length > policy.maxNodes) unsupported(param);
+      const seen = new Set();
+      for (const name of values) {
+        if (typeof name !== "string" || seen.has(name) || !node.properties || !Object.hasOwn(node.properties, name)) unsupported(param);
+        seen.add(name);
+        charge(name);
+      }
     }
     if (node.items !== undefined) {
-      if (out.type !== "array") unsupported(param);
-      out.items = walk(node.items, depth + 1);
-    } else if (out.type === "array") unsupported(param);
+      if (type !== "array") unsupported(param);
+      const items = walk(node.items, depth + 1);
+      if (items !== node.items) {
+        if (out === node) out = { ...node };
+        out.items = items;
+      }
+    } else if (type === "array") unsupported(param);
     if (node.enum !== undefined) {
-      if (out.type !== "string" || !Array.isArray(node.enum) || !node.enum.length ||
-          node.enum.some(value => typeof value !== "string" || !value.trim())) unsupported(param);
-      out.enum = node.enum.map(value => { charge(value); return value; });
+      if (type !== "string" || !Array.isArray(node.enum) || !node.enum.length) unsupported(param);
+      for (const value of node.enum) {
+        if (typeof value !== "string") unsupported(param);
+        charge(value);
+        if (!value.trim()) unsupported(param);
+      }
     }
     for (const key of ["minimum", "maximum", "minItems", "maxItems"]) {
       if (node[key] === undefined) continue;
       const length = key === "minItems" || key === "maxItems";
-      const value = native && length ? protobufSchemaBound(node[key]) : node[key];
-      if (!Number.isFinite(value) || (length ? out.type !== "array" || !Number.isSafeInteger(value) || value < 0 : !["number", "integer"].includes(out.type))) unsupported(param);
+      const value = node[key];
+      if (!Number.isFinite(value) || (length ? type !== "array" || !Number.isSafeInteger(value) || value < 0 : !["number", "integer"].includes(type))) unsupported(param);
       charge(value);
-      out[key] = value;
     }
-    if (out.minimum > out.maximum || out.minItems > out.maxItems) unsupported(param);
+    if (out.minimum > out.maximum || out.minItems > out.maxItems ||
+        (type === "integer" && Math.ceil(out.minimum) > Math.floor(out.maximum))) unsupported(param);
     return out;
   };
   return walk(schema, 0);
@@ -112,6 +177,13 @@ export function antigravityOutputConfig(body, model) {
   const request = body?.request || body;
   const config = request?.generationConfig;
   const prefix = body?.request ? "request.generationConfig" : "generationConfig";
+  // A native Google request is lowered before admission. Never let a second,
+  // foreign carrier through the envelope only to drop it at dispatch.
+  if (body?.request) {
+    if (request.response_format != null) unsupported("request.response_format");
+    if (request.text?.format != null) unsupported("request.text.format");
+    if (request.output_config?.format != null) unsupported("request.output_config.format");
+  }
   if (config?.responseJsonSchema != null) unsupported(`${prefix}.responseJsonSchema`);
   const formats = [
     ["response_format", body?.response_format, true],
@@ -140,5 +212,5 @@ export function antigravityOutputConfig(body, model) {
   }
   if (mime !== "application/json" && mime !== "text/plain") unsupported(param);
   if (mime === "application/json" && !/^gemini(?:-|$)/i.test(model || "")) unsupported(param);
-  return { responseMimeType: mime, ...(schema != null ? { responseSchema: outputSchema(schema, param, native) } : {}) };
+  return { responseMimeType: mime, ...(schema != null ? { responseSchema: cloudCodeOutputSchema(schema, param, native) } : {}) };
 }

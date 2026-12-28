@@ -131,7 +131,7 @@ describe("Google Part ownership at serialization", () => {
     const wire = await dispatch(new GeminiCLIExecutor(), translated);
     expect(wire.request.contents[1].parts).toEqual([
       { text: "Inspect", thoughtSignature: FIRST },
-      { inlineData: { data: "AQID", mime_type: "image/png" }, thoughtSignature: SECOND },
+      { inlineData: { data: "AQID", mimeType: "image/png" }, thoughtSignature: SECOND },
       { functionCall: call("a"), thoughtSignature: THIRD },
     ]);
     expect(body).toEqual(before);

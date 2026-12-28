@@ -112,13 +112,10 @@ describe("Kiro external_idp (CLIProxyAPI) import and refresh", () => {
     vi.doMock("../../open-sse/utils/proxyFetch.js", () => ({
       proxyAwareFetch: vi.fn(async (url, init) => {
         calls.push({ url, init });
-        return {
-          ok: true,
-          json: async () => ({
-            subscriptionInfo: { subscriptionTitle: "Kiro Enterprise" },
-            usageBreakdownList: [],
-          }),
-        };
+        return Response.json({
+          subscriptionInfo: { subscriptionTitle: "Kiro Enterprise" },
+          usageBreakdownList: [],
+        });
       }),
     }));
 

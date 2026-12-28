@@ -1,7 +1,9 @@
 import { restoredCustomNames } from "../../translator/concerns/responsesNamespaces.js";
+import { compactionFailure, hasCompactionTrigger } from "../../services/compact.js";
 import { bufferedFailureDiagnostics, outputBudgetError, emptyNonfinalCompletionError, openAICompletionToClient, nativeGeminiResponseToClient, normalizeResponsesRefusal, OUTPUT_ORDER, recordOutputRun } from "./jsonCompletionOutcome.js";
 import { convertResponsesStreamToJson } from "../../transformer/streamToJsonConverter.js";
-import { createClaudeAccessError, createErrorResult } from "../../utils/error.js";
+import { grokCliBudgetStop, grokCliCompletionFailure, grokCliContext } from "../../translator/response/grok-cli.js";
+import { createClaudeAccessError, createErrorResult, googleErrorAccounting } from "../../utils/error.js";
 import { HTTP_STATUS, STREAM_STALL_TIMEOUT_MS } from "../../config/runtimeConfig.js";
 import { FORMATS, isGoogleFormat } from "../../translator/formats.js";
 import { PROVIDERS } from "../../config/providers.js";
@@ -12,24 +14,25 @@ import { chatTextFields } from "../../translator/concerns/responsesText.js";
 import { extractReasoningText, extractResponsesReasoningText } from "../../translator/concerns/reasoning.js";
 import { normalizeTypedContent } from "../../translator/concerns/typedContent.js";
 import { normalizeChatDeltaFields, discardEmptyChatToolDeltas, createChatToolIdentityBuffer } from "../../utils/chatDelta.js";
-import { chatToolSnapshot, createChatToolCollector } from "../../utils/chatToolCalls.js";
+import { chatToolSnapshot, createChatToolCollector, parseChatToolInput } from "../../utils/chatToolCalls.js";
 import { isCodeBuddy } from "../../config/codebuddy.js";
 import { finishCodeBuddyChoices, isCodeBuddyNDJSON, normalizeCodeBuddyFrame } from "../../utils/codebuddyStream.js";
+import { acceptsChatEnvelope, unwrapChatEnvelope } from "../../utils/compatibleChat.js";
 import { translateResponse, initState } from "../../translator/index.js";
 import { openaiResponsesObjectToCompletion } from "../../translator/response/openai-responses.js";
-import { openAIContentToGeminiParts } from "../../translator/concerns/googleResponseParts.js";
+import { normalizeReadInput } from "../../translator/response/openai-to-claude.js";
+import { GOOGLE_TOOL_POSITION, observeGoogleToolSignature, openAIContentToGeminiParts } from "../../translator/concerns/googleResponseParts.js";
 import { normalizeGeminiFrame } from "../../translator/concerns/googleResponse.js";
 import { geminiToOpenAIResponse } from "../../translator/response/gemini-to-openai.js";
-import { extractResponseError } from "../../translator/concerns/responseError.js";
-import { CLAUDE_REFUSAL_ERROR, geminiFinishReason, geminiGenerationFailure, malformedGeminiCallFailure, responsesIncompleteReason, responsesMessagePhase, responsesSchemaError } from "../../translator/concerns/finishReason.js";
-import { geminiUsageMetadata, hasCompleteGeminiUsage, mergeGeminiUsageMetadata } from "../../translator/concerns/usage.js";
+import { chatChoiceFailure, extractResponseError, FAILED_CHAT_REASONS } from "../../translator/concerns/responseError.js";
+import { CLAUDE_REFUSAL_ERROR, geminiFinishReason, geminiGenerationFailure, malformedFunctionCallFailure, responsesIncompleteReason, responsesMessagePhase, responsesSchemaError } from "../../translator/concerns/finishReason.js";
+import { geminiUsageMetadata, hasCompleteGeminiUsage, mergeGeminiUsageMetadata, mergeOpenAIUsage, toClaudeUsage } from "../../translator/concerns/usage.js";
 import { decloakOpenAIChunk } from "../../utils/toolCompressor.js";
 import { decloakToolNames } from "../../utils/claudeCloaking.js";
 import { getResponseServiceTier, getServiceTierAccounting } from "../../providers/serviceTiers.js";
 
 import { normalizeResponseIdentity } from "../../utils/streamHelpers.js";
 import { canonicalizeUsage, filterUsageForFormat, mergeUsageSnapshot } from "../../utils/usageTracking.js";
-import { toClaudeUsage } from "../../translator/concerns/usage.js";
 import { createSSEParser, parseSSEEvent, streamEventPayload, consumeSSEStream, isValidStreamIndex, SSE_COMPLETION_GRACE_MS } from "../../utils/sse.js";
 import { unsupportedResponseMedia } from "../../translator/concerns/responseMedia.js";
 // Responses-API providers (e.g. codex) may emit SSE without content-type + use Responses output shape
@@ -50,6 +53,7 @@ function responseTextForLog(output) {
 export function responsesJsonToClaudeMessage(response) {
   const output = Array.isArray(response?.output) ? response.output : [];
   const content = [];
+  let callIds;
   for (const item of output) {
     if (item?.type === RESPONSES_ITEM.REASONING) {
       const text = extractResponsesReasoningText(item);
@@ -60,10 +64,23 @@ export function responsesJsonToClaudeMessage(response) {
           : part?.type === RESPONSES_ITEM.REFUSAL ? part.refusal : null;
         if (typeof text === "string" && text) content.push({ type: CLAUDE_BLOCK.TEXT, text });
       }
-    } else if (item?.type === "function_call" || item?.type === "custom_tool_call") {
-      let input = {};
-      try { input = item.type === "custom_tool_call" ? { input: item.input ?? "" } : item.arguments ? JSON.parse(item.arguments) : {}; } catch { /* preserve an empty valid input */ }
-      content.push({ type: "tool_use", id: item.call_id || item.id || `toolu_${Date.now()}_${content.length}`, name: item.name || "", input });
+    } else if (item?.type === RESPONSES_ITEM.FUNCTION_CALL || item?.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL) {
+      // A truncated tool is not a completed, parameterless operation.
+      if (item.status != null && item.status !== "completed") {
+        if (response.status === "incomplete") continue;
+        throw Object.assign(new Error("Incomplete tool call"), { code: "malformed_function_call" });
+      }
+      const id = item.call_id;
+      const input = item.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL
+        ? typeof item.input === "string" ? { input: item.input } : null
+        : parseChatToolInput(item.arguments);
+      if (typeof id !== "string" || !id.trim() || callIds?.has(id) ||
+          typeof item.name !== "string" || !item.name.trim() || input === null) {
+        throw Object.assign(new Error("Invalid tool call"), { code: "malformed_function_call" });
+      }
+      (callIds ??= new Set()).add(id);
+      content.push({ type: CLAUDE_BLOCK.TOOL_USE, id, name: item.name,
+        input: item.type === RESPONSES_ITEM.FUNCTION_CALL && item.name === "Read" ? normalizeReadInput(input) : input });
     }
   }
   if (content.length === 0) content.push({ type: "text", text: "" });
@@ -129,7 +146,7 @@ function createSSEAggregator(fallbackModel, targetFormat, translationState, prov
   const chatFinished = new Set();
   const requestedChoices = state.requestedChoices || 0;
   let missingChoices = requestedChoices;
-  const chatToolIdentities = createChatToolIdentityBuffer();
+  const chatToolIdentities = createChatToolIdentityBuffer({ messages: state.clientFormat === FORMATS.CLAUDE });
   const collectChatTool = createChatToolCollector();
   let first = null;
   let usage = null;
@@ -143,9 +160,21 @@ function createSSEAggregator(fallbackModel, targetFormat, translationState, prov
   const googleClient = isGoogleFormat(state.clientFormat);
   const googleTarget = isGoogleFormat(targetFormat);
   const codeBuddy = targetFormat === FORMATS.OPENAI && isCodeBuddy(provider);
+  const wrappedChat = acceptsChatEnvelope(provider, targetFormat);
   const parserOptions = googleTarget ? { allowGoogleBatch: true } : undefined;
   const orderedClient = state.clientFormat === FORMATS.OPENAI_RESPONSES ||
     (state.clientFormat === FORMATS.CLAUDE && !state.collectNativeResponse);
+  // A mixed custom/function fragment can otherwise lose its conflicting
+  // field in the Chat snapshot. Keep the slot invalid until final projection
+  // so later billing events and explicit interruption reasons still win.
+  const projectTool = state.clientFormat === FORMATS.CLAUDE
+    ? tool => tool.invalid ? null : chatToolSnapshot(tool) : chatToolSnapshot;
+  const malformedTool = error => {
+    if (error.code !== "malformed_function_call") throw error;
+    state.aggregationFailure = malformedFunctionCallFailure();
+    streamError = state.aggregationFailure.error;
+    stopped = true;
+  };
   let sawChat = false;
   const fail = message => { streamError ||= { type: "stream_error", code: "stream_disconnected", message }; };
   const failIncomplete = () => {
@@ -162,7 +191,7 @@ function createSSEAggregator(fallbackModel, targetFormat, translationState, prov
     if (failure) { streamError ||= failure.error; return; }
     first ||= { id: chunk.id, created: chunk.created, model: chunk.model };
     actualServiceTier = getResponseServiceTier(chunk) ?? actualServiceTier;
-    if (chunk.usage && (!usage || Object.keys(chunk.usage).some(field => field !== "cost"))) usage = chunk.usage;
+    if (chunk.usage) usage = sawChat ? mergeOpenAIUsage(usage, chunk.usage) : chunk.usage;
     for (const choice of chunk.choices || []) {
       const index = choice.index ?? 0;
       if (!isValidStreamIndex(index)) throw new RangeError("Invalid upstream choice index");
@@ -201,13 +230,28 @@ function createSSEAggregator(fallbackModel, targetFormat, translationState, prov
         entry.finishReason = choice.finish_reason;
       }
       if (choice.native_finish_reason) entry.nativeFinishReason = choice.native_finish_reason;
-      if (choice.error || delta.error || ["network_error", "error", "server_error", "timeout"].includes(choice.native_finish_reason || choice.finish_reason)) fail("Upstream generation failed");
+      if (choice.error || delta.error || FAILED_CHAT_REASONS.has(choice.native_finish_reason) ||
+          FAILED_CHAT_REASONS.has(choice.finish_reason)) fail("Upstream generation failed");
       for (const call of delta.tool_calls || []) {
         if (!isValidStreamIndex(call.index ?? 0)) throw new RangeError("Invalid upstream tool index");
-        if (entry.order && !entry.tools.has(call.index ?? 0)) recordOutputRun(entry.order, "tool_calls", 1);
+        if (!entry.tools.has(call.index ?? 0)) {
+          if (entry.order) recordOutputRun(entry.order, "tool_calls", 1);
+          if (collectOrderedParts) {
+            (entry.googleParts ??= []).push(GOOGLE_TOOL_POSITION);
+            entry.previousGoogleScalar = false;
+          }
+        }
         const tool = collectChatTool(entry.tools, call);
-        if (tool.invalid) throw new TypeError("Invalid upstream tool call");
-        tool.extraContent = mergeToolExtraContent(tool.extraContent, call.extra_content);
+        if (tool.invalid && state.clientFormat !== FORMATS.CLAUDE) throw new TypeError("Invalid upstream tool call");
+        if (collectOrderedParts) {
+          try { observeGoogleToolSignature(tool, call); }
+          catch (error) {
+            if (error.code !== "malformed_function_call") throw error;
+            state.aggregationFailure = malformedFunctionCallFailure();
+            streamError = state.aggregationFailure.error;
+            return;
+          }
+        } else tool.extraContent = mergeToolExtraContent(tool.extraContent, call.extra_content);
       }
     }
   };
@@ -226,6 +270,7 @@ function createSSEAggregator(fallbackModel, targetFormat, translationState, prov
       }
       const value = parseSSEEvent(event, parserOptions);
       if (codeBuddy) return this.frame(normalizeCodeBuddyFrame(streamEventPayload(event, value)), event.event);
+      if (wrappedChat) return this.frame(unwrapChatEnvelope(streamEventPayload(event, value), event), event.event);
       const batch = googleTarget && googleResponseBatch(value);
       return batch ? this.batch(batch) : this.frame(streamEventPayload(event, value), event.event);
     },
@@ -235,7 +280,16 @@ function createSSEAggregator(fallbackModel, targetFormat, translationState, prov
           fail("Invalid upstream generation batch");
           return false;
         }
-        if (!this.frame(frame, null, index + 1 < frames.length)) return false;
+        if (!this.frame(frame, null, index + 1 < frames.length)) {
+          // The entire batch is already in hand. A later usage-only trailer
+          // still belongs to the failed generation, never to a second answer.
+          if (streamError) {
+            const receipt = googleErrorAccounting(frames);
+            if (receipt?.usage) incurredUsage = mergeUsageSnapshot(incurredUsage, receipt.projection);
+            usage = canonicalizeUsage(incurredUsage) || usage;
+          }
+          return false;
+        }
       }
       return true;
     },
@@ -246,7 +300,8 @@ function createSSEAggregator(fallbackModel, targetFormat, translationState, prov
       const usageFrame = googleTarget && parsed.data && typeof parsed.data === "object" ? parsed.data : parsed;
       incurredUsage = mergeUsageSnapshot(incurredUsage, usageFrame);
       actualServiceTier = getResponseServiceTier(parsed, type, provider) ?? actualServiceTier;
-      const failure = extractResponseError(parsed, provider) || (googleTarget && geminiGenerationFailure(parsed, provider))
+      const failure = extractResponseError(parsed, provider) || chatChoiceFailure(parsed, provider)
+        || (googleTarget && geminiGenerationFailure(parsed, provider))
         || unsupportedResponseMedia(targetFormat, state.clientFormat || FORMATS.OPENAI, parsed);
       if (failure) {
         // A wrapped terminal can repeat placeholder zeros after a measured
@@ -264,33 +319,29 @@ function createSSEAggregator(fallbackModel, targetFormat, translationState, prov
       const nativeTerminal = !isChat && (targetFormat === FORMATS.CLAUDE ? type === "message_stop"
         : targetFormat === FORMATS.OLLAMA ? parsed.done === true
           : (parsed.candidates || parsed.response?.candidates)?.some(geminiFinishReason));
-      if (isChat) {
-        sawChat = true;
-        normalizeChatDeltaFields(parsed);
-        discardEmptyChatToolDeltas(parsed);
-        for (const choice of parsed.choices) {
-          const index = choice.index ?? 0;
-          if (!choice.finish_reason || chatFinished.has(index)) continue;
-          chatFinished.add(index);
-          if (index < requestedChoices) missingChoices--;
-        }
-        if (parsed.choices.some(choice => ["network_error", "error", "server_error", "timeout"].includes(choice.native_finish_reason || choice.finish_reason))) append(parsed);
-        else for (const converted of chatToolIdentities.process(parsed)) append(converted, googleClient);
-      } else if (googleTarget) {
-        // Native Google clients must not hit Chat's unsupported-media guard.
-        // Their actual output is retained in state.nativeResponse.
-        try {
+      try {
+        if (isChat) {
+          sawChat = true;
+          normalizeChatDeltaFields(parsed);
+          discardEmptyChatToolDeltas(parsed);
+          for (const choice of parsed.choices) {
+            const index = choice.index ?? 0;
+            if (!choice.finish_reason || chatFinished.has(index)) continue;
+            chatFinished.add(index);
+            if (index < requestedChoices) missingChoices--;
+          }
+          for (const converted of chatToolIdentities.process(parsed)) append(converted, googleClient);
+        } else if (googleTarget) {
+          // Native Google clients must not hit Chat's unsupported-media guard.
+          // Their actual output is retained in state.nativeResponse.
           const converted = geminiToOpenAIResponse(parsed, state);
           if (Array.isArray(converted)) for (const item of converted) append(item);
           else append(converted);
-        } catch (error) {
-          if (error.code !== "malformed_function_call") throw error;
-          state.aggregationFailure = malformedGeminiCallFailure();
-          streamError = state.aggregationFailure.error;
-          stopped = true;
-          return false;
-        }
-      } else for (const converted of translateResponse(targetFormat, FORMATS.OPENAI, parsed, state) || []) append(converted);
+        } else for (const converted of translateResponse(targetFormat, FORMATS.OPENAI, parsed, state)) append(converted);
+      } catch (error) {
+        malformedTool(error);
+        return false;
+      }
       // Every observed choice gets a map entry, including a withheld tool finish.
       // Do not start trailer grace before a slower, not-yet-seen choice arrives.
       if (isChat) terminal = !missingChoices && choices.size > 0 && choices.size === chatFinished.size;
@@ -316,7 +367,10 @@ function createSSEAggregator(fallbackModel, targetFormat, translationState, prov
       return { ...(observedUsage ? { usage: observedUsage } : {}), ...(actualServiceTier ? { service_tier: actualServiceTier } : {}) };
     },
     result() {
-      if (terminal && !streamError) for (const chunk of chatToolIdentities.flushCompleted()) append(chunk, googleClient);
+      if (terminal && !streamError) {
+        try { for (const chunk of chatToolIdentities.flushCompleted()) append(chunk, googleClient); }
+        catch (error) { malformedTool(error); }
+      }
       if (!streamError && targetFormat !== FORMATS.OPENAI) for (const chunk of translateResponse(targetFormat, FORMATS.OPENAI, null, state) || []) append(chunk);
       if (!terminal && !streamError) failIncomplete();
       if (streamError) return {
@@ -325,23 +379,14 @@ function createSSEAggregator(fallbackModel, targetFormat, translationState, prov
         ...(actualServiceTier ? { service_tier: actualServiceTier } : {}),
       };
       if (!first) return null;
-      if (usage && sawChat) {
-        usage = { ...usage };
-        // A Chat trailer can carry output counts separately from input counts.
-        if (usage.prompt_tokens === undefined && usage.input_tokens === undefined &&
-          incurredUsage?.prompt_tokens !== undefined && incurredUsage.estimated !== true) {
-          usage.prompt_tokens = incurredUsage.prompt_tokens;
-          if (incurredUsage.prompt_tokens_details) usage.prompt_tokens_details ??= incurredUsage.prompt_tokens_details;
-          if (usage.total_tokens === undefined && Number.isSafeInteger(usage.prompt_tokens) && Number.isSafeInteger(usage.completion_tokens)) {
-            const total = usage.prompt_tokens + usage.completion_tokens;
-            if (Number.isSafeInteger(total) && usage.prompt_tokens >= 0 && usage.completion_tokens >= 0) usage.total_tokens = total;
-          }
-        }
-        if (incurredUsage?.cost !== undefined) usage.cost = incurredUsage.cost;
-        else delete usage.cost;
+      if (usage && sawChat && !googleClient && incurredUsage?.cost !== undefined && usage.cost !== incurredUsage.cost) {
+        usage = { ...usage, cost: incurredUsage.cost };
       }
       const orderedChoices = [...choices.entries()].sort((a, b) => a[0] - b[0]);
-      if (googleClient && sawChat) state.googleChatParts = orderedChoices[0]?.[1].googleParts || [];
+      if (googleClient && sawChat) {
+        state.googleChatParts = orderedChoices.map(([, entry]) => entry.googleParts || []);
+        if (incurredUsage) usage = incurredUsage;
+      }
       const completion = {
         id: first.id || `chatcmpl-${Date.now()}`, object: "chat.completion",
         created: googleClient ? first.created : first.created ?? Math.floor(Date.now() / 1000), model: first.model || fallbackModel || "unknown",
@@ -352,12 +397,15 @@ function createSSEAggregator(fallbackModel, targetFormat, translationState, prov
             ...(entry.details.length ? { reasoning_details: entry.details } : {}), ...(entry.images.length ? { images: entry.images } : {}),
             ...(entry.annotations ? { annotations: entry.annotations } : {}),
             ...(entry.order ? { [OUTPUT_ORDER]: entry.order } : {}),
-            ...(entry.tools.size ? { tool_calls: entry.order ? Array.from(entry.tools.values(), chatToolSnapshot)
+            ...(entry.tools.size ? { tool_calls: entry.order || googleClient ? Array.from(entry.tools.values(), projectTool)
               : [...entry.tools.entries()].sort((a, b) => a[0] - b[0]).map(([, tool]) => chatToolSnapshot(tool)) } : {}),
           },
         })), ...(usage ? { usage } : {}), ...(actualServiceTier ? { service_tier: actualServiceTier } : {}),
       };
       if (state[CLAUDE_REFUSAL_ERROR]) completion[CLAUDE_REFUSAL_ERROR] = state[CLAUDE_REFUSAL_ERROR];
+      if (targetFormat === FORMATS.CLAUDE && state.clientFormat === FORMATS.OPENAI && state.claudeSafeguards != null) {
+        completion.safeguard_results = state.claudeSafeguards;
+      }
       // The handlers convert their intermediate once, after restoring names.
       // Standalone callers receive the finished Chat response here.
       return translationState ? completion : openAICompletionToClient(completion, FORMATS.OPENAI);
@@ -444,22 +492,31 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, pr
       const recordedUsage = extractUsageFromResponse(jsonResponse);
       ctx.serviceTier = getServiceTierAccounting(provider, serviceTier || { requestedServiceTier: body?.service_tier }, jsonResponse);
       const refusal = normalizeResponsesRefusal(jsonResponse);
-      const nativeFailure = (!refusal && extractResponseError(jsonResponse, provider)) || unsupportedResponseMedia(targetFormat, sourceFormat, jsonResponse);
-      let failure = outputBudgetError(jsonResponse, sourceFormat, body)
+      const nativeFailure = (!refusal && extractResponseError(jsonResponse, provider))
+        || (provider === "grok-cli" && grokCliCompletionFailure(jsonResponse, grokCliContext(body, toolNameMap, sourceFormat)))
+        || (sourceFormat === FORMATS.OPENAI_RESPONSES && hasCompactionTrigger(body) && compactionFailure(jsonResponse))
+        || unsupportedResponseMedia(targetFormat, sourceFormat, jsonResponse);
+      let failure = (!(provider === "grok-cli" && grokCliBudgetStop(jsonResponse)) && outputBudgetError(jsonResponse, sourceFormat, body))
         || (nativeFailure ? createErrorResult(
           nativeFailure.status,
           nativeFailure.error.message || "Upstream Responses stream failed",
           nativeFailure.resetsAtMs, bufferedFailureDiagnostics(nativeFailure, recordedUsage)
         ) : null);
-      const chat = failure || sourceFormat === FORMATS.OPENAI_RESPONSES || sourceFormat === FORMATS.CLAUDE
-        ? null : openaiResponsesObjectToCompletion(jsonResponse, sourceFormat);
-      let googleResponse;
-      if (chat && isGoogleFormat(sourceFormat)) {
-        chat.model ||= model;
-        try { googleResponse = openAICompletionToClient(chat, sourceFormat, customToolNames); }
-        catch (error) {
+      // All destinations must serialize successfully before recording a
+      // success. Otherwise a malformed call can lose the provider's receipt.
+      let chat, finalResp;
+      if (!failure) {
+        try {
+          if (sourceFormat === FORMATS.OPENAI_RESPONSES) finalResp = jsonResponse;
+          else if (sourceFormat === FORMATS.CLAUDE) finalResp = responsesJsonToClaudeMessage(jsonResponse);
+          else {
+            chat = openaiResponsesObjectToCompletion(jsonResponse, sourceFormat);
+            chat.model ||= model;
+            finalResp = openAICompletionToClient(chat, sourceFormat, customToolNames);
+          }
+        } catch (error) {
           if (error.code !== "malformed_function_call") throw error;
-          const malformed = malformedGeminiCallFailure();
+          const malformed = malformedFunctionCallFailure();
           failure = createErrorResult(malformed.status, malformed.error.message, null,
             bufferedFailureDiagnostics(malformed, recordedUsage));
         }
@@ -484,22 +541,6 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, pr
         status: "success"
       }, { endpoint: clientRawRequest?.endpoint || null })).catch(() => {});
 
-      // Client is Responses API → return as-is
-      if (sourceFormat === FORMATS.OPENAI_RESPONSES) {
-        normalizeResponseIdentity(jsonResponse, clientRawRequest?.body?.model);
-        return { success: true, response: new Response(JSON.stringify(jsonResponse), { headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } }) };
-      }
-
-      if (sourceFormat === FORMATS.CLAUDE) {
-        const message = responsesJsonToClaudeMessage(jsonResponse);
-        normalizeResponseIdentity(message, clientRawRequest?.body?.model);
-        return { success: true, response: new Response(JSON.stringify(message), { headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } }) };
-      }
-
-      // Use the same item/part projection as true JSON, including earlier
-      // messages, refusal text and all reasoning summaries.
-      chat.model ||= model;
-      const finalResp = googleResponse || openAICompletionToClient(chat, sourceFormat, customToolNames);
       normalizeResponseIdentity(finalResp, clientRawRequest?.body?.model);
 
       return { success: true, response: new Response(JSON.stringify(finalResp), { headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } }) };
@@ -533,17 +574,17 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, pr
     if (budgetError) return await failed(budgetError);
     const emptyError = emptyNonfinalCompletionError(parsed, usage);
     if (emptyError) return await failed(emptyError);
-    let googleResponse;
-    if (isGoogleFormat(sourceFormat)) {
-      try {
-        googleResponse = aggregationState.nativeResponse
+    let finalBody;
+    try {
+      finalBody = aggregationState.nativeResponse
+        ? isGoogleFormat(sourceFormat)
           ? nativeGeminiResponseToClient(decloakOpenAIChunk(aggregationState.nativeResponse, toolNameMap), sourceFormat)
-          : openAICompletionToClient(parsed, sourceFormat, customToolNames, aggregationState.googleChatParts);
-      } catch (error) {
-        if (error.code !== "malformed_function_call") throw error;
-        const failure = malformedGeminiCallFailure();
-        return await failed(createErrorResult(failure.status, failure.error.message, null, bufferedFailureDiagnostics(failure, usage)));
-      }
+          : decloakToolNames(aggregationState.nativeResponse, toolNameMap)
+        : openAICompletionToClient(parsed, sourceFormat, customToolNames, aggregationState.googleChatParts);
+    } catch (error) {
+      if (error.code !== "malformed_function_call") throw error;
+      const invalid = malformedFunctionCallFailure();
+      return await failed(createErrorResult(invalid.status, invalid.error.message, null, bufferedFailureDiagnostics(invalid, usage)));
     }
     const schemaFailure = sourceFormat === FORMATS.OPENAI_RESPONSES &&
       responsesSchemaError(parsed.choices?.[0]?.finish_reason);
@@ -565,15 +606,6 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, pr
       status: schemaFailure ? "failed" : "success"
     }, { endpoint: clientRawRequest?.endpoint || null })).catch(() => {});
 
-    // Keep the native client projection. The storage snapshot is inclusive
-    // and must not overwrite a Messages or Gemini reply's usage fields.
-
-    // A Responses-format client (e.g. Codex) forced this provider to stream,
-    // but wants JSON back. parseSSEToOpenAIResponse yields a Chat Completions
-    // body; share the native JSON conversion so terminal semantics agree.
-    const finalBody = googleResponse || (aggregationState.nativeResponse
-      ? decloakToolNames(aggregationState.nativeResponse, toolNameMap)
-      : openAICompletionToClient(parsed, sourceFormat, customToolNames, aggregationState.googleChatParts));
     normalizeResponseIdentity(finalBody, clientRawRequest?.body?.model);
 
     return { success: true, response: new Response(JSON.stringify(finalBody), { headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } }) };

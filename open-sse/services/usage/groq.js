@@ -1,133 +1,65 @@
-/**
- * Groq usage — no dedicated quota endpoint. Rate-limit info instead rides on
- * every API response as x-ratelimit-* headers (requests + tokens, always
- * included). We piggyback on the models list (already used as
- * transport.validateUrl) so reading usage never costs tokens.
- *
- * Headers:
- *   x-ratelimit-limit-requests / x-ratelimit-remaining-requests
- *   x-ratelimit-limit-tokens   / x-ratelimit-remaining-tokens
- *   x-ratelimit-reset-requests / x-ratelimit-reset-tokens (duration strings, e.g. "2m59.56s")
- *
- * Docs: https://console.groq.com/docs/rate-limits
- */
-
+import { discardAccountResponse } from "../../utils/accountTransport.js";
 import { proxyAwareFetch } from "../../utils/proxyFetch.js";
+import { validToken } from "../tokenRefresh/grant.js";
+import { quotaSignal } from "./observation.js";
 import { U } from "./shared.js";
 
-const MODELS_URL = U("groq").url;
-
-// Groq reset headers are Go-style duration strings ("2m59.56s", "7.66s"), not
-// timestamps — parse the h/m/s/ms components and add them to now().
-function parseGroqDurationMs(value) {
-  if (typeof value !== "string" || !value.trim()) return null;
-
-  const re = /(\d+(?:\.\d+)?)(ms|s|m|h)/g;
-  let match;
-  let totalMs = 0;
-  let matched = false;
-  while ((match = re.exec(value))) {
-    matched = true;
-    const amount = Number(match[1]);
-    const unit = match[2];
-    const unitMs = unit === "h" ? 3600000 : unit === "m" ? 60000 : unit === "ms" ? 1 : 1000;
-    totalMs += amount * unitMs;
-  }
-  return matched ? totalMs : null;
+// Groq reports Go durations, not timestamps. Reject partial matches (for
+// instance, a negative duration must not become a future reset).
+function resetAtFromDuration(value, now) {
+  if (!value || value.length > 64) return null;
+  const parts = /^(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?(?:(\d+(?:\.\d+)?)s)?(?:(\d+(?:\.\d+)?)ms)?$/.exec(value);
+  if (!parts) return null;
+  const [, h = 0, m = 0, s = 0, ms = 0] = parts;
+  const deadline = now + Math.ceil(h * 3600000 + m * 60000 + s * 1000 + Number(ms));
+  return deadline <= 8.64e15 ? new Date(deadline).toISOString() : null;
 }
 
-function resetAtFromDuration(value) {
-  const ms = parseGroqDurationMs(value);
-  return ms === null ? null : new Date(Date.now() + ms).toISOString();
-}
-
-function buildRateLimitQuota(headers, limitKey, remainingKey, resetKey) {
-  // headers.get() returns null when absent, and Number(null) is 0 (a finite
-  // number) — check presence explicitly so a missing header can't masquerade
-  // as a real "0 remaining" quota.
-  const limitRaw = headers.get(limitKey);
-  const remainingRaw = headers.get(remainingKey);
-  if (limitRaw === null || remainingRaw === null) return null;
-
-  const limit = Number(limitRaw);
-  const remaining = Number(remainingRaw);
-  if (!Number.isFinite(limit) || !Number.isFinite(remaining)) return null;
-
+function rateLimit(headers, unit, now) {
+  const count = field => {
+    const value = headers.get(`x-ratelimit-${field}-${unit}`);
+    return value && /^\d+$/.test(value) ? Number(value) : null;
+  };
+  const limit = count("limit");
+  const remaining = count("remaining");
+  if (!Number.isSafeInteger(limit) || !Number.isSafeInteger(remaining) || remaining > limit) return null;
   return {
-    used: Math.max(0, limit - remaining),
-    total: limit,
-    resetAt: resetAtFromDuration(headers.get(resetKey)),
-    unlimited: false,
+    used: limit - remaining, total: limit, unlimited: false,
+    resetAt: resetAtFromDuration(headers.get(`x-ratelimit-reset-${unit}`), now),
   };
 }
 
-/**
- * @param {string|null|undefined} apiKey
- * @param {object|null} proxyOptions
- */
-export async function getGroqUsage(apiKey, proxyOptions = null) {
-  if (!apiKey || typeof apiKey !== "string" || !apiKey.trim()) {
-    return { message: "Groq API key not available. Add a key to view usage." };
-  }
-
+// The configured models GET costs no generation tokens. Only its response
+// headers carry quota information (https://console.groq.com/docs/rate-limits).
+export async function getGroqUsage(apiKey, proxyOptions = null, { signal: callerSignal } = {}) {
+  const key = typeof apiKey === "string" && apiKey.trim();
+  if (!validToken(key)) return { message: "Groq API key not available. Add a key to view usage." };
   try {
-    const response = await proxyAwareFetch(
-      MODELS_URL,
-      {
-        method: "GET",
-        headers: {
-          Authorization: `Bearer ${apiKey.trim()}`,
-          Accept: "application/json",
-        },
-      },
-      proxyOptions,
-    );
-
+    const signal = quotaSignal(callerSignal);
+    const response = await proxyAwareFetch(U("groq").url, {
+      method: "GET", redirect: "error", cache: "no-store", signal,
+      headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
+    }, proxyOptions);
+    discardAccountResponse(response);
+    signal.throwIfAborted();
     if (response.status === 401 || response.status === 403) {
       return { plan: "Groq", message: "Groq authentication failed. Check the API key." };
     }
-
-    if (!response.ok) {
-      const errText = await response.text().catch(() => "");
-      return {
-        plan: "Groq",
-        message: `Groq usage API error (${response.status})${errText ? `: ${errText.slice(0, 120)}` : ""}`,
-      };
+    if (response.status !== 200 || response.redirected || response.headers.has("content-range")) {
+      return { plan: "Groq", message: `Groq usage API error (${response.status}).` };
     }
-
-    // The quota data lives in headers, not the body — drain it so the
-    // connection can be released without needing the payload.
-    await response.text().catch(() => {});
-
-    const requests = buildRateLimitQuota(
-      response.headers,
-      "x-ratelimit-limit-requests",
-      "x-ratelimit-remaining-requests",
-      "x-ratelimit-reset-requests",
-    );
-    const tokens = buildRateLimitQuota(
-      response.headers,
-      "x-ratelimit-limit-tokens",
-      "x-ratelimit-remaining-tokens",
-      "x-ratelimit-reset-tokens",
-    );
-
+    const now = Date.now();
+    const requests = rateLimit(response.headers, "requests", now);
+    const tokens = rateLimit(response.headers, "tokens", now);
     if (!requests && !tokens) {
-      // Key is valid (request succeeded) but no rate-limit bucket reported —
-      // distinguish "not tracked yet" from an auth/error state.
-      return {
-        plan: "Groq",
-        message: "Groq connected. No rate-limit data reported for this key yet.",
-        quotas: {},
-      };
+      return { plan: "Groq", message: "Groq connected. No rate-limit data reported for this key yet.", quotas: {} };
     }
-
     const quotas = {};
-    if (requests) quotas["Requests"] = requests;
-    if (tokens) quotas["Tokens"] = tokens;
-
+    if (requests) quotas.Requests = requests;
+    if (tokens) quotas.Tokens = tokens;
     return { plan: "Groq", quotas };
-  } catch (error) {
-    return { message: `Groq error: ${error.message}` };
+  } catch {
+    callerSignal?.throwIfAborted();
+    return { message: "Unable to fetch Groq usage." };
   }
 }

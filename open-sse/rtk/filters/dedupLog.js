@@ -3,7 +3,6 @@
 import { DEDUP_LINE_MAX } from "../constants.js";
 
 export function dedupLog(input) {
-  const lines = input.split("\n");
   const out = [];
   let prev = null;
   let runCount = 0;
@@ -15,7 +14,13 @@ export function dedupLog(input) {
     }
   };
 
-  for (const line of lines) {
+  // A multi-megabyte log can contain millions of short lines. Stop at the
+  // output cap without allocating an array of every line in the request.
+  let offset = 0;
+  while (offset <= input.length) {
+    const end = input.indexOf("\n", offset);
+    const line = end < 0 ? input.slice(offset) : input.slice(offset, end);
+    offset = end < 0 ? input.length + 1 : end + 1;
     if (line.trim() === "") {
       flushRun();
       if (blankStreak < 1) out.push(line);

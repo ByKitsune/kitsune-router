@@ -2,9 +2,12 @@
 // library API (transformAnthropicMessages). Fail-open like every token saver:
 // any error/timeout returns { body: null, summary } and leaves the request untouched.
 import { isDeepStrictEqual } from "node:util";
-import { CLAUDE_SYSTEM_PROMPT } from "../config/appConstants.js";
+import { IMAGE_BASE64_PATTERN, MAX_IMAGE_BYTES, MAX_IMAGE_RESPONSE_BYTES } from "../config/mediaConfig.js";
+import { detectImageMime } from "../translator/concerns/image.js";
 import { FORMATS } from "../translator/formats.js";
-import { CLAUDE_BLOCK, TOOL_ERROR_PREFIX } from "../translator/schema/index.js";
+import { CLAUDE_BLOCK, ROLE } from "../translator/schema/index.js";
+import { MIN_COMPRESS_SIZE } from "./constants.js";
+import { opaque, protectedText } from "./textTargets.js";
 
 const DEFAULT_TIMEOUT_MS = 15000;
 const DEFAULT_MIN_CHARS = 25000;
@@ -12,65 +15,129 @@ const DEFAULT_MIN_CHARS = 25000;
 // estimated before/after numbers surfaced in stats (marked "estimated" in UI).
 const EST_CHARS_PER_TOKEN = 4;
 
-function errorResult(block) {
-  return block.is_error === true || block.isError === true || block.status === "error" || block.error != null
-    || (typeof block.content === "string" && block.content.trimStart().startsWith(TOOL_ERROR_PREFIX))
-    || (Array.isArray(block.content) && block.content.some(part => part?.text?.trimStart?.().startsWith(TOOL_ERROR_PREFIX)));
+function plainText(part) {
+  if (typeof part === "string") return part;
+  if (part?.type !== CLAUDE_BLOCK.TEXT || typeof part.text !== "string") return null;
+  // Signed/cited text and caller-owned cache breakpoints are anchors, not
+  // text that can be removed or moved to a neighbouring image.
+  return Object.keys(part).every(key => key === "type" || key === "text") ? part.text : null;
 }
 
-function preservesBlocks(source, target, nested = false) {
-  if (typeof target !== "string" && !Array.isArray(target)) return false;
-  if (!target.length && source?.length) return false;
-  const original = Array.isArray(source) ? source : [];
-  const parts = Array.isArray(target) ? target : [];
-  let position = 0;
-  for (const block of original) {
-    if (block?.type === CLAUDE_BLOCK.TEXT && !block.citations?.length) continue;
-    // A renderer can add images and text, not new tool calls, server results
-    // or signed thoughts. Those must match the original sequence.
-    let found = false;
-    while (position < parts.length) {
-      const next = parts[position++];
-      if (next?.type === CLAUDE_BLOCK.TEXT && !next.citations?.length) continue;
-      if (isDeepStrictEqual(block, next)) { found = true; break; }
-      if (next?.type === CLAUDE_BLOCK.IMAGE) continue;
-      if (!nested && block?.type === CLAUDE_BLOCK.TOOL_RESULT && next?.type === block.type
-        && next.tool_use_id === block.tool_use_id && !errorResult(block) && !errorResult(next)
-        && preservesBlocks(block.content, next.content, true)) {
-        found = true;
-        break;
-      }
-      return false;
-    }
-    if (!found) return false;
+function renderableResult(block) {
+  return block?.type === CLAUDE_BLOCK.TOOL_RESULT && typeof block.tool_use_id === "string" && block.tool_use_id.trim()
+    && !opaque(block) && !protectedText(block.content)
+    && (!Array.isArray(block.content) || !block.content.some(part => opaque(part) || protectedText(plainText(part))));
+}
+
+function renderableText(part) {
+  const text = plainText(part);
+  return text && text.length >= MIN_COMPRESS_SIZE && text.trim() && !protectedText(text) ? text : null;
+}
+
+function eligibleChars(content, nested = false) {
+  if (typeof content === "string") return renderableText(content)?.length ?? 0;
+  if (!Array.isArray(content)) return 0;
+  let chars = 0;
+  for (const part of content) {
+    if (!nested && renderableResult(part)) chars += eligibleChars(part.content, true);
+    else chars += renderableText(part)?.length ?? 0;
   }
-  for (; position < parts.length; position++) {
-    const part = parts[position];
-    if (part?.type !== CLAUDE_BLOCK.IMAGE && part?.type !== CLAUDE_BLOCK.TEXT) return false;
+  return chars;
+}
+
+function sameEnvelope(source, target) {
+  if (!target || typeof target !== "object" || Array.isArray(target)) return false;
+  for (const key of Object.keys(source)) {
+    if (key !== "content" && !isDeepStrictEqual(source[key], target[key])) return false;
   }
+  return Object.keys(target).every(key => Object.hasOwn(source, key));
+}
+
+// The library renders local PNGs, not URLs. Inspect the fixed-size PNG header
+// and count binary bytes without decoding or copying the entire image.
+function countImage(part, totals) {
+  const { source } = part;
+  if (source?.type !== "base64" || source.media_type !== "image/png"
+    || Object.keys(source).some(key => key !== "type" && key !== "media_type" && key !== "data")
+    || Object.keys(part).some(key => key !== "type" && key !== "source" && key !== "cache_control")) return false;
+  const data = source.data;
+  if (typeof data !== "string" || data.length % 4 || data.length < 76 || data.length > 4 * Math.ceil(MAX_IMAGE_BYTES / 3)
+    || !IMAGE_BASE64_PATTERN.test(data)) return false;
+  const bytes = data.length / 4 * 3 - (data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0);
+  const header = Buffer.from(data.slice(0, 32), "base64");
+  const tail = Buffer.from(data.slice(-16), "base64");
+  if (bytes > MAX_IMAGE_BYTES || detectImageMime(header) !== "image/png" || header.toString("ascii", 12, 16) !== "IHDR"
+    || tail.toString("hex", tail.length - 8) !== "49454e44ae426082") return false;
+  const pixels = header.readUInt32BE(16) * header.readUInt32BE(20);
+  if (!Number.isSafeInteger(pixels) || !pixels) return false;
+  totals.imageCount++;
+  totals.imageBytes += bytes;
+  totals.imageTokens += Math.max(1, Math.round(pixels / 750));
   return true;
 }
 
-function preservesHistory(body, candidate) {
-  if (!Array.isArray(body.messages) || !Array.isArray(candidate?.messages)
-    || candidate.messages.length !== body.messages.length) return false;
-  const source = body.system;
-  const transformed = candidate.system;
-  if (typeof source === "string" && source.startsWith(CLAUDE_SYSTEM_PROMPT) && transformed != null
-    && !(typeof transformed === "string" ? transformed : transformed?.[0]?.text)?.startsWith(source)) return false;
-  if (Array.isArray(source) && transformed != null) {
-    for (let i = 0; i < source.length; i++) {
-      const text = source[i]?.text;
-      if (typeof text === "string" && (text.startsWith(CLAUDE_SYSTEM_PROMPT) || /^x-anthropic-billing-header:/i.test(text))
-        && transformed[i]?.text !== text) return false;
+// Match immutable blocks in order. Only a contiguous run of bulky plain text
+// may become text + PNGs, in that same run. An image elsewhere in the request
+// cannot justify dropping a separate instruction, tool reply or failure trace.
+function preservesBlocks(source, target, totals, nested = false) {
+  if (isDeepStrictEqual(source, target)) return true;
+  const original = typeof source === "string" ? [source] : source;
+  if (!Array.isArray(original) || !Array.isArray(target)) return false;
+  let position = 0;
+  for (let i = 0; i < original.length;) {
+    const part = original[i];
+    const next = target[position];
+    if (isDeepStrictEqual(part, next)) {
+      position++;
+      i++;
+      continue;
     }
+    if (!nested && renderableResult(part) && sameEnvelope(part, next)
+      && preservesBlocks(part.content, next.content, totals, true)) {
+      position++;
+      i++;
+      continue;
+    }
+    if (!renderableText(part)) return false;
+    let before = 0;
+    let after = 0;
+    while (i < original.length) {
+      const text = renderableText(original[i]);
+      if (!text) break;
+      before += text.length;
+      i++;
+    }
+    const previousCount = totals.imageCount;
+    while (position < target.length) {
+      const replacement = target[position];
+      if (i < original.length && isDeepStrictEqual(replacement, original[i])) break;
+      if (replacement?.type === CLAUDE_BLOCK.IMAGE) {
+        if (!countImage(replacement, totals)) return false;
+      } else {
+        const text = plainText(replacement);
+        if (typeof replacement === "string" || !text?.trim() || !text.isWellFormed() || protectedText(text)) break;
+        after += text.length;
+      }
+      position++;
+    }
+    if (totals.imageCount === previousCount || after >= before) return false;
+    totals.imagedChars += before - after;
   }
+  return position === target.length;
+}
+
+function measureTransform(body, candidate) {
+  if (!Array.isArray(candidate?.messages) || candidate.messages.length !== body.messages.length
+    || (candidate.system !== undefined && !isDeepStrictEqual(body.system, candidate.system))) return null;
+  const totals = { imageCount: 0, imageBytes: 0, imageTokens: 0, imagedChars: 0 };
   for (let i = 0; i < body.messages.length; i++) {
     const source = body.messages[i];
     const target = candidate.messages[i];
-    if (!source || !target || source.role !== target.role || !preservesBlocks(source.content, target.content)) return false;
+    if (source?.role !== ROLE.USER || opaque(source)) {
+      if (!isDeepStrictEqual(source, target)) return null;
+    } else if (!sameEnvelope(source, target) || !preservesBlocks(source.content, target.content, totals)) return null;
   }
-  return true;
+  return totals;
 }
 
 function estTokens(chars) {
@@ -92,74 +159,79 @@ export async function compressWithPxpipe(body, { enabled, format, model, minChar
   if (format !== FORMATS.CLAUDE) return skipped("unsupported_format", { detail: format });
 
   if (signal?.aborted) return skipped("cancelled");
-  const startedAt = Date.now();
+  const startedAt = performance.now();
+  const duration = () => Math.round(performance.now() - startedAt);
+  const budget = Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, 120_000) : DEFAULT_TIMEOUT_MS;
+  const threshold = Number.isSafeInteger(minChars) && minChars > 0 ? minChars : DEFAULT_MIN_CHARS;
+  const deadline = new AbortController();
+  const combined = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
   let timer;
   let onAbort;
   let originalChars;
+  const failure = reason => {
+    if (signal?.aborted) reason = "cancelled";
+    else if (deadline.signal.aborted || performance.now() - startedAt >= budget) reason = "timeout";
+    return skipped(reason, { originalChars, durationMs: duration() });
+  };
   try {
+    if (!Array.isArray(body.messages)) return skipped("invalid_history");
+    let eligible = 0;
+    for (const message of body.messages) {
+      if (message?.role === ROLE.USER && !opaque(message)) eligible += eligibleChars(message.content);
+    }
+    if (eligible < threshold) return skipped("below_threshold", { eligibleChars: eligible, threshold });
     const serialized = JSON.stringify(body);
     originalChars = serialized.length;
-    const threshold = Number(minChars) > 0 ? Number(minChars) : DEFAULT_MIN_CHARS;
-    if (originalChars < threshold) return skipped("below_threshold", { originalChars, threshold });
     const encoded = new TextEncoder().encode(serialized);
-    const budget = Number(timeoutMs) > 0 ? Number(timeoutMs) : DEFAULT_TIMEOUT_MS;
-    // A local transform may finish late. Race cancellation and discard its
-    // private encoded input rather than lending the caller's request to it.
-    const deadline = new Promise(resolve => {
+    const remaining = budget - (performance.now() - startedAt);
+    if (remaining <= 0 || combined.aborted) return failure("timeout");
+
+    // The transformer receives private bytes and a cancellation signal. Do not
+    // depend on an optional library actually observing that signal.
+    const cancelled = new Promise(resolve => {
       onAbort = () => resolve(null);
-      signal?.addEventListener("abort", onAbort, { once: true });
-      timer = setTimeout(onAbort, budget);
+      combined.addEventListener("abort", onAbort, { once: true });
+      timer = setTimeout(() => deadline.abort(), remaining);
       timer.unref?.();
     });
     const result = await Promise.race([
-      transform({ body: encoded, model, options: { minCompressChars: threshold } }),
-      deadline,
+      transform({ body: encoded, model, options: { minCompressChars: threshold }, signal: combined }),
+      cancelled,
     ]);
-    const durationMs = Date.now() - startedAt;
-    if (signal?.aborted) return skipped("cancelled", { originalChars, durationMs });
-    if (!result || durationMs >= budget) return skipped("timeout", { originalChars, durationMs });
-    if (result.applied !== true) {
+    if (combined.aborted || performance.now() - startedAt >= budget) return failure("timeout");
+    if (!result || typeof result.applied !== "boolean") return failure("transform_error");
+    if (!result.applied) {
       const reason = typeof result.reason === "string" && /^[a-z_]{1,48}$/.test(result.reason) ? result.reason : "passthrough";
-      return skipped(reason, { originalChars, durationMs });
+      return failure(reason);
     }
+    if (!(result.body instanceof Uint8Array) || result.body.byteLength > MAX_IMAGE_RESPONSE_BYTES) return failure("invalid_history");
+    if (JSON.stringify(body) !== serialized) return failure("invalid_history");
+    const candidate = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(result.body));
+    const totals = measureTransform(body, candidate);
+    if (!totals) return failure("invalid_history");
+    if (!totals.imageCount) return failure("passthrough");
+    if (result.info?.imageCount != null && result.info.imageCount !== totals.imageCount) return failure("invalid_history");
 
-    const output = new TextDecoder("utf-8", { fatal: true }).decode(result.body);
-    const candidate = JSON.parse(output);
-    if (!preservesHistory(body, candidate)) return skipped("invalid_history", { originalChars, durationMs });
+    // Estimates cover renderable text and the actual new images. Existing
+    // media bytes, schemas and flags never become artificial token savings.
+    const tokensBeforeEst = estTokens(eligible);
+    const tokensAfterEst = estTokens(eligible - totals.imagedChars) + totals.imageTokens;
+    if (tokensAfterEst >= tokensBeforeEst) return failure("not_profitable");
     const newBody = { ...body, messages: candidate.messages };
-    if (candidate.system != null) newBody.system = candidate.system;
     const compressedBodyChars = JSON.stringify(newBody).length;
-    const info = result.info || {};
-    const imagedChars = info.compressedChars || 0;
-    // The transformed body is BIGGER in bytes (base64 PNGs) but cheaper in tokens:
-    // images bill by pixels (Anthropic: pixels/750), not by encoded length. So the
-    // after-estimate is remaining-text tokens + image tokens — never chars/4 of the
-    // new body. Provider-billed usage recorded per request stays the ground truth.
-    const imageTokensEst = info.imageTokens
-      || (info.imagePixels ? Math.round(info.imagePixels / 750) : (info.imageCount || 0) * 4761);
-    const summary = {
-      applied: true,
-      reason: "applied",
-      originalChars,
-      compressedBodyChars,
-      imagedChars,
-      imageCount: info.imageCount || 0,
-      imageBytes: info.imageBytes || 0,
-      tokensBeforeEst: info.baselineTokens || estTokens(originalChars),
-      tokensAfterEst: estTokens(Math.max(0, originalChars - imagedChars)) + imageTokensEst,
-      durationMs: Date.now() - startedAt,
-      cacheOwnsControl: result.cache?.ownsCacheControl === true,
-    };
-    summary.tokensSavedEst = Math.max(0, summary.tokensBeforeEst - summary.tokensAfterEst);
-    summary.savedPct = summary.tokensBeforeEst > 0
-      ? +((summary.tokensSavedEst / summary.tokensBeforeEst) * 100).toFixed(2)
-      : 0;
-    return { body: newBody, summary };
+    if (combined.aborted || performance.now() - startedAt >= budget) return failure("timeout");
+    const tokensSavedEst = tokensBeforeEst - tokensAfterEst;
+    return { body: newBody, summary: {
+      applied: true, reason: "applied", originalChars, compressedBodyChars,
+      imagedChars: totals.imagedChars, imageCount: totals.imageCount, imageBytes: totals.imageBytes,
+      tokensBeforeEst, tokensAfterEst, tokensSavedEst, savedPct: +((tokensSavedEst / tokensBeforeEst) * 100).toFixed(2),
+      durationMs: duration(), cacheOwnsControl: result.cache?.ownsCacheControl === true,
+    } };
   } catch {
-    return skipped("transform_error", { originalChars, durationMs: Date.now() - startedAt });
+    return failure("transform_error");
   } finally {
     clearTimeout(timer);
-    if (onAbort) signal?.removeEventListener("abort", onAbort);
+    if (onAbort) combined.removeEventListener("abort", onAbort);
   }
 }
 

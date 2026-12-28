@@ -57,7 +57,7 @@ describe("provider Test All groups (#2680)", () => {
     expect(peak).toBeLessThanOrEqual(4);
     expect(data.results.map(row => row.connectionId)).toEqual(rows.map(row => row.id));
     expect(data.results.map(row => row.statusCode)).toEqual([null, 504, 504, 502, null, 403, null, null]);
-    expect(data.summary).toEqual({ total: 8, passed: 4, failed: 4 });
+    expect(data.summary).toEqual({ total: 8, passed: 4, failed: 1, inconclusive: 3, skipped: 0 });
     expect(JSON.stringify(data)).not.toContain("private-");
   });
 
@@ -77,8 +77,20 @@ describe("provider Test All groups (#2680)", () => {
     const data = await response.json();
     expect(data.results.map(row => row.statusCode)).toEqual([null, 499, 499, 499, 499, 499, 499, 499]);
     expect(io.check).toHaveBeenCalledTimes(5);
-    expect(data.summary).toEqual({ total: 8, passed: 1, failed: 7 });
+    expect(data.summary).toEqual({ total: 8, passed: 1, failed: 0, inconclusive: 7, skipped: 0 });
     expect(JSON.stringify(data)).not.toContain("private");
+  });
+
+  it("keeps untested, unverifiable and limited metadata out of the pass/fail totals", async () => {
+    io.list.mockResolvedValue(rows.slice(0, 6));
+    io.check.mockResolvedValueOnce({ valid: true, skipped: true })
+      .mockResolvedValueOnce({ valid: false, skipped: true, code: "probe_paused" })
+      .mockResolvedValueOnce({ valid: false, inconclusive: true, statusCode: 429 })
+      .mockResolvedValueOnce({ valid: false, statusCode: 401 })
+      .mockResolvedValueOnce({ valid: true, code: "no_accessible_models" });
+    const data = await (await call("all")).json();
+    expect(data.summary).toEqual({ total: 6, passed: 1, failed: 1, inconclusive: 2, skipped: 2 });
+    expect(data.results[4]).toMatchObject({ valid: true, inconclusive: true, code: "no_accessible_models" });
   });
 
   it("rejects invalid input before querying account secrets", async () => {

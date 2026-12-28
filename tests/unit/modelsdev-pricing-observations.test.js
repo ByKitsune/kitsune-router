@@ -92,6 +92,37 @@ describe("versioned models.dev pricing observations", () => {
     expect(getPricingForModel("openrouter", model.toUpperCase(), after)).toBeNull();
   });
 
+  it("keeps capability-only rows neutral for prior and current multimodal observations", () => {
+    for (const seed of [december16, current]) {
+      const options = { timestamp: seed.source.verifiedAtUtc };
+      for (const [provider, id] of [["cf", "@cf/google/gemma-4-26b-a4b-it"],
+        ["cloudflare-ai", "@cf/deepseek-ai/deepseek-v4.1-flash-1214"], ["alims-intl", "qwen4-35b-a3b"]]) {
+        expect(getModelsDevPricingStatus(provider, id, options).status).toBe("reference-only");
+        expect(getPricingForModel(provider, id, options)).toBeNull();
+      }
+      expect(getPricingForModel("cf", "@cf/deepseek-ai/deepseek-v4.1-flash-1017", options))
+        .toMatchObject({ input: 0.300003, output: 1.200001 });
+    }
+  });
+
+  it("preserves only a dated, literal, eligible estimate across a capability-only review", () => {
+    const id = "qwen4-35b-a3b";
+    const observed = "2030-02-01T12:00:00Z";
+    const controls = { [id]: textModel(id), [id.toUpperCase()]: textModel(id.toUpperCase()), "glm-5": textModel("glm-5") };
+    const next = createModelsDevPricingObservation({ alibaba: { models: controls }, "alibaba-token-plan": { models: controls } },
+      source("f", observed));
+    setModelsDevPricingObservationSource(() => [next]);
+    const options = { timestamp: observed };
+    expect(getPricingForModel("alims-intl", id, options)).toMatchObject({
+      input: 3, output: 6, cached: 0.5, provenance: { kind: "models-dev-catalog-estimate", product: "alibaba", model: id },
+    });
+    expect(getPricingForModel("alims-intl", id, { timestamp: Date.parse(observed) - 1 })).toBeNull();
+    expect(getPricingForModel("alims-intl", id, { timestamp: Date.parse(observed) + 86400000 })).toBeNull();
+    expect(getPricingForModel("alims-intl", id.toUpperCase(), options)).toBeNull();
+    expect(getPricingForModel("alims-intl", "glm-5", options)).toMatchObject({ input: null, output: null });
+    expect(getPricingForModel("alitp-intl", id, options)).toMatchObject({ input: null, output: null });
+  });
+
   it("uses the latest exact gateway quote and leaves other products separate", () => {
     expect(getPricingForModel("kilo-gateway", "aion-labs/aion-2.0", currentAt)).toMatchObject({
       input: 0.8, output: 1.6, cached: 0.2, provenance: { product: "kilo-gateway", kind: "published-provider-tariff", url: "https://api.kilo.ai/api/gateway/models" },

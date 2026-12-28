@@ -1,10 +1,11 @@
 // Tool call helper functions for translator
 
-import { FORMATS } from "../formats.js";
-import { ROLE, CLAUDE_BLOCK, OPENAI_BLOCK, RESPONSES_ITEM } from "../schema/index.js";
+import { FORMATS, isGoogleFormat } from "../formats.js";
+import { ROLE, CLAUDE_BLOCK, OPENAI_BLOCK, RESPONSES_ITEM, RESPONSES_TOOL } from "../schema/index.js";
 import { splitToolCallId } from "./thoughtSignature.js";
 import { isExplicitToolMediaPart } from "./multimodal.js";
-import { claudeToolOutput } from "./claudeContent.js";
+import { claudeToolInput, claudeToolOutput } from "./claudeContent.js";
+import { safeParseJSON } from "./json.js";
 
 function invalidToolHistory(param, message) {
   throw Object.assign(new Error(message), { code: "unsupported_parameter", param });
@@ -101,40 +102,52 @@ function bridgeToolResultContent(content, param) {
 }
 
 export function bridgeToolResult(block, param) {
-  if (block.status === "running") {
-    invalidToolHistory(`${param}.status`, "This route cannot represent a running Claude tool result. Use native Messages.");
+  if (block.status === "running" || block.status === "in_progress" || block.status === "queued") {
+    invalidToolHistory(`${param}.status`, "This route cannot represent an unfinished tool result. Supply a terminal result or use native Messages.");
   }
   if (block.is_error != null && typeof block.is_error !== "boolean") {
     invalidToolHistory(`${param}.is_error`, "A tool result's is_error field must be a boolean.");
   }
   const path = `${param}.content`;
   const content = claudeToolOutput(bridgeToolResultContent(block.content, path), path);
-  return { content, is_error: block.is_error === true || block.status === "error" };
+  return { content, is_error: block.is_error === true || block.status === "error" ||
+    block.status === "incomplete" || block.status === "failed" };
 }
 
 // Hybrid Chat clients also send Claude tool_result blocks. Keep their content
 // on tool messages until the destination performs its own media lowering.
 export function* expandToolResultMessages(messages, preserveErrorStatus = false) {
-  for (const msg of messages) {
-    if (msg.role !== ROLE.USER || !Array.isArray(msg.content)) {
+  for (const [index, msg] of messages.entries()) {
+    if (!record(msg)) invalidToolHistory(`messages.${index}`, "Supply a message object.");
+    if (msg.role === ROLE.TOOL && (msg.status != null || msg.is_error != null)) {
+      // Status is envelope metadata. Do not normalize the application payload
+      // here: the destination still owns its JSON, media and visibility rules.
+      const { is_error } = bridgeToolResult({ status: msg.status, is_error: msg.is_error }, `messages.${index}`);
+      yield is_error && !msg.is_error ? { ...msg, is_error } : msg;
+      continue;
+    }
+    if (msg.role !== ROLE.USER || (!Array.isArray(msg.content) && msg.content?.type !== CLAUDE_BLOCK.TOOL_RESULT)) {
       yield msg;
       continue;
     }
-    const content = [];
-    let hasResults = false;
-    for (const part of msg.content) {
+    const parts = Array.isArray(msg.content) ? msg.content : [msg.content];
+    let content;
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
       if (part?.type === CLAUDE_BLOCK.TOOL_RESULT) {
-        hasResults = true;
-        yield { role: ROLE.TOOL, tool_call_id: part.tool_use_id, content: part.content,
-          is_error: part.is_error === true || (preserveErrorStatus && part.status === "error") };
-      } else {
-        content.push(part);
-      }
+        content ??= parts.slice(0, i);
+        const result = bridgeToolResult(part, `messages.${index}.content.${i}`);
+        yield { role: ROLE.TOOL, tool_call_id: part.tool_use_id, content: result.content,
+          ...(result.is_error || preserveErrorStatus ? { is_error: result.is_error } : {}) };
+      } else if (content) content.push(part);
     }
-    if (!hasResults) yield msg;
+    if (!content) yield msg;
     else if (content.length) yield { ...msg, content };
   }
 }
+
+const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
+const hasId = id => typeof id === "string" && !!id.trim();
 
 // Anthropic tool_use.id must match: ^[a-zA-Z0-9_-]+$
 const TOOL_ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
@@ -160,17 +173,26 @@ function sanitizeToolId(id) {
   return sanitized.length > 0 ? sanitized : null;
 }
 
-// Only malformed histories need pairing. Reserve explicit replies across the
-// whole run first, then consume each unclaimed call once in declaration order.
+function inReplyRun(message) {
+  if (message?.role === ROLE.TOOL) return true;
+  // Match the Responses bridge's transparent instruction notices. A normal
+  // user turn or a structured tool update always starts a fresh boundary.
+  return (message?.role === ROLE.DEVELOPER || message?.role === ROLE.SYSTEM) &&
+    (typeof message.content === "string" || (Array.isArray(message.content) &&
+      message.content.every(part => part?.type === OPENAI_BLOCK.TEXT)));
+}
+
 // Responses retains the function/custom distinction until this repair is over.
+// Reserve explicit replies, even after a notice. Complete unkeyed batches have
+// an ordering convention; a partial one cannot identify the missing slots.
 export function pairMissingToolReplies(messages, missing, customKinds) {
   let end = 0;
   for (const index of missing) {
     if (index < end) continue;
     let start = index;
-    while (messages[start - 1]?.role === ROLE.TOOL) start--;
+    while (inReplyRun(messages[start - 1])) start--;
     end = index + 1;
-    while (messages[end]?.role === ROLE.TOOL) end++;
+    while (inReplyRun(messages[end])) end++;
     const assistant = messages[start - 1];
     const calls = assistant?.tool_calls;
     if (assistant?.role !== ROLE.ASSISTANT || !Array.isArray(calls)) continue;
@@ -178,7 +200,7 @@ export function pairMissingToolReplies(messages, missing, customKinds) {
     const supplied = new Map();
     for (let i = start; i < end; i++) {
       const id = messages[i].tool_call_id;
-      if (typeof id === "string" && id) supplied.set(id, (supplied.get(id) || 0) + 1);
+      if (messages[i].role === ROLE.TOOL && hasId(id)) supplied.set(id, (supplied.get(id) || 0) + 1);
     }
     const functions = [];
     const custom = [];
@@ -194,24 +216,29 @@ export function pairMissingToolReplies(messages, missing, customKinds) {
     let remaining = functions.length + custom.length;
     let neededFunctions = 0;
     let neededCustom = 0;
-    if (customKinds) for (let i = index; i < end && remaining; i++) {
+    let untyped = false;
+    for (let i = index; i < end && remaining; i++) {
       const reply = messages[i];
-      if (reply.tool_call_id) continue;
-      const kind = customKinds.get(reply);
+      if (reply.role !== ROLE.TOOL || hasId(reply.tool_call_id)) continue;
+      const kind = customKinds?.get(reply);
       if (kind === true) {
         if (neededCustom === custom.length) continue;
         neededCustom++;
       } else if (kind === false) {
         if (neededFunctions === functions.length) continue;
         neededFunctions++;
-      }
+      } else untyped = true;
       remaining--;
+    }
+    if (remaining && (untyped || (neededFunctions && neededFunctions < functions.length) ||
+        (neededCustom && neededCustom < custom.length))) {
+      invalidToolHistory("input", "Supply call_id for each output in a partial parallel tool batch.");
     }
     let fn = 0;
     let raw = 0;
     for (let i = index; i < end; i++) {
       const reply = messages[i];
-      if (typeof reply.tool_call_id === "string" && reply.tool_call_id) continue;
+      if (reply.role !== ROLE.TOOL || hasId(reply.tool_call_id)) continue;
       let isCustom = customKinds?.get(reply);
       if (isCustom === undefined) {
         const spareCustom = raw + neededCustom < custom.length;
@@ -231,81 +258,244 @@ export function pairMissingToolReplies(messages, missing, customKinds) {
   }
 }
 
+function conversationParts(message) {
+  if (Array.isArray(message?.content)) return message.content;
+  if (record(message?.content)) return [message.content];
+  return [];
+}
+
+// Only malformed or nonportable identities need this extra pass. A generated
+// call must not claim an existing result or force a valid later ID to change.
+function reservedIds(messages) {
+  const ids = new Set();
+  for (const msg of messages) {
+    if (msg?.role === ROLE.TOOL) ids.add(msg.tool_call_id);
+    else if (msg?.role === ROLE.ASSISTANT) {
+      if (Array.isArray(msg.tool_calls)) for (const call of msg.tool_calls) ids.add(call?.id);
+      for (const block of conversationParts(msg)) {
+        if (block?.type === CLAUDE_BLOCK.TOOL_USE || block?.type === CLAUDE_BLOCK.SERVER_TOOL_USE) ids.add(block.id);
+      }
+    } else if (msg?.role === ROLE.USER) {
+      for (const block of conversationParts(msg)) if (block?.type === CLAUDE_BLOCK.TOOL_RESULT) ids.add(block.tool_use_id);
+    }
+  }
+  return ids;
+}
+
+// A Chat result has no ordering guarantee. Reserve *all* explicit IDs in this
+// assistant turn, including late and mixed-format replies, then resolve unique
+// names before a single unnamed remainder. Never guess between parallel calls.
+function repairChatReplies(messages, opener) {
+  const pending = new Map();
+  const assistant = messages[opener];
+  const add = (id, name) => {
+    if (!hasId(id)) return;
+    if (pending.has(id)) invalidToolHistory(`messages.${opener}`, "Parallel tool calls must have distinct identifiers.");
+    pending.set(id, name);
+  };
+  for (const call of assistant?.tool_calls ?? []) add(call?.id, call?.function?.name ?? call?.custom?.name);
+  for (const block of conversationParts(assistant)) if (block?.type === CLAUDE_BLOCK.TOOL_USE) add(block.id, block.name);
+  const missing = [];
+  const reject = param => invalidToolHistory(param, "Supply the identifier of one unanswered tool call from the preceding assistant turn.");
+  let interrupted = false;
+  const reserve = (result, key, param) => {
+    if (hasId(result[key])) {
+      if (!pending.delete(result[key])) reject(param);
+    } else {
+      if (interrupted) reject(param);
+      missing.push({ result, key, param });
+    }
+  };
+  for (let i = opener + 1; i < messages.length; i++) {
+    const message = messages[i];
+    if (message?.role === ROLE.ASSISTANT) break;
+    if (message?.role === ROLE.TOOL) reserve(message, "tool_call_id", `messages.${i}.tool_call_id`);
+    if (message?.role === ROLE.USER) {
+      let hasResult = false;
+      for (const [index, block] of conversationParts(message).entries()) {
+        if (block?.type !== CLAUDE_BLOCK.TOOL_RESULT) continue;
+        hasResult = true;
+        reserve(block, "tool_use_id", `messages.${i}.content.${index}.tool_use_id`);
+      }
+      if (!hasResult) interrupted = true;
+    }
+  }
+  const byName = new Map();
+  for (const [id, name] of pending) byName.set(name, byName.has(name) ? null : id);
+  let unnamed;
+  for (const reply of missing) {
+    const { result, key, param } = reply;
+    const name = result.name ?? result.tool_name;
+    if (name == null) {
+      if (unnamed) reject(param);
+      unnamed = reply;
+      continue;
+    }
+    const id = byName.get(name);
+    if (!id || !pending.delete(id) || (result.tool_name != null && result.tool_name !== name)) reject(param);
+    result[key] = id;
+  }
+  if (unnamed) {
+    if (pending.size !== 1) reject(unnamed.param);
+    unnamed.result[unnamed.key] = pending.keys().next().value;
+  }
+}
+
+function checkCallStatus(call, path) {
+  if (call.status === "in_progress" || call.status === "queued" || call.status === "running" ||
+      call.status === "failed" || call.status === "incomplete" || call.status === "cancelled") {
+    invalidToolHistory(`${path}.status`, "This route cannot replay an unfinished tool call as a completed call.");
+  }
+}
+
 // Fill missing IDs/arguments; Anthropic's character restriction is target-specific.
-export function ensureToolCallIds(body, { sanitizeIds = true } = {}) {
-  if (!body.messages || !Array.isArray(body.messages)) return body;
+export function ensureToolCallIds(body, { sanitizeIds = true, sourceFormat, targetFormat } = {}) {
+  const chat = sourceFormat === FORMATS.OPENAI && (body.messages != null || !Object.hasOwn(body, "input"));
+  if (chat && body.messages != null && !Array.isArray(body.messages)) invalidToolHistory("messages", "Supply an array of messages.");
+  if (!Array.isArray(body.messages)) return body;
+  const chatWire = targetFormat === FORMATS.OPENAI || targetFormat === FORMATS.OPENAI_RESPONSES || targetFormat === FORMATS.CODEX;
+  const google = isGoogleFormat(targetFormat);
+  if (chat && body.tools != null) {
+    if (!Array.isArray(body.tools)) invalidToolHistory("tools", "Supply an array of tools.");
+    for (let i = 0; i < body.tools.length; i++) {
+      const tool = body.tools[i];
+      if (!record(tool)) invalidToolHistory(`tools.${i}`, "Supply a tool declaration object.");
+      if (!chatWire || tool.type !== OPENAI_BLOCK.FUNCTION) continue;
+      const fn = tool.function ?? tool;
+      if (!hasId(fn.name) || (tool.name != null && tool.name !== fn.name) || tool.custom != null) {
+        invalidToolHistory(`tools.${i}.${tool.function ? "function." : ""}name`, "Supply one nonempty function name.");
+      }
+      if (fn.description != null && typeof fn.description !== "string") {
+        invalidToolHistory(`tools.${i}.${tool.function ? "function." : ""}description`, "A function description must be text.");
+      }
+    }
+  }
 
   let missing;
-  let mappedIds;
-  let usedIds;
+  let opener = -1;
+  let mappedIds, usedIds, nextSuffix;
   const normalizeId = (id, messageIndex, callIndex, name) => {
-    const hasId = typeof id === "string" && id.length > 0;
-    if (!sanitizeIds) return hasId ? id : generateToolCallId(messageIndex, callIndex, name);
-    if (!mappedIds) { mappedIds = new Map(); usedIds = new Set(); }
-    if (hasId && mappedIds.has(id)) return mappedIds.get(id);
-    const candidate = (hasId && (TOOL_ID_PATTERN.test(id) ? id : sanitizeToolId(id)))
-      || generateToolCallId(messageIndex, callIndex, name);
+    const supplied = hasId(id);
+    if (supplied && (!sanitizeIds || TOOL_ID_PATTERN.test(id))) return id;
+    if (supplied && mappedIds?.has(id)) return mappedIds.get(id);
+    usedIds ??= reservedIds(body.messages);
+    const candidate = (supplied && sanitizeToolId(id)) || generateToolCallId(messageIndex, callIndex, name);
     let normalized = candidate;
-    let suffix = 2;
-    while (usedIds.has(normalized)) normalized = `${candidate}_${suffix++}`;
+    if (usedIds.has(candidate)) {
+      nextSuffix ??= new Map();
+      let suffix = nextSuffix.get(candidate) ?? 2;
+      do { normalized = `${candidate}_${suffix++}`; } while (usedIds.has(normalized));
+      nextSuffix.set(candidate, suffix);
+    }
     usedIds.add(normalized);
-    if (hasId) mappedIds.set(id, normalized);
+    if (supplied) (mappedIds ??= new Map()).set(id, normalized);
     return normalized;
   };
 
   for (let i = 0; i < body.messages.length; i++) {
     const msg = body.messages[i];
-    if (msg === null || typeof msg !== "object") continue;
-    if (msg.role === "assistant" && msg.tool_calls && Array.isArray(msg.tool_calls)) {
+    if (!record(msg)) {
+      if (chat) invalidToolHistory(`messages.${i}`, "Supply a message object.");
+      continue;
+    }
+    if (msg.role === ROLE.ASSISTANT) opener = i;
+    if (chat && msg.tool_calls != null && (!Array.isArray(msg.tool_calls) || msg.role !== ROLE.ASSISTANT)) {
+      invalidToolHistory(`messages.${i}.tool_calls`, "Tool calls must be an array on an assistant message.");
+    }
+    if (msg.role === ROLE.ASSISTANT && Array.isArray(msg.tool_calls)) {
       for (let j = 0; j < msg.tool_calls.length; j++) {
         const tc = msg.tool_calls[j];
-        if (tc === null || typeof tc !== "object") continue;
-        const id = normalizeId(tc.id, i, j, tc.function?.name);
-        if (tc.id !== id) tc.id = id;
-        if (!tc.type) {
-          tc.type = "function";
+        if (!record(tc)) {
+          if (chat) invalidToolHistory(google ? "messages.tool_calls" : `messages.${i}.tool_calls.${j}`, "Supply a tool call object.");
+          continue;
         }
-        // Ensure arguments is JSON string, not object
-        if (tc.function?.arguments && typeof tc.function.arguments !== "string") {
+        const kind = tc.type ?? (tc.custom != null && tc.function == null ? RESPONSES_TOOL.CUSTOM : OPENAI_BLOCK.FUNCTION);
+        const name = (kind === RESPONSES_TOOL.CUSTOM ? tc.custom : tc.function)?.name;
+        if (chat) {
+          const path = `messages.${i}.tool_calls.${j}`;
+          checkCallStatus(tc, path);
+          if (tc.id != null && typeof tc.id !== "string") invalidToolHistory(`${path}.id`, "A tool call identifier must be a string.");
+          if (kind !== OPENAI_BLOCK.FUNCTION && kind !== RESPONSES_TOOL.CUSTOM ||
+              (tc.function != null && tc.custom != null)) invalidToolHistory(path, "Supply one identified function or custom tool call.");
+          if (!hasId(name) || (tc.name != null && tc.name !== name)) {
+            invalidToolHistory(`${path}.${kind}.name`, "Supply one nonempty tool call name.");
+          }
+          if (chatWire && kind === OPENAI_BLOCK.FUNCTION) {
+            const args = tc.function.arguments;
+            if (args == null || (typeof args === "string" && !args.trim())) tc.function.arguments = "{}";
+            else if (!record(safeParseJSON(args, null))) {
+              invalidToolHistory(`${path}.function.arguments`, "Function arguments must be a JSON object.");
+            }
+          }
+        }
+        const id = normalizeId(tc.id, i, j, name);
+        if (tc.id !== id) tc.id = id;
+        if (tc.type == null) tc.type = kind;
+        if (tc.function?.arguments != null && typeof tc.function.arguments !== "string") {
           tc.function.arguments = JSON.stringify(tc.function.arguments);
         }
       }
     }
-
-    // Validate tool_call_id in tool messages (role: "tool")
-    if (msg.role === "tool") {
-      if (typeof msg.tool_call_id === "string" && msg.tool_call_id) {
+    if (msg.role === ROLE.TOOL) {
+      if (chat && msg.tool_call_id != null && typeof msg.tool_call_id !== "string") {
+        invalidToolHistory(`messages.${i}.tool_call_id`, "A tool result identifier must be a string.");
+      }
+      if (hasId(msg.tool_call_id)) {
         const id = normalizeId(msg.tool_call_id, i, 0);
         if (msg.tool_call_id !== id) msg.tool_call_id = id;
-      } else {
-        (missing ??= []).push(i);
-      }
+      } else if (chat || sourceFormat == null) (missing ??= new Set()).add(opener);
+      continue;
     }
 
-    // Also validate tool_use blocks in content (Claude format)
-    if (Array.isArray(msg.content)) {
-      for (let k = 0; k < msg.content.length; k++) {
-        const block = msg.content[k];
-        if (block === null || typeof block !== "object") continue;
-        if (sanitizeIds && block.type === CLAUDE_BLOCK.TOOL_USE && block.id) {
+    if (chat && (targetFormat === FORMATS.OPENAI_RESPONSES || targetFormat === FORMATS.CODEX) && msg.role === ROLE.ASSISTANT) {
+      const ids = getToolCallIds(msg);
+      if (ids.length > 1 && new Set(ids).size !== ids.length) {
+        invalidToolHistory(`messages.${i}`, "Parallel tool calls must have distinct identifiers.");
+      }
+    }
+    if (!msg.content || typeof msg.content !== "object") continue;
+    const parts = conversationParts(msg);
+    let kept;
+    for (let k = 0; k < parts.length; k++) {
+      const block = parts[k];
+      if (chat && !record(block) && typeof block !== "string") {
+        invalidToolHistory(google ? "messages.content" : `messages.${i}.content.${k}`, "Supply a content block or text.");
+      }
+      if (chat && chatWire && ((msg.role === ROLE.ASSISTANT && block?.type === CLAUDE_BLOCK.TOOL_RESULT) ||
+          (msg.role === ROLE.USER && block?.type === CLAUDE_BLOCK.TOOL_USE))) {
+        invalidToolHistory(`messages.${i}.content.${k}`, "Tool calls and results must come from their respective conversation roles.");
+      }
+      if (msg.role === ROLE.ASSISTANT && block?.type === CLAUDE_BLOCK.TOOL_USE) {
+        if (chat && chatWire) {
+          const path = `messages.${i}.content.${k}`;
+          checkCallStatus(block, path);
+          if (!hasId(block.id) || !hasId(block.name)) invalidToolHistory(path, "A tool call requires an identifier and name.");
+          const input = claudeToolInput(block.input, `${path}.input`);
+          (msg.tool_calls ??= []).push({ type: OPENAI_BLOCK.FUNCTION, id: block.id,
+            function: { name: block.name, arguments: JSON.stringify(input) } });
+          kept ??= parts.slice(0, k);
+          continue;
+        }
+        if (sanitizeIds && block.id) {
           const id = normalizeId(block.id, i, k, block.name);
           if (block.id !== id) block.id = id;
         }
-        if (sanitizeIds && block.type === CLAUDE_BLOCK.TOOL_RESULT && block.tool_use_id) {
+      }
+      if (msg.role === ROLE.USER && block?.type === CLAUDE_BLOCK.TOOL_RESULT) {
+        if (chat && block.tool_use_id != null && typeof block.tool_use_id !== "string") {
+          invalidToolHistory(`messages.${i}.content.${k}.tool_use_id`, "A tool result identifier must be a string.");
+        }
+        if (chat && !hasId(block.tool_use_id)) (missing ??= new Set()).add(opener);
+        else if (sanitizeIds && block.tool_use_id) {
           const id = normalizeId(block.tool_use_id, i, k);
           if (block.tool_use_id !== id) block.tool_use_id = id;
         }
       }
+      if (kept) kept.push(block);
     }
+    if (kept) msg.content = kept.length ? kept : null;
   }
-
-  if (missing) {
-    pairMissingToolReplies(body.messages, missing);
-    for (const i of missing) {
-      const msg = body.messages[i];
-      if (typeof msg.tool_call_id !== "string" || !msg.tool_call_id) msg.tool_call_id = normalizeId(null, i, 0);
-    }
-  }
+  if (missing) for (const index of missing) repairChatReplies(body.messages, index);
   return body;
 }
 
@@ -323,12 +513,8 @@ export function getToolCallIds(msg) {
   }
 
   // Claude format: tool_use blocks in content
-  if (Array.isArray(msg.content)) {
-    for (const block of msg.content) {
-      if (block?.type === CLAUDE_BLOCK.TOOL_USE && block.id) {
-        ids.push(block.id);
-      }
-    }
+  if (msg.content && typeof msg.content === "object") for (const block of conversationParts(msg)) {
+    if (block?.type === CLAUDE_BLOCK.TOOL_USE && block.id) ids.push(block.id);
   }
 
   return ids;
@@ -357,31 +543,62 @@ export function hasToolResults(msg, toolCallIds) {
   return false;
 }
 
+function* replyIds(message) {
+  if (message?.role === ROLE.TOOL) yield message.tool_call_id;
+  else if (message?.role === ROLE.USER && typeof message.content === "object") {
+    for (const block of conversationParts(message)) if (block?.type === CLAUDE_BLOCK.TOOL_RESULT) yield block.tool_use_id;
+  }
+}
+
+// Codex also accepts explicitly keyed, asynchronous replies across turns.
+// Reusing an unanswered ID makes such a later reply ambiguous.
 function findMatchingChatToolReplies(messages) {
   const waiting = new Map();
   const replies = new Map();
   for (let index = 0; index < messages.length; index++) {
     const message = messages[index];
     if (message?.role === ROLE.ASSISTANT) {
-      for (const id of getToolCallIds(message)) {
-        const rawId = splitToolCallId(id).rawId;
-        // Reusing an unresolved ID makes the next reply ambiguous.
-        waiting.set(rawId, waiting.has(rawId) ? null : index);
-      }
-    } else if (message?.role === ROLE.TOOL && message.tool_call_id) {
-      const rawId = splitToolCallId(message.tool_call_id).rawId;
-      const opener = waiting.get(rawId);
+      for (const id of getToolCallIds(message)) waiting.set(id, waiting.has(id) ? null : index);
+    } else for (const id of replyIds(message)) {
+      const opener = waiting.get(id);
       if (Number.isInteger(opener)) {
         if (!replies.has(opener)) replies.set(opener, new Set());
-        replies.get(opener).add(rawId);
+        replies.get(opener).add(id);
       }
-      waiting.delete(rawId);
+      waiting.delete(id);
     }
   }
   return replies;
 }
 
-// Reconcile every call against the contiguous result run, preserving supplied replies.
+// Match exact identities first, including signed calls that share a raw ID.
+// Only a real signature can establish the alternate spelling of an ID.
+function pendingCalls(ids, answered, laterReplies) {
+  const remaining = [];
+  for (const id of ids) {
+    const count = answered.get(id);
+    if (count) answered.set(id, count - 1);
+    else if (!laterReplies?.has(id)) remaining.push(id);
+  }
+  if (!remaining.length || !answered.size) return remaining;
+  const signedReplies = new Map();
+  for (const [id, count] of answered) {
+    if (!count) continue;
+    const { rawId, thoughtSignature } = splitToolCallId(id);
+    if (thoughtSignature) signedReplies.set(rawId, (signedReplies.get(rawId) ?? 0) + count);
+  }
+  return remaining.filter(id => {
+    const { rawId, thoughtSignature } = splitToolCallId(id);
+    const candidates = thoughtSignature ? answered : signedReplies;
+    const count = candidates.get(thoughtSignature ? rawId : id);
+    if (!count) return true;
+    candidates.set(thoughtSignature ? rawId : id, count - 1);
+    return false;
+  });
+}
+
+// Reconcile each assistant turn before closing a genuinely interrupted batch.
+// A late receipt must never be preempted by an earlier empty success.
 export function fixMissingToolResponses(body, { preserveInterleavedReplies = false } = {}) {
   if (!Array.isArray(body?.messages)) return body;
   const messages = body.messages;
@@ -391,38 +608,24 @@ export function fixMissingToolResponses(body, { preserveInterleavedReplies = fal
   for (let i = 0; i < messages.length; i++) {
     const ids = getToolCallIds(messages[i]);
     if (!ids.length || i + 1 === messages.length) continue;
-    // Match each raw ID once. A parallel result run can arrive in any order;
-    // repeatedly scanning/splicing all remaining calls made large tool batches
-    // quadratic and decoded signed IDs again for every unsuccessful comparison.
-    const waiting = new Map();
-    const matched = new Set();
-    for (let index = 0; index < ids.length; index++) {
-      const rawId = splitToolCallId(ids[index]).rawId;
-      let queue = waiting.get(rawId);
-      if (!queue) waiting.set(rawId, queue = { indices: [], next: 0 });
-      queue.indices.push(index);
-    }
+    const answered = new Map();
     let end = i + 1;
-    for (; end < messages.length; end++) {
-      const message = messages[end];
-      const results = message?.role === ROLE.TOOL ? [message.tool_call_id]
-        : message?.role === ROLE.USER && Array.isArray(message.content)
-          ? message.content.filter(block => block?.type === CLAUDE_BLOCK.TOOL_RESULT).map(block => block.tool_use_id) : [];
-      if (!results.length) break;
-      for (const id of results) {
-        const rawId = splitToolCallId(id).rawId;
-        const queue = waiting.get(rawId);
-        if (queue && queue.next < queue.indices.length) matched.add(queue.indices[queue.next++]);
+    for (let j = end; j < messages.length && messages[j]?.role !== ROLE.ASSISTANT; j++) {
+      let hasResult = false;
+      for (const id of replyIds(messages[j])) {
+        hasResult = true;
+        answered.set(id, (answered.get(id) ?? 0) + 1);
       }
+      if (hasResult && j === end) end++;
     }
-    const laterReplies = suppliedReplies?.get(i);
-    const pending = ids.filter((id, index) => !matched.has(index) && !laterReplies?.has(splitToolCallId(id).rawId));
+    const pending = pendingCalls(ids, answered, suppliedReplies?.get(i));
     if (pending.length) {
       repaired ??= [];
       for (let index = copiedUntil; index < end; index++) repaired.push(messages[index]);
       copiedUntil = end;
-      if (Array.isArray(messages[i]?.content) && !messages[i].tool_calls) {
-        const content = pending.map(id => ({ type: CLAUDE_BLOCK.TOOL_RESULT, tool_use_id: id, content: "" }));
+      const missing = "No result was supplied for this tool call.";
+      if (typeof messages[i]?.content === "object" && !messages[i].tool_calls?.length) {
+        const content = pending.map(id => ({ type: CLAUDE_BLOCK.TOOL_RESULT, tool_use_id: id, is_error: true, content: missing }));
         const last = repaired.at(-1);
         if (end > i + 1 && last?.role === ROLE.USER && Array.isArray(last.content)) {
           const results = last.content.filter(block => block?.type === CLAUDE_BLOCK.TOOL_RESULT);
@@ -430,7 +633,7 @@ export function fixMissingToolResponses(body, { preserveInterleavedReplies = fal
           repaired[repaired.length - 1] = { ...last, content: [...results, ...content, ...other] };
         } else repaired.push({ role: ROLE.USER, content });
       } else {
-        for (const id of pending) repaired.push({ role: ROLE.TOOL, tool_call_id: id, content: "" });
+        for (const id of pending) repaired.push({ role: ROLE.TOOL, tool_call_id: id, is_error: true, content: missing });
       }
     }
     i = end - 1;
@@ -449,12 +652,14 @@ export function fixMissingToolResponses(body, { preserveInterleavedReplies = fal
  */
 export function defaultClaudeToolType(tools) {
   if (!Array.isArray(tools)) return tools;
-  return tools.map((tool) => {
-    if (tool && typeof tool === "object" && !tool.type) {
-      return { type: "custom", ...tool };
-    }
-    return tool;
-  });
+  let normalized;
+  for (let i = 0; i < tools.length; i++) {
+    const tool = tools[i];
+    if (!record(tool) || tool.type) continue;
+    normalized ??= tools.slice();
+    normalized[i] = { ...tool, type: RESPONSES_TOOL.CUSTOM };
+  }
+  return normalized ?? tools;
 }
 
 // Whether Claude-format tools need explicit `type` defaulting before dispatch.

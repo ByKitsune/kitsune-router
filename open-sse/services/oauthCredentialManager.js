@@ -2,12 +2,14 @@ import {
   getRefreshLeadMs,
   isUnrecoverableRefreshError,
   refreshTokenByProvider,
+  TOKEN_EXPIRY_BUFFER_MS,
 } from "./tokenRefresh.js";
 import { PROVIDER_OAUTH } from "../providers/index.js";
 import { createRefreshOperation, getGrantTime, getRefreshProxyKey, MAX_DEDUP_CACHE_SIZE, waitForRefresh } from "./tokenRefresh/dedup.js";
-import { parseExpiresIn, parseTimeMs, permitsRefresh, refreshedExpiry, refreshPolicy, validToken } from "./tokenRefresh/grant.js";
+import { permitsRefresh, refreshedExpiry, refreshPolicy, validToken } from "./tokenRefresh/grant.js";
+import { parseExpiresIn, parseTimeMs } from "./tokenRefresh/time.js";
 import { requiresOfficialAgent } from "./antigravityAccess.js";
-import { savedClaudeAccessRestriction } from "./claudeAccountPolicy.js";
+import { setBounded } from "../utils/boundedCache.js";
 import { kiroGrantBinding } from "./tokenRefresh/kiroBinding.js";
 import { createHash } from "node:crypto";
 
@@ -17,6 +19,8 @@ export { parseTimeMs };
 export const CODEX_MAX_REFRESH_AGE_MS = PROVIDER_OAUTH["codex"]?.maxRefreshAgeMs;
 
 const refreshLocks = new Map();
+const grantOwners = new WeakMap();
+const cappedRenewals = new Map();
 const anonymousCredentialIds = new WeakMap();
 let nextAnonymousCredentialId = 0;
 
@@ -31,8 +35,8 @@ export function getCredentialExpiryMs(credentials) {
 }
 
 export function getCredentialLastRefreshMs(credentials) {
-  return parseTimeMs(credentials?.lastRefreshAt) ?? parseTimeMs(credentials?.lastRefresh)
-    ?? parseTimeMs(credentials?.providerSpecificData?.lastRefreshAt);
+  return parseTimeMs(credentials?.lastRefreshAt) ?? parseTimeMs(credentials?.lastRefresh) ?? parseTimeMs(credentials?.last_refresh)
+    ?? parseTimeMs(credentials?.providerSpecificData?.lastRefreshAt) ?? parseTimeMs(credentials?.providerSpecificData?.last_refresh);
 }
 
 export function isCodexRefreshStale(credentials, nowMs = Date.now(), maxAgeMs = CODEX_MAX_REFRESH_AGE_MS) {
@@ -41,7 +45,8 @@ export function isCodexRefreshStale(credentials, nowMs = Date.now(), maxAgeMs = 
 }
 
 export function shouldRefreshCredentials(provider, credentials, nowMs = Date.now(), minimumLeadMs = 0) {
-  if (!permitsRefresh(credentials) || requiresOfficialAgent(provider) || savedClaudeAccessRestriction(credentials)) return false;
+  if (!permitsRefresh(credentials, nowMs) || requiresOfficialAgent(provider)) return false;
+  if ((provider === "codex" || provider === "claude") && !validToken(credentials.refreshToken)) return false;
 
   const expiresAtMs = getCredentialExpiryMs(credentials);
   if (expiresAtMs !== null) {
@@ -49,18 +54,34 @@ export function shouldRefreshCredentials(provider, credentials, nowMs = Date.now
     // A provider can issue a grant shorter than its ordinary early-renewal
     // window. Do not rotate that fresh token again on every request or tick.
     const issued = getCredentialLastRefreshMs(credentials);
-    if (issued !== null && issued <= nowMs && expiresAtMs > issued && expiresAtMs - issued <= lead) {
-      lead = (expiresAtMs - issued) / 2;
+    if (issued !== null && issued <= nowMs && expiresAtMs > issued) {
+      lead = Math.min(lead, (expiresAtMs - issued) / 2);
     }
-    if (expiresAtMs - nowMs < lead) return true;
+    if (expiresAtMs <= nowMs || expiresAtMs - nowMs < lead) return !renewalDeferred(provider, credentials, nowMs);
   }
 
   // Proactive stale refresh for providers declaring oauth.maxRefreshAgeMs (e.g. codex)
   const maxAgeMs = PROVIDER_OAUTH[provider]?.maxRefreshAgeMs;
-  if (maxAgeMs && validToken(credentials.refreshToken) && isCodexRefreshStale(credentials, nowMs, maxAgeMs)) {
-    return true;
-  }
+  return !!maxAgeMs && validToken(credentials.refreshToken) && isCodexRefreshStale(credentials, nowMs, maxAgeMs)
+    && !renewalDeferred(provider, credentials, nowMs);
+}
 
+// A provider can rotate both strings without moving an absolute session cap.
+// Suppress only proactive work on this exact grant. Never fabricate a longer
+// expiry, suppress a forced challenge, or carry the pause to a different login.
+function renewalKey(provider, credentials) {
+  return createHash("sha256").update(JSON.stringify([
+    provider, credentials.connectionId || credentials.id, credentials.accessToken, credentials.refreshToken,
+    credentials.credentialEpoch ?? credentials._connection?.credentialEpoch,
+  ])).digest("hex");
+}
+
+function renewalDeferred(provider, credentials, nowMs) {
+  if (!cappedRenewals.size) return false;
+  const key = renewalKey(provider, credentials);
+  const until = cappedRenewals.get(key);
+  if (until > nowMs) return true;
+  if (until != null) cappedRenewals.delete(key);
   return false;
 }
 
@@ -76,23 +97,29 @@ export function mergeRefreshedCredentials(provider, currentCredentials, refreshe
   if (!refreshedCredentials) return null;
   if (isUnrecoverableRefreshError(refreshedCredentials)) return refreshedCredentials;
 
+  if (refreshedCredentials.error || refreshedCredentials.providerAccessFailure || refreshedCredentials.claudeAccessFailure
+    || (refreshedCredentials.refreshToken != null && !validToken(refreshedCredentials.refreshToken))) return null;
+
   const next = {};
-  const nowIso = new Date(nowMs).toISOString();
-
-  if (refreshedCredentials.accessToken) next.accessToken = refreshedCredentials.accessToken;
-  if (refreshedCredentials.apiKey) next.apiKey = refreshedCredentials.apiKey;
-  if (refreshedCredentials.token) next.token = refreshedCredentials.token;
-
-  const refreshToken = refreshedCredentials.refreshToken ?? currentCredentials?.refreshToken;
-  if (refreshToken) next.refreshToken = refreshToken;
-
-  const idToken = refreshedCredentials.idToken ?? currentCredentials?.idToken;
-  if (idToken) next.idToken = idToken;
-
-  if (next.accessToken || refreshedCredentials.expiresIn != null || refreshedCredentials.expiresAt != null) {
-    Object.assign(next, refreshedExpiry(refreshedCredentials, nowMs));
+  const sameAccess = refreshedCredentials.accessToken === currentCredentials?.accessToken;
+  const rotated = refreshedCredentials.refreshToken && refreshedCredentials.refreshToken !== currentCredentials?.refreshToken;
+  if (validToken(refreshedCredentials.accessToken) && (!sameAccess || rotated)) {
+    next.accessToken = refreshedCredentials.accessToken;
+    const refreshToken = refreshedCredentials.refreshToken ?? currentCredentials?.refreshToken;
+    if (validToken(refreshToken)) next.refreshToken = refreshToken;
+    const idToken = refreshedCredentials.idToken ?? currentCredentials?.idToken;
+    if (validToken(idToken)) next.idToken = idToken;
+    const issued = parseTimeMs(refreshedCredentials.lastRefreshAt) ?? nowMs;
+    next.lastRefreshAt = new Date(issued).toISOString();
+    Object.assign(next, refreshedExpiry(refreshedCredentials, issued, sameAccess ? getCredentialExpiryMs(currentCredentials) : null));
     if (currentCredentials?.tokenExpiresAt != null) next.tokenExpiresAt = null;
   }
+  if (validToken(refreshedCredentials.apiKey)) next.apiKey = refreshedCredentials.apiKey;
+  if (validToken(refreshedCredentials.token)) next.token = refreshedCredentials.token;
+  if (validToken(refreshedCredentials.copilotToken)) next.copilotToken = refreshedCredentials.copilotToken;
+  // A service-token exchange can echo the unchanged GitHub grant. It must
+  // not mark OAuth refreshed, clear its deadline, or revive a denied token.
+  if (!next.accessToken && !next.apiKey && !next.token && !next.copilotToken) return null;
 
   if (refreshedCredentials.projectId) next.projectId = refreshedCredentials.projectId;
 
@@ -103,22 +130,15 @@ export function mergeRefreshedCredentials(provider, currentCredentials, refreshe
     );
   }
 
-  if (refreshedCredentials.copilotToken) next.copilotToken = refreshedCredentials.copilotToken;
-  if (refreshedCredentials.copilotTokenExpiresAt) {
+  if (next.copilotToken && refreshedCredentials.copilotTokenExpiresAt) {
     next.copilotTokenExpiresAt = refreshedCredentials.copilotTokenExpiresAt;
   }
-
-  // trackRefreshAt providers (e.g. codex) always stamp lastRefreshAt for staleness tracking
-  if (
-    PROVIDER_OAUTH[provider]?.trackRefreshAt ||
-    next.accessToken ||
-    next.apiKey ||
-    next.token ||
-    next.refreshToken ||
-    next.copilotToken
-  ) {
-    const refreshedAt = parseTimeMs(refreshedCredentials.lastRefreshAt);
-    next.lastRefreshAt = refreshedAt === null ? nowIso : new Date(refreshedAt).toISOString();
+  if (provider === "claude" && next.providerSpecificData?.refreshTokenExpiresAt) {
+    const previous = parseTimeMs(currentCredentials?.providerSpecificData?.refreshTokenExpiresAt);
+    const deadline = parseTimeMs(next.providerSpecificData.refreshTokenExpiresAt);
+    if (previous !== null && (deadline === null || previous < deadline)) {
+      next.providerSpecificData.refreshTokenExpiresAt = currentCredentials.providerSpecificData.refreshTokenExpiresAt;
+    }
   }
 
   return next;
@@ -175,11 +195,39 @@ export async function withCredentialRefreshLock(provider, credentials, refreshFn
 
 export async function refreshProviderCredentials(provider, credentials, log, proxyOptions = null, signal = null) {
   signal?.throwIfAborted();
-  if (!permitsRefresh(credentials) || requiresOfficialAgent(provider) || savedClaudeAccessRestriction(credentials)) return null;
+  if (!permitsRefresh(credentials) || requiresOfficialAgent(provider)) return null;
 
   // Share the provider grant, not the first subscriber's ID token or settings.
   const policy = refreshPolicy(credentials, proxyOptions);
   const grant = await withCredentialRefreshLock(provider, credentials,
     refreshSignal => refreshTokenByProvider(provider, credentials, log, policy, refreshSignal), policy, signal);
-  return mergeRefreshedCredentials(provider, credentials, grant);
+  if (!grant) return null;
+
+  // The proof cache may outlive an import or a disable/re-enable cycle. An
+  // already-acquired grant cannot be published into a new registration.
+  const fence = credentials._writeFence ?? credentials._healthWriteFence;
+  if (fence) {
+    const registration = JSON.stringify([credentials.connectionId || credentials.id, fence.importRevision, fence.connection.credentialEpoch]);
+    const owner = grantOwners.get(grant);
+    if (owner && owner !== registration) {
+      throw Object.assign(new Error("Credential registration changed during renewal"), { code: "STALE_CONNECTION_WRITE" });
+    }
+    grantOwners.set(grant, registration);
+  }
+
+  const issued = getGrantTime(grant);
+  const result = mergeRefreshedCredentials(provider, credentials, grant, issued);
+  if (!grant.accessToken) return result;
+  const previous = getCredentialExpiryMs(credentials);
+  const deadline = result ? getCredentialExpiryMs(result) : previous;
+  const expiredOnArrival = deadline !== null && deadline <= issued;
+  if (!result || expiredOnArrival || (deadline !== null && deadline === previous)) {
+    // An already-expired response must not start a tight loop, but is never
+    // valid for dispatch. Live tokens are always eligible at their actual end.
+    const maxDelay = result && !expiredOnArrival ? PROVIDER_OAUTH[provider]?.maxRefreshAgeMs : null;
+    const until = Math.min(expiredOnArrival ? Infinity : deadline ?? Infinity, issued + (maxDelay ?? TOKEN_EXPIRY_BUFFER_MS));
+    const current = result ? { ...credentials, ...result } : credentials;
+    setBounded(cappedRenewals, renewalKey(provider, current), until, MAX_DEDUP_CACHE_SIZE);
+  }
+  return result;
 }

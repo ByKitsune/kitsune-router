@@ -102,6 +102,9 @@ export function createAudioUsage(provider, kind) {
     provider,
     get incurred() { return incurred; },
     observe(body) {
+      // Keep the same native envelopes as the replay veto, including
+      // provider errors which put the measured report under data.usage.
+      if (body?.data?.usage) observe({ usage: body.data.usage });
       observe(body?.response?.error);
       observe(body?.error);
       observe(body?.response);

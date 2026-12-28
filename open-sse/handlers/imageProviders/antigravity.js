@@ -2,6 +2,8 @@
 // envelope (project, model, requestType, sessionId) and auth headers.
 import { invalidImageReference, nowSec, parseMediaError, readImageProviderJson, resolveImageReferences, sizeToAspectRatio } from "./_base.js";
 import { imageReferences, rasterReference } from "./references.js";
+import { googleImageData } from "./results.js";
+import { getProviderModels } from "../../config/providerModels.js";
 import { waitForImage } from "./lifecycle.js";
 import { getExecutor } from "../../executors/index.js";
 import { createAccountTransport, discardAccountResponse, isAccountRoutingFailure } from "../../utils/accountTransport.js";
@@ -31,31 +33,29 @@ function buildImagePrompt(prompt, referenceCount) {
 export default {
   // Delegate to executor instead of building URL/headers/body manually
   useExecutor: true,
+  singleImage: true,
+  responseFormat: "b64_json",
 
   async executeViaExecutor(model, body, credentials, log, { clientSignal, executorSignal, observeUsage, transport, googleAccess, imageDeadline, recheck } = {}) {
     clientSignal?.throwIfAborted();
     const slots = imageReferences(body).map(value => rasterReference(value));
     transport ||= createAccountTransport(credentials, { signal: clientSignal });
 
-    // The executor only emits image_gen for image models. Never substitute
-    // a different model (and potentially a different cost) for an unknown ID.
-    if (!/image/i.test(model)) throw invalidImageReference("Unsupported image model");
-    let targetModel = model;
-
-    // Aspect ratio resolution: from body.aspect_ratio or body.size
-    let ratio = null;
-    if (body.aspect_ratio && typeof body.aspect_ratio === "string") {
-      ratio = body.aspect_ratio.trim();
-    } else if (body.size && typeof body.size === "string") {
-      ratio = sizeToAspectRatio(body.size);
+    // The executor emits image_gen only for its own supported image models.
+    // A name containing "image" is not sufficient to establish that contract.
+    const suffix = /-(\d+x\d+)$/.exec(model);
+    const wireModel = suffix ? model.slice(0, suffix.index) : model;
+    if (!getProviderModels("antigravity").some(row => row.kind === "image" && row.id === wireModel)) {
+      throw Object.assign(invalidImageReference("Unsupported image model"), { code: "model_not_supported" });
     }
-
-    if (ratio) {
-      const suffix = ratio.replace(":", "x");
-      if (!targetModel.includes(suffix)) {
-        targetModel = `${targetModel}-${suffix}`;
-      }
+    let ratio = suffix && sizeToAspectRatio(suffix[1]);
+    for (const size of [body.aspect_ratio, body.size]) {
+      if (size == null || size === "auto") continue;
+      const requested = sizeToAspectRatio(size);
+      if (ratio && ratio !== requested) throw invalidImageReference("Conflicting image aspect ratios");
+      ratio = requested;
     }
+    const targetModel = ratio ? `${wireModel}-${ratio.replace(":", "x")}` : wireModel;
 
     // Verify the actual wire model before fetching any references or sending the
     // prompt. The account, egress and tier policy come from the selected route.
@@ -68,7 +68,7 @@ export default {
     let access;
     try {
       access = await waitForImage(verifyGoogleAccess({
-        provider: "antigravity", model: targetModel.replace(/-\d+x\d+$/, ""),
+        provider: "antigravity", model: wireModel, googleAccount: credentials?._writeFence?.connection ?? credentials,
         connectionId, accessToken, projectId, proxyOptions, signal: clientSignal, policy: googleAccess?.policy,
       }), clientSignal);
     } catch (error) {
@@ -77,7 +77,8 @@ export default {
       throw accessFailure();
     }
     clientSignal?.throwIfAborted();
-    if (access?.eligible !== true || !access.projectId || (projectId && access.projectId !== projectId)) {
+    if (access?.eligible !== true || !access.projectId || (projectId && access.projectId !== projectId) ||
+        (access.wireModel != null && access.wireModel !== wireModel)) {
       throw accessFailure(access?.httpStatus, access?.resetsAtMs, access?.accountPolicyDenied && access.reason);
     }
     const restrict = policyReason => {
@@ -119,18 +120,13 @@ export default {
     if (!result.response.ok) {
       const diagnostics = await parseMediaError(result.response, observeUsage, clientSignal, "antigravity");
       if (diagnostics[ACCESS_DECISION]) throw restrict(diagnostics[ACCESS_DECISION]);
-      if ([HTTP_STATUS.UNAUTHORIZED, HTTP_STATUS.FORBIDDEN].includes(result.response.status)) {
+      if (!diagnostics.requestScoped && [HTTP_STATUS.UNAUTHORIZED, HTTP_STATUS.FORBIDDEN].includes(result.response.status)) {
         throw accessFailure(result.response.status);
       }
-      const error = new Error(diagnostics.message || `HTTP ${result.response.status}`);
-      error.status = result.response.status;
-      // Explicit upstream marker: imageGenerationCore uses this to preserve the
-      // real status (e.g. 404 for an unavailable model) instead of reporting a
-      // generic 502 that would cool down healthy pooled accounts.
-      error.upstreamStatus = result.response.status;
-      error.allowAccountFallback = !diagnostics.noReplay && diagnostics.rejected && result.response.status === HTTP_STATUS.RATE_LIMITED;
-      error.resetsAtMs = diagnostics.resetsAtMs;
-      throw error;
+      throw Object.assign(new Error(diagnostics.message || `HTTP ${result.response.status}`), diagnostics, {
+        upstreamStatus: diagnostics.statusCode,
+        allowAccountFallback: !diagnostics.noReplay && diagnostics.rejected && result.response.status === HTTP_STATUS.RATE_LIMITED,
+      });
     }
 
     const responseBody = await readImageProviderJson(result.response, clientSignal);
@@ -144,13 +140,10 @@ export default {
   normalize: (responseBody, prompt) => {
     const candidates = responseBody.candidates || responseBody.response?.candidates || [];
     const parts = candidates[0]?.content?.parts || [];
-    const images = parts
-      .map((p) => p.inlineData || p.inline_data)
-      .filter((inlineData) => inlineData?.data)
-      .map((inlineData) => ({ b64_json: inlineData.data }));
+    const images = googleImageData(parts);
 
     if (images.length === 0) {
-      const text = redactClientDiagnostic(parts.find(p => typeof p.text === "string" && p.text.trim())?.text);
+      const text = redactClientDiagnostic(parts.find(p => p?.thought !== true && typeof p?.text === "string" && p.text.trim())?.text);
       throw Object.assign(new Error(
         text
           ? `Antigravity returned text instead of an image: ${text}`

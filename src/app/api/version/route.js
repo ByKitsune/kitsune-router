@@ -1,62 +1,48 @@
-import https from "https";
+import { dirname } from "node:path";
 import { APP_CONFIG, NPM_PACKAGE_NAME } from "@/shared/constants/config.js";
+import { fetchPublic } from "@/shared/utils/ssrfGuard.js";
+import { discardProbe, probeSignal, readProbeJson, waitForProbe } from "@/lib/network/probeResponse.js";
+import { installedVersion, packageVersion } from "../../../../cli/src/cli/utils/releaseVersion.js";
 
-// Scoped name, or the registry answers 404 and latestVersion is always null.
-// Shares the constant with the updater so the two cannot drift apart again.
-const VERSION_CACHE_TTL_MS = 3600000; // cache npm latest lookup for 1h
-
-// Survive hot reload; one cache per process
+const VERSION_CACHE_TTL_MS = 3600000;
 const versionCache = (global.__npmVersionCache ??= { value: null, fetchedAt: 0 });
 
-// Fetch latest version from npm registry
-function fetchLatestVersion() {
-  return new Promise((resolve) => {
-    const req = https.get(
-      `https://registry.npmjs.org/${NPM_PACKAGE_NAME}/latest`,
-      { timeout: 4000 },
-      (res) => {
-        let data = "";
-        res.on("data", (chunk) => (data += chunk));
-        res.on("end", () => {
-          try {
-            resolve(JSON.parse(data).version || null);
-          } catch {
-            resolve(null);
-          }
-        });
-      }
-    );
-    req.on("error", () => resolve(null));
-    req.on("timeout", () => { req.destroy(); resolve(null); });
-  });
-}
-
-function compareVersions(a, b) {
-  const pa = a.split(".").map(Number);
-  const pb = b.split(".").map(Number);
-  for (let i = 0; i < 3; i++) {
-    if (pa[i] > pb[i]) return 1;
-    if (pa[i] < pb[i]) return -1;
-  }
-  return 0;
-}
-
-async function getLatestVersionCached() {
+// Only a validated registry release can be cached. The installed version is
+// read separately on every request, even while the registry result is fresh.
+async function getLatestVersionCached(caller) {
   if (versionCache.value && Date.now() - versionCache.fetchedAt < VERSION_CACHE_TTL_MS) {
     return versionCache.value;
   }
-  const latest = await fetchLatestVersion();
-  if (latest) {
-    versionCache.value = latest;
-    versionCache.fetchedAt = Date.now();
+  const signal = probeSignal(caller, 4000);
+  try {
+    const url = `https://registry.npmjs.org/${NPM_PACKAGE_NAME}/latest`;
+    const response = await waitForProbe(() => fetchPublic(url, { signal }, { maxRedirects: 0 }), signal);
+    if (response.status !== 200) {
+      discardProbe(response);
+      return null;
+    }
+    const latest = packageVersion(await readProbeJson(response, signal, 1024 * 1024), NPM_PACKAGE_NAME);
+    signal.throwIfAborted();
+    if (latest) {
+      versionCache.value = latest;
+      versionCache.fetchedAt = Date.now();
+    }
+    return latest;
+  } catch {
+    // An optional update check must not make local version reporting fail.
+    return null;
   }
-  return latest;
 }
 
-export async function GET() {
-  const latestVersion = await getLatestVersionCached();
-  const currentVersion = APP_CONFIG.version;
-  const hasUpdate = latestVersion ? compareVersions(latestVersion, currentVersion) > 0 : false;
-
-  return Response.json({ currentVersion, latestVersion, hasUpdate });
+export async function GET(request) {
+  const type = process.env.KITSUNE_ROUTER_INSTALL_TYPE;
+  // Only the packaged launcher runs with its own app/ as the working directory.
+  const installed = type === "cli" ? installedVersion(dirname(process.cwd()), NPM_PACKAGE_NAME) : APP_CONFIG.version;
+  const currentVersion = installed || APP_CONFIG.version;
+  // The npm dist-tag says nothing about image availability. Do not offer a
+  // global package install (or its shutdown action) to a container operator.
+  const check = installed && type !== "docker" && process.env.KITSUNE_ROUTER_DISABLE_UPDATE_CHECK !== "1";
+  const latestVersion = check ? await getLatestVersionCached(request?.signal) : null;
+  const hasUpdate = latestVersion !== null && globalThis.Bun.semver.order(latestVersion, currentVersion) > 0;
+  return Response.json({ currentVersion, latestVersion, hasUpdate }, { headers: { "Cache-Control": "no-store" } });
 }

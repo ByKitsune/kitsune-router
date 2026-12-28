@@ -5,19 +5,21 @@ import { invalidImageReference, resolveImageReferences } from "./_base.js";
 const unsupportedFields = [
   "reference_images", "reference_image", "referenceImages", "referenceImage", "input_image", "input_images",
   "image_urls", "imageUrl", "images[]", "image_b64", "image_base64", "image_prompt", "promptImage", "init_image",
-  "input_image_mask", "mask_url", "mask_b64", "file_id",
+  "input_image_mask", "mask_url", "mask_b64", "file_id", "reference_image_urls", "referenceImageUrls",
+  "image_url[]", "imageUrls", "image_urls[]", "image_data", "source_image", "source_images", "inputImages", "inputImage",
 ];
 
 function imageValue(input, allowFileId = false) {
   if (typeof input === "string" && input.trim()) return input;
   if (!input || typeof input !== "object" || Array.isArray(input)) throw invalidImageReference();
   if (input.file_id != null) {
-    if (!allowFileId || input.image_url != null || typeof input.file_id !== "string" || !input.file_id.trim()) {
+    if (!allowFileId || input.image_url != null || input.url != null || typeof input.file_id !== "string" || !input.file_id.trim()) {
       throw invalidImageReference("Invalid reference image: supply one supported image_url or file_id");
     }
     return { file_id: input.file_id };
   }
-  const url = input.image_url?.url ?? input.image_url;
+  if (input.url != null && (input.type !== "image_url" || input.image_url != null)) throw invalidImageReference();
+  const url = input.image_url?.url ?? input.image_url ?? input.url;
   if (typeof url !== "string" || !url.trim()) throw invalidImageReference();
   return url;
 }
@@ -43,6 +45,7 @@ function optionalMask(value) {
 // one reference never gets a truncated list, and the caller's body is borrowed.
 export function prepareImageRequest(body, provider, model) {
   if (unsupportedFields.some(field => body[field] != null)) throw invalidImageReference("Use image or images for reference images");
+  if (body.image_url?.file_id != null) throw invalidImageReference();
   const aliases = [body.image, body.image_url?.url ?? body.image_url, body["image[]"]].filter(value => value != null);
   if (aliases.length > 1) throw invalidImageReference("Use only one of image, image_url or image[]");
   const masks = [optionalMask(body.mask), body.mask_image, body.maskImage].filter(value => value != null);
@@ -55,12 +58,12 @@ export function prepareImageRequest(body, provider, model) {
   const openaiEdit = provider === "openai" && model.startsWith("gpt-image-");
   if (masks.length && !openaiEdit && provider !== "cloudflare-ai") throw invalidImageReference("Masks are not supported by this image model");
   if (body.input_fidelity != null && !openaiEdit) throw invalidImageReference("input_fidelity is not supported by this image model");
-  if (openaiEdit || provider === "codex" || provider === "gemini" || provider === "antigravity") return request;
+  if (openaiEdit || provider === "codex" || provider === "gemini" || provider === "antigravity" || provider === "xai") return request;
   if (provider === "cloudflare-ai" && Array.isArray(request.image) && typeof request.image[0] === "number") {
     if (request.images != null) throw invalidImageReference("This model accepts only one reference image");
     return request;
   }
-  if (!["cloudflare-ai", "fal-ai", "black-forest-labs", "runwayml", "nanobanana"].includes(provider)) {
+  if (!["cloudflare-ai", "black-forest-labs", "runwayml", "nanobanana"].includes(provider)) {
     throw invalidImageReference("This image model does not support reference images");
   }
   const list = imageReferences(request, provider === "nanobanana" ? MAX_IMAGE_REFERENCES : 1).map(value => imageValue(value));
@@ -113,7 +116,11 @@ export async function nativeEditBody(request, body, { clientSignal, transport } 
   if (body.mask != null) slots.push(rasterReference(body.mask, { strict: true }));
   await resolveImageReferences(slots, clientSignal, transport);
   const wire = image => image.file_id ? image : { image_url: `data:${image.mimeType};base64,${image.base64}` };
-  if (body.mask != null) request.mask = wire(slots.pop());
+  if (body.mask != null) {
+    const mask = slots.pop();
+    if (mask.mimeType !== "image/png") throw invalidImageReference("The image edit mask must be a PNG");
+    request.mask = wire(mask);
+  }
   request.images = slots.map(wire);
   return request;
 }

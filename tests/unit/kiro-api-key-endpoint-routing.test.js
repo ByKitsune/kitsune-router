@@ -12,12 +12,8 @@ function credentials(authMethod, region = "us-east-1") {
 describe("Kiro auth-aware endpoint routing", () => {
   const executor = new KiroExecutor();
 
-  it("routes API-key inference through Amazon Q before other surfaces", () => {
-    expect(executor.getOrderedBaseUrls(credentials("api_key"))).toEqual([
-      Q,
-      CODEWHISPERER,
-      RUNTIME,
-    ]);
+  it("pins API-key inference to Amazon Q", () => {
+    expect(executor.getOrderedBaseUrls(credentials("api_key"))).toEqual([Q]);
   });
 
   it("keeps Builder ID OAuth on the Kiro runtime surface", () => {
@@ -29,18 +25,12 @@ describe("Kiro auth-aware endpoint routing", () => {
   });
 
   it("keeps external IdP on CodeWhisperer before Amazon Q", () => {
-    expect(executor.getOrderedBaseUrls(credentials("external_idp"))).toEqual([
-      CODEWHISPERER,
-      Q,
-      RUNTIME,
-    ]);
+    expect(executor.getOrderedBaseUrls(credentials("external_idp"))).toEqual([CODEWHISPERER, Q]);
   });
 
-  it("regionalizes AWS endpoints for IDC without changing Kiro runtime", () => {
+  it("keeps non-US IDC requests on the regional Q surface", () => {
     expect(executor.getOrderedBaseUrls(credentials("idc", "eu-west-1"))).toEqual([
-      "https://codewhisperer.eu-west-1.amazonaws.com/generateAssistantResponse",
       "https://q.eu-west-1.amazonaws.com/generateAssistantResponse",
-      RUNTIME,
     ]);
   });
 

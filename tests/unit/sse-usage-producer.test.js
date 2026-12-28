@@ -94,7 +94,8 @@ describe("chat producers await durable acceptance only", () => {
     const wire = await result.response.text();
     expect(wire).toContain("kept");
     expect(wire).toContain("stream_disconnected");
-    expect(onStreamFailed).toHaveBeenCalledOnce();
+    // Incomplete transport evidence is not a provider health decision.
+    expect(onStreamFailed).not.toHaveBeenCalled();
     expect(onRequestSuccess).not.toHaveBeenCalled();
     expect(db.saveRequestDetail.mock.calls.map(([detail]) => detail.status)).toEqual(["streaming", "failed"]);
   });

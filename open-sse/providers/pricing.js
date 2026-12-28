@@ -6,11 +6,16 @@ import { gatewayTokenRates } from "./metadata/gatewayTokenRates.js";
 import { HOSTED_TARIFF_MODELS } from "./metadata/hostedModelTariffs.js";
 export { getModelsDevPricingReference } from "./metadata/modelsDevPricing.js";
 import * as openAIProcessingQuotes from "../config/processingSpeedPricing.js";
-import { LITERAL_ONLY_PRICING_PROVIDERS, PRICING_RATE_FIELDS } from "../config/pricingConfig.js";
+import {
+  isMediaPricingUnavailable, LITERAL_ONLY_PRICING_PROVIDERS, pricingTierAlias, PRICING_RATE_FIELDS, PRICING_SERVICE_TIERS,
+} from "../config/pricingConfig.js";
 import { getTimeOfUsePricing, parsePricingTimestamp } from "../config/timeOfUsePricing.js";
 import { GEMINI_API_PRICED_MODELS, getGeminiApiTokenPricing } from "../config/geminiApiPricing.js";
 import { OPENAI_HEALTHCARE_MODELS } from "../config/serviceTierConfig.js";
 import { VERTEX_GEMINI_4, getVertexGemini4Pricing } from "../config/vertexGemini4.js";
+import { getCodexContextBase } from "../config/codexRateCard.js";
+import { withModalityPricing } from "../config/modalityPricing.js";
+import { getCacheCreationUsage, getOpenAICacheWriteUsage, openAIInput, openAIReasoning, optionalCount } from "../translator/concerns/usage.js";
 
 // Pricing rates for AI models — all rates in $/1M tokens
 //
@@ -840,13 +845,20 @@ export function getPricingForModel(provider, model, options = {}) {
     // Explicit provider tariffs are complete, even when they contain nulls.
     for (const { table } of providerTables) {
       const price = exactPrice(table, id);
-      if (price) return price;
+      if (price) return owner === "openai" || owner === "gemini"
+        ? withModalityPricing(price, owner, id, reviewed, options.timestamp) : price;
     }
     const upstream = getDeclaredUpstreamModelId(provider, id);
     const reviewedPrice = getReviewedPricing(provider, id);
     if (reviewedPrice) return reviewedPrice;
-    // A reviewed record without a price is also a blocker: its billing scope
-    // may explicitly reject an otherwise plausible alias or catalog reference.
+    // A capability-only review on a previously unpriced public route is
+    // neutral. Keep the existing time-bounded, exact product estimate only;
+    // no sibling spelling, declared alias or reviewed billing blocker qualifies.
+    if (reviewed?.limits?.scope === "capability-only" && !reviewed.billing && !reviewed.pricing
+        && reviewed.limits.catalogModelId === id && upstream === id) {
+      const estimate = getModelsDevPricingEstimate(owner, id, options);
+      return estimate && estimate.provenance.product === reviewed.limits.catalogProvider && estimate.provenance.model === id ? estimate : null;
+    }
     if (reviewed) return null;
 
     for (const { table, literalOnly } of providerTables) {
@@ -854,6 +866,10 @@ export function getPricingForModel(provider, model, options = {}) {
       const price = exactPrice(table, id, true);
       if (price && owner === "openai") return openAIProcessingQuotes.getOpenAIPublishedTokenPricing(id.toLowerCase(), options) || price;
       if (price) return price;
+    }
+    if (owner === "codex" && id.endsWith("]")) {
+      const base = getCodexContextBase(id);
+      if (base) return resolve(base);
     }
     // Only registry-declared aliases: no guessed review/thinking/date stripping.
     if (upstream !== id) {
@@ -905,15 +921,15 @@ export function getDefaultPricing(options = {}) {
  * rates for long-context requests (>200k or >272k prompt tokens).
  *
  * @param {object} pricing - base pricing object
- * @param {number} inputTokens - total prompt / input tokens
+ * @param {number|null} inputTokens - total prompt / input tokens, or null for an invalid measurement
  * @returns {object} pricing with tier rates applied if threshold is met
  */
 export function resolveEffectivePricing(pricing, inputTokens) {
   if (!pricing || !pricing.tier) return pricing;
   const threshold = Number(pricing.tier.threshold);
   const reached = pricing.tier.inclusive === true ? inputTokens >= threshold : inputTokens > threshold;
-  if (Number.isFinite(threshold) && threshold > 0 && reached) {
-    return {
+  if (Number.isFinite(threshold) && threshold > 0 && (reached || inputTokens === null)) {
+    const rates = {
       ...pricing,
       ...pricing.tier,
       // Output-billed reasoning follows the output tier. A genuinely distinct
@@ -923,6 +939,14 @@ export function resolveEffectivePricing(pricing, inputTokens) {
         ? { reasoning: pricing.tier.output } : {}),
       tier: pricing.tier,
     };
+    // Without an input measurement only tier-independent rates are known.
+    if (inputTokens === null) {
+      for (const field of PRICING_RATE_FIELDS) {
+        const base = field === "reasoning" && pricing.reasoning === undefined ? pricing.output : pricing[field];
+        if (rates[field] !== undefined && rates[field] !== base) rates[field] = null;
+      }
+    }
+    return rates;
   }
   return pricing;
 }
@@ -948,11 +972,11 @@ function resolveDeliveredTierPricing(tokens, pricing) {
   if (actual != null) {
     // Auto describes selection policy, not delivered service. Do not infer a
     // Standard invoice from an echoed request or a future upstream tier value.
-    if (!["fast", "priority", "ultrafast", "flex", "scale", "batch"].includes(actual)) return null;
+    if (!PRICING_SERVICE_TIERS.includes(actual)) return null;
     const tiers = pricing?.service_tiers;
     if (!tiers || typeof tiers !== "object") return null;
     if (Object.hasOwn(tiers, actual)) return tiers[actual];
-    const alias = actual === "priority" ? "fast" : actual === "fast" ? "priority" : null;
+    const alias = pricingTierAlias(actual);
     return alias && Object.hasOwn(tiers, alias) ? tiers[alias] : null;
   }
   const requested = tokens?.requestedServiceTier;
@@ -971,10 +995,49 @@ function resolveDeliveredTierPricing(tokens, pricing) {
 
 function tokenCost(tokens, rate) {
   if (tokens === 0) return 0;
-  if (!Number.isFinite(rate) || rate < 0) return null;
+  if (!Number.isSafeInteger(tokens) || tokens < 0 || !Number.isFinite(rate) || rate < 0) return null;
   const product = tokens * rate;
   const value = Number.isFinite(product) ? product / 1000000 : (tokens / 1000000) * rate;
   return Number.isFinite(value) ? value : null;
+}
+
+const modalityFields = ["text_tokens", "image_tokens", "audio_tokens", "video_tokens", "file_tokens"];
+
+// Only a complete measured split can select a modality tariff. Subtract the
+// corresponding cached subsets before valuing the remainder. A missing meter
+// or an unexplained remainder is not evidence of a text token.
+function modalityCost(total, details, rates, exclude) {
+  let accounted = 0, cost = 0;
+  for (const key of modalityFields) {
+    const count = details?.[key] === undefined ? 0 : details[key];
+    const deducted = exclude?.[key] === undefined ? 0 : exclude[key];
+    if (!Number.isSafeInteger(count) || !Number.isSafeInteger(deducted) || deducted < 0 || deducted > count) return null;
+    const amount = tokenCost(count - deducted, rates[key]);
+    if (amount === null) return null;
+    accounted += count - deducted;
+    cost += amount;
+  }
+  return accounted === total && Number.isFinite(cost) ? cost : null;
+}
+
+function sumCosts(a, b) {
+  return a !== null && b !== null && Number.isFinite(a + b) ? a + b : null;
+}
+
+function hasWriteDetails(details) {
+  return details?.cache_write_tokens !== undefined || details?.cache_write_tokens_details !== undefined;
+}
+
+function nativeWriteCost(writes, price) {
+  if (!writes) return 0;
+  if (writes.invalid) return null;
+  const short = price?.cache_write_30m, long = price?.cache_write_12h;
+  if (writes.thirtyMinute === undefined && writes.twelveHour === undefined) {
+    // A never-billed route or Codex purchased credits can have equal rates.
+    // No need to guess the TTL; unequal or missing prices remain unknown.
+    return tokenCost(writes.total, short === long ? short : null);
+  }
+  return sumCosts(tokenCost(writes.thirtyMinute ?? 0, short), tokenCost(writes.twelveHour ?? 0, long));
 }
 
 /**
@@ -983,65 +1046,86 @@ function tokenCost(tokens, rate) {
  * @returns {{ inputCost: number|null, cachedCost: number|null, cacheCreationCost: number|null, outputCost: number|null, reasoningCost: number|null, totalCost: number|null }}
  */
 export function calculateCostBreakdown(tokens, pricing) {
-  // The token quote has no modality split. Model identity alone cannot
-  // authorize pricing a file transcription or synthesis as a chat request.
-  if (tokens?.audio_pricing_unavailable === true) {
+  // A model name alone cannot authorize pricing a media job as chat.
+  if (!tokens || isMediaPricingUnavailable(tokens) || tokens.token_counts_missing === true) {
     return { inputCost: null, cachedCost: null, cacheCreationCost: null, outputCost: null, reasoningCost: null, totalCost: null };
   }
-  const inputTokens = tokens?.prompt_tokens ?? tokens?.input_tokens ?? 0;
+  // Some direct producers retain Chat/Responses details rather than a flat
+  // receipt. Read both shapes without folding the already inclusive input.
+  const responses = tokens.prompt_tokens === undefined;
+  const inputDetails = responses ? tokens.input_tokens_details ?? tokens.prompt_tokens_details : tokens.prompt_tokens_details ?? tokens.input_tokens_details;
+  const outputDetails = responses ? tokens.output_tokens_details ?? tokens.completion_tokens_details : tokens.completion_tokens_details ?? tokens.output_tokens_details;
+  const input = tokens.prompt_tokens !== undefined ? tokens.prompt_tokens : openAIInput(tokens, responses);
+  const output = tokens.completion_tokens !== undefined ? tokens.completion_tokens : tokens.output_tokens;
+  const inputTokens = input === undefined ? 0 : optionalCount(input);
+  const outputTokens = output === undefined ? 0 : optionalCount(output);
+  const read = tokens.cached_tokens !== undefined ? tokens.cached_tokens
+    : tokens.cache_read_input_tokens !== undefined ? tokens.cache_read_input_tokens
+    : tokens.prompt_cache_hit_tokens !== undefined ? tokens.prompt_cache_hit_tokens
+    : tokens.prompt_tokens_details?.cached_tokens !== undefined ? tokens.prompt_tokens_details.cached_tokens : tokens.input_tokens_details?.cached_tokens;
+  const cachedTokens = read === undefined ? 0 : optionalCount(read);
+  const reasoning = tokens.reasoning_tokens !== undefined ? tokens.reasoning_tokens
+    : outputDetails ? openAIReasoning(tokens, responses) : tokens.thinking_tokens;
+  const reasoningTokens = reasoning === undefined ? 0 : optionalCount(reasoning);
+
   // A premium quote is complete and independent of Standard. Missing premium
   // cache/output rates remain unknown; actual delivery always beats the request.
   pricing = resolveDeliveredTierPricing(tokens, pricing);
   const effectivePricing = resolveEffectivePricing(pricing, inputTokens);
-  const cachedTokens = tokens?.cached_tokens ?? tokens?.cache_read_input_tokens ?? tokens?.prompt_cache_hit_tokens ?? 0;
-  const cacheCreation1hTokens = tokens?.cache_creation_1h_tokens ?? 0;
-  const cacheCreationTokens = tokens?.cache_creation_input_tokens ?? tokens?.cache_creation_tokens
-    ?? ((tokens?.cache_creation_5m_tokens || 0) + cacheCreation1hTokens);
-  const validLegacyWrites = [cacheCreationTokens, tokens?.cache_creation_5m_tokens ?? 0, cacheCreation1hTokens]
-    .every(value => Number.isSafeInteger(value) && value >= 0)
-    && (tokens?.cache_creation_5m_tokens ?? 0) + cacheCreation1hTokens <= cacheCreationTokens;
-  const nativeWrite30m = tokens?.cache_write_30m_tokens ?? 0;
-  const nativeWrite12h = tokens?.cache_write_12h_tokens ?? 0;
-  const nativeWrites = tokens?.cache_write_tokens ?? nativeWrite30m + nativeWrite12h;
-  const hasNativeWriteUsage = tokens && ["cache_write_tokens", "cache_write_30m_tokens", "cache_write_12h_tokens", "cache_write_invalid"]
-    .some(field => Object.hasOwn(tokens, field));
-  const validNativeWrites = !hasNativeWriteUsage || tokens?.cache_write_invalid !== true
-    && [nativeWrites, nativeWrite30m, nativeWrite12h].every(value => Number.isSafeInteger(value) && value >= 0)
-    && nativeWrite30m + nativeWrite12h === nativeWrites
-    && nativeWrites + cacheCreationTokens + cachedTokens <= inputTokens;
-  const validInput = [inputTokens, cachedTokens, cacheCreationTokens, nativeWrites]
-    .every(value => Number.isSafeInteger(value) && value >= 0)
-    && cachedTokens + cacheCreationTokens + nativeWrites <= inputTokens;
-  // Cache reads and writes are subsets of canonical input, not extra input.
-  const nonCachedInput = Math.max(0, inputTokens - cachedTokens - cacheCreationTokens - (Number.isFinite(nativeWrites) ? nativeWrites : 0));
-  const inputCost = validInput ? tokenCost(nonCachedInput, effectivePricing?.input) : null;
-  const cachedCost = Number.isSafeInteger(cachedTokens) && cachedTokens >= 0
-    ? tokenCost(cachedTokens, effectivePricing?.cached) : null;
-  // TTL counters are subsets of aggregate creation. Legacy aggregate-only
-  // usage retains the documented five-minute tariff; one-hour writes never do.
-  const cacheCreation5mCost = tokenCost(Math.max(0, cacheCreationTokens - cacheCreation1hTokens), effectivePricing?.cache_creation);
-  const cacheCreation1hCost = tokenCost(cacheCreation1hTokens, effectivePricing?.cache_creation_1h);
-  const nativeWrite30mCost = tokenCost(nativeWrite30m, effectivePricing?.cache_write_30m);
-  const nativeWrite12hCost = tokenCost(nativeWrite12h, effectivePricing?.cache_write_12h);
-  const nativeWriteCost = !validNativeWrites || nativeWrite30mCost === null || nativeWrite12hCost === null
-    ? null : nativeWrite30mCost + nativeWrite12hCost;
-  const cacheCreationCost = !validLegacyWrites || cacheCreation5mCost === null || cacheCreation1hCost === null || nativeWriteCost === null
-    ? null : cacheCreation5mCost + cacheCreation1hCost + nativeWriteCost;
+  const creation = inputDetails || tokens.cache_creation || tokens.cache_creation_tokens !== undefined ||
+    (tokens.cache_creation_input_tokens !== undefined && tokens.cache_creation_input_tokens !== 0) ||
+    tokens.cache_creation_5m_tokens !== undefined || tokens.cache_creation_1h_tokens !== undefined
+    ? getCacheCreationUsage(tokens, responses) : null;
+  const writes = tokens.cache_write_tokens !== undefined || tokens.cache_write_30m_tokens !== undefined ||
+    tokens.cache_write_12h_tokens !== undefined || tokens.cache_write_invalid ||
+    hasWriteDetails(tokens.input_tokens_details) || hasWriteDetails(tokens.prompt_tokens_details)
+    ? getOpenAICacheWriteUsage(tokens, responses) : null;
+  const created = creation ? creation.total : 0;
+  const written = writes ? writes.total : 0;
+  const validInput = inputTokens !== null && cachedTokens !== null && created !== null && written !== null
+    && cachedTokens + created + written <= inputTokens;
+  const nonCachedInput = validInput ? inputTokens - cachedTokens - created - written : null;
+  let inputCost = tokenCost(nonCachedInput, effectivePricing?.input);
+  let cachedCost = tokenCost(cachedTokens, effectivePricing?.cached);
 
-  // Completion already includes reasoning; a documented output tariff applies
-  // when no distinct reasoning tariff is specified. Explicit null stays unknown.
-  const outputTokens = tokens?.completion_tokens ?? tokens?.output_tokens ?? 0;
-  const reasoningTokens = tokens?.reasoning_tokens ?? 0;
-  const validOutput = [outputTokens, reasoningTokens].every(value => Number.isSafeInteger(value) && value >= 0)
-    && reasoningTokens <= outputTokens;
-  const outputCost = validOutput ? tokenCost(outputTokens - reasoningTokens, effectivePricing?.output) : null;
-  const reasoningRate = effectivePricing?.reasoning !== undefined ? effectivePricing.reasoning : effectivePricing?.output;
-  const reasoningCost = Number.isSafeInteger(reasoningTokens) && reasoningTokens >= 0
-    ? tokenCost(reasoningTokens, reasoningRate) : null;
+  // Legacy aggregate-only usage retains the documented 5m tariff. If the
+  // provider supplied the 5m count it must agree with the actual remainder.
+  const oneHour = creation?.oneHour ?? 0;
+  const fiveMinute = created - oneHour;
+  const legacyCost = creation?.invalid || (creation?.fiveMinute !== undefined && creation.fiveMinute !== fiveMinute)
+    ? null : sumCosts(tokenCost(fiveMinute, effectivePricing?.cache_creation), tokenCost(oneHour, effectivePricing?.cache_creation_1h));
+  const cacheCreationCost = sumCosts(legacyCost, nativeWriteCost(writes, effectivePricing));
+
+  const visibleOutput = outputTokens !== null && reasoningTokens !== null ? outputTokens - reasoningTokens : null;
+  let outputCost = tokenCost(visibleOutput, effectivePricing?.output);
+  let reasoningRate = effectivePricing?.reasoning !== undefined ? effectivePricing.reasoning : effectivePricing?.output;
+  const source = pricing?.provenance;
+  const meters = source?.meters ?? source?.reference?.meters;
+  if (meters) {
+    const overridden = field => source.overriddenFields?.includes(field) ||
+      (effectivePricing !== pricing && Object.hasOwn(pricing.tier, field));
+    const cachedDetails = inputDetails?.cached_tokens_details;
+    // A text-only report on a text/embedding model keeps its ordinary price.
+    // Never infer a mixed cached split from the overall input proportions.
+    const mixedInput = !Number.isFinite(effectivePricing.input) || cachedDetails ||
+      (inputDetails && modalityFields.some(key => key !== "text_tokens" && inputDetails[key] !== undefined && inputDetails[key] !== 0));
+    if (mixedInput && meters.input && !overridden("input")) {
+      inputCost = created || written ? null : modalityCost(nonCachedInput, inputDetails, meters.input, cachedDetails);
+    }
+    if (mixedInput && meters.cached && !overridden("cached")) {
+      cachedCost = modalityCost(cachedTokens, cachedDetails, meters.cached);
+    }
+    if (meters.output && !overridden("output")) outputCost = modalityCost(visibleOutput, outputDetails, meters.output);
+    if (meters.reasoning !== undefined && !overridden("reasoning") && !overridden("output")) reasoningRate = meters.reasoning;
+  }
+  const reasoningCost = tokenCost(reasoningTokens, reasoningRate);
   const sum = inputCost + cachedCost + cacheCreationCost + outputCost + reasoningCost;
-  // A measured subtotal is not a full tariff estimate. Provider-reported
-  // charges are separate from this calculation and remain authoritative.
-  const totalCost = tokens?.usage_invalid === true || tokens?.token_counts_partial === true || tokens?.token_counts_missing === true || !Number.isFinite(sum)
+  // An aggregate or provider charge alone proves no split. Keep explicit zero
+  // and input-only embedding reports, and never substitute a reported charge.
+  const incomplete = tokens.total_tokens !== undefined && (input === undefined ||
+    optionalCount(tokens.total_tokens) !== inputTokens + outputTokens) ||
+    (input === undefined && output === undefined && tokens.cost !== undefined);
+  const totalCost = incomplete || tokens.usage_invalid === true || tokens.token_counts_partial === true || !Number.isFinite(sum)
     || inputCost === null || cachedCost === null || cacheCreationCost === null || outputCost === null || reasoningCost === null
     ? null : sum;
   return { inputCost, cachedCost, cacheCreationCost, outputCost, reasoningCost, totalCost };

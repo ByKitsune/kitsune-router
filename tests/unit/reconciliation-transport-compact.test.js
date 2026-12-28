@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { zstdCompressSync } from "node:zlib";
+import { gzipSync, zstdCompressSync } from "node:zlib";
 
 // Exercise the real route, handler, auth, decoder, correlation and limiter.
 // Replace only storage, provider execution and side-effectful startup/I/O.
@@ -101,13 +101,13 @@ afterEach(() => {
 });
 
 describe("compact request transport", () => {
-  it.each([undefined, "identity", "zstd"])("decodes %s compact once without cloning or reencoding", async encoding => {
+  it.each([undefined, "identity", "zstd", "gzip", "x-gzip"])("decodes %s compact once without cloning or reencoding", async encoding => {
     const body = {
       model: "codex/fixture", max_output_tokens: 37, _compact: false,
       input: [{ role: "user", content: [{ type: "input_image", image_url: "data:image/png;base64,AAEC" }] }],
     };
     const text = JSON.stringify(body);
-    const bytes = encoding === "zstd" ? zstdCompressSync(text) : Buffer.from(text);
+    const bytes = encoding === "zstd" ? zstdCompressSync(text) : encoding?.endsWith("gzip") ? gzipSync(text) : Buffer.from(text);
     const caller = new AbortController();
     const inbound = request(bytes, { encoding, signal: caller.signal, headers: {
       "content-length": String(bytes.byteLength), "x-connection-id": "offline-account", "user-agent": "offline-compact-agent",
@@ -176,7 +176,7 @@ describe("compact request transport", () => {
     expect(source.reads()).toBe(0);
   });
 
-  it.each(["gzip", "zstd, identity"])("keeps unsupported %s decoding a structured 415", async encoding => {
+  it.each(["gzip, identity", "zstd, identity"])("keeps unsupported %s decoding a structured 415", async encoding => {
     const source = upload();
     await expectError(await POST(request(source.stream, { encoding })), 415, "unsupported_content_encoding");
     expect(source.reads()).toBe(0);

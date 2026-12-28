@@ -8,6 +8,10 @@ import WorkspaceIntro from "../components/WorkspaceIntro";
 import { Button, Card, CardSkeleton, ComboFormModal, ConfirmModal, Input, ModelSelectModal, Select } from "@/shared/components";
 import ComboRouteFacts from "@/shared/components/ComboRouteFacts";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
+import { COMBO_PRESET_HEADER, COMBO_REVISION_HEADER } from "@/app/api/combos/modelIds.js";
+import { useQuotaPreference } from "../usage/components/ProviderLimits/useQuotaPreference";
+import { applyComboOrder, sameCombo, sameMembers } from "./comboOrder";
+import { MoveToPosition, SelectAllRows, useRowSelection } from "./OrderControls";
 import { routableAccount } from "@/shared/utils/enabledModels";
 import { isConnectionPaused } from "@/shared/utils/quotaCaps";
 import CapacityAdapters from "./CapacityAdapters";
@@ -23,6 +27,16 @@ const STRATEGIES = [
 const fusionNotice = () => translate("Fusion can bill each panel model and the judge. A single eligible model answers directly.");
 const CREATE = {};
 
+function reviewedRevision(row) {
+  return row?.updatedAt ? { [COMBO_REVISION_HEADER]: encodeURIComponent(row.updatedAt) } : undefined;
+}
+
+function confirmSelection(message, rows) {
+  return <>{message}<span className="mt-2 block max-h-[35dvh] overflow-y-auto text-sm">
+    {rows.map(row => <code key={row.id} className="block break-all">{row.name}</code>)}
+  </span></>;
+}
+
 function strategyOptions(globalStrategy) {
   const label = globalStrategy === "fallback" ? translate("Inherit — Fallback") :
     globalStrategy === "round-robin" ? translate("Inherit — Round Robin") :
@@ -31,6 +45,8 @@ function strategyOptions(globalStrategy) {
 }
 
 function actionError(error) {
+  if (error.code === "COMBO_CHANGED") return translate("This combo changed. Review it before trying again.");
+  if (error.code === "COMBO_PRESET_CONFLICT") return translate("A name is already in use. Review the latest presets.");
   if (error.code === "COMBO_IN_USE") return translate("This combo is still used by another route, adapter or judge. Remove those references first.");
   if (error.code === "COMBO_SETTINGS_CONFLICT") return translate("This name already has routing settings. Choose another name.");
   if (error.status === 409) return translate("Routing settings changed elsewhere. Review the latest values before saving again.");
@@ -53,17 +69,22 @@ function CombosPage() {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [search, setSearch] = useState("");
-  const [checked, setChecked] = useState(new Set());
+  const [storedOrder, saveOrder] = useQuotaPreference("comboDashboardOrder");
+  const [unsavedOrder, setUnsavedOrder] = useState(false);
+  const listRef = useRef(null);
   const mutation = useRef(null);
   const { copied, copy } = useCopyToClipboard();
-  const { records, combos, settings, providers, aliases, disabled, discovery, catalog, refreshCatalog } = useComboData(!!editor || clientNames);
+  const { records, combos, settings, providers, nodes, aliases, disabled, discovery, catalog, refreshCatalog } = useComboData(!!editor || clientNames);
   const current = settings.data;
   const query = search.trim().toLowerCase();
-  const visible = useMemo(() => !query ? combos : combos.filter(combo => combo.name.toLowerCase().includes(query) ||
-    combo.models.some(model => model.toLowerCase().includes(query))), [combos, query]);
-  const selected = visible.filter(combo => checked.has(combo.id));
+  const ordered = useMemo(() => applyComboOrder(combos, storedOrder), [combos, storedOrder]);
+  const visible = useMemo(() => !query ? ordered : ordered.filter(combo => combo.name.toLowerCase().includes(query) ||
+    combo.models.some(model => model.toLowerCase().includes(query))), [ordered, query]);
+  const selection = useRowSelection(visible, sameCombo);
+  const selected = Array.from(selection.selected.values());
+  const orderList = rows => setUnsavedOrder(!saveOrder(rows ? JSON.stringify(rows.map(row => String(row.id))) : ""));
   const options = strategyOptions(current?.comboStrategy);
-  const pickerDisabled = !providers.data || !aliases.data || !disabled.data;
+  const pickerDisabled = !providers.data || !nodes.data || !aliases.data || !disabled.data;
   const picker = { activeProviders: providers.data, modelAliases: aliases.data, pickerDisabled, catalog };
 
   useEffect(() => () => mutation.current?.abort(), []);
@@ -100,13 +121,19 @@ function CombosPage() {
   });
 
   const setStrategy = (rows, changes) => {
-    if (changes.judgeModel && catalog.describe(changes.judgeModel).status === "inactive") {
+    if (changes.judgeModel && !catalog.canAdd(changes.judgeModel)) {
       setMessage(translate("Choose an available judge model."));
       return;
     }
-    const patch = patchStrategies(current.comboStrategies, rows.map(combo => combo.name), changes);
+    const changed = rows.filter(row => {
+      const strategy = strategyFor(current.comboStrategies, row.name);
+      return changes.fallbackStrategy ? (strategy.fallbackStrategy || "inherit") !== changes.fallbackStrategy :
+        (strategy.judgeModel || "") !== changes.judgeModel;
+    });
+    if (!changed.length) return;
+    const patch = patchStrategies(current.comboStrategies, changed.map(combo => combo.name), changes);
     const next = { ...current, comboStrategies: patch.comboStrategies };
-    if (rows.some(row => catalog.recursive(row.name, row.models, next))) {
+    if (changed.some(row => catalog.recursive(row.name, row.models, next))) {
       setMessage(translate("A combo cannot refer to itself, including through another combo or judge."));
       return;
     }
@@ -114,26 +141,27 @@ function CombosPage() {
   };
 
   const validate = (name, models) => {
-    if (!records.data || !aliases.data || !disabled.data) return translate("Wait for combo and model settings before saving.");
+    if (!records.data || pickerDisabled) return translate("Wait for combo and model settings before saving.");
     if (records.data.some(row => row.id !== editor.id && row.name === name)) return translate("Combo name already exists");
+    if (name !== editor.name && Object.hasOwn(aliases.data, name)) return translate("This name is already a model alias.");
     if (name && catalog.recursive(name, models, current || { comboStrategies: {} }, editor.name)) {
       return translate("A combo cannot refer to itself, including through another combo or judge.");
     }
-    for (const model of models) {
-      if (editor.models?.includes(model)) continue;
-      const status = catalog.describe(model).status;
-      if (status === "disabled" || status === "inactive") return translate("Remove unavailable models before adding them to a combo.");
-    }
+    if (!catalog.canSaveMembers(models, editor.models)) return translate("Remove unavailable models before adding them to a combo.");
   };
 
   const saveCombo = ({ name, models }) => run(async signal => {
-    const edit = editor !== CREATE;
+    const edit = editor.id != null;
     const renamed = edit && name !== editor.name;
     const url = edit ? `/api/combos/${encodeURIComponent(editor.id)}` : "/api/combos";
-    const unchanged = renamed && editor.models.length === models.length && models.every((value, index) => value === editor.models[index]);
+    const unchanged = edit && sameMembers(editor.models, models);
+    if (unchanged && !renamed) { setEditor(null); return; }
     const fields = { ...(!edit || renamed ? { name } : {}), ...(!unchanged ? { models } : {}) };
-    const result = await comboRequest(url, signal, edit ? "PUT" : "POST", fields);
+    const result = await comboRequest(url, signal, edit ? "PUT" : "POST", fields, reviewedRevision(editor));
     const [saved] = readCombos({ combos: [result] });
+    if (saved.name !== name || !sameMembers(saved.models, models) || (edit && String(saved.id) !== String(editor.id))) {
+      throw new Error("Unconfirmed combo");
+    }
     if (renamed) {
       // Parent combos, judges, attempts and adapter entries move atomically.
       records.reload();
@@ -142,8 +170,7 @@ function CombosPage() {
       records.replace(edit ? records.data.map(row => row.id === editor.id ? saved : row) : [...records.data, saved]);
     }
     setEditor(null);
-    if (!edit || renamed) setSearch("");
-    setChecked(new Set());
+    if (!edit || renamed) setQuery("");
   });
 
   const createClientNames = rows => run(async signal => {
@@ -151,14 +178,18 @@ function CombosPage() {
     for (const row of rows) {
       if (signal.aborted) return;
       try {
-        const result = await comboRequest("/api/combos", signal, "POST", row);
-        added.push(...readCombos({ combos: [result] }));
+        const result = await comboRequest("/api/combos", signal, "POST", row, { [COMBO_PRESET_HEADER]: "1" });
+        const [saved] = readCombos({ combos: [result] });
+        if (saved.name !== row.name || saved.models.length !== 1 || saved.models[0] !== row.models[0]) throw new Error("Unconfirmed preset");
+        added.push(saved);
       } catch (error) {
         if (signal.aborted) return;
         // Do not replay POSTs or call a partial group a success. Refresh the
         // authoritative list before offering any remaining client names.
         setMessage(`${translate("Created {count} of {total} combos.", { count: added.length, total: rows.length })} ${actionError(error)}`);
         records.reload();
+        settings.reload();
+        if (error.code === "COMBO_PRESET_CONFLICT") aliases.reload();
         setClientNames(false);
         setQuery("");
         return;
@@ -187,7 +218,7 @@ function CombosPage() {
     for (const row of order.reverse()) {
       if (signal.aborted) return;
       try {
-        const data = await comboRequest(`/api/combos/${encodeURIComponent(row.id)}`, signal, "DELETE");
+        const data = await comboRequest(`/api/combos/${encodeURIComponent(row.id)}`, signal, "DELETE", undefined, reviewedRevision(row));
         if (data.success !== true) throw new Error("Unconfirmed deletion");
         removed.add(row.id);
       } catch (error) {
@@ -197,7 +228,6 @@ function CombosPage() {
       }
     }
     settings.reload();
-    setChecked(new Set(rows.filter(row => !removed.has(row.id)).map(row => row.id)));
     if (reason) {
       records.reload();
       setMessage(rows.length > 1 ? `${translate("Deleted {count} of {total} combos.", { count: removed.size, total: rows.length })} ${reason}` : reason);
@@ -206,18 +236,19 @@ function CombosPage() {
 
   const askDelete = rows => setConfirm({
     title: rows.length > 1 ? translate("Delete selected combos") : translate("Delete Combo"),
-    message: rows.length > 1 ? translate("Delete {count} selected combos?", { count: rows.length }) : translate("Delete combo {name}?", { name: rows[0].name }),
+    message: rows.length > 1 ? confirmSelection(translate("Delete {count} selected combos?", { count: rows.length }), rows) :
+      translate("Delete combo {name}?", { name: rows[0].name }),
     onConfirm: () => deleteRows(rows),
   });
   const bulkStrategy = value => {
     const apply = () => { setConfirm(null); setStrategy(selected, { fallbackStrategy: value }); };
     if (value === "fusion" || (value === "inherit" && current.comboStrategy === "fusion")) {
-      setConfirm({ title: translate("Use Fusion for selected combos?"), message: fusionNotice(), onConfirm: apply });
+      setConfirm({ title: translate("Use Fusion for selected combos?"), message: confirmSelection(fusionNotice(), selected), onConfirm: apply });
     } else apply();
   };
-  const setQuery = value => { setSearch(value); setChecked(new Set()); };
-  const edit = editor && editor !== CREATE ? editor : null;
-  const stale = edit && records.data && !records.data.some(row => row.id === edit.id && row.updatedAt === edit.updatedAt);
+  const setQuery = value => { setSearch(value); selection.clear(); };
+  const edit = editor?.id != null ? editor : null;
+  const stale = edit && records.data && !records.data.some(row => sameCombo(row, edit));
   const activeAccounts = providers.data?.filter(row => routableAccount(row) && !isConnectionPaused(row));
 
   return (
@@ -225,7 +256,7 @@ function CombosPage() {
       <WorkspaceIntro eyebrow="Routing studio" icon="conversion_path" title="Build a route that works for you."
         description="Give a group of models one name. Choose how requests move between them, then add capability adapters for the inputs they need."
         action={<>
-          <Button variant="outline" disabled={busy || !records.data || pickerDisabled} onClick={() => setClientNames(true)}>Use client model names</Button>
+          <Button variant="outline" disabled={busy || !records.data || !current || pickerDisabled} onClick={() => setClientNames(true)}>Use client model names</Button>
           <Button icon="add" disabled={busy || !records.data} onClick={() => setEditor(CREATE)}>Create Combo</Button>
         </>}
         metrics={[
@@ -239,6 +270,7 @@ function CombosPage() {
             <ResourceError resource={records}>Could not load combos.</ResourceError>
             <ResourceError resource={settings}>Could not load routing settings.</ResourceError>
             <ResourceError resource={providers}>Could not load providers.</ResourceError>
+            <ResourceError resource={nodes}>Could not load provider nodes.</ResourceError>
             <ResourceError resource={aliases}>Could not load model aliases.</ResourceError>
             <ResourceError resource={disabled}>Could not load disabled models.</ResourceError>
             <ResourceError resource={discovery}>Could not load model limits.</ResourceError>
@@ -255,35 +287,35 @@ function CombosPage() {
           {!!combos.length && <>
             <div className="flex min-w-0 flex-col gap-2">
               <div className="flex flex-wrap items-center gap-2">
-                <Input type="search" icon="search" className="flex-1 basis-56" placeholder="Search combos and models" aria-label="Search combos and models"
+                <Input type="search" icon="search" className="flex-1 basis-56" placeholder="Search combos and models" aria-label="Search combos and models" disabled={busy}
                   value={search} onChange={event => setQuery(event.target.value)} />
-                {query && <Button variant="ghost" size="sm" onClick={() => setQuery("")}>Clear search</Button>}
+                {query && <Button variant="ghost" size="sm" disabled={busy} onClick={() => setQuery("")}>Clear search</Button>}
+                {storedOrder && !query && <Button variant="ghost" size="sm" disabled={busy} onClick={() => orderList(null)}>Reset list order</Button>}
                 <Button variant="ghost" size="sm" icon="refresh" disabled={busy || discovery.loading} onClick={refreshCatalog}>Refresh models</Button>
               </div>
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-text-muted">
-                <label className="flex min-h-9 items-center gap-2">
-                  <input type="checkbox" disabled={busy || !visible.length} checked={!!visible.length && selected.length === visible.length}
-                    onChange={event => setChecked(new Set(event.target.checked ? visible.map(row => row.id) : []))} />
-                  Select all shown
-                </label>
+                <SelectAllRows selection={selection} count={visible.length} disabled={busy}>Select all shown</SelectAllRows>
                 {query && <span role="status">{translate("{count} of {total} shown", { count: visible.length, total: combos.length })}</span>}
                 {!!selected.length && <>
-                  <span>{translate("{count} selected", { count: selected.length })}</span>
+                  <span role="status">{translate("{count} selected", { count: selected.length })}</span>
+                  <Button variant="outline" size="sm" disabled={busy || pickerDisabled || !current}
+                    onClick={() => setEditor({ group: selected.map(row => row.name) })}>Group selected</Button>
                   <Select value="" placeholder="Set strategy" aria-label="Set strategy" options={options} disabled={!current || busy}
                     onChange={event => bulkStrategy(event.target.value)} selectClassName="text-xs" />
                   <Button variant="ghost" size="sm" disabled={busy} className="text-red-500" onClick={() => askDelete(selected)}>Delete selected</Button>
                 </>}
               </div>
+              {!query && selected.length > 0 && selected.length < visible.length && <div className="flex flex-wrap items-center gap-2">
+                <MoveToPosition rows={visible} selected={selection.selected} onMove={orderList} listRef={listRef} disabled={busy} />
+                <p className="text-xs text-text-muted">List order only affects this browser, not routing.</p>
+              </div>}
+              {unsavedOrder && <p role="alert" className="text-xs text-red-500">Could not save list order in this browser.</p>}
               {discovery.loading && <p role="status" className="text-xs text-text-muted">Loading model limits...</p>}
               {!visible.length && <p className="py-4 text-sm text-text-muted">No matching combos</p>}
             </div>
-            <div className="flex flex-col gap-4">
+            <div ref={listRef} className="flex flex-col gap-4">
               {visible.map(combo => <ComboCard key={combo.id} combo={combo} {...picker} busy={busy} settings={current} options={options}
-                selected={checked.has(combo.id)} onCheck={enabled => setChecked(previous => {
-                  const next = new Set(previous);
-                  if (enabled) next.add(combo.id); else next.delete(combo.id);
-                  return next;
-                })}
+                selected={selection.selected.has(combo.id)} onCheck={event => selection.toggle(combo, event)}
                 onCopy={() => copy(combo.name, `combo-${combo.id}`)} copied={copied === `combo-${combo.id}`}
                 onEdit={() => setEditor(combo)} onDelete={() => askDelete([combo])} onSetStrategy={patch => setStrategy([combo], patch)} />)}
             </div>
@@ -306,9 +338,9 @@ function CombosPage() {
         </aside>
       </div>
       <ComboFormModal isOpen={!!editor} combo={edit} onClose={() => { if (!busy) setEditor(null); }} onSave={saveCombo}
-        {...picker} savedCombos={combos} validate={validate} stale={stale} />
-      <ClientNameCombos isOpen={clientNames && !!records.data && !pickerDisabled} onClose={() => { if (!busy) setClientNames(false); }}
-        busy={busy} onCreate={createClientNames} records={records.data} aliases={aliases.data} catalog={catalog} discovery={discovery} />
+        {...picker} savedCombos={ordered} initialModels={editor?.group} validate={validate} stale={stale} />
+      <ClientNameCombos isOpen={clientNames && !!records.data && !!current && !pickerDisabled} onClose={() => { if (!busy) setClientNames(false); }}
+        busy={busy} onCreate={createClientNames} records={records.data} aliases={aliases.data} settings={current} catalog={catalog} discovery={discovery} />
       <ConfirmModal isOpen={!!confirm} onClose={() => setConfirm(null)} onConfirm={confirm?.onConfirm}
         title={confirm?.title || "Confirm"} message={confirm?.message} variant="danger" />
     </div>
@@ -329,7 +361,7 @@ function ComboCard({ combo, catalog, settings, options, busy, activeProviders, m
     <Card role="group" aria-labelledby={nameId} padding="sm" className="min-w-0 sm:p-5">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <label className="flex min-w-0 flex-1 basis-40 items-center gap-3">
-          <input type="checkbox" checked={selected} onChange={event => onCheck(event.target.checked)} disabled={busy} />
+          <input type="checkbox" data-order-select checked={selected} onChange={onCheck} disabled={busy} />
           <code id={nameId} className="min-w-0 break-all text-sm font-semibold">{combo.name}</code>
         </label>
         {settings && <Select aria-label="Routing strategy" className="w-full sm:w-56" options={known ? options :

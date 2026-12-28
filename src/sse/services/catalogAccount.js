@@ -1,6 +1,7 @@
 import { getDbImportGeneration } from "@/lib/db/helpers/importGeneration.js";
 import { catalogAllowed, catalogIdentity, catalogProvider, rejectCatalogAccess } from "open-sse/services/catalogAccess.js";
 import { refreshAccessDecision } from "open-sse/services/providerAccess.js";
+import { getGrantTime } from "open-sse/services/tokenRefresh/dedup.js";
 import { recordClaudeAccessFailure } from "./claudeConnectionState.js";
 import { recordProviderAccessFailure } from "./providerAccessState.js";
 
@@ -43,8 +44,11 @@ export function selectCatalogAccount(connection, { selection, read } = {}) {
     rejectCatalogAccess(refreshAccessDecision(provider, grant));
     if (!grant?.accessToken) return null;
     const previous = expected.connection;
+    // Capture the receipt before projecting away the original grant object.
+    const acquired = grant.lastRefreshAt ?? getGrantTime(grant, null);
     const patch = {
       accessToken: grant.accessToken, refreshToken: grant.refreshToken || previous.refreshToken, expiresIn: grant.expiresIn,
+      ...(acquired != null && { lastRefreshAt: acquired }),
       ...(grant.idToken && { idToken: grant.idToken }), ...(grant.expiresAt && { expiresAt: grant.expiresAt }),
       ...(grant.providerSpecificData && { providerSpecificData: grant.providerSpecificData }),
     };

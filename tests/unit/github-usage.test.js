@@ -50,8 +50,34 @@ describe("GitHub service quota wire", () => {
     } }));
     expect((await usage()).quotas).toEqual({
       chat: { unlimited: true, resetAt: null },
-      premium_interactions: { total: 10, remaining: 0, used: 12.75, unlimited: false, resetAt: null },
+      premium_interactions: { total: 10, remaining: 0, used: 12.75, creditsUsed: 12.75, unlimited: false, resetAt: null },
     });
+  });
+
+  it("preserves measured credits separately from an absent allowance and does not revive a conflicting legacy window", async () => {
+    proxyAwareFetch.mockResolvedValueOnce(Response.json({
+      token_based_billing: true,
+      quota_reset_date: "2027-02-31",
+      monthly_quotas: { chat: 50 }, limited_user_quotas: { chat: 50 },
+      quota_snapshots: {
+        chat: { entitlement: 20, remaining: 5, quota_reset_at: "2027-02-31" },
+        completions: { unlimited: true, credits_used: "0", quota_reset_at: "2027-03-01" },
+        premium_interactions: { entitlement: 0, credits_used: "7.125", quota_reset_at: "2027-03-01" },
+      },
+    }));
+    const result = await usage();
+    expect(result.tokenBasedBilling).toBe(true);
+    expect(result.resetDate).toBeNull();
+    expect(result.quotas.chat).toBeUndefined();
+    expect(result.quotas.completions).toMatchObject({ unlimited: true, creditsUsed: 0 });
+    expect(result.quotas.premium_interactions).toMatchObject({ total: 0, creditsUsed: 7.125, unlimited: false });
+  });
+
+  it("does not label exhausted included requests as available because AI credits used was zero", async () => {
+    proxyAwareFetch.mockResolvedValueOnce(Response.json({ quota_snapshots: {
+      chat: { entitlement: 20, quota_remaining: 0, credits_used: 0 },
+    } }));
+    expect((await usage()).quotas.chat).toMatchObject({ used: 20, total: 20, remaining: 0, creditsUsed: 0 });
   });
 
   it("challenges OAuth only for a real HTTP 401, never for provider prose or an embedded status", async () => {

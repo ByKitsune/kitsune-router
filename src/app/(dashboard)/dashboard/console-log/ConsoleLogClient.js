@@ -10,7 +10,7 @@ import { Card, CardSkeleton, Button } from "@/shared/components";
 import { CONSOLE_LOG_CONFIG } from "@/shared/constants/config";
 
 const LEVELS = {
-  LOG: "text-slate-200",
+  LOG: "text-emerald-300",
   INFO: "text-emerald-300",
   WARN: "text-amber-300",
   ERROR: "text-rose-300",
@@ -34,12 +34,24 @@ function parseLine(raw, key) {
   };
 }
 
+// The stream has no per-line IDs. Only reuse keys for a contiguous suffix
+// replayed at the start of a replacement snapshot, never by message alone.
+function replayLength(rows, lines, start) {
+  for (let n = Math.min(rows.length, lines.length - start); n > 0; n--) {
+    const from = rows.length - n;
+    let i = 0;
+    while (i < n && rows[from + i].raw === lines[start + i]) i++;
+    if (i === n) return n;
+  }
+  return 0;
+}
+
 // A paused view holds one immutable snapshot, not an unbounded queue. A
 // reconnect supplies a replacement snapshot, never a batch to append.
 export function updateConsoleFeed(state, event) {
   if (event.type === "pause") return { ...state, frozen: state.frozen ? null : state.rows };
   if (event.type === "clear") {
-    const keep = rows => event.through == null ? [] : rows.filter(row => row.key > event.through);
+    const keep = rows => event.through == null ? [] : rows.filter(row => (row.received ?? row.key) > event.through);
     return { ...state, rows: keep(state.rows), frozen: state.frozen && keep(state.frozen) };
   }
   const init = event.type === "init";
@@ -48,14 +60,22 @@ export function updateConsoleFeed(state, event) {
   const max = CONSOLE_LOG_CONFIG.maxLines;
   let sequence = state.sequence;
   const incoming = [];
-  for (let i = Math.max(0, lines.length - max); i < lines.length; i++) {
-    if (typeof lines[i] === "string") incoming.push(parseLine(lines[i], ++sequence));
+  const start = Math.max(0, lines.length - max);
+  const replay = init ? replayLength(state.rows, lines, start) : 0;
+  for (let i = start; i < lines.length; i++) {
+    if (typeof lines[i] !== "string") continue;
+    // A stable display key isn't the DELETE boundary: even a repeated line
+    // belongs to the newer snapshot if a clear response is still in flight.
+    const offset = i - start;
+    incoming.push(offset < replay
+      ? { ...state.rows[state.rows.length - replay + offset], received: ++sequence }
+      : parseLine(lines[i], ++sequence));
   }
   if (!init && !incoming.length) return state;
   const overflow = state.rows.length + incoming.length - max;
   const rows = init || incoming.length === max ? incoming
     : (overflow > 0 ? state.rows.slice(overflow) : state.rows).concat(incoming);
-  return { rows, sequence, frozen: init && !rows.length && state.frozen ? [] : state.frozen };
+  return { rows, sequence, frozen: state.frozen };
 }
 
 export function filterConsoleRows(rows, { level, category, search, requestId }) {
@@ -85,6 +105,31 @@ export const ConsoleRow = memo(function ConsoleRow({ row }) {
   );
 });
 
+// Only a reader's scroll changes follow mode. Layout, filtering or clipping
+// can temporarily clamp the panel to the bottom even while reading history.
+function restoreScroll(panel, view) {
+  if (!panel.clientHeight) return;
+  view.width = panel.clientWidth;
+  view.height = panel.clientHeight;
+  const { anchor, rows } = view;
+  let top = panel.scrollHeight - view.height;
+  if (anchor && rows.length) {
+    const index = rows.findIndex(row => row.key >= anchor.key);
+    if (index >= 0) {
+      const line = panel.children[index];
+      if (rows[index].key === anchor.key) {
+        top = line.offsetTop + (anchor.offset < line.offsetHeight ? anchor.offset : 0);
+      } else {
+        // The anchor was filtered or evicted. Start at the next surviving
+        // entry; keep the original key in case the filter is cleared.
+        top = index === 0 ? 0 : line.offsetTop;
+      }
+    }
+  }
+  if (panel.scrollTop !== top) panel.scrollTop = top;
+  view.top = panel.scrollTop;
+}
+
 function ConsoleStream() {
   const linkedId = useSearchParams().get("requestId");
   const [lastLink, setLastLink] = useState(linkedId);
@@ -109,7 +154,7 @@ function ConsoleStream() {
   const [clearing, setClearing] = useState(false);
   const [message, setMessage] = useState("");
   const logRef = useRef(null);
-  const anchor = useRef(null);
+  const scroll = useRef({ anchor: null, top: 0 });
   const paused = feed.frozen !== null;
   const logs = feed.frozen ?? feed.rows;
   const invalidId = (requestId !== "" || linkedId === "") && !REQUEST_ID.test(requestId);
@@ -138,7 +183,7 @@ function ConsoleStream() {
       try { message = JSON.parse(data); } catch { return; }
       if (!["init", "line", "lines", "clear"].includes(message?.type)) return;
       if (message.type === "clear") {
-        anchor.current = null;
+        scroll.current.anchor = null;
         dispatch({ type: "clear" });
       } else dispatch(message);
     };
@@ -149,27 +194,56 @@ function ConsoleStream() {
   }, [generation]);
 
   function rememberScroll({ currentTarget: panel }) {
-    if (panel.scrollHeight - panel.clientHeight - panel.scrollTop <= 4) {
-      anchor.current = null;
+    const view = scroll.current;
+    const top = panel.scrollTop;
+    if (top === view.top || !visible.length || !panel.clientHeight ||
+        panel.clientWidth !== view.width || panel.clientHeight !== view.height) return;
+    view.top = top;
+    if (panel.scrollHeight - panel.clientHeight - top <= 4) {
+      view.anchor = null;
       return;
     }
-    // Anchor to a surviving line, not an array index. Evicting a wrapped
-    // line above the viewport otherwise moves the reader's place.
-    for (const line of panel.children) {
-      if (line.offsetTop + line.offsetHeight > panel.scrollTop) {
-        anchor.current = { line, offset: line.offsetTop - panel.scrollTop };
-        return;
-      }
+    // Find the first partially visible row without reading every preceding
+    // row's layout during a wheel, keyboard or touch scroll.
+    let low = 0;
+    let high = visible.length - 1;
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2);
+      if (panel.children[mid + 1].offsetTop <= top) low = mid + 1;
+      else high = mid;
     }
+    view.anchor = { key: visible[low].key, offset: top - panel.children[low].offsetTop };
   }
 
   useLayoutEffect(() => {
-    const panel = logRef.current;
-    const saved = anchor.current;
-    if (!saved) panel.scrollTop = panel.scrollHeight;
-    else if (saved.line.isConnected) panel.scrollTop = saved.line.offsetTop - saved.offset;
-    else rememberScroll({ currentTarget: panel });
+    scroll.current.rows = visible;
+    restoreScroll(logRef.current, scroll.current);
   }, [visible, wrap]);
+
+  useLayoutEffect(() => {
+    const panel = logRef.current;
+    const observer = new ResizeObserver(() => restoreScroll(panel, scroll.current));
+    observer.observe(panel);
+    return () => observer.disconnect();
+  }, []);
+
+  function jumpToLatest() {
+    scroll.current.anchor = null;
+    restoreScroll(logRef.current, scroll.current);
+  }
+
+  function scrollBoundary(event) {
+    if (event.target !== event.currentTarget || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.key === "End") {
+      event.preventDefault();
+      jumpToLatest();
+    } else if (event.key === "Home" && visible.length) {
+      event.preventDefault();
+      const panel = event.currentTarget;
+      scroll.current.anchor = { key: visible[0].key, offset: -panel.firstElementChild.offsetTop };
+      restoreScroll(panel, scroll.current);
+    }
+  }
 
   async function clearBuffer() {
     setClearing(true);
@@ -180,6 +254,10 @@ function ConsoleStream() {
       if (!response.ok || (await response.json()).success !== true) throw new Error();
       // The stream normally delivers the exact boundary first. If it was
       // disconnected, still remove old rows, never rows received since click.
+      const { anchor, rows } = scroll.current;
+      if (anchor?.key <= through && !rows.some(row => row.key === anchor.key && row.received > through)) {
+        scroll.current.anchor = null;
+      }
       dispatch({ type: "clear", through });
     } catch {
       setMessage("Could not confirm that the console buffer was cleared.");
@@ -273,13 +351,14 @@ function ConsoleStream() {
             <Button variant="ghost" size="sm" icon="content_copy" aria-label="Copy visible lines" title="Copy visible lines" disabled={!visible.length} onClick={copyVisible} />
             <Button variant="ghost" size="sm" icon="download" aria-label="Download visible lines" title="Download visible lines" disabled={!visible.length} onClick={downloadVisible} />
             <Button variant="ghost" size="sm" icon="vertical_align_bottom" aria-label="Jump to latest" title="Jump to latest" disabled={!visible.length}
-              onClick={() => { anchor.current = null; logRef.current.scrollTop = logRef.current.scrollHeight; }} />
+              onClick={jumpToLatest} />
           </div>
         </div>
         {message && <p role="status" className="text-xs text-text-muted">{message}</p>}
       </div>
       <div
-        ref={logRef} role="region" aria-label="Console output" tabIndex={0} onScroll={rememberScroll}
+        ref={logRef} role="region" aria-label="Console output" tabIndex={0} aria-keyshortcuts="Home End"
+        onScroll={rememberScroll} onKeyDown={scrollBoundary}
         className={`operations-console relative max-w-full overflow-auto overscroll-contain bg-[#15191e] py-2 text-xs leading-5 text-slate-200 [overflow-anchor:none] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary ${wrap ? "whitespace-pre-wrap [overflow-wrap:anywhere]" : "whitespace-pre"}`}
       >
         {visible.length ? lines : (

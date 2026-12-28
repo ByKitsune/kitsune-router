@@ -1,7 +1,16 @@
 import { NextResponse } from "next/server";
 import { getComboById, updateCombo, deleteCombo, getComboByName } from "@/lib/localDb";
 import { resetComboRotation } from "open-sse/services/combo.js";
-import { normalizeComboModelIds, validComboName } from "../modelIds.js";
+import { COMBO_REVISION_HEADER, normalizeComboModelIds, validComboName } from "../modelIds.js";
+
+// Dashboard requests include the revision the operator reviewed. Old clients
+// can still omit it. Check before changing a route or resetting rotation.
+function staleCombo(request, row) {
+  const expected = request?.headers?.get(COMBO_REVISION_HEADER);
+  if (row && expected != null && expected !== encodeURIComponent(row.updatedAt)) {
+    return NextResponse.json({ error: "Combo changed", code: "COMBO_CHANGED" }, { status: 409 });
+  }
+}
 
 // GET /api/combos/[id] - Get combo by ID
 export async function GET(request, { params }) {
@@ -53,7 +62,9 @@ export async function PUT(request, { params }) {
     
     // Capture previous name to invalidate rotation state on rename
     const prev = await getComboById(id);
-    const combo = await updateCombo(id, body);
+    const stale = staleCombo(request, prev);
+    if (stale) return stale;
+    const combo = prev && await updateCombo(id, body, { expected: prev });
     
     if (!combo) {
       return NextResponse.json({ error: "Combo not found" }, { status: 404 });
@@ -65,7 +76,9 @@ export async function PUT(request, { params }) {
 
     return NextResponse.json(combo);
   } catch (error) {
-    if (error?.code === "COMBO_SETTINGS_CONFLICT") return NextResponse.json({ error: error.message, code: error.code }, { status: 409 });
+    if (error?.code === "COMBO_SETTINGS_CONFLICT" || error?.code === "COMBO_CHANGED") {
+      return NextResponse.json({ error: error.message, code: error.code }, { status: 409 });
+    }
     console.log("Error updating combo:", error);
     return NextResponse.json({ error: "Failed to update combo" }, { status: 500 });
   }
@@ -76,7 +89,9 @@ export async function DELETE(request, { params }) {
   try {
     const { id } = await params;
     const prev = await getComboById(id);
-    const success = await deleteCombo(id);
+    const stale = staleCombo(request, prev);
+    if (stale) return stale;
+    const success = prev && await deleteCombo(id, { expected: prev });
     
     if (!success) {
       return NextResponse.json({ error: "Combo not found" }, { status: 404 });
@@ -86,7 +101,9 @@ export async function DELETE(request, { params }) {
     
     return NextResponse.json({ success: true });
   } catch (error) {
-    if (error?.code === "COMBO_IN_USE") return NextResponse.json({ error: error.message, code: error.code }, { status: 409 });
+    if (error?.code === "COMBO_IN_USE" || error?.code === "COMBO_CHANGED") {
+      return NextResponse.json({ error: error.message, code: error.code }, { status: 409 });
+    }
     console.log("Error deleting combo:", error);
     return NextResponse.json({ error: "Failed to delete combo" }, { status: 500 });
   }

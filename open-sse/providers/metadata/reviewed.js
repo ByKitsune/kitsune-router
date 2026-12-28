@@ -66,9 +66,17 @@ function findReviewedRecord(provider, model) {
 }
 
 export function getReviewedModelMetadata(provider, model) {
-  const record = findReviewedRecord(provider, model);
-  if (!record?.capabilities || !globalThis.__kitsuneRouterCatalogSource?.getNewerReference) return record;
-  const reference = getModelsDevCapabilityReference(provider, model);
+  let record = findReviewedRecord(provider, model);
+  // A publisher can keep the same API ID while changing the underlying
+  // model. Only transfer its capabilities, never its wire ID or tariff.
+  const transition = record?.limits?.servingModelTransition;
+  if (transition && Date.now() >= Date.parse(transition.effectiveAt)) {
+    const next = REVIEWED_MODEL_METADATA[canonicalizeProviderId(provider)][transition.model];
+    record = { ...record, capabilities: next.capabilities,
+      limits: { ...next.limits, catalogModelId: model, servingModelTransition: transition } };
+  }
+  if (!record?.capabilities || !globalThis.__kitsuneRouterCatalogSource) return record;
+  const reference = getModelsDevCapabilityReference(provider, model, true);
   if (!reference?.synced) return record;
   let updated;
   for (const [field, value] of Object.entries(record.capabilities)) {
@@ -162,8 +170,7 @@ export function getPublicModelMetadata(provider, model, capabilities, declaredCa
 
 // Missing facts leave legacy fallback behavior intact; callers can display
 // billing/limits/source provenance separately instead of claiming verification.
-export function applyReviewedCapabilities(base, provider, model) {
-  const record = getReviewedModelMetadata(provider, model);
+export function applyReviewedCapabilities(base, provider, model, record = getReviewedModelMetadata(provider, model)) {
   if (!record) return base;
   const mediaKind = record.limits?.kind;
   const mediaFloor = ["image", "tts", "stt", "embedding"].includes(mediaKind)

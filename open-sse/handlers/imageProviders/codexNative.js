@@ -1,9 +1,10 @@
-import { decodeImageBase64, imageProviderDenial, readImageProviderJson, reportedImageUsage } from "./_base.js";
+import { imageProviderDenial, readImageProviderJson, reportedImageUsage } from "./_base.js";
+import { validateImageResult } from "./results.js";
+import { getDeclaredUpstreamModelId } from "../../providers/identity.js";
 import { imageReferences, nativeEditBody } from "./references.js";
 import { imageFailureStatus } from "./lifecycle.js";
 import { CODEX_IMAGES_BASE_URL, CODEX_IMAGE_DEFAULT_MODEL, CODEX_IMAGE_NATIVE_MODEL, CODEX_IMAGE_LEGACY_MODEL,
   CODEX_IMAGE_MAX_COUNT, CODEX_IMAGE_MAX_REFERENCES, CODEX_IMAGE_FORMATS, CODEX_IMAGE_QUALITIES, CODEX_IMAGE_BACKGROUNDS } from "../../config/codexImage.js";
-import { parseUpstreamErrorBody } from "../../utils/error.js";
 import { sanitizeClientError } from "../../utils/clientErrors.js";
 import { ACCESS_DECISION } from "../../services/providerAccess.js";
 
@@ -12,12 +13,15 @@ export function codexImagesUrl(body = {}) {
 }
 
 export function buildCodexImageBody(model, body, { clientSignal, transport } = {}) {
+  // A suffix alone is not an alias. Only registered historical routes may
+  // select the default model instead of the exact requested native ID.
   const nativeModel = CODEX_IMAGE_NATIVE_MODEL.test(model) ? model
-    : CODEX_IMAGE_LEGACY_MODEL.test(model) ? CODEX_IMAGE_DEFAULT_MODEL : null;
-  if (!nativeModel) throw new Error("Use a native gpt-image model or an existing Codex image alias");
+    : CODEX_IMAGE_LEGACY_MODEL.test(model) && getDeclaredUpstreamModelId("codex", model) === CODEX_IMAGE_DEFAULT_MODEL
+      ? CODEX_IMAGE_DEFAULT_MODEL : null;
+  if (!nativeModel) throw Object.assign(new Error("Use a native gpt-image model or an existing image alias"), { code: "model_not_supported" });
   if (typeof body.prompt !== "string" || !body.prompt.trim()) throw new Error("prompt must be a nonempty string");
   if (body.n != null && (!Number.isInteger(body.n) || body.n < 1 || body.n > CODEX_IMAGE_MAX_COUNT)) throw new Error("n must be an integer between 1 and 10");
-  for (const control of ["frame_count", "frame_duration_ms"]) {
+  for (const control of ["frame_count", "frame_duration_ms", "complexity", "output_compression", "partial_images", "moderation", "style", "resolution", "aspect_ratio"]) {
     if (body[control] != null) throw new Error(`Unsupported Codex image control: ${control}`);
   }
   const request = { model: nativeModel, prompt: body.prompt, n: body.n ?? 1 };
@@ -35,25 +39,20 @@ export function buildCodexImageBody(model, body, { clientSignal, transport } = {
 
 async function readNative(response, options) {
   const value = await readImageProviderJson(response, options.clientSignal);
-  options.observeUsage?.(value);
-  const usage = options.deferUsage ? null : reportedImageUsage(value);
+  // Buffered and binary callers defer result validation and success
+  // accounting to the core. A committed stream must do both before done.
+  if (options.deferUsage) return value;
+  const usage = reportedImageUsage(value);
   try {
-    const denied = imageProviderDenial("codex", value);
-    if (denied) {
-      if (options.streamToClient && denied[ACCESS_DECISION] && !options.clientSignal?.aborted) await options.onAccessDenied?.(denied[ACCESS_DECISION]);
-      throw Object.assign(new Error(denied.message), denied);
-    }
-    const upstreamError = value.error ?? value.response?.error;
-    if (upstreamError) {
-      const diagnostic = parseUpstreamErrorBody(response, JSON.stringify({ error: upstreamError }));
-      throw Object.assign(new Error(diagnostic.message || "Codex image generation failed"), { ...diagnostic, upstreamStatus: 502 });
-    }
-    if (value.success === false || !Number.isSafeInteger(value.created) || value.created < 0 || !Array.isArray(value.data) || !value.data.length ||
-      value.data.some(image => !image || !decodeImageBase64(image.b64_json))) {
-      throw Object.assign(new Error("Codex Images API did not return a completed image"), { code: "image_not_returned" });
-    }
+    options.clientSignal?.throwIfAborted();
+    const denied = imageProviderDenial("codex", value, response.headers);
+    if (denied) throw Object.assign(new Error(denied.message), denied);
+    validateImageResult(value, { native: true });
   } catch (error) {
-    if (usage) await options.onUsage?.(usage, { status: imageFailureStatus(options.clientSignal) });
+    const receipt = usage && options.onUsage?.(usage, { status: imageFailureStatus(options.clientSignal) });
+    if (options.streamToClient && error?.[ACCESS_DECISION] && !options.clientSignal?.aborted) {
+      await Promise.all([receipt, options.onAccessDenied?.(error[ACCESS_DECISION])]);
+    } else await receipt;
     throw error;
   }
   if (usage) await options.onUsage?.(usage);
@@ -65,7 +64,10 @@ export function codexImageErrorFrame(error) {
   const source = error?.name === "TimeoutError"
     ? { message: "Image provider response timed out", code: "upstream_timeout" } : error;
   const { message, code, type } = sanitizeClientError(source, { status: error?.status || 502, providerIds: ["codex"] });
-  return `event: error\ndata: ${JSON.stringify({ message, code, type })}\n\n`;
+  const quotaReset = error?.quotaResetAtMs;
+  return `event: error\ndata: ${JSON.stringify({ message, code, type,
+    ...(Number.isSafeInteger(quotaReset) && { quota_reset_at: Math.ceil(quotaReset / 1000) }),
+  })}\n\n`;
 }
 
 export async function parseNativeCodexImage(response, options) {

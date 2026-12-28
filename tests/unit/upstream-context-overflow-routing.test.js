@@ -109,6 +109,7 @@ beforeEach(async () => {
     io.transport.mockResolvedValueOnce(Response.json({ data: [
       { id: model, capabilities: { type: "chat" }, supported_endpoints: ["/responses"] },
       { id: capable, capabilities: { type: "chat" }, supported_endpoints: ["/chat/completions"] },
+      { id: "grok-4.7", capabilities: { type: "chat" }, supported_endpoints: ["/responses"] },
       { id: "fixture-reasoner", supported_endpoints: ["/responses"], capabilities: {
         type: "chat", supports: { tool_calls: false, vision: false, streaming: false, reasoning_effort: ["low", "xhigh"] },
       } },
@@ -241,6 +242,68 @@ describe("Copilot native requests and responses through real routing", () => {
     });
     expect(io.transport).toHaveBeenCalledOnce();
     expect(JSON.parse(io.transport.mock.calls[0][1].body)).toMatchObject({ model, stream: false });
+    noHealthWrites();
+  });
+
+  it.each([false, true])("round-trips scoped Grok function identities from the opener through completion, stream=%s", async stream => {
+    const fn = { type: "function", name: "lookup", strict: false, parameters: { type: "object", properties: {} } };
+    const tools = [fn, ...["left", "right"].map(name => ({ type: "namespace", name, tools: [fn] }))];
+    const target = { endpoint: "/v1/responses", requestedModel: "gh/grok-4.7", stream };
+    let wire;
+    io.transport.mockImplementationOnce(async (_url, init) => {
+      wire = JSON.parse(init.body);
+      const items = wire.tools.map(({ name }, index) => ({
+        type: "function_call", id: `fc_${index}`, name, call_id: `call_${index}`, arguments: "{}", status: "completed",
+      }));
+      const name = wire.tools[1].name;
+      const response = { ...native, output: [
+        ...items, { type: "web_search_call", id: "ws_3", name, status: "completed" },
+        { ...items[1], id: "fc_4", call_id: "call_4", namespace: "foreign" },
+      ] };
+      if (!stream) return Response.json(response);
+      const frames = [
+        { type: "response.created", response: { ...native, status: "in_progress", output: [] } },
+        { type: "response.output_item.added", output_index: 1, item: { ...items[1], status: "in_progress", arguments: "" } },
+        { type: "response.function_call_arguments.delta", output_index: 1, item_id: "fc_1", delta: "{}" },
+        { type: "response.function_call_arguments.done", output_index: 1, item_id: "fc_1", name, arguments: "{}" },
+        { type: "response.output_item.done", output_index: 1, item: items[1] },
+        { type: "response.completed", response },
+      ];
+      return new Response(frames.map(frame => `event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`).join(""),
+        { headers: { "content-type": "text/event-stream" } });
+    });
+    const response = await handleChat(request({ ...target, extra: { tools } }));
+    expect(response.status).toBe(200);
+    const aliased = wire.tools[1].name;
+    expect(new Set(wire.tools.map(tool => tool.name)).size).toBe(3);
+    expect(wire.tools.every(tool => tool.type === "function")).toBe(true);
+    let completion;
+    if (stream) {
+      const events = (await response.text()).split(/\r?\n/).filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6)));
+      for (const type of ["response.output_item.added", "response.output_item.done"]) {
+        expect(events.find(event => event.type === type).item).toMatchObject({
+          type: "function_call", call_id: "call_1", name: fn.name, namespace: "left",
+        });
+      }
+      expect(events.find(event => event.type === "response.function_call_arguments.done")).toMatchObject({
+        item_id: "fc_1", name: fn.name, namespace: "left", arguments: "{}",
+      });
+      completion = events.find(event => event.type === "response.completed").response;
+    } else completion = await response.json();
+    expect(completion.usage).toMatchObject(native.usage);
+    expect(completion.output.map(({ type, name, namespace }) => [type, name, namespace])).toEqual([
+      ["function_call", fn.name, undefined], ["function_call", fn.name, "left"], ["function_call", fn.name, "right"],
+      ["web_search_call", aliased, undefined], ["function_call", aliased, "foreign"],
+    ]);
+    // A caller may use yesterday's generated spelling as a literal global name.
+    io.transport.mockResolvedValueOnce(Response.json({ ...native, output: [{
+      type: "function_call", call_id: "new_call", name: aliased, arguments: "{}", status: "completed",
+    }] }));
+    const next = await handleChat(request({ ...target, stream: false, extra: { tools: [{ ...fn, name: aliased }] } }));
+    const [literal] = (await next.json()).output;
+    expect(literal.name).toBe(aliased);
+    expect(literal).not.toHaveProperty("namespace");
+    expect(io.transport).toHaveBeenCalledTimes(2);
     noHealthWrites();
   });
 

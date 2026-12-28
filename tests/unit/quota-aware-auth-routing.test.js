@@ -276,7 +276,35 @@ describe("Claude remaining-first routing", () => {
       : { quotas: { "Session (5h)": { remainingPercentage: 80, resetAt } } });
 
     await expect(getProviderCredentials("glm")).resolves.toMatchObject({ connectionId: "glm-ok" });
-    expect(mocks.getGlmUsage).toHaveBeenCalledWith("glm-key-dead", "glm", expect.anything());
+    expect(mocks.getGlmUsage).toHaveBeenCalledWith("glm-key-dead", "glm", expect.anything(), expect.objectContaining({ signal: expect.any(AbortSignal) }));
+  });
+
+  it.each(["glm", "glm-cn", "ollama"])("cancels %s advisory transport at the probe deadline, not the selection waiter's deadline", async provider => {
+    const budget = new AbortController();
+    const deadline = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(budget.signal).mockReturnValueOnce(deadline.signal);
+    const row = { id: `budget-${provider}`, provider, apiKey: "synthetic-budget", isActive: true };
+    mocks.getSettings.mockResolvedValue({ quotaAwareProviders: [provider] });
+    mocks.getProviderConnections.mockResolvedValue([row]);
+    const entered = Promise.withResolvers();
+    const probe = provider === "ollama" ? mocks.getOllamaUsage : mocks.getGlmUsage;
+    probe.mockImplementationOnce((_token, _provider, _policy, options) => {
+      entered.resolve(options?.signal);
+      return new Promise((_, reject) => options?.signal?.addEventListener("abort", () => reject(options.signal.reason), { once: true }));
+    });
+    try {
+      const selection = getProviderCredentials(provider);
+      const signal = await entered.promise;
+      budget.abort();
+      await expect(selection).resolves.toMatchObject({ connectionId: row.id });
+      expect(signal.aborted).toBe(false);
+      deadline.abort();
+      expect(signal.aborted).toBe(true);
+    } finally {
+      budget.abort();
+      deadline.abort();
+      timeout.mockRestore();
+    }
   });
 
   it("keeps a timed-out non-cancellable probe single-flight until the transport settles", async () => {
@@ -542,6 +570,26 @@ describe("strict per-connection quota caps (#6243)", () => {
       return {};
     });
     await expect(getProviderCredentials("codex", null, null, { signal: caller.signal })).resolves.toBeNull();
+    expect(mocks.updateProviderConnection).not.toHaveBeenCalled();
+  });
+
+  it("requires an explicit current Claude usage-credit opt-out even with advisory selection off and a preferred account", async () => {
+    const claude = { ...account, id: "credits-guard", authType: "oauth", provider: "claude", quotaCaps: { requireExtraUsageOff: true } };
+    const second = { ...claude, id: "unrestricted", accessToken: "synthetic-other", quotaCaps: null };
+    mocks.getProviderConnections.mockResolvedValue([claude, second]);
+    const quotas = { "session (5h)": { used: 0, total: 100, resetAt: sessionReset } };
+    for (const extraUsage of [undefined, null, {}, { is_enabled: "false" }, { monthly_limit: 0 },
+      { is_enabled: true, used_credits: 0 }, { is_enabled: false, isEnabled: true }]) {
+      mocks.getClaudeUsage.mockResolvedValueOnce({ quotas, extraUsage });
+      const selected = await getProviderCredentials("claude", null, "claude-opus-5-5", { preferredConnectionId: claude.id });
+      expect(selected.connectionId).toBe(second.id);
+    }
+    mocks.getProviderConnections.mockResolvedValue([claude]);
+    mocks.getClaudeUsage.mockResolvedValueOnce({ quotas, extraUsage: { is_enabled: false } })
+      .mockRejectedValueOnce(new Error("temporarily unavailable"));
+    expect((await getProviderCredentials("claude")).connectionId).toBe(claude.id);
+    expect(await getProviderCredentials("claude")).toMatchObject({ allRateLimited: true, lastErrorCode: 503, retryAfter: null });
+    expect(mocks.getClaudeUsage.mock.calls.every(([, , opts]) => opts.strict === true && opts.force === true)).toBe(true);
     expect(mocks.updateProviderConnection).not.toHaveBeenCalled();
   });
 

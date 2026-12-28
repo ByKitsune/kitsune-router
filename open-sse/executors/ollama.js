@@ -3,6 +3,8 @@ import { DefaultExecutor } from "./default.js";
 import { HTTP_STATUS, STREAM_FIRST_CHUNK_TIMEOUT_MS } from "../config/runtimeConfig.js";
 import { retryVetoResponses } from "../config/accountTransport.js";
 import { readMediaBody } from "../utils/mediaBody.js";
+import { completeErrorFraming } from "../utils/error.js";
+import { mergeOpenAIUsage } from "../translator/concerns/usage.js";
 import { SSE_LIMITS } from "../utils/sse.js";
 import { chatJsonResponse } from "./chatEnvelopeStream.js";
 import { FORMATS } from "../translator/formats.js";
@@ -26,6 +28,7 @@ async function streamJsonResponse(result, signal) {
     const bytes = await readMediaBody(result.response, {
       signal, maxBytes: SSE_LIMITS.eventChars, timeoutMs: STREAM_FIRST_CHUNK_TIMEOUT_MS,
     });
+    if (!completeErrorFraming(result.response, bytes.byteLength)) return invalidResponse();
     record = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
   } catch {
     signal?.throwIfAborted();
@@ -33,7 +36,7 @@ async function streamJsonResponse(result, signal) {
   }
   signal?.throwIfAborted();
   const failure = extractResponseError(record) || ollamaJsonFailure(record);
-  if (failure) return invalidResponse(failure, record?.usage || (record && ollamaUsage(record)));
+  if (failure) return invalidResponse(failure, record && mergeOpenAIUsage(ollamaUsage(record), record.usage));
   if (Array.isArray(record.choices)) {
     result.responseFormat = FORMATS.OPENAI;
     return chatJsonResponse(record, true);
@@ -55,22 +58,23 @@ export class OllamaExecutor extends DefaultExecutor {
     return native;
   }
 
+  incompleteSuccessResponse() {
+    return invalidResponse();
+  }
+
   async execute(args) {
     const result = await super.execute(args);
     const response = result.response;
     if (!response.ok) return result;
-    if (!response.body) result.response = invalidResponse();
-    else {
-      const type = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
-      if (type === "application/ndjson" || type === "application/jsonl") {
-        const headers = new Headers(response.headers);
-        headers.set("content-type", "application/x-ndjson");
-        result.response = new Response(response.body, { status: response.status, statusText: response.statusText, headers });
-      } else if (type === "application/json" && args.stream) {
-        result.response = await streamJsonResponse(result, args.signal);
-      } else if (type === "text/event-stream") {
-        result.responseFormat = FORMATS.OPENAI;
-      }
+    const type = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+    if (type === "application/ndjson" || type === "application/jsonl") {
+      const headers = new Headers(response.headers);
+      headers.set("content-type", "application/x-ndjson");
+      result.response = new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+    } else if (type === "application/json" && args.stream) {
+      result.response = await streamJsonResponse(result, args.signal);
+    } else if (type === "text/event-stream") {
+      result.responseFormat = FORMATS.OPENAI;
     }
     // A malformed/truncated accepted generation is not a rejected POST.
     retryVetoResponses.add(result.response);

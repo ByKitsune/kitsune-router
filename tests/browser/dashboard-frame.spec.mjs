@@ -91,6 +91,76 @@ test("landscape menus and Chat controls stay reachable above the phone dock", as
   await expectStationaryFrame(page);
 });
 
+test("a panned visual keyboard viewport keeps the draft, dock and page finder reachable without constraining zoom", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/dashboard/basic-chat");
+  const composer = page.getByPlaceholder("Message AI");
+  await composer.fill("Keep this draft");
+  const header = page.locator(".dashboard-context-header");
+  const send = page.getByRole("button", { name: "Send", exact: true });
+  // Simulate engines that leave the layout viewport at full size while a
+  // software keyboard reduces and pans the visual viewport.
+  const viewport = (height, offsetTop, scale = 1) => page.evaluate(values => {
+    for (const [field, value] of Object.entries(values)) {
+      Object.defineProperty(window.visualViewport, field, { configurable: true, value });
+    }
+    window.visualViewport.dispatchEvent(new Event("resize"));
+    window.visualViewport.dispatchEvent(new Event("scroll"));
+  }, { height, offsetTop, scale });
+  const bottom = async locator => {
+    const bounds = await locator.boundingBox();
+    return bounds.y + bounds.height;
+  };
+  await viewport(320, 28);
+  await expect.poll(async () => (await header.boundingBox()).y).toBe(28);
+  await expect.poll(() => bottom(dock(page))).toBe(348);
+  await expect(composer).toBeFocused();
+  await expect.poll(async () => (await composer.boundingBox()).y).toBeGreaterThanOrEqual(await bottom(header));
+  expect(await bottom(send)).toBeLessThanOrEqual((await dock(page).boundingBox()).y + 1);
+  await page.keyboard.press("Control+k");
+  const finder = page.getByRole("dialog", { name: "Find a page" });
+  await expect(finder.getByRole("searchbox")).toBeFocused();
+  await viewport(240, 16);
+  await expect.poll(() => bottom(finder)).toBeLessThanOrEqual(256);
+  await finder.getByRole("searchbox").press("ArrowUp");
+  const lastResult = finder.getByRole("link").last();
+  await expect(lastResult).toBeFocused();
+  expect((await lastResult.boundingBox()).y).toBeGreaterThanOrEqual(16);
+  expect(await bottom(lastResult)).toBeLessThanOrEqual(256);
+  await page.keyboard.press("Escape");
+  await expect(composer).toBeFocused();
+  await viewport(300, 84, 2);
+  await expect.poll(() => bottom(dock(page))).toBe(844);
+  await viewport(844, 0);
+  await expect(composer).toHaveValue("Keep this draft");
+  await expectStationaryFrame(page);
+});
+
+test("late update actions keep the active route in view and collapsing the rail retains keyboard focus", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 560 });
+  let release;
+  const waitForVersion = new Promise(resolve => { release = resolve; });
+  await page.route("**/api/version", async route => {
+    await waitForVersion;
+    await route.fulfill({ json: { hasUpdate: true, latestVersion: "2.0.0" } });
+  });
+  await page.goto("/dashboard/usage");
+  const usage = rail(page).getByRole("link", { name: "Usage", exact: true });
+  await expect(usage).toBeInViewport({ ratio: 0.95 });
+  release();
+  await expect(rail(page).getByRole("button", { name: "Update options" })).toBeVisible();
+  await expect(usage).toBeInViewport({ ratio: 0.95 });
+  const collapse = page.getByRole("button", { name: "Collapse navigation", exact: true });
+  await collapse.press("Enter");
+  const expand = rail(page).getByRole("button", { name: "Expand navigation", exact: true });
+  await expect(expand).toBeFocused();
+  await expect(expand).toBeInViewport({ ratio: 0.95 });
+  await expand.press("Enter");
+  await expect(collapse).toBeFocused();
+  await expect(usage).toBeInViewport({ ratio: 0.95 });
+  await expectStationaryFrame(page);
+});
+
 test("traversing a Usage tab does not restore stale scroll on the next sidebar visit", async ({ page }) => {
   await page.goto("/dashboard/profile");
   const main = page.locator("#dashboard-content");
@@ -106,6 +176,107 @@ test("traversing a Usage tab does not restore stale scroll on the next sidebar v
   await expect(page.locator("#settings-observability")).toBeVisible();
   await expect(main).toBeFocused();
   expect(await main.evaluate(element => element.scrollTop)).toBe(0);
+});
+
+test("Back and Forward restore separate provider visits after loading, but respect a new scroll command", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 680 });
+  let holdProviders;
+  await page.route("**/api/providers", async route => {
+    await holdProviders;
+    await route.fulfill({ json: { connections: [] } });
+  });
+  await page.route("**/api/provider-nodes", route => route.fulfill({ json: { nodes: [] } }));
+  await page.goto("/dashboard/providers");
+  const main = page.locator("#dashboard-content");
+  const library = page.getByRole("group", { name: "Provider library" });
+  const settings = page.locator("#settings-observability");
+  const at = value => expect.poll(() => main.evaluate(element => element.scrollTop)).toBe(value);
+  await expect(library).toBeVisible();
+  await main.evaluate(element => { element.scrollTop = 790; });
+  await at(790);
+  await rail(page).getByRole("link", { name: "Settings", exact: true }).click();
+  await expect(settings).toBeVisible();
+  await rail(page).getByRole("link", { name: "Providers", exact: true }).click();
+  await expect(library).toBeVisible();
+  await at(0);
+  await main.evaluate(element => { element.scrollTop = 370; });
+  await at(370);
+
+  for (const interrupt of [false, true]) {
+    await page.goBack();
+    await expect(settings).toBeVisible();
+    let release;
+    holdProviders = new Promise(resolve => { release = resolve; });
+    await page.goBack();
+    await expect(main.getByRole("status", { name: "Loading...", exact: true })).toBeVisible();
+    await expect(main).toBeFocused();
+    await at(0);
+    if (interrupt) await page.keyboard.press("Home");
+    release();
+    await expect(library).toBeVisible();
+    await at(interrupt ? 0 : 790);
+    await expectStationaryFrame(page);
+    if (!interrupt) {
+      await page.goForward();
+      await expect(settings).toBeVisible();
+      await page.goForward();
+      await expect(library).toBeVisible();
+      await at(370);
+    }
+  }
+});
+
+test("reduced effects persist independently of the rail, and the drawer can restore system defaults", async ({ page }) => {
+  await page.goto("/dashboard/usage");
+  await expect(page.getByRole("group", { name: "Usage period" })).toBeVisible();
+  const toggle = page.getByRole("switch", { name: "Reduce visual effects" });
+  const header = page.locator(".dashboard-context-header");
+  await toggle.press("Space");
+  await expect(toggle).toHaveAttribute("aria-checked", "true");
+  await expect(toggle).toBeFocused();
+  await expect(toggle).toHaveCSS("outline-style", "solid");
+  await expect(header).toHaveCSS("box-shadow", "none");
+  await expect(page.locator("[data-dashboard-page]")).toHaveCSS("animation-name", "none");
+  await page.getByRole("button", { name: "Collapse navigation", exact: true }).click();
+  await rail(page).getByRole("link", { name: "Settings", exact: true }).click();
+  await expect(page.locator("#dashboard-content")).toBeFocused();
+  await page.reload();
+  await expect(toggle).toHaveAttribute("aria-checked", "true");
+  await expect(page.getByRole("button", { name: "Expand navigation", exact: true })).toBeVisible();
+  await expect(header).toHaveCSS("box-shadow", "none");
+  await page.setViewportSize({ width: 390, height: 760 });
+  await dock(page).getByRole("button", { name: "More navigation" }).click();
+  await expect(toggle).toHaveAttribute("aria-checked", "true");
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-checked", "false");
+  await page.keyboard.press("Escape");
+  await expect(header).not.toHaveCSS("box-shadow", "none");
+  await expectStationaryFrame(page);
+});
+
+test("blocked local storage keeps effects usable without overriding OS motion or transparency preferences", async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(window, "localStorage", {
+      get() { throw new DOMException("Storage is blocked", "SecurityError"); },
+    });
+  });
+  const session = await page.context().newCDPSession(page);
+  await session.send("Emulation.setEmulatedMedia", { features: [
+    { name: "prefers-reduced-transparency", value: "reduce" },
+    { name: "prefers-reduced-motion", value: "reduce" },
+  ] });
+  await page.goto("/dashboard/usage");
+  await expect(page.getByRole("group", { name: "Usage period" })).toBeVisible();
+  const toggle = rail(page).getByRole("switch", { name: "Reduce visual effects" });
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-checked", "true");
+  await rail(page).getByRole("link", { name: "Settings", exact: true }).click();
+  await expect(page.locator("#settings-observability")).toBeVisible();
+  await expect(toggle).toHaveAttribute("aria-checked", "true");
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-checked", "false");
+  await expect(page.locator(".dashboard-context-header")).toHaveCSS("box-shadow", "none");
+  await expect(page.locator("[data-dashboard-page]")).toHaveCSS("animation-name", "none");
 });
 
 test("reduced transparency flattens chrome in both themes without losing focus or motion", async ({ page }) => {
@@ -162,5 +333,10 @@ test("the default dashboard renders local text and icon fonts without third-part
   // A rendered glyph occupies one slot, not the full width of its ligature text.
   await expect(icon).toBeVisible();
   expect(await icon.evaluate(element => element.offsetWidth / parseFloat(getComputedStyle(element).fontSize))).toBeLessThan(1.5);
+  // Navigation and the local page finder must not start a page-view tracker.
+  await rail(page).getByRole("link", { name: "Settings", exact: true }).click();
+  await expect(page.locator("#settings-observability")).toBeVisible();
+  await page.keyboard.press("Control+k");
+  await expect(page.getByRole("dialog", { name: "Find a page" }).getByRole("searchbox")).toBeFocused();
   expect([...external]).toEqual([]);
 });

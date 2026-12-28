@@ -385,6 +385,29 @@ describe("honest tool and safety terminals", () => {
     expect(output.error).toBeDefined();
     expect(tokens).toMatchObject(usage);
   });
+  it.each(["json", "sse", "forced"])("preserves a verified prompt block and its billed trailer in one %s batch", async mode => {
+    const batch = [
+      { response: { response_id: "r", promptFeedback: { blockReason: 0 },
+        prompt_feedback: { block_reason: 1, block_reason_message: "private reason" } } },
+      { response: { response_id: "r", usage_metadata: { ...metadata, candidates_token_count: 0 } } },
+      { response: { response_id: "foreign", usageMetadata: { promptTokenCount: 999 } } },
+    ];
+    const { output, http, tokens, status } = await buffered(mode, mode === "json" ? batch : [batch], F.OPENAI);
+    expect(http).toBe(400);
+    expect(output.error.code).toBe("upstream_request_blocked");
+    expect(JSON.stringify(output)).not.toMatch(/private reason|foreign/);
+    expect(status).toBe("error");
+    expect(tokens).toMatchObject({ prompt_tokens: 64, completion_tokens: 0 });
+  });
+
+  it.each([" block_reason_unspecified ", " 0 ", 0])("does not confuse an unassigned prompt enum %j with a denial", async blockReason => {
+    const records = [{ promptFeedback: { blockReason } },
+      { ...native([{ text: "provider answer" }], { finishReason: "STOP" }), usageMetadata: { promptTokenCount: 64, candidatesTokenCount: 8 } }];
+    const { outcome, wire, tokens } = await live(records, F.OPENAI);
+    expect(outcome.failed).toBe(false);
+    expect(wire).toContain("provider answer");
+    expect(tokens).toMatchObject(usage);
+  });
   it("does not leak prompt policy details or report a policy refusal as a network disconnect", async () => {
     const blocked = { response: { promptFeedback: null, prompt_feedback: { block_reason: "SAFETY", block_reason_message: "private diagnostic" },
       usage_metadata: { ...metadata, candidates_token_count: 0 } } };

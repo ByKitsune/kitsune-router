@@ -157,6 +157,33 @@ describe("exact provider catalog facts at the live capability reader", () => {
     expect(capabilities.getCapabilitiesForModel("kimi", model)).toMatchObject({ vision: false, contextWindow: 262144, maxOutput: 32768 });
   });
 
+  it("prefers a literal reseller row to a vendor leaf match, including a requested effort", async () => {
+    const model = "vendor/claude-opus-4-6";
+    await publish({ openrouter: { models: { [model]: {
+      modalities: { input: ["text"] }, tool_call: false, limit: { context: 90000, input: 88000, output: 2000 },
+    } } } }, []);
+    expect(capabilities.getCapabilitiesForModel("openrouter", `${model}(high)`)).toMatchObject({
+      vision: false, pdf: false, tools: false, contextWindow: 90000, maxInput: 88000, maxOutput: 2000,
+    });
+    expect(capabilities.getCapabilitiesForModel("openrouter", `other/${model.split("/")[1]}`)).toMatchObject({
+      vision: true, pdf: true, tools: true, contextWindow: 1000000,
+    });
+  });
+
+  it("updates an older unbundled secondary review without raising the NIM schema ceiling", async () => {
+    const provider = "nvidia", model = "deepseek-ai/deepseek-v4-flash";
+    const { getPublicModelMetadata, applyReviewedCapabilities } = await import("../../open-sse/providers/metadata/reviewed.js");
+    await publish({ nvidia: { models: { [model]: {
+      modalities: { input: ["text", "image"] }, limit: { context: 90000, output: 120000 },
+    } } } }, []);
+    const caps = capabilities.getCapabilitiesForModel(provider, model);
+    expect(caps).toMatchObject({ contextWindow: 90000, vision: true, maxOutput: 16384, thinkingFormat: "openai" });
+    expect(applyReviewedCapabilities(caps, provider, model)).toEqual(caps);
+    expect(getPublicModelMetadata(provider, model, caps).capabilityVerification).toMatchObject({
+      contextWindow: { kind: "catalog-reference" }, maxOutput: { kind: "primary-field-reference" },
+    });
+  });
+
   it("does not manufacture a bare alias from a lone namespaced upstream model", async () => {
     const built = await publish({ openrouter: { models: { "vendor/opaque-single": { modalities: { input: ["text", "image"] }, limit: { context: 500000, output: 32000 } } } } }, [
       { provider: "openrouter", model: "opaque-single", current },

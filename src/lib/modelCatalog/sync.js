@@ -11,6 +11,7 @@ import { getModelsDevProviderId } from "open-sse/providers/catalogProviders.js";
 import { proxyAwareFetch } from "open-sse/utils/proxyFetch.js";
 import { retryAfterDateMs } from "open-sse/services/accountFallback.js";
 import { waitForCatalogHeaders } from "@/shared/utils/catalogRequest.js";
+import { hasCatalogContinuation } from "open-sse/utils/modelCatalog.js";
 import { installSqlitePricingObservationStore } from "../db/repos/catalogPricingRepo.js";
 import { parseModelsDevCatalog, readModelsDevResponse } from "./pricingObservations.js";
 
@@ -24,6 +25,9 @@ const STARTUP_DELAY_MS = 60 * 1000;   // let the server boot and serve first req
 const INITIAL_RETRY_MS = 30_000;
 const MAX_RETRY_MS = 30 * 60 * 1000;
 const MAX_PENDING_DIALS = 2; // Allow recovery after one dial ignores cancellation without accumulating stuck requests.
+
+// Only locally constructed diagnostics may reach the sync API or console.
+class CatalogRequestFailure extends Error {}
 
 const MODALITY_BY_INPUT = { image: "vision", pdf: "pdf", audio: "audioInput", video: "videoInput" };
 const MODALITY_BY_OUTPUT = { image: "imageOutput", audio: "audioOutput" };
@@ -189,7 +193,6 @@ export function syncModelCatalog() {
   // backoff also resets the clock; it must not be followed by a redundant GET.
   clearTimeout(runtime.timer);
   runtime.timer = null;
-  runtime.retryAfter = null;
   state.running = true;
   const controller = new AbortController();
   runtime.syncController = controller;
@@ -198,6 +201,7 @@ export function syncModelCatalog() {
     runtime.syncController = null;
     state.running = false;
     if (!state.lastError) {
+      runtime.retryAfter = null;
       runtime.retryMs = INITIAL_RETRY_MS;
       schedule(SYNC_INTERVAL_MS);
     } else {
@@ -214,19 +218,18 @@ async function recoverCatalogPricing(signal) {
     signal.throwIfAborted();
     const { recoverUnpricedUsage } = await import("@/lib/db/repos/usageRepo.js");
     return await recoverUnpricedUsage(signal);
-  } catch (error) {
+  } catch {
     if (signal.aborted) return null;
-    const message = error?.message || String(error);
-    console.warn(`[modelCatalog] pricing recovery failed: ${message}`);
-    return { error: message };
+    console.warn("[modelCatalog] pricing recovery failed");
+    return { error: "Pricing recovery failed" };
   }
 }
 
 async function fetchCatalog(signal) {
   signal.throwIfAborted();
-  if (runtime.pendingDials >= MAX_PENDING_DIALS) throw new Error("Previous catalog connections have not settled");
+  if (runtime.pendingDials >= MAX_PENDING_DIALS) throw new CatalogRequestFailure("Previous catalog connections have not settled");
   const deadline = new AbortController();
-  const timer = setTimeout(() => deadline.abort(new DOMException("Catalog request timed out", "TimeoutError")), FETCH_TIMEOUT_MS);
+  const timer = setTimeout(() => deadline.abort(new CatalogRequestFailure("Catalog request timed out")), FETCH_TIMEOUT_MS);
   const requestSignal = AbortSignal.any([signal, deadline.signal]);
   try {
     const request = proxyAwareFetch(CATALOG_URL, {
@@ -234,11 +237,15 @@ async function fetchCatalog(signal) {
     });
     runtime.pendingDials++;
     const response = await waitForCatalogHeaders(request.finally(() => { runtime.pendingDials--; }), requestSignal);
-    if (response.status !== 200) {
+    if (response.status !== 200 || hasCatalogContinuation(response.headers)) {
       void response.body?.cancel().catch(() => {});
-      if (response.status === 304) throw new Error("Pricing refresh requires a complete catalog response");
-      if (response.status === 429 || response.status === 503) runtime.retryAfter = retryAfterDateMs(response.headers.get("retry-after"));
-      throw new Error(`HTTP ${response.status}`);
+      if (response.status === 304 || response.status === 200) throw new CatalogRequestFailure("Pricing refresh requires a complete catalog response");
+      if (response.status === 429 || response.status === 503) {
+        // A failed manual attempt must not shorten the server's earlier hint.
+        const retryAt = retryAfterDateMs(response.headers.get("retry-after"));
+        if (retryAt) runtime.retryAfter = Math.max(runtime.retryAfter || 0, Math.min(retryAt, Date.now() + SYNC_INTERVAL_MS));
+      }
+      throw new CatalogRequestFailure(`HTTP ${response.status}`);
     }
     const bytes = await readModelsDevResponse(response, requestSignal);
     requestSignal.throwIfAborted();
@@ -249,10 +256,13 @@ async function fetchCatalog(signal) {
 }
 
 async function runSync(signal) {
+  let failure = "Catalog request failed";
   try {
     const { bytes, etag, syncedAt } = await fetchCatalog(signal);
     signal.throwIfAborted();
+    failure = "Invalid models.dev catalog";
     const catalog = parseModelsDevCatalog(bytes);
+    failure = "Catalog publication failed";
     const entries = await collectEntries();
     signal.throwIfAborted();
     const { models, providers } = build(catalog, entries);
@@ -264,8 +274,11 @@ async function runSync(signal) {
       retrieval: "validated-https-response",
     }, signal);
 
-    writeAtomic(CATALOG_FILE, serialized);
+    signal.throwIfAborted();
+    // The router reads CATALOG_FILE. Keep its last working snapshot if the
+    // auxiliary publication fails; never claim the failed capture was installed.
     writeAtomic(CATALOG_RAW_FILE, JSON.stringify(slim(catalog)));
+    writeAtomic(CATALOG_FILE, serialized);
 
     state.etag = etag;
     state.fileVersion = CATALOG_VERSION;
@@ -289,7 +302,7 @@ async function runSync(signal) {
     return result;
   } catch (error) {
     if (signal.aborted) return null;
-    state.lastError = error?.message || String(error);
+    state.lastError = error instanceof CatalogRequestFailure ? error.message : failure;
     console.log(`[modelCatalog] sync failed: ${state.lastError}`);
     return null;
   }

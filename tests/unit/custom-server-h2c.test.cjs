@@ -213,6 +213,95 @@ test("applies a body limit and an absolute read deadline before handling h2c req
   }
 });
 
+// Exercise the real IncomingMessage and socket close paths. Holding a reply
+// after EOF distinguishes a live generation from an unfinished upload.
+test("shares one in-flight byte budget across listeners, upgrades and chunked requests", async () => {
+  const original = http.createServer;
+  const name = "KITSUNE_ROUTER_HTTP_MAX_IN_FLIGHT_BODY_BYTES";
+  const saved = process.env[name];
+  process.env[name] = "8";
+  delete require.cache[require.resolve("../../custom-server.js")];
+  require("../../custom-server.js");
+  const reached = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const closed = Promise.withResolvers();
+  const aborted = Promise.withResolvers();
+  const completed = [];
+  const handler = async (req, res) => {
+    const parts = [];
+    try {
+      for await (const chunk of req) parts.push(chunk);
+    } catch {
+      return; // Partial uploads must not enter dispatch.
+    }
+    if (res.headersSent) return;
+    completed.push([req.url, Buffer.concat(parts).toString()]);
+    if (req.url === "/hold") {
+      reached.resolve();
+      await release.promise;
+    }
+    if (req.url === "/cancel") {
+      req.socket.once("close", closed.resolve);
+      aborted.resolve();
+      return;
+    }
+    res.end("ok");
+  };
+  const servers = [http.createServer(handler), http.createServer(handler)];
+  for (const server of servers) server.on("upgrade", (_req, socket) => socket.destroy());
+  function post(url, body, { upgrade, chunked, headers = [] } = {}) {
+    const port = servers[url === "/hold" ? 0 : 1].address().port;
+    const socket = net.createConnection({ host: "127.0.0.1", port });
+    const response = new Promise((resolve, reject) => {
+      const chunks = [];
+      socket.setTimeout(3000, () => socket.destroy(new Error("admission deadline exceeded")));
+      socket.once("connect", () => socket.write([
+        `POST ${url} HTTP/1.1`, `Host: 127.0.0.1:${port}`,
+        ...(upgrade ? ["Connection: Upgrade, HTTP2-Settings", "Upgrade: h2c", "HTTP2-Settings: AAEAAEAAAAIAAAAA"] : ["Connection: close"]),
+        chunked ? "Transfer-Encoding: chunked" : `Content-Length: ${Buffer.byteLength(body)}`,
+        ...headers, "", body,
+      ].join("\r\n")));
+      socket.on("data", data => chunks.push(data));
+      socket.once("error", reject);
+      socket.once("close", () => resolve(Buffer.concat(chunks).toString()));
+    });
+    return { response, socket };
+  }
+  try {
+    await Promise.all(servers.map(server => new Promise(resolve => server.listen(0, "127.0.0.1", resolve))));
+    const hold = post("/hold", "123456");
+    await reached.promise;
+    for (const [key, body, flags] of [
+      ["known", "123", {}], ["upgrade", "123", { upgrade: true }],
+      ["chunked", "2\r\n{}\r\n1\r\nx\r\n0\r\n\r\n", { chunked: true }],
+      ["gzip", "1", { headers: ["Content-Encoding: GZip"] }],
+      ["zstd", "1", { headers: ["Content-Encoding: zstd"] }],
+    ]) {
+      const rejected = await post(`/${key}`, body, flags).response;
+      assert.match(rejected, /^HTTP\/1\.1 503 /);
+      assert.match(rejected, /\r\nRetry-After: 1\r\n/i);
+      assert.match(rejected, /\r\nConnection: close\r\n/i);
+      if (!flags.upgrade) assert.match(rejected, /"code":"request_body_capacity"/);
+    }
+    assert.match(await post("/exact", "{}", { upgrade: true }).response, /^HTTP\/1\.1 200 /);
+    assert.match(await post("/stream", "1\r\na\r\n1\r\nb\r\n0\r\n\r\n", { chunked: true }).response, /^HTTP\/1\.1 200 /);
+    assert.deepEqual(completed, [["/hold", "123456"], ["/exact", "{}"], ["/stream", "ab"]]);
+    release.resolve();
+    assert.match(await hold.response, /^HTTP\/1\.1 200 /);
+    const cancel = post("/cancel", "12345678");
+    await aborted.promise;
+    cancel.socket.destroy();
+    await Promise.all([closed.promise, cancel.response]);
+    assert.match(await post("/reused", "12345678").response, /^HTTP\/1\.1 200 /);
+  } finally {
+    release.resolve();
+    for (const server of servers) server.closeAllConnections?.();
+    await Promise.all(servers.map(server => new Promise(resolve => server.close(resolve))));
+    http.createServer = original;
+    if (saved === undefined) delete process.env[name]; else process.env[name] = saved;
+  }
+});
+
 test("bounds ordinary request bodies while preserving streaming delivery", async () => {
   const originalCreateServer = http.createServer;
   const keys = ["KITSUNE_ROUTER_HTTP_MAX_BODY_BYTES", "KITSUNE_ROUTER_HTTP_BODY_DEADLINE_MS"];

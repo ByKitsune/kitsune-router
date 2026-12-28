@@ -8,8 +8,9 @@ export const requestLogContext = globalThis[Symbol.for("kitsunerouter.requestLog
 // returned. Restore only the diagnostic scope, not the caller's entire context.
 export function bindRequestLogContext(callback) {
   const context = requestLogContext.getStore();
-  if (!context) return callback;
-  return (...args) => requestLogContext.run(context, callback, ...args);
+  // An unscoped stream can also be consumed inside a different request.
+  // Explicitly restore the absence of a scope rather than borrowing that ID.
+  return callback && ((...args) => requestLogContext.run(context, callback, ...args));
 }
 
 export function requestLogPrefix(context) {

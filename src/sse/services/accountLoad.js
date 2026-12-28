@@ -53,6 +53,38 @@ export function leastBusyAccounts(provider, candidates, rotateTies) {
   return available;
 }
 
+// Rendezvous hashing gives each conversation a stable order over account IDs.
+// Removing an unavailable row cannot move sessions owned by a healthy row;
+// when the row returns, only its own sessions move back. Hash the conversation
+// once, not once per candidate, and never retain a caller's session identifier.
+function stickyScore(id, seed) {
+  return globalThis.Bun.hash.xxHash32(id, seed);
+}
+
+export function chooseStickyAccount(candidates, sessionKey) {
+  if (!sessionKey || candidates.length < 2) return candidates[0];
+  const seed = globalThis.Bun.hash.xxHash32(sessionKey);
+  let best;
+  let highest = -1;
+  for (const row of candidates) {
+    const score = stickyScore(row.id, seed);
+    if (score > highest || (score === highest && row.id < best.id)) {
+      best = row;
+      highest = score;
+    }
+  }
+  return best;
+}
+
+// The offline planner needs the complete fallback order; live dispatch only
+// needs one winner and must recheck eligibility before choosing the next.
+export function orderStickyAccounts(candidates, sessionKey) {
+  const seed = globalThis.Bun.hash.xxHash32(sessionKey);
+  const ranked = candidates.map(row => ({ row, score: stickyScore(row.id, seed) }));
+  ranked.sort((a, b) => b.score - a.score || (a.row.id < b.row.id ? -1 : a.row.id > b.row.id ? 1 : 0));
+  return ranked.map(entry => entry.row);
+}
+
 // The selector lock covers candidate ordering and the subsequent DB write.
 // On equal times use the cyclic successor; sorting by timestamp alone can
 // repeatedly select the first row during a fast burst with a fixed clock.

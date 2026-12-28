@@ -1,6 +1,7 @@
 import { buildModelsList } from "../route.js";
 import { findAdvertisedModel } from "../providerScope.js";
 import { getCachedPublicModels } from "@/lib/modelsResponseCache.js";
+import { waitForProbe } from "@/lib/network/probeResponse.js";
 import { API_CORS_HEADERS } from "@/shared/utils/cors.js";
 import { errorResponse } from "open-sse/utils/error.js";
 
@@ -43,32 +44,40 @@ function json(data, options = {}) {
  * GET /v1/models/{provider}/{model} - OpenAI-compatible single model lookup.
  * Supported kinds: image, tts, stt, embedding, image-to-text, web.
  */
-export async function GET(_request, { params }) {
+export async function GET(request, { params }) {
   try {
     const { model } = await params;
+    request?.signal?.throwIfAborted();
     const path = Array.isArray(model) ? model : [model];
     // Next has already decoded each path component. A literal percent in
     // a native ID is data, not a second URL-encoded routing directive.
-    const identifier = path.filter(Boolean).join("/");
+    const identifier = path.join("/");
     const kindFilter = path.length === 1 && Object.hasOwn(KIND_SLUG_MAP, path[0]) ? KIND_SLUG_MAP[path[0]] : null;
 
+    const read = load => request?.signal ? waitForProbe(load, request.signal) : load();
     if (kindFilter) {
-      const data = await buildModelsList(kindFilter);
+      const data = await read(() => buildModelsList(kindFilter));
       return json({ object: "list", data });
     }
 
     // A warm chat entry already includes the selected account's metadata.
     // On a miss, only the requested provider or combo may need live I/O.
+    const attempt = {};
     const matchedModel = identifier && (findAdvertisedModel(await getCachedPublicModels(), identifier)
-      || findAdvertisedModel(await buildModelsList(ALL_KINDS, Date.now(), identifier), identifier));
+      || findAdvertisedModel(await read(() => buildModelsList(ALL_KINDS, Date.now(), identifier, attempt)), identifier)
+      || attempt.matched);
 
+    if (!matchedModel && attempt.incomplete) {
+      return errorResponse(503, "The model catalog could not be verified. Try again shortly.", { code: "model_discovery_unavailable" });
+    }
     if (!matchedModel) {
       return errorResponse(404, "The requested model is not advertised. Select a model from /v1/models or check your custom declaration.", { code: "model_not_found" });
     }
 
     return json(matchedModel);
   } catch (error) {
-    console.log("Error fetching model:", error);
-    return errorResponse(500, "Model discovery is temporarily unavailable. Try again shortly.", { code: "model_discovery_unavailable" });
+    if (request?.signal?.aborted) return new Response(null, { status: 499 });
+    const status = error?.code === "MODEL_DISCOVERY_CHANGED" ? 503 : 500;
+    return errorResponse(status, "Model discovery is temporarily unavailable. Try again shortly.", { code: "model_discovery_unavailable" });
   }
 }

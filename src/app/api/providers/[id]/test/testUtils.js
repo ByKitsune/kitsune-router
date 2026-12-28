@@ -2,8 +2,9 @@ import { getProviderConnectionById, updateProviderConnection } from "@/lib/local
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { validateAudioKey } from "@/lib/network/audioKeyValidation.js";
 import { probeSignal } from "@/lib/network/probeResponse.js";
-import { isAnthropicCompatibleProvider, isOpenAICompatibleProvider } from "@/shared/constants/providers";
-import { supportsQuotaCaps } from "@/shared/utils/quotaCaps.js";
+import { isAnthropicCompatibleProvider, isOpenAICompatibleProvider, isCustomEmbeddingProvider } from "@/shared/constants/providerNodeTypes.js";
+import { getConnectionHoldStatus } from "@/shared/utils/connectionStatus.js";
+import { isConnectionPaused, supportsQuotaCaps } from "@/shared/utils/quotaCaps.js";
 import { checkAndRefreshToken } from "@/sse/services/tokenRefresh.js";
 import { recordClaudeAccessFailure } from "@/sse/services/claudeConnectionState.js";
 import { PROVIDERS, PROVIDER_OAUTH } from "open-sse/config/providers.js";
@@ -20,14 +21,21 @@ import { validateTokenRouterKey } from "open-sse/services/tokenRouterValidation.
 import { getEnvProxyUrl } from "open-sse/utils/proxyFetch.js";
 import { getAccountRoutingPolicy, hasAccountProxyPolicy } from "open-sse/utils/accountTransport.js";
 import { checkAccount } from "./providerChecks.js";
-import { catalogRows, compatibleCatalog, fetchProbe, inconclusive, probeFailure, readMetadata } from "./probeTransport.js";
+import { catalogRows, compatibleCatalog, fetchProbe, inconclusive, probeFailure, readMetadata, validProbeKey } from "./probeTransport.js";
 
 const REFRESHABLE = new Set(["claude", "codex", "gemini-cli", "antigravity", "cline", "kiro", "kimi", "kimi-coding",
   "codebuddy-cn", "codebuddy-intl", "grok-cli"]);
-const HEALTH_FIELDS = ["testStatus", "lastTested", "lastError", "lastErrorAt", "errorCode", "rateLimitedUntil", "backoffLevel", "quotaCaps"];
+const HEALTH_FIELDS = ["testStatus", "lastTested", "lastError", "lastErrorAt", "errorCode", "rateLimitedUntil", "backoffLevel",
+  "quotaCaps", "pausedUntil", "providerAccessFailure", "claudeAccessFailure"];
 const officialOnly = () => ({ valid: false, error: "Use the official agent.", statusCode: 403, code: "official_agent_required" });
 const stale = () => inconclusive("Connection changed during verification. Test it again.", 409);
 const cancelled = () => inconclusive("Connection test cancelled.", 499);
+
+function unavailable(connection) {
+  if (connection.isActive === false) return { valid: false, skipped: true, statusCode: 409, code: "probe_disabled", error: "Connection disabled." };
+  if (isConnectionPaused(connection)) return { valid: false, skipped: true, statusCode: 409, code: "probe_paused", error: "Connection paused." };
+  return null;
+}
 
 function isKey(connection) {
   return /^api_?key$/i.test(connection.authType) || connection.authType === "cookie"
@@ -40,8 +48,16 @@ export async function testApiKeyConnection(connection, effectiveProxy = null, { 
   try {
     signal.throwIfAborted();
     if (requiresOfficialAgent(provider)) return officialOnly();
+    const skipped = unavailable(connection);
+    if (skipped) return skipped;
+    if (getConnectionHoldStatus(connection)) return inconclusive("Connection requires operator action.", 409);
     if (PROVIDERS[provider]?.noAuth) return { valid: true, error: null, skipped: true };
-    if (provider !== "ollama-local" && (typeof apiKey !== "string" || !apiKey.trim() || /[\r\n]/.test(apiKey))) {
+    // A Vertex credential may be a multiline document, not a malformed
+    // bearer token. The saved check cannot renew a borrowed grant.
+    if (provider === "vertex" || provider === "vertex-partner") {
+      return { ...inconclusive("Use the credential editor to verify this Vertex credential.", 400), code: "probe_unsupported" };
+    }
+    if (!(provider === "ollama-local" && (apiKey == null || apiKey === "")) && !validProbeKey(apiKey)) {
       return { valid: false, error: "Missing or invalid API key", statusCode: 401 };
     }
     if (effectiveProxy == null && hasAccountProxyPolicy(getAccountRoutingPolicy(connection))) {
@@ -50,9 +66,9 @@ export async function testApiKeyConnection(connection, effectiveProxy = null, { 
       if (!hasAccountProxyPolicy(effectiveProxy)) return inconclusive("The configured connection proxy is unavailable.", 503);
     }
     const context = { proxy: effectiveProxy, signal, request };
-    if (isOpenAICompatibleProvider(provider) || isAnthropicCompatibleProvider(provider)) {
+    if (isOpenAICompatibleProvider(provider) || isAnthropicCompatibleProvider(provider) || isCustomEmbeddingProvider(provider)) {
       const result = await compatibleCatalog(connection, context);
-      return result.valid ? { valid: true, error: null } : result;
+      return result.valid ? { valid: true, error: null, verification: "catalog" } : result;
     }
     switch (provider) {
       case "deepgram":
@@ -73,7 +89,7 @@ export async function testApiKeyConnection(connection, effectiveProxy = null, { 
         };
         const result = provider === "tokenrouter" ? await validateTokenRouterKey(apiKey, fetcher)
           : await validateFalApiKey(apiKey, fetcher, { signal });
-        if (result.valid) return result;
+        if (result.valid) return { ...result, verification: "catalog" };
         return { ...result, statusCode, ...(![401, 403].includes(statusCode) && { inconclusive: true }) };
       }
       default:
@@ -113,6 +129,9 @@ async function testOAuthConnection(connection, context) {
       && updated.lastRefreshAt === connection.lastRefreshAt && updated.refreshToken === connection.refreshToken
       && getCredentialExpiryMs(updated) === getCredentialExpiryMs(connection))) return false;
     connection = updated;
+    // The refreshed fence describes the grant actually committed by the
+    // credential manager. It may have rotated without changing registration.
+    if (updated._writeFence) await ensureCurrent(updated._writeFence.connection, updated._writeFence.importRevision, signal);
     return true;
   };
   let refreshed = false;
@@ -126,6 +145,7 @@ async function testOAuthConnection(connection, context) {
 
   let result = await probeOAuth(connection, context);
   if (result.statusCode === 401 && !result.claudeAccessFailure && !result.providerAccessFailure && canRefresh && !refreshed) {
+    await ensureCurrent(connection, connection._writeFence?.importRevision, signal);
     refreshed = await refresh(true);
     if (!refreshed) return inconclusive("Could not refresh the rejected access token.", 503);
     result = await probeOAuth(connection, context);
@@ -139,9 +159,19 @@ async function testOAuthConnection(connection, context) {
 function matchesSelection(connection, selected, importRevision) {
   if (importRevision != null && importRevision !== connection._writeFence?.importRevision) return false;
   if (!selected) return true;
-  return connection.isActive !== false && ["id", "provider", "authType", "credentialEpoch", "apiKey", "accessToken", "refreshToken"]
+  return ["id", "provider", "authType", "credentialEpoch", "apiKey", "accessToken", "refreshToken"]
     .every(key => connection[key] === selected[key])
     && JSON.stringify(connection.providerSpecificData) === JSON.stringify(selected.providerSpecificData);
+}
+
+async function ensureCurrent(selected, revision, signal) {
+  signal.throwIfAborted();
+  const current = await getProviderConnectionById(selected.id);
+  signal.throwIfAborted();
+  if (!current || unavailable(current) || getConnectionHoldStatus(current) || !matchesSelection(current, selected, revision)
+    || JSON.stringify(current.quotaCaps) !== JSON.stringify(selected.quotaCaps)) {
+    throw Object.assign(new Error("Stale probe"), { code: "STALE_CONNECTION_WRITE" });
+  }
 }
 
 async function saveProbeHealth(connection, result, context, testedAt) {
@@ -177,7 +207,7 @@ async function saveProbeHealth(connection, result, context, testedAt) {
     expected,
     expectedValues: Object.fromEntries(HEALTH_FIELDS.map(field => [field, original[field]])),
     expectedModelLocks: Object.fromEntries(locks),
-    resolveHealth: () => context.signal.aborted ? null : patch,
+    resolveHealth: current => context.signal.aborted || unavailable(current) || getConnectionHoldStatus(current) ? null : patch,
   });
   if (updated === null) throw Object.assign(new Error("Stale probe"), { code: "STALE_CONNECTION_WRITE" });
 }
@@ -186,9 +216,10 @@ export async function testSingleConnection(id, { request, signal: callerSignal =
   const start = Date.now();
   const signal = probeSignal(callerSignal);
   const finish = result => ({ ...result, latencyMs: Date.now() - start, testedAt: new Date().toISOString() });
+  let connection;
   try {
     signal.throwIfAborted();
-    const connection = await getProviderConnectionById(id);
+    connection = await getProviderConnectionById(id);
     signal.throwIfAborted();
     if (!connection) return finish({ valid: false, error: "Connection not found", statusCode: 404 });
     if (!matchesSelection(connection, selected, importRevision)) return finish(stale());
@@ -200,10 +231,13 @@ export async function testSingleConnection(id, { request, signal: callerSignal =
     }
     const saved = providerAccessDetails(connection.providerAccessFailure, connection.provider);
     if (saved) return finish({ valid: false, error: saved.message, statusCode: saved.status, code: saved.code });
-    if (connection.testStatus === "restricted" || connection.testStatus === "needs_reauth") {
-      return finish({ valid: false, error: connection.testStatus === "restricted" ? "Account restricted. Check access with the provider." : "Sign in again to verify this account.",
-        statusCode: connection.testStatus === "restricted" ? 403 : 401 });
+    const hold = getConnectionHoldStatus(connection);
+    if (hold) {
+      return finish({ valid: false, error: hold === "restricted" ? "Account restricted. Check access with the provider." : "Sign in again to verify this account.",
+        statusCode: hold === "restricted" ? 403 : 401 });
     }
+    const skipped = unavailable(connection);
+    if (skipped) return finish(skipped);
     if (PROVIDERS[connection.provider]?.noAuth) return finish({ valid: true, error: null, skipped: true });
     const capped = supportsQuotaCaps(connection.provider) && connection.quotaCaps != null;
     if (capped && isKey(connection)) return finish(inconclusive("Synthetic probes are disabled for connections with quota caps.", 409));
@@ -213,6 +247,7 @@ export async function testSingleConnection(id, { request, signal: callerSignal =
       || (!hasAccountProxyPolicy(proxy) && hasAccountProxyPolicy(getAccountRoutingPolicy(connection)))) {
       return finish(inconclusive("The configured connection proxy is unavailable.", 503));
     }
+    await ensureCurrent(connection, connection._writeFence?.importRevision, signal);
     const context = { proxy, request, signal };
     let result;
     if (capped && connection.provider === "codex") {
@@ -229,12 +264,15 @@ export async function testSingleConnection(id, { request, signal: callerSignal =
     // Never serialize a credential fence, grant, URL or provider response.
     const { valid, error, code, statusCode, inconclusive: uncertain, refreshed } = result;
     const report = finish({ valid, error, refreshed: !!refreshed, ...(code && { code }), ...(statusCode && { statusCode }),
-      ...(uncertain && { inconclusive: true }) });
-    if (!uncertain && (!capped || result.providerAccessFailure) && !result.skipped) await saveProbeHealth(connection, result, context, report.testedAt);
+      ...(valid && { verification: result.verification || "metadata" }), ...(uncertain && { inconclusive: true }) });
+    if (!uncertain && (!capped || result.providerAccessFailure) && !result.skipHealth && !result.skipped) {
+      await saveProbeHealth(connection, result, context, report.testedAt);
+    }
     return report;
   } catch (error) {
     if (callerSignal?.aborted) return finish(cancelled());
-    if (error?.providerAccessFailure) return finish({ valid: false, error: error.message, statusCode: error.status, code: error.code });
+    const denial = providerAccessDetails(error?.providerAccessFailure, connection?.provider);
+    if (denial) return finish({ valid: false, error: denial.message, statusCode: denial.status, code: denial.code });
     const restriction = claudeAccessDetails(error?.claudeAccessFailure);
     if (restriction) return finish({ valid: false, error: restriction.message, statusCode: restriction.status });
     return finish(probeFailure(error, signal));

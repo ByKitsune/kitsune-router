@@ -3,7 +3,7 @@ import { readOutputTokenCap } from "../formats/maxTokens.js";
 import { normalizeResponsesInput, normalizeToolParameters } from "../formats/responsesApi.js";
 import { RESPONSES_ITEM, RESPONSES_TOOL } from "../schema/index.js";
 import { translateOpenAIToolChoice } from "./openAIToolChoice.js";
-import { responsesCallIdMapper } from "./responsesCallId.js";
+import { normalizeFunctionArguments, responsesCallIdMapper } from "./responsesCallId.js";
 import { isExplicitToolMediaPart, normalizeMediaPart } from "./multimodal.js";
 
 const isRecord = value => value != null && typeof value === "object" && !Array.isArray(value);
@@ -45,16 +45,18 @@ export function prepareOpenCodeResponses(body) {
   let mapId;
   body.input = body.input.map((item, index) => {
     const call = item?.type === RESPONSES_ITEM.FUNCTION_CALL;
-    if (!call && item?.type !== RESPONSES_ITEM.FUNCTION_CALL_OUTPUT) return item;
+    const custom = item?.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL;
+    if (!call && !custom && item?.type !== RESPONSES_ITEM.FUNCTION_CALL_OUTPUT &&
+        item?.type !== RESPONSES_ITEM.CUSTOM_TOOL_CALL_OUTPUT) return item;
     if (typeof item.call_id !== "string" || !item.call_id.trim()) unsupported(`input.${index}.call_id`);
     mapId ??= responsesCallIdMapper({ input: body.input });
     const call_id = mapId(item.call_id, `input.${index}.call_id`);
-    const field = call ? "arguments" : "output";
-    const value = item[field];
-    if (typeof value === "string" || (!call && Array.isArray(value))) {
-      return call_id === item.call_id ? item : { ...item, call_id };
+    const field = call ? "arguments" : custom ? "input" : "output";
+    const value = call ? normalizeFunctionArguments(item.arguments, item.status) : item[field];
+    if (typeof value === "string" || (!call && !custom && Array.isArray(value))) {
+      return call_id === item.call_id && value === item[field] ? item : { ...item, call_id, [field]: value };
     }
-    if (value === undefined || (call && !isRecord(value))) unsupported(`input.${index}.${field}`);
+    if (value === undefined || custom || (call && !isRecord(value))) unsupported(`input.${index}.${field}`);
     if (!call && [RESPONSES_ITEM.INPUT_IMAGE, RESPONSES_ITEM.INPUT_FILE, RESPONSES_ITEM.INPUT_TEXT].includes(value?.type)) {
       return { ...item, call_id, output: [value] };
     }

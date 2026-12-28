@@ -1,9 +1,10 @@
+import { isDeepStrictEqual } from "node:util";
 import { register } from "../index.js";
 import { FORMATS } from "../formats.js";
-import { ROLE, OPENAI_BLOCK, OPENAI_FINISH } from "../schema/index.js";
+import { ROLE, OPENAI_BLOCK, OPENAI_FINISH, CLAUDE_STOP } from "../schema/index.js";
 import { buildChunk } from "../concerns/chunk.js";
 import { ollamaUsage } from "../concerns/ollamaUsage.js";
-import { isValidStreamIndex } from "../../utils/sse.js";
+import { isValidStreamIndex, SSE_LIMITS } from "../../utils/sse.js";
 import { parseChatToolInput } from "../../utils/chatToolCalls.js";
 import { fallbackToolCallId } from "../concerns/toolCall.js";
 import { toOpenAIFinish } from "../concerns/finishReason.js";
@@ -20,8 +21,8 @@ import { toOpenAIFinish } from "../concerns/finishReason.js";
  *  "choices": [{"index": 0, "delta": {"content": "..."}, "finish_reason": null}]}
  */
 export function ollamaToOpenAIResponse(chunk, state) {
-  if (!chunk || typeof chunk !== "object") return null;
-  if ((chunk.done != null && typeof chunk.done !== "boolean") || failedStop(chunk.done_reason)) {
+  if (!chunk || typeof chunk !== "object" || state.ollama?.finished) return null;
+  if ((chunk.done != null && typeof chunk.done !== "boolean") || !validStop(chunk.done_reason)) {
     throw new TypeError("Invalid Ollama completion marker");
   }
   if (chunk.message != null && !validMessage(chunk.message)) throw new TypeError("Invalid Ollama chat message");
@@ -54,12 +55,17 @@ export function ollamaToOpenAIResponse(chunk, state) {
   
   // Convert Ollama tool_calls to OpenAI format
   if (toolCalls) {
-    state.hadToolCalls = true;
-    delta.tool_calls = convertToolCalls(toolCalls, state.ollama);
+    const calls = convertToolCalls(toolCalls, state.ollama);
+    if (!calls) throw new TypeError("Invalid Ollama tool call");
+    if (calls.length) delta.tool_calls = calls;
+    else if (!chunk.done && !content && !thinking) return null;
   }
 
   if (chunk.done) {
-    const finishReason = ollamaFinish(chunk.done_reason, state.hadToolCalls);
+    const hasTools = !!state.ollama.toolIndices?.size;
+    const finishReason = ollamaFinish(chunk.done_reason, hasTools);
+    if (!hasTools && finishReason === OPENAI_FINISH.TOOL_CALLS) throw new TypeError("Missing Ollama tool call");
+    state.ollama.finished = true;
     const doneChunk = buildChunk({ id, created, model }, delta, finishReason);
     const usage = ollamaUsage(chunk);
     if (usage) doneChunk.usage = usage;
@@ -74,33 +80,32 @@ function ollamaFinish(reason, hasTools) {
   return hasTools && finish === OPENAI_FINISH.STOP ? OPENAI_FINISH.TOOL_CALLS : finish;
 }
 
-function failedStop(reason) {
-  return reason === "error" || reason === "network_error" || reason === "cancelled" || reason === "timeout";
+const ollamaStops = new Set([...Object.values(OPENAI_FINISH), CLAUDE_STOP.MAX_TOKENS, CLAUDE_STOP.TOOL_USE]);
+function validStop(reason) {
+  return reason == null || reason === "" || ollamaStops.has(reason);
 }
 
 function validMessage(msg) {
   return msg && typeof msg === "object" && !Array.isArray(msg)
+    && (msg.role == null || msg.role === ROLE.ASSISTANT)
     && (msg.content == null || typeof msg.content === "string")
     && (msg.thinking == null || typeof msg.thinking === "string")
     && (msg.tool_calls == null || Array.isArray(msg.tool_calls));
-}
-
-function validToolCall(call) {
-  return typeof call?.function?.name === "string" && !!call.function.name.trim()
-    && (call.function.arguments === undefined || parseChatToolInput(call.function.arguments) !== null);
 }
 
 // OpenAI-compatible JSON responses from local relays have their own terminal
 // and usage shapes. Only a native /api/chat body requires `done: true`.
 export function ollamaJsonFailure(body) {
   if (Array.isArray(body?.choices) && body.choices.length &&
-      body.choices.every(choice => choice?.message && choice.finish_reason && !failedStop(choice.finish_reason))) return null;
-  if (body?.done !== true || failedStop(body.done_reason)) return {
+      body.choices.every(choice => choice?.message && choice.finish_reason &&
+        (validStop(choice.finish_reason) || choice.finish_reason === "function_call"))) return null;
+  if (body?.done !== true || !validStop(body.done_reason)) return {
     status: 502, error: { code: "stream_disconnected", message: "Ollama returned an incomplete generation.", noReplay: true },
   };
   const msg = body.message;
-  if (!validMessage(msg) || (msg.tool_calls && !msg.tool_calls.every(validToolCall)) ||
-      (!msg.tool_calls?.length && typeof msg.content !== "string" && typeof msg.thinking !== "string")) {
+  if (!validMessage(msg) || (msg.tool_calls?.length && !convertToolCalls(msg.tool_calls, undefined, true)) ||
+      (!msg.tool_calls?.length && (ollamaFinish(body.done_reason, false) === OPENAI_FINISH.TOOL_CALLS ||
+        (typeof msg.content !== "string" && typeof msg.thinking !== "string")))) {
     return { status: 502, error: { code: "malformed_response", message: "Ollama returned an invalid chat message.", noReplay: true } };
   }
   return null;
@@ -109,28 +114,40 @@ export function ollamaJsonFailure(body) {
 /**
  * Convert tool_calls from Ollama format to OpenAI format
  */
-function convertToolCalls(toolCalls, streamState = { nextToolIndex: 0 }) {
-  const seen = streamState.toolIndices ??= new Set();
-  return toolCalls.map(tc => {
-    // Native calls are complete records. Some servers restart their index
-    // at zero on each line; those calls must not be concatenated by Chat.
-    if (!validToolCall(tc)) throw new TypeError("Invalid Ollama tool call");
-    const suppliedIndex = tc.function.index ?? tc.index;
-    const index = isValidStreamIndex(suppliedIndex) && !seen.has(suppliedIndex) ? suppliedIndex : streamState.nextToolIndex;
-    if (!isValidStreamIndex(index)) throw new RangeError("Too many Ollama tool calls");
+function convertToolCalls(toolCalls, state = { nextToolIndex: 0 }, validateOnly = false) {
+  const seen = state.toolIndices ??= new Set();
+  const result = validateOnly ? null : [];
+  for (const tc of toolCalls) {
+    const fn = tc?.function;
+    if (typeof fn?.name !== "string" || !fn.name.trim() ||
+        (tc.id != null && (typeof tc.id !== "string" || !tc.id.trim())) ||
+        (tc.type != null && tc.type !== OPENAI_BLOCK.FUNCTION) ||
+        !parseChatToolInput(fn.arguments)) return null;
+    const args = typeof fn.arguments === "string" ? fn.arguments : JSON.stringify(fn.arguments);
+    // Some local frontends repeat completed calls on the done record. Only
+    // a stable native ID proves a repeated snapshot: parallel calls may have
+    // identical inputs, and their native indices can restart at zero.
+    if (tc.id) {
+      const ids = state.toolIds ??= new Map();
+      state.toolChars = (state.toolChars ?? 0) + tc.id.length + fn.name.length + args.length;
+      if (state.toolChars > SSE_LIMITS.eventChars) return null;
+      const prior = ids.get(tc.id);
+      if (prior) {
+        if (prior.name !== fn.name || (prior.arguments !== args &&
+            !isDeepStrictEqual(parseChatToolInput(prior.arguments), parseChatToolInput(args)))) return null;
+        continue;
+      }
+      ids.set(tc.id, { name: fn.name, arguments: args });
+    }
+    const suppliedIndex = fn.index ?? tc.index;
+    const index = isValidStreamIndex(suppliedIndex) && !seen.has(suppliedIndex) ? suppliedIndex : state.nextToolIndex;
+    if (!isValidStreamIndex(index)) return null;
     seen.add(index);
-    while (seen.has(streamState.nextToolIndex)) streamState.nextToolIndex++;
-    return {
-      index,
-      id: tc.id || fallbackToolCallId(index),
-      type: OPENAI_BLOCK.FUNCTION,
-      function: {
-        name: tc.function?.name || "",
-        arguments: typeof tc.function?.arguments === "string"
-          ? tc.function.arguments : JSON.stringify(tc.function?.arguments || {}),
-      },
-    };
-  });
+    while (seen.has(state.nextToolIndex)) state.nextToolIndex++;
+    result?.push({ index, id: tc.id || fallbackToolCallId(index), type: OPENAI_BLOCK.FUNCTION,
+      function: { name: fn.name, arguments: args } });
+  }
+  return result ?? true;
 }
 
 /**
@@ -145,7 +162,10 @@ export function ollamaBodyToOpenAI(body) {
   const message = { role: ROLE.ASSISTANT };
   if (content) message.content = content;
   if (thinking) message.reasoning_content = thinking;
-  if (toolCalls.length > 0) message.tool_calls = convertToolCalls(toolCalls);
+  if (toolCalls.length > 0) {
+    message.tool_calls = convertToolCalls(toolCalls);
+    if (!message.tool_calls) throw new TypeError("Invalid Ollama tool call");
+  }
   if (!message.content && !message.tool_calls) message.content = "";
 
   const finishReason = ollamaFinish(body.done_reason, toolCalls.length);

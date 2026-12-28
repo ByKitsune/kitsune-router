@@ -1,4 +1,12 @@
 {
+  "Add all active models": "Thêm tất cả mô hình đang hoạt động",
+  "Add by ID": "Thêm theo ID",
+  "All pages": "Tất cả các trang",
+  "Average": "Trung bình",
+  "Provider default": "Mặc định của nhà cung cấp",
+  "Release notes": "Ghi chú phát hành",
+  "Upstream API": "API của nhà cung cấp",
+  "Weekly": "Hằng tuần",
   "Cancel": "Hủy",
   "Delete": "Xóa",
   "Edit": "Sửa",

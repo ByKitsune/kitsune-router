@@ -134,6 +134,20 @@ describe("historical usage estimated at current rates", () => {
     }
   });
 
+  it("does not display another period's estimate or enable its history actions on a mistagged response", async () => {
+    const page = fixture();
+    try {
+      page.render("24h");
+      page.requests[0].resolve(reply({ ...complete, period: "7d", subscriptionApiEstimates: true }));
+      await turn();
+      const tree = page.render("24h");
+      expect(text(tree)).toContain("Current price estimate could not be loaded.");
+      expect(nodes(tree).filter(node => ["UsageCost", "UsageRepricing"].includes(node.type))).toEqual([]);
+    } finally {
+      page.close();
+    }
+  });
+
   it("polls while visible and retains the current period's last good estimate after refresh failure", async () => {
     const page = fixture();
     try {

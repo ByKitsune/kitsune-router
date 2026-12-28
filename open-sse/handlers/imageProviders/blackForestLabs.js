@@ -1,47 +1,41 @@
 // Black Forest Labs (FLUX) — async submit + polling_url
-import { nowSec, parseMediaError, readImageProviderJson, assertImagePollingUrl, fetchImageProvider, POLL_INTERVAL_MS, POLL_TIMEOUT_MS } from "./_base.js";
+import { nowSec, assertImagePollingUrl } from "./_base.js";
+import { pollImageJob } from "./jobs.js";
 import { PROVIDER_MEDIA } from "../../providers/index.js";
-import { createAccountTransport } from "../../utils/accountTransport.js";
+import { getProviderModels } from "../../config/providerModels.js";
+import { missingImage } from "./results.js";
 
 const BASE_URL = PROVIDER_MEDIA["black-forest-labs"]?.imageConfig?.baseUrl;
 
 export default {
-  async: true,
+  singleImage: true,
+  responseFormat: "url",
   buildUrl: (model) => `${BASE_URL}/${model}`,
   buildHeaders: (creds) => {
     const key = creds?.apiKey || creds?.accessToken;
     return { "Content-Type": "application/json", "x-key": key };
   },
-  buildBody: (_model, body) => {
+  buildBody: (model, body) => {
     const req = { prompt: body.prompt };
-    if (body.size) {
-      const [w, h] = body.size.split("x").map(Number);
-      if (w) req.width = w;
-      if (h) req.height = h;
+    if (body.size && body.size !== "auto") {
+      if (!/^[1-9]\d{1,4}x[1-9]\d{1,4}$/.test(body.size)) throw new Error("Invalid image size");
+      [req.width, req.height] = body.size.split("x").map(Number);
     }
-    if (body.image) req.image_prompt = body.image;
+    if (body.image) {
+      const row = getProviderModels("black-forest-labs").find(entry => entry.id === model);
+      if (!row?.capabilities?.includes("edit")) throw new Error("This model does not support image edits");
+      req.input_image = body.image;
+    }
     return req;
   },
-  async parseResponse(response, { headers, clientSignal, observeUsage, transport = createAccountTransport(null, { signal: clientSignal }) }) {
-    const data = await readImageProviderJson(response, clientSignal);
-    observeUsage?.(data);
-    const pollingUrl = assertImagePollingUrl(data.polling_url, "black-forest-labs");
-    const deadline = Date.now() + POLL_TIMEOUT_MS;
-    while (Date.now() < deadline) {
-      await transport.sleep(POLL_INTERVAL_MS);
-      const r = await fetchImageProvider(transport, pollingUrl, { headers: { "x-key": headers["x-key"], "Accept": "application/json" }, signal: clientSignal });
-      if (!r.ok) {
-        const diagnostics = await parseMediaError(r, observeUsage, clientSignal);
-        throw Object.assign(new Error(diagnostics.message || `BFL status ${r.status}`), { upstreamStatus: r.status });
-      }
-      const s = await readImageProviderJson(r, clientSignal);
-      observeUsage?.(s);
-      clientSignal?.throwIfAborted();
-      if (s.status === "Ready") return s;
-      if (s.status === "Error" || s.status === "Failed") throw new Error(s.error || "BFL generation failed");
-    }
-    throw new Error("BFL polling timeout");
-  },
+  parseResponse: (response, options) => pollImageJob(response, options, data => ({
+    url: assertImagePollingUrl(data.polling_url, "black-forest-labs"),
+    headers: { "x-key": options.headers["x-key"], "Accept": "application/json" },
+    result(value) {
+      if (value.status === "Ready") return value;
+      if (value.status !== "Pending") throw missingImage();
+    },
+  })),
   normalize: (responseBody) => {
     const sample = responseBody.result?.sample;
     if (sample) return { created: nowSec(), data: [{ url: sample }] };

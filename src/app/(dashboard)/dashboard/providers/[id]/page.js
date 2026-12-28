@@ -9,13 +9,17 @@ import { googleOAuthProfile } from "open-sse/config/googleOAuth.js";
 import { useParams, useRouter } from "next/navigation";
 import Link from "next/link";
 import { ProviderLoadingState } from "../components/ProviderWorkspace";
-import { CONNECTIONS_PER_PAGE, useConnectionMove } from "../useConnectionMove";
+import DeleteProviderNode from "../components/DeleteProviderNode";
+import { useConnectionMove } from "../useConnectionMove";
+import { ConnectionRows, ConnectionTools, useConnectionView } from "../components/ConnectionView";
+import { connectionHold, reconcileProbes } from "../connectionView.js";
+import { forEachRow, setRowsActive } from "@/shared/hooks/useVisibleSelection.js";
 import Image from "next/image";
 import { getProviderIconSrc, markProviderIconMissing } from "@/shared/utils/providerIcon";
 import { Card, Button, Modal, OAuthModal, KiroOAuthWrapper, CursorAuthModal, ZedAuthModal, IFlowCookieModal, GitLabAuthModal, Select, EditConnectionModal, NoAuthProxyCard, ConfirmModal } from "@/shared/components";
 import { OAUTH_PROVIDERS, APIKEY_PROVIDERS, FREE_PROVIDERS, FREE_TIER_PROVIDERS, WEB_COOKIE_PROVIDERS, getProviderAlias, isOpenAICompatibleProvider, isAnthropicCompatibleProvider } from "@/shared/constants/providers";
-import { getConnectionHoldStatus } from "@/shared/utils/connectionStatus";
-import { connectionValidationResult, isOpenCodeKeyProvider } from "@/shared/utils/connectionValidation";
+import { isConnectionPaused } from "@/shared/utils/quotaCaps.js";
+import { connectionValidationResult } from "@/shared/utils/connectionValidation";
 import { UPSTREAM_ACCOUNT_POLICY_DENIED } from "open-sse/config/errorConfig.js";
 import { routableAccount } from "@/shared/utils/enabledModels.js";
 import { getModelsByProviderId, getModelKind, filterAdvertisedModels } from "@/shared/constants/models";
@@ -31,7 +35,6 @@ import { canProbeModelKind, catalogModelKind, getProviderCustomModelRows, MODEL_
 import { createDisabledModelMatcher } from "@/shared/utils/disabledModels.js";
 import ModelRow from "./ModelRow";
 import CompatibleModelsSection from "./CompatibleModelsSection";
-import ConnectionRow from "./ConnectionRow";
 import AddApiKeyModal from "./AddApiKeyModal";
 import EditCompatibleNodeModal from "./EditCompatibleNodeModal";
 import AddCustomModelModal from "./AddCustomModelModal";
@@ -87,9 +90,8 @@ function ProviderDetail({ providerId }) {
   const [testingModelRequests, setTestingModelRequests] = useState({});
   const [showAddCustomModel, setShowAddCustomModel] = useState(false);
   const [editingModelCaps, setEditingModelCaps] = useState(null);
-  const [selectedConnectionIds, setSelectedConnectionIds] = useState([]);
-  const selectedIds = useMemo(() => new Set(selectedConnectionIds), [selectedConnectionIds]);
-  const [connectionPage, setConnectionPage] = useState(null);
+  const [accountsFailed, setAccountsFailed] = useState(false);
+  const [refreshingAccounts, setRefreshingAccounts] = useState(false);
   const [connectionAction, setConnectionAction] = useState(null);
   const [connectionResult, setConnectionResult] = useState(null);
   const [bulkUpdatingProxy, setBulkUpdatingProxy] = useState(false);
@@ -97,7 +99,10 @@ function ProviderDetail({ providerId }) {
   const [providerStickyLimit, setProviderStickyLimit] = useState("");
   const [thinkingMode, setThinkingMode] = useState("auto");
   const [serviceTierConfig, setServiceTierConfig] = useState({ providerId: null, mode: "auto", loaded: false, saving: false, error: "" });
-  const [autoPing, setAutoPing] = useState({ enabled: false, connections: {} });
+  const [autoPing, setAutoPing] = useState(null);
+  const [pingError, setPingError] = useState("");
+  const [savingPing, setSavingPing] = useState(false);
+  const actionFocus = useRef(null);
   const [suggestions, setSuggestions] = useState(null);
   const suggestedModels = suggestions?.scope === providerScope ? suggestions.rows : [];
   const [liveCatalog, setLiveCatalog] = useState(null);
@@ -113,7 +118,8 @@ function ProviderDetail({ providerId }) {
   const [oneByOneCurrentConnectionId, setOneByOneCurrentConnectionId] = useState(null);
   const [oneByOneResults, setOneByOneResults] = useState({});
   const [oneByOneSummary, setOneByOneSummary] = useState(null);
-  const stopOneByOneRef = useRef(false);
+  const view = useConnectionView(connections, oneByOneResults, () => setConnectionResult(null));
+  const { selection, headingRef } = view;
   const [importingQoderModels, setImportingQoderModels] = useState(false);
   const { copied, copy } = useCopyToClipboard();
 
@@ -137,6 +143,8 @@ function ProviderDetail({ providerId }) {
     return () => {
       if (providerRequestsRef.current === requests) providerRequestsRef.current = null;
       requests.lifetime.abort();
+      requests.accountRead?.abort();
+      requests.probes?.abort();
       requests.liveRead?.abort();
       for (const probe of requests.modelTests.values()) probe.controller.abort();
     };
@@ -218,8 +226,11 @@ function ProviderDetail({ providerId }) {
   const isOAuth = !!OAUTH_PROVIDERS[providerId] || !!FREE_PROVIDERS[providerId] || authModes.includes("oauth");
   const supportsApiKeyAuth = !!APIKEY_PROVIDERS[providerId] || authModes.includes("apikey");
   const isFreeNoAuth = !!FREE_PROVIDERS[providerId]?.noAuth;
-  const liveConnectionId = officialAgentOnly ? null : connections.find(routableAccount)?.id;
-  const liveModels = liveCatalog?.connectionId === liveConnectionId ? liveCatalog?.models : null;
+  const activeConnections = accountsFailed ? [] : view.available;
+  const liveConnectionId = officialAgentOnly ? null : activeConnections[0]?.id;
+  const liveCredential = activeConnections[0]?.credentialEpoch;
+  const liveModels = liveCatalog?.connectionId === liveConnectionId && liveCatalog?.credentialEpoch === liveCredential
+    ? liveCatalog?.models : null;
   const models = useMemo(() => {
     const rows = new Map();
     for (const source of [getModelsByProviderId(providerId), liveModels, kiloFreeModels]) {
@@ -260,7 +271,6 @@ function ProviderDetail({ providerId }) {
   const serviceTierMode = currentServiceTier?.mode || "auto";
   const serviceTierUnavailable = hasServiceTiers && (!currentServiceTier?.loaded || currentServiceTier.saving);
   const serviceTierLabel = serviceTierOptions.find((option) => option.value === serviceTierMode)?.label || serviceTierMode;
-  const activeConnections = connections.filter(routableAccount);
   const hasCurrentLiveModels = activeConnections.length === 1 && !!liveModels;
   const getServiceTierWarning = (modelId) => {
     if (!hasServiceTiers) return null;
@@ -273,7 +283,7 @@ function ProviderDetail({ providerId }) {
   };
   const providerStorageAlias = isCompatible ? providerId : providerAlias;
   const isModelDisabled = useMemo(() => createDisabledModelMatcher(providerStorageAlias, disabledModelIds || []), [providerStorageAlias, disabledModelIds]);
-  const modelTestContext = JSON.stringify([providerId, providerStorageAlias, thinkingMode, serviceTierMode]);
+  const modelTestContext = JSON.stringify([providerId, providerStorageAlias, thinkingMode, serviceTierMode, liveConnectionId, liveCredential]);
   const getModelTestStatus = (modelId) => {
     const result = modelTestResults[modelId];
     return result?.scope === providerScope && result.context === modelTestContext ? result.status : undefined;
@@ -454,12 +464,65 @@ function ProviderDetail({ providerId }) {
     return () => controller.abort();
   }, [providerId]);
 
+  // Account-only reads never rehydrate unrelated settings (or re-run probes).
+  // A response from before an edit, route change or newer read cannot win.
+  const refreshConnections = useCallback(async (probed = null) => {
+    const requests = providerRequestsRef.current;
+    if (requests?.scope !== providerScope || requests.changingConnections) return;
+    if (!probed && requests.probes) {
+      requests.probes.abort();
+      requests.probes = null;
+      setOneByOneRunning(false);
+      setOneByOneStopping(false);
+      setOneByOneCurrentConnectionId(null);
+    }
+    requests.accountRead?.abort();
+    const controller = new AbortController();
+    requests.accountRead = controller;
+    const mutation = requests.connectionMutation;
+    const isCurrent = () => !controller.signal.aborted && requests.connectionMutation === mutation;
+    setRefreshingAccounts(true);
+    try {
+      const response = await fetch("/api/providers", { cache: "no-store", signal: controller.signal });
+      if (!isCurrent()) return;
+      if (response.status === 401) {
+        setDeniedScope(providerScope);
+        return;
+      }
+      const data = response.ok ? await response.json() : null;
+      if (!isCurrent()) return;
+      if (!Array.isArray(data?.connections)) {
+        setAccountsFailed(true);
+        return;
+      }
+      const rows = data.connections.filter(row => row.provider === providerId);
+      setConnections(rows);
+      setAccountsFailed(false);
+      if (probed) {
+        const current = reconcileProbes(probed.rows, rows, probed.results);
+        setOneByOneResults(current);
+        if (Object.keys(current).length !== probed.completed) setOneByOneSummary(null);
+      } else {
+        setOneByOneResults({});
+        setOneByOneSummary(null);
+        setConnectionResult(null);
+      }
+    } catch {
+      if (isCurrent()) setAccountsFailed(true);
+    } finally {
+      if (requests.accountRead === controller && !controller.signal.aborted) {
+        requests.accountRead = null;
+        setRefreshingAccounts(false);
+      }
+    }
+  }, [providerId, providerScope]);
+
   const fetchConnections = useCallback(async () => {
     const requests = providerRequestsRef.current;
     if (requests?.scope !== providerScope) return;
     const read = ++requests.settingsRead;
-    const connectionMutation = requests.connectionMutation;
     const mutation = requests.settingsMutation;
+    const pingVersion = requests.pingVersion;
     const startedDuringMutation = requests.pendingSettingsMutations > 0;
     const isCurrent = () => providerRequestsRef.current === requests && requests.settingsRead === read;
     const canHydrateSettings = () => isCurrent() && !startedDuringMutation
@@ -482,26 +545,22 @@ function ProviderDetail({ providerId }) {
       });
     };
     try {
-      const [connectionsRes, nodesRes, proxyPoolsRes, settingsRes] = await Promise.all([
-        fetch("/api/providers", { cache: "no-store" }),
-        fetch("/api/provider-nodes", { cache: "no-store" }),
-        fetch("/api/proxy-pools?isActive=true", { cache: "no-store" }),
-        fetch("/api/settings", { cache: "no-store" }),
+      const options = { cache: "no-store", signal: requests.lifetime.signal };
+      const [, nodesRes, proxyPoolsRes, settingsRes] = await Promise.all([
+        refreshConnections(),
+        fetch("/api/provider-nodes", options),
+        fetch("/api/proxy-pools?isActive=true", options),
+        fetch("/api/settings", options),
       ]);
       if (!isCurrent()) return;
-      if ([connectionsRes, nodesRes, proxyPoolsRes, settingsRes].some(res => res.status === 401)) {
+      if ([nodesRes, proxyPoolsRes, settingsRes].some(res => res.status === 401)) {
         setDeniedScope(providerScope);
         return;
       }
-      const [connectionsData, nodesData, proxyPoolsData, settingsData] = await Promise.all([
-        connectionsRes.json(), nodesRes.json(), proxyPoolsRes.json(), settingsRes.ok ? settingsRes.json() : {},
+      const [nodesData, proxyPoolsData, settingsData] = await Promise.all([
+        nodesRes.json(), proxyPoolsRes.json(), settingsRes.ok ? settingsRes.json() : {},
       ]);
       if (!isCurrent()) return;
-      setDeniedScope(null);
-      if (connectionsRes.ok && requests.connectionMutation === connectionMutation && !requests.changingConnections) {
-        const filtered = (connectionsData.connections || []).filter(c => c.provider === providerId);
-        setConnections(filtered);
-      }
       if (proxyPoolsRes.ok) {
         setProxyPools(proxyPoolsData.proxyPools || []);
       }
@@ -523,9 +582,11 @@ function ProviderDetail({ providerId }) {
       } else if (!settingsRes.ok) {
         reportSettingsError();
       }
-      const autoPingSettingsKey = AUTO_PING_SETTINGS_KEYS[providerId];
-      const apCfg = autoPingSettingsKey ? settingsData[autoPingSettingsKey] || {} : {};
-      setAutoPing({ enabled: apCfg.enabled === true, connections: apCfg.connections || {} });
+      const pingKey = AUTO_PING_SETTINGS_KEYS[providerId];
+      if (pingKey && !requests.savingPing && requests.pingVersion === pingVersion && settingsRes.ok) {
+        setAutoPing(settingsData[pingKey]?.connections || {});
+        setPingError("");
+      }
       if (nodesRes.ok) {
         let node = (nodesData.nodes || []).find((entry) => entry.id === providerId) || null;
 
@@ -534,7 +595,8 @@ function ProviderDetail({ providerId }) {
         if (!node && isCompatible) {
           for (let attempt = 0; attempt < 3; attempt += 1) {
             await new Promise((resolve) => setTimeout(resolve, 150));
-            const retryRes = await fetch("/api/provider-nodes", { cache: "no-store" });
+            if (!isCurrent()) return;
+            const retryRes = await fetch("/api/provider-nodes", options);
             if (!retryRes.ok) continue;
             const retryData = await retryRes.json();
             node = (retryData.nodes || []).find((entry) => entry.id === providerId) || null;
@@ -553,7 +615,7 @@ function ProviderDetail({ providerId }) {
     } finally {
       if (isCurrent()) setLoading(false);
     }
-  }, [providerId, providerScope, isCompatible, invalidateModelTests]);
+  }, [providerId, providerScope, isCompatible, invalidateModelTests, refreshConnections]);
 
   const handleUpdateNode = async (formData) => {
     try {
@@ -692,25 +754,37 @@ function ProviderDetail({ providerId }) {
     }
   };
 
-  const saveAutoPing = useCallback(async (next) => {
-    const autoPingSettingsKey = AUTO_PING_SETTINGS_KEYS[providerId];
-    if (!autoPingSettingsKey) return;
-
-    setAutoPing(next);
+  const handleAutoPingConnection = useCallback(async (connectionId, on) => {
+    const requests = providerRequestsRef.current;
+    const key = AUTO_PING_SETTINGS_KEYS[providerId];
+    if (requests?.scope !== providerScope || requests.savingPing || !key) return;
+    requests.savingPing = true;
+    setSavingPing(true);
+    const { signal } = requests.lifetime;
     try {
-      await fetch("/api/settings", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ [autoPingSettingsKey]: next }),
+      // PATCH replaces the complete preference map. Preserve sibling opt-ins
+      // and never claim a quota-consuming action was changed without a receipt.
+      const read = await fetch("/api/settings", { cache: "no-store", signal, redirect: "error" });
+      const settings = read.ok ? await read.json() : null;
+      if (!settings || typeof settings !== "object" || Array.isArray(settings)) throw new Error();
+      if (signal.aborted) return;
+      const current = settings[key] || {};
+      const next = { ...current, connections: { ...current.connections, [connectionId]: on } };
+      const response = await fetch("/api/settings", {
+        method: "PATCH", signal, redirect: "error", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ [key]: next }),
       });
-    } catch (error) {
-      console.log("Error saving auto-ping config:", error);
+      const saved = response.ok ? (await response.json())?.[key]?.connections : null;
+      if (saved?.[connectionId] !== on) throw new Error();
+      if (!signal.aborted) setAutoPing(saved);
+    } catch {
+      if (!signal.aborted) setPingError("Could not confirm the change. Reload quota settings before trying again.");
+    } finally {
+      requests.savingPing = false;
+      requests.pingVersion = (requests.pingVersion || 0) + 1;
+      if (!signal.aborted) setSavingPing(false);
     }
-  }, [providerId]);
-
-  const handleAutoPingConnection = useCallback((connectionId, on) => {
-    saveAutoPing({ ...autoPing, connections: { ...autoPing.connections, [connectionId]: on } });
-  }, [autoPing, saveAutoPing]);
+  }, [providerId, providerScope]);
 
   useEffect(() => {
     let cancelled = false;
@@ -735,7 +809,7 @@ function ProviderDetail({ providerId }) {
       const data = await res.json();
       if (controller.signal.aborted) return;
       if (!res.ok || !Array.isArray(data.models)) throw new Error();
-      setLiveCatalog({ connectionId: liveConnectionId, models: data.models });
+      setLiveCatalog({ connectionId: liveConnectionId, credentialEpoch: liveCredential, models: data.models });
       if (refresh) setCustomError(data.warning ? "Live catalog unavailable. Showing configured models." : "");
     } catch {
       if (refresh && !controller.signal.aborted) setCustomError("Failed to fetch models, please check the API key");
@@ -745,7 +819,7 @@ function ProviderDetail({ providerId }) {
         setLiveFetching(false);
       }
     }
-  }, [liveConnectionId, isCompatible]);
+  }, [liveConnectionId, liveCredential, isCompatible]);
 
   useEffect(() => {
     const requests = providerRequestsRef.current;
@@ -807,7 +881,7 @@ function ProviderDetail({ providerId }) {
   // Fetch Qoder model list and automatically add to available models
   const handleImportQoderModels = async () => {
     if (importingQoderModels) return;
-    const activeConnection = connections.find((conn) => conn.isActive !== false);
+    const activeConnection = activeConnections[0];
     if (!activeConnection) {
       alert(translate("Please add an active Qoder connection first"));
       return;
@@ -861,120 +935,79 @@ function ProviderDetail({ providerId }) {
   };
 
   const handleRunOneByOneTest = async () => {
-    if (oneByOneRunning || officialAgentOnly || connections.length === 0) return;
-    const signal = providerRequestsRef.current.lifetime.signal;
-
-    const queuedState = Object.fromEntries(
-      connections.map((connection) => [connection.id, { state: "queued", error: null }]),
-    );
-
-    stopOneByOneRef.current = false;
-    setOneByOneRunning(true);
-    setOneByOneStopping(false);
-    setOneByOneCurrentConnectionId(null);
-    setOneByOneResults(queuedState);
-    setOneByOneSummary({ total: connections.length, completed: 0, passed: 0, failed: 0, stopped: false });
-
+    const requests = providerRequestsRef.current;
+    if (requests?.scope !== providerScope || requests.probes || changingConnections || view.filtered
+      || officialAgentOnly || !connections.length) return;
+    const controller = new AbortController();
+    requests.probes = controller;
+    const { signal } = controller;
+    selection.clearSelection();
+    const results = Object.create(null);
+    const eligible = [];
+    for (const row of connections) {
+      if (routableAccount(row) && !isConnectionPaused(row) && oneByOneResults[row.id]?.code !== UPSTREAM_ACCOUNT_POLICY_DENIED) {
+        eligible.push(row);
+      } else {
+        results[row.id] = { state: "warning", label: "Skipped", code: oneByOneResults[row.id]?.code };
+      }
+    }
+    let completed = connections.length - eligible.length;
     let passed = 0;
     let failed = 0;
-    let warnings = 0;
+    let warnings = completed;
+    setOneByOneRunning(true);
+    setOneByOneStopping(false);
+    setOneByOneResults({ ...results });
+    setOneByOneSummary({ total: connections.length, completed, passed, failed, warnings, stopped: false });
 
     try {
-      for (let index = 0; index < connections.length; index += 1) {
-        if (signal.aborted) return;
-        if (stopOneByOneRef.current) {
-          setOneByOneSummary({
-            total: connections.length,
-            completed: index,
-            passed,
-            failed,
-            warnings,
-            stopped: true,
-          });
-          break;
-        }
-
-        const connection = connections[index];
+      for (const connection of eligible) {
+        if (signal.aborted) break;
         setOneByOneCurrentConnectionId(connection.id);
-        setOneByOneResults((prev) => ({
-          ...prev,
-          [connection.id]: { state: "testing", error: null },
-        }));
-
         let outcome;
-        const openCode = isOpenCodeKeyProvider(connection.provider);
         try {
           const res = await fetch(`/api/providers/${encodeURIComponent(connection.id)}/test`, { method: "POST", signal });
           const data = await res.json();
-          if (signal.aborted) return;
-          if (openCode && data?.code === UPSTREAM_ACCOUNT_POLICY_DENIED) {
+          if (signal.aborted) break;
+          if (data?.code === UPSTREAM_ACCOUNT_POLICY_DENIED) {
             outcome = { state: "failed", code: UPSTREAM_ACCOUNT_POLICY_DENIED };
-          } else if (openCode) {
-            const result = connectionValidationResult(connection.provider, res.ok, data);
-            outcome = { state: result.variant === "error" ? "failed" : result.variant, label: result.label };
           } else {
-            const valid = res.ok && data.valid === true;
-            outcome = {
-              state: valid ? "success" : "failed",
-              error: valid ? null : (data.error || null),
-              code: valid ? null : data.code,
-            };
+            const result = connectionValidationResult(connection.provider, res.ok, data, "Failed");
+            outcome = { state: result.variant === "error" ? "failed" : result.variant, label: result.label };
           }
-        } catch (error) {
-          if (signal.aborted) return;
-          outcome = openCode
-            ? { state: "warning", label: connectionValidationResult(connection.provider, false).label }
-            : { state: "failed", error: error.message || "Test failed" };
+          outcome.testedAt = data?.testedAt;
+        } catch {
+          if (signal.aborted) break;
+          outcome = { state: "warning", label: connectionValidationResult(connection.provider, false).label };
         }
         if (outcome.state === "success") passed++;
         else if (outcome.state === "warning") warnings++;
         else failed++;
-        setOneByOneResults((prev) => ({ ...prev, [connection.id]: outcome }));
-
-        setOneByOneSummary({
-          total: connections.length,
-          completed: index + 1,
-          passed,
-          failed,
-          warnings,
-          stopped: false,
-        });
-
-        if (index < connections.length - 1) {
-          await sleep(ONE_BY_ONE_DELAY_MS);
-        }
+        completed++;
+        results[connection.id] = outcome;
+        setOneByOneResults({ ...results });
+        setOneByOneSummary({ total: connections.length, completed, passed, failed, warnings, stopped: false });
+        if (completed < connections.length) await sleep(ONE_BY_ONE_DELAY_MS);
       }
     } finally {
-      setOneByOneCurrentConnectionId(null);
-      setOneByOneRunning(false);
-      setOneByOneStopping(false);
-      stopOneByOneRef.current = false;
+      if (requests.probes === controller && !requests.lifetime.signal.aborted) {
+        if (signal.aborted) setOneByOneSummary(previous => ({ ...previous, stopped: true }));
+        setOneByOneCurrentConnectionId(null);
+        await refreshConnections({ rows: connections, results, completed });
+        if (requests.probes === controller && !requests.lifetime.signal.aborted) {
+          requests.probes = null;
+          setOneByOneRunning(false);
+          setOneByOneStopping(false);
+        }
+      }
     }
   };
 
   const handleStopOneByOneTest = () => {
     if (!oneByOneRunning) return;
-    stopOneByOneRef.current = true;
+    providerRequestsRef.current?.probes?.abort();
     setOneByOneStopping(true);
   };
-
-  const handleDelete = useCallback(async (id) => {
-    setConfirmState({
-      title: "Delete Connection",
-      message: "Delete this connection?",
-      onConfirm: async () => {
-        setConfirmState(null);
-        try {
-          const res = await fetch(`/api/providers/${id}`, { method: "DELETE" });
-          if (res.ok) {
-            setConnections(prev => prev.filter(c => c.id !== id));
-          }
-        } catch (error) {
-          console.log("Error deleting connection:", error);
-        }
-      }
-    });
-  }, []);
 
   const handleOAuthSuccess = () => {
     fetchConnections();
@@ -1037,7 +1070,7 @@ function ProviderDetail({ providerId }) {
         body: JSON.stringify(formData),
       });
       if (!res.ok) return false;
-      await fetchConnections();
+      await refreshConnections();
       if (connectionEditor.current === editor) {
         connectionEditor.current = null;
         setShowEditModal(false);
@@ -1050,106 +1083,110 @@ function ProviderDetail({ providerId }) {
 
   // A selection is a snapshot of the visible page, never an instruction to
   // update the whole provider. Keep individual rejections selected for retry.
-  const changeConnections = useCallback(async (ids, action, bulk = true, undo = false) => {
+  const changeConnections = useCallback(async (targets, action, retain, undo = false) => {
     const requests = providerRequestsRef.current;
-    if (!requests || requests.changingConnections || !ids.length) return;
+    if (!requests || requests.changingConnections || requests.probes || !targets.length) return;
     requests.changingConnections = true;
     requests.connectionMutation++;
+    actionFocus.current = headingRef.current?.ownerDocument.activeElement;
     setConnectionAction(action);
     setConnectionResult(null);
     const { signal } = requests.lifetime;
     const deleting = action === "delete";
     const isActive = action === "enable";
-    const succeeded = new Set();
-    const queue = ids.values();
-    const worker = async () => {
-      for (const id of queue) {
-        if (signal.aborted) break;
+    let updated, failed;
+    if (deleting) {
+      updated = new Set();
+      failed = new Set();
+      await forEachRow(targets, signal, async ({ id }) => {
         try {
-          const res = await fetch(`/api/providers/${encodeURIComponent(id)}`, deleting ? { method: "DELETE", signal } : {
-            method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ isActive }), signal,
-          });
-          if (!res.ok) continue;
-          if (!deleting) {
-            const { connection } = await res.json();
-            if (connection?.id !== id || connection.isActive !== isActive) continue;
-          }
-          succeeded.add(id);
+          const res = await fetch(`/api/providers/${encodeURIComponent(id)}`, { method: "DELETE", signal });
+          if (res.ok && !res.redirected) updated.add(id);
+          else failed.add(id);
         } catch {
-          // Never replay an ambiguous mutation. Its selection stays visible.
+          if (!signal.aborted) failed.add(id);
         }
-      }
-    };
-    await Promise.all(Array.from({ length: Math.min(ids.length, 4) }, worker));
+      });
+    } else {
+      ({ updated, failed } = await setRowsActive("providers", targets, isActive, signal));
+    }
     if (signal.aborted) return;
     requests.changingConnections = false;
     requests.connectionMutation++;
-    if (succeeded.size) {
-      setConnections(previous => deleting ? previous.filter(c => !succeeded.has(c.id))
-        : previous.map(c => succeeded.has(c.id) ? { ...c, isActive } : c));
+    if (updated.size) {
       invalidateModelTests(requests);
+      if (deleting) {
+        // Deleting renumbers priorities, including rows on other pages.
+        await refreshConnections();
+      } else {
+        setConnections(previous => previous.map(row => updated.has(row.id) ? { ...row, isActive } : row));
+      }
     }
-    const failed = ids.filter(id => !succeeded.has(id));
-    if (bulk) setSelectedConnectionIds(previous => undo
-      ? [...new Set([...previous.filter(id => !succeeded.has(id)), ...failed])] : failed);
-    if (bulk || failed.length) setConnectionResult({
-      failed: failed.length, changed: succeeded.size, action,
-      undo: !deleting && bulk && !undo ? succeeded : null,
+    if (signal.aborted) return;
+    if (retain || failed.size) setConnectionResult({
+      failed: failed.size, changed: updated.size, action,
+      undo: !deleting && retain && !undo ? updated : null,
     });
+    retain?.(failed, updated);
     setConnectionAction(null);
-  }, [invalidateModelTests]);
+  }, [invalidateModelTests, refreshConnections, headingRef]);
 
+  useEffect(() => {
+    if (connectionAction || !actionFocus.current) return;
+    const trigger = actionFocus.current;
+    actionFocus.current = null;
+    if (document.activeElement === document.body) {
+      (trigger.isConnected && !trigger.matches(":disabled") ? trigger : headingRef.current)?.focus();
+    }
+  }, [connectionAction, headingRef]);
+
+  const handleDelete = useCallback(connection => {
+    setConfirmState({ title: "Delete Connection", message: "Delete this connection?", targets: [connection] });
+  }, []);
   const handleUpdateConnectionStatus = useCallback((id, isActive) =>
-    changeConnections([id], isActive ? "enable" : "disable", false), [changeConnections]);
+    changeConnections([{ id }], isActive ? "enable" : "disable"), [changeConnections]);
 
   const { handleSwapPriority, listRef, moving, moveFailed } = useConnectionMove(
-    providerId, connections, setConnections, fetchConnections
+    providerId, connections, setConnections, refreshConnections,
+    view.canMove && !connectionAction && !oneByOneRunning && !bulkUpdatingProxy && !refreshingAccounts && !accountsFailed && !savingPing
   );
 
-  const perPage = CONNECTIONS_PER_PAGE;
-  const pageCount = Math.max(1, Math.ceil(connections.length / perPage));
-  const pageIndex = connectionPage?.scope === providerScope ? Math.min(connectionPage.index, pageCount - 1) : 0;
-  const pageStart = pageIndex * perPage;
-  const visibleConnections = connections.slice(pageStart, pageStart + perPage);
-  const selectedConnections = visibleConnections.filter(conn => selectedIds.has(conn.id));
-  const allSelected = visibleConnections.length > 0 && selectedConnections.length === visibleConnections.length;
-  const canEnable = conn => !officialAgentOnly && !getConnectionHoldStatus(conn)
-    && oneByOneResults[conn.id]?.code !== UPSTREAM_ACCOUNT_POLICY_DENIED;
-  const disableIds = selectedConnections.filter(conn => conn.isActive !== false).map(conn => conn.id);
-  const enableIds = selectedConnections.filter(conn => conn.isActive === false && canEnable(conn)).map(conn => conn.id);
-  const undoIds = connectionResult?.undo ? visibleConnections.filter(conn => connectionResult.undo.has(conn.id)
-    && conn.isActive === (connectionResult.action === "enable") && (conn.isActive || canEnable(conn))).map(conn => conn.id) : [];
-  const changingConnections = !!connectionAction || moving || bulkUpdatingProxy;
-  const goToPage = (index) => {
-    setConnectionPage({ scope: providerScope, index });
-    setSelectedConnectionIds([]);
-    setConnectionResult(null);
+  const { rows: visibleConnections, selected: selectedConnections } = selection;
+  const canEnable = conn => !officialAgentOnly && !connectionHold(conn, oneByOneResults[conn.id]);
+  const toDisable = selectedConnections.filter(conn => conn.isActive !== false);
+  const toEnable = selectedConnections.filter(conn => conn.isActive === false && canEnable(conn));
+  const undoRows = connectionResult?.undo ? visibleConnections.filter(conn => connectionResult.undo.has(conn.id)
+    && conn.isActive === (connectionResult.action === "enable") && (conn.isActive || canEnable(conn))) : [];
+  const changingConnections = !!connectionAction || moving || bulkUpdatingProxy || refreshingAccounts || accountsFailed || savingPing;
+
+  const undoChange = () => {
+    void changeConnections(undoRows, connectionResult.action === "enable" ? "disable" : "enable", (failed, updated) => {
+      for (const row of selectedConnections) if (!updated.has(row.id)) failed.add(row.id);
+      selection.retainSelection(failed);
+    }, true);
   };
 
   const handleBulkDelete = () => {
-    const ids = selectedConnections.map(connection => connection.id);
-    const count = ids.length;
+    const count = selectedConnections.length;
     if (!count) return;
     setConfirmState({
       title: `Delete ${count} Connection${count > 1 ? "s" : ""}`,
       message: `Delete ${count} connection${count > 1 ? "s" : ""}? This cannot be undone.`,
-      onConfirm: () => {
-        setConfirmState(null);
-        void changeConnections(ids, "delete");
-      },
+      targets: selectedConnections, bulk: true,
     });
   };
 
-  const toggleSelectConnection = (connectionId) => {
-    setSelectedConnectionIds((prev) => (
-      prev.includes(connectionId)
-        ? prev.filter((id) => id !== connectionId)
-        : [...prev, connectionId]
-    ));
-  };
-
-  const toggleSelectAllConnections = () => {
-    setSelectedConnectionIds(allSelected ? [] : visibleConnections.map(conn => conn.id));
+  const confirmDeleteConnections = () => {
+    const { targets, bulk } = confirmState;
+    setConfirmState(null);
+    // An expiry can change membership while the native dialog is open.
+    // Never delete a hidden row or a replacement with the same opaque ID.
+    const current = bulk ? selectedConnections : visibleConnections;
+    if (changingConnections || oneByOneRunning || !targets.every(row => current.includes(row))) {
+      setConnectionResult({ changed: 0, failed: targets.length });
+      return;
+    }
+    void changeConnections(targets, "delete", bulk ? selection.retainSelection : null);
   };
 
   const closeBulkProxyModal = () => {
@@ -1228,63 +1265,6 @@ function ProviderDetail({ providerId }) {
       console.log("Error updating proxy:", error);
     }
   }, []);
-
-  const connectionsList = (
-    <>
-    {pageCount > 1 && (
-      <div className="flex items-center justify-end gap-3 pb-2">
-        <span className="text-xs tabular-nums text-text-muted" aria-live="polite">
-          {pageStart + 1}–{Math.min(pageStart + perPage, connections.length)} / {connections.length}
-        </span>
-        <button type="button" aria-label="Previous page" disabled={changingConnections || !pageIndex}
-          className="rounded p-1 hover:bg-black/5 disabled:opacity-35" onClick={() => goToPage(pageIndex - 1)}>
-          <span aria-hidden="true" className="material-symbols-outlined text-[18px]">chevron_left</span>
-        </button>
-        <button type="button" aria-label="Next page" disabled={changingConnections || pageIndex + 1 >= pageCount}
-          className="rounded p-1 hover:bg-black/5 disabled:opacity-35" onClick={() => goToPage(pageIndex + 1)}>
-          <span aria-hidden="true" className="material-symbols-outlined text-[18px]">chevron_right</span>
-        </button>
-      </div>
-    )}
-    {moveFailed && <p role="alert" className="pb-2 text-sm text-red-500">Failed to save</p>}
-    <fieldset key={pageIndex} ref={listRef} disabled={changingConnections} aria-busy={changingConnections} aria-label="Connections" tabIndex={-1}
-      className="flex min-w-0 flex-col divide-y divide-black/[0.03] dark:divide-white/[0.03] max-h-[500px] overflow-y-auto pr-1">
-      {visibleConnections
-        .map((conn, offset) => (
-          <div key={conn.id} className="flex min-w-0 items-stretch">
-            <div className="flex shrink-0 items-center pl-1 sm:pl-2">
-              <input
-                type="checkbox"
-                aria-label={`Select ${conn.displayName || conn.name || conn.email || `#${pageStart + offset + 1}`}`}
-                checked={selectedIds.has(conn.id)}
-                onChange={() => toggleSelectConnection(conn.id)}
-                className="size-4 rounded border-border accent-primary focus:ring-primary"
-              />
-            </div>
-            <div className="flex-1 min-w-0">
-              <ConnectionRow
-                connection={conn}
-                proxyPools={proxyPools}
-                isOAuth={isOAuth}
-                isFirst={pageStart + offset === 0}
-                isLast={pageStart + offset === connections.length - 1}
-                index={pageStart + offset}
-                onMoveUp={handleMoveUp}
-                onMoveDown={handleMoveDown}
-                onToggleActive={handleUpdateConnectionStatus}
-                autoPingOn={AUTO_PING_SETTINGS_KEYS[providerId] && conn.authType === "oauth" ? autoPing.connections[conn.id] === true : null}
-                onAutoPingToggle={handleAutoPingConnection}
-                onUpdateProxy={handleUpdateProxyForRow}
-                onEdit={handleEditConnection}
-                onDelete={handleDelete}
-                oneByOneStatus={oneByOneResults[conn.id] || null}
-              />
-            </div>
-          </div>
-        ))}
-    </fieldset>
-    </>
-  );
 
   const activePools = proxyPools.filter((p) => p.isActive === true);
 
@@ -1472,7 +1452,7 @@ function ProviderDetail({ providerId }) {
             if (model.source === "custom" && (chat || kind === "imageToText")) {
               caps = { ...caps, ...(kind === "imageToText" ? { vision: true } : {}), ...model.caps };
             }
-            if (caps?.audioInput && !supportsChatAudio(providerId, model.id, providerNode?.apiType)) caps = { ...caps, audioInput: false };
+            if (caps?.audioInput && !supportsChatAudio(providerId, model.id, providerNode?.apiType, model.caps?.upstreamApi)) caps = { ...caps, audioInput: false };
             const remove = model.source === "custom" ? () => handleDeleteCustomModel(model)
               : model.source === "legacyAlias" ? () => handleDeleteAlias(model.alias) : undefined;
             return (
@@ -1493,7 +1473,7 @@ function ProviderDetail({ providerId }) {
             <p className="w-full py-3 text-sm text-text-muted" role="status">No models found</p>}
 
         {/* Import Qoder models button — only show for qoder provider */}
-        {providerId === "qoder" && connections.some((conn) => conn.isActive !== false) && (
+        {providerId === "qoder" && activeConnections.length > 0 && (
           <button
             onClick={handleImportQoderModels}
             disabled={importingQoderModels}
@@ -1653,14 +1633,14 @@ function ProviderDetail({ providerId }) {
               )}
             </div>
             <p className="text-text-muted">
-              {connections.length} connection{connections.length === 1 ? "" : "s"}
+              {accountsFailed ? "—" : connections.length} connection{!accountsFailed && connections.length === 1 ? "" : "s"}
             </p>
           </div>
         </div>
       </header>
 
       <nav className="provider-section-nav" aria-label="Provider library">
-        <a href="#provider-connections"><span aria-hidden="true" className="material-symbols-outlined text-[16px]">link</span>Connections<span className="tabular-nums">{connections.length}</span></a>
+        <a href="#provider-connections"><span aria-hidden="true" className="material-symbols-outlined text-[16px]">link</span>Connections<span className="tabular-nums">{accountsFailed ? "—" : connections.length}</span></a>
         <a href="#provider-models"><span aria-hidden="true" className="material-symbols-outlined text-[16px]">deployed_code</span>Available Models</a>
       </nav>
 
@@ -1740,31 +1720,7 @@ function ProviderDetail({ providerId }) {
               >
                 Edit
               </Button>
-              <Button
-                size="sm"
-                variant="secondary"
-                icon="delete"
-                onClick={async () => {
-                  setConfirmState({
-                    title: "Delete Compatible Node",
-                    message: `Delete this ${isAnthropicCompatible ? "Anthropic" : "OpenAI"} Compatible node?`,
-                    onConfirm: async () => {
-                      setConfirmState(null);
-                      try {
-                        const res = await fetch(`/api/provider-nodes/${providerId}`, { method: "DELETE" });
-                        if (res.ok) {
-                          router.push("/dashboard/providers");
-                        }
-                      } catch (error) {
-                        console.log("Error deleting provider node:", error);
-                      }
-                    }
-                  });
-                }}
-                className="w-full sm:w-auto"
-              >
-                Delete
-              </Button>
+              <DeleteProviderNode node={providerNode} onDeleted={() => router.push("/dashboard/providers")} />
             </div>
           </div>
         </Card>
@@ -1777,15 +1733,21 @@ function ProviderDetail({ providerId }) {
       ) : (
         <Card>
           <div className="provider-detail-toolbar mb-5">
-            <h2 className="text-lg font-semibold">Connections</h2>
+            <h2 ref={headingRef} tabIndex={-1} className="text-lg font-semibold">Connections</h2>
             <div className="flex flex-wrap items-center gap-2">
+              {!accountsFailed && <Button size="sm" variant="ghost" icon="refresh" aria-label="Refresh connections"
+                title="Refresh connections" disabled={changingConnections || oneByOneRunning} onClick={() => {
+                  selection.clearSelection();
+                  setConnectionResult(null);
+                  void refreshConnections();
+                }} />}
               {connections.length > 0 && proxyPools.length > 0 && (
                 <Button
                   size="sm"
                   variant="secondary"
                   icon="lan"
                   onClick={() => setShowBulkProxyModal(true)}
-                  disabled={changingConnections}
+                  disabled={changingConnections || oneByOneRunning || !view.canMove}
                 >
                   Apply Proxy
                 </Button>
@@ -1797,7 +1759,8 @@ function ProviderDetail({ providerId }) {
                     variant="secondary"
                     icon="sync"
                     onClick={handleRunOneByOneTest}
-                    disabled={oneByOneRunning || changingConnections || officialAgentOnly}
+                    disabled={oneByOneRunning || changingConnections || officialAgentOnly || view.filtered}
+                    title={view.filtered ? "Clear filters to test the whole group." : undefined}
                   >
                     {oneByOneRunning ? "Testing Connection One-by-One..." : "Test Connection One-by-One"}
                   </Button>
@@ -1839,17 +1802,25 @@ function ProviderDetail({ providerId }) {
             </div>
           </div>
 
+          {pingError && <div role="alert" className="mb-2 flex flex-wrap items-center gap-2 text-sm text-red-600 dark:text-red-400">
+            {pingError}
+            <Button size="sm" variant="secondary" disabled={refreshingAccounts || oneByOneRunning || savingPing} onClick={fetchConnections}>Reload quota settings</Button>
+          </div>}
           {connectionAction && <p role="status" className="mb-2 text-xs text-text-muted">Updating connections...</p>}
           {connectionResult && (
             <div role={connectionResult.failed ? "alert" : "status"} className="mb-3 flex flex-wrap items-center gap-3 text-xs text-text-muted">
               <span>Updated: {connectionResult.changed}</span>
               {!!connectionResult.failed && <span className="text-red-500">Failed: {connectionResult.failed}</span>}
-              {undoIds.length > 0 && <Button size="sm" variant="secondary" icon="undo"
-                disabled={changingConnections || oneByOneRunning}
-                onClick={() => changeConnections(undoIds, connectionResult.action === "enable" ? "disable" : "enable", true, true)}>Undo</Button>}
+              {undoRows.length > 0 && <Button size="sm" variant="secondary" icon="undo"
+                disabled={changingConnections || oneByOneRunning} onClick={undoChange}>Undo</Button>}
             </div>
           )}
-          {officialAgentOnly && connections.length === 0 ? (
+          {accountsFailed ? (
+            <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-red-600 dark:text-red-400">
+              Could not load saved connections.
+              <Button size="sm" variant="secondary" disabled={refreshingAccounts} onClick={() => refreshConnections()}>Retry</Button>
+            </div>
+          ) : officialAgentOnly && connections.length === 0 ? (
             <p className="text-sm text-text-muted">No saved connections.</p>
           ) : connections.length === 0 ? (
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -1923,33 +1894,29 @@ function ProviderDetail({ providerId }) {
                   </div>
                 </div>
               )}
-              <div className="mb-3 flex flex-wrap items-center gap-2 border-b border-border-subtle pb-2">
-                <label className="flex min-h-10 cursor-pointer items-center gap-2 text-xs text-text-muted">
-                  <input type="checkbox" checked={allSelected} disabled={changingConnections}
-                    ref={element => { if (element) element.indeterminate = !allSelected && selectedConnections.length > 0; }}
-                    onChange={toggleSelectAllConnections} className="size-4 rounded border-border accent-primary" />
-                  {pageCount > 1 ? "Select Page" : "Select All"}
-                </label>
-                {selectedConnections.length > 0 && (
-                  <>
-                    <Button size="sm" variant="ghost" onClick={() => setSelectedConnectionIds([])} disabled={changingConnections}>Clear selection</Button>
-                    <div className="flex min-w-0 flex-wrap gap-2 sm:ml-auto">
-                      {disableIds.length > 0 && (
-                        <Button size="sm" variant="secondary" icon="pause" disabled={changingConnections || oneByOneRunning}
-                          onClick={() => changeConnections(disableIds, "disable")}>Disable Selected</Button>
-                      )}
-                      {enableIds.length > 0 && (
-                        <Button size="sm" variant="secondary" icon="play_arrow" disabled={changingConnections || oneByOneRunning}
-                          onClick={() => changeConnections(enableIds, "enable")}>Enable Selected</Button>
-                      )}
-                      <Button size="sm" variant="danger" icon="delete" onClick={handleBulkDelete} disabled={changingConnections || oneByOneRunning}>
-                        Delete Selected ({selectedConnections.length})
-                      </Button>
-                    </div>
-                  </>
+              <ConnectionTools view={view} busy={changingConnections} selectingDisabled={oneByOneRunning}>
+                {toDisable.length > 0 && (
+                  <Button size="sm" variant="secondary" icon="pause" disabled={changingConnections || oneByOneRunning}
+                    onClick={() => changeConnections(toDisable, "disable", selection.retainSelection)}>
+                    Disable Selected <span aria-hidden="true">({toDisable.length})</span>
+                  </Button>
                 )}
-              </div>
-              {connectionsList}
+                {toEnable.length > 0 && (
+                  <Button size="sm" variant="secondary" icon="play_arrow" disabled={changingConnections || oneByOneRunning}
+                    onClick={() => changeConnections(toEnable, "enable", selection.retainSelection)}>
+                    Enable Selected <span aria-hidden="true">({toEnable.length})</span>
+                  </Button>
+                )}
+                <Button size="sm" variant="danger" icon="delete" onClick={handleBulkDelete} disabled={changingConnections || oneByOneRunning}>
+                  Delete Selected ({selectedConnections.length})
+                </Button>
+              </ConnectionTools>
+              {moveFailed && <p role="alert" className="pb-2 text-sm text-red-500">Failed to save</p>}
+              <ConnectionRows view={view} listRef={listRef} busy={changingConnections || oneByOneRunning}
+                proxyPools={proxyPools} isOAuth={isOAuth} onMoveUp={handleMoveUp} onMoveDown={handleMoveDown}
+                onToggleActive={handleUpdateConnectionStatus} blockActivation={officialAgentOnly}
+                autoPing={autoPing} onAutoPingToggle={pingError ? null : handleAutoPingConnection} testingId={oneByOneCurrentConnectionId}
+                onUpdateProxy={handleUpdateProxyForRow} onEdit={handleEditConnection} onDelete={handleDelete} />
               {!isCompatible && !officialAgentOnly && (
                 <div className="mt-4 grid grid-cols-1 gap-2 sm:flex">
                   {providerId === "iflow" && (
@@ -2169,7 +2136,7 @@ function ProviderDetail({ providerId }) {
         website={providerInfo?.website}
         proxyPools={proxyPools}
         error={addConnectionError}
-        existingNames={connections.map((c) => c.name).filter(Boolean)}
+        existingNames={showAddApiKeyModal ? connections.map((c) => c.name).filter(Boolean) : undefined}
         onSave={handleSaveApiKey}
         onBulkDone={async () => {
           const requests = providerRequestsRef.current;
@@ -2271,7 +2238,7 @@ function ProviderDetail({ providerId }) {
       <ConfirmModal
         isOpen={!!confirmState}
         onClose={() => setConfirmState(null)}
-        onConfirm={confirmState?.onConfirm}
+        onConfirm={confirmState?.targets ? confirmDeleteConnections : confirmState?.onConfirm}
         title={confirmState?.title || "Confirm"}
         message={confirmState?.message}
         variant="danger"

@@ -2,6 +2,7 @@ import http from "node:http";
 import { CODEX_CONFIG, OAUTH_TIMEOUT, TRAE_CONFIG, WINDSURF_CONFIG, ZED_HOSTED_CONFIG } from "../constants/oauth.js";
 import { XAI_CONFIG } from "../constants/xai.js";
 import { generateCodeChallenge } from "./pkce.js";
+import { cancelGoogleSignIn, pendingGoogleSignIn } from "./googlePkce.js";
 
 // Only this error class, constructed with local messages, may reach a browser.
 // Provider errors can contain raw callback URLs, codes, tokens or account data.
@@ -41,8 +42,17 @@ const proxyProfiles = new Map([
   ["xai", { port: XAI_CONFIG.loopbackPort, path: XAI_CONFIG.callbackPath }],
   ["trae", { path: TRAE_CONFIG.callbackPath, timeout: TRAE_CONFIG.oauthTimeoutMs }],
   ["windsurf", { path: WINDSURF_CONFIG.callbackPath, timeout: WINDSURF_CONFIG.oauthTimeoutMs }],
-  ["zed", { path: "/", timeout: ZED_HOSTED_CONFIG.oauthTimeoutMs }],
+  ["zed", { port: ZED_HOSTED_CONFIG.defaultNativeAppPort, path: "/", timeout: ZED_HOSTED_CONFIG.oauthTimeoutMs }],
 ]);
+
+function callbackAddress(profile, port) {
+  return `http://${profile.host || "127.0.0.1"}:${port}${profile.path}`;
+}
+
+export function defaultOAuthRedirect(provider) {
+  const profile = proxyProfiles.get(provider);
+  return profile?.port ? callbackAddress(profile, profile.port) : "http://localhost:8080/callback";
+}
 
 export function validRedirect(redirectUri) {
   if (typeof redirectUri !== "string" || !/^http:\/\/(?:localhost|127\.0\.0\.1)(?::[1-9]\d{0,4})?\/(?:callback|auth\/callback|windsurf-auth-callback)?$/.test(redirectUri)) return false;
@@ -228,21 +238,48 @@ function release(session) {
   session.controller.abort();
 }
 
-export function cancelOAuthLogin(provider, state) {
+function requireCapacity() {
+  if (sessions.size + starting < MAX_LOGINS) return;
+  // A caller that received its exchange response may never poll or acknowledge
+  // it. Reclaim only terminal receipts, never an active consent or commit.
+  for (const session of sessions.values()) {
+    if (session.status === "done" || session.status === "error") {
+      release(session);
+      return;
+    }
+  }
+  throw new OAuthInputError("Too many sign-ins in progress. Try again later.", 429);
+}
+
+function register(session) {
+  if (!validProof(session.state) || sessions.has(session.state)) throw new OAuthInputError("Could not register this sign-in. Try again.", 409);
+  const remaining = session.expires - Date.now();
+  if (remaining <= 0) throw notPending();
+  session.timer = setTimeout(() => release(session), remaining);
+  session.timer.unref?.();
+  sessions.set(session.state, session);
+}
+
+function matchesOwner(session, proof) {
+  return proof.redirectUri === session.redirectUri && validProof(proof.codeVerifier)
+    && generateCodeChallenge(proof.codeVerifier) === session.challenge;
+}
+
+export function cancelOAuthLogin(provider, state, proof) {
   const session = lookup(provider, state);
-  if (!session || session.status === "committing") return false;
+  if (!session || session.status === "committing" || (proof && !matchesOwner(session, proof))) return false;
   release(session);
   return true;
 }
 
-export function readOAuthStatus(provider, state) {
+export function readOAuthStatus(provider, state, proof) {
   const session = lookup(provider, state);
-  if (!session) return { status: "unknown" };
-  // Never serialize an internal session, even once the verifier has been cleared.
-  if (session.status === "done" || session.status === "error") {
-    // The response may be lost. Keep this non-secret receipt available until
-    // the owner acknowledges via stop-proxy, or until its bounded expiry.
-    return session.error ? { status: "error", error: session.error } : { status: "done" };
+  if (!session || (proof && !matchesOwner(session, proof))) return { status: "unknown" };
+  // State appears in a browser URL. It may identify a status, but only a
+  // management caller proving ownership of this consent may recover the ID.
+  if (session.status === "error") return { status: "error", error: session.error };
+  if (session.status === "done") {
+    return proof ? { status: "done", connection: { id: session.connectionId, provider } } : { status: "done" };
   }
   return { status: "pending" };
 }
@@ -265,7 +302,7 @@ export async function beginOAuthLogin(provider, redirectUri, meta, signal, proxy
   const profile = proxyProfiles.get(provider);
   if (proxy && !profile) throw new OAuthInputError("Provider does not support a callback listener");
   if (!proxy && !validRedirect(redirectUri)) throw new OAuthInputError("Invalid callback address");
-  if (sessions.size + starting >= MAX_LOGINS) throw new OAuthInputError("Too many sign-ins in progress. Try again later.", 429);
+  requireCapacity();
   const session = { provider, status: "pending", controller: new AbortController() };
   const cancelled = () => closeListener(session);
   starting++;
@@ -273,7 +310,7 @@ export async function beginOAuthLogin(provider, redirectUri, meta, signal, proxy
     signal.throwIfAborted();
     signal.addEventListener("abort", cancelled, { once: true });
     if (proxy) {
-      const port = profile.port || (provider === "zed" ? ZED_HOSTED_CONFIG.defaultNativeAppPort : 0);
+      const port = profile.port || 0;
       const handler = (req, res) => {
         if (!session.state) return sendResult(res, 409, "No active login.");
         return receiveProxy(session, req, res);
@@ -286,7 +323,7 @@ export async function beginOAuthLogin(provider, redirectUri, meta, signal, proxy
       }
       signal.throwIfAborted();
       const actualPort = session.server?.address().port || port;
-      redirectUri = `http://${profile.host || "127.0.0.1"}:${actualPort}${profile.path}`;
+      redirectUri = callbackAddress(profile, actualPort);
     }
     if (provider === "zed") meta = { nativeAppPort: new URL(redirectUri).port };
     const { generateAuthData } = await import("../providers.js");
@@ -294,17 +331,13 @@ export async function beginOAuthLogin(provider, redirectUri, meta, signal, proxy
     const data = await generateAuthData(provider, redirectUri, meta);
     signal.throwIfAborted();
     if (!data.authUrl) throw new OAuthInputError("Provider does not support browser authorization");
-    if (!validProof(data.state) || sessions.has(data.state)) throw new OAuthInputError("Could not register this sign-in. Try again.", 409);
-    const ttl = profile?.timeout || OAUTH_TIMEOUT;
     Object.assign(session, {
-      state: data.state, redirectUri, expires: Date.now() + ttl,
+      state: data.state, redirectUri, expires: Date.now() + (profile?.timeout || OAUTH_TIMEOUT),
       challenge: generateCodeChallenge(data.codeVerifier),
       codeVerifier: session.server || (proxy && provider === "xai") ? data.codeVerifier : null,
       systemId: data.systemId, gitlab: provider === "gitlab" ? meta : undefined,
-      timer: setTimeout(() => release(session), ttl),
     });
-    session.timer.unref?.();
-    sessions.set(session.state, session);
+    register(session);
     return { ...data, serverSide: !!session.server };
   } catch (error) {
     closeListener(session);
@@ -320,33 +353,47 @@ export async function saveOAuthCredentials(provider, tokens, signal) {
       (tokens.email != null && typeof tokens.email !== "string") || (tokens.displayName != null && typeof tokens.displayName !== "string")) {
     throw new OAuthInputError("Sign-in returned invalid credentials. No account was saved.", 502);
   }
+  // Record acceptance of a fresh renewable grant even when its mapper does
+  // not supply a timestamp. A pasted access token is not a fresh grant.
+  const issued = tokens.lastRefreshAt == null ? Date.now() : Date.parse(tokens.lastRefreshAt);
   let expiresAt = null;
   if (tokens.expiresIn != null) {
     const seconds = typeof tokens.expiresIn === "string" && /^\d+$/.test(tokens.expiresIn) ? Number(tokens.expiresIn) : tokens.expiresIn;
-    if (!Number.isFinite(seconds) || seconds <= 0 || Date.now() + seconds * 1000 > 8.64e15) {
+    const deadline = Number.isFinite(seconds) ? issued + Math.round(seconds * 1000) : NaN;
+    if (!Number.isFinite(deadline) || deadline <= issued || deadline > 8.64e15) {
       throw new OAuthInputError("Sign-in returned an invalid expiration. No account was saved.", 502);
     }
-    expiresAt = new Date(Date.now() + seconds * 1000).toISOString();
+    expiresAt = new Date(deadline).toISOString();
   }
   const { createProviderConnection } = await import("@/models");
   signal.throwIfAborted();
   const connection = await createProviderConnection({
     ...tokens, provider, authType: provider === "windsurf" ? "api_key" : "oauth", expiresAt, testStatus: "active",
+    ...(tokens.refreshToken && !tokens.lastRefreshAt ? { lastRefreshAt: new Date(issued).toISOString() } : {}),
     // A provider can omit a refresh proof on a repeat grant. Do not merge
     // undefined/null over a previously working rotating credential.
     ...(!tokens.refreshToken && ["codex", "claude", "xai", "antigravity", "gemini-cli"].includes(provider) ? { allowOverwrite: false } : {}),
   });
-  return { id: connection.id, provider: connection.provider };
+  if (connection?.provider !== provider || typeof connection.id !== "string" || !connection.id) {
+    throw new OAuthInputError("Could not confirm the saved connection.", 502);
+  }
+  return { id: connection.id, provider };
 }
 
-export async function finishOAuthLogin(provider, body, { signal, proxy = false, manualCode = false, local = false } = {}) {
+export async function finishOAuthLogin(provider, body, { signal, proxy = false, manualCode = false, local = false, googleConfig } = {}) {
   const { state, redirectUri, callbackUrl, meta } = body;
-  const session = lookup(provider, state);
+  // Google also serves standalone clients. Promote its verified challenge to
+  // a management session only on submission, retaining the original deadline.
+  const google = googleConfig && pendingGoogleSignIn(googleConfig, redirectUri, body.codeVerifier, state);
+  const session = lookup(provider, state) || (google && {
+    provider, state, redirectUri, challenge: google.challenge, expires: google.expires,
+    status: "pending", controller: new AbortController(),
+  });
   if (!session) throw notPending();
   if (session.status !== "pending") throw new OAuthInputError("A callback was already received for this login.", 409, "callback_claimed");
   const verifier = manualCode ? session.codeVerifier : body.codeVerifier;
-  if (!validProof(verifier) || generateCodeChallenge(verifier) !== session.challenge ||
-      (!manualCode && redirectUri !== session.redirectUri) || (body.systemId != null && body.systemId !== session.systemId)) throw invalidCallback();
+  if (!matchesOwner(session, manualCode ? session : body) ||
+      (body.systemId != null && body.systemId !== session.systemId)) throw invalidCallback();
   if (manualCode && (body.codeVerifier !== undefined || body.redirectUri !== undefined || body.meta !== undefined)) throw invalidCallback();
   if (provider === "gitlab" && (meta?.baseUrl !== session.gitlab.baseUrl || meta?.clientId !== session.gitlab.clientId)) throw invalidCallback();
   let code = body.code;
@@ -356,10 +403,12 @@ export async function finishOAuthLogin(provider, body, { signal, proxy = false, 
     else if (["zed", "trae", "windsurf"].includes(provider) || (typeof code === "string" && /^(?:https?:\/\/|\?|(?:code|token|state|error)=)/i.test(code))) {
       code = parseOAuthCallback(code, session);
     }
-    if (!validProof(code) || (provider === "claude" && code.includes("#") && code.slice(code.indexOf("#") + 1) !== state) ||
+    if (!validProof(code) || (google && code.startsWith("eyJ") && code.includes(".")) ||
+        (provider === "claude" && code.includes("#") && code.slice(code.indexOf("#") + 1) !== state) ||
         (manualCode && /[?&]|:\/\/|code=/.test(code))) throw invalidCallback();
   } catch (error) {
     if (error?.code === "access_denied") {
+      if (google) cancelGoogleSignIn(googleConfig, redirectUri, verifier, state);
       session.status = "error";
       session.error = error.message;
       closeListener(session);
@@ -368,6 +417,10 @@ export async function finishOAuthLogin(provider, body, { signal, proxy = false, 
     throw error;
   }
   // Claim synchronously, before loading a provider or touching the network.
+  if (google) {
+    requireCapacity();
+    register(session);
+  }
   session.status = "exchanging";
   const ownedSignal = signal ? AbortSignal.any([signal, session.controller.signal]) : session.controller.signal;
   try {
@@ -379,6 +432,8 @@ export async function finishOAuthLogin(provider, body, { signal, proxy = false, 
     if (lookup(provider, state) !== session) throw notPending();
     session.status = "committing";
     const connection = await saveOAuthCredentials(provider, tokens, ownedSignal);
+    // Use the transaction result, not a caller ID, profile, or list diff.
+    session.connectionId = connection.id;
     session.status = "done";
     return connection;
   } catch (error) {
@@ -388,6 +443,9 @@ export async function finishOAuthLogin(provider, body, { signal, proxy = false, 
     throw failure;
   } finally {
     closeListener(session);
-    if (!proxy) release(session);
+    session.gitlab = null;
+    session.systemId = null;
+    if (google) cancelGoogleSignIn(googleConfig, redirectUri, verifier, state);
+    if (!proxy && session.status !== "done") release(session);
   }
 }

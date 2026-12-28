@@ -6,7 +6,7 @@ import { getTtsTransport } from "./ttsProviders/_base.js";
 import { discardAccountResponse, isAccountRoutingFailure } from "../utils/accountTransport.js";
 import { MediaBodyError } from "../utils/mediaBody.js";
 import { OPENAI_SPEECH_MIME_TYPES } from "../config/mediaConfig.js";
-import { AudioProviderError, audioTerminal } from "./audioTransport.js";
+import { AudioProviderError, audioTerminal, isAudioBase64 } from "./audioTransport.js";
 import { createAudioUsage } from "./audioUsage.js";
 import { speechParameters } from "./ttsProviders/parameters.js";
 
@@ -21,7 +21,7 @@ export {
 // ── Response Formatter (DRY) ───────────────────────────────────
 function createTtsResponse(base64Audio, format, responseFormat) {
   if (!Object.hasOwn(OPENAI_SPEECH_MIME_TYPES, format) || (responseFormat && responseFormat !== "json" && responseFormat !== format)
-    || typeof base64Audio !== "string" || !/^[A-Za-z0-9+/]+={0,2}$/.test(base64Audio) || base64Audio.length % 4 === 1) {
+    || !isAudioBase64(base64Audio) || (format === "pcm" && Buffer.byteLength(base64Audio, "base64") % 2)) {
     throw new MediaBodyError("invalid_media_body", "Invalid speech provider audio");
   }
   // JSON format: return base64 encoded audio
@@ -58,21 +58,22 @@ function createTtsResponse(base64Audio, format, responseFormat) {
  *
  * @returns {Promise<{success, response, status?, error?}>}
  */
-export async function handleTtsCore({ provider, model, input, credentials, responseFormat, language, style, signal, proxyOptions, voice, parameters, audio = createAudioUsage(provider, "TTS") }) {
+export async function handleTtsCore({ provider, model, input, credentials, responseFormat, language, style, signal, proxyOptions, voice, speed, instructions, parameters, audio = createAudioUsage(provider, "TTS") }) {
   if (signal?.aborted) return audioTerminal(499, "Client closed request");
   if (typeof input !== "string" || !input.trim()) {
     return createErrorResult(HTTP_STATUS.BAD_REQUEST, "Missing required field: input");
   }
 
   try {
-    const speech = parameters ?? speechParameters(provider, model, responseFormat, { language, voice });
+    const speech = parameters ?? speechParameters(provider, model, responseFormat, { language, voice, style, speed, instructions, input });
     if (speech.success === false) return speech;
     responseFormat = speech.responseFormat;
     const transport = getTtsTransport(credentials, { signal, proxyOptions, audio });
     const adapter = getTtsAdapter(provider);
+    const options = { language, style, ...transport, voice, ...speech.options };
     const result = adapter
-      ? await adapter.synthesize(input.trim(), model, credentials, responseFormat, { language, style, ...transport, voice, ...speech.options })
-      : await synthesizeViaConfig(provider, input.trim(), model, credentials, { ...transport, responseFormat, voice });
+      ? await adapter.synthesize(provider === "gemini" ? input : input.trim(), model, credentials, responseFormat, options)
+      : await synthesizeViaConfig(provider, input.trim(), model, credentials, { ...options, responseFormat });
     if (signal?.aborted) {
       discardAccountResponse(result?.response);
       return audioTerminal(499, "Client closed request");

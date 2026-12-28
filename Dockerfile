@@ -26,6 +26,7 @@ LABEL org.opencontainers.image.title="Kitsune Router" \
   org.opencontainers.image.url="https://github.com/ByKitsune/kitsune-router"
 
 ENV NODE_ENV=production
+ENV KITSUNE_ROUTER_INSTALL_TYPE=docker
 ENV PORT=20128
 ENV HOSTNAME=0.0.0.0
 ENV NEXT_TELEMETRY_DISABLED=1

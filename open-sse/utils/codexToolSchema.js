@@ -44,6 +44,16 @@ const SUBSCHEMAS = new Set([
   "unevaluatedItems", "unevaluatedProperties",
 ]);
 
+// The Codex integer decoder rejects u64::MAX (often serialized as a
+// rounded double) with HTTP 500. Only drop bounds that cannot constrain
+// ANY signed int64; do not erase contradictory limits or floating ranges.
+const INT64_LIMIT = 2 ** 63;
+function redundantIntegerBound(type, key, value) {
+  if (type !== "integer" || !Number.isInteger(value)) return false;
+  return (key === "maximum" || key === "exclusiveMaximum") ? value >= INT64_LIMIT
+    : (key === "minimum" || key === "exclusiveMinimum") && value < -INT64_LIMIT;
+}
+
 // A schema map has arbitrary keys (including "__proto__"). Clone with spread
 // only when a descendant changes, so even those keys remain own data fields.
 function stripNode(node, stats, isMap = false) {
@@ -51,7 +61,7 @@ function stripNode(node, stats, isMap = false) {
   const collection = isMap || Array.isArray(node);
   let next = node;
   for (const [key, value] of Object.entries(node)) {
-    if (!collection && (key === "uniqueItems" ||
+    if (!collection && (key === "uniqueItems" || redundantIntegerBound(node.type, key, value) ||
       (key === "pattern" && (hasUnicodePropertyEscape(value) || hasLookaround(value))))) {
       if (next === node) next = { ...node };
       delete next[key];

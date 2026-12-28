@@ -8,7 +8,10 @@ import {
 } from "../config/clientVersions.js";
 import { refreshProviderCredentials } from "./oauthCredentialManager.js";
 import { proxyAwareFetch } from "../utils/proxyFetch.js";
-import { catalogAllowed, catalogDenial, catalogIdentity, inspectCatalogResponse, readAccountCatalog, rejectCatalogAccess } from "./catalogAccess.js";
+import { catalogAllowed, catalogDenial, catalogIdentity, inspectCatalogPage, inspectCatalogResponse, rejectCatalogAccess } from "./catalogAccess.js";
+import { catalogRouteOptions, readCatalogPage, shareCatalogRead, waitForCatalogRead } from "../utils/modelCatalog.js";
+import { getRefreshProxyKey } from "./tokenRefresh/dedup.js";
+import { refreshPolicy } from "./tokenRefresh/grant.js";
 import { refreshAccessDecision } from "./providerAccess.js";
 import { getDbImportGeneration } from "../../src/lib/db/helpers/importGeneration.js";
 import { MODEL_CATALOG_TIMEOUT_MS } from "../config/modelCatalog.js";
@@ -88,49 +91,42 @@ export async function resolveGrokCliModels(credentials, options = {}) {
   if (!catalogAllowed(credentials, "grok-cli")) return unavailable;
   const scope = catalogIdentity(credentials, options.importRevision);
   const imported = getDbImportGeneration();
-  const current = () => imported === getDbImportGeneration() && catalogAllowed(credentials, "grok-cli")
-    && scope === catalogIdentity(credentials, options.importRevision);
   let accessToken = credentials?.accessToken;
   if (!accessToken) return { models: [], warning: "Grok CLI access token is missing." };
-  const policy = proxyOptions ? Object.freeze({ ...proxyOptions }) : null;
+  const selected = refreshPolicy(credentials, proxyOptions);
+  const policy = selected ? Object.freeze({ ...selected }) : null;
+  const route = getRefreshProxyKey(catalogRouteOptions(policy));
+  const current = () => imported === getDbImportGeneration() && catalogAllowed(credentials, "grok-cli")
+    && scope === catalogIdentity(credentials, options.importRevision) && route === getRefreshProxyKey(catalogRouteOptions(policy));
   const providerData = { ...credentials.providerSpecificData };
   const deadline = new AbortController();
   const signal = options.signal ? AbortSignal.any([options.signal, deadline.signal]) : deadline.signal;
   const timer = setTimeout(() => deadline.abort(new DOMException("Model catalog deadline exceeded", "TimeoutError")), MODEL_CATALOG_TIMEOUT_MS);
-  const discard = response => { try { void response?.body?.cancel().catch(() => {}); } catch { /* Already owned. */ } };
-  // Bound injected fetch callbacks as well as native transports. A late body
-  // belongs to this abandoned request and must not leak into a later read.
-  const wait = async pending => {
-    let abandoned = false;
-    let onAbort;
-    const abort = new Promise((_, reject) => {
-      onAbort = () => { abandoned = true; reject(signal.reason); };
-      signal.addEventListener("abort", onAbort, { once: true });
-      if (signal.aborted) onAbort();
-    });
-    try {
-      return await Promise.race([Promise.resolve(pending).then(value => {
-        if (abandoned) discard(value);
-        return value;
-      }), abort]);
-    } finally {
-      signal.removeEventListener("abort", onAbort);
-    }
+  // Share the complete read, not a consumable Response. An interactive grant
+  // owner and injected transports remain independent of public discovery.
+  const shared = options.allowRefresh === false && !options.fetchFn;
+  const request = token => {
+    const read = async transport => {
+      if (options.isCurrent && !await options.isCurrent(transport)) return null;
+      transport.throwIfAborted();
+      if (!current()) return null;
+      const response = await fetchFn(MODELS_URL, {
+        method: "GET", redirect: "error", cache: "no-store", signal: transport,
+        headers: buildHeaders(token, providerData),
+      }, policy);
+      await inspectCatalogResponse("grok-cli", response, transport);
+      const data = response.ok
+        ? await readCatalogPage(response, transport, undefined, undefined, page => inspectCatalogPage("grok-cli", page))
+        : null;
+      return { status: response.status, ok: response.ok, data };
+    };
+    if (shared) return shareCatalogRead(`grok-cli:${imported}:${scope}:${route}`, signal, MODEL_CATALOG_TIMEOUT_MS, read);
+    return waitForCatalogRead({ controller: deadline, promise: Promise.resolve().then(() => read(signal)) }, signal);
   };
-  const request = token => wait(Promise.resolve().then(async () => {
-    if (options.isCurrent && !await options.isCurrent(signal)) return null;
-    signal.throwIfAborted();
-    if (!current()) return null;
-    return fetchFn(MODELS_URL, {
-      method: "GET", redirect: "error", signal,
-      headers: buildHeaders(token, providerData),
-    }, policy);
-  }));
 
   try {
     let response = await request(accessToken);
     if (!response) return unavailable;
-    await inspectCatalogResponse("grok-cli", response, signal);
     if ((response.status === 401 || response.status === 403) && credentials?.refreshToken && options.allowRefresh !== false) {
       if (options.isCurrent && !await options.isCurrent(signal)) return unavailable;
       signal.throwIfAborted();
@@ -152,7 +148,6 @@ export async function resolveGrokCliModels(credentials, options = {}) {
         signal.throwIfAborted();
         response = await request(accessToken);
         if (!response) return unavailable;
-        await inspectCatalogResponse("grok-cli", response, signal);
       }
     }
 
@@ -163,7 +158,7 @@ export async function resolveGrokCliModels(credentials, options = {}) {
       };
     }
 
-    const data = await readAccountCatalog("grok-cli", response, signal);
+    const { data } = response;
     if (options.isCurrent && !await options.isCurrent(signal)) return unavailable;
     signal.throwIfAborted();
     if (!current()) return unavailable;
@@ -172,12 +167,12 @@ export async function resolveGrokCliModels(credentials, options = {}) {
       const item = typeof raw === "string" ? { id: raw } : raw;
       return item && typeof item === "object" && !Array.isArray(item)
         && typeof modelId(key, item) === "string" && !!modelId(key, item).trim();
-    }) || data?.has_more === true || data?.nextPageToken || data?.next_cursor) {
+    })) {
       return { models: [], warning: "Grok CLI returned an incomplete or invalid model catalog." };
     }
     const models = parseGrokCliModels(data);
     return models.length
-      ? { models, complete: true }
+      ? { models: shared ? structuredClone(models) : models, complete: true }
       : { models: [], complete: true, warning: "Grok CLI returned no selectable models." };
   } catch (error) {
     options.signal?.throwIfAborted();

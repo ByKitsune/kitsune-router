@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { dedupLog } from "../../open-sse/rtk/filters/dedupLog.js";
 
 const { executeMock, proxy } = vi.hoisted(() => ({
   executeMock: vi.fn(), proxy: vi.fn(),
@@ -355,6 +356,47 @@ describe("handleChatCore Headroom diagnostics", () => {
     }));
     expect(JSON.stringify(sent)).not.toContain(original);
     expect(body.messages[2].content).toBe(original);
+  });
+
+  it.each(["rtk", "headroom"])("reduces actual executor JSON with %s on vs off, preserving a late diagnostic and the tool pairing", async saver => {
+    const line = "scan: unchanged directory and permissions";
+    const last = "unique failure on the final line: build 493";
+    const output = `${Array(80).fill(line).join("\n")}\n${last}`;
+    const messages = [
+      { role: "user", content: "Report the failing build; do not change it." },
+      { role: "assistant", content: null, tool_calls: [{ type: "function", id: "run", function: { name: "shell", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "run", content: output },
+    ];
+    proxy.mockImplementation(async (_url, init) => {
+      const { messages } = JSON.parse(init.body);
+      return Response.json({ messages: messages.map(message => message.role === "tool"
+        ? { ...message, content: dedupLog(message.content) } : message) });
+    });
+    const sent = [];
+    for (const enabled of [false, true]) {
+      executeMock.mockResolvedValueOnce({
+        response: Response.json({ id: "chatcmpl-fixture", object: "chat.completion", choices: [
+          { message: { role: "assistant", content: "ok" }, finish_reason: "stop", index: 0 },
+        ] }),
+        url: "https://provider.invalid/v1/chat/completions", headers: {}, transformedBody: null,
+      });
+      const result = await handleChatCore({
+        body: { model: "gpt-4o", stream: false, messages }, modelInfo: { provider: "openai", model: "gpt-4o" },
+        credentials: { apiKey: "synthetic", providerSpecificData: {} },
+        log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn() },
+        rtkEnabled: enabled && saver === "rtk", headroomEnabled: enabled && saver === "headroom",
+        headroomUrl: "https://compressor.invalid", headroomCompressUserMessages: false,
+      });
+      expect(result.success).toBe(true);
+      sent.push(executeMock.mock.calls.at(-1)[0].body.messages);
+    }
+    expect(sent[0][2].content).toBe(output);
+    expect(sent[1]).toEqual([sent[0][0], sent[0][1], {
+      ...sent[0][2], content: `${line}\n  ... (79 duplicate lines)\n${last}`,
+    }]);
+    expect(Buffer.byteLength(JSON.stringify(sent[1]))).toBeLessThan(Buffer.byteLength(JSON.stringify(sent[0])) / 2);
+    expect(messages[2].content).toBe(output);
+    expect(proxy).toHaveBeenCalledTimes(saver === "headroom" ? 1 : 0);
   });
 
   it("bypasses token savers when requested by the client", async () => {

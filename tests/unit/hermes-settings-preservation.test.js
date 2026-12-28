@@ -4,6 +4,7 @@ import path from "node:path";
 import os from "node:os";
 import { parseYAML } from "confbox";
 import { GET, POST, DELETE } from "@/app/api/cli-tools/hermes-settings/route.js";
+import { GET as profiles } from "@/app/api/cli-tools/hermes-profiles/route.js";
 
 const getApiKeys = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/db/repos/apiKeysRepo.js", () => ({ getApiKeys }));
@@ -38,6 +39,88 @@ afterEach(async () => {
 });
 
 describe("Hermes Agent profile edits", () => {
+  it("discovers only identified real profiles and scopes status, key repair and reset to the selected profile", async () => {
+    const work = path.join(dir, "profiles", "work");
+    const worker = path.join(dir, "profiles", "worker");
+    const namedEnv = path.join(work, ".env");
+    const namedYaml = path.join(work, "config.yaml");
+    await fs.mkdir(work, { recursive: true });
+    await fs.mkdir(worker);
+    await fs.mkdir(path.join(dir, "profiles", "logs"));
+    await fs.mkdir(path.join(dir, "profiles", ".archive"));
+    await fs.writeFile(path.join(dir, "profiles", ".archive", "config.yaml"), "model: hidden");
+    await fs.writeFile(path.join(worker, "SOUL.md"), "private-worker");
+    await fs.writeFile(namedEnv, "BOT_TOKEN=private-work\n");
+    await fs.symlink(work, path.join(dir, "profiles", "linked"), "dir");
+    await fs.writeFile(yaml, "model: private-default\n");
+    await fs.writeFile(env, "KITSUNE_ROUTER_API_KEY=private-default\n");
+    const available = await profiles();
+    expect(available.headers.get("cache-control")).toBe("no-store");
+    expect(await available.json()).toEqual({ profiles: [{ name: "default" }, { name: "work" }, { name: "worker" }] });
+    const request = new Request(`${endpoint}?profile=work`);
+    const initial = await (await GET(request)).json();
+    expect(initial).toMatchObject({ profile: "work", installed: true, hasKitsuneRouter: false, settings: { model: null } });
+    expect(JSON.stringify(initial)).not.toContain(root);
+    const result = await apply({ profile: "work" });
+    expect(result.status).toBe(200);
+    expect(await result.text()).not.toContain(root);
+    expect(parseYAML(await read(namedYaml)).model.default).toBe("team/current");
+    expect(await read(namedEnv)).toBe("BOT_TOKEN=private-work\nKITSUNE_ROUTER_API_KEY=fixture-selected\n");
+    const view = await (await GET(request)).json();
+    expect(view).toMatchObject({ profile: "work", hasSavedCredential: true, hasKitsuneRouter: true, canReset: true });
+    expect(JSON.stringify(view)).not.toMatch(/private-|fixture-selected/);
+    await fs.writeFile(namedEnv, "BOT_TOKEN=private-work\n");
+    expect(await (await GET(request)).json()).toMatchObject({ canReset: true, hasKitsuneRouter: false, hasSavedCredential: false });
+    expect((await apply({ profile: "work", apiKey: null, preserveCredential: true })).status).toBe(409);
+    expect((await apply({ profile: "work", apiKey: null })).status).toBe(200);
+    expect(await read(namedEnv)).toContain("KITSUNE_ROUTER_API_KEY=fixture-active");
+    expect((await DELETE(new Request(`${endpoint}?profile=work`, { method: "DELETE" }))).status).toBe(200);
+    expect(await read(namedEnv)).toBe("BOT_TOKEN=private-work\n");
+    expect(parseYAML(await read(namedYaml))).toEqual({});
+    expect(await read(yaml)).toBe("model: private-default\n");
+    expect(await read(env)).toBe("KITSUNE_ROUTER_API_KEY=private-default\n");
+    expect(await fs.readdir(worker)).toEqual(["SOUL.md"]);
+  });
+
+  it("does not recreate a removed profile when it disappears during key selection", async () => {
+    const work = path.join(dir, "profiles", "work");
+    await fs.mkdir(work, { recursive: true });
+    await fs.writeFile(path.join(work, "SOUL.md"), "identity");
+    getApiKeys.mockImplementationOnce(async () => {
+      await fs.rm(work, { recursive: true });
+      return [{ key: "private-not-written", isActive: true }];
+    });
+    expect((await apply({ profile: "work", apiKey: null })).status).toBe(409);
+    expect(await fs.readdir(path.join(dir, "profiles"))).toEqual([]);
+  });
+
+  it("rejects ambiguous selectors, missing or linked profiles and bulk writes before touching the default", async () => {
+    await fs.mkdir(path.join(dir, "profiles", "empty"), { recursive: true });
+    await fs.symlink(root, path.join(dir, "profiles", "linked"), "dir");
+    expect((await apply({ profile: "empty" })).status).toBe(404);
+    expect((await apply({ profile: "missing" })).status).toBe(404);
+    expect((await apply({ profile: "linked" })).status).toBe(409);
+    for (const name of ["", ".", "../other", "a/b", "x.y", "a".repeat(65), null, [1]]) {
+      expect((await apply({ profile: name })).status).toBe(400);
+    }
+    expect((await apply({ applyToAll: true })).status).toBe(400);
+    expect((await DELETE(new Request(`${endpoint}?profile=default&profile=work`, { method: "DELETE" }))).status).toBe(400);
+    expect((await DELETE(new Request(`${endpoint}?profile=default`, { method: "DELETE", body: JSON.stringify({ profile: "work" }) }))).status).toBe(400);
+    expect(await fs.readdir(dir)).toEqual(["profiles"]);
+    expect(await fs.readdir(path.join(dir, "profiles", "empty"))).toEqual([]);
+  });
+
+  it("never rotates a shared variable between distinct trusted gateways or a second dotenv reference", async () => {
+    expect((await apply()).status).toBe(200);
+    const previous = await read(yaml);
+    expect((await apply({ baseUrl: "https://gateway.example/team", apiKey: "alternate" })).status).toBe(409);
+    const shared = "KITSUNE_ROUTER_API_KEY=fixture-selected\nANOTHER=${KITSUNE_ROUTER_API_KEY:-unset}\n";
+    await fs.writeFile(env, shared);
+    expect((await apply({ apiKey: "alternate" })).status).toBe(409);
+    expect(await read(yaml)).toBe(previous);
+    expect(await read(env)).toBe(shared);
+  });
+
   it("applies once across column-zero comments and resets only direct gateway fields, preserving CRLF and commands", async () => {
     const before = [
       "# Profile", "model: # main", "    default: 'team/old' # sticky", "    context_length: 1000000",

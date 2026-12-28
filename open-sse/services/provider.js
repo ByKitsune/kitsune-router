@@ -1,4 +1,5 @@
 import { PROVIDERS } from "../config/providers.js";
+import { vertexModelTransport } from "../config/vertexConfig.js";
 import { FORMATS } from "../translator/formats.js";
 import { CLAUDE_BLOCK, OPENAI_BLOCK } from "../translator/schema/blocks.js";
 import { stripThinkingSuffix } from "../translator/concerns/thinkingUnified.js";
@@ -18,7 +19,7 @@ export function isOpenAICompatible(provider) {
   return typeof provider === "string" && provider.startsWith(OPENAI_COMPATIBLE_PREFIX);
 }
 
-function isAnthropicCompatible(provider) {
+export function isAnthropicCompatible(provider) {
   return typeof provider === "string" && provider.startsWith(ANTHROPIC_COMPATIBLE_PREFIX);
 }
 
@@ -31,6 +32,17 @@ export function resolveOpenAICompatibleApiType(provider, credentials = null) {
   const stored = credentials?.providerSpecificData?.apiType;
   if (stored === "chat" || stored === "responses") return stored;
   return typeof provider === "string" && provider.includes("responses") ? "responses" : "chat";
+}
+
+// A saved LLM declaration may choose a dialect, never a destination. Match
+// only the two OpenAI client formats; other clients keep the node default.
+export function compatibleModelApi(mode, sourceFormat) {
+  if (mode === "chat" || mode === "responses") return mode;
+  if (mode === "match") {
+    if (sourceFormat === FORMATS.OPENAI_RESPONSES) return "responses";
+    if (sourceFormat === FORMATS.OPENAI) return "chat";
+  }
+  return null;
 }
 
 // Detect request format from body structure
@@ -130,6 +142,9 @@ export function getTargetFormat(provider, credentials = null) {
 // Multi-endpoint providers (transport.transports[]) pick the entry matching sourceFormat
 // to avoid lossy translation; falls back to the default transport when no match.
 export function resolveTransport(provider, sourceFormat, model) {
+  // Unlike a dual-surface model, each reviewed Vertex publisher has one
+  // destination protocol regardless of the client's input format.
+  if (provider === "vertex" || provider === "vertex-partner") return vertexModelTransport(stripThinkingSuffix(model));
   const config = PROVIDERS[provider];
   const transports = config?.transports;
   if (!Array.isArray(transports) || !transports.length) return null;

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { constants, zstdCompressSync } from "node:zlib";
+import { constants, gzipSync, zstdCompressSync } from "node:zlib";
 
 // Keep the inbound handler, parser, error formatting, correlation and limiter
 // real. Storage/provider boundaries cannot read local state or send traffic.
@@ -346,7 +346,17 @@ describe("G07 compressed JSON at the shared chat boundary", () => {
     expect(fixture.dispatch).toHaveBeenCalledOnce();
   });
 
-  it.each(["gzip", "br", "deflate", "unknown", "zstd, identity", "zstd, zstd"])("returns an honest 415 for undeclared/stacked support: %s", async encoding => {
+  it.each(["/v1/messages", "/v1/chat/completions", "/v1/responses"])("delivers a gzipped %s body once after admission", async path => {
+    const content = [{ role: "user", content: "Café malam" }];
+    const body = { model: "codex/fixture", ...(path === "/v1/responses" ? { input: content } : { messages: content }) };
+    const response = await handleChat(request(gzipSync(JSON.stringify(body)), "GZip", { path }));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject(body);
+    expect(fixture.dispatch).toHaveBeenCalledOnce();
+    expect(fixture.health).not.toHaveBeenCalled();
+  });
+
+  it.each(["br", "deflate", "unknown", "zstd, identity", "zstd, zstd", "gzip, gzip", "gzip, zstd"])("returns an honest 415 for undeclared/stacked support: %s", async encoding => {
     const upload = unreadBody();
     await expectError(await handleChat(request(upload.stream, encoding)), 415, "unsupported_content_encoding");
     expect(upload.reads()).toBe(0);
@@ -383,6 +393,18 @@ describe("G07 compressed JSON at the shared chat boundary", () => {
     await expectError(await handleChat(request(bytes, "zstd")), 413, "request_body_too_large");
     expect(fixture.decoders).toHaveLength(1);
     expect(fixture.decoderWrites).toBe(0);
+  });
+
+  it("allows an 8 MiB window but not a larger workspace for a tiny zstd request", async () => {
+    const frame = window => Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0, window, 0x11, 0, 0, 0x7b, 0x7d]);
+    const ok = await handleChat(request(frame(13 << 3), "zstd"));
+    expect((await ok.json()).error.message).toBe("Missing model");
+    const writes = fixture.decoderWrites;
+    await expectError(await handleChat(request(frame((13 << 3) + 1), "zstd")), 413, "request_body_too_large");
+    // A single-segment frame has no separate window descriptor.
+    const single = Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0xa0, 1, 0, 0x80, 0, 0x11, 0, 0, 0x7b, 0x7d]);
+    await expectError(await handleChat(request(single, "zstd")), 413, "request_body_too_large");
+    expect(fixture.decoderWrites).toBe(writes);
   });
 
   it("cancels an in-flight compressed reader and closes its native decoder on caller abort", async () => {

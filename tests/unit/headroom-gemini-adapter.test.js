@@ -11,7 +11,7 @@ describe("compressWithHeadroom Gemini & Antigravity format (#4070)", () => {
     mockFetch.mockResolvedValue(Response.json({
         messages: [
           { role: "user", content: "Inspect this" },
-          { role: "tool", content: "compacted log line 1\ncompacted log line 2", tool_call_id: "read_log" },
+          { role: "tool", content: "compacted log line 1\ncompacted log line 2", tool_call_id: "read_log", name: "read_log" },
         ],
         tokens_before: 500,
         tokens_after: 100,

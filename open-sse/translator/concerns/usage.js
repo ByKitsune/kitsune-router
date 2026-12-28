@@ -1,8 +1,8 @@
 const firstDefined = (...values) => values.find(value => value !== undefined);
-const validCount = value => (typeof value === "number" || typeof value === "string" && value.trim() !== "")
+const validCount = value => (typeof value === "number" || typeof value === "string" && /^\d+$/.test(value.trim()))
   && Number.isSafeInteger(Number(value)) && Number(value) >= 0;
 const usageObject = value => value && typeof value === "object" && !Array.isArray(value) ? value : null;
-const optionalCount = value => value === undefined ? undefined : validCount(value) ? Number(value) : null;
+export const optionalCount = value => value === undefined ? undefined : validCount(value) ? Number(value) : null;
 const geminiCount = (camel, snake) => camel ?? snake ?? undefined;
 const geminiCounters = [
   ["promptTokenCount", "prompt_token_count"],
@@ -65,6 +65,9 @@ export function mergeGeminiUsageMetadata(previous, current) {
     return reportedUsageCost(next) === undefined ? before : { ...before, cost: next.cost };
   }
   const merged = { ...before, ...next };
+  const cost = reportedUsageCost(next) ?? reportedUsageCost(before);
+  if (cost !== undefined) merged.cost = cost;
+  else delete merged.cost;
   if (before.token_counts_partial && !next.token_counts_partial && validCount(merged.promptTokenCount) &&
       validCount(merged.candidatesTokenCount)) delete merged.token_counts_partial;
   if (before.usage_invalid || geminiCounters.some(([key]) => before[key] !== undefined && !validCount(before[key]))) {
@@ -101,13 +104,21 @@ export function hasInvalidUsageCounters(raw, kind) {
   if (validCount(thinking) && validCount(raw.output_tokens) && Number(thinking) > Number(raw.output_tokens)) return true;
   const values = [raw.prompt_tokens, raw.input_tokens, raw.completion_tokens, raw.output_tokens, raw.total_tokens,
     raw.cached_tokens, raw.cache_read_input_tokens, raw.prompt_cache_hit_tokens, raw.prompt_cache_miss_tokens,
-    raw.reasoning_tokens, raw.cache_creation_input_tokens, raw.cache_creation_tokens,
+    raw.cached_text_tokens, raw.cached_image_tokens, raw.cached_audio_tokens,
+    raw.reasoning_tokens, raw.thinking_tokens, raw.completion_tokens_details?.thinking_tokens,
+    raw.cache_creation_input_tokens, raw.cache_creation_tokens,
     raw.cache_creation_5m_tokens, raw.cache_creation_1h_tokens,
     raw.cache_creation?.ephemeral_5m_input_tokens, raw.cache_creation?.ephemeral_1h_input_tokens];
   for (const details of [raw.prompt_tokens_details, raw.input_tokens_details]) {
     values.push(details?.cached_tokens, details?.cache_creation_tokens, details?.cache_creation_5m_tokens, details?.cache_creation_1h_tokens);
   }
   values.push(raw.completion_tokens_details?.reasoning_tokens, raw.output_tokens_details?.reasoning_tokens, thinking);
+  for (const key of detailFields) {
+    const details = raw[key];
+    if (!details) continue;
+    for (const field of modalities) values.push(details[field], details.cached_tokens_details?.[field]);
+    values.push(details.accepted_prediction_tokens, details.rejected_prediction_tokens);
+  }
   if (kind === "gemini") for (const [key, alias] of geminiCounters) values.push(geminiCount(raw[key], raw[alias]));
   if (kind === "kiro") values.push(raw.inputTokens, raw.outputTokens, raw.cachedTokens);
   if (kind === "ollama") values.push(raw.prompt_eval_count, raw.eval_count, raw.prompt_eval_cached_count);
@@ -117,16 +128,42 @@ export function hasInvalidUsageCounters(raw, kind) {
   return values.some(value => value !== undefined && !validCount(value));
 }
 
+// Some Messages tool loops report the TTLs only on message iterations.
+// Compactions and advisor invocations are accounted separately. Accept the
+// breakdown only when every message is fully measured and reconciles exactly
+// to the independent top-level counter; never assign an unknown remainder.
+function iterationCreation(raw, total) {
+  if (!Array.isArray(raw?.iterations) || !validCount(total)) return null;
+  let five = 0, hour = 0, observed = false;
+  for (const iteration of raw.iterations) {
+    if (iteration?.type === "compaction" || iteration?.type === "advisor") continue;
+    if (iteration?.type !== "message") return null;
+    const short = optionalCount(iteration.cache_creation?.ephemeral_5m_input_tokens);
+    const long = optionalCount(iteration.cache_creation?.ephemeral_1h_input_tokens);
+    if (short == null || long == null || (iteration.cache_creation_input_tokens !== undefined &&
+        optionalCount(iteration.cache_creation_input_tokens) !== short + long)) return null;
+    five += short;
+    hour += long;
+    observed = true;
+  }
+  return observed && five + hour === Number(total) ? { five, hour } : null;
+}
+
 // Cache TTL counters are subsets of the aggregate write count, never extra input.
 export function getCacheCreationUsage(raw, responses = raw?.prompt_tokens === undefined) {
   const primary = responses ? raw?.input_tokens_details : raw?.prompt_tokens_details;
   const fallback = responses ? raw?.prompt_tokens_details : raw?.input_tokens_details;
   const total = firstDefined(primary?.cache_creation_tokens, raw?.cache_creation_input_tokens,
     raw?.cache_creation_tokens, fallback?.cache_creation_tokens);
-  const five = firstDefined(primary?.cache_creation_5m_tokens, raw?.cache_creation?.ephemeral_5m_input_tokens,
+  let five = firstDefined(primary?.cache_creation_5m_tokens, raw?.cache_creation?.ephemeral_5m_input_tokens,
     raw?.cache_creation_5m_tokens, fallback?.cache_creation_5m_tokens);
-  const hour = firstDefined(primary?.cache_creation_1h_tokens, raw?.cache_creation?.ephemeral_1h_input_tokens,
+  let hour = firstDefined(primary?.cache_creation_1h_tokens, raw?.cache_creation?.ephemeral_1h_input_tokens,
     raw?.cache_creation_1h_tokens, fallback?.cache_creation_1h_tokens);
+  if (five === undefined && hour === undefined && raw?.iterations) {
+    const split = iterationCreation(raw, raw.cache_creation_input_tokens);
+    five = split?.five;
+    hour = split?.hour;
+  }
   if (total === undefined && five === undefined && hour === undefined) return null;
   const count = value => value === undefined ? 0 : validCount(value) ? Number(value) : null;
   const fiveMinute = count(five), oneHour = count(hour);
@@ -141,8 +178,7 @@ export function getCacheCreationUsage(raw, responses = raw?.prompt_tokens === un
   };
 }
 
-const claudeThinking = raw => firstDefined(raw?.output_tokens_details?.thinking_tokens, raw?.reasoning_tokens,
-  raw?.output_tokens_details?.reasoning_tokens, raw?.completion_tokens_details?.reasoning_tokens);
+const claudeThinking = raw => raw ? firstDefined(raw.output_tokens_details?.thinking_tokens, openAIReasoning(raw, true)) : undefined;
 
 // Messages deltas are cumulative. Keep only native accounting fields, not the
 // rest of the provider envelope. Null input counters on a delta mean no update;
@@ -174,10 +210,9 @@ export function mergeClaudeUsage(previous, current) {
   const before = getCacheCreationUsage(previous);
   const changed = current.cache_creation_input_tokens != null && merged.cache_creation_input_tokens !== before?.total &&
     (previous?.cache_creation_input_tokens !== undefined || before?.total > merged.cache_creation_input_tokens);
-  const five = optionalCount(firstDefined(current.cache_creation?.ephemeral_5m_input_tokens,
-    current.cache_creation_5m_tokens, changed ? undefined : before?.fiveMinute));
-  const hour = optionalCount(firstDefined(current.cache_creation?.ephemeral_1h_input_tokens,
-    current.cache_creation_1h_tokens, changed ? undefined : before?.oneHour));
+  const reported = getCacheCreationUsage(current);
+  const five = firstDefined(reported?.fiveMinute, changed ? undefined : before?.fiveMinute);
+  const hour = firstDefined(reported?.oneHour, changed ? undefined : before?.oneHour);
   if (five !== undefined || hour !== undefined) {
     merged.cache_creation = {};
     if (five !== undefined) merged.cache_creation.ephemeral_5m_input_tokens = five;
@@ -200,6 +235,235 @@ function openAICached(raw, responses) {
   const native = raw.input_tokens_details?.cached_tokens;
   return firstDefined(responses ? native : chat, responses ? chat : native,
     raw.prompt_cache_hit_tokens, raw.cached_tokens, raw.cache_read_input_tokens);
+}
+
+export function openAIReasoning(raw, responses) {
+  const primary = responses ? raw.output_tokens_details : raw.completion_tokens_details;
+  const alternate = responses ? raw.completion_tokens_details : raw.output_tokens_details;
+  return firstDefined(primary?.reasoning_tokens, primary?.thinking_tokens, alternate?.reasoning_tokens,
+    alternate?.thinking_tokens, raw.reasoning_tokens, raw.thinking_tokens);
+}
+
+const inputAliases = ["cached_tokens", "prompt_cache_hit_tokens", "prompt_cache_miss_tokens", "cache_read_input_tokens",
+  "cache_creation_input_tokens", "cache_creation_tokens", "cache_creation_5m_tokens", "cache_creation_1h_tokens",
+  "cache_write_tokens", "cache_write_30m_tokens", "cache_write_12h_tokens",
+  "cached_text_tokens", "cached_image_tokens", "cached_audio_tokens"];
+const outputAliases = ["reasoning_tokens", "thinking_tokens"];
+const accountingFields = ["prompt_tokens", "input_tokens", "completion_tokens", "output_tokens", "total_tokens",
+  ...inputAliases, ...outputAliases, "tool_use_prompt_token_count"];
+const detailFields = ["prompt_tokens_details", "input_tokens_details", "completion_tokens_details", "output_tokens_details"];
+
+const googleModalityKeys = {
+  TEXT: "text_tokens", IMAGE: "image_tokens", AUDIO: "audio_tokens", VIDEO: "video_tokens", DOCUMENT: "file_tokens",
+};
+const modalities = Object.values(googleModalityKeys);
+const googleModalitiesByName = Object.entries(googleModalityKeys);
+const outputBreakdowns = [...modalities, "accepted_prediction_tokens", "rejected_prediction_tokens"];
+const detailCounters = [...outputBreakdowns, "cached_tokens", "cache_creation_tokens",
+  "cache_creation_5m_tokens", "cache_creation_1h_tokens", "cache_write_tokens", "cache_write_tokens_details", ...outputAliases];
+
+export function hasOpenAICounters(report) {
+  if (!usageObject(report)) return false;
+  if (report.usage_invalid === true || report.cache_write_invalid === true ||
+      report.cache_creation?.ephemeral_5m_input_tokens !== undefined || report.cache_creation?.ephemeral_1h_input_tokens !== undefined) return true;
+  for (const key of accountingFields) if (report[key] !== undefined) return true;
+  for (const key of detailFields) {
+    const details = usageObject(report[key]);
+    if (!details) continue;
+    if (detailCounters.some(field => details[field] !== undefined) ||
+        (details.cached_tokens_details && modalities.some(field => details.cached_tokens_details[field] !== undefined))) return true;
+  }
+  return false;
+}
+
+// DeepSeek supplies two disjoint input buckets. Neither a hit alone nor a
+// miss alone establishes the prompt size. An explicit total, even zero, wins.
+export function openAIInput(raw, responses) {
+  const input = responses ? firstDefined(raw.input_tokens, raw.prompt_tokens) : firstDefined(raw.prompt_tokens, raw.input_tokens);
+  if (input !== undefined || raw.prompt_cache_hit_tokens === undefined || raw.prompt_cache_miss_tokens === undefined) return input;
+  const hit = optionalCount(raw.prompt_cache_hit_tokens), miss = optionalCount(raw.prompt_cache_miss_tokens);
+  return hit !== null && miss !== null && Number.isSafeInteger(hit + miss) ? hit + miss : null;
+}
+
+// Copy numeric breakdowns only. These are subsets of the parent counters,
+// never additions to prompt, completion, cache or reasoning. Do not carry a
+// provider's arbitrary detail objects into another protocol or a receipt.
+export function copyTokenBreakdowns(target, raw, responses = false) {
+  const input = responses ? raw.input_tokens_details : raw.prompt_tokens_details;
+  const alternateInput = responses ? raw.prompt_tokens_details : raw.input_tokens_details;
+  const output = responses ? raw.output_tokens_details : raw.completion_tokens_details;
+  const alternateOutput = responses ? raw.completion_tokens_details : raw.output_tokens_details;
+  if (input || alternateInput || raw.cached_text_tokens !== undefined || raw.cached_image_tokens !== undefined || raw.cached_audio_tokens !== undefined) {
+    for (const key of modalities) {
+      const count = optionalCount(firstDefined(input?.[key], alternateInput?.[key]));
+      if (count != null) (target.prompt_tokens_details ??= {})[key] = count;
+      const cached = optionalCount(firstDefined(input?.cached_tokens_details?.[key], alternateInput?.cached_tokens_details?.[key], raw[`cached_${key}`]));
+      if (cached != null) ((target.prompt_tokens_details ??= {}).cached_tokens_details ??= {})[key] = cached;
+    }
+  }
+  if (output || alternateOutput) {
+    for (const key of outputBreakdowns) {
+      const count = optionalCount(firstDefined(output?.[key], alternateOutput?.[key]));
+      if (count != null) (target.completion_tokens_details ??= {})[key] = count;
+    }
+  }
+}
+
+function googleTokenBreakdown(target, entries, output = false, cached = false) {
+  if (!Array.isArray(entries)) return;
+  for (const entry of entries) {
+    if (typeof entry?.modality !== "string" || !Object.hasOwn(googleModalityKeys, entry.modality)) continue;
+    const key = googleModalityKeys[entry.modality];
+    const count = optionalCount(geminiCount(entry.tokenCount, entry.token_count));
+    if (count === null) target.usage_invalid = true;
+    if (count == null) continue;
+    const details = target[output ? "completion_tokens_details" : "prompt_tokens_details"] ??= {};
+    if (cached) (details.cached_tokens_details ??= {})[key] = count;
+    else details[key] = count;
+  }
+}
+
+function withCost(report, cost) {
+  if (report.cost === cost) return report;
+  if (cost !== undefined) return { ...report, cost };
+  const result = { ...report };
+  delete result.cost;
+  return result;
+}
+
+function mergeDetails(before, next) {
+  if (!before || !next) return next || before;
+  const result = { ...before, ...next };
+  for (const key of ["cached_tokens_details", "cache_write_tokens_details"]) {
+    if (usageObject(before[key]) && usageObject(next[key])) result[key] = { ...before[key], ...next[key] };
+  }
+  return result;
+}
+
+function mergeOpenAILeg(result, previous, next, responses, input) {
+  const primary = input ? (responses ? "input_tokens" : "prompt_tokens") : (responses ? "output_tokens" : "completion_tokens");
+  const alias = input ? (responses ? "prompt_tokens" : "input_tokens") : (responses ? "completion_tokens" : "output_tokens");
+  const oldValue = firstDefined(previous[primary], previous[alias]);
+  const value = firstDefined(next[primary], next[alias]);
+  const count = value === undefined ? oldValue : value;
+  if (count !== undefined) result[primary] = count;
+  delete result[alias];
+
+  const key = `${primary}_details`, alternate = `${alias}_details`;
+  const previousDetails = mergeDetails(usageObject(previous[alternate]), usageObject(previous[key]));
+  const currentDetails = mergeDetails(usageObject(next[alternate]), usageObject(next[key]));
+  // A new zero leg supersedes its earlier nonzero subsets. Other sparse
+  // snapshots (including a repeated pair of totals) often omit the details.
+  const reset = optionalCount(value) === 0 && (optionalCount(oldValue) > 0 ||
+    optionalCount(input ? openAICached(previous, responses) : openAIReasoning(previous, responses)) > 0);
+  if (reset) {
+    for (const field of input ? inputAliases : outputAliases) if (next[field] === undefined) delete result[field];
+    if (input && next.cache_creation === undefined) delete result.cache_creation;
+  }
+  const prior = reset ? null : previousDetails;
+  let details = mergeDetails(prior, currentDetails);
+  const subset = input ? openAICached(next, responses) : openAIReasoning(next, responses);
+  const subsetKey = input ? "cached_tokens" : "reasoning_tokens";
+  if (subset !== undefined) {
+    // A flat correction must outrank an old nested counter, and vice versa.
+    if (prior && details[subsetKey] !== subset) details = { ...details, [subsetKey]: subset };
+    for (const field of input ? ["cached_tokens", "prompt_cache_hit_tokens", "cache_read_input_tokens"] : outputAliases) {
+      if (next[field] === undefined) delete result[field];
+    }
+    const previousRead = input ? openAICached(previous, responses) : undefined;
+    if (previousRead !== undefined && optionalCount(previousRead) !== optionalCount(subset)) {
+      for (const field of ["cached_text_tokens", "cached_image_tokens", "cached_audio_tokens"]) {
+        if (next[field] === undefined) delete result[field];
+      }
+      if (prior?.cached_tokens_details) {
+        details = { ...details };
+        if (currentDetails?.cached_tokens_details) details.cached_tokens_details = currentDetails.cached_tokens_details;
+        else delete details.cached_tokens_details;
+      }
+    }
+  }
+  if (input && !reset) {
+    // A replacement aggregate invalidates a prior lifetime breakdown, not
+    // the independent bucket for the other provider's write family.
+    const writes = firstDefined(next.cache_write_tokens, currentDetails?.cache_write_tokens);
+    const oldWrites = firstDefined(previous.cache_write_tokens, prior?.cache_write_tokens);
+    if (writes !== undefined && oldWrites !== undefined && writes !== oldWrites) {
+      if (prior) {
+        details = { ...details, cache_write_tokens: writes };
+        if (currentDetails?.cache_write_tokens_details) details.cache_write_tokens_details = currentDetails.cache_write_tokens_details;
+        else delete details.cache_write_tokens_details;
+      }
+      for (const field of ["cache_write_tokens", "cache_write_30m_tokens", "cache_write_12h_tokens"]) {
+        if (next[field] === undefined) delete result[field];
+      }
+    }
+    const creation = firstDefined(currentDetails?.cache_creation_tokens, next.cache_creation_input_tokens, next.cache_creation_tokens);
+    const oldCreation = firstDefined(prior?.cache_creation_tokens, previous.cache_creation_input_tokens, previous.cache_creation_tokens);
+    if (creation !== undefined && (oldCreation !== undefined ? optionalCount(creation) !== optionalCount(oldCreation)
+      : getCacheCreationUsage(previous, responses)?.total > optionalCount(creation))) {
+      if (prior) {
+        details = { ...details, cache_creation_tokens: creation };
+        if (currentDetails?.cache_creation_5m_tokens === undefined) delete details.cache_creation_5m_tokens;
+        if (currentDetails?.cache_creation_1h_tokens === undefined) delete details.cache_creation_1h_tokens;
+      }
+      for (const field of ["cache_creation_input_tokens", "cache_creation_tokens", "cache_creation",
+        "cache_creation_5m_tokens", "cache_creation_1h_tokens"]) {
+        if (next[field] === undefined) delete result[field];
+      }
+    } else if (usageObject(previous.cache_creation) && usageObject(next.cache_creation)) {
+      result.cache_creation = { ...previous.cache_creation, ...next.cache_creation };
+    }
+  }
+  if (details) result[key] = details;
+  else if (reset) delete result[key];
+  delete result[alternate];
+  return optionalCount(count);
+}
+
+// Raw Chat and Responses usage frames are cumulative, not increments. They can
+// supply different legs, detail buckets and a corrected charge independently.
+// This helper preserves native extensions; filter private envelopes *before*
+// merging them with a public report. It never mutates either snapshot.
+// Observers keep only supplied totals; a destination can sum measured legs.
+export function mergeOpenAIUsage(previous, next, responses = false, deriveTotal = true) {
+  if (!usageObject(next) || !Object.keys(next).length) return previous ?? null;
+  const cost = reportedUsageCost(next) ?? reportedUsageCost(previous);
+  if (!usageObject(previous) || previous === next) return withCost(next, cost);
+  if (Boolean(previous.estimated) !== Boolean(next.estimated)) {
+    const measured = previous.estimated ? next : previous;
+    if (hasOpenAICounters(measured)) return withCost(measured, cost);
+  }
+
+  const result = { ...previous, ...next };
+  if (cost === undefined) delete result.cost;
+  else result.cost = cost;
+  if (hasInvalidUsageCounters(previous)) result.usage_invalid = true;
+  const explicitInput = mergeOpenAILeg(result, previous, next, responses, true);
+  const input = explicitInput === undefined ? openAIInput(result, responses) : explicitInput;
+  const output = mergeOpenAILeg(result, previous, next, responses, false);
+  if (result.token_counts_missing && hasOpenAICounters(result)) delete result.token_counts_missing;
+  if (input != null && output != null) {
+    const updatedInput = next.prompt_tokens !== undefined || next.input_tokens !== undefined ||
+      (explicitInput === undefined && (next.prompt_cache_hit_tokens !== undefined || next.prompt_cache_miss_tokens !== undefined));
+    const updatedOutput = next.completion_tokens !== undefined || next.output_tokens !== undefined;
+    const total = input + output;
+    if (!Number.isSafeInteger(total)) result.usage_invalid = true;
+    else if (next.total_tokens !== undefined && validCount(next.total_tokens) && Number(next.total_tokens) !== total &&
+        (!updatedInput || !updatedOutput)) {
+      // A new aggregate alone cannot tell us which former split changed.
+      result.token_counts_partial = true;
+    } else if (updatedInput || updatedOutput) {
+      if (next.total_tokens === undefined) {
+        if (deriveTotal) result.total_tokens = total;
+        else if (previous.total_tokens !== undefined && optionalCount(previous.total_tokens) !== total) delete result.total_tokens;
+      }
+      const complementary = (!updatedInput || !updatedOutput) &&
+        ((previous.prompt_tokens === undefined && previous.input_tokens === undefined) ||
+          (previous.completion_tokens === undefined && previous.output_tokens === undefined));
+      if (!next.token_counts_partial || complementary) delete result.token_counts_partial;
+    }
+  }
+  return result;
 }
 
 /**
@@ -265,6 +529,19 @@ export function getOpenAICacheWriteUsage(raw, responses = raw?.prompt_tokens ===
   };
 }
 
+export function putCacheWriteDetails(usage, writes) {
+  if (!writes) return;
+  const details = usage.prompt_tokens_details ??= {};
+  details.cache_write_tokens = writes.total;
+  if (writes.thirtyMinute !== undefined || writes.twelveHour !== undefined) {
+    details.cache_write_tokens_details = {
+      ...(writes.thirtyMinute === undefined ? {} : { ttl_30m_tokens: writes.thirtyMinute }),
+      ...(writes.twelveHour === undefined ? {} : { ttl_12h_tokens: writes.twelveHour }),
+    };
+  }
+  if (writes.invalid) usage.cache_write_invalid = true;
+}
+
 // Build OpenAI usage object. Caller computes prompt/completion/total (provider math).
 // A missing leg is not a measured zero. Preserve presence through JSON too.
 export function buildUsage({ promptTokens, completionTokens, totalTokens, cachedTokens, cacheCreationTokens, cacheCreation5mTokens, cacheCreation1hTokens, cacheWriteTokens, cacheWrite30mTokens, cacheWrite12hTokens, cacheWriteInvalid, reasoningTokens, usageInvalid = false, estimated = false }) {
@@ -296,17 +573,7 @@ export function buildUsage({ promptTokens, completionTokens, totalTokens, cached
     cache_write_tokens: cacheWriteTokens, cache_write_30m_tokens: cacheWrite30mTokens,
     cache_write_12h_tokens: cacheWrite12hTokens, cache_write_invalid: cacheWriteInvalid,
   });
-  if (writes) {
-    const details = usage.prompt_tokens_details ||= {};
-    details.cache_write_tokens = writes.total;
-    if (writes.thirtyMinute !== undefined || writes.twelveHour !== undefined) {
-      details.cache_write_tokens_details = {
-        ...(writes.thirtyMinute === undefined ? {} : { ttl_30m_tokens: writes.thirtyMinute }),
-        ...(writes.twelveHour === undefined ? {} : { ttl_12h_tokens: writes.twelveHour }),
-      };
-    }
-    if (writes.invalid) usage.cache_write_invalid = true;
-  }
+  putCacheWriteDetails(usage, writes);
   if (validCount(reasoningTokens)) {
     usage.completion_tokens_details = { reasoning_tokens: Number(reasoningTokens) };
   }
@@ -324,15 +591,12 @@ function inclusiveCounts(input, output, total) {
 }
 
 function openAICounts(raw, responses) {
-  const input = responses ? firstDefined(raw.input_tokens, raw.prompt_tokens) : firstDefined(raw.prompt_tokens, raw.input_tokens);
+  const input = openAIInput(raw, responses);
   const output = responses ? firstDefined(raw.output_tokens, raw.completion_tokens) : firstDefined(raw.completion_tokens, raw.output_tokens);
-  const chatReasoning = raw.completion_tokens_details?.reasoning_tokens;
-  const nativeReasoning = raw.output_tokens_details?.reasoning_tokens;
   return {
     ...inclusiveCounts(input, output, raw.total_tokens),
     cachedTokens: optionalCount(openAICached(raw, responses)),
-    reasoningTokens: optionalCount(firstDefined(responses ? nativeReasoning : chatReasoning,
-      responses ? chatReasoning : nativeReasoning, raw.reasoning_tokens)),
+    reasoningTokens: optionalCount(openAIReasoning(raw, responses)),
   };
 }
 
@@ -346,7 +610,7 @@ const USAGE_EXTRACTORS = {
     // output_tokens already includes the provider's measured thinking tokens.
     return {
       ...inclusiveCounts(prompt, raw.output_tokens, prompt == null || raw.output_tokens == null ? raw.total_tokens : undefined),
-      cachedTokens: cacheRead || undefined, reasoningTokens: optionalCount(claudeThinking(raw)),
+      cachedTokens: cacheRead, reasoningTokens: optionalCount(claudeThinking(raw)),
     };
   },
   gemini(raw) {
@@ -414,9 +678,9 @@ export function toOpenAIUsage(raw, kind) {
   args.estimated = raw.estimated === true;
   args.usageInvalid = hasInvalidUsageCounters(raw, kind) || creation?.invalid === true;
   if (creation) {
-    // Flat zeroes can be canonical defaults. Keep explicitly reported detail
-    // zeroes, including a zero aggregate that contradicts a positive split.
-    if (creation.total !== 0 || creation.fiveMinute !== undefined || creation.oneHour !== undefined ||
+    // Flat zeroes can be canonical defaults on Chat, but a native Messages
+    // measurement and explicit detail zeroes are actual observations.
+    if (kind === "claude" || creation.total !== 0 || creation.fiveMinute !== undefined || creation.oneHour !== undefined ||
         raw.prompt_tokens_details?.cache_creation_tokens !== undefined || raw.input_tokens_details?.cache_creation_tokens !== undefined) {
       args.cacheCreationTokens = creation.total;
     }
@@ -431,6 +695,12 @@ export function toOpenAIUsage(raw, kind) {
     args.cacheWriteInvalid = writes.invalid;
   }
   const usage = buildUsage(args);
+  if (kind === "openai" || responses) copyTokenBreakdowns(usage, raw, responses);
+  if (kind === "gemini") {
+    googleTokenBreakdown(usage, raw.promptTokensDetails ?? raw.prompt_tokens_details);
+    googleTokenBreakdown(usage, raw.candidatesTokensDetails ?? raw.candidates_tokens_details, true);
+    googleTokenBreakdown(usage, raw.cacheTokensDetails ?? raw.cache_tokens_details, false, true);
+  }
   const cost = reportedUsageCost(raw);
   if (cost !== undefined) usage.cost = cost;
   const toolInputOnly = args.toolInputOnly ?? (raw.token_counts_partial === true && usage.prompt_tokens === undefined
@@ -500,14 +770,22 @@ export function chatUsageToClaude(usage) {
     };
   }
 
-  // Preserve reasoning tokens for usage tracking: Claude clients ignore the
-  // extra field, but saveUsageStats/canonicalizeUsage need it populated or
-  // the pivot drops every reasoning count for translated streams.
+  // Preserve the observed reasoning subset, including a measured zero.
   const reasoningTokens = usage.completion_tokens_details?.reasoning_tokens;
-  if (Number.isSafeInteger(reasoningTokens) && reasoningTokens > 0) {
+  if (Number.isSafeInteger(reasoningTokens) && reasoningTokens >= 0 && (!outputValid || reasoningTokens <= outputTokens)) {
     result.reasoning_tokens = reasoningTokens;
   }
   return result;
+}
+
+function googleModalities(primary, alternate) {
+  if (!primary && !alternate) return undefined;
+  let details;
+  for (const [modality, key] of googleModalitiesByName) {
+    const tokenCount = optionalCount(firstDefined(primary?.[key], alternate?.[key]));
+    if (tokenCount != null) (details ??= []).push({ modality, tokenCount });
+  }
+  return details;
 }
 
 // Chat/Responses output counts include reasoning; Gemini reports that slice separately.
@@ -517,7 +795,17 @@ export function toGeminiUsage(usage) {
   // A contradictory subset cannot be subtracted and added back as extra output.
   const invalidThoughts = output != null && reasoningTokens > output;
   const thoughts = invalidThoughts ? undefined : reasoningTokens;
+  const responses = usage.prompt_tokens === undefined;
+  const inputDetails = responses ? usage.input_tokens_details : usage.prompt_tokens_details;
+  const alternateInput = responses ? usage.prompt_tokens_details : usage.input_tokens_details;
+  const promptTokensDetails = googleModalities(inputDetails, alternateInput);
+  const cacheTokensDetails = googleModalities(inputDetails?.cached_tokens_details, alternateInput?.cached_tokens_details);
+  const candidatesTokensDetails = responses ? googleModalities(usage.output_tokens_details, usage.completion_tokens_details)
+    : googleModalities(usage.completion_tokens_details, usage.output_tokens_details);
   return {
+    ...(promptTokensDetails && { promptTokensDetails }),
+    ...(cacheTokensDetails && { cacheTokensDetails }),
+    ...(candidatesTokensDetails && { candidatesTokensDetails }),
     ...(prompt != null ? { promptTokenCount: prompt } : {}),
     ...(output != null ? { candidatesTokenCount: output - (thoughts ?? 0) } : {}),
     ...(total != null ? { totalTokenCount: total } : {}),

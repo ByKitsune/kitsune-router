@@ -1,4 +1,12 @@
 {
+  "Add all active models": "إضافة جميع النماذج النشطة",
+  "Add by ID": "إضافة بالمعرّف",
+  "All pages": "كل الصفحات",
+  "Average": "المتوسط",
+  "Provider default": "الإعداد الافتراضي للمزوّد",
+  "Release notes": "ملاحظات الإصدار",
+  "Upstream API": "واجهة API للمزوّد",
+  "Weekly": "أسبوعي",
   "Cancel": "إلغاء",
   "Delete": "حذف",
   "Edit": "تحرير",

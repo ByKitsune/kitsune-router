@@ -11,6 +11,7 @@ import { AI_PROVIDERS, FREE_TIER_PROVIDERS, WEB_COOKIE_PROVIDERS, isOpenAICompat
 import { normalizeProviderId, normalizeProviderSpecificData } from "@/lib/providerNormalization";
 import { hasValidCliToken, isAuthenticated } from "@/dashboardGuard";
 import { sanitizeProviderResponse } from "@/shared/utils/sanitizeProviderResponse";
+import { publicNode } from "../provider-nodes/nodeInput.js";
 
 export const dynamic = "force-dynamic";
 
@@ -102,18 +103,19 @@ export async function POST(request) {
     if (Object.hasOwn(body, "quotaCaps")) {
       return NextResponse.json({ error: "Set quota caps on an existing Claude or Codex OAuth account" }, { status: 400 });
     }
+    if (typeof body.provider !== "string" || (body.id !== undefined && (typeof body.id !== "string" || !body.id.trim()))
+      || (body.isActive !== undefined && typeof body.isActive !== "boolean")
+      || (body.connectionProxyEnabled !== undefined && typeof body.connectionProxyEnabled !== "boolean")
+      || (body.providerSpecificData != null && (typeof body.providerSpecificData !== "object" || Array.isArray(body.providerSpecificData)))
+      || (body.testStatus !== undefined && !["active", "unknown"].includes(body.testStatus))) {
+      return NextResponse.json({ error: "Invalid connection" }, { status: 400 });
+    }
     const provider = normalizeProviderId(body.provider);
     const { apiKey, name, displayName, priority, globalPriority, defaultModel, testStatus } = body;
     const proxyConfig = normalizeProxyConfig(body);
     if (proxyConfig.error) {
       return NextResponse.json({ error: proxyConfig.error }, { status: 400 });
     }
-
-    const proxyPoolResult = await normalizeProxyPoolId(body.proxyPoolId);
-    if (proxyPoolResult.error) {
-      return NextResponse.json({ error: proxyPoolResult.error }, { status: 400 });
-    }
-    const proxyPoolId = proxyPoolResult.proxyPoolId;
 
     // Validation
     const isWebCookieProvider = !!WEB_COOKIE_PROVIDERS[provider];
@@ -131,89 +133,87 @@ export async function POST(request) {
     if (!provider || !isValidProvider) {
       return NextResponse.json({ error: "Invalid provider" }, { status: 400 });
     }
-    if (!apiKey && provider !== "ollama-local") {
+    if ((apiKey != null && typeof apiKey !== "string") || (!apiKey?.trim() && provider !== "ollama-local")) {
       return NextResponse.json({ error: `${isWebCookieProvider ? "Cookie value" : "API Key"} is required` }, { status: 400 });
     }
     const connectionName = name || displayName || AI_PROVIDERS[provider]?.name;
-    if (!connectionName) {
+    if (typeof connectionName !== "string" || !connectionName.trim()) {
       return NextResponse.json({ error: "Name is required" }, { status: 400 });
     }
 
-    let providerSpecificData = normalizeProviderSpecificData(provider, body, body.providerSpecificData);
-
-    // Compatible LLM nodes support multiple API-key connections (key pool); runtime
-    // rotates/fails over via getProviderCredentials. Embedding nodes stay single-connection.
-    if (isOpenAICompatibleProvider(provider)) {
-      const node = await getProviderNodeById(provider);
-      if (!node) {
-        return NextResponse.json({ error: "OpenAI Compatible node not found" }, { status: 404 });
+    const type = isOpenAICompatibleProvider(provider) ? "openai-compatible"
+      : isAnthropicCompatibleProvider(provider) ? "anthropic-compatible"
+      : isCustomEmbeddingProvider(provider) ? "custom-embedding" : null;
+    let nodeFence, providerSpecificData;
+    if (type) {
+      const snapshot = {};
+      const expected = await getProviderNodeById(provider, snapshot);
+      if (!expected) return NextResponse.json({ error: "Provider node not found" }, { status: 404 });
+      const node = publicNode(expected);
+      if (node.type !== type || !node.baseUrl) {
+        return NextResponse.json({ error: "Correct the provider node type and base URL before adding a key." }, { status: 409 });
+      }
+      nodeFence = { expected, importRevision: snapshot.importRevision };
+      // Only the node controls the destination. An explicit model selection
+      // is account metadata, not an endpoint or a proxy override.
+      const selected = body.providerSpecificData?.enabledModels;
+      if (selected !== undefined && (!Array.isArray(selected) || selected.some(id =>
+        typeof id !== "string" || !id.trim() || /^\s*\/|\/\s*$|\p{Cc}/u.test(id)))) {
+        return NextResponse.json({ error: "Invalid enabled model selection" }, { status: 400 });
       }
       providerSpecificData = {
-        prefix: node.prefix,
-        apiType: node.apiType,
-        baseUrl: node.baseUrl,
-        nodeName: node.name,
+        baseUrl: node.baseUrl, nodeName: node.name,
+        ...(typeof node.prefix === "string" && node.prefix && { prefix: node.prefix }),
+        ...(node.apiType && { apiType: node.apiType }),
+        ...(selected !== undefined && { enabledModels: selected }),
       };
-    } else if (isAnthropicCompatibleProvider(provider)) {
-      const node = await getProviderNodeById(provider);
-      if (!node) {
-        return NextResponse.json({ error: "Anthropic Compatible node not found" }, { status: 404 });
-      }
-      providerSpecificData = {
-        prefix: node.prefix,
-        baseUrl: node.baseUrl,
-        nodeName: node.name,
-      };
-    } else if (isCustomEmbeddingProvider(provider)) {
-      const node = await getProviderNodeById(provider);
-      if (!node) {
-        return NextResponse.json({ error: "Custom Embedding node not found" }, { status: 404 });
-      }
-      providerSpecificData = {
-        prefix: node.prefix,
-        baseUrl: node.baseUrl,
-        nodeName: node.name,
-      };
+    } else {
+      providerSpecificData = normalizeProviderSpecificData(provider, body, body.providerSpecificData);
+    }
+    const proxyPoolResult = await normalizeProxyPoolId(body.proxyPoolId);
+    if (proxyPoolResult.error) {
+      return NextResponse.json({ error: proxyPoolResult.error }, { status: 400 });
     }
 
-    const mergedProviderSpecificData = {
-      ...(providerSpecificData || {}),
-      connectionProxyEnabled: proxyConfig.connectionProxyEnabled,
-      connectionProxyUrl: proxyConfig.connectionProxyUrl,
-      connectionNoProxy: proxyConfig.connectionNoProxy,
-    };
-
-    if (proxyPoolId !== null) {
-      mergedProviderSpecificData.proxyPoolId = proxyPoolId;
+    // An explicitly targeted key replacement is not a proxy reset. A
+    // missing field inherits the current row under the SQLite writer lock.
+    const mergedProviderSpecificData = { ...providerSpecificData };
+    for (const field of ["connectionProxyEnabled", "connectionProxyUrl", "connectionNoProxy"]) {
+      if (Object.hasOwn(body, field)) mergedProviderSpecificData[field] = proxyConfig[field];
     }
+    if (Object.hasOwn(body, "proxyPoolId")) mergedProviderSpecificData.proxyPoolId = proxyPoolResult.proxyPoolId;
 
     const newConnection = await createProviderConnection({
       provider,
       authType: isWebCookieProvider ? "cookie" : "apikey",
       name: connectionName,
       apiKey: apiKey || "",
-      priority: priority || 1,
-      globalPriority: globalPriority || null,
-      defaultModel: defaultModel || null,
+      priority,
+      globalPriority,
+      defaultModel,
       providerSpecificData: mergedProviderSpecificData,
-      isActive: true,
+      isActive: body.isActive,
       testStatus: testStatus || "unknown",
       // POST with an id is an explicit edit of that connection; without one, a
       // name collision is refused rather than silently overwriting a key. #4311
-      allowOverwrite: body.id ? true : (body.allowOverwrite === true || body.overwrite === true),
-    });
+      allowOverwrite: body.id !== undefined || body.allowOverwrite === true || body.overwrite === true,
+    }, { expectedId: body.id, nodeFence, signal: request.signal });
 
     const result = sanitizeProviderResponse(newConnection);
 
     return NextResponse.json({ connection: result }, { status: 201 });
   } catch (error) {
+    if (request.signal?.aborted) return new Response(null, { status: 499 });
     if (error?.code === "PROVIDER_NAME_CONFLICT") {
       return NextResponse.json(
         { error: error.message, code: error.code, existingId: error.existingId, existingName: error.existingName },
         { status: 409 }
       );
     }
-    console.log("Error creating provider:", error);
+    if (error?.code === "STALE_CONNECTION_WRITE" || error?.code === "PROVIDER_ACCESS_RESTRICTED") {
+      return NextResponse.json({ error: error.message, code: error.code }, { status: 409 });
+    }
+    if (error instanceof SyntaxError) return NextResponse.json({ error: "Invalid connection" }, { status: 400 });
     return NextResponse.json({ error: "Failed to create provider" }, { status: 500 });
   }
 }

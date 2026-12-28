@@ -4,7 +4,8 @@ import { CursorExecutor } from "../../open-sse/executors/cursor.js";
 import { getExecutor } from "../../open-sse/executors/index.js";
 import { handleChatCore } from "../../open-sse/handlers/chatCore.js";
 import { CURSOR_CONNECT_LIMITS } from "../../open-sse/config/cursorConstants.js";
-import { STREAM_FIRST_CHUNK_TIMEOUT_MS, STREAM_HEADERS_TIMEOUT_MS, UPSTREAM_JSON_TIMEOUT_MS } from "../../open-sse/config/runtimeConfig.js";
+import { STREAM_FIRST_CHUNK_TIMEOUT_MS, STREAM_HEADERS_TIMEOUT_MS, STREAM_STALL_TIMEOUT_MS, UPSTREAM_JSON_TIMEOUT_MS } from "../../open-sse/config/runtimeConfig.js";
+import { enqueueRequestUsage } from "@/lib/usageDb.js";
 import { extractResponseError } from "../../open-sse/translator/concerns/responseError.js";
 import { translateRequest, translateResponse } from "../../open-sse/translator/index.js";
 import { FORMATS } from "../../open-sse/translator/formats.js";
@@ -88,6 +89,41 @@ describe("Cursor gateway failure propagation", () => {
     expect(session.write).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps one measured receipt on a masked HTTP-200 Connect denial", async () => {
+    enqueueRequestUsage.mockClear();
+    const denial = JSON.stringify({ error: { code: "resource_exhausted", message: "Slow down. Bearer private-value",
+      usage: { prompt_tokens: 11, completion_tokens: 0, private: "internal" } } });
+    const { session } = fixture([Buffer.from(denial)], { ":status": 200, "content-type": "application/json", "retry-after": "14" });
+    const result = await gateway(session);
+    expect(result.response.status).toBe(429);
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    expect(result.response.headers.get("retry-after")).toBe("14");
+    expect(await result.response.text()).not.toMatch(/private-value|internal/);
+    expect(enqueueRequestUsage).toHaveBeenCalledOnce();
+    expect(enqueueRequestUsage.mock.calls[0][0]).toMatchObject({ status: "error", tokens: {
+      prompt_tokens: 11, completion_tokens: 0, total_tokens: 11,
+    } });
+    expect(session.write).toHaveBeenCalledOnce();
+  });
+
+  it("accounts for a terminal receipt on abort while waiting for HTTP/2 EOF", async () => {
+    enqueueRequestUsage.mockClear();
+    const started = Promise.withResolvers();
+    const { session } = fixture([text, frame('{"usage":{"total_tokens":9}}', 2),
+      () => { started.resolve(); return new Promise(() => {}); }]);
+    const controller = new AbortController();
+    const pending = gateway(session, { clientSignal: controller.signal });
+    await started.promise;
+    controller.abort(new Error("client disconnected"));
+    const result = await pending;
+    expect(result.response.status).toBe(499);
+    expect(enqueueRequestUsage).toHaveBeenCalledOnce();
+    expect(enqueueRequestUsage.mock.calls[0][0]).toMatchObject({
+      status: "aborted", tokens: { total_tokens: 9, token_counts_partial: true },
+    });
+    expect(session.close).toHaveBeenCalledOnce();
+  });
+
   it("emits a single error after partial text and no duplicate client terminal", async () => {
     const { session } = fixture([text, frame([18, 2, 18, 0])]);
     const { response } = await gateway(session, { stream: true });
@@ -149,6 +185,63 @@ describe("Cursor AgentService output evidence", () => {
     }
   });
 
+  it.each([false, true])("prefers explicit terminal counters over estimates and ignores private diagnostics (stream=%s)", async stream => {
+    const receipt = frame(JSON.stringify({ usage: { prompt_tokens: 6, completion_tokens: 0,
+      prompt_tokens_details: { cached_tokens: 4, cached_tokens_details: { text_tokens: 4, extra: "private" } } },
+      metadata: { total_tokens: ["9000"] } }), 2);
+    const { response } = await fixture([text, receipt]).invoke(stream);
+    const raw = await response.text();
+    const result = stream ? events(raw).at(-1) : JSON.parse(raw);
+    expect(result.usage).toMatchObject({ prompt_tokens: 6, completion_tokens: 0, total_tokens: 6,
+      prompt_tokens_details: { cached_tokens: 4, cached_tokens_details: { text_tokens: 4 } } });
+    expect(raw).not.toMatch(/estimated|private|9000/);
+  });
+
+  it.each([false, true])("does not hide a coalesced terminal refusal behind an unavailable editor operation (stream=%s)", async stream => {
+    const editor = frame([18, 2, 18, 0]);
+    const failure = frame('{"error":{"code":"permission_denied","usage":{"prompt_tokens":6}},"usage":{"completion_tokens":0}}', 2);
+    const { invoke, session } = fixture([Buffer.concat([editor, text, mcp(), failure])]);
+    const { response } = await invoke(stream, { body: { ...emptyBody, tools: [tool] } });
+    const raw = await response.text();
+    const problem = stream ? events(raw).at(-1) : JSON.parse(raw);
+    expect(problem).toMatchObject({ error: { code: "permission_denied", status: 403 },
+      usage: { prompt_tokens: 6, completion_tokens: 0, total_tokens: 6 } });
+    expect(raw).not.toMatch(/unsupported_ide_tool|"tool_calls"|"content"|"finish_reason"/);
+    expect(session.write).toHaveBeenCalledOnce();
+    expect(session.read).toHaveBeenCalledOnce();
+  });
+
+  it("retains measured work on a late in-band failure instead of emitting a stop", async () => {
+    const receipt = frame('{"error":{"code":"unavailable","usage":{"total_tokens":7},"details":[{"value":"secret"}]}}', 2);
+    const { response } = await fixture([text, receipt]).invoke(true);
+    const raw = await response.text();
+    expect(events(raw).at(-1)).toMatchObject({ error: { status: 503 }, usage: { total_tokens: 7, token_counts_partial: true } });
+    expect(raw).not.toMatch(/secret|"finish_reason":"stop"/);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+  });
+
+  it.each([200, 403])("does not trust a parseable incomplete HTTP %s JSON diagnostic", async status => {
+    const bytes = Buffer.from('{"code":"permission_denied","message":"private","usage":{"total_tokens":99}}');
+    const onUsageObserved = vi.fn();
+    const { response } = await fixture([bytes], { ":status": status, "content-type": "application/json",
+      "content-length": String(bytes.length + 1) }).invoke(true, { onUsageObserved });
+    expect(response.status).toBe(status === 200 ? 502 : 403);
+    expect(await response.text()).not.toMatch(/private|permission_denied|total_tokens/);
+    expect(onUsageObserved).not.toHaveBeenCalled();
+  });
+
+  it("does not publish a complete-looking Connect prefix as a successful turn", async () => {
+    const { response } = await fixture([text, end], { ...headers, "content-length": String(text.length + end.length + 1) }).invoke(false);
+    expect(response.status).toBe(502);
+    expect((await response.json()).error.code).toBe("protocol_error");
+  });
+
+  it("checks final admission immediately before dialing the selected Run", async () => {
+    const { invoke, executor } = fixture([text, end]);
+    await expect(invoke(true, { checkAdmission: async () => false })).rejects.toMatchObject({ code: "STALE_CONNECTION_WRITE" });
+    expect(executor.openAgentHttp2Stream).not.toHaveBeenCalled();
+  });
+
   it("does not expose unknown binary details from the Cursor response pivot", () => {
     const chat = { object: "chat.completion.chunk", choices: [{ index: 0, delta: { content: "ok" } }] };
     expect(translateResponse(FORMATS.CURSOR, FORMATS.OPENAI, chat)).toEqual([chat]);
@@ -170,6 +263,8 @@ describe("Cursor AgentService output evidence", () => {
   it.each([
     ["conflicting tool name", mcp(field(5, "write")), "unsupported_mcp_tool"],
     ["undeclared provider", mcp(field(4, "different")), "unsupported_mcp_tool"],
+    ["empty explicit provider", mcp(field(4, "")), "unsupported_mcp_tool"],
+    ["second execution variant", frame(field(2, Buffer.concat([field(2, ""), field(11, Buffer.concat([field(1, "read"), field(3, "id")]))]))), "protocol_error"],
     ["duplicate ID field", mcp(field(3, "other")), "protocol_error"],
     ["duplicate argument key", mcp(arg([8, 0]), arg([8, 0])), "protocol_error"],
     ["non-finite number", mcp(arg([17, 0, 0, 0, 0, 0, 0, 248, 127])), "protocol_error"],
@@ -181,6 +276,18 @@ describe("Cursor AgentService output evidence", () => {
     const output = events(await response.text());
     expect(output).toEqual([{ error: expect.objectContaining({ code }) }]);
     expect(session.write).toHaveBeenCalledTimes(1);
+  });
+
+  it("binds exactly the validated MCP declarations across asynchronous preparation", async () => {
+    const { invoke, session } = fixture([mcp()]);
+    const tools = [{ type: "function", function: { name: "read", description: "declared tool" } }];
+    const pending = invoke(false, { body: { ...emptyBody, tools } });
+    tools[0].function.name = "unapproved_change";
+    const { response } = await pending;
+    expect((await response.json()).choices[0].message.tool_calls).toEqual([
+      { id: "id", type: "function", function: { name: "read", arguments: "{}" } },
+    ]);
+    expect(Buffer.from(session.write.mock.calls[0][0]).toString()).not.toContain("unapproved_change");
   });
 
   it("does not see declarations added by the caller after the Run went on the wire", async () => {
@@ -195,6 +302,17 @@ describe("Cursor AgentService output evidence", () => {
     gate.resolve(headers);
     const { response } = await pending;
     expect((await response.json()).error.code).toBe("unsupported_mcp_tool");
+  });
+
+  it("does not charge a slow downstream reader against the native idle deadline", async () => {
+    vi.useFakeTimers();
+    const { invoke, session } = fixture([text, text, end]);
+    const { response } = await invoke(true);
+    await vi.advanceTimersByTimeAsync(STREAM_STALL_TIMEOUT_MS + 1);
+    expect(session.close).not.toHaveBeenCalled();
+    const output = events(await response.text());
+    expect(output.map(chunk => chunk.choices[0].delta.content).join("")).toBe("okok");
+    expect(output.at(-1).choices[0].finish_reason).toBe("stop");
   });
 
   it("delivers the first text without reading unbounded subsequent packets", async () => {
@@ -284,6 +402,9 @@ describe("Cursor native framing rejects incomplete or ambiguous output", () => {
 
   it.each([
     [{ reasoning_effort: "high" }, "reasoning_effort"],
+    [{ enable_thinking: false }, "enable_thinking"],
+    [{ thinking_budget: 0 }, "thinking_budget"],
+    [{ budget_tokens: 4096 }, "budget_tokens"],
     [{ response_format: { type: "json_object" } }, "response_format"],
     [{ tools: [tool], parallel_tool_calls: false }, "parallel_tool_calls"],
     [{ tools: [{ type: "web_search" }] }, "tools.0.type"],
@@ -296,6 +417,33 @@ describe("Cursor native framing rejects incomplete or ambiguous output", () => {
     const { response } = await invoke(true, { body });
     expect(response.status).toBe(400);
     expect((await response.json()).error).toMatchObject({ code: "unsupported_parameter", param });
+    expect(executor.openAgentHttp2Stream).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["declaration count", () => Array.from({ length: CURSOR_CONNECT_LIMITS.toolCalls + 1 }, (_, i) => ({ name: `read_${i}` }))],
+    ["UTF-8 bytes", () => [{ name: "read", description: "雪".repeat(Math.ceil(CURSOR_CONNECT_LIMITS.toolBytes / 3)) }]],
+    ["schema nodes", () => [{ name: "read", parameters: { enum: Array(CURSOR_CONNECT_LIMITS.valueNodes).fill("v") } }]],
+    ["invalid schema number", () => [{ name: "read", parameters: { maximum: Infinity } }]],
+    ["malformed schema string", () => [{ name: "read", parameters: { title: "\ud800" } }]],
+  ])("rejects excessive or unrepresentable MCP %s before native dispatch", async (_, tools) => {
+    const { invoke, executor } = fixture([]);
+    const { response } = await invoke(false, { body: { ...emptyBody, tools: tools() } });
+    expect(response.status).toBe(400);
+    expect((await response.json()).error).toMatchObject({ code: "unsupported_parameter", param: "tools" });
+    expect(executor.openAgentHttp2Stream).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["duplicate ID", { role: "assistant", tool_calls: ["a", "a"].map(id => ({ id, function: { name: "read", arguments: "{}" } })) }],
+    ["invalid arguments", { role: "assistant", tool_calls: [{ id: "a", function: { name: "read", arguments: "{broken" } }] }],
+    ["mismatched result", { role: "tool", name: "write", tool_call_id: "a", content: "result" }],
+  ])("refuses ambiguous or malformed tool history: %s", async (_, message) => {
+    const { invoke, executor } = fixture([]);
+    const body = { messages: [...emptyBody.messages, { role: "assistant", tool_calls: [{ id: "a", function: { name: "read" } }] }, message] };
+    const { response } = await invoke(false, { body });
+    expect(response.status).toBe(400);
+    expect((await response.json()).error).toMatchObject({ code: "unsupported_parameter", param: "messages" });
     expect(executor.openAgentHttp2Stream).not.toHaveBeenCalled();
   });
 

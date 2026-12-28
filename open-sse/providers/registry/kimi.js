@@ -56,13 +56,15 @@ export default {
   models: [
     { id: "k3.1-pro", name: "Kimi K3.1 Pro (Code)" },
     { id: "k3.1-pro-highspeed", name: "Kimi K3.1 Pro Highspeed (Code)" },
+    { id: "k3.2-flash", name: "Kimi K3.2 Flash (Code)" },
     { id: "k3-256k", name: "Kimi K3 256K (Code)" },
     // Flagship K3 — platform.kimi.ai id `kimi-k3`, Kimi Code OAuth id `k3` (up to 1M)
     { id: "kimi-k3", name: "Kimi K3" },
     { id: "k3", name: "Kimi K3 (Code)" },
-    // Kimi Code stable ids: K2.8 Preview and K2.7 Code HighSpeed, respectively.
+    // The publisher rolls the stable ID to K3.2 Flash at the K2.8 cutoff.
     { id: "kimi-for-coding", name: "Kimi for Coding" },
-    { id: "kimi-for-coding-highspeed", name: "Kimi for Coding Highspeed" },
+    { id: "kimi-for-coding-highspeed", name: "Kimi for Coding Highspeed", deprecationDate: "2027-01-12T20:00:00+08:00",
+      deprecationNotice: "Kimi Code will retire K2.7 Code Highspeed on January 12, 2027 at 20:00 UTC+8." },
     // Pay-as-you-go platform ids
     { id: "kimi-k2.7-code", name: "Kimi K2.7 Code" },
     { id: "kimi-k2.7-code-highspeed", name: "Kimi K2.7 Code Highspeed" },

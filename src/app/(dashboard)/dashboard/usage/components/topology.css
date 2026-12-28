@@ -21,6 +21,25 @@
 /* The app's responsive-media max-width rule collapses React Flow's edge SVGs
    against their zero-width positioned parent. Keep their overflow viewport. */
 .usage-topology .react-flow__edges svg { max-width: none; }
+/* Measured handles must match the seeded point anchors. React Flow defaults
+   to a 5px minimum, and measuring inside a floating card moves its endpoint. */
+.usage-topology .react-flow__handle {
+  width: 0;
+  height: 0;
+  min-width: 0;
+  min-height: 0;
+  border: 0;
+}
+.usage-topology .react-flow__controls-button:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: -3px;
+}
+.usage-topology[data-layout="fan"] .react-flow__controls { margin: 8px; }
+.usage-topology[data-layout="fan"] .react-flow__controls-button { width: 44px; height: 44px; }
+/* A tall phone map must leave a vertical page-scroll surface on its cards.
+   The spaces between cards still accept graph drag and pinch gestures. */
+.usage-topology[data-layout="fan"] .react-flow__pane { touch-action: pan-y; }
+.usage-topology[data-layout="fan"] .nopan { pointer-events: auto; }
 .topology-provider {
   position: relative;
   border-color: color-mix(in srgb, var(--provider-accent) 22%, var(--color-border));

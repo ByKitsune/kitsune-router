@@ -105,7 +105,7 @@ describe("decodeGrokCreditsFrame", () => {
     expect(result.resetAt).toBe(isoFromEpoch(REAL_RESET_SECONDS, REAL_RESET_NANOS));
   });
 
-  it("ignores trailing gRPC-web trailer frame (flag 0x80)", () => {
+  it("accepts a successful gRPC-web trailer frame (flag 0x80)", () => {
     const creditsInfo = encodeCreditsInfo({
       usageRatio: 0.5,
       resetSeconds: REAL_RESET_SECONDS,
@@ -122,6 +122,20 @@ describe("decodeGrokCreditsFrame", () => {
     expect(b.percentUsed).toBe(a.percentUsed);
     expect(b.resetAt).toBe(a.resetAt);
     expect(b.percentUsed).toBe(50);
+  });
+
+  it("rejects error, duplicate and incomplete gRPC-web endings despite valid credit data", () => {
+    const data = frameData(encodeTopLevelMessage(encodeCreditsInfo({ usageRatio: 0.5 })));
+    for (const tail of [
+      frameTrailer("grpc-status: 7\r\n"), frameTrailer("grpc-status:0\r\ngrpc-status:7\r\n"),
+      frameTrailer().subarray(0, -1), frameTrailer("diagnostic: denied\r\n"), data,
+    ]) expect(decodeGrokCreditsFrame(Buffer.concat([data, tail]))).toBeNull();
+  });
+
+  it("does not infer a full pool from an empty envelope or malformed reset", () => {
+    for (const info of [Buffer.alloc(0), encodeCreditsInfo({ resetSeconds: REAL_RESET_SECONDS, resetNanos: 1e9 })]) {
+      expect(decodeGrokCreditsFrame(frameData(encodeTopLevelMessage(info)))).toBeNull();
+    }
   });
 
   it("decodes raw unframed protobuf payload", () => {

@@ -78,13 +78,18 @@ export default function UsageCurrentPricing({ period, recordedUsage, onRepriced 
       if (!active || request || document.visibilityState === "hidden") return;
       const controller = new AbortController();
       request = controller;
+      setSnapshot(previous => ({ period, pending: true, data: previous?.period === period ? previous.data : null }));
       let timedOut = false;
       timeout = setTimeout(() => { timedOut = true; controller.abort(); }, REQUEST_TIMEOUT_MS);
       try {
         const response = await fetch(`/api/usage/current-pricing?period=${encodeURIComponent(period)}`, { cache: "no-store", signal: controller.signal });
         if (!response.ok) throw new Error("Current price estimate request failed");
         const data = await response.json();
-        if (!Number.isSafeInteger(data?.totalRequests) || data.totalRequests < 0 || !Number.isFinite(Date.parse(data.pricedAt))) {
+        if (timedOut || !Number.isSafeInteger(data?.totalRequests) || data.totalRequests < 0
+            || (data.period !== undefined && data.period !== period) || !Number.isFinite(Date.parse(data.pricedAt))
+            || (data.models !== undefined && (!Array.isArray(data.models) || data.models.some(entry =>
+              !Number.isSafeInteger(entry?.totalRequests) || entry.totalRequests < 0 ||
+              (entry.model != null && typeof entry.model !== "string") || (entry.provider != null && typeof entry.provider !== "string"))))) {
           throw new Error("Invalid current price estimate");
         }
         if (active && !controller.signal.aborted) setSnapshot({ period, data, failed: false });
@@ -114,17 +119,17 @@ export default function UsageCurrentPricing({ period, recordedUsage, onRepriced 
   const models = Array.isArray(data?.models) ? data.models : [];
 
   return (
-    <section aria-label="Usage at current rates" className="min-w-0 rounded-xl border border-border-subtle bg-surface p-4 sm:p-5">
+    <section aria-label="Usage at current rates" aria-busy={!current || Boolean(current.pending)} className="min-w-0 rounded-xl border border-border-subtle bg-surface p-4 sm:p-5">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h2 className="text-sm font-semibold">Usage at current rates</h2>
           <p className="mt-1 text-xs leading-5 text-text-muted">Current rates apply to requests retained in history for this period. Recorded totals can include older requests kept only in daily summaries.</p>
         </div>
-        <button type="button" onClick={() => setAttempt((value) => value + 1)} className="min-h-9 rounded-lg border border-border-subtle px-3 text-xs font-semibold hover:border-primary/40 hover:text-primary">
+        <button type="button" disabled={current?.pending} onClick={() => setAttempt((value) => value + 1)} className="min-h-9 rounded-lg border border-border-subtle px-3 text-xs font-semibold hover:border-primary/40 hover:text-primary disabled:opacity-60">
           Refresh current rates
         </button>
       </div>
-      {!current && <p role="status" className="mt-3 text-xs text-text-muted">Estimating usage at current rates…</p>}
+      {(!current || current.pending) && <p role="status" className="mt-3 text-xs text-text-muted">Estimating usage at current rates…</p>}
       {current?.failed && <p role="status" className="mt-3 text-xs text-warning">{data ? "Current rates could not be refreshed. Showing the last estimate for this period." : "Current price estimate could not be loaded."}</p>}
       {data && (data.totalRequests === 0 ? (
         <p className="mt-3 text-xs text-text-muted">No stored usage to estimate for this period.</p>

@@ -187,11 +187,14 @@ function buildExaRequest(config, params) {
   const options = params.providerOptions?.exa;
   const content = params.contentOptions;
   const native = options?.contents;
-  const text = content?.full_page ?? native?.text ?? true;
+  // A generic enable switch should not discard native sizing or query
+  // controls. It overrides a native false, not an enabled options object.
+  const enabled = (toggle, option) => toggle === false ? false : toggle === true ? option || true : option ?? true;
+  const text = enabled(content?.full_page, native?.text);
   const contents = {
     text: text && content?.max_characters
       ? { maxCharacters: Math.min(content.max_characters, 1_000_000) } : text,
-    highlights: content?.snippet ?? native?.highlights ?? true,
+    highlights: enabled(content?.snippet, native?.highlights),
   };
   for (const name of ["summary", "extras", "subpages", "subpageTarget", "livecrawlTimeout", "maxAgeHours"]) {
     if (native?.[name] !== undefined) contents[name] = native[name];
@@ -235,7 +238,9 @@ function buildTavilyRequest(config, params) {
   if (params.timeRange && params.timeRange !== "any") body.time_range = params.timeRange;
   const content = params.contentOptions;
   if (content?.full_page === false) body.include_raw_content = false;
-  else if (content?.full_page || content?.format) body.include_raw_content = content.format ?? "markdown";
+  else if (content?.full_page || content?.format) {
+    body.include_raw_content = content.format ?? (options?.include_raw_content === "text" ? "text" : "markdown");
+  }
   return {
     url: resolveBaseUrl(config, params),
     init: {
@@ -354,7 +359,7 @@ function buildYouComRequest(config, params) {
   if (includes.length) qp.set("include_domains", includes.join(","));
   if (excludes.length) qp.set("exclude_domains", excludes.join(","));
 
-  if (params.contentOptions?.full_page) {
+  if (params.contentOptions?.full_page ?? params.contentOptions?.format) {
     qp.set("livecrawl", params.searchType === "news" ? "news" : "web");
     qp.append(
       "livecrawl_formats",
@@ -449,7 +454,7 @@ function buildOllamaSearchRequest(config, params) {
 function buildGlmSearchRequest(config, params) {
   const body = {
     jsonrpc: "2.0",
-    id: `9r-${Date.now()}`,
+    id: crypto.randomUUID(),
     method: "tools/call",
     params: {
       name: "web_search_prime",
@@ -457,6 +462,7 @@ function buildGlmSearchRequest(config, params) {
     },
   };
   return {
+    rpcId: body.id,
     url: resolveBaseUrl(config, params),
     init: {
       method: "POST",

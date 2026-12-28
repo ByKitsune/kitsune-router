@@ -207,6 +207,88 @@ describe("Responses payload identity and terminal evidence", () => {
     expect(await convertResponsesStreamToJson(fragmented(input))).toMatchObject(expected);
   });
 
+  it("does not import output or charges from a different response before the first terminal", async () => {
+    const raw = frame(snapshot({ status: "in_progress" }, "response.created")) + frame(item(0, answer)) +
+      frame({ type: "response.completed", response: { id: "resp_other", status: "completed", output: [], usage } });
+    const { wire, outcome, output } = await run(raw);
+    expect(outcome.failed).toBe(true);
+    expect(output.at(-1)).toMatchObject({ type: "response.failed", response: { id: "resp_current", status: "failed" } });
+    expect(wire).not.toMatch(/resp_other|response\.completed|input_tokens/);
+    const buffered = await convertResponsesStreamToJson(fragmented(raw));
+    expect(buffered).toMatchObject({ id: "resp_current", status: "failed" });
+    expect(buffered).not.toHaveProperty("usage");
+  });
+
+  it("recovers completed items by their last finished index without promoting unfinished work", async () => {
+    const raw = frame(item(2, message("old answer"))) + frame(item(2, answer)) + frame(item(0, reasoning)) +
+      frame(item(1, { type: "function_call", status: "in_progress", arguments: "{" })) +
+      frame(snapshot({ status: "completed", output: [], usage }));
+    const { output } = await run(raw);
+    expect(output.at(-1).response.output).toEqual([reasoning, answer]);
+    expect((await convertResponsesStreamToJson(fragmented(raw))).output).toEqual([reasoning, answer]);
+    const nativeOutput = [message("authoritative")];
+    const replaced = frame(item(1, answer)) + frame(snapshot({ status: "completed", output: nativeOutput, usage }));
+    expect((await run(replaced)).output.at(-1).response.output).toEqual(nativeOutput);
+  });
+
+  it.each(["completed", "failed"])("removes only private Codex sequence slots before a %s terminal", async status => {
+    const start = { ...snapshot({ status: "in_progress" }, "response.created"), sequence_number: 0 };
+    const first = { type: "response.output_text.delta", delta: "visible", sequence_number: 1 };
+    const hidden = [
+      { type: "response.metadata", sequence_number: 2, metadata: "private-note" },
+      { type: "response.subscription_usage", account: "private-account" },
+      { type: "responsesapi.telemetry", sequence_number: 3, account: "private-channel" },
+      { type: "codex.client.keepalive", sequence_number: 4 },
+    ];
+    const last = { ...snapshot({ status, output: [], usage,
+      ...(status === "failed" && { instructions: "private-input", error: { code: "server_error", message: "Unavailable" } }) },
+    `response.${status}`), sequence_number: 6 };
+    const raw = [start, first, ...hidden, { type: "response.output_text.done", text: "visible", sequence_number: 5 }, last]
+      .map(value => frame(value)).join("");
+    const complete = vi.fn();
+    const transform = createSSEStream({ targetFormat: native, sourceFormat: native, provider: "codex", onStreamComplete: complete });
+    const wire = await new Response(fragmented(raw).pipeThrough(transform)).text();
+    expect(wire).not.toMatch(/private-|subscription_usage|codex\.|responsesapi\.|response\.metadata/);
+    expect(events(wire).map(event => event.sequence_number)).toEqual([0, 1, 2, 3]);
+    expect(events(wire).at(-1)).toMatchObject({ type: `response.${status}`, response: { id: "resp_current", usage } });
+    expect(complete).toHaveBeenCalledOnce();
+    expect(complete.mock.calls[0][1]).toMatchObject(chatUsage);
+    expect(complete.mock.calls[0][3].failed).toBe(status === "failed");
+    // An unrelated compatible transport can define its own public extensions.
+    expect((await run(raw)).output.map(event => event.sequence_number)).toEqual([0, 1, 2, undefined, 3, 4, 5, 6]);
+  });
+
+  it("never substitutes a subscription balance or another response's private counters for token usage", async () => {
+    const start = snapshot({ status: "in_progress" }, "response.created");
+    const raw = [start,
+      { type: "response.metadata", response_id: "resp_foreign", usage: { input_tokens: 111 } },
+      { type: "response.subscription_usage", response_id: "resp_current", usage: { output_tokens: 999, cost: 2 } },
+      { type: "response.metadata", response_id: "resp_current", usage: {
+        input_tokens: 7, private: "private-note", input_tokens_details: { cached_tokens: 5, private: "private-cache" },
+      } },
+      snapshot({ status: "completed", output: [answer], usage: { output_tokens: 3 } }),
+    ].map(row => frame(row)).join("");
+    const json = await convertResponsesStreamToJson(fragmented(raw), { provider: "codex" });
+    expect(json.usage).toEqual({ ...usage, input_tokens_details: { cached_tokens: 5 } });
+    expect(JSON.stringify(json)).not.toMatch(/private-|foreign|999/);
+    const transform = createSSEStream({ targetFormat: native, sourceFormat: native, provider: "codex" });
+    const wire = await new Response(fragmented(raw).pipeThrough(transform)).text();
+    expect(events(wire).at(-1).response.usage).toEqual(json.usage);
+    expect(wire).not.toMatch(/private-|foreign|999/);
+  });
+
+  it("keeps a metered Codex error in a metadata frame but never emits the private envelope", async () => {
+    const raw = frame({ type: "response.metadata", debug: "private-telemetry", error: {
+      code: "invalid_prompt", message: "Prompt declined." }, usage: { ...usage, note: "private-ledger" } });
+    const complete = vi.fn();
+    const transform = createSSEStream({ targetFormat: native, sourceFormat: native, provider: "codex", onStreamComplete: complete });
+    const wire = await new Response(fragmented(raw).pipeThrough(transform)).text();
+    expect(wire).not.toMatch(/private-|stream_disconnected/);
+    expect(events(wire).at(-1).response.error.code).toBe("invalid_prompt");
+    expect(complete.mock.calls[0][1]).toMatchObject(chatUsage);
+    expect(complete.mock.calls[0][3]).toMatchObject({ failed: true, status: 400, requestScoped: true });
+  });
+
   it("coalesces duplicate terminals and split usage on the original incomplete response", async () => {
     const first = { status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, output: [answer], usage: { input_tokens: 7 } };
     const input = frame(snapshot(first, "response.incomplete"), "response.incomplete") +
@@ -333,11 +415,14 @@ describe("protocol-specific stream boundaries", () => {
   it.each([
     [{ prompt_tokens: 7 }, { input_tokens: 7 }],
     [{ total_tokens: 10 }, { total_tokens: 10 }],
+    [{ prompt_tokens: null, completion_tokens: 0 }, { output_tokens: 0 }],
     [{ prompt_tokens: 7, completion_tokens: 0 }, { input_tokens: 7, output_tokens: 0, total_tokens: 7 }],
   ])("distinguishes partial Chat usage from a measured zero on the Responses wire: %j", async (report, expected) => {
     const raw = frame(chat("answer", "stop")) + frame({ choices: [], usage: report }) + "data: [DONE]\n\n";
     const result = await run(raw, native, F.OPENAI);
     expect(result.output.at(-1).response.usage).toEqual(expected);
+    if (report.prompt_tokens === null) expect(result.tokens).toMatchObject({ usage_invalid: true, completion_tokens: 0 });
+    else if (report.completion_tokens === undefined) expect(result.tokens).toMatchObject({ ...report, token_counts_partial: true });
   });
 
   it("retains audio and prediction details on a deferred Chat→Responses terminal", async () => {
@@ -644,6 +729,18 @@ describe("request ownership through terminal cleanup", () => {
     }));
     expect(input.locked).toBe(false);
     expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it("does not retain a caller's mutable text history to estimate a long-running Chat response", async () => {
+    const body = { model: "fixture", messages: [{ role: "user", content: "original text".repeat(800) }] };
+    const expected = estimateInputTokens(body);
+    const complete = vi.fn();
+    const transform = createSSEStream({ body, targetFormat: F.OPENAI, sourceFormat: F.OPENAI, onStreamComplete: complete });
+    body.messages[0].content = "a different request";
+    const wire = await new Response(fragmented(frame(chat("answer", "stop")) + "data: [DONE]\n\n").pipeThrough(transform)).text();
+    expect(wire).toContain("answer");
+    expect(complete).toHaveBeenCalledOnce();
+    expect(complete.mock.calls[0][1]).toMatchObject({ prompt_tokens: expected, estimated: true });
   });
 
   it.each(["media", "tool history"])("keeps only metadata and a stable %s fallback estimate after dispatch", async kind => {

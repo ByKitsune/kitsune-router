@@ -661,6 +661,14 @@ export function cursorProtocolError(message) {
   return Object.assign(new Error(`Cursor protocol error: ${message}`), { code: "protocol_error" });
 }
 
+// Raw HTTP/2 bodies have not gone through Fetch's content decoding. A
+// parseable prefix cannot stand in for the advertised Connect representation.
+export function completeCursorBody(headers, bytes) {
+  const declared = headers["content-length"];
+  return headers["content-range"] == null &&
+    (declared == null || /^\d+$/.test(declared) && Number(declared) === bytes);
+}
+
 export function decodeVarint(buffer, offset) {
   let value = 0;
   let factor = 1;
@@ -815,7 +823,7 @@ export class CursorFrameReader {
 
 function extractToolCall(data) {
   const fields = decodeMessage(data);
-  const id = cursorString(fields, FIELD.TOOL_ID).split("\n", 1)[0];
+  const { toolCallId: id } = parseToolId(cursorString(fields, FIELD.TOOL_ID));
   let name = cursorString(fields, FIELD.TOOL_NAME);
   let args = cursorString(fields, FIELD.TOOL_RAW_ARGS);
   if (fields.has(FIELD.TOOL_MCP_PARAMS)) {
@@ -826,7 +834,7 @@ function extractToolCall(data) {
       args = cursorString(tool, FIELD.MCP_NESTED_PARAMS) || args;
     }
   }
-  if (!id) throw cursorProtocolError("missing tool-call ID");
+  if (!id.trim()) throw cursorProtocolError("missing tool-call ID");
   return {
     id, type: OPENAI_BLOCK.FUNCTION, function: { name, arguments: args },
     isLast: cursorField(fields, FIELD.TOOL_IS_LAST, WIRE_TYPE.VARINT) === 1,
@@ -864,20 +872,25 @@ function unsupportedParameter(param) {
 export function validateAgentRequestControls(body, model = body?.model) {
   if (parseSuffix(model).override) unsupportedParameter("model");
   if (body?.output_config?.effort != null) unsupportedParameter("output_config.effort");
+  if (body?.enable_thinking != null) unsupportedParameter("enable_thinking");
+  if (body?.thinking_budget != null) unsupportedParameter("thinking_budget");
+  if (body?.budget_tokens != null) unsupportedParameter("budget_tokens");
+  if (body?.function_call != null) unsupportedParameter("function_call");
+  if (body?.functions?.length) unsupportedParameter("functions");
   const unsupported = CURSOR_UNSUPPORTED_GENERATION_PARAMS.find((param) => body?.[param] != null);
   if (unsupported) unsupportedParameter(unsupported);
   if (body?.tool_choice != null && !["auto", "none"].includes(body.tool_choice)) unsupportedParameter("tool_choice");
   if (body?.response_format != null && body.response_format.type !== OPENAI_BLOCK.TEXT) unsupportedParameter("response_format");
   if (body?.text?.format != null && body.text.format.type !== OPENAI_BLOCK.TEXT) unsupportedParameter("text.format");
   if (body?.tool_choice === "none" || body?.tools == null) return;
-  if (!Array.isArray(body.tools)) unsupportedParameter("tools");
+  if (!Array.isArray(body.tools) || body.tools.length > CURSOR_CONNECT_LIMITS.toolCalls) unsupportedParameter("tools");
   if (body.tools.length && body.parallel_tool_calls === false) unsupportedParameter("parallel_tool_calls");
   const names = new Set();
   for (const [index, tool] of body.tools.entries()) {
     const fn = tool?.function ?? tool;
     if (tool?.type != null && tool.type !== OPENAI_BLOCK.FUNCTION) unsupportedParameter(`tools.${index}.type`);
     if (fn?.strict === true) unsupportedParameter(`tools.${index}.${tool.function ? "function." : ""}strict`);
-    if (typeof fn?.name !== "string" || !fn.name.trim() || names.has(fn.name)) unsupportedParameter(`tools.${index}`);
+    if (typeof fn?.name !== "string" || !fn.name.trim() || !fn.name.isWellFormed() || names.has(fn.name)) unsupportedParameter(`tools.${index}`);
     names.add(fn.name);
   }
 }
@@ -907,19 +920,32 @@ export function encodeAgentSelectedContext(content) {
       encodeField(8, WIRE_TYPE.LEN, Buffer.from(image.base64, "base64")),
     )));
   }
-  return images.length ? concatArrays(...images) : null;
+  return images.length ? Buffer.concat(images) : null;
 }
 
 function historyCall(id, name, args) {
+  const value = args == null || args === "" ? {} : args;
+  let input = value;
+  if (typeof input === "string") {
+    try { input = JSON.parse(input); } catch { unsupportedParameter("messages"); }
+  }
+  if (!input || typeof input !== "object" || Array.isArray(input)) unsupportedParameter("messages");
   return encodeField(4, WIRE_TYPE.LEN, concatArrays(
     encodeField(1, WIRE_TYPE.LEN, id),
     encodeField(2, WIRE_TYPE.LEN, name),
-    encodeField(3, WIRE_TYPE.LEN, typeof args === "string" ? args : JSON.stringify(args ?? {})),
+    encodeField(3, WIRE_TYPE.LEN, typeof value === "string" ? value : JSON.stringify(value)),
   ));
+}
+
+export function cursorToolResultError(result, param) {
+  if (result.is_error != null && typeof result.is_error !== "boolean") unsupportedParameter(`${param}.is_error`);
+  if (["running", "in_progress", "queued"].includes(result.status)) unsupportedParameter(`${param}.status`);
+  return result.is_error === true || ["error", "failed", "incomplete"].includes(result.status);
 }
 
 function encodeAgentHistoryContent(content, assistant) {
   const parts = typeof content === "string" ? [{ type: OPENAI_BLOCK.TEXT, text: content }] : Array.isArray(content) ? content : [];
+  if (parts.length > CURSOR_CONNECT_LIMITS.fieldsPerMessage) unsupportedParameter("messages");
   const encoded = [];
   for (const part of parts) {
     if (part?.type === OPENAI_BLOCK.TEXT && typeof part.text === "string") {
@@ -963,18 +989,22 @@ export function encodeAgentHistoryMessage(message, toolNames = new Map()) {
     for (const call of message.tool_calls || []) {
       content.push(historyCall(call.id, call.function?.name, call.function?.arguments));
     }
-    return encodeField(2, WIRE_TYPE.LEN, concatArrays(...content.map((item) => encodeField(1, WIRE_TYPE.LEN, item))));
   }
   if (message.role === MESSAGE_ROLE.TOOL) {
-    return encodeField(3, WIRE_TYPE.LEN, concatArrays(
+    const name = toolNames.get(message.tool_call_id);
+    if (name && message.name && name !== message.name) unsupportedParameter("messages");
+    const failed = cursorToolResultError(message, "messages");
+    const fields = [
       encodeField(1, WIRE_TYPE.LEN, message.tool_call_id),
-      encodeField(2, WIRE_TYPE.LEN, message.name || toolNames.get(message.tool_call_id) || ""),
-      ...content.map((item) => encodeField(3, WIRE_TYPE.LEN, item)),
-      ...(message.is_error !== undefined || message.status === "error"
-        ? [encodeField(4, WIRE_TYPE.VARINT, message.is_error || message.status === "error" ? 1 : 0)] : []),
-    ));
+      encodeField(2, WIRE_TYPE.LEN, name || message.name || ""),
+    ];
+    for (const item of content) fields.push(encodeField(3, WIRE_TYPE.LEN, item));
+    if (message.is_error !== undefined || failed) fields.push(encodeField(4, WIRE_TYPE.VARINT, failed ? 1 : 0));
+    if (fields.length > CURSOR_CONNECT_LIMITS.fieldsPerMessage) unsupportedParameter("messages");
+    return encodeField(3, WIRE_TYPE.LEN, Buffer.concat(fields));
   }
-  return encodeField(1, WIRE_TYPE.LEN, concatArrays(...content.map((item) => encodeField(1, WIRE_TYPE.LEN, item))));
+  if (content.length > CURSOR_CONNECT_LIMITS.fieldsPerMessage) unsupportedParameter("messages");
+  return encodeField(assistant ? 2 : 1, WIRE_TYPE.LEN, Buffer.concat(content.map(item => encodeField(1, WIRE_TYPE.LEN, item))));
 }
 
 function encodeFixed64Double(value) {
@@ -991,27 +1021,76 @@ function decodeFixed64Double(bytes) {
 //   null_value=1 (enum 0) | number_value=2 (double) | string_value=3 |
 //   bool_value=4 | struct_value=5 (Struct{map<string,Value> fields=1}) |
 //   list_value=6 (ListValue{repeated Value values=1})
+// Share one byte/node budget across all tool declarations. Reserve each
+// length prefix, then fill it after its children: a large enum or description
+// is never re-copied through every enclosing schema level.
+class McpEncoder {
+  parts = [];
+  size = 0;
+  remaining = CURSOR_CONNECT_LIMITS.valueNodes;
+
+  add(bytes, index = this.parts.length) {
+    this.size += bytes.length;
+    if (this.size > CURSOR_CONNECT_LIMITS.toolBytes) unsupportedParameter("tools");
+    this.parts[index] = bytes;
+  }
+
+  message(field, write) {
+    const index = this.parts.length;
+    const start = this.size;
+    this.parts.push(null);
+    write();
+    this.add(concatArrays(encodeVarint((field << 3) | WIRE_TYPE.LEN), encodeVarint(this.size - start)), index);
+  }
+
+  string(field, value) {
+    if (typeof value !== "string" || !value.isWellFormed() ||
+        Buffer.byteLength(value) > CURSOR_CONNECT_LIMITS.toolBytes - this.size) unsupportedParameter("tools");
+    this.message(field, () => this.add(Buffer.from(value)));
+  }
+
+  value(value, depth = 0) {
+    if (--this.remaining < 0 || depth > CURSOR_CONNECT_LIMITS.valueDepth) unsupportedParameter("tools");
+    if (value === null || value === undefined) return this.add(encodeField(1, WIRE_TYPE.VARINT, 0));
+    if (typeof value === "number") {
+      if (!Number.isFinite(value)) unsupportedParameter("tools");
+      return this.add(concatArrays(encodeVarint((2 << 3) | WIRE_TYPE.FIXED64), encodeFixed64Double(value)));
+    }
+    if (typeof value === "boolean") return this.add(encodeField(4, WIRE_TYPE.VARINT, value ? 1 : 0));
+    if (typeof value === "string") return this.string(3, value);
+    if (Array.isArray(value)) {
+      if (value.length > this.remaining) unsupportedParameter("tools");
+      return this.message(6, () => {
+        for (const item of value) this.message(1, () => this.value(item, depth + 1));
+      });
+    }
+    if (typeof value !== "object") unsupportedParameter("tools");
+    this.message(5, () => {
+      for (const key in value) if (Object.hasOwn(value, key)) {
+        this.message(1, () => {
+          this.string(1, key);
+          this.message(2, () => this.value(value[key], depth + 1));
+        });
+      }
+    });
+  }
+
+  definition(tool) {
+    const fn = tool?.function ?? tool;
+    this.string(1, fn?.name);
+    if (fn.description != null) this.string(2, fn.description);
+    this.message(3, () => this.value(fn.parameters ?? fn.inputSchema ?? fn.input_schema ?? {}));
+    this.string(4, AGENT_TOOL_PROVIDER);
+    this.string(5, fn.name);
+  }
+
+  finish() { return Buffer.concat(this.parts, this.size); }
+}
+
 export function encodeAgentValue(value, depth = 0) {
-  if (depth > CURSOR_CONNECT_LIMITS.valueDepth) unsupportedParameter("tools");
-  if (value === null || value === undefined) return encodeField(1, WIRE_TYPE.VARINT, 0);
-  if (typeof value === "number") {
-    return concatArrays(encodeVarint((2 << 3) | WIRE_TYPE.FIXED64), encodeFixed64Double(value));
-  }
-  if (typeof value === "boolean") return encodeField(4, WIRE_TYPE.VARINT, value ? 1 : 0);
-  if (typeof value === "string") return encodeField(3, WIRE_TYPE.LEN, value);
-  if (Array.isArray(value)) {
-    const items = value.map(item => encodeField(1, WIRE_TYPE.LEN, encodeAgentValue(item, depth + 1)));
-    return encodeField(6, WIRE_TYPE.LEN, Buffer.concat(items));
-  }
-  if (typeof value === "object") {
-    const entries = Object.entries(value).map(([key, val]) =>
-      encodeField(1, WIRE_TYPE.LEN, concatArrays(
-        encodeField(1, WIRE_TYPE.LEN, key),
-        encodeField(2, WIRE_TYPE.LEN, encodeAgentValue(val, depth + 1)),
-      )));
-    return encodeField(5, WIRE_TYPE.LEN, Buffer.concat(entries));
-  }
-  return encodeField(1, WIRE_TYPE.VARINT, 0);
+  const writer = new McpEncoder();
+  writer.value(value, depth);
+  return writer.finish();
 }
 
 function decodeValueMap(entries, depth, budget) {
@@ -1067,22 +1146,18 @@ export function decodeAgentValue(data, depth = 0, budget = { remaining: CURSOR_C
 // provider=4, tool_name=5. Accepts the OpenAI tool shape ({function:{...}})
 // and a flat shape ({name, description, inputSchema}).
 export function encodeMcpToolDefinition(tool) {
-  const fn = tool?.function ?? tool ?? {};
-  const name = String(fn.name ?? "");
-  const parts = [
-    encodeField(1, WIRE_TYPE.LEN, name),
-    ...(fn.description != null ? [encodeField(2, WIRE_TYPE.LEN, String(fn.description))] : []),
-    encodeField(3, WIRE_TYPE.LEN, encodeAgentValue(fn.parameters ?? fn.inputSchema ?? fn.input_schema ?? {})),
-    encodeField(4, WIRE_TYPE.LEN, AGENT_TOOL_PROVIDER),
-    encodeField(5, WIRE_TYPE.LEN, name),
-  ];
-  return concatArrays(...parts);
+  const writer = new McpEncoder();
+  writer.definition(tool);
+  return writer.finish();
 }
 
 // RunRequest.mcp_tools carries repeated McpToolDefinition on field 1.
 export function encodeMcpTools(tools = []) {
   if (!Array.isArray(tools) || !tools.length) return new Uint8Array(0);
-  return Buffer.concat(tools.map(tool => encodeField(1, WIRE_TYPE.LEN, encodeMcpToolDefinition(tool))));
+  if (tools.length > CURSOR_CONNECT_LIMITS.toolCalls) unsupportedParameter("tools");
+  const writer = new McpEncoder();
+  for (const tool of tools) writer.message(1, () => writer.definition(tool));
+  return writer.finish();
 }
 
 // McpArgs: name=1, args(map<string,Value>)=2, tool_call_id=3, tool_name=5.
@@ -1092,7 +1167,7 @@ export function decodeMcpArgs(data) {
     name: cursorString(fields, 1),
     toolName: cursorString(fields, 5),
     toolCallId: cursorString(fields, 3),
-    providerIdentifier: cursorString(fields, 4),
+    providerIdentifier: fields.has(4) ? cursorString(fields, 4) : undefined,
     args: decodeValueMap(fields.get(2), 0, { remaining: CURSOR_CONNECT_LIMITS.valueNodes }),
   };
 }

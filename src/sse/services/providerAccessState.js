@@ -1,6 +1,40 @@
 import { getProviderConnectionById, updateProviderConnection } from "@/lib/localDb";
 import { providerAccessDetails } from "open-sse/services/providerAccess.js";
+import { getConnectionHoldStatus } from "@/shared/utils/connectionStatus.js";
 import * as log from "../utils/logger.js";
+
+// Account policy can arrive after a bearer renewal or a concurrent grant
+// rejection. It may supersede the 401, never cross a new grant, manual edit,
+// egress change or import. A rejected proof itself is never transferable.
+export async function commitAccessDecision(connectionId, patch, expected) {
+  const account = expected.connection;
+  const policy = patch.testStatus === "restricted";
+  const write = fence => updateProviderConnection(connectionId, patch, {
+    expected: fence,
+    expectedValues: { email: account.email },
+    resolveHealth: current => {
+      if (expected.signal?.aborted) return null;
+      const hold = getConnectionHoldStatus(current);
+      if (hold) return policy && hold === "needs_reauth" ? patch : null;
+      return current.isActive === false ? null : patch;
+    },
+  });
+  try {
+    return await write(expected);
+  } catch (error) {
+    if (error?.code !== "STALE_CONNECTION_WRITE" || !policy || expected.signal?.aborted) throw error;
+    const current = await getProviderConnectionById(connectionId);
+    if (expected.signal?.aborted || !current || current._writeFence?.importRevision !== expected.importRevision
+        || ["id", "provider", "authType", "credentialEpoch", "refreshToken", "apiKey", "projectId", "email"]
+          .some(key => current[key] !== account[key])
+        || JSON.stringify(current.providerSpecificData) !== JSON.stringify(account.providerSpecificData)) return null;
+    const supersedes = getConnectionHoldStatus(current) === "needs_reauth";
+    if (current.accessToken !== account.accessToken) {
+      if (account.authType !== "oauth" || !account.refreshToken || !account.accessToken || !current.accessToken) return null;
+    } else if (!supersedes || current.idToken !== account.idToken) return null;
+    return write(current._writeFence);
+  }
+}
 
 // A denial belongs to the credential that received it. Never attach it to
 // a new key, account, imported installation or unrelated proxy registration.
@@ -17,29 +51,8 @@ export async function recordProviderAccessFailure(connectionId, reason, expected
     lastErrorAt: new Date().toISOString(),
     errorCode: decision.status,
   };
-  const write = fence => updateProviderConnection(connectionId, patch, {
-    expected: fence,
-    expectedValues: { providerAccessFailure: account.providerAccessFailure },
-    resolveHealth: () => expected.signal?.aborted ? null : patch,
-  });
   try {
-    let result;
-    try {
-      result = await write(expected);
-    } catch (error) {
-      // A long-running Google stream may finish after an ordinary access
-      // token renewal. A confirmed account restriction survives that race,
-      // not a changed grant, operator replacement, egress change or import.
-      if (error?.code !== "STALE_CONNECTION_WRITE" || !decision.policyReason || !account.refreshToken
-          || expected.signal?.aborted) throw error;
-      const current = await getProviderConnectionById(connectionId);
-      if (!current || current._writeFence?.importRevision !== expected.importRevision
-          || current.accessToken === account.accessToken || !current.isActive
-          || ["provider", "authType", "credentialEpoch", "refreshToken", "apiKey", "projectId", "email"]
-            .some(key => current[key] !== account[key])
-          || JSON.stringify(current.providerSpecificData) !== JSON.stringify(account.providerSpecificData)) return false;
-      result = await write(current._writeFence);
-    }
+    const result = await commitAccessDecision(connectionId, patch, expected);
     if (result) log.warn("AUTH", "Provider access restricted; automatic dispatch stopped", { reason, status: decision.status });
     return !!result;
   } catch (error) {

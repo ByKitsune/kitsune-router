@@ -5,6 +5,7 @@ import { modelKind, normalizeModelId } from "./models/schema.js";
 import REGISTRY from "./registry/index.js";
 
 const openai = "https://developers.openai.com/api/docs/deprecations.md";
+const workersAI = "https://developers.cloudflare.com/changelog/post/2026-11-05-planned-model-deprecations/";
 const anthropic = "https://platform.claude.com/docs/en/about-claude/model-deprecations";
 const together = "https://docs.together.ai/docs/deprecations.md";
 const vertex = "https://docs.cloud.google.com/gemini/platform/models/model-versions";
@@ -25,6 +26,30 @@ const hostedShutdowns = [
 // reviewed publisher schedule or confirmed removal, independent of a
 // catalog deprecation flag. Never derive this table from model names or gaps.
 const shutdowns = [
+  // The publisher shut down the endpoint itself, not just its named models.
+  ["stability-ai", "image", "2026-12-10T23:59:00-05:00", "https://docs.stability.ai/release-notes", [
+    "stable-image-ultra", "stable-image-core", "sd3.5-large", "sd3.5-large-turbo", "sd3.5-medium",
+  ], { wholeService: true }],
+  ["cloudflare-ai", "llm", "2026-11-20", workersAI, [
+    "@cf/deepseek-ai/deepseek-r1-distill-qwen-32b", "@cf/nvidia/nemotron-3-120b-a12b",
+    "@cf/deepseek-ai/deepseek-v4-pro-0813", "@cf/deepseek-ai/deepseek-v4-flash-0731",
+    "@cf/qwen/qwq-32b", "@cf/qwen/qwen3-30b-a3b-fp8", "@cf/moonshotai/kimi-k2.6",
+    "@cf/moonshotai/kimi-k2.7-code", "@cf/zai-org/glm-5.2", "@cf/zai-org/glm-5.3-flash",
+    "@cf/meta-llama/llama-2-7b-chat-hf-lora", "@cf/google/gemma-2b-it-lora", "@cf/google/gemma-7b-it-lora",
+    "@cf/meta/llama-3.1-8b-instruct-fp8", "@cf/meta/llama-3.2-1b-instruct", "@cf/meta/llama-3.2-3b-instruct",
+    "@cf/llava-hf/llava-1.5-7b-hf",
+  ]],
+  ["cloudflare-ai", "image", "2026-11-20", workersAI, [
+    "@cf/stabilityai/stable-diffusion-xl-base-1.0", "@cf/runwayml/stable-diffusion-v1-5-inpainting",
+    "@cf/bytedance/stable-diffusion-xl-lightning", "@cf/lykon/dreamshaper-8-lcm",
+  ]],
+  ["cloudflare-ai", "embedding", "2026-11-20", workersAI, ["@cf/google/embeddinggemma-300m"]],
+  ["nvidia", "embedding", "2026-08-24", "https://build.nvidia.com/nvidia/nv-embedqa-e5-v5", ["nvidia/nv-embedqa-e5-v5"]],
+  ["kimi", "llm", "2027-01-12T20:00:00+08:00", "https://www.kimi.com/code/docs/en/kimi-code/models.html", ["kimi-for-coding-highspeed"]],
+  ["openai", "llm", "2025-10-27", openai, ["o1-mini"]],
+  ["openai", "image", "2026-05-12", openai, ["dall-e-2", "dall-e-3"]],
+  ["anthropic", "llm", "2025-10-28", anthropic, ["claude-3-5-sonnet-20241022"]],
+  ["anthropic", "llm", "2026-06-15", anthropic, ["claude-sonnet-4-20250514", "claude-opus-4-20250514"]],
   ["openai", "llm", "2026-10-23", openai, [
     "gpt-4-turbo", "gpt-4-turbo-2024-04-09", "gpt-4.1-nano", "gpt-4.1-nano-2025-04-14",
     "o1", "o1-2024-12-17", "o1-pro", "o1-pro-2025-03-19", "o3-mini", "o3-mini-2025-01-31", "o4-mini", "o4-mini-2025-04-16",
@@ -59,6 +84,9 @@ const shutdowns = [
   ["gemini", "tts", "2026-12-18", "https://ai.google.dev/gemini-api/docs/deprecations.md", [
     "gemini-3.1-flash-tts-preview", "gemini-2.5-flash-preview-tts", "gemini-2.5-pro-preview-tts",
   ]],
+  ["gemini", "video", "2026-10-22", "https://aistudio.google.com/docs/video", [
+    "veo-3.1-generate-preview", "veo-3.1-fast-generate-preview", "veo-3.1-lite-generate-preview",
+  ]],
   ["antigravity", "llm", "2026-10-20", "docs/audit/16-antigravity-upstream-2026-10.md", ANTIGRAVITY_RETIRED_FLASH_IDS],
   ["groq", "stt", "2025-08-23", "https://console.groq.com/docs/deprecations", ["distil-whisper-large-v3-en"]],
   ["venice", "llm", "2026-11-02", venice, ["hermes-3-llama-3.1-405b"]],
@@ -82,8 +110,9 @@ const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
 const THINKING_SUFFIX = /\((?:none|off|auto|thinking|on|ultra|minimal|low|medium|high|xhigh|max|\d+)\)\s*$/i;
 const LATEST_CIVIL_DATE_OFFSET_MS = 36 * 60 * 60 * 1000;
 const byProvider = new Map();
+const retiredServices = new Map();
 const effectiveTimes = new Set();
-for (const [provider, kind, shutdownDate, source, models] of shutdowns) {
+for (const [provider, kind, shutdownDate, source, models, options] of shutdowns) {
   const dateOnly = DATE_ONLY.test(shutdownDate);
   // With no published time zone, allow the entire stated civil date to pass
   // everywhere. This is a conservative gateway cutoff, not a publisher time.
@@ -91,6 +120,10 @@ for (const [provider, kind, shutdownDate, source, models] of shutdowns) {
   if (!byProvider.has(provider)) byProvider.set(provider, new Map());
   const entries = byProvider.get(provider);
   effectiveTimes.add(effectiveAtMs);
+  if (options?.wholeService) {
+    if (!retiredServices.has(provider)) retiredServices.set(provider, new Map());
+    retiredServices.get(provider).set(kind, Object.freeze({ provider, kind, shutdownDate, effectiveAtMs, source }));
+  }
   for (const model of models) {
     const records = entries.get(model) || [];
     records.push(Object.freeze({ provider, model, kind, shutdownDate, effectiveAtMs, source }));
@@ -105,6 +138,10 @@ function findModelShutdown(provider, model, kind) {
   const canonical = canonicalizeProviderId(provider);
   const models = byProvider.get(canonical);
   if (!models || typeof model !== "string") return null;
+  // Include operator-defined model IDs only when that exact service was
+  // withdrawn. An alias on a different host keeps its own independent life.
+  const service = kind && retiredServices.get(canonical)?.get(kind);
+  if (service) return { ...service, model };
   const base = stripModelContextMarker(model).model.replace(THINKING_SUFFIX, "").trim();
   const registered = registeredIds.get(canonical);
   // Match the executor's dot/dash fallback only when the spelling resolves to
@@ -115,6 +152,11 @@ function findModelShutdown(provider, model, kind) {
   const lifecycleKind = kind === "imageToText" ? "llm" : kind;
   const matches = id => models.get(id)?.find(entry => !lifecycleKind || entry.kind === lifecycleKind);
   return matches(model) || matches(base) || matches(declared) || matches(upstream) || null;
+}
+
+export function getRetiredService(provider, kind, now = Date.now()) {
+  const service = retiredServices.get(canonicalizeProviderId(provider))?.get(kind);
+  return service && now >= service.effectiveAtMs ? service : null;
 }
 
 export function getModelLifecycle(provider, model, now = Date.now(), kind) {

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { getRequestPhaseMetrics, recordRequestPhase, startRequestPhase } from "../../open-sse/utils/requestTiming.js";
+import { requestLogContext } from "open-sse/utils/requestLogContext.js";
 
 const previous = process.env.KITSUNE_ROUTER_REQUEST_TIMING;
 afterEach(() => {
@@ -25,6 +26,21 @@ describe("bounded request phase measurements", () => {
     expect(metric.p95).toBe(588);
     expect(metric.p99).toBe(598);
     expect(Object.keys(metric).sort()).toEqual(["count", "maximumMs", "p50", "p95", "p99", "phase", "totalMs", "windowSamples"]);
+  });
+
+  it("charges late timers only to their originating attempt and ignores invalid metric labels", () => {
+    process.env.KITSUNE_ROUTER_REQUEST_TIMING = "1";
+    const first = { requestId: "a", attempt: 1 };
+    const second = { requestId: "b", attempt: 2 };
+    const stop = requestLogContext.run(first, () => startRequestPhase("upstream_headers"));
+    requestLogContext.run(second, () => {
+      stop();
+      recordRequestPhase("request_prepare", 0);
+    });
+    expect(first.latency.upstreamHeadersMs).toBeGreaterThanOrEqual(0);
+    expect(second.latency).toEqual({ requestPrepareMs: 0 });
+    for (const label of [{ request: "canary" }, "canary\n", "canary".repeat(1000)]) recordRequestPhase(label, 5);
+    expect(JSON.stringify(getRequestPhaseMetrics())).not.toContain("canary");
   });
 
   it("records each timer once and ignores invalid durations", () => {

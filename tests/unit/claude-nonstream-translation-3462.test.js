@@ -157,7 +157,7 @@ it("subtracts cached input exactly once when emitting Claude Messages for Respon
     id: "resp_fixture", object: "response", status: "completed", model: "fixture",
     output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "OK" }] }], usage,
   }, FORMATS.OPENAI_RESPONSES, FORMATS.CLAUDE);
-  expect(value.usage).toEqual({ input_tokens: 737, output_tokens: 11, cache_read_input_tokens: 20992 });
+  expect(value.usage).toEqual({ input_tokens: 737, output_tokens: 11, cache_read_input_tokens: 20992, reasoning_tokens: 4 });
   expect(usage.input_tokens).toBe(21729);
 });
 

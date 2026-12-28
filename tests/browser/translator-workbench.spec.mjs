@@ -71,6 +71,7 @@ test("an operator can inspect and download all seven stages without saving a pro
   expect(answer).toMatchObject({ type: "message", stop_reason: "end_turn", content: [{ type: "text", text: "Synthetic answer" }], usage: { input_tokens: 5, output_tokens: 2 } });
   expect(requests.map(item => item.path)).toEqual(Array(5).fill("/api/translator/translate"));
   expect(requests.map(item => JSON.parse(item.body).step)).toEqual([1, 2, 3, 5, 6]);
+  expect(JSON.parse(requests[2].body).body.sourceFormat).toBe("claude");
   expect(JSON.stringify(requests)).not.toContain("private-");
 });
 

@@ -9,11 +9,11 @@ import { MODEL_CATALOG_CACHE_TTL_MS, MODEL_CATALOG_ERROR_COOLDOWN_MS } from "../
 import { isAccountRoutingFailure } from "../utils/accountTransport.js";
 import { requiresOfficialAgent } from "./antigravityAccess.js";
 import {
-  assessGoogleEligibility, googleLoadedProject, googleOnboardingTier, isGoogleAccountPolicyReason, normalizeCloudCodeProjectId,
+  assessGoogleEligibility, googleLoadedProject, googleOnboardingTier, googleProjectBinding, isGoogleAccountPolicyReason, normalizeCloudCodeProjectId,
 } from "./googleEligibility.js";
 import {
-  googleFailure, googleMetadataScope, googleRestriction, invalidateGoogleMetadata,
-  postGoogleMetadata, restrictGoogleCredential, shareGoogleLookup,
+  googleFailure, googleGrantFailure, googleMetadataScope, googleRestriction, googleTransportFailure, invalidateGoogleMetadata,
+  requestGoogleMetadata, restrictGoogleCredential, shareGoogleLookup,
 } from "./googleMetadata.js";
 import { clearGoogleOAuthModelsCache, resolveGoogleOAuthModels } from "./googleOAuthModels.js";
 
@@ -38,7 +38,7 @@ export function cleanupNow() {
   const now = Date.now();
   const generation = getDbImportGeneration();
   for (const [key, entry] of snapshots) {
-    if (entry.generation !== generation || (entry.expires <= now && entry.projectExpires <= now)) dropSnapshot(key);
+    if (entry.generation !== generation || (entry.expires <= now && entry.projectExpires <= now && !(entry.catalogUntil > now))) dropSnapshot(key);
   }
   for (const [key, hold] of modelHolds) {
     if (hold.generation !== generation || hold.until <= now) modelHolds.delete(key);
@@ -110,12 +110,11 @@ async function subscription(scope, accessToken, signal, { projectOnly, enroll } 
     const { headers, metadata } = requestProfile(provider, accessToken);
     let data, failure;
     try {
-      ({ data, failure } = await postGoogleMetadata(scope, CLOUD_CODE_API[provider].loadCodeAssist, headers, { metadata }, shared));
+      ({ data, failure } = await requestGoogleMetadata(scope, CLOUD_CODE_API[provider].loadCodeAssist, headers, { metadata }, shared));
     } catch (error) {
       shared.throwIfAborted();
       if (isAccountRoutingFailure(error)) throw error;
-      failure = error?.name === "TimeoutError" || error?.code === "media_body_timeout"
-        ? googleFailure("unavailable", 504, "lookup_timeout") : googleFailure();
+      failure = googleTransportFailure(error);
     }
     shared.throwIfAborted();
     if (generation !== getDbImportGeneration() || googleRestriction(scope)) return null;
@@ -141,7 +140,8 @@ async function subscription(scope, accessToken, signal, { projectOnly, enroll } 
 }
 
 function modelKey(scope, projectId, wireModel) {
-  return JSON.stringify([scope.key, projectId, wireModel]);
+  // A different proxy cannot undo the same account's model-specific 403.
+  return JSON.stringify([scope.credential, projectId, wireModel]);
 }
 
 function activeHold(key, now = Date.now()) {
@@ -197,23 +197,34 @@ export function blockGoogleAccess(connectionId, accessToken, provider, proxyOpti
 
 /** Verify the account, configured tier and exact wire ID. No onboarding,
  * prompting, refresh grant or account fallback is authorized by this call. */
-export async function verifyGoogleAccess({ connectionId, accessToken, projectId, provider, proxyOptions, signal, model, wireModel = model, policy = {} }) {
+export async function verifyGoogleAccess({ connectionId, accessToken, projectId, provider, proxyOptions, signal, model, wireModel = model, policy = {}, googleAccount }) {
   signal?.throwIfAborted();
   if (requiresOfficialAgent(provider)) return googleFailure("official_agent_required", 403);
   const scope = googleMetadataScope(connectionId, accessToken, provider, proxyOptions);
   if (!scope || typeof wireModel !== "string" || !wireModel || wireModel.trim() !== wireModel) return googleFailure();
-  const expectedProject = normalizeCloudCodeProjectId(projectId);
-  if (projectId != null && !expectedProject) return googleFailure("project_mismatch");
   if (googleRestriction(scope)) return unavailable(scope);
-  const known = expectedProject || snapshots.get(scope.key)?.projectId;
+  const grant = { provider, connectionId, accessToken };
+  const grantFailure = googleGrantFailure(googleAccount, grant);
+  if (grantFailure) return grantFailure;
+  const savedProject = googleProjectBinding(googleAccount);
+  const expectedProject = normalizeCloudCodeProjectId(projectId ?? savedProject);
+  if (savedProject === undefined || (projectId != null && !expectedProject)
+    || (savedProject && savedProject !== expectedProject)) return googleFailure("project_mismatch");
+  const saved = snapshots.get(scope.key);
+  const known = expectedProject || saved?.projectId;
   const held = known && activeHold(modelKey(scope, known, wireModel));
   if (held) return held;
+  // A verified Retry-After may outlive the positive tier snapshot. It does
+  // not authorize stale access or a new catalog probe during that interval.
+  if (saved?.catalogUntil > Date.now() && saved.projectId === known) return { ...saved.catalogFailure };
   const loaded = await subscription(scope, accessToken, signal);
   signal?.throwIfAborted();
   const snapshot = loaded?.snapshot;
   if (!current(scope, snapshot) || snapshot.expires <= Date.now()) return unavailable(scope);
   const access = snapshot.access;
   if (!access.eligible) return { ...access };
+  const beforeCatalog = googleGrantFailure(googleAccount, grant);
+  if (beforeCatalog) return beforeCatalog;
   if (!snapshot.projectId || (expectedProject && expectedProject !== snapshot.projectId)) return googleFailure("project_mismatch");
 
   // Policy is request-local even when fetches are coalesced.
@@ -260,6 +271,8 @@ export async function verifyGoogleAccess({ connectionId, accessToken, projectId,
     return { ...failure };
   }
   if (!catalog?.complete) return googleFailure();
+  const afterCatalog = googleGrantFailure(googleAccount, grant);
+  if (afterCatalog) return afterCatalog;
   if (!catalog.models.some(row => row.id === wireModel)) return googleFailure("model_unavailable", 403);
   const lateHold = activeHold(key);
   if (lateHold) return lateHold;
@@ -305,17 +318,30 @@ async function onboardUser(scope, accessToken, tierId, snapshot, signal) {
   const { provider } = scope;
   const { headers, metadata } = requestProfile(provider, accessToken);
   const body = { tierId, metadata };
-  // Only an explicit pending operation authorizes another poll. A timeout,
-  // transport failure, non-success status or malformed reply is ambiguous.
+  // Consume this offer once. A pending operation authorizes only same-origin
+  // reads of its exact name, never replay of an enrollment POST.
+  snapshot.offered = false;
+  const endpoint = CLOUD_CODE_API[provider].onboardUser;
+  let operation;
   for (let attempt = 0; attempt < 5; attempt++) {
     if (attempt) await delay(2000, undefined, { signal });
     if (!current(scope, snapshot)) return null;
-    const { data, failure } = await postGoogleMetadata(scope, CLOUD_CODE_API[provider].onboardUser, headers, body, signal, { onboarding: true });
+    const url = operation ? `${endpoint.slice(0, endpoint.lastIndexOf(":"))}/${operation}` : endpoint;
+    const { data, failure, noPoll } = await requestGoogleMetadata(scope, url, headers, operation ? undefined : body, signal, { onboarding: true });
     if (!current(scope, snapshot)) return null;
-    if (failure?.accountPolicyDenied) restrictGoogleCredential(scope, failure);
-    if (failure) return null;
+    if (failure) {
+      if (failure.accountPolicyDenied) restrictGoogleCredential(scope, failure);
+      else {
+        snapshot.access = failure;
+        snapshot.expires = failure.resetsAtMs || Date.now() + MODEL_CATALOG_ERROR_COOLDOWN_MS;
+      }
+      return null;
+    }
+    if (operation && data.name != null && data.name !== operation) return null;
     if (data.done === true) return googleLoadedProject(provider, data.response);
-    if (data.response != null || (data.done !== false && !(data.done === undefined && typeof data.name === "string" && data.name.trim()))) return null;
+    if (noPoll || data.response != null || (data.done !== undefined && data.done !== false)
+      || typeof data.name !== "string" || !/^operations\/[A-Za-z0-9_-][A-Za-z0-9._~-]{0,255}$/.test(data.name)) return null;
+    operation = data.name;
   }
   return null;
 }

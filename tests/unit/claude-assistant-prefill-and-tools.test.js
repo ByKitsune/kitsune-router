@@ -85,6 +85,15 @@ describe("defaultClaudeToolType", () => {
     expect(normalized[0].type).toBe("custom");
   });
 
+  it.each([null, "", false, 0])("replaces an explicitly unset type %j without changing versioned tools or borrowed data", type => {
+    const original = Object.freeze({ type, name: "lookup", input_schema: { type: "object" } });
+    const builtIn = Object.freeze({ type: "web_search_20250305", name: "web_search" });
+    const out = defaultClaudeToolType(Object.freeze([original, builtIn]));
+    expect(out[0]).toEqual({ ...original, type: "custom" });
+    expect(out[1]).toBe(builtIn);
+    expect(original.type).toBe(type);
+  });
+
   it("keeps explicit tool type intact", () => {
     const tools = [{ type: "web_search_20250101", name: "search" }];
     const normalized = defaultClaudeToolType(tools);

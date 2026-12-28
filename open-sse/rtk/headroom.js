@@ -1,13 +1,13 @@
-import { isDeepStrictEqual } from "node:util";
 import { fetchPublic, fetchTrustedLocal } from "@/shared/utils/ssrfGuard.js";
 import { readMediaBody } from "../utils/mediaBody.js";
 import { ROLE, OPENAI_BLOCK, CLAUDE_BLOCK, RESPONSES_ITEM } from "../translator/schema/index.js";
 import { COMMANDCODE_BLOCK, MAX_HEADROOM_BYTES } from "./constants.js";
-import { parseHeadroomUrl } from "./headroomUrl.js";
-import { commitTextChanges, visitProviderText } from "./textTargets.js";
+import { headroomApiPath, parseHeadroomUrl } from "./headroomUrl.js";
+import { commitTextChanges, opaque, protectedText, visitProviderText } from "./textTargets.js";
 
 const DEFAULT_TIMEOUT_MS = 3000;
 const MAX_TIMEOUT_MS = 120_000;
+const MAX_PROJECTED_MESSAGES = 8192;
 const NETWORK_CODES = new Set(["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "ENOTFOUND", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT"]);
 const TOOL_ITEMS = new Set([RESPONSES_ITEM.FUNCTION_CALL, RESPONSES_ITEM.FUNCTION_CALL_OUTPUT,
   RESPONSES_ITEM.CUSTOM_TOOL_CALL, RESPONSES_ITEM.CUSTOM_TOOL_CALL_OUTPUT]);
@@ -21,6 +21,7 @@ function jsonBytes(value) {
 function isToolHistory(message) {
   return message?.role === ROLE.TOOL || message?.role === OPENAI_BLOCK.FUNCTION
     || message?.tool_calls?.length || TOOL_ITEMS.has(message?.type)
+    || TOOL_BLOCKS.has(message?.content?.type)
     || (Array.isArray(message?.content) && message.content.some(part => TOOL_BLOCKS.has(part?.type)))
     || (Array.isArray(message?.parts) && message.parts.some(part => part?.functionCall || part?.functionResponse
       || part?.function_call || part?.function_response))
@@ -28,24 +29,52 @@ function isToolHistory(message) {
     || message?.userInputMessage?.userInputMessageContext?.toolResults?.length;
 }
 
-function sizeSnapshot(body, changes) {
-  const state = body.conversationState;
-  const source = body.params?.messages ? body.params : body.request?.contents ? body.request : body;
-  const messages = state ? [...(state.history || []), state.currentMessage] : source.messages || source.input || source.contents;
+function sizeSnapshot(body, changes, label) {
+  const state = label === "Kiro" && body.conversationState;
+  const source = label === "CommandCode" ? body.params : label === "Gemini" ? body.request ?? body : body;
+  const messages = state ? state.history ?? [] : label === "Responses" ? source.input
+    : label === "Gemini" ? source.contents : source.messages;
   const tools = source.tools ?? state?.currentMessage?.userInputMessage?.userInputMessageContext?.tools ?? [];
-  const history = messages.filter(isToolHistory);
-  const before = {
-    bodyBytes: jsonBytes(body), messageBytes: jsonBytes(messages),
-    toolSchemaBytes: jsonBytes(tools), toolHistoryBytes: jsonBytes(history),
+  // All projected leaves are in messages. Count each turn once, including
+  // mixed tool/user turns, rather than re-encoding media after the commit.
+  let messageBytes = 2;
+  let toolHistoryBytes = 2;
+  let count = 0;
+  let toolCount = 0;
+  const add = turn => {
+    const bytes = jsonBytes(turn ?? null);
+    messageBytes += bytes + (count++ ? 1 : 0);
+    if (isToolHistory(turn)) toolHistoryBytes += bytes + (toolCount++ ? 1 : 0);
   };
-  // Every write is a string leaf. Schema bytes are unchanged; there is no
-  // need to serialize the entire provider body a second time after mutation.
-  const saved = changes.reduce((total, change) => total + change.saved, 0);
-  return { before, messages, history, saved };
+  if (typeof messages === "string") messageBytes = jsonBytes(messages);
+  else for (const turn of messages) add(turn);
+  if (state?.currentMessage) add(state.currentMessage);
+  const before = { bodyBytes: jsonBytes(body), messageBytes, toolHistoryBytes, toolSchemaBytes: jsonBytes(tools) };
+  const after = { ...before };
+  let owner;
+  let history;
+  for (const change of changes) {
+    if (owner !== change.owner) {
+      owner = change.owner;
+      history = isToolHistory(owner);
+    }
+    after.bodyBytes -= change.saved;
+    after.messageBytes -= change.saved;
+    if (history) after.toolHistoryBytes -= change.saved;
+  }
+  return { before, after };
+}
+
+function diagnostic(diagnostics, key, value) {
+  if (!diagnostics) return;
+  try {
+    if (value === undefined) delete diagnostics[key];
+    else diagnostics[key] = value;
+  } catch { /* Optional telemetry cannot invalidate or interrupt a commit. */ }
 }
 
 function reject(diagnostics, reason) {
-  if (diagnostics) diagnostics.reason = reason;
+  diagnostic(diagnostics, "reason", reason);
   return null;
 }
 
@@ -53,37 +82,59 @@ function project(body, format) {
   const messages = [];
   const targets = [];
   const identities = new Set();
-  const label = visitProviderText(body, format, (object, key, role, _shape, id, extra) => {
-    const message = { role, content: object[key], ...extra };
-    if (role === ROLE.TOOL) message.tool_call_id = typeof id === "string" && id ? id : `hr_tool_${messages.length}`;
-    // Several Parts of the same tool response (or two adjacent user turns)
-    // otherwise have indistinguishable roles/IDs. Tag only duplicate slots;
-    // projection names are never written back into the caller's history.
+  let textBytes = 0;
+  let oversized = false;
+  let slot = 0;
+  const label = visitProviderText(body, format, (object, key, role, shape, call, owner) => {
+    if (oversized) return;
+    const content = object[key];
+    textBytes += Buffer.byteLength(content) + (call?.name?.length ?? 0) + (call?.id?.length ?? 0);
+    if (messages.length >= MAX_PROJECTED_MESSAGES || textBytes > MAX_HEADROOM_BYTES) {
+      oversized = true;
+      return;
+    }
+    const message = { role, content };
+    if (call?.name) message.name = call.name;
+    if (role === ROLE.TOOL) message.tool_call_id = call.id ?? `hr_tool_${messages.length}`;
+    // Several parts of the same result can have the same name and ID.
+    // Preserve the tool name; disambiguate only the proxy's duplicate slot.
     let identity = JSON.stringify([role, message.tool_call_id, message.name]);
     if (identities.has(identity)) {
-      let n = messages.length;
       do {
-        message.name = `hr_part_${n++}`;
+        if (role === ROLE.TOOL) message.tool_call_id = `hr_part_${slot++}`;
+        else message.name = `hr_part_${slot++}`;
         identity = JSON.stringify([role, message.tool_call_id, message.name]);
       } while (identities.has(identity));
     }
     identities.add(identity);
     messages.push(message);
-    targets.push({ object, key });
+    targets.push({ object, key, owner, shape, id: call?.id, name: call?.name });
   });
-  return { messages, targets, label };
+  return { messages, targets, label, oversized };
+}
+
+// The proxy owns no references to provider objects. A detached target, changed
+// call ID, new error status or different owner during the await voids the reply.
+function currentProjection(body, format, projection) {
+  let index = 0;
+  let matches = true;
+  const label = visitProviderText(body, format, (object, key, role, shape, call, owner) => {
+    const target = projection.targets[index];
+    const message = projection.messages[index++];
+    if (target?.object !== object || target.key !== key || target.owner !== owner || target.shape !== shape
+      || target.id !== call?.id || target.name !== call?.name || message.role !== role
+      || message.content !== object[key]) matches = false;
+  });
+  return matches && label === projection.label && index === projection.targets.length;
 }
 
 function contentText(content) {
   if (typeof content === "string") return content;
-  if (!Array.isArray(content) || !content.length) return null;
-  const parts = [];
-  for (const part of content) {
-    if (typeof part === "string") parts.push(part);
-    else if (part?.type === OPENAI_BLOCK.TEXT && typeof part.text === "string") parts.push(part.text);
-    else return null;
-  }
-  return parts.join("\n");
+  if (!Array.isArray(content) || content.length !== 1) return null;
+  const part = content[0];
+  if (typeof part === "string") return part;
+  return part?.type === OPENAI_BLOCK.TEXT && typeof part.text === "string" && !opaque(part)
+    && !hasRetrievalPointers(part) ? part.text : null;
 }
 
 function proposedChanges(projection, returned, compressUserMessages, diagnostics) {
@@ -97,13 +148,14 @@ function proposedChanges(projection, returned, compressUserMessages, diagnostics
     const actual = returned[i];
     if (actual?.role !== expected.role) return reject(diagnostics, `proxy response did not preserve ${label} message order`);
     if ((actual.tool_call_id ?? undefined) !== expected.tool_call_id || (actual.name ?? undefined) !== expected.name
-      || !isDeepStrictEqual(actual.tool_calls ?? undefined, expected.tool_calls) || actual.function_call != null) {
+      || actual.tool_calls != null || actual.function_call != null || opaque(actual) || hasRetrievalPointers(actual)) {
       return reject(diagnostics, `proxy response did not preserve ${label} tool identity/order`);
     }
     const before = expected.content;
     const after = contentText(actual.content);
     if (after === before) continue;
-    if (!after?.trim() || /<<\s*ccr\s*:/i.test(after) || (expected.role === ROLE.USER && !compressUserMessages)) {
+    if (!after?.trim() || !after.isWellFormed() || protectedText(after) || /<<\s*ccr\s*:/i.test(after)
+      || (expected.role === ROLE.USER && !compressUserMessages)) {
       return reject(diagnostics, `proxy response contained unusable ${label} text`);
     }
     const saved = jsonBytes(before) - jsonBytes(after);
@@ -115,10 +167,20 @@ function proposedChanges(projection, returned, compressUserMessages, diagnostics
   return changes;
 }
 
+function tokenCount(data, key, alias) {
+  let count;
+  for (const value of [data[key], data[alias], data.stats?.[key], data.stats?.[alias]]) {
+    if (value == null) continue;
+    if (count !== undefined && count !== value) return NaN;
+    count = value;
+  }
+  return count;
+}
+
 function tokenCounts(data) {
-  const before = data.tokens_before ?? data.original_tokens ?? data.stats?.original_tokens ?? data.stats?.tokens_before;
-  const after = data.tokens_after ?? data.compressed_tokens ?? data.stats?.compressed_tokens ?? data.stats?.tokens_after;
-  const delta = data.tokens_saved ?? data.saved_tokens ?? data.stats?.saved_tokens ?? data.stats?.tokens_saved
+  const before = tokenCount(data, "tokens_before", "original_tokens");
+  const after = tokenCount(data, "tokens_after", "compressed_tokens");
+  const delta = tokenCount(data, "tokens_saved", "saved_tokens")
     ?? (before != null && after != null ? before - after : undefined);
   if (![before, after, delta].every(value => value == null || (Number.isSafeInteger(value) && value >= 0))) return null;
   if (before != null && ((after != null && before - after !== delta) || delta > before)) return null;
@@ -139,13 +201,27 @@ function hasRetrievalPointers(data) {
 async function callCompress(endpoint, payload, trustedLocal, signal, timeoutMs, diagnostics) {
   const fetcher = trustedLocal === true ? fetchTrustedLocal : fetchPublic;
   let response;
+  let onAbort;
+  let request;
   try {
-    response = await fetcher(endpoint.href, {
+    const cancelled = new Promise((_, reject) => {
+      onAbort = () => reject(signal.reason);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    request = fetcher(endpoint.href, {
       method: "POST", headers: { "Content-Type": "application/json" }, body: payload, signal,
     }, { maxRedirects: 0 });
+    response = await Promise.race([request, cancelled]);
   } catch (error) {
+    if (signal.aborted) {
+      // Do not wait for a late transport teardown or leave its body unowned.
+      void request?.then(late => late.body?.cancel(signal.reason)).catch(() => {});
+      throw signal.reason;
+    }
     const code = error?.cause?.code || error?.code;
     return reject(diagnostics, NETWORK_CODES.has(code) ? `request failed: ${code}` : "request failed");
+  } finally {
+    signal.removeEventListener("abort", onAbort);
   }
   if (!response.ok) {
     void response.body?.cancel().catch(() => {});
@@ -153,6 +229,10 @@ async function callCompress(endpoint, payload, trustedLocal, signal, timeoutMs, 
   }
   const bytes = await readMediaBody(response, { signal, timeoutMs, maxBytes: MAX_HEADROOM_BYTES });
   signal.throwIfAborted();
+  const length = response.headers.get("content-length");
+  if (length !== null && !response.headers.get("content-encoding") && Number(length) !== bytes.byteLength) {
+    return reject(diagnostics, "incomplete proxy response");
+  }
   return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
 }
 
@@ -160,41 +240,57 @@ export async function compressWithHeadroom(body, {
   enabled, url, model, format, compressUserMessages = false, timeoutMs = DEFAULT_TIMEOUT_MS,
   diagnostics = null, trustedLocal = false, signal: callerSignal,
 } = {}) {
+  if (diagnostics) {
+    for (const key of ["reason", "before", "after", "endpoint"]) diagnostic(diagnostics, key);
+  }
   if (!enabled) return reject(diagnostics, "disabled");
   if (!body) return reject(diagnostics, "missing request body");
   if (callerSignal?.aborted) return reject(diagnostics, "cancelled");
   const endpoint = parseHeadroomUrl(url);
   if (!endpoint) return reject(diagnostics, "invalid proxy URL");
-  endpoint.pathname = `${endpoint.pathname.replace(/\/+$/, "")}/v1/compress`;
-  if (diagnostics) diagnostics.endpoint = `${endpoint.origin}/v1/compress`;
+  endpoint.pathname = headroomApiPath(endpoint, "/v1/compress");
+  diagnostic(diagnostics, "endpoint", `${endpoint.origin}/v1/compress`);
   const budget = Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, MAX_TIMEOUT_MS) : DEFAULT_TIMEOUT_MS;
   const deadline = new AbortController();
+  const expires = performance.now() + budget;
   const timer = setTimeout(() => deadline.abort(), budget);
   timer.unref?.();
   try {
     const signal = callerSignal ? AbortSignal.any([callerSignal, deadline.signal]) : deadline.signal;
+    const checkDeadline = () => {
+      if (performance.now() >= expires) deadline.abort();
+      signal.throwIfAborted();
+    };
     const projection = project(body, format);
+    if (projection.oversized) return reject(diagnostics, "compression payload exceeds size limit");
     if (!projection.messages.length) return reject(diagnostics, "no eligible message text");
     const allowUser = compressUserMessages === true;
+    if (!allowUser && projection.messages.every(message => message.role === ROLE.USER)) {
+      return reject(diagnostics, "user text compression disabled");
+    }
     const payload = JSON.stringify({ messages: projection.messages, model, config: { compress_user_messages: allowUser } });
     if (Buffer.byteLength(payload) > MAX_HEADROOM_BYTES) return reject(diagnostics, "compression payload exceeds size limit");
+    checkDeadline();
     const data = await callCompress(endpoint, payload, trustedLocal, signal, budget, diagnostics);
-    if (signal.aborted) return reject(diagnostics, callerSignal?.aborted ? "cancelled" : "compression timed out");
+    checkDeadline();
     if (!data) return diagnostics?.reason ? null : reject(diagnostics, "invalid proxy response");
-    if (data.error != null || hasRetrievalPointers(data)) return reject(diagnostics, "invalid proxy response");
+    if (opaque(data) || hasRetrievalPointers(data)
+      || (data.stats != null && (typeof data.stats !== "object" || Array.isArray(data.stats)))) {
+      return reject(diagnostics, "invalid proxy response");
+    }
     if (data.compression_skipped || data.compressed === false) return { compression_skipped: true };
     const changes = proposedChanges(projection, data.messages, allowUser, diagnostics);
     if (!changes) return null;
     if (!changes.length) return { compression_skipped: true };
     const stats = tokenCounts(data);
     if (!stats || stats.tokens_saved === 0) return reject(diagnostics, "invalid or non-positive proxy token delta");
-    const sizes = diagnostics && sizeSnapshot(body, changes);
-    if (!commitTextChanges(changes)) return reject(diagnostics, "message text is no longer writable");
+    if (!currentProjection(body, format, projection)) return reject(diagnostics, "message history changed");
+    const sizes = diagnostics && sizeSnapshot(body, changes, projection.label);
+    checkDeadline();
+    if (!commitTextChanges(changes, signal)) return reject(diagnostics, signal.aborted ? "cancelled" : "message text is no longer writable");
     if (sizes) {
-      const { before, saved, messages, history } = sizes;
-      diagnostics.before = before;
-      diagnostics.after = { ...before, bodyBytes: before.bodyBytes - saved,
-        messageBytes: jsonBytes(messages), toolHistoryBytes: jsonBytes(history) };
+      diagnostic(diagnostics, "before", sizes.before);
+      diagnostic(diagnostics, "after", sizes.after);
     }
     return stats;
   } catch {

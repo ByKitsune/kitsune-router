@@ -23,13 +23,16 @@ import { FORMATS } from "../translator/formats.js";
 import { initState } from "../translator/index.js";
 import { ensureToolCallIds } from "../translator/concerns/toolCall.js";
 import { filterToOpenAIFormat } from "../translator/formats/openai.js";
-import { extractResponseError } from "../translator/concerns/responseError.js";
+import { chatChoiceFailure, extractResponseError } from "../translator/concerns/responseError.js";
 import { geminiGenerationFailure } from "../translator/concerns/finishReason.js";
-import { extractUsage, normalizeUsage } from "../utils/usageTracking.js";
-import { hasResponseWork } from "../utils/incurredUsage.js";
+import { mergeClaudeUsage, toOpenAIUsage } from "../translator/concerns/usage.js";
+import { extractUsage } from "../utils/usageTracking.js";
+import { isValidStreamIndex } from "../utils/sse.js";
+import { HTTP_STATUS } from "../config/runtimeConfig.js";
+import { agentPolicy, agentUsage, checkAgentDispatch } from "./agentTransport.js";
 import { sanitizeClientError } from "../utils/clientErrors.js";
 import { checkAttemptWindow } from "../services/attemptBudget.js";
-import { getAccountRoutingPolicy, isAccountRoutingFailure } from "../utils/accountTransport.js";
+import { isAccountRoutingFailure } from "../utils/accountTransport.js";
 import { wrapChatEnvelopeStream } from "./chatEnvelopeStream.js";
 import { openaiToClaudeRequest } from "../translator/request/openai-to-claude.js";
 import { openaiToGeminiRequest } from "../translator/request/openai-to-gemini.js";
@@ -64,7 +67,7 @@ function normalizeZedProvider(value, model) {
   return ZED_PROVIDER.openai;
 }
 
-function buildProviderRequest(provider, model, body, stream, credentials) {
+function buildProviderRequest(provider, model, body, credentials) {
   if (provider === ZED_PROVIDER.anthropic) {
     const request = openaiToClaudeRequest(model, body, true);
     // Normalize the ID alphabet only after choosing Messages; the Chat
@@ -81,7 +84,7 @@ function buildProviderRequest(provider, model, body, stream, credentials) {
   }
   // xAI is the one final Chat wire. Lower any typed tool flags/media that
   // were retained for the other catalog destinations.
-  return filterToOpenAIFormat({ ...body, model, stream: stream !== false });
+  return filterToOpenAIFormat({ ...body, model, stream: true });
 }
 
 function initProviderState(provider, model) {
@@ -100,19 +103,99 @@ function convertProviderEvent(provider, event, state) {
   return event;
 }
 
-function wrapZedCompletionStream(response, provider, model, signal) {
+function wrapZedCompletionStream(response, provider, model, signal, onUsageObserved) {
   const state = initProviderState(provider, model);
   state.model = model;
-  let pendingStop;
-  const usage = () => normalizeUsage(state.usage);
   const mode = response.headers.get("content-type")?.toLowerCase().includes("text/event-stream") ? "sse" : "ndjson";
+  const open = new Set();
+  const stops = new Map();
+  let messageStopped = false;
+  let usage;
+  let transferred;
+
+  function observe(raw) {
+    if (!raw) return;
+    if (provider === ZED_PROVIDER.anthropic && raw.prompt_tokens === undefined &&
+        (raw.input_tokens !== undefined || raw.output_tokens !== undefined || raw.cache_read_input_tokens !== undefined)) {
+      raw = toOpenAIUsage(mergeClaudeUsage(state.claudeNativeUsage, raw), "claude");
+    } else if (provider === ZED_PROVIDER.openai && raw.input_tokens !== undefined) {
+      raw = toOpenAIUsage(raw, "responses");
+    }
+    usage = agentUsage(usage, raw, onUsageObserved);
+  }
 
   function rejected(failure, source) {
     const { status } = failure;
     const error = sanitizeClientError(failure.error, { status });
-    const tokens = extractUsage(source) || usage();
-    return { failure: { status, payload: tokens ? { error, usage: tokens } : { error },
-      noRetry: hasResponseWork(source) } };
+    observe(source?.response?.usage ?? source?.usage ?? source?.error?.usage ?? source?.response?.error?.usage ?? extractUsage(source));
+    return { failure: { status, noRetry: true, payload: usage ? { error, usage } : { error } } };
+  }
+
+  function interrupted() {
+    const error = { code: "stream_disconnected", message: "The upstream turn ended without a complete reply." };
+    return { failure: { status: HTTP_STATUS.BAD_GATEWAY, noRetry: true, payload: { error, usage } } };
+  }
+
+  // Provider finishes are provisional inside Zed's outer status stream. An
+  // explicit outer end can confirm a Messages stop_reason; a bare EOF cannot.
+  function finish(eof = false) {
+    if (!stops.size || open.size || (eof && provider === ZED_PROVIDER.anthropic && !messageStopped)) return interrupted();
+    const body = Array.from(stops.values());
+    if (usage) body.at(-1).usage = usage;
+    return { done: true, body };
+  }
+
+  function providerChunks(converted) {
+    const chunks = Array.isArray(converted) ? converted : [converted];
+    const body = [];
+    let metadata = true;
+    for (const chunk of chunks) {
+      if (!chunk) continue;
+      if (chunk.error) return rejected(extractResponseError(chunk), chunk);
+      if (!Array.isArray(chunk.choices)) continue;
+      const choices = [];
+      for (const [position, choice] of chunk.choices.entries()) {
+        const index = choice.index ?? position;
+        if (!isValidStreamIndex(index)) return interrupted();
+        const delta = choice.delta ?? choice.message;
+        if (stops.has(index)) {
+          // Some compatible Chat streams repeat the same empty finish with
+          // a final usage snapshot. Never repeat its finish or its content.
+          if (choice.finish_reason === stops.get(index).choices[0].finish_reason &&
+              (!delta || !Object.keys(delta).length)) continue;
+          return interrupted();
+        }
+        if (!choice.finish_reason) open.add(index);
+        else {
+          open.delete(index);
+          const stop = { id: chunk.id, model: chunk.model, created: chunk.created, object: "chat.completion.chunk",
+            choices: [{ index, delta: {}, finish_reason: choice.finish_reason }] };
+          if (chunk.service_tier) stop.service_tier = chunk.service_tier;
+          if (chunk.safeguard_results) stop.safeguard_results = chunk.safeguard_results;
+          stops.set(index, stop);
+        }
+        if (!delta) continue;
+        const keys = Object.keys(delta);
+        if (!keys.length) continue;
+        if (keys.length > 1 || keys[0] !== "role") metadata = false;
+        if (choice.message?.tool_calls) {
+          for (const [i, tool] of choice.message.tool_calls.entries()) tool.index ??= i;
+        }
+        choices.push(choice.delta && !choice.finish_reason ? choice : { index, delta, finish_reason: null });
+      }
+      if (choices.length) {
+        const part = { ...chunk, choices };
+        delete part.usage;
+        body.push(part);
+      }
+    }
+    // Give the normal stream observer its snapshot as soon as we have
+    // output. The outer status may still be pending when a caller leaves.
+    if (usage && usage !== transferred && (body.length || !stops.size)) {
+      if (!body.length) body.push({ object: "chat.completion.chunk", model, choices: [] });
+      body.at(-1).usage = transferred = usage;
+    }
+    return body.length ? { body, metadata } : null;
   }
 
   function decode({ data, event: eventName }) {
@@ -121,43 +204,52 @@ function wrapZedCompletionStream(response, provider, model, signal) {
       if (text.startsWith(":") || text.startsWith("event:")) return null;
       if (text.startsWith("data:")) text = text.slice(5).trimStart();
     }
-    if (text === "[DONE]") return { done: true, body: pendingStop };
+    if (text === "[DONE]") return eventName === "error" ? interrupted() : finish();
     let envelope;
     try { envelope = JSON.parse(text); } catch { throw new Error("Malformed completion stream"); }
     if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) throw new Error("Invalid completion envelope");
-    if (envelope.status != null && !envelope.type && !envelope.event) {
-      const status = envelope.status;
-      const type = typeof status === "string" ? status : status.type ?? Object.keys(status)[0];
-      if (type === "stream_ended") return { done: true, body: pendingStop };
-      if (type === "failed" || status.failed || envelope.error) {
-        const detail = status.failed ?? status;
-        const cause = detail.error ?? envelope.error ?? detail;
-        const error = typeof cause === "object" ? cause : { message: cause };
-        const native = { error: { ...error, status: error.status ?? detail.status ?? detail.status_code ?? envelope.status_code },
-          usage: detail.usage ?? error.usage ?? envelope.usage };
-        return rejected(extractResponseError(native), native);
-      }
-      return null;
+    const status = envelope.status;
+    const type = typeof status === "string" ? status : status?.type;
+    const failed = type === "failed" || type === "error" || type === "cancelled" || type === "canceled" ||
+      status?.failed != null || status?.error || Number(status) >= 400;
+    if (failed || envelope.error || eventName === "error") {
+      const detail = status?.failed ?? (status && typeof status === "object" ? status : envelope);
+      const cause = detail?.error ?? envelope.error ?? envelope.event?.error ?? (eventName === "error" ? envelope.event ?? envelope : detail);
+      const error = cause && typeof cause === "object" ? cause : { message: cause };
+      const native = { error: { ...error, status: error.status ?? detail?.status_code ?? detail?.status ??
+        envelope.status_code ?? (typeof status !== "object" ? status : undefined) },
+        usage: detail?.usage ?? error.usage ?? envelope.usage ?? envelope.event?.usage };
+      return rejected(extractResponseError(native), native);
+    }
+    const ended = type === "stream_ended" || status?.stream_ended != null;
+    if (status != null && !envelope.type && !envelope.event && !envelope.choices) {
+      observe(envelope.usage ?? status.usage ?? status.stream_ended?.usage);
+      return ended ? finish() : null;
     }
     const event = Object.hasOwn(envelope, "event") ? envelope.event : envelope;
     if (!event || typeof event !== "object" || Array.isArray(event)) throw new Error("Invalid provider event");
     if (!event.type && eventName) event.type = eventName;
-    const failure = extractResponseError(event) || (provider === ZED_PROVIDER.google && geminiGenerationFailure(event));
+    if (event !== envelope) observe(envelope.usage);
+    const failure = extractResponseError(event) || (provider === ZED_PROVIDER.google && geminiGenerationFailure(event)) ||
+      (provider === ZED_PROVIDER.xai && chatChoiceFailure(event));
     if (failure) return rejected(failure, event);
-    let body = convertProviderEvent(provider, event, state);
-    if (provider === ZED_PROVIDER.anthropic) {
-      // message_delta's stop is provisional until message_stop or an
-      // explicit outer terminal. A later status failure must win.
-      if (event.type === "message_delta" && body?.at(-1)?.choices?.[0]?.finish_reason) pendingStop = body.pop();
-      if (event.type === "message_stop" && pendingStop) {
-        body = body ? [...body, pendingStop] : pendingStop;
-        pendingStop = null;
-      }
+    if (event.type === "message_stop") messageStopped = true;
+    const before = state.usage;
+    let converted;
+    try {
+      converted = convertProviderEvent(provider, event, state);
+    } finally {
+      // A terminal can carry valid accounting alongside an undecodable item.
+      if (state.usage !== before) observe(state.usage);
+      else if (event.usage || event.response?.usage) observe(event.usage ?? event.response.usage);
     }
-    if (!body || (Array.isArray(body) && !body.length)) return null;
-    return { body };
+    const frame = providerChunks(converted);
+    if (!ended || frame?.failure) return frame;
+    const terminal = finish();
+    if (frame && terminal.body) terminal.body = frame.body.concat(terminal.body);
+    return terminal;
   }
-  return wrapChatEnvelopeStream(response, signal, { mode, decode, usage });
+  return wrapChatEnvelopeStream(response, signal, { mode, decode, usage: () => usage, watchReads: true, onEof: () => finish(true) });
 }
 
 class ZedExecutor extends BaseExecutor {
@@ -188,12 +280,12 @@ class ZedExecutor extends BaseExecutor {
     }
   }
 
-  async execute({ model, body, stream, credentials, signal, log, proxyOptions = null, attemptBudget }) {
+  async execute({ model, body, credentials, signal, log, proxyOptions = null, attemptBudget, checkAdmission, onUsageObserved }) {
     checkAttemptWindow(attemptBudget, signal);
-    proxyOptions ??= getAccountRoutingPolicy(credentials);
+    proxyOptions = agentPolicy({ credentials, proxyOptions });
     const { provider } = await this.resolveModel(model, credentials, signal, log, proxyOptions);
     checkAttemptWindow(attemptBudget, signal);
-    const providerRequest = buildProviderRequest(provider, model, body, stream, credentials);
+    const providerRequest = buildProviderRequest(provider, model, body, credentials);
     const bodyRecord = body || {};
     const payload = {
       thread_id: bodyRecord.thread_id || credentials?._clientSessionId,
@@ -206,6 +298,7 @@ class ZedExecutor extends BaseExecutor {
     const response = await zedLlmFetch(credentials, "/completions", {
       config: this.config,
       attemptBudget,
+      beforeDispatch: () => checkAgentDispatch({ attemptBudget, signal, checkAdmission }),
       signal,
       proxyOptions,
       fetchOptions: {
@@ -222,7 +315,8 @@ class ZedExecutor extends BaseExecutor {
       },
     });
 
-    const wrapped = response.ok ? await wrapZedCompletionStream(response, provider, model, signal) : response;
+    const wrapped = response.ok ? await wrapZedCompletionStream(response, provider, model, signal, onUsageObserved) : response;
+    signal?.throwIfAborted();
     return {
       response: wrapped,
       responseFormat: FORMATS.OPENAI,

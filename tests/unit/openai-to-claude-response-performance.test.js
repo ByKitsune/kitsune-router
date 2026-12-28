@@ -58,7 +58,7 @@ describe("Claude response lowering work and fidelity", () => {
     expect(output.filter(event => event.type === "message_stop")).toHaveLength(1);
     expect(output.at(-2)).toMatchObject({ type: "message_delta", usage: { input_tokens: 31, output_tokens: 19 } });
     expect(state.toolCalls.visits).toBeLessThan(count * (rounds + 4));
-    expect(state.toolArgBuffers?.size || 0).toBe(0);
+    expect(state.toolCalls.size).toBe(0);
   });
 
   it("preserves blocked fragmented names, nonnumeric arrival order, opaque IDs, Read sanitation and interleaved text", () => {
@@ -72,9 +72,9 @@ describe("Claude response lowering work and fidelity", () => {
     push(chunk({ reasoning_content: "private reasoning" }));
     push(chunk({ content: "visible text" }));
     const released = push(call(7, { name: "_file", arguments: '{"path":' }));
-    expect(released.filter(event => event.type === "content_block_start").map(event => event.content_block.id)).toEqual([signedId, "call_beta"]);
+    expect(released.filter(event => event.type === "content_block_start").map(event => event.content_block.id)).toEqual([signedId]);
     const batch = push(chunk({ tool_calls: [{ index: 2, function: { arguments: "1}" } }, { index: 7, function: { arguments: '"/synthetic"}' } }] }));
-    expect(batch.filter(event => event.delta?.type === "input_json_delta").map(event => event.index)).toEqual([0, 1]);
+    expect(batch.filter(event => event.delta?.type === "input_json_delta").map(event => event.index)).toEqual([0]);
     push(call(10, { name: "Read", arguments: '{"file_path":"/synthetic/a.txt","limit":"9999","offset":"-3","pages":"1-2"}' }, "call_read"));
     expect(output.filter(event => event.delta?.type === "input_json_delta" && event.index === 4)).toHaveLength(0);
     push(terminal()); push(null);
@@ -87,7 +87,10 @@ describe("Claude response lowering work and fidelity", () => {
     expect(output.filter(event => event.delta?.type === "text_delta").map(event => event.delta.text).join("")).toBe("visible text");
     expect(output.filter(event => event.delta?.type === "thinking_delta").map(event => event.delta.thinking).join("")).toBe("private reasoning");
     expect(output.filter(event => event.type === "message_stop")).toHaveLength(1);
-    expect(state.toolArgBuffers.size).toBe(0);
+    const boundaries = output.filter(event => ["content_block_start", "content_block_stop"].includes(event.type));
+    expect(boundaries.map(event => [event.type, event.index])).toEqual(
+      [0, 1, 2, 3, 4].flatMap(index => [["content_block_start", index], ["content_block_stop", index]]));
+    expect(state.toolCalls.size).toBe(0);
   });
 
   it.each([1, 7, 1024])("keeps native Claude framing and exact arguments across %s-byte upstream chunks", async fragmentSize => {

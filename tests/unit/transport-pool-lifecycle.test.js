@@ -1,10 +1,14 @@
 import { createServer } from "node:http";
-import { createConnection } from "node:net";
+import { createRequire } from "node:module";
+import { webcrypto } from "node:crypto";
+import tls from "node:tls";
+import { createConnection, createServer as createNetServer } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { Agent, Dispatcher1Wrapper, fetch as undiciFetch } from "undici/index.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createUpstreamTransportPool } from "../../open-sse/utils/transportPool.js";
 
+const { authority, keyPair, x509 } = createRequire(import.meta.url)("../helpers/mitm-certificates.cjs");
 const dispatcherFetch = process.versions.bun ? undiciFetch : globalThis.fetch;
 const servers = new Set();
 const sockets = new Set();
@@ -136,6 +140,84 @@ describe("managed upstream pools on real HTTP transports", () => {
     expect(JSON.stringify(pool.stats())).not.toMatch(/secret|one:|two:/);
   });
 
+  it.each(["direct", "proxy"])("caps an upstream keep-alive extension without sending Connection: close (%s)", async kind => {
+    const seen = [];
+    const target = await serve((req, res) => {
+      seen.push({ port: req.socket.remotePort, connection: req.headers.connection });
+      res.writeHead(200, { Connection: "keep-alive", "Keep-Alive": "timeout=600" });
+      res.write("chunk-");
+      res.end("complete");
+    });
+    const proxy = kind === "proxy" ? await connectProxy(target) : null;
+    const route = proxy ? { proxyUrl: proxy.url } : {};
+    const url = proxy ? "http://upstream.fixture.invalid/refresh" : target.url;
+    const pool = manager({ keepAliveTimeoutMs: 25, keepAliveMaxTimeoutMs: 60_000, poolIdleTimeoutMs: 5000 });
+    const submit = async () => (await request(pool, url, { method: "POST", body: "payload" }, route)).text();
+    expect(await submit()).toBe("chunk-complete");
+    await until(() => pool.stats().pools[0]?.connected === 0);
+    expect(await submit()).toBe("chunk-complete");
+    expect(seen.map(item => item.connection)).toEqual(["keep-alive", "keep-alive"]);
+    expect(seen[0].port).not.toBe(seen[1].port);
+    if (proxy) expect(proxy.connects).toHaveLength(2);
+  });
+
+  it("fails a truncated chunked reply without repeating the POST or poisoning the next tunnel", async () => {
+    const submissions = [];
+    let first;
+    const target = await serve(async (req, res) => {
+      const bytes = [];
+      for await (const chunk of req) bytes.push(chunk);
+      submissions.push(Buffer.concat(bytes).toString());
+      if (submissions.length === 1) {
+        first = req.socket;
+        res.writeHead(200, { "Transfer-Encoding": "chunked" });
+        res.write("partial");
+      } else res.end("second");
+    });
+    const proxy = await connectProxy(target);
+    const pool = manager();
+    const submit = body => request(pool, "http://upstream.fixture.invalid/refresh", { method: "POST", body }, { proxyUrl: proxy.url });
+    const response = await submit("one");
+    expect(response.status).toBe(200);
+    const failure = expect(response.text()).rejects.toThrow();
+    first.destroy();
+    await failure;
+    await until(() => pool.stats().active === 0);
+    expect(submissions).toEqual(["one"]);
+    expect(await (await submit("two")).text()).toBe("second");
+    expect(submissions).toEqual(["one", "two"]);
+    expect(proxy.connects).toHaveLength(2);
+  });
+
+  it("does not displace a live route when a different caller aborts during dispatcher acquisition", async () => {
+    const target = await serve();
+    const proxy = await connectProxy(target);
+    const pool = manager({ maxProxyRoutes: 1 });
+    const route = { proxyUrl: proxy.url };
+    const url = "http://upstream.fixture.invalid/";
+    await (await request(pool, url, {}, route)).text();
+    const caller = new AbortController();
+    const reason = new Error("cancelled before admission");
+    const pending = pool.getDispatcher({ proxyUrl: "http://127.0.0.1:9", signal: caller.signal });
+    caller.abort(reason);
+    await expect(pending).rejects.toBe(reason);
+    expect(await (await request(pool, url, {}, route)).text()).toBe("ok");
+    expect(proxy.connects).toHaveLength(1);
+  });
+
+  it("drops idle proxy route records, including unused dispatchers, without invalidating a retained caller", async () => {
+    const target = await serve();
+    const proxy = await connectProxy(target);
+    const pool = manager({ poolIdleTimeoutMs: 30 });
+    const dispatcher = await pool.getDispatcher({ proxyUrl: proxy.url });
+    await pool.getDispatcher({ proxyUrl: proxy.url.replace("http://", "http://unused:synthetic@") });
+    const fetch = () => dispatcherFetch("http://upstream.fixture.invalid/", { dispatcher, signal: AbortSignal.timeout(2000) });
+    expect(await (await fetch()).text()).toBe("ok");
+    await until(() => pool.stats().livePools === 0 && pool.stats().proxyRoutes === 0);
+    expect(await (await fetch()).text()).toBe("ok");
+    expect(proxy.connects).toHaveLength(2);
+  });
+
   it("bounds proxy maps even with concurrent initialization for many distinct keys", async () => {
     const pool = manager({ maxProxyRoutes: 2 });
     await Promise.all(Array.from({ length: 30 }, (_, index) => pool.getDispatcher({ proxyUrl: `http://user${index}:synthetic@127.0.0.1:9` })));
@@ -257,6 +339,69 @@ describe("managed upstream pools on real HTTP transports", () => {
     await until(() => dial.destroyed && pool.stats().active === 0);
   });
 
+  it.each(["direct timeout", "proxy cancellation", "proxy shutdown"])("owns the initial TLS socket through %s", async mode => {
+    let peer;
+    let received;
+    const hello = new Promise(resolve => { received = resolve; });
+    const listener = createNetServer(socket => {
+      peer = track(socket);
+      socket.once("data", bytes => received(bytes[0]));
+      socket.on("end", () => socket.end());
+    });
+    await new Promise(resolve => listener.listen(0, "127.0.0.1", resolve));
+    servers.add(listener);
+    const tlsUrl = `https://127.0.0.1:${listener.address().port}`;
+    const direct = mode === "direct timeout";
+    const pool = manager({ connectTimeoutMs: direct ? 150 : 10_000 });
+    const caller = new AbortController();
+    const reason = new Error("caller left before CONNECT");
+    const outcome = request(pool, direct ? tlsUrl : "https://upstream.fixture.invalid/", { signal: caller.signal },
+      direct ? {} : { proxyUrl: tlsUrl }).catch(error => error);
+    expect(await Promise.race([hello, outcome])).toBe(22);
+    if (mode === "proxy cancellation") caller.abort(reason);
+    if (mode === "proxy shutdown") await pool.close({ timeoutMs: 100 });
+    const failure = await outcome;
+    if (mode === "proxy cancellation") expect(failure).toBe(reason);
+    else expect(failure.cause?.code).toBe(direct ? "UND_ERR_CONNECT_TIMEOUT" : "UPSTREAM_POOL_CLOSED");
+    await until(() => peer.destroyed && pool.stats().active === 0);
+  });
+
+  it.each(["127.0.0.1", "127.0.0.2"])("verifies the HTTPS proxy's IP SAN (%s) and only offers HTTP/1.1 for CONNECT", async ip => {
+    const ca = await authority();
+    const { keys, privateKey } = await keyPair();
+    const certificate = await x509.X509CertificateGenerator.create({
+      subject: "CN=synthetic proxy", issuer: ca.certificate.subjectName, publicKey: keys.publicKey, signingKey: ca.keys.privateKey,
+      serialNumber: "12345678", notBefore: new Date("2020-01-01"), notAfter: new Date("2040-01-01"),
+      extensions: [new x509.SubjectAlternativeNameExtension([{ type: "ip", value: ip }])],
+    }, webcrypto);
+    const handshakes = [];
+    const listener = tls.createServer({
+      key: privateKey.export({ type: "pkcs8", format: "pem" }), cert: certificate.toString("pem"),
+      ALPNProtocols: ["h2", "http/1.1"],
+    }, socket => {
+      track(socket);
+      socket.once("data", bytes => {
+        handshakes.push({ alpn: socket.alpnProtocol, request: bytes.toString().split("\r\n")[0] });
+        socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        socket.once("data", () => socket.end("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"));
+      });
+    });
+    listener.on("tlsClientError", () => {});
+    await new Promise(resolve => listener.listen(0, "127.0.0.1", resolve));
+    servers.add(listener);
+    const connect = tls.connect;
+    vi.spyOn(tls, "connect").mockImplementation(options => connect({ ...options, ca: ca.cert }));
+    const proxyUrl = `https://127.0.0.1:${listener.address().port}`;
+    const response = request(manager(), "http://upstream.fixture.invalid/", {}, { proxyUrl });
+    if (ip === "127.0.0.1") {
+      expect(await (await response).text()).toBe("ok");
+      expect(handshakes).toEqual([{ alpn: "http/1.1", request: "CONNECT upstream.fixture.invalid:80 HTTP/1.1" }]);
+    } else {
+      await expect(response).rejects.toMatchObject({ cause: { code: "UND_ERR_PRX_TLS" } });
+      expect(handshakes).toEqual([]);
+    }
+  });
+
   it("closes a detached CONNECT tunnel when the caller leaves during TLS", async () => {
     let dial;
     let clientHello = false;
@@ -355,6 +500,79 @@ describe("managed upstream pools on real HTTP transports", () => {
     await stream.text();
     await until(() => pool.stats().livePools === 0);
     expect(await (await request(pool, second.url)).text()).toBe("ok");
+  });
+
+  it("hands an idle pool slot to the next origin only after disposal, with bounded cancellable admission", async () => {
+    const first = await serve();
+    const visits = [];
+    const second = await serve((req, res) => { visits.push(req.url); res.end(req.url); });
+    const pool = manager({ maxLivePools: 1, maxQueuedPerOrigin: 2, maxQueuedTotal: 2 });
+    await (await request(pool, first.url)).text();
+    const originalClose = Agent.prototype.close;
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    vi.spyOn(Agent.prototype, "close").mockImplementationOnce(async function () {
+      await gate;
+      return originalClose.call(this);
+    });
+    const caller = new AbortController();
+    const reason = new Error("withdrawn before slot transfer");
+    const cancelled = request(pool, `${second.url}/cancel`, { signal: caller.signal });
+    const rejection = expect(cancelled).rejects.toBe(reason);
+    const next = request(pool, `${second.url}/next`);
+    try {
+      await until(() => pool.stats().queued === 2);
+      expect(pool.stats()).toMatchObject({ livePools: 1, readyPools: 0, active: 0 });
+      await expect(request(pool, `${second.url}/overflow`)).rejects.toMatchObject({ cause: { code: "UPSTREAM_QUEUE_LIMIT" } });
+      caller.abort(reason);
+      await rejection;
+      expect(pool.stats().queued).toBe(1);
+      expect(visits).toEqual([]);
+    } finally { release(); }
+    expect(await (await next).text()).toBe("/next");
+    expect(visits).toEqual(["/next"]);
+    expect(pool.stats()).toMatchObject({ closed: 1, livePools: 1, readyPools: 1, queued: 0, active: 0 });
+  });
+
+  it("fails a waiting origin promptly if its predecessor cannot be disposed", async () => {
+    const first = await serve();
+    const visits = [];
+    const second = await serve((req, res) => { visits.push(req.url); res.end(); });
+    const pool = manager({ maxLivePools: 1 });
+    await (await request(pool, first.url)).text();
+    vi.spyOn(Agent.prototype, "close").mockRejectedValueOnce(new Error("close failed"));
+    vi.spyOn(Agent.prototype, "destroy").mockRejectedValueOnce(new Error("destroy failed"));
+    await expect(request(pool, second.url)).rejects.toMatchObject({ cause: { code: "UPSTREAM_POOL_LIMIT" } });
+    expect(pool.stats()).toMatchObject({ livePools: 1, active: 0, queued: 0, disposalErrors: 2 });
+    expect(visits).toEqual([]);
+  });
+
+  it("expires a reserved slot at the caller's header deadline and cancels its replacement on shutdown", async () => {
+    const first = await serve();
+    const visits = [];
+    const second = await serve((req, res) => { visits.push(req.url); res.end(); });
+    const pool = manager({ maxLivePools: 1, maxOriginsPerRoute: 1, maxQueuedTotal: 1 });
+    await (await request(pool, first.url)).text();
+    const originalClose = Agent.prototype.close;
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    vi.spyOn(Agent.prototype, "close").mockImplementationOnce(async function () {
+      await gate;
+      return originalClose.call(this);
+    });
+    let closing;
+    try {
+      await expect(request(pool, `${second.url}/expired`, {}, { headersTimeoutMs: 50 }))
+        .rejects.toMatchObject({ cause: { code: "UND_ERR_HEADERS_TIMEOUT" } });
+      expect(pool.stats().queued).toBe(0);
+      const next = request(pool, `${second.url}/shutdown`);
+      const rejection = expect(next).rejects.toMatchObject({ cause: { code: "UPSTREAM_POOL_CLOSED" } });
+      await until(() => pool.stats().queued === 1);
+      closing = pool.close();
+      await rejection;
+    } finally { release(); }
+    expect(await closing).toMatchObject({ timedOut: false, livePools: 0, queued: 0 });
+    expect(visits).toEqual([]);
   });
 
   it("expires idle pools and applies a runtime reuse-cap change only to new pools", async () => {

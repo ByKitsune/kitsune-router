@@ -106,6 +106,43 @@ for (const [kind, provider, path] of [
   });
 }
 
+test("Gemini video explicitly submits typed options once and keeps inline bytes out of the UI and copied receipt", async ({ page, context }) => {
+  const { calls, egress, errors } = await setup(page, context);
+  const fixture = Buffer.from("synthetic MP4 response bytes for the downloader only");
+  const url = "data:video/mp4;base64," + fixture.toString("base64");
+  const model = "gemini/gemini-omni-1.2-flash";
+  await page.route("**/api/v1/videos/generations", async route => {
+    const request = route.request();
+    calls.push({ auth: request.headers().authorization, data: request.postDataJSON() });
+    await route.fulfill({ json: { model, status: "completed", store: false, data: [{ url }] } });
+  });
+  await page.goto("/dashboard/media-providers/video/gemini");
+  const card = page.locator("#provider-reference").getByRole("heading", { name: "Example", exact: true }).locator("..");
+  await card.getByRole("combobox", { name: "Duration (seconds)" }).selectOption("4");
+  await card.getByRole("combobox", { name: "Resolution" }).selectOption("720p");
+  await card.getByRole("combobox", { name: "Aspect ratio" }).selectOption("9:16");
+  await expect(card).toContainText("one paid generation");
+  await expectPrivate(card);
+  expect(calls).toEqual([]);
+  await card.getByRole("button", { name: "Run", exact: true }).click();
+  const save = card.getByRole("button", { name: "Download MP4" });
+  await expect(save).toBeVisible();
+  expect(calls).toEqual([{ auth: `Bearer ${active}`, data: { model, prompt: "A serene lake at sunset", duration: 4, resolution: "720p", aspect_ratio: "9:16" } }]);
+  await expect(card).not.toContainText(fixture.toString("base64"));
+  await card.getByRole("button", { name: "Copy", exact: true }).last().click();
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toContain("<inline MP4>");
+  const waiting = page.waitForEvent("download");
+  await save.click();
+  const download = await waiting;
+  expect(download.suggestedFilename()).toBe("video.mp4");
+  const parts = [];
+  for await (const part of await download.createReadStream()) parts.push(part);
+  expect(Buffer.concat(parts)).toEqual(fixture);
+  await expectPrivate(card);
+  expect(egress).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
 test("media combo never prints the key and still authorizes the explicit test", async ({ page, context }) => {
   const { calls, egress, errors } = await setup(page, context);
   await page.goto("/dashboard/media-providers/combo/media-privacy");

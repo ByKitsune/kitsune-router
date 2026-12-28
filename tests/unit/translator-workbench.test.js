@@ -3,9 +3,11 @@ import { POST } from "@/app/api/translator/translate/route.js";
 
 const store = vi.hoisted(() => ({
   getProviderConnections: vi.fn(), getProviderNodes: vi.fn(), getModelAliases: vi.fn(), getComboByName: vi.fn(),
+  getDeclaredModelCaps: vi.fn(),
 }));
 vi.mock("@/lib/localDb.js", () => store);
 vi.mock("@/lib/db/index.js", () => store);
+vi.mock("open-sse/providers/declaredCaps.js", () => store);
 
 const post = (step, body) => POST(new Request("http://localhost/api/translator/translate", {
   method: "POST", body: JSON.stringify({ step, body }),
@@ -60,6 +62,18 @@ describe("credential-independent translator request previews", () => {
     expect(target).toEqual({ provider: "openai", model: "gpt-4o", headers: { "Content-Type": "application/json", Accept: "application/json" },
       url: "https://api.openai.com", body: intermediate.body });
     expect(JSON.stringify(target)).not.toMatch(/private-|Bearer/);
+  });
+
+  it("previews an opted-in Responses model with the original client format through the Chat pivot", async () => {
+    const provider = "openai-compatible-chat-unit";
+    store.getProviderNodes.mockResolvedValue([{ id: provider, type: "openai-compatible", prefix: "local-test", apiType: "chat" }]);
+    store.getDeclaredModelCaps.mockResolvedValue({ upstreamApi: "match" });
+    const meta = await preview(1, { model: "local-test/native", input: "ping" });
+    expect(meta).toMatchObject({ sourceFormat: "openai-responses", targetFormat: "openai-responses" });
+    const target = await preview(3, { ...meta, body: { messages, stream: false } });
+    expect(target.body.input).toContainEqual(expect.objectContaining({ role: "user" }));
+    expect(target.body).not.toHaveProperty("messages");
+    expect((await preview(1, { model: "local-test/native", messages })).targetFormat).toBe("openai");
   });
 
   it("uses only a compatible node's current API type, never the stored URL, custom headers or authentication", async () => {
@@ -165,6 +179,19 @@ describe("offline response previews", () => {
     expect(body.usage).toMatchObject({ prompt_tokens: 3, completion_tokens: 2 });
     const result = await preview(6, { format: "claude", text: JSON.stringify(body) });
     expect(result.body).toMatchObject({ type: "message", content: message.content, usage: message.usage, stop_reason: "tool_use" });
+  });
+
+  it("turns a captured Cline reply into plain Chat for the next step without unwrapping arbitrary tool fields", async () => {
+    const wrap = value => ({ success: true, data: value, private: "not a completion" });
+    const ordinary = await preview(5, { format: "openai", text: JSON.stringify(wrap(completion)) });
+    expect(ordinary.body).toEqual(completion);
+    const wire = data(wrap(delta("text"))) + data(delta("!", "stop")) + data(wrap({ choices: [], usage: { total_tokens: 8 } })) + done;
+    const chat = await preview(5, { format: "openai", text: wire });
+    expect(chat.text).not.toMatch(/not a completion|success/);
+    const client = await preview(6, { format: "claude", text: chat.text });
+    expect(client.text).toContain("message_stop");
+    expect(client.text).toContain('"text":"text"');
+    expect((await post(5, { format: "openai", text: JSON.stringify({ success: false, data: completion }) })).status).toBe(422);
   });
 
   it("preserves interleaved multi-choice Chat SSE and refuses to conflate choices in single-answer formats", async () => {

@@ -91,7 +91,7 @@ describe("native counters survive format and JSON boundaries", () => {
       reasoning_tokens: 7, input_tokens_details: { cached_tokens: 9 }, output_tokens_details: { reasoning_tokens: 6 } };
     expect(toGeminiUsage(report)).toEqual({ promptTokenCount: 14, candidatesTokenCount: 8, totalTokenCount: 22,
       cachedContentTokenCount: 0, thoughtsTokenCount: 0 });
-    expect(toClaudeUsage(report, "openai")).toEqual({ input_tokens: 14, output_tokens: 8 });
+    expect(toClaudeUsage(report, "openai")).toEqual({ input_tokens: 14, output_tokens: 8, reasoning_tokens: 0 });
     expect(toOpenAIUsage(report, "responses")).toMatchObject({ prompt_tokens_details: { cached_tokens: 9 },
       completion_tokens_details: { reasoning_tokens: 6 } });
   });
@@ -188,7 +188,7 @@ describe("streaming usage watermarks", () => {
       delta({ input_tokens: 0, cache_read_input_tokens: "100", cache_creation_input_tokens: 0,
         output_tokens: 12, output_tokens_details: { thinking_tokens: 0 } }, true), stop]);
     expect(events.at(-1).usage).toEqual({ prompt_tokens: 100, completion_tokens: 12, total_tokens: 112,
-      prompt_tokens_details: { cached_tokens: 100 }, completion_tokens_details: { reasoning_tokens: 0 } });
+      prompt_tokens_details: { cached_tokens: 100, cache_creation_tokens: 0 }, completion_tokens_details: { reasoning_tokens: 0 } });
     expect(tokens).toMatchObject({ prompt_tokens: 100, completion_tokens: 12, cached_tokens: 100, cache_creation_input_tokens: 0 });
     expect(tokens).not.toHaveProperty("cache_creation_1h_tokens");
     expect(tokens).not.toHaveProperty("usage_invalid");

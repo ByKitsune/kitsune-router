@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
@@ -12,6 +12,27 @@ beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), "kitsunerouter-cl
 afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
 
 describe("CLI configuration read/modify/write boundary", () => {
+  it("rolls back every unaffected file and reports partial rollback when another editor replaced a published sibling", async () => {
+    const names = ["key", "agent", "settings"].map(name => path.join(dir, name));
+    for (const name of names) await fsp.writeFile(name, "original");
+    const entries = await Promise.all(names.map(async name => [await readConfigFile(name), "new value"]));
+    const rename = fsp.rename;
+    const spy = vi.spyOn(fsp, "rename").mockImplementation(async (from, to) => {
+      if (to === names[2]) {
+        await fsp.writeFile(names[1], "external profile change");
+        throw new Error("private command failed");
+      }
+      return rename(from, to);
+    });
+    try {
+      await expect(writeConfigFiles(entries)).rejects.toMatchObject({ status: 409, message: expect.stringContaining("rolled back") });
+      expect(await Promise.all(names.map(name => fsp.readFile(name, "utf8")))).toEqual(["original", "external profile change", "original"]);
+      expect((await fsp.readdir(dir)).sort()).toEqual(["agent", "key", "settings"]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("distinguishes an absent config from one created during client selection", async () => {
     const file = path.join(dir, "auth.json");
     const initial = await readConfigFile(file);

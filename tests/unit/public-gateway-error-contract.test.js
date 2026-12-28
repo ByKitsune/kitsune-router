@@ -42,6 +42,17 @@ describe("uniform public inference error bodies", () => {
     }
   });
 
+  it.each(["", " , ", "X-Transient, x-another"])("filters a blank or named Connection list on a rewritten error: %j", async connection => {
+    const result = await sanitizeErrorResponse(Response.json({ error: { message: "Rate limited" } }, {
+      status: 429, headers: { connection, "set-cookie": "private", "x-transient": "one", "retry-after": "4" },
+    }), "req_upstream");
+    expect(result.headers.get("connection")).toBeNull();
+    expect(result.headers.get("set-cookie")).toBeNull();
+    expect(result.headers.get("x-transient")).toBe(connection.startsWith("X-") ? null : "one");
+    expect(result.headers.get("retry-after")).toBe("4");
+    expect((await result.json()).error.request_id).toBe("req_upstream");
+  });
+
   it("does not trust malformed correlation IDs or diagnostic objects", async () => {
     const response = await sanitizeErrorResponse(Response.json({ error: { message: "Bad request", type: { debug: "private" }, code: {}, request_id: "Bearer private-token", param: "/root/private/settings.json" } }, { status: 400 }), "req_bad\r\nX-Private: injected");
     const { error } = await response.json();

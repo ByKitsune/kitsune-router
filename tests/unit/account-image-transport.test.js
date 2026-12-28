@@ -14,7 +14,7 @@ vi.mock("@/sse/services/auth.js", () => ({
   clearAccountError: state.clearAccountError,
 }));
 vi.mock("@/sse/services/tokenRefresh.js", () => ({ checkAndRefreshToken: state.checkAndRefreshToken, updateProviderCredentials: state.updateProviderCredentials }));
-vi.mock("@/sse/services/model.js", () => ({ getModelInfo: async () => ({ provider: state.provider, model: "synthetic-image" }), getComboModels: async () => state.comboModels }));
+vi.mock("@/sse/services/model.js", () => ({ getModelInfo: async () => ({ provider: state.provider, model: fixtureModel(state.provider) }), getComboModels: async () => state.comboModels }));
 vi.mock("@/lib/localDb", () => ({ getSettings: async () => ({ providerStrategies: { antigravity: state.policy } }), isApiKeyRequired: () => false }));
 vi.mock("@/lib/usageDb.js", () => ({ enqueueRequestUsage: async () => ({ accepted: true }) }));
 vi.mock("@/sse/utils/logger.js", () => ({ request() {}, debug() {}, info() {}, warn() {}, error() {} }));
@@ -36,9 +36,14 @@ const servers = [];
 let direct;
 const log = { debug() {}, info() {}, warn() {}, error() {} };
 const tokens = { input_tokens: 3, output_tokens: 5, total_tokens: 8 };
-const inline = { created: 1, data: [{ b64_json: "iVBORw0KGgo=" }] };
+const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQWQAAAAASUVORK5CYII=";
+const inline = { created: 1, data: [{ b64_json: png }] };
+const fixtureModel = provider => ({
+  antigravity: "gemini-3.1-flash-image", "cloudflare-ai": "@cf/runwayml/stable-diffusion-v1-5-img2img",
+  nanobanana: "nanobanana-flash", runwayml: "gen4_image",
+})[provider] ?? "synthetic-image";
 const invoke = (provider = "openai", extra = {}) => handleImageGenerationCore({
-  body: { prompt: "synthetic prompt" }, modelInfo: { provider, model: "synthetic-image" },
+  body: { prompt: "synthetic prompt" }, modelInfo: { provider, model: fixtureModel(provider) },
   credentials: provider === "antigravity" ? { accessToken: "synthetic-token", ...state.credentials } : state.credentials, log, ...extra,
 });
 
@@ -49,7 +54,7 @@ beforeEach(() => {
   state.provider = "openai";
   state.comboModels = null;
   state.policy = {};
-  state.models = { "synthetic-image": {}, "gemini-3.1-flash-image": {} };
+  state.models = { "gemini-3.1-flash-image": {} };
   state.subscription = { cloudaicompanionProject: "synthetic-image-project", currentTier: { id: "basic" } };
   state.credentials = { connectionId: "synthetic-image-account", apiKey: "synthetic-image-key", providerSpecificData: {} };
   state.getProviderCredentials.mockImplementation(async () => state.credentials);
@@ -192,7 +197,7 @@ describe("image account route", () => {
 
   it("forwards policy and caller signal through the Antigravity executor boundary", async () => {
     const route = await relay((_entry, response) => response.end(JSON.stringify({
-      candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=" } }] } }],
+      candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: png } }] } }],
     })));
     const caller = new AbortController();
     state.executor = { execute: vi.fn(async ({ proxyOptions, signal, transport }) => {
@@ -209,7 +214,7 @@ describe("image account route", () => {
 
   it("uses the real Antigravity executor through a strict relay with its native envelope", async () => {
     const route = await relay((_entry, response) => response.end(JSON.stringify({
-      candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=" } }] } }],
+      candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: png } }] } }],
     })));
     state.executor = new AntigravityExecutor();
     state.credentials.projectId = "synthetic-image-project";
@@ -381,7 +386,7 @@ describe("image submissions are not replayed after uncertain or accepted work", 
   it.each([
     ["missing entitlement", {}, {}, 503],
     ["mismatched project", { cloudaicompanionProject: "different", currentTier: { id: "basic" } }, {}, 503],
-    ["tier policy", null, { tierRequirements: { "synthetic-image": ["premium"] } }, 403],
+    ["tier policy", null, { tierRequirements: { "gemini-3.1-flash-image": ["premium"] } }, 403],
     ["unaccepted terms", { hasAcceptedTos: false, currentTier: { id: "basic" } }, {}, 403],
   ])("blocks Antigravity %s before image work or combo/account fallback", async (_reason, subscription, policy, status) => {
     state.provider = "antigravity";
@@ -427,7 +432,7 @@ describe("image submissions are not replayed after uncertain or accepted work", 
 
   it("uses a verified project for an unbound image account, without mutating credentials", async () => {
     const route = await relay((_entry, response) => response.end(JSON.stringify({
-      candidates: [{ content: { parts: [{ inlineData: { data: "iVBORw0KGgo=" } }] } }],
+      candidates: [{ content: { parts: [{ inlineData: { data: png } }] } }],
     })));
     state.executor = new AntigravityExecutor();
     state.credentials.accessToken = "synthetic-executor-token";
@@ -600,7 +605,7 @@ describe("image async polling routes", () => {
 
 describe("remote image assets retain the guarded download boundary", () => {
   it("allows inline Cloudflare references through the strict account relay", async () => {
-    const route = await relay((_entry, response) => response.end(JSON.stringify({ result: { image: "iVBORw0KGgo=" } })));
+    const route = await relay((_entry, response) => response.end(JSON.stringify({ result: { image: png } })));
     state.credentials.providerSpecificData.accountId = "synthetic-cloudflare-account";
     const result = await invoke("cloudflare-ai", { body: { prompt: "synthetic", image: "data:image/png;base64,iVBORw0KGgo=" } });
     expect(result.success).toBe(true);

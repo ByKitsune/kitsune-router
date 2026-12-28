@@ -3,12 +3,15 @@ import { getDisabledModels } from "@/lib/disabledModelsDb";
 import { getCurrentModelsResponse } from "@/lib/modelsResponseCache.js";
 import { getModelKind, getModelsByProviderId, isAdvertisedModel, PROVIDER_ID_TO_ALIAS } from "@/shared/constants/models";
 import { getProviderAlias } from "@/shared/constants/providers";
+import { API_CORS_HEADERS } from "@/shared/utils/cors.js";
 import { createDisabledModelMatcher, disabledModelIdsByProvider } from "@/shared/utils/disabledModels.js";
 import { canonicalizeProviderId } from "open-sse/providers/identity.js";
 import { getReviewedModelMetadata } from "open-sse/providers/metadata/reviewed.js";
 import { withDeclaredCapabilities } from "open-sse/providers/capabilities.js";
 import { activeProviderConnections, addEnabledModels } from "../../v1/models/providerScope.js";
-import { admitsNativeAction, COUNT_TOKENS, GEMINI_JSON_METHODS } from "./nativeActions.js";
+import { admitsGeminiRoute, admitsNativeAction, COUNT_TOKENS, GEMINI_JSON_METHODS } from "./nativeActions.js";
+
+export const GEMINI_ALLOWED_HEADERS = `${API_CORS_HEADERS["Access-Control-Allow-Headers"]}, X-Goog-Api-Key, X-Goog-Api-Client`;
 
 const GENERATION_METHODS = Object.freeze(["generateContent", "streamGenerateContent"]);
 const NATIVE_GENERATION_METHODS = Object.freeze([...GENERATION_METHODS, COUNT_TOKENS]);
@@ -55,7 +58,10 @@ async function loadCatalog(now) {
     if (!models.length) continue;
     const provider = PROVIDER_ID_TO_ALIAS[providerId] || providerId;
     const outputAlias = group?.primary.providerSpecificData?.prefix || getProviderAlias(providerId);
-    const isDisabled = createDisabledModelMatcher(providerId, disabledModelIdsByProvider(disabled, providerId, provider, outputAlias));
+    // A primary account's private prefix cannot veto a sibling's native
+    // methods. The exact account checks its own prefix below.
+    const isDisabled = createDisabledModelMatcher(providerId, disabledModelIdsByProvider(disabled, providerId, provider,
+      provider === "gemini" ? null : outputAlias));
     if (isDisabled("*")) continue;
     let allowed;
     if (group && !group.unrestricted) {
@@ -73,10 +79,12 @@ async function loadCatalog(now) {
       if (hidden(custom) || hidden(labeled)) continue;
       let methods = GENERATION_METHODS;
       if (provider === "gemini") {
-        const admits = account => admitsNativeAction(account, row.id, kind, disabled);
-        const native = group?.unrestricted?.some(admits) || group?.selections?.some(admits);
-        if (kind === "embedding" && !native) continue;
-        if (native) methods = kind === "embedding" ? GEMINI_JSON_METHODS : NATIVE_GENERATION_METHODS;
+        const supported = check => {
+          const admits = account => check(account, row.id, kind, disabled);
+          return group?.unrestricted?.some(admits) || group?.selections?.some(admits);
+        };
+        if (supported(admitsNativeAction)) methods = kind === "embedding" ? GEMINI_JSON_METHODS : NATIVE_GENERATION_METHODS;
+        else if (kind === "embedding" || kind === "tts" || !supported(admitsGeminiRoute)) continue;
       }
       addModel(catalog, provider, row, custom || labeled, methods);
     }
@@ -89,7 +97,9 @@ export async function geminiModelsResponse(id = null) {
   try {
     const catalog = await getCurrentModelsResponse("v1beta-models", loadCatalog);
     if (id === null) return Response.json({ models: Object.values(catalog) }, { headers });
-    const model = catalog[`models/${id}`];
+    // SDK callers can supply the full resource name returned by models.list.
+    // Strip it once, retaining the exact advertised owner and model ID.
+    const model = catalog[`models/${id.replace(/^models\//i, "")}`];
     if (model) return Response.json(model, { headers });
     return Response.json({ error: { code: 404, message: "Model not found", status: "NOT_FOUND" } }, { status: 404, headers });
   } catch {

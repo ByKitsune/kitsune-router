@@ -211,6 +211,29 @@ describe("official Anthropic API-key rate-limit headers on Messages", () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it.each([false, true])("keeps public Messages rate counters after a successful native request (stream=%s)", async stream => {
+    io.connections = [connection("account-a", "anthropic")];
+    const executor = new DefaultExecutor("anthropic");
+    io.execute.mockImplementation(options => executor.execute(options));
+    const headers = { "anthropic-ratelimit-requests-limit": "300", "anthropic-ratelimit-input-tokens-remaining": "21",
+      "anthropic-ratelimit-output-tokens-limit": "9999", connection: "Anthropic-Ratelimit-Output-Tokens-Limit",
+      "anthropic-ratelimit-tokens-reset": "2026-02-30T10:00:00Z", "anthropic-ratelimit-unified-5h-reset": "123",
+      "anthropic-organization-id": "private-id", "x-should-retry": "false", "set-cookie": "private" };
+    const message = { id: "msg_scope", type: "message", role: "assistant", model, content: [] };
+    io.nativeFetch.mockResolvedValueOnce(stream ? new Response([
+      { type: "message_start", message }, { type: "message_delta", delta: { stop_reason: "end_turn" } }, { type: "message_stop" },
+    ].map(event => frame(event)).join(""), { headers: { ...headers, "content-type": "text/event-stream" } })
+      : Response.json({ ...message, stop_reason: "end_turn" }, { headers }));
+    const result = await messagesPost(request(`anthropic/${model}`, "/v1/messages", { stream }));
+    expect(result.status).toBe(200);
+    expect(result.headers.get("anthropic-ratelimit-requests-limit")).toBe("300");
+    expect(result.headers.get("anthropic-ratelimit-input-tokens-remaining")).toBe("21");
+    expect(result.headers.get("x-should-retry")).toBe("false");
+    for (const key of ["anthropic-ratelimit-output-tokens-limit", "anthropic-ratelimit-tokens-reset", "anthropic-ratelimit-unified-5h-reset",
+      "anthropic-organization-id", "set-cookie"]) expect(result.headers.has(key)).toBe(false);
+    expect(await result.text()).toContain(stream ? "message_stop" : "end_turn");
+  });
+
   it("exposes only valid headers from the final real Anthropic executor attempt and leaves aggregate cooldown unchanged", async () => {
     diagnostics.expectError("❌ anthropic [429]: [429]: Rate limit reached");
     diagnostics.expectError("❌ anthropic [429]: [429]: Rate limit reached");

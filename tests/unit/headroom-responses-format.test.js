@@ -55,7 +55,7 @@ describe("compressWithHeadroom openai-responses format (#1998)", () => {
     proxy.mockResolvedValue(Response.json({
         messages: [
           { role: "user", content: "investigate bug (compressed)" },
-          { role: "tool", content: "ok (compressed)", tool_call_id: "call_apply_patch_123" },
+          { role: "tool", content: "ok (compressed)", tool_call_id: "call_apply_patch_123", name: "apply_patch" },
         ],
         tokens_saved: 20,
     }));

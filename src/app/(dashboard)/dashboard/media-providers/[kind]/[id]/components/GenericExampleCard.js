@@ -12,6 +12,24 @@ import { jsonExampleCurl, useExampleRequest } from "../../../exampleRequest";
 const CLOUDFLARE_TEST_IMAGE_URL = "https://pub-1fb693cb11cc46b2b2f656f51e015a2c.r2.dev/dog.png";
 const CLOUDFLARE_TEST_MASK_URL = "https://pub-1fb693cb11cc46b2b2f656f51e015a2c.r2.dev/dog-mask.png";
 
+const KIND_NEEDS_MODEL = new Set(["image", "video", "music", "imageToText"]);
+const VIDEO_LABELS = { duration: "Duration (seconds)", resolution: "Resolution", aspect_ratio: "Aspect ratio" };
+const MP4_PREFIX = "data:video/mp4;base64,";
+
+function compactMedia(key, value) {
+  if (typeof value !== "string") return value;
+  if (key === "url" && value.startsWith(MP4_PREFIX)) return "<inline MP4>";
+  if (key === "b64_json" && value.length > 100) return "<" + value.length + " chars base64>";
+  return value;
+}
+
+function downloadClip(url) {
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "video.mp4";
+  link.click();
+}
+
 function getImageEditDefaults(providerId, modelId) {
   if (providerId !== "cloudflare-ai") return {};
   if (modelId === "@cf/runwayml/stable-diffusion-v1-5-img2img") {
@@ -53,11 +71,11 @@ export function GenericExampleCard({ providerId, kind, catalog }) {
 
   const kindModels = catalog?.rows || [];
   // Kinds that need a model identifier in the request (image/video/music)
-  const KIND_NEEDS_MODEL = new Set(["image", "video", "music", "imageToText"]);
   const needsModel = KIND_NEEDS_MODEL.has(kind);
   const allowManualModel = needsModel && kind !== "imageToText" && kindModels.length === 0;
   const { selectedModel, setSelectedModel, modelFull: modelRoute } = useExampleModel(catalog, allowManualModel);
   const selectedModelObj = kindModels.find((m) => m.id === selectedModel);
+  const inlineVideo = kind === "video" && selectedModelObj?.id && selectedModelObj.id === AI_PROVIDERS[providerId]?.videoConfig?.model;
   const supportsEdit = Array.isArray(selectedModelObj?.capabilities) && selectedModelObj.capabilities.includes("edit");
   const supportsMask = Array.isArray(selectedModelObj?.capabilities) && selectedModelObj.capabilities.includes("mask");
 
@@ -82,6 +100,8 @@ export function GenericExampleCard({ providerId, kind, catalog }) {
   const [pinnedConnectionId, setPinnedConnectionId] = useState("");
   const { copied: copiedCurl, copy: copyCurl } = useCopyToClipboard();
   const { copied: copiedRes, copy: copyRes } = useCopyToClipboard();
+  const resultJson = useMemo(() => result ? JSON.stringify(result.data, compactMedia, 2) : "", [result]);
+  useEffect(() => () => { if (binaryImageUrl) URL.revokeObjectURL(binaryImageUrl); }, [binaryImageUrl]);
 
   useEffect(() => {
     let cancelled = false;
@@ -159,13 +179,13 @@ export function GenericExampleCard({ providerId, kind, catalog }) {
   });
 
   const handleRun = async () => {
-    if (!input.trim() || !modelFull) return;
+    if (running || !input.trim() || !modelFull) return;
     setRunning(true);
     setError("");
     setResult(null);
     setProgress(null);
     setPartialImage(null);
-    if (binaryImageUrl) { try { URL.revokeObjectURL(binaryImageUrl); } catch {} setBinaryImageUrl(""); }
+    setBinaryImageUrl("");
     const start = Date.now();
     try {
       const headers = { "Content-Type": "application/json" };
@@ -223,7 +243,18 @@ export function GenericExampleCard({ providerId, kind, catalog }) {
       } else {
         const data = await res.json();
         const latencyMs = Date.now() - start;
-        setResult({ data, latencyMs });
+        if (kind === "video" && data?.error) {
+          setError("Video generation failed. Check the request before trying again.");
+          return;
+        }
+        if (inlineVideo) {
+          const url = data?.data?.[0]?.url;
+          if (data?.status !== "completed" || typeof url !== "string" || !url.startsWith(MP4_PREFIX) || url.length === MP4_PREFIX.length) {
+            setError("No completed inline clip was returned. Check usage before trying again.");
+            return;
+          }
+          setResult({ data, videoUrl: url, latencyMs });
+        } else setResult({ data, latencyMs });
       }
     } catch (e) {
       setError(e.message || "Network error");
@@ -231,20 +262,6 @@ export function GenericExampleCard({ providerId, kind, catalog }) {
       setRunning(false);
     }
   };
-
-  // Mask large b64_json strings in JSON view to keep it readable
-  const maskB64 = (obj) => {
-    if (!obj || typeof obj !== "object") return obj;
-    if (Array.isArray(obj)) return obj.map(maskB64);
-    const out = {};
-    for (const [k, v] of Object.entries(obj)) {
-      out[k] = (k === "b64_json" && typeof v === "string" && v.length > 100)
-        ? `<${v.length} chars base64>`
-        : maskB64(v);
-    }
-    return out;
-  };
-  const resultJson = result ? JSON.stringify(maskB64(result.data), null, 2) : "";
 
   return (
     <Card>
@@ -450,6 +467,24 @@ export function GenericExampleCard({ providerId, kind, catalog }) {
           </Row>
         ))}
 
+        {inlineVideo && Object.entries(VIDEO_LABELS).map(([key, label]) => {
+          const values = selectedModelObj.paramOptions?.[key];
+          if (!values?.length) return null;
+          return (
+            <Row key={key} label={label}>
+              <select aria-label={label} value={effectiveExtraValues[key]} disabled={running}
+                onChange={event => {
+                  const value = values[event.target.selectedIndex];
+                  setExtraValues(previous => ({ ...previous, [key]: value }));
+                }}
+                className="w-full rounded-lg border border-border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-primary">
+                {values.map(value => <option key={value} value={value}>{value}</option>)}
+              </select>
+            </Row>
+          );
+        })}
+        {inlineVideo && <p className="text-sm text-text-muted">Run submits one paid generation. Save the inline clip before leaving this page.</p>}
+
         {/* Output Format toggle (image only) — last */}
         {kind === "image" && (
           <Row label="Output Format">
@@ -541,6 +576,13 @@ export function GenericExampleCard({ providerId, kind, catalog }) {
           <pre className="bg-sidebar rounded-lg px-3 py-2.5 text-xs font-mono text-text-main overflow-x-auto whitespace-pre-wrap break-all opacity-70">
             {result ? resultJson : exConfig.defaultResponse}
           </pre>
+          {result?.videoUrl && (
+            <button type="button" onClick={() => downloadClip(result.videoUrl)}
+              className="mt-2 inline-flex min-h-10 items-center gap-1 text-sm font-medium text-primary hover:underline">
+              <span className="material-symbols-outlined text-[18px]" aria-hidden="true">download</span>
+              Download MP4
+            </button>
+          )}
           {kind === "image" && (binaryImageUrl || result?.data?.data?.[0]) && (
             <div className="mt-2">
               <div className="flex items-center justify-end mb-1.5">

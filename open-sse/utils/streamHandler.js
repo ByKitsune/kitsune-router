@@ -1,6 +1,7 @@
 import { STREAM_STALL_TIMEOUT_MS, STREAM_FIRST_CHUNK_TIMEOUT_MS, SSE_KEEPALIVE_MS } from "../config/runtimeConfig.js";
 import { FORMATS } from "../translator/formats.js";
 import { dbg } from "./debugLog.js";
+import { streamReadCause } from "./streamDiagnostics.js";
 
 // Shared text encoder for keepalive payloads
 const keepaliveEncoder = new TextEncoder();
@@ -63,7 +64,7 @@ export function createStreamController({ onDisconnect, onError, log, provider, m
 
       // Debug-only: Responses API has no [DONE] sentinel, so codex/droid close the
       // socket on every completed request. "📊 done" is the authoritative outcome line.
-      dbg("CTRL", `${provider}/${model} | disconnect=${reason} | dur=${Date.now() - startTime}ms`);
+      dbg("CTRL", `${provider}/${model} | disconnected | dur=${Date.now() - startTime}ms`);
 
       if (abortTimeout) {
         clearTimeout(abortTimeout);
@@ -105,7 +106,7 @@ export function createStreamController({ onDisconnect, onError, log, provider, m
         return;
       }
 
-      logStream("✗", `ERROR: ${error?.message || error}${error?.stack ? `\n    ${error.stack}` : ""}`, true);
+      logStream("✗", `ERROR: ${streamReadCause(error)}`, true);
       onError?.(error);
     },
 
@@ -134,6 +135,7 @@ export function createDisconnectAwareStream(
   const reader = transformStream.readable.getReader();
   const writer = transformStream.writable?.getWriter();
   const pingBytes = getKeepaliveBytes(sourceFormat);
+  const trace = lifecycle.diagnostics;
   let output;
   let ended = false;
   let reading = false;
@@ -180,7 +182,10 @@ export function createDisconnectAwareStream(
         if (outcome.failure) throw outcome.failure;
         const bytes = outcome.value[1];
         if (error?.code === "usage_acceptance_failed") { output.error(error); return; }
-        if (bytes) output.enqueue(bytes);
+        if (bytes) {
+          output.enqueue(bytes);
+          if (trace) trace.terminalSent = true;
+        }
         const message = error?.message || "";
         const networkClose = error?.name === "AbortError" || /aborted|socket hang up|ECONNRESET|ETIMEDOUT|EPIPE/.test(message) || error?.cause?.code === "UND_ERR_SOCKET";
         if (onAbortTerminal || !wasConnected || networkClose) output.close();
@@ -188,6 +193,8 @@ export function createDisconnectAwareStream(
       } catch (acceptanceError) {
         await cleanup(error);
         output.error(acceptanceError);
+      } finally {
+        trace?.finish(!serialize);
       }
     })();
     return terminationPromise;
@@ -226,7 +233,7 @@ export function createDisconnectAwareStream(
             ended = true; clearInterval(keepaliveTimer);
             streamController.signal?.removeEventListener("abort", onSignalAbort);
             streamController.handleComplete(); setDemand();
-            await cleanup(); controller.close(); return;
+            await cleanup(); trace?.finish(); controller.close(); return;
           }
           // SSE separators are ASCII bytes; decoding a complete image/tool
           // payload merely to inspect its trailing separator wastes a full
@@ -240,7 +247,10 @@ export function createDisconnectAwareStream(
           for (let index = Math.max(0, bytes.length - 4); index < bytes.length; index++) suffixBytes = (suffixBytes << 8) | bytes[index];
           const lastTwoBytes = suffixBytes & 0xffff;
           atEventBoundary = lastTwoBytes === 0x0a0a || lastTwoBytes === 0x0d0d || suffixBytes === 0x0d0a0d0a;
-          reading = false; controller.enqueue(value); setDemand();
+          reading = false;
+          controller.enqueue(value);
+          if (trace) trace.sent++;
+          setDemand();
         } catch (error) { reading = false; await closeOnError(error); }
       })();
     },
@@ -249,16 +259,21 @@ export function createDisconnectAwareStream(
       if (!ended) {
         ended = true; clearInterval(keepaliveTimer);
         streamController.signal?.removeEventListener("abort", onSignalAbort);
-        if (transformStream.isTerminal?.()) streamController.handleComplete();
-        accounting = streamController.settleAbort?.(reason || "cancelled");
-        streamController.handleDisconnect(reason || "cancelled");
+        // Native Responses clients can leave as soon as the terminal is
+        // enqueued, before the transform gets its next turn to close.
+        if (transformStream.isTerminal?.() || transformStream.hasClientTerminal?.()) streamController.handleComplete();
+        else {
+          accounting = streamController.settleAbort?.(reason || "cancelled");
+          streamController.handleDisconnect(reason || "cancelled");
+        }
       }
       setDemand();
       const accepted = Promise.resolve(accounting).then(() => null, error => error);
       await cleanup(reason);
       const failure = await accepted;
-      if (failure) throw failure;
       if (terminationPromise) await terminationPromise;
+      else trace?.finish(true);
+      if (failure) throw failure;
     },
   }, { highWaterMark: 1 });
 }
@@ -296,6 +311,7 @@ export function pipeWithDisconnect(
 ) {
   const upstream = providerResponse.body.getReader();
   const writer = transformStream.writable.getWriter();
+  const trace = transformStream.diagnostics;
   let stallTimer;
   let stallRemaining = 0;
   let stallArmedAt = 0;
@@ -329,7 +345,9 @@ export function pipeWithDisconnect(
   };
   const onSignalAbort = () => {
     const reason = streamController.signal.reason || new Error("aborted");
-    abortMessage = reason?.message || "upstream connection lost";
+    if (streamController.getError?.()) {
+      if (trace) trace.cause ||= streamReadCause(reason);
+    }
     stop(reason);
   };
   const armStall = () => {
@@ -340,7 +358,9 @@ export function pipeWithDisconnect(
     stallArmedAt = Date.now();
     stallTimer = setTimeout(() => {
       abortMessage = chunkCount === 0 ? `TTFT timeout (${firstChunkTimeoutMs}ms)` : `stream stall timeout (${stallTimeoutMs}ms)`;
-      const error = new Error(abortMessage);
+      const error = Object.assign(new Error(abortMessage), {
+        code: chunkCount === 0 ? "stream_first_byte_timeout" : "stream_stall_timeout",
+      });
       streamController.handleError(error); stop(error);
     }, stallRemaining);
   };
@@ -370,14 +390,23 @@ export function pipeWithDisconnect(
         }
         upstreamReading = false;
         clearStall();
-        if (result.done) { upstreamEOF = true; await writer.close(); break; }
+        if (result.done) {
+          upstreamEOF = true;
+          if (trace) trace.cause = "clean_eof";
+          await writer.close();
+          break;
+        }
         chunkCount++;
+        trace?.bytes(result.value.byteLength);
         streamController.onActivity?.();
         await writer.write(result.value);
       }
     } catch (error) {
       if (!stopped) {
-        abortMessage = error?.message || "upstream connection lost";
+        if (trace) {
+          trace.cause = streamReadCause(error);
+          trace.failed = true;
+        }
         stop(error);
       }
     } finally {
@@ -387,7 +416,9 @@ export function pipeWithDisconnect(
   void pump();
   return createDisconnectAwareStream({ readable: transformStream.readable,
     dispose: reason => transformStream.dispose?.(reason), isTerminal: () => transformStream.isTerminal?.(),
+    hasClientTerminal: () => transformStream.hasClientTerminal?.(),
   }, streamController, message => (transformStream.abortTerminalBytes || onAbortTerminal)?.(message || abortMessage), keepaliveMs, sourceFormat, {
+    diagnostics: trace,
     onDemand(value) { demand = value; if (value) wakeDemand(); armStall(); },
     cancel(reason) { stop(reason, transformStream.isTerminal?.()); },
     onCleanup() { clearStall(); },

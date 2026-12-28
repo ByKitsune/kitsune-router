@@ -14,7 +14,8 @@ function unsupportedToolAllowlist(message) {
 }
 
 function toolIdentity(tool, responses, nativeBuiltins) {
-  if (!tool || typeof tool !== "object" || Array.isArray(tool) || tool.namespace != null) return null;
+  if (!tool || typeof tool !== "object" || Array.isArray(tool) || tool.namespace != null ||
+      tool.function?.namespace != null || tool.custom != null) return null;
   const nestedName = tool.function?.name;
   if (tool.function != null && (typeof tool.function !== "object" || Array.isArray(tool.function) || typeof nestedName !== "string")) return null;
   const name = tool.name ?? nestedName;
@@ -33,8 +34,18 @@ export function narrowClaudeToolAllowlist(body, source, provider) {
   const group = nested === undefined ? choice : nested;
   const mode = group?.mode === undefined ? "auto" : group.mode;
   const expectedMode = CLAUDE_TOOL_MODES.get(mode);
-  if (!expectedMode || !Array.isArray(group?.tools) || (nested !== undefined && (choice.mode !== undefined || choice.tools !== undefined))) {
+  if (!expectedMode || !Array.isArray(group?.tools) || body.function_call != null ||
+      Object.keys(choice).some(key => key !== "type" && key !== "disable_parallel_tool_use" &&
+        (nested === undefined ? key !== "mode" && key !== "tools" : key !== "allowed_tools")) ||
+      (nested !== undefined && Object.keys(group).some(key => key !== "mode" && key !== "tools"))) {
     throw unsupportedToolAllowlist("This Claude route requires one allowed_tools list and a supported mode.");
+  }
+  const disable = choice.disable_parallel_tool_use;
+  if (disable != null) {
+    if (typeof disable !== "boolean" || (body.parallel_tool_calls != null && body.parallel_tool_calls !== !disable)) {
+      throw unsupportedToolAllowlist("Supply consistent boolean parallel-tool controls.");
+    }
+    body.parallel_tool_calls = !disable;
   }
   const responses = source === FORMATS.OPENAI_RESPONSES;
   // Other Claude-format providers already strip server-side tools. The exact

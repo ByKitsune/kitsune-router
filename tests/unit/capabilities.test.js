@@ -158,6 +158,51 @@ describe("getCapabilitiesForModel", () => {
     expect(flashCaps.reasoning).toBe(true);
   });
 
+  it("retains provider-only ceilings and exact efforts through client decorations", () => {
+    expect(getCapabilitiesForModel("ag", "claude-sonnet-4-6(high)[1m]")).toMatchObject({
+      contextWindow: 250000, maxOutput: 64000, pdf: false,
+    });
+    expect(getCapabilitiesForModel("groq", "openai/gpt-oss-120b(high)")).toMatchObject({
+      thinkingEfforts: ["low", "medium", "high"], thinkingOffEffort: "low", thinkingCanDisable: false,
+    });
+    expect(getCapabilitiesForModel("gemini", "gemini-2.5-pro(1024)")).toMatchObject({
+      thinkingRange: { min: 128, max: 32768 }, thinkingCanDisable: false,
+    });
+    expect(getCapabilitiesForModel("unverified", "opaque[1m]").contextWindow).toBeNull();
+    // The same ID is supported on the public API, not on the reviewed Codex
+    // account route. A client suffix cannot opt a rejected route back in.
+    expect(getCapabilitiesForModel("openai", "gpt-5.5(high)[1m]")).toMatchObject({
+      contextWindow: 1050000, maxInput: 922000, maxOutput: 128000,
+    });
+    expect(getCapabilitiesForModel("cx", "gpt-5.5(high)[1m]")).toMatchObject({
+      contextWindow: null, maxInput: null, maxOutput: null, pdf: false,
+    });
+  });
+
+  it("uses the hosted Kimi K3.1 schema, not the Kimi family output and media guesses", () => {
+    const id = "moonshotai/kimi-k3.1-pro";
+    expect(getCapabilitiesForModel("nvidia", `${id}(max)`)).toMatchObject({
+      contextWindow: 1048576, maxInput: null, maxOutput: 65536, vision: true, pdf: false,
+      videoInput: false, tools: true, thinkingFormat: "openai", thinkingEfforts: ["low", "high", "max"],
+    });
+    expect(getCapabilitiesForModel("kmc", "k3.1-pro")).toMatchObject({ contextWindow: null, maxOutput: null });
+    expect(getReviewedModelMetadata("kmc", "k3.1-pro").limits.contextWindowByPlan).toEqual({
+      plusOrModerato: 262144, proOrAllegrettoAndAbove: 1048576,
+    });
+    expect(getCapabilitiesForModel("nvidia", "stepfun-ai/step-5-preview").thinkingCanDisable).toBe(false);
+  });
+
+  it("keeps Alibaba subscription and Model Studio Qwen limits and inputs separate", () => {
+    const id = "qwen4-35b-a3b";
+    expect(getCapabilitiesForModel("alitp-intl", id)).toMatchObject({
+      contextWindow: 1000000, maxInput: 983616, maxOutput: 262144, vision: true, videoInput: false,
+    });
+    expect(getCapabilitiesForModel("alims-intl", id)).toMatchObject({
+      contextWindow: 1000000, maxInput: 991808, maxOutput: 262144, vision: true, videoInput: true,
+    });
+    expect(getReviewedModelMetadata("alicode-intl", id)).toBeNull();
+  });
+
   it("reports Command Code DeepSeek vision models as vision-capable (OmniRoute#22620)", () => {
     for (const model of [
       "deepseek/deepseek-v4-pro",
@@ -166,6 +211,16 @@ describe("getCapabilitiesForModel", () => {
     ]) {
       expect(getCapabilitiesForModel("commandcode", model).vision, model).toBe(true);
     }
+  });
+
+  it.each(["deepseek-v4-flash", "deepseek-v4-pro"])("does not confuse %s hosted, native and NIM windows", model => {
+    expect(getCapabilitiesForModel("deepseek", model)).toMatchObject({ contextWindow: 1000000, maxOutput: 393216 });
+    expect(getCapabilitiesForModel("nvidia", `deepseek-ai/${model}(high)`)).toMatchObject({
+      contextWindow: 1048576, maxOutput: 16384, thinkingFormat: "openai",
+    });
+    expect(getCapabilitiesForModel("openrouter", `deepseek/${model}`)).toMatchObject({
+      contextWindow: 1048576, maxOutput: 393216, vision: false,
+    });
   });
 
   it("reports DeepSeek V4.1 Flash with 1M context and vision", () => {

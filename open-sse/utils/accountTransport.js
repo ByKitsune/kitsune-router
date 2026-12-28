@@ -2,7 +2,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { proxyAwareFetch } from "./proxyFetch.js";
 import {
   ACCOUNT_REDIRECT_STATUSES, UPSTREAM_CAPACITY_ERRORS, UPSTREAM_DELIVERY_UNCONFIRMED,
-  UpstreamHeadersTimeout, unconfirmedDelivery,
+  UpstreamHeadersTimeout, isReadOnlyUpstreamMethod, unconfirmedDelivery,
 } from "../config/accountTransport.js";
 
 export function discardAccountResponse(response) {
@@ -18,9 +18,11 @@ export function fetchWithAccountPolicy(url, init = {}, policy = null) {
   return proxyAwareFetch(url, { ...init, redirect: "manual" }, policy).then(response => {
     if (signal?.aborted) {
       discardAccountResponse(response);
-      // Even a transport that ignores its signal cannot make an observed
-      // late POST response safe to repeat as a failed connection.
-      if (signal.reason instanceof UpstreamHeadersTimeout && init.method === "POST") throw unconfirmedDelivery();
+      // A late response proves a send even for a header-only mutation or
+      // a method inherited from a Request rather than an explicit init.
+      if (signal.reason instanceof UpstreamHeadersTimeout && !isReadOnlyUpstreamMethod(init.method ?? url?.method)) {
+        throw unconfirmedDelivery();
+      }
       signal.throwIfAborted();
     }
     if (ACCOUNT_REDIRECT_STATUSES.includes(response.status)) {

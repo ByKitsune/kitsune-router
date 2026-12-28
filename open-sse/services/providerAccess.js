@@ -58,6 +58,17 @@ export function classifyProviderAccess(provider, status, body) {
     return { ...requestRefusal(), status: 400, code: "missing_session_id",
       message: "The selected model requires a stable conversation session ID." };
   }
+  // This is a requirement of the request, not exhausted account quota.
+  // A shorter request on the same account can still be served. Never opt a
+  // caller into an extra-usage charge or replay it on another subscription.
+  if (provider === "claude" && (status === 429 || status === 200) && body?.type === "error" &&
+      body.error?.type === "rate_limit_error" && body.error.code == null && body.error.error_code == null &&
+      body.error.param == null && body.error.details == null && body.param == null &&
+      (body.error.status == null || Number(body.error.status) === 429) &&
+      typeof body.error.message === "string" && /^Extra usage is required for long context requests\.?$/i.test(body.error.message.trim())) {
+    return { status: 429, code: "extra_usage_required", requestScoped: true, noReplay: true,
+      message: "This context length requires extra usage. Shorten the request or review the account's usage credits." };
+  }
   if (status !== 200 && status !== 400 && status !== 401 && status !== 403) return null;
   const google = googleOAuthProfile(provider);
   if (google) {
@@ -67,6 +78,12 @@ export function classifyProviderAccess(provider, status, body) {
   if (!isRecord(body)) return null;
   const error = isRecord(body.error) ? body.error : isRecord(body.response?.error) ? body.response.error : body;
   if (status === 200 && error === body && body.type !== "error" && typeof body.error !== "string") return null;
+  // A partial choice, rejected parameter, assistant message or conflicting
+  // status is not authoritative evidence about an account registration.
+  if (body.role != null || body.messages != null || body.choices != null || body.param != null || error.param != null ||
+      body.type === "tool_result" || body.type === "content_block_delta" || body.response?.status === "completed") return null;
+  const reportedStatus = error.status ?? error.status_code ?? error.statusCode;
+  if (status !== 200 && reportedStatus != null && Number.isInteger(Number(reportedStatus)) && Number(reportedStatus) !== status) return null;
   // 11128 is a channel check, not evidence of bad credentials, a timed
   // quota or a ban. Never rotate identities to retry the refused request.
   if (isCodeBuddy(provider) && status !== 401 && isCodeBuddyChannelDenial(error.code)) {

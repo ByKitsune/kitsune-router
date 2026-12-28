@@ -30,6 +30,7 @@ export const CLAUDE_BLOCK = {
   TOOL_SEARCH_TOOL_RESULT: "tool_search_tool_result",
   TOOL_SEARCH_TOOL_SEARCH_RESULT: "tool_search_tool_search_result",
   TOOL_ADDITION: "tool_addition",
+  TOOL_REMOVAL: "tool_removal",
   THINKING: "thinking",
   REDACTED_THINKING: "redacted_thinking",
   SERVER_TOOL_USE: "server_tool_use",
@@ -47,12 +48,19 @@ export const TOOL_ERROR_PREFIX = "[tool_error] ";
 export const RESPONSES_ITEM = {
   MESSAGE: "message",
   AGENT_MESSAGE: "agent_message",
+  COMPACTION: "compaction",
+  COMPACTION_TRIGGER: "compaction_trigger",
+  COMPACTION_SUMMARY: "compaction_summary",
+  CONTEXT_COMPACTION: "context_compaction",
+  ITEM_REFERENCE: "item_reference",
+  WEB_SEARCH_CALL: "web_search_call",
   ENCRYPTED_CONTENT: "encrypted_content",
   FUNCTION_CALL: "function_call",
   FUNCTION_CALL_OUTPUT: "function_call_output",
   CUSTOM_TOOL_CALL: "custom_tool_call",
   CUSTOM_TOOL_CALL_OUTPUT: "custom_tool_call_output",
   ADDITIONAL_TOOLS: "additional_tools",
+  CONFIGURATION_UPDATE: "configuration_update",
   TOOL_SEARCH_OUTPUT: "tool_search_output",
   REASONING: "reasoning",
   OUTPUT_TEXT: "output_text",
@@ -69,6 +77,8 @@ export const RESPONSES_TOOL = {
   CUSTOM: "custom",
   NAMESPACE: "namespace",
   ALLOWED_TOOLS: "allowed_tools",
+  TOOL_SEARCH: "tool_search",
+  WEB_SEARCH: "web_search",
 };
 
 // Valid OpenAI block types (used by filterToOpenAIFormat).

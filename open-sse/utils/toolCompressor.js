@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { FORMATS } from "../translator/formats.js";
-import { CLAUDE_BLOCK, OPENAI_BLOCK, RESPONSES_ITEM, RESPONSES_TOOL } from "../translator/schema/index.js";
+import { CLAUDE_BLOCK, CLAUDE_TOOL_DEFINITION, OPENAI_BLOCK, RESPONSES_ITEM, RESPONSES_TOOL, ROLE } from "../translator/schema/index.js";
 import { getClaudeToolReferenceNames, renameClaudeToolReferences } from "./claudeToolReferences.js";
 import { SSE_LIMITS } from "./sse.js";
 
@@ -43,175 +43,213 @@ export function compressSingleToolName(name) {
   return `${name.slice(0, 55).replace(/[^A-Za-z0-9_-]/g, "_")}_${hash}`;
 }
 
-/**
- * Compress tool names > 64 characters across tools, message history, and tool_choice.
- * Returns { body, toolNameMap } where toolNameMap maps shortName -> originalName.
- */
-export function compressToolNames(sourceFormat, body) {
-  if (!body || typeof body !== "object") return { body, toolNameMap: null };
+function mapChanged(items, rename) {
+  let copy;
+  for (let i = 0; i < items.length; i++) {
+    const next = rename(items[i]);
+    if (next === items[i]) continue;
+    copy ??= items.slice();
+    copy[i] = next;
+  }
+  return copy ?? items;
+}
 
+function toolChange(block) {
+  return block?.type === CLAUDE_BLOCK.TOOL_ADDITION || block?.type === CLAUDE_BLOCK.TOOL_REMOVAL;
+}
+
+// Only a declaration can introduce an alias. Reserve historical spellings and
+// selectors first, including those not present in the current declaration set.
+export function compressToolNames(sourceFormat, body, targetFormat = sourceFormat) {
+  if (!body || typeof body !== "object") return { body, toolNameMap: null };
   const isClaude = sourceFormat === FORMATS.CLAUDE;
   const isResponses = sourceFormat === FORMATS.OPENAI_RESPONSES || sourceFormat === FORMATS.CODEX
     || (sourceFormat === FORMATS.OPENAI && Object.hasOwn(body, "input"));
+  const portable = targetFormat === FORMATS.OPENAI || targetFormat === FORMATS.CLAUDE ||
+    targetFormat === FORMATS.OPENAI_RESPONSES || targetFormat === FORMATS.CODEX;
+  const legacy = sourceFormat === FORMATS.OPENAI && targetFormat === FORMATS.CLAUDE && Array.isArray(body.functions);
   const tools = Array.isArray(body.tools) ? body.tools : [];
   const input = isResponses && Array.isArray(body.input) ? body.input : [];
+  const messages = Array.isArray(body.messages) ? body.messages : [];
   let declarations = tools;
-  for (const item of input) {
-    if (item?.type !== RESPONSES_ITEM.ADDITIONAL_TOOLS || !Array.isArray(item.tools)) continue;
+  const declare = tool => {
     if (declarations === tools) declarations = tools.slice();
-    for (const tool of item.tools) declarations.push(tool);
+    declarations.push(tool);
+  };
+  if (legacy) for (const fn of body.functions) declare(fn);
+  if (isClaude) for (const message of messages) {
+    if (message?.role !== ROLE.SYSTEM || !message.content || typeof message.content !== "object") continue;
+    for (const block of Array.isArray(message.content) ? message.content : [message.content]) {
+      if (block?.type === CLAUDE_BLOCK.TOOL_ADDITION && block.tool?.type === CLAUDE_TOOL_DEFINITION) {
+        declare(block.tool.definition);
+      }
+    }
   }
-  if (!declarations.length) return { body, toolNameMap: null };
+  const chatGroups = sourceFormat === FORMATS.OPENAI && targetFormat === FORMATS.OPENAI && !isResponses;
+  if (chatGroups) for (const group of tools) {
+    if (Array.isArray(group?.functionDeclarations)) for (const fn of group.functionDeclarations) declare(fn);
+  }
+  for (const item of input) {
+    if (item?.type === RESPONSES_ITEM.ADDITIONAL_TOOLS && Array.isArray(item.tools)) {
+      for (const tool of item.tools) declare(tool);
+    }
+  }
+
+  const getToolName = tool => {
+    if (!tool || tool.namespace != null || (tool.function != null && tool.custom != null)) return;
+    if (tool.type !== RESPONSES_TOOL.FUNCTION && tool.type !== RESPONSES_TOOL.CUSTOM &&
+        (isResponses || tool.type != null)) return;
+    const descriptor = tool[chatToolKind(tool)] ?? tool;
+    const name = descriptor.name;
+    if (descriptor.namespace != null || (tool.name != null && tool.name !== name) || typeof name !== "string") return;
+    return name;
+  };
+  const needsAlias = name => name && (name.length > MAX_TOOL_NAME_LENGTH ||
+    (portable && /[^A-Za-z0-9_-]/.test(name))) && name.trim();
+  if (!declarations.some(tool => needsAlias(getToolName(tool)))) return { body, toolNameMap: null };
+
+  const usedNames = new Set();
+  const reserve = tool => {
+    if (typeof tool?.name === "string") usedNames.add(tool.name);
+    if (typeof tool?.function?.name === "string") usedNames.add(tool.function.name);
+    if (typeof tool?.custom?.name === "string") usedNames.add(tool.custom.name);
+  };
+  // A namespace or hosted selector may share a spelling, not an identity.
+  // Also reserve both sides of a conflicting wrapper so it stays invalid.
+  const nested = [];
+  const reserveDeclaration = tool => {
+    reserve(tool);
+    if (tool?.type === RESPONSES_TOOL.NAMESPACE && Array.isArray(tool.tools)) nested.push(tool.tools);
+  };
+  for (const tool of declarations) reserveDeclaration(tool);
+  for (const item of input) {
+    if (item?.type === RESPONSES_ITEM.TOOL_SEARCH_OUTPUT && Array.isArray(item.tools)) {
+      for (const tool of item.tools) reserveDeclaration(tool);
+    } else if (RESPONSE_NAMED_ITEMS.has(item?.type)) usedNames.add(item.name);
+  }
+  while (nested.length) for (const tool of nested.pop()) reserveDeclaration(tool);
+
+  for (const message of messages) {
+    if (message?.role === ROLE.TOOL) {
+      usedNames.add(message.name);
+      usedNames.add(message.tool_name);
+      continue;
+    }
+    if (message?.role === ROLE.ASSISTANT && Array.isArray(message.tool_calls)) {
+      for (const call of message.tool_calls) reserve(call);
+    }
+    if (!message?.content || typeof message.content !== "object") continue;
+    for (const block of Array.isArray(message.content) ? message.content : [message.content]) {
+      if (block?.type === CLAUDE_BLOCK.TOOL_USE || block?.type === CLAUDE_BLOCK.SERVER_TOOL_USE) usedNames.add(block.name);
+      if (message.role === ROLE.SYSTEM && toolChange(block)) reserve(block.tool);
+      for (const name of getClaudeToolReferenceNames(block)) usedNames.add(name);
+    }
+  }
+  const allowed = body.tool_choice?.type === RESPONSES_TOOL.ALLOWED_TOOLS
+    ? body.tool_choice.allowed_tools ?? body.tool_choice : null;
+  reserve(body.tool_choice);
+  reserve(body.function_call);
+  if (Array.isArray(allowed?.tools)) for (const choice of allowed.tools) reserve(choice);
 
   const shortToOriginal = new Map();
   const originalToShort = new Map();
-
-  const getToolName = (t) => {
-    if (!t || typeof t !== "object") return undefined;
-    // Namespace wrappers and their local identities belong to a different
-    // scope; a global alias must never capture or rename them.
-    if (isResponses && (t.namespace != null || ![RESPONSES_TOOL.FUNCTION, RESPONSES_TOOL.CUSTOM].includes(t.type))) return undefined;
-    return isClaude ? t.name : t[chatToolKind(t)]?.name || t.name;
-  };
-  const setToolName = (t, name) => {
-    const kind = chatToolKind(t);
-    if (isClaude || !t[kind]) return { ...t, name };
-    return { ...t, [kind]: { ...t[kind], name } };
-  };
-  // The common case needs no history scan when every declaration already fits.
-  if (!declarations.some(tool => {
-    const name = getToolName(tool);
-    return typeof name === "string" && name.length > MAX_TOOL_NAME_LENGTH;
-  })) return { body, toolNameMap: null };
-
-  // A generated short name must not capture a declared tool or an unchanged
-  // historical identity, including references returned by deferred tool search.
-  const usedNames = new Set(declarations.map(getToolName));
-  // A namespace-local tool may legitimately have the same spelling as a global
-  // tool. Reserve those names without flattening or rewriting their scope.
-  const nested = declarations.filter(tool => tool?.type === RESPONSES_TOOL.NAMESPACE);
-  // A historical search result can mention a declaration by its real name,
-  // but cannot introduce a new alias or capture a generated one.
-  for (const item of input) {
-    if (item?.type !== RESPONSES_ITEM.TOOL_SEARCH_OUTPUT || !Array.isArray(item.tools)) continue;
-    for (const tool of item.tools) {
-      if (tool?.type === RESPONSES_TOOL.NAMESPACE) nested.push(tool);
-      else usedNames.add(getToolName(tool));
-    }
-  }
-  while (nested.length) {
-    const namespace = nested.pop();
-    for (const tool of Array.isArray(namespace.tools) ? namespace.tools : []) {
-      if (typeof tool?.name === "string") usedNames.add(tool.name);
-      if (tool?.type === RESPONSES_TOOL.NAMESPACE) nested.push(tool);
-    }
-  }
-  for (const message of body.messages || []) {
-    if (Array.isArray(message.content)) for (const block of message.content) {
-      if (block?.type === CLAUDE_BLOCK.TOOL_USE) usedNames.add(block.name);
-      for (const name of getClaudeToolReferenceNames(block)) usedNames.add(name);
-    }
-    if (Array.isArray(message.tool_calls)) for (const call of message.tool_calls) usedNames.add(call?.[chatToolKind(call)]?.name);
-    if (message.role === "tool") usedNames.add(message.name);
-  }
-
-  for (const item of input) {
-    if (RESPONSE_NAMED_ITEMS.has(item?.type)) usedNames.add(item.name);
-  }
-  // Responses uses a flat subset, Chat nests the same selectors one level
-  // deeper. Reserve unmodified selector names before choosing any aliases.
-  const allowed = body.tool_choice?.type === RESPONSES_TOOL.ALLOWED_TOOLS
-    ? body.tool_choice.allowed_tools ?? body.tool_choice : null;
-  const choices = Array.isArray(allowed?.tools) ? allowed.tools : [body.tool_choice];
-  for (const choice of choices) {
-    const forcedName = getToolName(choice);
-    if (typeof forcedName === "string") usedNames.add(forcedName);
-  }
-  const scopedCalls = namespacedCallIds(input);
-
-  // Allocate across both initial and incremental declarations before rewriting
-  // any history, even when a declaration follows the call it describes.
+  const nextSuffix = new Map();
   for (const tool of declarations) {
-    const originalName = getToolName(tool);
-    if (!originalName || typeof originalName !== "string" || originalName.length <= MAX_TOOL_NAME_LENGTH) {
-      continue;
+    const original = getToolName(tool);
+    if (!needsAlias(original) || originalToShort.has(original)) continue;
+    let wire = original.length > MAX_TOOL_NAME_LENGTH
+      ? compressSingleToolName(original) : original.replace(/[^A-Za-z0-9_-]/g, "_");
+    if (usedNames.has(wire)) {
+      // Keep enough space for a counter even when the candidate is already
+      // exactly 64 bytes. Many punctuation variants can share the same base.
+      const base = wire.slice(0, MAX_TOOL_NAME_LENGTH - 11);
+      let suffix = nextSuffix.get(base) ?? 2;
+      do { wire = `${base}_${suffix++}`; } while (usedNames.has(wire));
+      nextSuffix.set(base, suffix);
     }
-    let shortName = originalToShort.get(originalName);
-    if (!shortName) {
-      let attempt = 0;
-      do {
-        shortName = compressSingleToolName(`${originalName}${attempt ? `_${attempt}` : ""}`);
-        attempt++;
-      } while (usedNames.has(shortName));
-      usedNames.add(shortName);
-    }
-    shortToOriginal.set(shortName, originalName);
-    originalToShort.set(originalName, shortName);
+    usedNames.add(wire);
+    shortToOriginal.set(wire, original);
+    originalToShort.set(original, wire);
   }
+
   const renameTool = tool => {
-    const alias = originalToShort.get(getToolName(tool));
-    return alias ? setToolName(tool, alias) : tool;
+    const name = originalToShort.get(getToolName(tool));
+    if (!name) return tool;
+    const kind = chatToolKind(tool);
+    if (!tool[kind]) return { ...tool, name };
+    return { ...tool, ...(tool.name != null && { name }), [kind]: { ...tool[kind], name } };
   };
-  const newTools = tools.map(renameTool);
+  const renameSelector = choice => {
+    if (!choice || choice.namespace != null) return choice;
+    if (!isResponses && choice.type === ROLE.TOOL && choice.function == null) {
+      const name = originalToShort.get(choice.name);
+      return name ? { ...choice, name } : choice;
+    }
+    if (choice.type === RESPONSES_TOOL.FUNCTION || choice.type === RESPONSES_TOOL.CUSTOM ||
+        (!isResponses && choice.type == null && choice.function != null)) return renameTool(choice);
+    return choice;
+  };
+  const renameBlock = (block, role) => {
+    if (role === ROLE.ASSISTANT && block?.type === CLAUDE_BLOCK.TOOL_USE && originalToShort.has(block.name)) {
+      return { ...block, name: originalToShort.get(block.name) };
+    }
+    if (role === ROLE.SYSTEM && toolChange(block)) {
+      const tool = block.tool;
+      if (tool?.type === CLAUDE_BLOCK.TOOL_REFERENCE && originalToShort.has(tool.name)) {
+        return { ...block, tool: { ...tool, name: originalToShort.get(tool.name) } };
+      }
+      if (block.type === CLAUDE_BLOCK.TOOL_ADDITION && tool?.type === CLAUDE_TOOL_DEFINITION) {
+        const definition = renameTool(tool.definition);
+        if (definition !== tool.definition) return { ...block, tool: { ...tool, definition } };
+      }
+    }
+    return renameClaudeToolReferences(block, originalToShort);
+  };
 
-  if (shortToOriginal.size === 0) {
-    return { body, toolNameMap: null };
+  const result = { ...body };
+  if (tools.length) result.tools = mapChanged(tools, tool => {
+    if (!chatGroups || !Array.isArray(tool?.functionDeclarations)) return renameTool(tool);
+    const group = mapChanged(tool.functionDeclarations, renameTool);
+    return group === tool.functionDeclarations ? tool : { ...tool, functionDeclarations: group };
+  });
+  if (legacy) {
+    result.functions = mapChanged(body.functions, renameTool);
+    if (originalToShort.has(body.function_call?.name)) {
+      result.function_call = { ...body.function_call, name: originalToShort.get(body.function_call.name) };
+    }
   }
-
-  // Update historical turns in messages
-  let newMessages = body.messages;
-  if (Array.isArray(body.messages)) {
-    newMessages = body.messages.map((msg) => {
-      let updated = msg;
-      // Claude content blocks
-      if (Array.isArray(msg.content)) {
-        let contentChanged = false;
-        const newContent = msg.content.map((block) => {
-          if (block && typeof block === "object") {
-            // tool_use
-            if (block.type === CLAUDE_BLOCK.TOOL_USE && originalToShort.has(block.name)) {
-              contentChanged = true;
-              return { ...block, name: originalToShort.get(block.name) };
-            }
-            const renamed = renameClaudeToolReferences(block, originalToShort);
-            if (renamed !== block) { contentChanged = true; return renamed; }
-          }
-          return block;
-        });
-        if (contentChanged) updated = { ...updated, content: newContent };
+  if (messages.length) result.messages = mapChanged(messages, message => {
+    if (message?.role === ROLE.TOOL) {
+      const name = originalToShort.get(message.name);
+      const tool_name = originalToShort.get(message.tool_name);
+      return name || tool_name ? { ...message, ...(name && { name }), ...(tool_name && { tool_name }) } : message;
+    }
+    if (!message) return message;
+    let updated = message;
+    if (message.content && typeof message.content === "object") {
+      const content = Array.isArray(message.content)
+        ? mapChanged(message.content, part => renameBlock(part, message.role)) : renameBlock(message.content, message.role);
+      if (content !== message.content) updated = { ...updated, content };
+    }
+    if (message.role === ROLE.ASSISTANT && Array.isArray(message.tool_calls)) {
+      const calls = mapChanged(message.tool_calls, renameTool);
+      if (calls !== message.tool_calls) updated = { ...updated, tool_calls: calls };
+    }
+    return updated;
+  });
+  if (input.length) {
+    // A later global call may reuse an earlier namespace's ID. An output
+    // inherits scope only from its own preceding opener, not a future call.
+    const scopedCalls = new Set();
+    result.input = mapChanged(input, item => {
+      if (RESPONSE_CALL_ITEMS.has(item?.type) && typeof item.call_id === "string" && item.call_id) {
+        if (item.namespace != null) scopedCalls.add(item.call_id);
+        else scopedCalls.delete(item.call_id);
       }
-
-      // OpenAI tool_calls
-      if (Array.isArray(msg.tool_calls)) {
-        let callsChanged = false;
-        const newCalls = msg.tool_calls.map((tc) => {
-          const kind = chatToolKind(tc);
-          const name = originalToShort.get(tc?.[kind]?.name);
-          if (name) {
-            callsChanged = true;
-            return { ...tc, [kind]: { ...tc[kind], name } };
-          }
-          return tc;
-        });
-        if (callsChanged) updated = { ...updated, tool_calls: newCalls };
-      }
-
-      // OpenAI tool response message name
-      if (msg.role === "tool" && msg.name && originalToShort.has(msg.name)) {
-        updated = { ...updated, name: originalToShort.get(msg.name) };
-      }
-
-      return updated;
-    });
-  }
-
-  let newInput = body.input;
-  if (isResponses && Array.isArray(body.input)) {
-    newInput = body.input.map(item => {
       if ((item?.type === RESPONSES_ITEM.ADDITIONAL_TOOLS || item?.type === RESPONSES_ITEM.TOOL_SEARCH_OUTPUT)
           && Array.isArray(item.tools)) {
-        const renamed = item.tools.map(renameTool);
-        return renamed.some((tool, index) => tool !== item.tools[index]) ? { ...item, tools: renamed } : item;
+        const renamed = mapChanged(item.tools, renameTool);
+        return renamed !== item.tools ? { ...item, tools: renamed } : item;
       }
       if (RESPONSE_NAMED_ITEMS.has(item?.type) && !belongsToNamespace(item, scopedCalls) && originalToShort.has(item.name)) {
         return { ...item, name: originalToShort.get(item.name) };
@@ -219,37 +257,15 @@ export function compressToolNames(sourceFormat, body) {
       return item;
     });
   }
-
-  // Update tool_choice
-  let newToolChoice = body.tool_choice;
-  if (body.tool_choice && typeof body.tool_choice === "object") {
-    if (isClaude && body.tool_choice.type === "tool" && originalToShort.has(body.tool_choice.name)) {
-      newToolChoice = { ...body.tool_choice, name: originalToShort.get(body.tool_choice.name) };
-    } else if (Array.isArray(allowed?.tools)) {
-      const renamed = allowed.tools.map(tool =>
-        isResponses || (tool?.type === chatToolKind(tool) && tool.namespace == null) ? renameTool(tool) : tool);
-      if (renamed.some((tool, index) => tool !== allowed.tools[index])) {
-        const group = { ...allowed, tools: renamed };
-        newToolChoice = allowed === body.tool_choice ? group : { ...body.tool_choice, allowed_tools: group };
-      }
-    } else if (isResponses && body.tool_choice.namespace == null
-      && [RESPONSES_TOOL.FUNCTION, RESPONSES_TOOL.CUSTOM].includes(body.tool_choice.type)
-      && originalToShort.has(body.tool_choice.name)) {
-      newToolChoice = { ...body.tool_choice, name: originalToShort.get(body.tool_choice.name) };
-    } else if (body.tool_choice.type === chatToolKind(body.tool_choice) && body.tool_choice.namespace == null) {
-      newToolChoice = renameTool(body.tool_choice);
+  if (Array.isArray(allowed?.tools)) {
+    const renamed = mapChanged(allowed.tools, renameSelector);
+    if (renamed !== allowed.tools) {
+      const group = { ...allowed, tools: renamed };
+      result.tool_choice = allowed === body.tool_choice ? group : { ...body.tool_choice, allowed_tools: group };
     }
-  }
+  } else if (body.tool_choice != null) result.tool_choice = renameSelector(body.tool_choice);
 
-  const newBody = {
-    ...body,
-    ...(Array.isArray(body.tools) ? { tools: newTools } : {}),
-    ...(newMessages ? { messages: newMessages } : {}),
-    ...(isResponses && Array.isArray(body.input) ? { input: newInput } : {}),
-    ...(newToolChoice ? { tool_choice: newToolChoice } : {}),
-  };
-
-  return { body: newBody, toolNameMap: shortToOriginal };
+  return { body: result, toolNameMap: shortToOriginal };
 }
 
 // Chat choices and native Ollama messages share this tool-call envelope.
@@ -269,11 +285,21 @@ function restoreMessageTools(message, names) {
   return calls ? { ...message, tool_calls: calls } : message;
 }
 
+// Native Responses has a separate namespace field. Keep it out of ordinary
+// string aliases: only a function call from this dispatch can use the map.
+const nativeFunctionNamespaces = Symbol("nativeFunctionNamespaces");
+export function withNativeFunctionNamespaces(toolNameMap, identities) {
+  const names = toolNameMap instanceof Map ? toolNameMap : new Map();
+  names[nativeFunctionNamespaces] = identities;
+  return names;
+}
+
 /**
  * Decloak / restore compressed tool names on an OpenAI SSE chunk or JSON response.
  */
 export function decloakOpenAIChunk(chunk, toolNameMap) {
-  if (!toolNameMap?.size || !chunk || typeof chunk !== "object") {
+  const identities = toolNameMap?.[nativeFunctionNamespaces];
+  if ((!toolNameMap?.size && !identities) || !chunk || typeof chunk !== "object") {
     return chunk;
   }
 
@@ -284,11 +310,16 @@ export function decloakOpenAIChunk(chunk, toolNameMap) {
     }
     const scopedCalls = namespacedCallIds(chunk.output);
     const restoreItem = (item) => {
-      if (!RESPONSE_NAMED_ITEMS.has(item?.type) || belongsToNamespace(item, scopedCalls) || !toolNameMap.has(item.name)) return item;
-      return { ...item, name: toolNameMap.get(item.name) };
+      if (!RESPONSE_NAMED_ITEMS.has(item?.type) || belongsToNamespace(item, scopedCalls)) return item;
+      const identity = item.type === RESPONSES_ITEM.FUNCTION_CALL && identities?.get(item.name);
+      if (identity) return { ...item, ...identity };
+      return toolNameMap.has(item.name) ? { ...item, name: toolNameMap.get(item.name) } : item;
     };
     const message = restoreMessageTools(chunk.message, toolNameMap);
     let result = message === chunk.message ? chunk : { ...chunk, message };
+    if (chunk.type === "response.function_call_arguments.done" && chunk.namespace == null && identities?.has(chunk.name)) {
+      result = { ...result, ...identities.get(chunk.name) };
+    }
     if (chunk.item) {
       const item = restoreItem(chunk.item);
       if (item !== chunk.item) result = { ...result, item };

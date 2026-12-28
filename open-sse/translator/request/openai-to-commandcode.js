@@ -14,6 +14,7 @@ import { FORMATS } from "../formats.js";
 import { readOutputTokenCap } from "../formats/maxTokens.js";
 import { ROLE, OPENAI_BLOCK, TOOL_ERROR_PREFIX } from "../schema/index.js";
 import { DEFAULT_MAX_TOKENS, COMMANDCODE_MAX_OUTPUT_TOKENS } from "../../config/runtimeConfig.js";
+import { PROVIDER_MODELS } from "../../config/providerModels.js";
 import { COMMAND_CODE_WORKING_DIR, createCommandCodeSessionId } from "../../shared/commandCodeHeaders.js";
 import { parseDataUri } from "../concerns/image.js";
 import { expandToolResultMessages } from "../concerns/toolCall.js";
@@ -187,20 +188,26 @@ function convertTools(tools) {
   return result.length ? result : undefined;
 }
 
-export function openaiToCommandCodeRequest(model, body, stream /* , credentials */) {
+// The generation schema is a ceiling, not a promise that every individual
+// model supports that many tokens. Never borrow limits from a sibling route.
+export function commandCodeOutputCap(model, requested) {
+  const declared = PROVIDER_MODELS[FORMATS.COMMANDCODE].find(row => row.id === model)?.maxOutputTokens;
+  return Math.min(requested, COMMANDCODE_MAX_OUTPUT_TOKENS, declared ?? Infinity);
+}
+
+export function openaiToCommandCodeRequest(model, body) {
   const { messages, system } = convertMessages(normalizeChatReasoningAliases(body).messages);
   // CommandCode's upstream schema rejects max_tokens above 200000 with a 400
   // (9router #4691). Clients send the advertised model ceiling (e.g. 384000
   // for deepseek-v4-pro), so clamp every output-cap spelling to the limit.
   const rawMaxTokens = readOutputTokenCap(body, ["max_completion_tokens", "max_tokens", "max_output_tokens"]) ?? DEFAULT_MAX_TOKENS;
-  const max_tokens = typeof rawMaxTokens === "number" && rawMaxTokens > 0
-    ? Math.min(rawMaxTokens, COMMANDCODE_MAX_OUTPUT_TOKENS)
-    : COMMANDCODE_MAX_OUTPUT_TOKENS;
   const params = {
     model,
     messages,
-    stream: stream !== false,
-    max_tokens,
+    // This flag describes the upstream NDJSON transport, not the client's
+    // desired format. Core buffers the stream for a JSON client.
+    stream: true,
+    max_tokens: commandCodeOutputCap(model, rawMaxTokens),
     temperature: body.temperature ?? 0.3,
   };
 

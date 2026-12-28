@@ -361,6 +361,32 @@ describe("bounded private HTTP-error accounting", () => {
     expect(io.enqueue.mock.calls[0][0]).toMatchObject({ status: "error", tokens: { prompt_tokens: 7, completion_tokens: 0, total_tokens: 7 } });
   });
 
+  it.each([
+    ["UPSTREAM_QUEUE_LIMIT", 503, "upstream_capacity_unavailable"],
+    ["UPSTREAM_DELIVERY_UNCONFIRMED", 502, "upstream_delivery_unconfirmed"],
+    ["UND_ERR_HEADERS_TIMEOUT", 504, "upstream_headers_timeout"],
+    ["ECONNRESET", 502, "upstream_delivery_unconfirmed"],
+  ])("reports %s during the renewed send, not the preceding 401", async (code, status, publicCode) => {
+    const credentials = Object.freeze(Object.defineProperty({ accessToken: "expired-token", refreshToken: "old-proof" },
+      "_writeFence", { value: { importRevision: "5" } }));
+    const committed = vi.fn(async () => true);
+    io.execute.mockResolvedValueOnce(executorResponse({ error: { message: "expired" } }, 401))
+      .mockRejectedValueOnce(Object.assign(new Error("private transport detail"), { code }));
+    const result = await dispatch({ credentials, onCredentialsRefreshed: committed });
+    expect(result.response.status).toBe(status);
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    const json = await result.response.json();
+    expect(json.error.code).toBe(publicCode);
+    expect(JSON.stringify(json)).not.toContain("private transport detail");
+    expect(committed).toHaveBeenCalledOnce();
+    expect(io.execute).toHaveBeenCalledTimes(2);
+    expect(io.refresh.mock.calls[0][0]._writeFence).toBe(credentials._writeFence);
+    expect(Object.keys(io.refresh.mock.calls[0][0])).not.toContain("_writeFence");
+    expect(credentials.accessToken).toBe("expired-token");
+    expect(io.execute.mock.calls[1][0].credentials.accessToken).toBe("renewed-fixture-token");
+    expect(io.enqueue).not.toHaveBeenCalled();
+  });
+
   it("still renews a rejected 401 when only an echoed request contains an example receipt", async () => {
     io.execute.mockResolvedValueOnce(executorResponse({ type: "response.failed", response: { status: "failed",
       error: { code: "token_expired", request: { response: { error: { usage: { input_tokens: 999 } } } } },
@@ -410,6 +436,20 @@ describe("bounded private HTTP-error accounting", () => {
     expect(result.response.headers.get("x-should-retry")).toBe("false");
     expect(io.enqueue.mock.calls[0][0]).toMatchObject({ tokens: { prompt_tokens: 17, completion_tokens: 9 } });
     expect(JSON.stringify(io.enqueue.mock.calls)).not.toContain("private-canary");
+  });
+
+  it("preserves a bound early Google receipt, but never borrows a later generation's usage or cost", async () => {
+    const observed = vi.fn();
+    const response = Response.json([
+      { response_id: "first", cpa_usage_metadata: { prompt_token_count: 6, candidates_token_count: 2, private: "private" } },
+      { response: { responseId: "first", error: { code: 503, status: "UNAVAILABLE" } } },
+      { responseId: "second", usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 4, cost: 5 } },
+    ], { status: 503 });
+    await parseUpstreamError(response, { provider: "gemini" }, observed);
+    const [payload, evidence] = observed.mock.calls[0];
+    expect(evidence.uncertain).toBe(true);
+    expect(extractUsageFromResponse(payload)).toMatchObject({ prompt_tokens: 6, completion_tokens: 2, total_tokens: 8 });
+    expect(JSON.stringify(payload)).not.toMatch(/private|second|cost/);
   });
 
   it("retains the one error-local receipt in a bounded Google HTTP batch", async () => {

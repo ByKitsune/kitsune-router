@@ -11,6 +11,7 @@ export const OPENAI_FINISH = {
 // Claude stop_reason values.
 export const CLAUDE_STOP = {
   END_TURN: "end_turn",
+  PAUSE_TURN: "pause_turn",
   MAX_TOKENS: "max_tokens",
   TOOL_USE: "tool_use",
   STOP_SEQUENCE: "stop_sequence",

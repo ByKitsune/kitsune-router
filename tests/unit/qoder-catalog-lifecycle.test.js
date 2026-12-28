@@ -16,6 +16,25 @@ beforeEach(async () => {
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
 describe("Qoder catalog lifecycle and memory bounds", () => {
+  it.each([
+    { chat: [{ key: "smodel", source: "one" }, { key: "smodel", source: "two" }] },
+    { chat: [{ key: "smodel" }], has_more: true },
+    { chat: [{ key: "smodel" }], error: { code: 105 } },
+  ])("does not warm a contradictory or partial account catalog: %j", async page => {
+    state.fetch.mockResolvedValueOnce(Response.json(page)).mockResolvedValueOnce(response("cmodel"));
+    expect(await catalog.resolveQoderModels(credentials())).toBeNull();
+    expect((await catalog.resolveQoderModels(credentials())).models.map(row => row.id)).toEqual(["cmodel"]);
+  });
+
+  it("suggests a unique live model key without treating a display alias as an authorized destination", async () => {
+    const { QoderExecutor } = await import("../../open-sse/executors/qoder.js");
+    state.fetch.mockImplementation(async () => response("smodel", { display_name: "Sonus" }));
+    const { response: result } = await new QoderExecutor().execute({ model: "qd/sonus", credentials: credentials(), body: { messages: [] } });
+    expect(result.status).toBe(400);
+    expect((await result.json()).error).toMatchObject({ code: "model_not_supported", message: expect.stringContaining('"smodel"') });
+    expect(state.fetch.mock.calls.every(([, init]) => init.method === "GET")).toBe(true);
+  });
+
   it("isolates exact credentials even when tokens share a user identifier", async () => {
     state.fetch.mockResolvedValueOnce(response("first-account-model")).mockResolvedValueOnce(response("second-account-model"));
     expect((await catalog.resolveQoderModels(credentials("first-token"))).models[0].id).toBe("first-account-model");

@@ -1,4 +1,5 @@
-import { validQuotaCaps } from "@/shared/utils/quotaCaps.js";
+import { claudeUsageCreditsOff, validQuotaCaps } from "@/shared/utils/quotaCaps.js";
+import { prepareServiceTierRequest } from "open-sse/providers/serviceTiers.js";
 import { getModelQuotaFamily, getModelUpstreamId, PROVIDER_ID_TO_ALIAS } from "open-sse/config/providerModels.js";
 import { CODEX_REVIEW_SUFFIX } from "open-sse/providers/models/helpers.js";
 import { stripThinkingSuffix } from "open-sse/translator/concerns/thinkingUnified.js";
@@ -6,6 +7,25 @@ import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
 
 export const DEFAULT_QUOTA_CACHE_TTL_MS = 45_000;
 export const DEFAULT_STALE_OK_MS = 300_000;
+
+// Also used by the offline planner. A pause is a local gate, not evidence
+// that an upstream rate limit or a provider quota window was reached.
+export function accountDeadline(connection, now) {
+  const deadline = connection.rateLimitedUntil && new Date(connection.rateLimitedUntil).getTime();
+  const pause = connection.pausedUntil && new Date(connection.pausedUntil).getTime();
+  return Math.max(deadline > now ? deadline : 0, pause > now ? pause : 0);
+}
+
+export function accountTierError(provider, model, request, connection) {
+  if (!request) return null;
+  try {
+    prepareServiceTierRequest(provider, model, request.body, request.mode, connection);
+    return null;
+  } catch (error) {
+    if (error.code !== "unsupported_service_tier" && error.code !== "invalid_service_tier") throw error;
+    return { code: error.code, param: error.param, message: error.message };
+  }
+}
 
 const PROVIDER_SESSION_KEYS = {
   claude: "session (5h)",
@@ -87,12 +107,14 @@ function applicableQuotas(provider, quotas, model) {
 // windows applicable to the resolved model count toward the configured caps.
 export function evaluateQuotaCaps(provider, caps, usage, model, now) {
   const unknown = { blocked: true, unknown: true };
-  if (!usage?.quotas || !validQuotaCaps(caps)) return unknown;
+  if (!usage?.quotas || !caps || !validQuotaCaps(caps, provider)) return unknown;
+  if (caps.requireExtraUsageOff && !claudeUsageCreditsOff(usage)) return unknown;
   const { entries } = applicableQuotas(provider, usage.quotas, model);
   let reset = 0;
   let blocked = false;
   let missingReset = false;
   for (const [window, limit] of Object.entries(caps)) {
+    if (window === "requireExtraUsageOff") continue;
     let found = false;
     for (const [name, quota] of entries) {
       const matches = provider === "codex"
@@ -112,6 +134,12 @@ export function evaluateQuotaCaps(provider, caps, usage, model, now) {
       }
     }
     if (!found) return unknown;
+  }
+  // A configured session cap can be reached at the same time as a longer
+  // exhausted weekly/family window, even if the operator set no weekly cap.
+  if (blocked && reset && !missingReset) {
+    const { blockingResetAt } = normalizeQuotasToSnapshot(provider, usage, model, now);
+    if (blockingResetAt) reset = Math.max(reset, Date.parse(blockingResetAt));
   }
   return { blocked, resetAt: reset && !missingReset ? new Date(reset).toISOString() : null };
 }

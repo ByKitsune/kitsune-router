@@ -1,12 +1,13 @@
 "use client";
 
 import { useEffect, useMemo, useReducer, useState } from "react";
-import { comboCatalog, readCombos, readComboSettings } from "./comboEditor";
+import { comboCatalog, isChatCombo, readCombos, readComboSettings } from "./comboEditor";
 
-export async function comboRequest(url, signal, method = "GET", body) {
+export async function comboRequest(url, signal, method = "GET", body, headers) {
   const response = await fetch(url, {
-    method, cache: "no-store", signal,
-    ...(body && { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
+    method, cache: "no-store", signal, redirect: "error",
+    headers: body ? { "Content-Type": "application/json", ...headers } : headers,
+    ...(body && { body: JSON.stringify(body) }),
   });
   if (!response.ok || response.status === 206 || response.headers.has("content-range")) {
     const data = await response.json().catch(() => null);
@@ -21,8 +22,10 @@ const parse = {
   "/api/combos": readCombos,
   "/api/settings": readComboSettings,
   "/api/providers": ({ connections }) => Array.isArray(connections) && connections.every(item => typeof item?.provider === "string") && connections,
+  "/api/provider-nodes": ({ nodes }) => Array.isArray(nodes) && nodes.every(item => typeof item?.id === "string") && nodes,
   "/api/models/alias": ({ aliases }) => aliases && typeof aliases === "object" && !Array.isArray(aliases) && aliases,
-  "/api/models/disabled": ({ disabled }) => disabled && typeof disabled === "object" && !Array.isArray(disabled) && disabled,
+  "/api/models/disabled": ({ disabled }) => disabled && typeof disabled === "object" && !Array.isArray(disabled)
+    && Object.values(disabled).every(Array.isArray) && disabled,
   "/api/combos/discovery": ({ data }) => Array.isArray(data) && data.every(row => typeof row?.id === "string") && data,
 };
 
@@ -62,9 +65,10 @@ export function useComboData(editing) {
   const records = useResource("/api/combos");
   const settings = useResource("/api/settings");
   const providers = useResource("/api/providers", revision);
+  const nodes = useResource("/api/provider-nodes", revision);
   const aliases = useResource("/api/models/alias", revision);
   const disabled = useResource("/api/models/disabled", revision);
-  const combos = useMemo(() => (records.data || []).filter(row => !row.kind || row.kind === "llm")
+  const combos = useMemo(() => (records.data || []).filter(isChatCombo)
     .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" })), [records.data]);
   const hasAdapter = ["vision", "audioInput"].some(key => {
     const entry = settings.data?.capacityAdapter[key];
@@ -73,7 +77,7 @@ export function useComboData(editing) {
   const needLimits = combos.length || editing || (hasAdapter && !records.loading);
   const snapshot = useMemo(() => ({ combos, revision }), [combos, revision]);
   const discovery = useResource(needLimits ? "/api/combos/discovery" : null, snapshot);
-  const catalog = useMemo(() => comboCatalog({ combos, providers: providers.data, aliases: aliases.data,
-    disabled: disabled.data, data: discovery.data }), [combos, providers.data, aliases.data, disabled.data, discovery.data]);
-  return { records, settings, providers, aliases, disabled, discovery, combos, catalog, refreshCatalog };
+  const catalog = useMemo(() => comboCatalog({ combos, providers: providers.data, nodes: nodes.data, aliases: aliases.data,
+    disabled: disabled.data, data: discovery.data }), [combos, providers.data, nodes.data, aliases.data, disabled.data, discovery.data]);
+  return { records, settings, providers, nodes, aliases, disabled, discovery, combos, catalog, refreshCatalog };
 }

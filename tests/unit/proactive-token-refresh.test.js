@@ -308,10 +308,7 @@ describe("proactive credential snapshot and persistence boundary", () => {
     expect(db.rows.get(caller.id).accessToken).toBe("strict-proxy-access");
   });
 
-  it.each([
-    { elapsedMs: 0, transportCount: 1, accessToken: "first-access" },
-    { elapsedMs: 11_001, transportCount: 2, accessToken: "retry-access" },
-  ])("releases a rejected persistence operation and retains the real lower cache at +$elapsedMs ms", async ({ elapsedMs, transportCount, accessToken }) => {
+  it.each([0, 11_001])("recovers the same rotation after rejected persistence at +%ims without spending its proof twice", async elapsedMs => {
     const caller = seed(connection("failed-persist"));
     let rejectFirstWrite = true;
     db.beforeCommit = () => {
@@ -319,9 +316,7 @@ describe("proactive credential snapshot and persistence boundary", () => {
       rejectFirstWrite = false;
       throw new Error("Synthetic persistence rejection");
     };
-    io.proxyAwareFetch
-      .mockResolvedValueOnce(oauthResponse("first-access", "first-rotation"))
-      .mockResolvedValueOnce(oauthResponse("retry-access", "retry-rotation"));
+    io.proxyAwareFetch.mockResolvedValueOnce(oauthResponse("first-access", "first-rotation"));
 
     const first = await checkAndRefreshToken("codex", { ...caller, callerContext: "first" }, { proxyOptions: DIRECT });
 
@@ -333,11 +328,11 @@ describe("proactive credential snapshot and persistence boundary", () => {
     vi.setSystemTime(NOW + elapsedMs);
     const second = await checkAndRefreshToken("codex", { ...caller, callerContext: "retry" }, { proxyOptions: DIRECT });
 
-    expect(second).toMatchObject({ accessToken, callerContext: "retry", isActive: true });
-    expect(io.proxyAwareFetch).toHaveBeenCalledTimes(transportCount);
+    expect(second).toMatchObject({ accessToken: "first-access", callerContext: "retry", isActive: true });
+    expect(io.proxyAwareFetch).toHaveBeenCalledOnce();
     expect(db.writes).toHaveLength(2);
     expect(db.commits).toEqual([caller.id]);
-    expect(db.rows.get(caller.id)).toMatchObject({ accessToken, isActive: true });
+    expect(db.rows.get(caller.id)).toMatchObject({ accessToken: "first-access", refreshToken: "first-rotation", isActive: true });
     expect(db.writes.every(({ patch }) => !("isActive" in patch))).toBe(true);
     expect(io.deleteProviderConnection).not.toHaveBeenCalled();
   });

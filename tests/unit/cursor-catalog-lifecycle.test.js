@@ -189,12 +189,33 @@ describe("Cursor catalog resource and cache lifecycle", () => {
     ["invalid UTF-8", field(1, field(1, [0xff]))],
     ["invalid length", Buffer.from([10, 0xff, 0xff, 0xff, 0xff, 0x0f])],
     ["unexpected wire type", Buffer.from([8, 1])],
+    ["malformed duplicate", field(1, Buffer.concat([field(1, "stale"), field(4, [0xff])]))],
+    ["corrupt alternate name", field(1, Buffer.concat([field(1, "other"), field(4, "Visible"), field(5, [0xff])]))],
   ])("does not cache a valid prefix followed by a %s", async (_label, invalid) => {
     fixture.payload = Buffer.concat([payload("stale"), invalid]);
     expect(await resolveCursorModels(credentials())).toBeNull();
     fixture.payload = payload("valid");
     expect((await resolveCursorModels(credentials())).models[0].id).toBe("valid");
     expect(fixture.sessions).toHaveLength(2);
+  });
+
+  it.each(["native", "proxy"])("does not return or cache an incomplete but parseable %s catalog", async route => {
+    const bytes = payload("partial");
+    const options = route === "proxy" ? { proxyOptions: proxied } : {};
+    const headers = { "content-length": String(bytes.length + 1) };
+    fixture.automatic = false;
+    if (route === "proxy") proxyAwareFetch.mockResolvedValueOnce(new Response(bytes, { headers }));
+    const result = resolveCursorModels(credentials(), options);
+    if (route === "native") {
+      await flush();
+      const { request } = fixture.sessions[0];
+      request.emit("response", { ":status": 200, ...headers });
+      request.emit("data", bytes);
+      request.emit("end");
+    }
+    expect(await result).toBeNull();
+    fixture.automatic = true;
+    expect((await resolveCursorModels(credentials(), options)).models[0].id).toBe("fixture-model");
   });
 
   it("does not send a raw catalog exception to operator logs", async () => {

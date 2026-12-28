@@ -7,6 +7,7 @@ import { PROVIDER_MEDIA } from "../../providers/index.js";
 import { rasterReference } from "./references.js";
 import { detectImageMime } from "../../translator/concerns/image.js";
 import { getProviderModels } from "../../config/providerModels.js";
+import { failedImageState, missingImage } from "./results.js";
 
 const BASE_URL = PROVIDER_MEDIA["cloudflare-ai"]?.imageConfig?.baseUrl;
 
@@ -19,21 +20,21 @@ const OPTIONAL_FIELDS = [
   "strength",
 ];
 
-function sizeToDimensions(size) {
-  const match = /^(\d+)x(\d+)$/.exec(String(size || ""));
-  if (!match) return {};
-  return {
-    width: Number(match[1]),
-    height: Number(match[2]),
-  };
-}
-
 function getDimensions(body) {
-  return {
-    ...sizeToDimensions(body.size),
-    ...(Number.isFinite(Number(body.width)) ? { width: Number(body.width) } : {}),
-    ...(Number.isFinite(Number(body.height)) ? { height: Number(body.height) } : {}),
-  };
+  const dimensions = {};
+  if (body.size != null && body.size !== "auto") {
+    if (!/^[1-9]\d{1,4}x[1-9]\d{1,4}$/.test(body.size)) throw new Error("Invalid image size");
+    [dimensions.width, dimensions.height] = body.size.split("x").map(Number);
+  }
+  for (const key of ["width", "height"]) {
+    if (body[key] == null) continue;
+    const value = body[key];
+    if (!Number.isSafeInteger(value) || value <= 0 || (dimensions[key] !== undefined && dimensions[key] !== value)) {
+      throw new Error(`Invalid or conflicting image ${key}`);
+    }
+    dimensions[key] = value;
+  }
+  return dimensions;
 }
 
 function imageReference(value) {
@@ -61,9 +62,9 @@ async function buildJsonBody(model, body, signal, transport) {
   const req = { prompt: body.prompt };
   if (model === CLOUDFLARE_FIXED_IMAGE_MODEL) {
     // The model's fixed-size schema rejects width and height, even for 1024².
-    if ((body.size != null && !["auto", "1024x1024"].includes(body.size)) ||
-        [body.width, body.height].some(value => value != null && Number(value) !== 1024)) {
-      throw new Error("This image model supports only 1024x1024");
+    if (Object.values(getDimensions(body)).some(value => value !== 1024)) throw new Error("This image model supports only 1024x1024");
+    for (const field of OPTIONAL_FIELDS) {
+      if (field !== "steps" && field !== "seed" && body[field] != null) throw new Error(`Unsupported image parameter: ${field}`);
     }
   } else Object.assign(req, getDimensions(body));
 
@@ -74,7 +75,7 @@ async function buildJsonBody(model, body, signal, transport) {
   const mask = body.mask_image ?? body.maskImage ?? body.mask;
   if (body.image == null && mask == null) return req;
   const row = getProviderModels("cloudflare-ai").find(entry => entry.id === model);
-  if (row && (!row.capabilities?.includes("edit") || (mask != null && !row.capabilities.includes("mask")))) {
+  if (!row?.capabilities?.includes("edit") || (mask != null && !row.capabilities.includes("mask"))) {
     throw invalidImageReference("This image model does not support the requested edit");
   }
   const [imageData, maskData] = await resolveImageReferences(
@@ -124,21 +125,15 @@ function imageItemFromString(value) {
 }
 
 function normalizeCloudflareResponse(responseBody) {
-  if (responseBody?.created && Array.isArray(responseBody?.data)) return responseBody;
-
-  const result = responseBody?.result ?? responseBody;
-  const queuedResponse = Array.isArray(result?.responses)
-    ? result.responses.find((item) => item?.success !== false)?.result
-    : null;
-  if (queuedResponse) return normalizeCloudflareResponse(queuedResponse);
-
-  const image =
-    (typeof result === "string" ? result : null) ||
-    result?.image ||
-    result?.data?.[0]?.b64_json ||
-    result?.data?.[0]?.url;
-
-  const item = imageItemFromString(image);
+  let result = responseBody?.result ?? responseBody;
+  if (failedImageState(result)) throw missingImage();
+  if (Array.isArray(result?.responses)) {
+    if (result.responses.length !== 1 || failedImageState(result.responses[0])) throw missingImage();
+    result = result.responses[0]?.result;
+    if (failedImageState(result)) throw missingImage();
+  }
+  if (Array.isArray(result?.data)) return result.created == null ? { created: nowSec(), data: result.data } : result;
+  const item = imageItemFromString(typeof result === "string" ? result : result?.image);
   return {
     created: nowSec(),
     data: item ? [item] : [],
@@ -146,6 +141,7 @@ function normalizeCloudflareResponse(responseBody) {
 }
 
 export default {
+  singleImage: true,
   buildUrl: (model, creds) => {
     const accountId = creds?.providerSpecificData?.accountId;
     if (!accountId) throw new Error("cloudflare-ai requires accountId in providerSpecificData");
@@ -169,12 +165,13 @@ export default {
       : await buildJsonBody(model, body, clientSignal, transport)
   ),
 
-  async parseResponse(response, { observeUsage, clientSignal } = {}) {
+  async parseResponse(response, { observeUsage, clientSignal, binaryOutput } = {}) {
     const contentType = (response.headers.get("Content-Type") || "").toLowerCase();
-    if (contentType.startsWith("image/")) {
+    if (contentType.startsWith("image/") || contentType.startsWith("application/octet-stream")) {
       const buf = await readImageProviderBytes(response, clientSignal);
       clientSignal?.throwIfAborted();
-      if (!buf.length) throw new Error("Image provider returned an empty response");
+      if (binaryOutput) return buf;
+      if (!detectImageMime(buf)) throw missingImage();
       return {
         created: nowSec(),
         data: [{ b64_json: buf.toString("base64") }],

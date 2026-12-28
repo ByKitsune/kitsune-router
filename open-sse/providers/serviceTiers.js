@@ -6,6 +6,7 @@ import {
 import { isGpt62Model, usesOpenAIModernPromptCache } from "../config/models.js";
 import { canonicalizeProviderId } from "./identity.js";
 import openai from "./registry/openai.js";
+import { isOpenAICompatibleProvider } from "../../src/shared/constants/providerNodeTypes.js";
 
 // Browser-safe: no auth, persistence, fetch or process-level capability cache.
 export const SERVICE_TIER_OPTIONS = [
@@ -159,6 +160,16 @@ export function resolveServiceTier(provider, model, requested, credentials = nul
 }
 
 export function prepareServiceTierRequest(provider, model, body, providerServiceTier, credentials) {
+  // An explicit Responses tier belongs to the compatible node, even when
+  // it selected Chat. Capture it before translation for the wire and for
+  // failed attempts; never inherit a first-party default or change endpoints.
+  if (isOpenAICompatibleProvider(provider) && Object.hasOwn(body, "input") && body.service_tier != null) {
+    const selection = body.service_tier;
+    if (typeof selection !== "string" || !selection.trim()) {
+      throw tierError("service_tier must be a nonempty string.", "invalid_service_tier");
+    }
+    return { selection, requestedServiceTier: selection, wireServiceTier: selection, requiresResponses: false };
+  }
   if (!supportsServiceTiers(provider)) return null;
   if (Object.hasOwn(body, "serviceTier")) {
     throw tierError("serviceTier is an OpenCode configuration option. Send the native request field service_tier instead.", "invalid_service_tier", "serviceTier");
@@ -215,9 +226,11 @@ const accountingOnly = new Set(["perplexity-agent", "vercel-ai-gateway", "morph"
 
 /** Preserve raw actual spelling: a requested Fast may have run at Standard. */
 export function getServiceTierAccounting(provider, selection = null, response = null) {
-  const gateway = accountingOnly.has(canonicalizeProviderId(provider));
+  // Compatible nodes can forward an explicit tier on either OpenAI wire.
+  // Observing their delivery must not turn on public API defaults or pricing.
+  const gateway = isOpenAICompatibleProvider(provider) || accountingOnly.has(canonicalizeProviderId(provider));
   if (!gateway && provider !== "gemini" && provider !== "anthropic" && !supportsServiceTiers(provider)) return null;
-  const requestedServiceTier = selection?.requestedServiceTier ?? null;
+  const requestedServiceTier = typeof selection?.requestedServiceTier === "string" ? selection.requestedServiceTier : null;
   const actualServiceTier = (provider === "gemini" ? null : getResponseServiceTier(response, undefined, provider)) ?? selection?.actualServiceTier ?? null;
   if (gateway && actualServiceTier == null && requestedServiceTier == null && !selection?.serviceTierCostStatus) return null;
   const wire = selection?.wireServiceTier ?? requestedServiceTier;

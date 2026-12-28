@@ -19,8 +19,8 @@ import { FORMATS } from "../../open-sse/translator/formats.js";
 import { getCapabilitiesForModel } from "../../open-sse/providers/capabilities.js";
 import { stripUnsupportedParams } from "../../open-sse/translator/concerns/paramSupport.js";
 
-const visionModel = "@cf/moonshotai/kimi-k2.6";
-const textModel = "@cf/deepseek-ai/deepseek-r1-distill-qwen-32b";
+const visionModel = "@cf/deepseek-ai/deepseek-v4.1-flash-1017";
+const textModel = "@cf/qwen/qwen2.5-coder-32b-instruct";
 const imageUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 const image = () => ({ type: "image_url", image_url: { url: imageUrl, detail: "high" } });
 const log = { info() {}, debug() {}, warn() {} };
@@ -46,11 +46,13 @@ async function dispatch(body, model = visionModel, sourceFormat = FORMATS.OPENAI
 }
 
 describe("Cloudflare vision content survives final endpoint normalization (#2749)", () => {
-  it("preserves mixed typed images in the actual admitted vision-model payload", async () => {
-    expect(getCapabilitiesForModel("cloudflare-ai", visionModel).vision).toBe(true);
+  it.each([visionModel, "@cf/deepseek-ai/deepseek-v4.1-flash-1214", "@cf/google/gemma-4-26b-a4b-it",
+    "@cf/thinkingmachines/inkling-2-small"])("preserves mixed typed images on the %s wire", async model => {
+    expect(getCapabilitiesForModel("cloudflare-ai", model).vision).toBe(true);
     const body = { messages: [{ role: "user", content: [{ type: "text", text: "What color?" }, image()] }] };
     const before = structuredClone(body);
-    const wire = await dispatch(body);
+    const wire = await dispatch(body, model);
+    expect(wire.body.model).toBe(model);
     expect(wire.url).toBe("https://api.cloudflare.com/client/v4/accounts/synthetic-account/ai/v1/chat/completions");
     expect(wire.body.messages[0].content).toEqual(body.messages[0].content);
     expect(JSON.stringify(wire.body).split(imageUrl).length - 1).toBe(1);

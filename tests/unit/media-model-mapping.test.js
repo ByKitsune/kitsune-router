@@ -77,7 +77,7 @@ describe("media catalog mapping", () => {
   });
 
   it("connects TokenRouter's declared image endpoint to its adapter", async () => {
-    const fetchMock = vi.fn(async () => Response.json({ data: [{ b64_json: "YWJj" }] }));
+    const fetchMock = vi.fn(async () => Response.json({ data: [{ b64_json: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQWQAAAAASUVORK5CYII=" }] }));
     vi.stubGlobal("fetch", fetchMock);
     const result = await handleImageGenerationCore({ body: { prompt: "a cat" }, modelInfo: { provider: "tokenrouter", model: "bytedance-seed/seedream-5.0-pro" }, credentials: { apiKey: "test-key" } });
     expect(result.success).toBe(true);

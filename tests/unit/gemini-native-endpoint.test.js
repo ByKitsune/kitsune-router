@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { gzipSync, zstdCompressSync } from "node:zlib";
 
 const mocks = vi.hoisted(() => ({
   handleChat: vi.fn(),
@@ -166,6 +167,24 @@ describe("Gemini native v1beta endpoint", () => {
     expect(options.headers["x-goog-api-key"]).toBe("real-gemini-key");
     expect(options.headers["User-Agent"]).toMatch(/^kitsune-router\/\d+\.\d+\.\d+$/);
     expect(options.headers.Authorization).toBeUndefined();
+  });
+
+  it.each(["gzip", "x-gzip", "zstd"])("admits a %s Gemini request once and never forwards compressed framing", async encoding => {
+    const path = "gemini-3.1-flash-tts-preview:generateContent";
+    const body = audioBody();
+    const bytes = (encoding === "zstd" ? zstdCompressSync : gzipSync)(JSON.stringify(body));
+    const request = new Request(`https://router.test/v1beta/models/${path}`, {
+      method: "POST", headers: { authorization: "Bearer fixture-client", "content-type": "application/json",
+        "content-encoding": encoding, "content-length": String(bytes.length) }, body: bytes,
+    });
+    const response = await POST(request, { params: { path: [path] } });
+    expect(response.status).toBe(200);
+    expect(mocks.isValidApiKey).toHaveBeenCalledOnce();
+    expect(global.fetch).toHaveBeenCalledOnce();
+    const init = global.fetch.mock.calls[0][1];
+    expect(JSON.parse(init.body)).toEqual(body);
+    expect(new Headers(init.headers).has("content-encoding")).toBe(false);
+    expect(new Headers(init.headers).has("content-length")).toBe(false);
   });
 
   it("accepts Google-style client keys without forwarding them upstream", async () => {

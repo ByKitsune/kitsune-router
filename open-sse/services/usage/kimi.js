@@ -1,20 +1,9 @@
-/**
- * Kimi Coding usage — GET /v1/usages
- *
- * Dual auth (single provider id `kimi`):
- *   - apiKey present → x-api-key only (platform / coding API key)
- *   - else accessToken → Bearer + X-Msh-* (device-code OAuth)
- *
- * Note: chat messages use combined x-api-key; /usages OAuth is Bearer.
- * 403 permission_denied is NOT auth-expired — account lacks usage feature / sub.
- */
-
-import { proxyAwareFetch } from "../../utils/proxyFetch.js";
-import { parseResetTime, toFiniteNumber } from "./shared.js";
 import { buildKimiHeaders } from "../../config/appConstants.js";
+import { refreshPolicy, validToken } from "../tokenRefresh/grant.js";
+import { quotaAmount, quotaSignal, readQuotaSnapshot } from "./observation.js";
+import { quotaResetTime } from "./quotaRead.js";
 
 const USAGE_URL = "https://api.kimi.com/coding/v1/usages";
-
 const PLAN_LEVELS = {
   LEVEL_BASIC: "Moderato",
   LEVEL_INTERMEDIATE: "Allegretto",
@@ -22,190 +11,78 @@ const PLAN_LEVELS = {
   LEVEL_STANDARD: "Vivace",
 };
 
-function getKimiPlanName(level) {
-  if (!level) return "";
-  const key = String(level);
-  if (PLAN_LEVELS[key]) return PLAN_LEVELS[key];
-  return key.replace(/^LEVEL_/, "").toLowerCase();
+// A 403 can be an account without the Kimi Code usage feature. Only HTTP
+// 401 can challenge OAuth. Never echo a provider's diagnostic into the UI.
+export function formatKimiUsageError(status) {
+  if (status === 401) return "Kimi authentication expired. Please re-authorize.";
+  if (status === 403) return "Kimi denied permission to view usage. Check your Kimi Code subscription.";
+  return `Kimi Coding quota API error (${status}).`;
 }
 
-/** Best-effort extract human message from Kimi error JSON (403 body is Connect-RPC-ish). */
-export function formatKimiUsageError(status, responseText) {
-  let parsed = null;
+function windowName(window) {
+  const duration = quotaAmount(window?.duration);
+  const rawUnit = window?.timeUnit ?? window?.time_unit ?? window?.unit;
+  if (!Number.isSafeInteger(duration) || duration <= 0 || typeof rawUnit !== "string") return "Ratelimit";
+  const unit = rawUnit.toUpperCase().replace(/^TIME_UNIT_/, "");
+  if (unit === "MONTH" && duration === 1) return "Monthly";
+  const factor = { MINUTE: 1, HOUR: 60, DAY: 1440, WEEK: 10080 }[unit];
+  const minutes = duration * factor;
+  if (!Number.isSafeInteger(minutes)) return "Ratelimit";
+  if (minutes === 300) return "Session (5h)";
+  if (minutes === 10080) return "Weekly";
+  if (minutes % 1440 === 0) return `Limit (${minutes / 1440}d)`;
+  return minutes % 60 === 0 ? `Limit (${minutes / 60}h)` : `Limit (${minutes}m)`;
+}
+
+function kimiQuota(row) {
+  const total = quotaAmount(row?.limit ?? row?.Limit);
+  if (!(total > 0)) return null;
+  const remaining = quotaAmount(row.remaining ?? row.Remaining);
+  let used = quotaAmount(row.used ?? row.Used);
+  const deadline = row.resetTime ?? row.ResetTime ?? row.reset_at ?? row.resetAt;
+  const resetAt = quotaResetTime(deadline);
+  if (deadline != null && !resetAt) return null;
+  if (remaining !== null && remaining <= total) {
+    used ??= total - remaining;
+    return { total, used, remainingPercentage: remaining / total * 100, resetAt, unlimited: false };
+  }
+  // An observed limit with no used or remaining counter is not a full bucket.
+  return { total, used, resetAt, unlimited: false,
+    ...(used !== null && { remainingPercentage: Math.max(0, total - used) / total * 100 }) };
+}
+
+export async function getKimiUsage(accessToken, apiKey, proxyOptions = null, providerSpecificData = null, { signal: callerSignal } = {}) {
+  if (!validToken(apiKey || accessToken)) return { message: "Kimi access token or API key not available." };
+  const unavailable = { message: "Unable to fetch Kimi Coding usage." };
   try {
-    parsed = JSON.parse(responseText || "");
-  } catch {
-    /* plain text */
-  }
-
-  const detail0 = Array.isArray(parsed?.details) ? parsed.details[0] : null;
-  const debug = detail0?.debug || parsed?.debug || null;
-  const reason = debug?.reason || parsed?.reason || "";
-  const localized =
-    debug?.localizedMessage?.message ||
-    detail0?.localizedMessage?.message ||
-    parsed?.message ||
-    "";
-
-  if (status === 401) {
-    return "Kimi authentication expired. Please re-authorize.";
-  }
-
-  // Live OAuth token without Kimi Code usage entitlement returns 403
-  // REASON_FEATURE_NO_PERMISSION — not an expired session.
-  if (
-    status === 403 &&
-    (reason === "REASON_FEATURE_NO_PERMISSION" ||
-      /permission_denied|do not have permission|subscribe/i.test(
-        `${parsed?.code || ""} ${localized} ${responseText || ""}`,
-      ))
-  ) {
-    return (
-      localized ||
-      "Kimi connected, but this account has no permission to view usage. Subscribe to Kimi Code to access quota."
-    );
-  }
-
-  const snippet = (localized || responseText || "").slice(0, 100);
-  return snippet
-    ? `Kimi Coding connected. API Error ${status}: ${snippet}`
-    : `Kimi Coding connected. API Error ${status}`;
-}
-
-function makeQuota({ used, total, remaining, resetAt }) {
-  const safeTotal = Math.max(0, toFiniteNumber(total, 0));
-  const safeUsed = Math.max(0, toFiniteNumber(used, 0));
-  // Prefer provider remaining when present; never set absolute `remaining`
-  // on the quota object — QuotaTable treats it as a 0–100 percentage.
-  let remainingPct;
-  if (safeTotal > 0 && remaining != null && Number.isFinite(Number(remaining))) {
-    remainingPct = (Math.max(0, Number(remaining)) / safeTotal) * 100;
-  } else if (safeTotal > 0) {
-    remainingPct = (Math.max(0, safeTotal - safeUsed) / safeTotal) * 100;
-  } else {
-    remainingPct = 0;
-  }
-  return {
-    used: safeUsed,
-    total: safeTotal,
-    remainingPercentage: remainingPct,
-    resetAt: resetAt || null,
-    unlimited: false,
-  };
-}
-
-/**
- * @param {string|null|undefined} accessToken
- * @param {string|null|undefined} apiKey
- * @param {object|null} proxyOptions
- * @param {object|null} providerSpecificData
- */
-export async function getKimiUsage(
-  accessToken = null,
-  apiKey = null,
-  proxyOptions = null,
-  providerSpecificData = null,
-) {
-  const useApiKey = typeof apiKey === "string" && apiKey.length > 0;
-  const useOAuth = !useApiKey && typeof accessToken === "string" && accessToken.length > 0;
-
-  if (!useApiKey && !useOAuth) {
-    return { message: "Kimi access token or API key not available." };
-  }
-
-  const authHeaders = useApiKey
-    ? { "x-api-key": apiKey }
-    : {
-        Authorization: `Bearer ${accessToken}`,
-        ...buildKimiHeaders(providerSpecificData?.deviceId),
-      };
-
-  try {
-    const response = await proxyAwareFetch(
-      USAGE_URL,
-      {
-        method: "GET",
-        headers: {
-          ...authHeaders,
-          "Content-Type": "application/json",
-          Accept: "application/json",
-        },
-      },
-      proxyOptions,
-    );
-
-    const responseText = await response.text().catch(() => "");
-
-    if (!response.ok) {
-      return {
-        plan: "Kimi Coding",
-        message: formatKimiUsageError(response.status, responseText),
-      };
+    const headers = apiKey ? { "x-api-key": apiKey } : {
+      Authorization: `Bearer ${accessToken}`, ...buildKimiHeaders(providerSpecificData?.deviceId),
+    };
+    const { status, data } = await readQuotaSnapshot(USAGE_URL, {
+      ...headers, "Content-Type": "application/json", Accept: "application/json",
+    }, refreshPolicy({ providerSpecificData }, proxyOptions), quotaSignal(callerSignal));
+    if (!data) {
+      if (status === 200) return unavailable;
+      return { plan: "Kimi Coding", message: formatKimiUsageError(status) };
     }
-
-    let data;
-    try {
-      data = JSON.parse(responseText || "{}");
-    } catch {
-      return {
-        plan: "Kimi Coding",
-        message: "Kimi Coding connected. Invalid JSON response from API.",
-      };
-    }
-
     const quotas = {};
-    const usageObj = data?.usage && typeof data.usage === "object" ? data.usage : {};
-    const usageLimit = toFiniteNumber(usageObj.limit ?? usageObj.Limit, 0);
-    const usageUsed = toFiniteNumber(usageObj.used ?? usageObj.Used, 0);
-    const usageRemainingRaw = usageObj.remaining ?? usageObj.Remaining;
-    const usageRemaining =
-      usageRemainingRaw != null && usageRemainingRaw !== ""
-        ? toFiniteNumber(usageRemainingRaw, NaN)
-        : NaN;
-    const usageResetTime =
-      usageObj.resetTime || usageObj.ResetTime || usageObj.reset_at || usageObj.resetAt;
-
-    if (usageLimit > 0) {
-      quotas.Weekly = makeQuota({
-        used: usageUsed,
-        total: usageLimit,
-        remaining: Number.isFinite(usageRemaining) ? usageRemaining : null,
-        resetAt: parseResetTime(usageResetTime),
-      });
+    const weekly = kimiQuota(data.usage);
+    if (weekly) quotas.Weekly = weekly;
+    const counts = new Map();
+    for (const item of Array.isArray(data.limits) ? data.limits : []) {
+      const row = kimiQuota(item?.detail);
+      if (!row) continue;
+      const name = windowName(item.window);
+      if (name === "Weekly" && weekly && weekly.used !== null) continue;
+      const count = (counts.get(name) || 0) + 1;
+      counts.set(name, count);
+      quotas[count === 1 ? name : `${name} ${count}`] = row;
     }
-
-    const limitsArray = Array.isArray(data?.limits) ? data.limits : [];
-    for (const item of limitsArray) {
-      if (!item || typeof item !== "object") continue;
-      const detail = item.detail && typeof item.detail === "object" ? item.detail : {};
-      const limit = toFiniteNumber(detail.limit ?? detail.Limit, 0);
-      const remaining = toFiniteNumber(detail.remaining ?? detail.Remaining, NaN);
-      const resetTime = detail.resetTime || detail.reset_at || detail.resetAt;
-      if (limit > 0) {
-        const rem = Number.isFinite(remaining) ? remaining : Math.max(0, limit);
-        quotas.Ratelimit = makeQuota({
-          used: Math.max(0, limit - rem),
-          total: limit,
-          remaining: rem,
-          resetAt: parseResetTime(resetTime),
-        });
-      }
-    }
-
-    const membershipLevel = data?.user?.membership?.level;
-    const planName = getKimiPlanName(membershipLevel) || "Kimi Coding";
-
-    if (Object.keys(quotas).length > 0) {
-      return { plan: planName, quotas };
-    }
-
-    return {
-      plan: planName,
-      message: "Kimi Coding connected. Usage tracked per request.",
-    };
-  } catch (error) {
-    return {
-      message: `Kimi Coding connected. Unable to fetch usage: ${error.message}`,
-    };
+    const level = data.user?.membership?.level;
+    const plan = typeof level === "string" && Object.hasOwn(PLAN_LEVELS, level) ? PLAN_LEVELS[level] : "Kimi Coding";
+    return Object.keys(quotas).length ? { plan, quotas } : { plan, message: "Kimi Coding connected. Usage tracked per request." };
+  } catch {
+    callerSignal?.throwIfAborted();
+    return unavailable;
   }
 }

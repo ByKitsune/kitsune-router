@@ -76,8 +76,18 @@ export function allowsClaudeManualInterleaving(body, model, headers) {
 // Interleaved tool turns have a documented exception, gated at final dispatch.
 export function reconcileClaudeThinkingBudget(body, allowInterleaved = false) {
   if (body?.thinking?.type !== "enabled") return body;
-  const requested = body.thinking.budget_tokens;
-  let budget = Number.isFinite(requested) && requested > 0 ? Math.max(CLAUDE_MIN_THINKING_BUDGET, Math.floor(requested)) : 8192;
+  const raw = body.thinking.budget_tokens;
+  const requested = typeof raw === "string" && /^(?:-1|\d+)$/.test(raw.trim()) ? Number(raw) : raw;
+  if (requested != null && (!Number.isSafeInteger(requested) || requested < -1)) {
+    throw Object.assign(new RangeError("thinking.budget_tokens must be an integer at least -1."),
+      { code: "invalid_thinking_budget", param: "thinking.budget_tokens" });
+  }
+  if (requested === 0) {
+    const { budget_tokens, display, ...thinking } = body.thinking;
+    body.thinking = { ...thinking, type: "disabled" };
+    return body;
+  }
+  let budget = requested > 0 ? Math.max(CLAUDE_MIN_THINKING_BUDGET, requested) : LEVEL_TO_BUDGET.medium;
   const cap = body.max_tokens;
   const context = getThinkingContext(body);
   const explicit = context?.explicitBudget ?? (Number.isFinite(requested) && requested > 0);

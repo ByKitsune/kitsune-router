@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { injectSystemPrompt } from "../../open-sse/rtk/systemInject.js";
+import { injectPonytail } from "../../open-sse/rtk/ponytail.js";
 import { FORMATS } from "../../open-sse/translator/formats.js";
 import { ROLE } from "../../open-sse/translator/schema/roles.js";
 
@@ -8,6 +9,31 @@ const P1 = "CAVEMAN_TEST_PROMPT_AAA";
 const P2 = "PONYTAIL_TEST_PROMPT_BBB";
 
 describe("system-inject chat messages", () => {
+  it.each([
+    ["openai", { messages: [{ role: "tool", content: [{ type: "image_url", image_url: { url: "image" } }] }] }],
+    ["claude", { messages: [{ role: "user", content: [
+      { type: "tool_result", tool_use_id: "result", content: [{ type: "document", source: { data: "doc" } }] },
+    ] }] }],
+    ["codex", { input: [{ type: "function_call_output", output: [{ type: "input_image", image_url: "image" }] }] }],
+    ["antigravity", { request: { contents: [{ parts: [{ functionResponse: { response: {
+      output: [{ inlineData: { mimeType: "image/png", data: "image" } }],
+    } } }] }] } }],
+    ["kiro", { conversationState: { currentMessage: { userInputMessage: { content: "look", images: [{ format: "png" }] } } } }],
+    ["ollama", { messages: [{ role: "user", content: "look", images: ["image"] }] }],
+    ["commandcode", { params: { messages: [{ role: "user", content: [{ type: "image", source: { data: "image" } }] }] } }],
+  ])("does not bias %s media grounding with the coding shortcut prompt", (format, body) => {
+    const before = structuredClone(body);
+    injectPonytail(body, format, "lite");
+    expect(body).toEqual(before);
+  });
+
+  it("does not mistake JSON tool examples for media or skip the text-only coding prompt", () => {
+    const body = { messages: [{ role: "tool", content: JSON.stringify({ type: "image_url", image_url: "literal" }) }],
+      tools: [{ function: { parameters: { properties: { image: { type: "string" } } } } }] };
+    injectPonytail(body, FORMATS.OPENAI, "lite");
+    expect(body.messages[0]).toMatchObject({ role: "system", content: expect.stringContaining("YAGNI") });
+  });
+
   it("appends text block to existing system string with SEP", () => {
     const body = { messages: [{ role: ROLE.SYSTEM, content: "hello" }, { role: ROLE.USER, content: "hi" }] };
     injectSystemPrompt(body, FORMATS.OPENAI, P1);
@@ -51,18 +77,24 @@ describe("system-inject chat messages", () => {
     expect(body.system).toEqual([identity, { type: "text", text: P1 }, { type: "text", text: P2 }]);
   });
 
-  it("leaves non-message developer items intact and uses typed Responses input", () => {
-    const opaque = Object.freeze({ type: "additional_tools", role: "developer", tools: [] });
-    const body = { input: [opaque, { role: "developer", content: [{ type: "input_text", text: "base" }] }] };
-    injectSystemPrompt(body, FORMATS.CODEX, P1);
-    expect(body.input).toEqual([opaque, { role: "developer", content: [
-      { type: "input_text", text: "base" }, { type: "input_text", text: P1 },
-    ] }]);
-    const onlyOpaque = { input: [opaque] };
-    injectSystemPrompt(onlyOpaque, FORMATS.OPENAI_RESPONSES, P2);
-    expect(onlyOpaque.input).toEqual([
-      { type: "message", role: "system", content: [{ type: "input_text", text: P2 }] }, opaque,
-    ]);
+  it.each([FORMATS.CODEX, FORMATS.OPENAI_RESPONSES, FORMATS.OPENAI_RESPONSE])(
+    "uses only the %s instructions channel without shifting bootstrap, developer or compact items", format => {
+      const input = [
+        { type: "additional_tools", role: "developer", tools: [] },
+        { role: "developer", content: [{ type: "input_text", text: "Plan only." }] },
+        { type: "reasoning", encrypted_content: "opaque" },
+        { type: "compaction_trigger" },
+      ];
+      const body = { input: structuredClone(input) };
+      for (const prompt of [P1, P2, P1]) injectSystemPrompt(body, format, prompt);
+      expect(body).toEqual({ input, instructions: `${P1}${SEP}${P2}` });
+    },
+  );
+
+  it("uses a Chat text part rather than a Responses input_text part in an existing system array", () => {
+    const body = { messages: [{ role: "system", content: [{ type: "text", text: "Plan only." }] }] };
+    for (const prompt of [P1, P2, P1]) injectSystemPrompt(body, FORMATS.OPENAI, prompt);
+    expect(body.messages[0].content).toEqual(["Plan only.", P1, P2].map(text => ({ type: "text", text })));
   });
 
   it("does not duplicate a multi-paragraph instruction or mutate string user input", () => {

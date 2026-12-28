@@ -77,7 +77,7 @@ describe("Code Assist saved credentials (#6296)", () => {
     io.direct.mockResolvedValueOnce(Response.json(body, { status })).mockImplementation(success);
     const response = await batch(new Request("http://local.test/batch", { method: "POST", body: JSON.stringify({ mode: "all" }) }));
     const payload = await response.json();
-    expect(payload.summary).toEqual({ total: 2, passed: 1, failed: 1 });
+    expect(payload.summary).toEqual({ total: 2, passed: 1, failed: 1, skipped: 0, inconclusive: 0 });
     expect(payload.results).toMatchObject([
       { connectionId: target.id, valid: false, statusCode: 403, code: "upstream_account_policy_denied" },
       { connectionId: sibling.id, valid: true },
@@ -163,6 +163,31 @@ describe("Code Assist saved credentials (#6296)", () => {
 });
 
 describe("account-scoped probe health", () => {
+  it.each([false, true])("checks and saves keyless Ollama Local at the configured host (explicit empty=%s)", async explicit => {
+    const { POST: create } = await import("@/app/api/providers/route.js");
+    const { POST: validate } = await import("@/app/api/providers/validate/route.js");
+    const baseUrl = "http://localhost:11435/tenant";
+    const draft = { provider: "ollama-local", name: "Local", ...(explicit && { apiKey: "" }), providerSpecificData: { baseUrl } };
+    const request = () => new Request("http://local.test/providers", { method: "POST", body: JSON.stringify(draft) });
+    io.trusted.mockReturnValue(true);
+    io.local.mockImplementation(async () => Response.json({ models: [{ name: "fixture:small" }] }));
+    expect(await (await validate(request())).json()).toMatchObject({ valid: true, verification: "catalog" });
+    const created = await create(request());
+    expect(created.status).toBe(201);
+    const { connection } = await created.json();
+    expect(connection).not.toHaveProperty("apiKey");
+    expect(await read(connection.id)).toMatchObject({ apiKey: "", isActive: true, providerSpecificData: { baseUrl } });
+    expect(await result(connection.id)).toMatchObject({ valid: true, verification: "catalog" });
+    expect(io.local).toHaveBeenCalledTimes(2);
+    for (const [url, init] of io.local.mock.calls) {
+      expect(url).toBe(`${baseUrl}/api/tags`);
+      expect(init.method).toBe("GET");
+      expect(new Headers(init.headers).has("authorization")).toBe(false);
+    }
+    expect(io.direct).not.toHaveBeenCalled();
+    expect(io.proxy).not.toHaveBeenCalled();
+  });
+
   it.each(["credential", "newer health", "import"])("rejects an old successful probe after a conflicting %s write", async mode => {
     const { id } = await add("race", { testStatus: "error", lastError: "before" });
     io.direct.mockImplementationOnce(async () => {
@@ -175,6 +200,31 @@ describe("account-scoped probe health", () => {
     const saved = await read(id);
     expect(saved.lastError).toBe(mode === "newer health" ? "newer" : "before");
     if (mode === "credential") expect(saved.accessToken).toBe("replacement");
+  });
+
+  it.each(["pause", "disable"])("cannot publish a late successful check after an operator %s", async change => {
+    const { id } = await add("changed", { testStatus: "error", lastError: "prior" });
+    const patch = change === "pause" ? { pausedUntil: "2099-01-01T00:00:00.000Z" } : { isActive: false };
+    io.direct.mockImplementationOnce(async () => {
+      await db.updateProviderConnection(id, patch);
+      return success();
+    });
+    expect(await result(id)).toMatchObject({ valid: false, inconclusive: true, statusCode: 409 });
+    expect(await read(id)).toMatchObject({ ...patch, lastError: "prior", testStatus: "error" });
+    expect(await result(id)).toMatchObject({ valid: false, skipped: true, statusCode: 409 });
+    expect(io.direct).toHaveBeenCalledOnce();
+  });
+
+  it("stops before rotating an expired grant when a pause arrives during a metadata read", async () => {
+    const { id } = await add("paused", { refreshToken: "fixture-refresh" });
+    io.direct.mockImplementationOnce(async () => {
+      await db.updateProviderConnection(id, { pausedUntil: "2099-01-01T00:00:00.000Z" });
+      return new Response(null, { status: 401 });
+    });
+    expect(await result(id)).toMatchObject({ valid: false, statusCode: 409 });
+    expect(io.proxy).not.toHaveBeenCalled();
+    expect(io.direct).toHaveBeenCalledOnce();
+    expect(await read(id)).toMatchObject({ refreshToken: "fixture-refresh", testStatus: "active" });
   });
 
   it("preserves an existing cooldown on a successful read-only probe (#4250)", async () => {

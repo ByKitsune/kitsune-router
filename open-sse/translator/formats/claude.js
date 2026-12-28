@@ -1,27 +1,26 @@
 // Claude helper functions for translator
-import { ROLE, CLAUDE_BLOCK, OPENAI_BLOCK, RESPONSES_TOOL } from "../schema/index.js";
+import { ROLE, CLAUDE_BLOCK, OPENAI_BLOCK, RESPONSES_ITEM, RESPONSES_TOOL } from "../schema/index.js";
 import { FORMATS } from "../formats.js";
-import { cleanClaudeBlocks } from "../concerns/claudeContent.js";
-import { normalizeClaudeToolSchema } from "../concerns/claudeToolSchema.js";
+import { cleanClaudeBlocks, continuesClaudeThread } from "../concerns/claudeContent.js";
+import { claudeToolChoice, normalizeClaudeToolSchema } from "../concerns/claudeToolSchema.js";
 import { countClaudeInlineTools, requestedClaudeBetas } from "../concerns/claudeInlineTools.js";
 import { isValidClaudeSignature } from "../../utils/claudeSignature.js";
 import { PROVIDERS } from "../../providers/index.js";
 import { getCapabilitiesForModel } from "../../providers/capabilities.js";
 import { isDeepSeekModel } from "../../providers/models/helpers.js";
-import { DEFAULT_MAX_TOKENS } from "../../config/runtimeConfig.js";
 import { CLAUDE_SYSTEM_MESSAGE_BETAS, CLAUDE_STABLE_SYSTEM_MESSAGE_MODELS } from "../../config/claudeMessages.js";
 import { applyAssistantPrefillPolicy, wantsAssistantPrefill } from "../concerns/assistantPrefillPolicy.js";
 import { getThinkingContext, setThinkingContext, reconcileClaudeThinkingBudget, supportsClaudeManualInterleaving } from "../concerns/thinking.js";
 import { claude56Family, validateClaude56Request } from "../concerns/claude56.js";
-import { validateClaudeThinkingBinding } from "../concerns/thinkingUnified.js";
+import { parseSuffix, stripThinkingSuffix, validateClaudeThinkingBinding } from "../concerns/thinkingUnified.js";
 
-const CACHE_CONTROL_5M = { type: "ephemeral" };
+const CACHE_CONTROL_5M = Object.freeze({ type: "ephemeral" });
 const CACHE_CONTROL_1H = { type: "ephemeral", ttl: "1h" };
 
 export function preservesClaudeSystemMessages(rawHeaders, provider, model) {
   if (provider && claude56Family(provider, model)) return true;
   if (provider && provider !== "claude" && provider !== "anthropic") return false;
-  if ((provider === "claude" || provider === "anthropic") && CLAUDE_STABLE_SYSTEM_MESSAGE_MODELS.has(model)) return true;
+  if (officialMessages(provider) && CLAUDE_STABLE_SYSTEM_MESSAGE_MODELS.has(stripThinkingSuffix(model))) return true;
   return requestedClaudeBetas(rawHeaders).some(token => CLAUDE_SYSTEM_MESSAGE_BETAS.has(token));
 }
 
@@ -84,10 +83,14 @@ function normalizeMessageContent(msg) {
   return msg;
 }
 
-// Total blocks carrying cache_control across system, tools, and messages — the
-// upstream Messages API allows at most 4 markers per request.
+// A server-managed thread owns one of the four breakpoint slots. A caller's
+// automatic marker also consumes a slot, even beside an explicit tail marker.
+function cacheLimit(body) {
+  return body.thread != null ? 3 : 4;
+}
+
 function countCacheControlBlocks(body) {
-  let n = 0;
+  let n = body.cache_control ? 1 : 0;
   if (Array.isArray(body?.system)) for (const b of body.system) if (b?.cache_control) n++;
   if (Array.isArray(body?.tools)) for (const t of body.tools) if (t?.cache_control) n++;
   if (Array.isArray(body?.messages)) {
@@ -100,16 +103,42 @@ function countCacheControlBlocks(body) {
   return n;
 }
 
+export function openAICacheMarker(part) {
+  return part?.cache_control ?? (part?.prompt_cache_breakpoint?.mode === "explicit" ? CACHE_CONTROL_5M : null);
+}
+
+const toolHasCache = tool => tool?.cache_control != null || tool?.function?.cache_control != null;
+const nativeHasCache = part => part?.cache_control != null;
+const contentHasCache = part => openAICacheMarker(part) != null;
+
+// Inspect only protocol-owned fields. In particular, neither returned tool
+// data nor an agent handoff can select cache scope or paid write duration.
 export function usesCallerClaudeCache(sourceFormat, targetFormat, provider, body) {
   if (targetFormat !== FORMATS.CLAUDE || !officialMessages(provider)) return false;
-  if (sourceFormat === FORMATS.OPENAI_RESPONSES) return !!body?.cache_control;
-  if (sourceFormat !== FORMATS.CLAUDE && sourceFormat !== FORMATS.OPENAI) return false;
-  if (body?.cache_control) return true;
-  if (sourceFormat === FORMATS.CLAUDE && Array.isArray(body?.system) && body.system.some(b => b?.cache_control)) return true;
-  if (Array.isArray(body?.tools) && body.tools.some(t => t?.cache_control || t?.function?.cache_control)) return true;
-  return Array.isArray(body?.messages) && body.messages.some(m =>
-    m?.cache_control || (m?.role !== ROLE.TOOL &&
-      (Array.isArray(m?.content) ? m.content.some(b => b?.cache_control) : m?.content?.cache_control)));
+  const responses = sourceFormat === FORMATS.OPENAI_RESPONSES;
+  const native = sourceFormat === FORMATS.CLAUDE;
+  if (!responses && !native && sourceFormat !== FORMATS.OPENAI) return false;
+  if (body?.cache_control != null || (!native && body?.prompt_cache_options?.mode === "explicit")) return true;
+  if (native && Array.isArray(body?.system) && body.system.some(nativeHasCache)) return true;
+  if (Array.isArray(body?.tools) && body.tools.some(toolHasCache)) return true;
+  if (sourceFormat === FORMATS.OPENAI && Array.isArray(body?.functions) && body.functions.some(toolHasCache)) return true;
+  const hasMarker = native ? nativeHasCache : contentHasCache;
+  const entries = responses ? body?.input : body?.messages;
+  if (!Array.isArray(entries)) return false;
+  for (const item of entries) {
+    if (!item) continue;
+    if (responses && item.type && item.type !== RESPONSES_ITEM.MESSAGE) {
+      if ((item.type === RESPONSES_ITEM.FUNCTION_CALL_OUTPUT || item.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL_OUTPUT) &&
+          item.cache_control != null) return true;
+      if (item.type === RESPONSES_ITEM.ADDITIONAL_TOOLS && Array.isArray(item.tools) && item.tools.some(toolHasCache)) return true;
+      continue;
+    }
+    if (item.cache_control != null) return true;
+    if (item.role === ROLE.TOOL) continue;
+    if (!native && Array.isArray(item.tool_calls) && item.tool_calls.some(toolHasCache)) return true;
+    if (Array.isArray(item.content) ? item.content.some(hasMarker) : hasMarker(item.content)) return true;
+  }
+  return false;
 }
 
 // Automatic caching walks back over ineligible blocks, including a
@@ -137,7 +166,7 @@ function limitCallerCacheMarkers(body, validate = false) {
   let local = false;
   const check = (block, prefix, index) => {
     const marker = block?.cache_control;
-    if (!marker) return;
+    if (marker == null) return;
     count++;
     if (!validate) return;
     // Messages caches in tools → system → messages order, not JSON key order.
@@ -155,23 +184,23 @@ function limitCallerCacheMarkers(body, validate = false) {
   };
   if (Array.isArray(body.tools)) for (const [index, tool] of body.tools.entries()) {
     if (isDeferredTool(tool)) delete tool.cache_control;
-    else if (tool?.cache_control) check(tool, "tools.", index);
+    else if (tool?.cache_control != null) check(tool, "tools.", index);
   }
   if (Array.isArray(body.system)) for (const [index, block] of body.system.entries()) {
-    if (!block?.cache_control) continue;
+    if (block?.cache_control == null) continue;
     if (!cacheableBlock(block)) delete block.cache_control;
     else check(block, "system.", index);
   }
   if (Array.isArray(body.messages)) for (const [i, message] of body.messages.entries()) {
     if (!Array.isArray(message?.content)) continue;
     for (const [index, block] of message.content.entries()) {
-      if (!block?.cache_control) continue;
+      if (block?.cache_control == null) continue;
       if (!cacheableBlock(block) || (message.role === ROLE.SYSTEM && message.clear_at === "next_user_message")) {
         delete block.cache_control;
       } else check(block, `messages.${i}.content.`, index);
     }
   }
-  if (body.cache_control) {
+  if (body.cache_control != null) {
     check(body, "", null);
     const explicit = validate && count > 1 && automaticCacheTarget(body);
     if (explicit && (explicit.ttl ?? "5m") !== (body.cache_control.ttl ?? "5m")) {
@@ -180,7 +209,7 @@ function limitCallerCacheMarkers(body, validate = false) {
       });
     }
   }
-  if (count > 4) capCacheControlBlocks(body, body.cache_control ? 3 : 4);
+  if (count > cacheLimit(body)) capCacheControlBlocks(body);
 }
 
 // Trim every marker past the 4-marker budget. The head anchors (last system
@@ -188,7 +217,8 @@ function limitCallerCacheMarkers(body, validate = false) {
 // of the other markers in document order. A plain "keep the last 4 in document
 // order" rule would drop the head anchors first — they lead document order, yet
 // they are exactly what re-anchoring exists to pin.
-function capCacheControlBlocks(body, available = 4) {
+function capCacheControlBlocks(body) {
+  let available = cacheLimit(body) - (body.cache_control ? 1 : 0);
   const systemHead = Array.isArray(body.system) ? body.system.findLast(cacheableBlock) : null;
   const toolHead = body.tools?.[lastCacheableToolIndex(body.tools)];
   if (systemHead?.cache_control) available--;
@@ -273,9 +303,21 @@ function validClaudeBlock(block) {
   return block.type !== CLAUDE_BLOCK.THINKING || isValidClaudeSignature(block.signature);
 }
 
+function overridesClaudeEffort(body, provider, requestedModel) {
+  const { cleanModel, override } = parseSuffix(requestedModel);
+  // For 5.6, automatic effort is represented by omission. Re-merging the
+  // previous output_config must not restore a paid explicit effort.
+  if (override?.mode === "auto" && body.output_config?.effort != null && claude56Family(provider, cleanModel)) {
+    const { effort, ...other } = body.output_config;
+    if (Object.keys(other).length) body.output_config = other;
+    else delete body.output_config;
+  }
+  return !!override;
+}
+
 // Normalize both native and translated content before merging or anchoring.
 // Preserve native effort-only updates and signed thinking with omitted text.
-function normalizeClaudeHistory(body, preserveSystemMessages, checkThinking) {
+function normalizeClaudeHistory(body, preserveSystemMessages, checkThinking, overrideEffort) {
   if (Array.isArray(body.system)) {
     const system = cleanClaudeBlocks(body.system, "system");
     if (system.length) body.system = system;
@@ -284,7 +326,8 @@ function normalizeClaudeHistory(body, preserveSystemMessages, checkThinking) {
   if (!Array.isArray(body.messages)) return;
   const messages = [];
   let folded;
-  for (const [index, msg] of body.messages.entries()) {
+  for (const [index, original] of body.messages.entries()) {
+    let msg = original;
     if (!msg || typeof msg !== "object") {
       throw Object.assign(new Error("Claude messages must be objects."), { code: "unsupported_parameter", param: `messages.${index}` });
     }
@@ -294,6 +337,14 @@ function normalizeClaudeHistory(body, preserveSystemMessages, checkThinking) {
       if (checkThinking && msg.role === ROLE.ASSISTANT && !msg.content.every(validClaudeBlock)) {
         msg.content = msg.content.filter(validClaudeBlock);
       }
+    }
+    // A model suffix supersedes per-turn effort, not unrelated directives
+    // or the caller's system text. Normal content cleanup below drops only
+    // empty messages that no longer carry any output configuration.
+    if (overrideEffort && msg.role === ROLE.SYSTEM && msg.output_config && Object.hasOwn(msg.output_config, "effort")) {
+      const { effort, ...remaining } = msg.output_config;
+      const { output_config, ...rest } = msg;
+      msg = Object.keys(remaining).length ? { ...rest, output_config: remaining } : rest;
     }
     if (msg.role === ROLE.SYSTEM && !preserveSystemMessages) {
       // Unsupported system turns stay at their point in history. Copy the
@@ -326,7 +377,21 @@ function normalizeClaudeHistory(body, preserveSystemMessages, checkThinking) {
     folded = null;
     messages.push(msg);
   }
-  body.messages = messages;
+  // Stripping an invalid leading history block can expose an effort-only
+  // update as messages[0]. At that point it applies from the start; it is
+  // not an initial system prompt. Never hoist instructions or scoped updates.
+  let start = 0;
+  if (preserveSystemMessages && checkThinking) {
+    while (start < messages.length - 1) {
+      const message = messages[start];
+      const config = message.output_config;
+      if (message.role !== ROLE.SYSTEM || hasValidContent(message) || message.clear_at != null ||
+          typeof config?.effort !== "string" || Object.keys(config).length !== 1) break;
+      start++;
+    }
+    if (start) body.output_config = { ...body.output_config, effort: messages[start - 1].output_config.effort };
+  }
+  body.messages = start ? messages.slice(start) : messages;
 }
 
 // DeepSeek requires an unsigned thinking field on tool turns. This is its
@@ -359,7 +424,7 @@ function validateClaudeThinkingContinuity(body, rawHeaders) {
   }
   // An interrupted final call is completed below with an error result, so it
   // needs the same integrity check before invalid history could be discarded.
-  if (!returnedTools && (hasTail || wantsAssistantPrefill(rawHeaders))) return;
+  if (!returnedTools && !hasTail && wantsAssistantPrefill(rawHeaders)) return;
   let hasCalls = false;
   for (let i = assistantIndex; i >= 0; i--) {
     const message = messages[i];
@@ -411,12 +476,6 @@ function applyClaudeModelRestrictions(body, model, provider = null) {
       (body.output_config?.effort === "xhigh" || body.output_config?.effort === "max")) {
     body.output_config = { ...body.output_config, effort: "high" };
   }
-  if (caps.forcedToolChoice === false &&
-      (body.tool_choice?.type === "any" || body.tool_choice?.type === "tool")) {
-    throw Object.assign(new Error("This model does not support forced tool use. Choose auto, none, or another model."), {
-      code: "unsupported_parameter", param: "tool_choice",
-    });
-  }
   return caps;
 }
 
@@ -426,9 +485,9 @@ function applyClaudeModelRestrictions(body, model, provider = null) {
 // 2. output_config.effort → unsupported on those same Haiku routes
 // 3. Legacy routes fold role "system" messages; documented stable canonical
 //    models and explicit native opt-ins retain history and prefix continuity.
-export function normalizeClaudePassthrough(body, model = "", rawHeaders = null, provider = null) {
+export function normalizeClaudePassthrough(body, model = "", rawHeaders = null, provider = null, requestedModel = model || body?.model) {
   if (!body || typeof body !== "object") return body;
-  validateClaude56Request(provider, model || body.model, body, rawHeaders);
+  validateClaude56Request(provider, requestedModel, body, rawHeaders);
   const preserveSystemMessages = preservesClaudeSystemMessages(rawHeaders, provider, model || body.model);
   const adaptiveUnsupported = isAdaptiveThinkingUnsupported(model || body.model, provider);
 
@@ -451,7 +510,7 @@ export function normalizeClaudePassthrough(body, model = "", rawHeaders = null, 
 
   const originalLastRole = Array.isArray(body.messages) ? body.messages[body.messages.length - 1]?.role : undefined;
 
-  normalizeClaudeHistory(body, preserveSystemMessages, !provider || officialMessages(provider));
+  normalizeClaudeHistory(body, preserveSystemMessages, !provider || officialMessages(provider), overridesClaudeEffort(body, provider, requestedModel));
   if (Array.isArray(body.tools)) {
     for (let index = 0; index < body.tools.length; index++) body.tools[index] = normalizeClaudeToolSchema(body.tools[index], index);
   }
@@ -493,7 +552,7 @@ export function normalizeClaudePassthrough(body, model = "", rawHeaders = null, 
   }
 
   applyAssistantPrefillPolicy(body, rawHeaders);
-  applyClaudeModelRestrictions(body, model || body.model, provider);
+  normalizeToolPolicy(body, applyClaudeModelRestrictions(body, stripThinkingSuffix(model || body.model), provider));
   if (officialMessages(provider)) limitCallerCacheMarkers(body, true);
   return body;
 }
@@ -545,7 +604,7 @@ function markFinalToolResults(body) {
   if (last?.role !== ROLE.USER || !Array.isArray(last.content)) return false;
   if (!last.content.some((block) => block?.type === CLAUDE_BLOCK.TOOL_RESULT)) return false;
   if (last.content.some((block) => block?.cache_control)) return false;
-  if (countCacheControlBlocks(body) >= 4) return false;
+  if (countCacheControlBlocks(body) >= cacheLimit(body)) return false;
   return markLastCacheableBlock(last);
 }
 
@@ -561,7 +620,7 @@ export function anchorClaudeCache(body, preserveCallerCache = false) {
   }
   // On native Messages, explicit markers select both a billable duration
   // and the exact cached prefix. This includes the top-level automatic marker.
-  if (preserveCallerCache) {
+  if (preserveCallerCache || body.cache_control != null) {
     limitCallerCacheMarkers(body);
     return body;
   }
@@ -613,11 +672,8 @@ export function anchorClaudeCache(body, preserveCallerCache = false) {
     }
   }
 
-  // Budget guard AFTER the head anchors: with the last system block and last
-  // tool pinned, at most 2 slots remain. At >= 4 markers the client has spent
-  // the rest of the budget and every remaining marker is itself a valid
-  // breakpoint — re-anchoring the tail could only exceed 4, so trim instead.
-  if (countCacheControlBlocks(body) >= 4) {
+  // Keep head anchors and the newest tail breakpoints within the budget.
+  if (countCacheControlBlocks(body) >= cacheLimit(body)) {
     capCacheControlBlocks(body);
     return body;
   }
@@ -676,18 +732,38 @@ export function clampClaudeOutputTokens(body, ceiling) {
   if (Number.isSafeInteger(ceiling) && ceiling > 0 && body.max_tokens > ceiling) body.max_tokens = ceiling;
 }
 
+// Resolve against the declarations actually going to the endpoint. Filtering
+// a selected built-in must not silently turn a forced call into a text reply.
+function normalizeToolPolicy(body, caps) {
+  if (body.tools != null && !Array.isArray(body.tools)) {
+    throw Object.assign(new Error("Supply an array of tool declarations."), { code: "unsupported_parameter", param: "tools" });
+  }
+  if (body.tool_choice == null && body.parallel_tool_calls == null && body.function_call == null) return;
+  const choice = claudeToolChoice(body.tool_choice, body.parallel_tool_calls, body, body.function_call);
+  if (caps.forcedToolChoice === false && (choice.type === "any" || choice.type === "tool")) {
+    throw Object.assign(new Error("This model does not support forced tool use. Choose auto, none, or another model."), {
+      code: "unsupported_parameter", param: "tool_choice",
+    });
+  }
+  if (body.tools?.length || countClaudeInlineTools(body) || continuesClaudeThread(body)) body.tool_choice = choice;
+  else delete body.tool_choice;
+  delete body.parallel_tool_calls;
+  delete body.function_call;
+}
+
 // Prepare request for Claude format endpoints
 // - Cleanup cache_control
 // - Filter empty messages
 // - Preserve native signed thinking; never synthesize signatures
 // - Fix tool_use/tool_result ordering
-export function prepareClaudeRequest(body, provider = null, rawHeaders = null, preserveCallerCache = false, resolvedModel = body.model) {
+export function prepareClaudeRequest(body, provider = null, rawHeaders = null, preserveCallerCache, resolvedModel = body.model) {
   validateClaude56Request(provider, resolvedModel, body, rawHeaders);
+  preserveCallerCache ??= usesCallerClaudeCache(FORMATS.CLAUDE, FORMATS.CLAUDE, provider, body);
   if (officialMessages(provider)) validateClaudeThinkingContinuity(body, rawHeaders);
   const preserveSystemMessages = preservesClaudeSystemMessages(rawHeaders, provider, resolvedModel);
   const filtersOutputConfig = PROVIDERS[provider]?.quirks?.dropOutputConfig;
   // Same-format input can still carry the client's provider-prefixed model ID.
-  const modelCaps = applyClaudeModelRestrictions(body, filtersOutputConfig ? resolvedModel : body.model, provider);
+  const modelCaps = applyClaudeModelRestrictions(body, stripThinkingSuffix(resolvedModel), provider);
   // MiniMax's newer models accept only the effort member on the Messages wire.
   if (filtersOutputConfig) {
     const effort = body.output_config?.effort;
@@ -695,18 +771,15 @@ export function prepareClaudeRequest(body, provider = null, rawHeaders = null, p
     else delete body.output_config;
   }
 
-  // Clamp max_tokens to the model's real output ceiling. Models whose caps
-  // declare a higher maxOutput (e.g. Opus 4.8 / Sonnet 4.6 = 128000) are allowed
-  // up to it, so max-effort thinking gets full budget; others fall back to the
-  // conservative 64000 default.
-  clampClaudeOutputTokens(body, modelCaps.maxOutput || DEFAULT_MAX_TOKENS);
+  // An omitted-cap default is not an output ceiling on an unlisted model.
+  clampClaudeOutputTokens(body, modelCaps.maxOutput);
   if (provider === "claude" || modelCaps.thinkingFormat === "claude-budget" || modelCaps.thinkingFormat === "claude-adaptive") {
     reconcileClaudeThinkingBudget(body, supportsClaudeManualInterleaving(body, body.model));
   }
   const thinkingContext = getThinkingContext(body);
 
   const originalLastRole = Array.isArray(body.messages) ? body.messages.at(-1)?.role : undefined;
-  normalizeClaudeHistory(body, preserveSystemMessages, officialMessages(provider));
+  normalizeClaudeHistory(body, preserveSystemMessages, officialMessages(provider), overridesClaudeEffort(body, provider, resolvedModel));
 
   // 1. System: remove all cache_control, add only to last block with ttl 1h
   if (!preserveCallerCache && Array.isArray(body.system)) {
@@ -799,12 +872,9 @@ export function prepareClaudeRequest(body, provider = null, rawHeaders = null, p
       });
     }
 
-    // Remove tools array and tool_choice if empty after filtering
-    if (body.tools.length === 0) {
-      delete body.tools;
-      if (body.tool_choice && !countClaudeInlineTools(body)) delete body.tool_choice;
-    }
+    if (body.tools.length === 0 && !continuesClaudeThread(body)) delete body.tools;
   }
+  normalizeToolPolicy(body, modelCaps);
 
   // Anthropic itself reads images inside tool_result; other Anthropic-compatible
   // endpoints (OpenCode Go, Kimi, DeepSeek, GLM, MiniMax) accept image blocks

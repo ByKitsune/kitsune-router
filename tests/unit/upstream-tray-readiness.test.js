@@ -22,13 +22,13 @@ function loadCommonJs(filename, require, process) {
   return fixtureModule.exports;
 }
 
-function trayFixture({ legacy = false, display = ":synthetic", platform = "linux", onQuit } = {}) {
+function trayFixture({ legacy = false, deferred = false, display = ":synthetic", platform = "linux", onQuit } = {}) {
   let resolveReady, rejectReady, instance;
   const ready = new Promise((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
   class SysTray {
     constructor() {
       instance = this;
-      this._process = new EventEmitter();
+      if (!deferred) this._process = new EventEmitter();
       this.kill = vi.fn();
     }
     onClick(callback) { this.click = callback; }
@@ -125,6 +125,29 @@ describe("native tray startup acknowledgement", () => {
     expect(fixture.onError).toHaveBeenCalledOnce();
     expect(fixture.onError.mock.calls[0][0].message).toMatch(/after startup.*23/);
     expect(onQuit).not.toHaveBeenCalled();
+  });
+
+  it("observes a tray child published at handshake and rejects a late click after its pipe closes", async () => {
+    const onQuit = vi.fn();
+    const fixture = trayFixture({ onQuit, deferred: true });
+    fixture.instance._process = new EventEmitter();
+    fixture.resolveReady();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fixture.onReady).toHaveBeenCalledOnce();
+    fixture.instance._process.emit("close", 12, null);
+    fixture.instance.click({ seq_id: 3 });
+    expect(fixture.onError).toHaveBeenCalledOnce();
+    expect(fixture.onError.mock.calls[0][0].message).toMatch(/after startup.*12/);
+    expect(onQuit).not.toHaveBeenCalled();
+  });
+
+  it("never acknowledges a tray that exited before publishing its handle", async () => {
+    const fixture = trayFixture({ deferred: true });
+    fixture.instance._process = Object.assign(new EventEmitter(), { exitCode: 86 });
+    fixture.resolveReady();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fixture.onReady).not.toHaveBeenCalled();
+    expect(fixture.onError.mock.calls[0][0].message).toMatch(/before startup.*86/);
   });
 
   it("leaves a long tray Quit drain and its final exit status to the owner", async () => {

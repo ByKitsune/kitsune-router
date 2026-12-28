@@ -10,6 +10,7 @@ import { connect as netConnect, createServer as createNetServer } from "node:net
 import { afterEach, describe, expect, it } from "vitest";
 import { Agent, fetch as undiciFetch } from "undici/index.js";
 import { createSocksConnect, isSocksProxyUrl } from "../../open-sse/utils/socksProxy.js";
+import { createUpstreamTransportPool } from "../../open-sse/utils/transportPool.js";
 
 const cleanups = [];
 afterEach(async () => {
@@ -116,6 +117,71 @@ describe("SOCKS dispatcher", () => {
     expect(isSocksProxyUrl("socks4://127.0.0.1:1080")).toBe(true);
     expect(isSocksProxyUrl("http://127.0.0.1:8080")).toBe(false);
     expect(isSocksProxyUrl(null)).toBe(false);
+  });
+
+  it("tunnels through the configured SOCKS4a endpoint and keeps proxy credentials off the HTTP request", async () => {
+    let authority;
+    let request;
+    const server = createNetServer(socket => {
+      socket.on("error", () => {});
+      let input = Buffer.alloc(0);
+      socket.on("data", bytes => {
+        input = Buffer.concat([input, bytes]);
+        if (!authority) {
+          const userEnd = input.indexOf(0, 8);
+          const hostEnd = userEnd < 0 ? -1 : input.indexOf(0, userEnd + 1);
+          if (hostEnd < 0) return;
+          authority = {
+            version: input[0], command: input[1], port: input.readUInt16BE(2),
+            user: input.toString("utf8", 8, userEnd), host: input.toString("utf8", userEnd + 1, hostEnd),
+          };
+          input = Buffer.alloc(0);
+          socket.write(Buffer.from([0, 90, 0, 0, 0, 0, 0, 0]));
+          return;
+        }
+        if (!input.includes("\r\n\r\n")) return;
+        request = input.toString();
+        socket.end("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+      });
+    });
+    const port = await listen(server);
+    const pool = createUpstreamTransportPool({ connectTimeoutMs: 500 });
+    cleanups.push(() => pool.close({ timeoutMs: 200 }));
+    const dispatcher = await pool.getDispatcher({ proxyUrl: `socks4a://synthetic@127.0.0.1:${port}` });
+    const result = await undiciFetch("http://upstream.fixture.invalid:8080/chat", {
+      dispatcher, signal: AbortSignal.timeout(2000),
+    });
+    expect(await result.text()).toBe("ok");
+    expect(authority).toEqual({ version: 4, command: 1, port: 8080, user: "synthetic", host: "upstream.fixture.invalid" });
+    expect(request).toContain("GET /chat HTTP/1.1");
+    expect(request).not.toMatch(/synthetic|proxy-authorization/i);
+  });
+
+  it.each(["caller", "deadline"])("closes a stalled SOCKS5 greeting on %s cancellation", async mode => {
+    let connected;
+    let closed;
+    const greeting = new Promise(resolve => { connected = resolve; });
+    const disconnected = new Promise(resolve => { closed = resolve; });
+    const server = createNetServer(socket => {
+      socket.on("error", () => {});
+      socket.once("data", connected);
+      socket.once("close", closed);
+      socket.on("end", () => socket.end());
+    });
+    const port = await listen(server);
+    const pool = createUpstreamTransportPool({ connectTimeoutMs: mode === "caller" ? 10_000 : 150 });
+    cleanups.push(() => pool.close({ timeoutMs: 200 }));
+    const dispatcher = await pool.getDispatcher({ proxyUrl: `socks5h://127.0.0.1:${port}` });
+    const caller = new AbortController();
+    const reason = new Error("caller stopped during greeting");
+    const pending = undiciFetch("http://upstream.fixture.invalid/", { dispatcher, signal: caller.signal }).catch(error => error);
+    await greeting;
+    if (mode === "caller") caller.abort(reason);
+    const error = await pending;
+    if (mode === "caller") expect(error).toBe(reason);
+    else expect(error.cause?.code).toBe("UND_ERR_CONNECT_TIMEOUT");
+    await disconnected;
+    expect(pool.stats()).toMatchObject({ active: 0, queued: 0, pools: [{ connecting: 0 }] });
   });
 
   it("tunnels HTTP through a no-auth SOCKS5 proxy", async () => {

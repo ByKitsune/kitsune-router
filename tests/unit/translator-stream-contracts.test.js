@@ -381,7 +381,7 @@ describe("strict Chat stream tool identity", () => {
   });
 
   it.each(["deltas", "snapshot", "omitted"].flatMap(input => ["block_stop", "message_delta", "message_stop", "eof"].map(end => [input, end])))(
-    "emits Claude identity once with %s input flushed at %s", async (input, end) => {
+    "emits Claude identity once with %s initial input at %s", async (input, end) => {
       const expected = input === "deltas" ? CALLS : [
         { ...CALLS[0], arguments: input === "omitted" ? "{}" : '{"city":"Paris"}' },
         { ...CALLS[1], arguments: input === "omitted" ? "{}" : '{"node":{"node":1}}' },
@@ -399,7 +399,12 @@ describe("strict Chat stream tool identity", () => {
           delta: { type: "input_json_delta", partial_json: part === 0 ? call.arguments.slice(0, 13) : call.arguments.slice(13) },
         });
       }
-      if (input === "omitted") events.push({ type: "content_block_delta", index: 5, delta: { type: "input_json_delta", partial_json: "" } });
+      if (input === "omitted") {
+        // An omitted opening snapshot and an empty metadata fragment do not
+        // supply arguments. Both objects must come from the upstream stream.
+        events.push({ type: "content_block_delta", index: 5, delta: { type: "input_json_delta", partial_json: "" } });
+        for (const index of [5, 2]) events.push({ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: "{}" } });
+      }
       if (end === "block_stop") events.push({ type: "content_block_stop", index: 5 }, { type: "content_block_stop", index: 2 });
       if (end === "block_stop" || end === "message_delta") events.push({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 7 } });
       if (end !== "eof") events.push({ type: "message_stop" });
@@ -411,7 +416,10 @@ describe("strict Chat stream tool identity", () => {
         "0:0": { id: CALLS[0].id, name: "lookup", arguments: expected[0].arguments },
         "0:1": { id: CALLS[1].id, name: "lookup_many", arguments: expected[1].arguments },
       });
-      const toolDeltas = frames(wire).flatMap(frame => frame.data.choices || []).flatMap(choice => choice.delta?.tool_calls || []);
+      const choices = frames(wire).flatMap(frame => frame.data.choices || []);
+      expect(choices.filter(choice => choice.finish_reason).map(choice => choice.finish_reason))
+        .toEqual([end === "eof" ? "network_error" : "tool_calls"]);
+      const toolDeltas = choices.flatMap(choice => choice.delta?.tool_calls || []);
       for (const index of [0, 1]) {
         const calls = toolDeltas.filter(call => call.index === index);
         expect(calls.filter(call => call.id !== undefined)).toHaveLength(1);
@@ -692,7 +700,7 @@ describe("registered streaming tool argument and identity contracts", () => {
   it.each([F.OPENAI, F.CLAUDE])("uses a complete Responses tool snapshot exactly once when no argument delta exists for %s", async client => {
     const item = responseItems([CALLS[0]])[0];
     const wire = [
-      { type: "response.created", response: { id: "resp_snapshot", status: "in_progress" } },
+      { type: "response.created", response: { id: "resp_stream_contract", status: "in_progress" } },
       { type: "response.output_item.added", output_index: 0, item: { ...item, status: "in_progress", arguments: "" } },
       { type: "response.function_call_arguments.done", item_id: item.id, output_index: 0, arguments: ARGS_A },
       { type: "response.output_item.done", output_index: 0, item },
@@ -706,7 +714,7 @@ describe("registered streaming tool argument and identity contracts", () => {
   it.each([F.OPENAI, F.CLAUDE])("keeps native Responses custom input representable as JSON tool arguments for %s", async client => {
     const item = { type: "custom_tool_call", id: "ctc_contract", call_id: "call_program", name: "exec", input: PROGRAM, status: "completed" };
     const wire = [
-      { type: "response.created", response: { id: "resp_custom", status: "in_progress" } },
+      { type: "response.created", response: { id: "resp_stream_contract", status: "in_progress" } },
       { type: "response.output_item.added", output_index: 0, item: { ...item, input: "", status: "in_progress" } },
       { type: "response.custom_tool_call_input.delta", item_id: item.id, output_index: 0, delta: PROGRAM.slice(0, 17) },
       { type: "response.custom_tool_call_input.delta", item_id: item.id, output_index: 0, delta: PROGRAM.slice(17) },
@@ -765,7 +773,7 @@ describe("consumer-visible refusal and terminal semantics", () => {
   it.each([F.OPENAI, F.CLAUDE, F.OPENAI_RESPONSES])("preserves a refusal from native Responses through the %s stream consumer", async client => {
     const item = { type: "message", id: "msg_blocked", role: "assistant", status: "completed", content: [{ type: "refusal", refusal: "Cannot disclose that." }] };
     const wire = [
-      { type: "response.created", response: { id: "resp_refusal", status: "in_progress" } },
+      { type: "response.created", response: { id: "resp_stream_contract", status: "in_progress" } },
       { type: "response.output_item.added", output_index: 0, item: { ...item, status: "in_progress", content: [] } },
       { type: "response.refusal.delta", item_id: item.id, output_index: 0, content_index: 0, delta: "Cannot disclose " },
       { type: "response.refusal.delta", item_id: item.id, output_index: 0, content_index: 0, delta: "that." },

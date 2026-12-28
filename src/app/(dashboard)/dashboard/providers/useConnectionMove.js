@@ -6,7 +6,7 @@ export const CONNECTIONS_PER_PAGE = 40;
 
 // Both provider views pass absolute indexes, including a neighbor off the
 // current page. Never replay a write when the outcome is uncertain.
-export function useConnectionMove(providerId, connections, setConnections, reload) {
+export function useConnectionMove(providerId, connections, setConnections, reload, canMove) {
   const scope = useMemo(() => ({ providerId }), [providerId]);
   const current = useRef(null);
   const listRef = useRef(null);
@@ -14,15 +14,19 @@ export function useConnectionMove(providerId, connections, setConnections, reloa
   const moving = move?.scope === scope && move.pending;
 
   useLayoutEffect(() => {
-    current.current = { scope };
-    return () => { current.current = null; };
+    const controller = new AbortController();
+    current.current = { scope, signal: controller.signal };
+    return () => {
+      current.current = null;
+      controller.abort();
+    };
   }, [scope]);
 
   // Keep row callbacks stable on activation/proxy edits. Only use the order
   // from the committed render, not a render React may still discard.
   useLayoutEffect(() => {
     const view = current.current;
-    view.connections = connections;
+    view.connections = canMove ? connections : null;
     if (!moving && view.list) {
       const { list, button } = view;
       view.list = view.button = null;
@@ -30,11 +34,11 @@ export function useConnectionMove(providerId, connections, setConnections, reloa
         (button.isConnected && !button.disabled ? button : list).focus();
       }
     }
-  }, [scope, connections, moving]);
+  }, [scope, connections, moving, canMove]);
 
   const handleSwapPriority = useCallback(async (from, to) => {
     const view = current.current;
-    if (view?.scope !== scope || view.pending) return;
+    if (view?.scope !== scope || view.pending || !view.connections) return;
     const connection = view.connections[from];
     const neighbor = view.connections[to];
     if (connection?.provider !== providerId || neighbor?.provider !== providerId) return;
@@ -43,13 +47,13 @@ export function useConnectionMove(providerId, connections, setConnections, reloa
     view.button = view.list?.contains(document.activeElement) ? document.activeElement : null;
     setMove({ scope, pending: true });
     const result = await fetch(`/api/providers/${encodeURIComponent(connection.id)}`, {
-      method: "PUT", headers: { "Content-Type": "application/json" },
+      method: "PUT", headers: { "Content-Type": "application/json" }, signal: view.signal,
       body: JSON.stringify({ move: { provider: providerId, direction: from < to ? "down" : "up", neighborId: neighbor.id } }),
     }).then(response => response.ok ? response.json() : null).catch(() => null);
     if (current.current !== view) return;
 
     const failed = result?.connection?.id !== connection.id || result?.neighbor?.id !== neighbor.id;
-    const samePair = rows => rows[from]?.id === connection.id && rows[to]?.id === neighbor.id;
+    const samePair = rows => rows?.[from]?.id === connection.id && rows[to]?.id === neighbor.id;
     if (failed || result.connection.priority !== to + 1 || result.neighbor.priority !== from + 1
       || !samePair(view.connections)) {
       // A conflict, lost response or shifted position needs a fresh snapshot.

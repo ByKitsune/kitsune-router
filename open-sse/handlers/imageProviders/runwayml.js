@@ -1,15 +1,20 @@
 // Runway ML — async submit + /tasks/{id} polling
-import { nowSec, parseMediaError, readImageProviderJson, sizeToAspectRatio, fetchImageProvider, POLL_INTERVAL_MS, POLL_TIMEOUT_MS } from "./_base.js";
+import { nowSec } from "./_base.js";
+import { pollImageJob } from "./jobs.js";
+import { missingImage } from "./results.js";
 import { PROVIDER_MEDIA } from "../../providers/index.js";
-import { createAccountTransport } from "../../utils/accountTransport.js";
+import { getProviderModels } from "../../config/providerModels.js";
 
 const BASE_URL = PROVIDER_MEDIA["runwayml"]?.imageConfig?.baseUrl;
 
 export default {
-  async: true,
-  buildUrl: (model) => {
-    // Image models (gen4_image*) → text_to_image; video models → image_to_video
-    return `${BASE_URL}/${model.includes("image") ? "text_to_image" : "image_to_video"}`;
+  singleImage: true,
+  responseFormat: "url",
+  buildUrl: model => {
+    if (!getProviderModels("runwayml").some(row => row.id === model && row.kind === "image")) {
+      throw Object.assign(new Error("Unsupported image model on this route"), { code: "model_not_supported" });
+    }
+    return `${BASE_URL}/text_to_image`;
   },
   buildHeaders: (creds) => {
     const key = creds?.apiKey || creds?.accessToken;
@@ -20,35 +25,20 @@ export default {
     };
   },
   buildBody: (model, body) => {
-    const isVideo = !model.includes("image");
-    const ratio = sizeToAspectRatio(body.size);
-    if (isVideo) {
-      return { promptText: body.prompt, model, ratio, duration: 5, ...(body.image ? { promptImage: body.image } : {}) };
-    }
-    return { promptText: body.prompt, model, ratio, ...(body.image ? { referenceImages: [{ uri: body.image }] } : {}) };
+    const size = body.size == null || body.size === "auto" ? "1024x1024" : body.size;
+    if (!/^[1-9]\d{2,4}x[1-9]\d{2,4}$/.test(size)) throw new Error("Invalid image size");
+    return { promptText: body.prompt, model, ratio: size.replace("x", ":"), ...(body.image ? { referenceImages: [{ uri: body.image }] } : {}) };
   },
-  async parseResponse(response, { headers, clientSignal, observeUsage, transport = createAccountTransport(null, { signal: clientSignal }) }) {
-    const data = await readImageProviderJson(response, clientSignal);
-    observeUsage?.(data);
-    const { id } = data;
-    if (!id) throw new Error("Runway: no task id returned");
-    const taskUrl = `${BASE_URL}/tasks/${encodeURIComponent(id)}`;
-    const deadline = Date.now() + POLL_TIMEOUT_MS;
-    while (Date.now() < deadline) {
-      await transport.sleep(POLL_INTERVAL_MS);
-      const r = await fetchImageProvider(transport, taskUrl, { headers, signal: clientSignal });
-      if (!r.ok) {
-        const diagnostics = await parseMediaError(r, observeUsage, clientSignal);
-        throw Object.assign(new Error(diagnostics.message || `Runway status ${r.status}`), { upstreamStatus: r.status });
-      }
-      const s = await readImageProviderJson(r, clientSignal);
-      observeUsage?.(s);
-      clientSignal?.throwIfAborted();
-      if (s.status === "SUCCEEDED") return s;
-      if (s.status === "FAILED" || s.status === "CANCELLED") throw new Error(s.failure || "Runway task failed");
-    }
-    throw new Error("Runway polling timeout");
-  },
+  parseResponse: (response, options) => pollImageJob(response, options, data => {
+    if (typeof data.id !== "string" || !data.id.trim()) throw missingImage();
+    return {
+      url: `${BASE_URL}/tasks/${encodeURIComponent(data.id)}`,
+      result(value) {
+        if (value.status === "SUCCEEDED") return value;
+        if (!["PENDING", "RUNNING", "THROTTLED"].includes(value.status)) throw missingImage();
+      },
+    };
+  }),
   normalize: (responseBody) => {
     const outputs = Array.isArray(responseBody.output) ? responseBody.output : [];
     return { created: nowSec(), data: outputs.map((url) => ({ url })) };

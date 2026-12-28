@@ -31,7 +31,9 @@ export async function readTtsText(response, signal) {
   if (!response.body?.getReader && typeof response.text === "function") {
     const text = await response.text(); signal?.throwIfAborted(); return text;
   }
-  return (await readTtsBuffer(response, signal)).toString("utf8");
+  const bytes = await readTtsBuffer(response, signal);
+  if (!completeErrorFraming(response, bytes.length)) throw new MediaBodyError("invalid_media_body", "Incomplete speech provider response");
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
 }
 
 export async function readTtsJson(response, signal, audio) {
@@ -51,7 +53,8 @@ export async function streamingTtsAudio(response, format, signal, minBytes = 0, 
   let completeAudio;
   const audioCompleted = new Promise(resolve => { completeAudio = resolve; });
   const prefix = [];
-  const length = response.headers.get("content-encoding") ? null : response.headers.get("content-length");
+  const encoding = response.headers.get("content-encoding")?.toLowerCase();
+  const length = encoding && encoding !== "identity" ? null : response.headers.get("content-length");
   let received = 0;
   let consumerDeadline;
   const finish = (cancel = false, reason) => {
@@ -68,6 +71,14 @@ export async function streamingTtsAudio(response, format, signal, minBytes = 0, 
     output?.error(signal.reason);
   };
   signal?.addEventListener("abort", onAbort, { once: true });
+  const readNonempty = async () => {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done || chunk.value?.byteLength) return chunk;
+      // Empty chunks are not progress. Keep the original read deadline.
+      await new Promise(resolve => setImmediate(resolve));
+    }
+  };
   const read = async () => {
     let timer;
     try {
@@ -75,12 +86,11 @@ export async function streamingTtsAudio(response, format, signal, minBytes = 0, 
         timer = setTimeout(() => reject(new MediaBodyError("media_body_timeout", "TTS audio stream stalled")), FETCH_CONNECT_TIMEOUT_MS);
         timer.unref?.();
       });
-      const chunk = await Promise.race([reader.read(), stalled]);
-      if (length !== null) {
-        received += chunk.value?.byteLength || 0;
-        if (received > Number(length) || (chunk.done && received !== Number(length))) {
-          throw new MediaBodyError("invalid_media_body", "Incomplete TTS audio stream");
-        }
+      const chunk = await Promise.race([readNonempty(), stalled]);
+      received += chunk.value?.byteLength || 0;
+      if ((length !== null && received > Number(length))
+        || (chunk.done && (!completeErrorFraming(response, received) || (format === "pcm" && received % 2)))) {
+        throw new MediaBodyError("invalid_media_body", "Incomplete TTS audio stream");
       }
       return chunk;
     } finally {
@@ -89,6 +99,10 @@ export async function streamingTtsAudio(response, format, signal, minBytes = 0, 
   };
   try {
     signal?.throwIfAborted();
+    if (length !== null && (!/^\d+$/.test(length) || !Number.isSafeInteger(Number(length))
+      || Number(length) < minBytes || (format === "pcm" && Number(length) % 2))) {
+      throw new MediaBodyError("invalid_media_body", "Incomplete TTS audio stream");
+    }
     let bytes = 0;
     while (bytes < minBytes) {
       const { done, value } = await read();
@@ -162,14 +176,14 @@ export async function responseToBase64(res, defaultFormat = "mp3", signal, respo
     discardTtsBody(res);
     throw new MediaBodyError("invalid_media_body", "Unexpected audio response format");
   }
+  if (format === "pcm") minimum = Math.max(minimum, 2);
   if (responseFormat && responseFormat !== "json") {
     const contentType = binary ? OPENAI_SPEECH_MIME_TYPES[format] : res.headers.get("content-type");
     const streaming = await streamingTtsAudio(res, format, signal, minimum, contentType);
     if (streaming) return streaming;
   }
   const buf = await readTtsBuffer(res, signal);
-  const length = res.headers.get("content-length");
-  if (buf.byteLength < minimum || (length && !res.headers.has("content-encoding") && buf.length !== Number(length))) {
+  if (buf.byteLength < minimum || !completeErrorFraming(res, buf.length) || (format === "pcm" && buf.length % 2)) {
     throw new MediaBodyError("invalid_media_body", "Upstream returned empty or incomplete audio");
   }
   return { base64: buf.toString("base64"), format };

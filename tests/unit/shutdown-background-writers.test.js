@@ -14,6 +14,10 @@ const calls = vi.hoisted(() => ({
 }));
 
 vi.mock("open-sse/index.js", () => ({}));
+vi.mock("@/lib/db/index.js", () => ({ getDisabledByProvider: async () => [] }));
+vi.mock("open-sse/services/codexModels.js", () => ({
+  resolveCodexModels: async () => ({ complete: true, models: [{ id: "gpt-6-luna", kind: "llm", supported_in_api: true }] }),
+}));
 vi.mock("@/lib/localDb", () => ({
   getSettings: calls.settings, getProviderConnections: calls.connections, updateProviderConnection: calls.updateConnection,
   getProviderConnectionById: async id => {
@@ -35,8 +39,8 @@ vi.mock("open-sse/executors/index.js", () => ({ getExecutor: () => ({ execute: c
 vi.mock("@/shared/constants/config", () => ({ QUOTA_AUTOPING_CONFIG: {
   tickIntervalMs: 60000, pingLeadMs: 5000, refreshAheadMs: 300000, failureCooldownMs: 900000,
   providers: {
-    claude: { settingsKey: "claudeAutoPing", quotaKey: "session (5h)", pingModel: "fake-claude", pingMaxTokens: 1, pingText: "hi" },
-    codex: { settingsKey: "codexAutoPing", quotaKey: "session", pingModel: "fake-codex", pingText: "hi", pingWhenResetAtSlides: true, resetAtDriftMs: 30000 },
+    claude: { settingsKey: "claudeAutoPing", quotaKey: "session (5h)", pingModel: "claude-haiku-4-5-20251001", pingMaxTokens: 1, pingText: "hi" },
+    codex: { settingsKey: "codexAutoPing", quotaKey: "session", pingMaxTokens: 16, pingReasoningEffort: "none", pingText: "hi", pingWhenResetAtSlides: true, resetAtDriftMs: 30000 },
   },
 } }));
 vi.mock("@/lib/tunnel", () => ({
@@ -58,7 +62,10 @@ vi.mock("@/lib/schedulerLifecycle.mjs", () => ({ shutdownAllManaged: calls.manag
 vi.mock("../../src/lib/usageDb.js", () => ({ flushUsageQueue: calls.usage, flushRequestDetails: calls.details }));
 vi.mock("../../open-sse/utils/requestLogger.js", () => ({ flushRequestLogs: calls.logs }));
 vi.mock("../../open-sse/utils/transportPool.js", () => ({ closeUpstreamPools: calls.pools }));
-vi.mock("../../src/lib/db/driver.js", () => ({ closeDb: calls.close }));
+vi.mock("../../src/lib/db/driver.js", () => ({ closeDb: calls.close, getAdapterSync: () => ({}) }));
+vi.mock("@/lib/db/helpers/codexResetLease.js", () => ({
+  acquireCodexResetLease: () => ({ isCurrent: () => true, release: vi.fn() }),
+}));
 vi.mock("../../src/lib/modelCatalog/sync.js", () => ({ stopModelCatalogSync: calls.catalog }));
 
 const NOW = Date.parse("2026-01-01T12:00:00.000Z");
@@ -120,7 +127,7 @@ beforeEach(async () => {
     resetAt: calls.fetch.mock.calls.length ? "2026-01-01T17:00:00.000Z" : "2026-01-01T11:59:00.000Z",
     isActive: calls.fetch.mock.calls.length > 0, used: 1, total: 100,
   } } }));
-  calls.codexUsage.mockResolvedValue({ quotas: { session: { used: 1, total: 100, resetAt: "2026-01-01T17:01:00.000Z" } } });
+  calls.codexUsage.mockResolvedValue({ quotas: { session: { used: 0, total: 100, resetAt: "2026-01-01T17:01:00.000Z" } } });
   calls.fetch.mockImplementation(async () => Response.json({ type: "message", stop_reason: "end_turn", content: [] }));
   calls.execute.mockResolvedValue({ response: new Response("data: [DONE]\n\n") });
   calls.updateConnection.mockImplementation(async (id, patch) => Object.assign((await calls.connections()).find(row => row.id === id), patch));

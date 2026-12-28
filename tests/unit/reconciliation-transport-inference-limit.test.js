@@ -91,7 +91,8 @@ function request(body, headers = {}) {
 }
 const endpoints = [
   { name: "embeddings", call: () => handleEmbeddings(request({ model: "openai/embed", input: "hello" })) },
-  { name: "native Gemini TTS", call: () => gemini(request({ generationConfig: { responseModalities: ["AUDIO"], maxOutputTokens: 37 } }),
+  { name: "native Gemini TTS", call: () => gemini(request({ contents: [{ parts: [{ text: "hello" }] }],
+    generationConfig: { responseModalities: ["AUDIO"], maxOutputTokens: 37 } }),
     { params: Promise.resolve({ path: ["gemini-3.1-flash-tts-preview:generateContent"] }) }) },
 ];
 beforeEach(() => {

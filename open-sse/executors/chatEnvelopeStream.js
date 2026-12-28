@@ -10,7 +10,15 @@ const encoder = new TextEncoder();
 // Bound a native read, not the time a ready frame spends waiting for the
 // downstream consumer. The same pending read can outlive the preflight peek.
 async function watchedRead(reader, cursor) {
-  const timeout = cursor.received ? STREAM_STALL_TIMEOUT_MS : STREAM_FIRST_CHUNK_TIMEOUT_MS;
+  const grace = cursor.parser.completionGraceMs;
+  if (grace != null && !cursor.terminal) {
+    cursor.terminal = true;
+    cursor.waited = 0;
+  }
+  const budget = grace ?? (cursor.received ? STREAM_STALL_TIMEOUT_MS : STREAM_FIRST_CHUNK_TIMEOUT_MS);
+  const timeout = budget - cursor.waited;
+  if (timeout <= 0) return { stalled: true };
+  const started = performance.now();
   let stalled = false;
   const timer = setTimeout(() => {
     stalled = true;
@@ -20,9 +28,13 @@ async function watchedRead(reader, cursor) {
   try {
     const packet = await reader.read();
     if (stalled) return { stalled };
-    if (packet.value?.byteLength) cursor.received = true;
     return packet;
-  } finally { clearTimeout(timer); }
+  } finally {
+    clearTimeout(timer);
+    // A slowly dripped incomplete frame or heartbeat is not a new response
+    // deadline. Time spent paused at a downstream yield is not charged.
+    cursor.waited += performance.now() - started;
+  }
 }
 
 // Agent transports can report a rejection inside an HTTP success. The
@@ -41,6 +53,10 @@ async function nextFrame(reader, cursor, deadline) {
         events--;
         const frame = cursor.decode(next.value);
         if (!frame) continue;
+        if (!frame.metadata) {
+          cursor.received = true;
+          cursor.waited = 0;
+        }
         if (!deadline || !frame.metadata) return frame;
         (cursor.prefix ??= []).push(frame);
         continue;
@@ -54,7 +70,7 @@ async function nextFrame(reader, cursor, deadline) {
       reads = events = limits.chunks;
       continue;
     }
-    if (cursor.eof) return { eof: true };
+    if (cursor.eof) return cursor.onEof?.() ?? { eof: true };
     if (!cursor.tail) {
       const read = cursor.pendingRead ??= cursor.watchReads ? watchedRead(reader, cursor) : reader.read();
       const packet = deadline ? await Promise.race([read, deadline.expired]) : await read;
@@ -119,11 +135,15 @@ function interrupted(usage) {
   return { status: HTTP_STATUS.BAD_GATEWAY, noRetry: true, payload: usage ? { error, usage } : { error } };
 }
 
-export async function wrapChatEnvelopeStream(response, signal, { mode, parser, decode, limits = COMMANDCODE_PEEK_LIMITS, usage, watchReads = false }) {
+export async function wrapChatEnvelopeStream(response, signal, { mode, parser, decode, onEof, limits = COMMANDCODE_PEEK_LIMITS, usage, watchReads = false }) {
   if (!response.ok) return response;
-  if (!response.body) return envelopeErrorResponse(interrupted(usage?.()), response);
+  if (!response.body || response.status === 206 || response.headers.has("content-range")) {
+    void response.body?.cancel().catch(() => {});
+    signal?.throwIfAborted();
+    return envelopeErrorResponse(interrupted(usage?.()), response);
+  }
   const reader = response.body.getReader();
-  const cursor = { parser: parser ?? createSSEParser({ mode }), decode, limits, usage, watchReads, received: false,
+  const cursor = { parser: parser ?? createSSEParser({ mode }), decode, onEof, limits, usage, watchReads, received: false, waited: 0,
     events: null, tail: null, pendingRead: null, prefix: null, eof: false, closed: false };
   let first;
   let output;
@@ -206,7 +226,11 @@ export async function wrapChatEnvelopeStream(response, signal, { mode, parser, d
       } catch (error) {
         if (cursor.closed) return;
         close(error);
-        controller.error(error);
+        // The client already owns these headers. Preserve observed usage and
+        // emit an in-band failure, never the thrown transport/parser message.
+        const { payload, status } = interrupted(usage?.());
+        controller.enqueue(encoder.encode(sseChunk({ ...payload, error: { ...payload.error, status } }) + SSE_DONE));
+        controller.close();
       }
     },
     cancel: close,

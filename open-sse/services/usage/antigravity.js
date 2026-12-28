@@ -1,22 +1,31 @@
 import { parseQuotaTimestamp } from "../../utils/error.js";
 import { googleDescriptorVisible, googleField } from "../googleEligibility.js";
-import { parseResetTime } from "./shared.js";
 
 const QUOTA_FAMILIES = [
   { pattern: /argon/i, key: "argon", name: "Gemini 4 Argon" },
   { pattern: /gemini/i, key: "gemini", name: "Gemini" },
-  { pattern: /claude|gpt/i, key: "claude_gpt", name: "Claude / GPT" },
+  { pattern: /claude|gpt|\b3p(?:[-_ ]|$)/i, key: "claude_gpt", name: "Claude / GPT" },
 ];
 
 const label = value => typeof value === "string" ? value : "";
 
+const epochInteger = value => typeof value === "number" || (typeof value === "string" && /^\d+$/.test(value))
+  ? Number(value) : NaN;
+
 function quotaReset(value) {
-  if (typeof value === "number" || (typeof value === "string" && /^\d+$/.test(value))) {
-    const epoch = Number(value);
-    return Number.isSafeInteger(epoch) && epoch > 0 ? parseResetTime(epoch) : null;
+  let timestamp;
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const seconds = epochInteger(value.seconds);
+    const nanos = value.nanos === undefined ? 0 : value.nanos;
+    if (!Number.isSafeInteger(seconds) || !Number.isInteger(nanos) || nanos < 0 || nanos >= 1e9) return null;
+    timestamp = seconds * 1000 + Math.ceil(nanos / 1e6);
+  } else {
+    const epoch = epochInteger(value);
+    timestamp = Number.isSafeInteger(epoch) ? (epoch < 1e12 ? epoch * 1000 : epoch) : parseQuotaTimestamp(value);
   }
-  const timestamp = parseQuotaTimestamp(value);
-  return timestamp == null ? null : new Date(timestamp).toISOString();
+  // A protobuf Timestamp ends in year 9999, not at Date's extended-year
+  // limit. A microsecond counter is not a multi-millennium quota hold.
+  return timestamp > 0 && timestamp <= 253402300799999 ? new Date(timestamp).toISOString() : null;
 }
 
 /** The 1,000-point scale is a percentage, not a token allowance. Never
@@ -56,7 +65,8 @@ export function parseAntigravityQuotaSummary(data) {
       if (!googleDescriptorVisible(bucket)) continue;
       const name = `${label(googleField(bucket, "bucketId", "bucket_id"))} ${label(googleField(bucket, "displayName", "display_name"))}`;
       const hints = `${groupName} ${name}`;
-      const family = QUOTA_FAMILIES.find(({ pattern }) => pattern.test(hints));
+      const family = QUOTA_FAMILIES.find(({ pattern }) => pattern.test(name))
+        ?? QUOTA_FAMILIES.find(({ pattern }) => pattern.test(hints));
       if (!family || (bucket.window != null && typeof bucket.window !== "string")) continue;
       let window = bucket.window?.trim().toLowerCase();
       if (window === "5h") window = "session";

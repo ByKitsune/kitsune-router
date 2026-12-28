@@ -26,12 +26,24 @@ export default function createOpenAIEmbeddingAdapter(providerId) {
       }
       return { "Content-Type": "application/json", ...bearerAuth(creds), ...(cfg.headers || {}), ...extra, ...openAIKeyMediaHeaders(providerId, creds, cfg.baseUrl) };
     },
-    buildBody: (model, { input, encoding_format, dimensions }) => {
+    buildBody: (model, params) => {
+      const { input, encoding_format, dimensions, input_type } = params;
       const body = { model, input };
-      if (encoding_format) body.encoding_format = encoding_format;
-      if (dimensions != null && dimensions !== "") {
-        const dim = Number(dimensions);
-        if (Number.isFinite(dim) && dim > 0) body.dimensions = dim;
+      // Voyage's default numeric representation is selected by omission;
+      // its only non-null encoding_format is base64. Jina uses embedding_type.
+      if (providerId === "jina-ai") body.embedding_type = encoding_format;
+      else if (encoding_format && (providerId !== "voyage-ai" || encoding_format !== "float")) body.encoding_format = encoding_format;
+      if (dimensions != null) {
+        if (providerId === "voyage-ai" || providerId === "mistral") body.output_dimension = dimensions;
+        else body.dimensions = dimensions;
+      }
+      if (input_type != null && ["nvidia", "voyage-ai", "openrouter"].includes(providerId)) body.input_type = input_type;
+      if (providerId === "voyage-ai" && params.truncation != null) body.truncation = params.truncation;
+      if (providerId === "nvidia" && params.modality != null) body.modality = params.modality;
+      if ((providerId === "nvidia" || providerId === "jina-ai") && params.truncate != null) body.truncate = params.truncate;
+      if (providerId === "jina-ai") {
+        if (params.task != null) body.task = params.task;
+        if (params.normalized != null) body.normalized = params.normalized;
       }
       return body;
     },

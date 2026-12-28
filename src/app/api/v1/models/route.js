@@ -1,4 +1,4 @@
-import { PROVIDER_MODELS, PROVIDER_ID_TO_ALIAS, getModelKind, getModelsByProviderId, isAdvertisedModel } from "@/shared/constants/models";
+import { PROVIDER_MODELS, PROVIDER_ID_TO_ALIAS, getModelsByProviderId, isAdvertisedModel } from "@/shared/constants/models";
 import {
   AI_PROVIDERS,
   getProviderAlias,
@@ -14,10 +14,11 @@ import { providerAccessDetails } from "open-sse/services/providerAccess.js";
 import { getDisabledModels } from "@/lib/disabledModelsDb";
 import { getDbImportGeneration } from "@/lib/db/helpers/importGeneration.js";
 import { providerPrefixError } from "@/shared/utils/providerNodePrefix";
+import { MODEL_LIMIT_FIELDS } from "@/shared/utils/providerCustomModels.js";
 import { createDisabledModelMatcher, disabledModelIdsByProvider } from "@/shared/utils/disabledModels.js";
 import { admissionModel, hasAccountModelAllowlist } from "@/shared/utils/enabledModels.js";
 import { parseSuffix } from "open-sse/translator/concerns/thinkingUnified.js";
-import { EFFORT_LEVELS } from "open-sse/translator/concerns/thinking.js";
+import { catalogSelector } from "@/shared/utils/catalogSelector.js";
 import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
 import { readKimchiToken } from "open-sse/config/kimchiConfig.js";
 import { COMMANDCODE_MAX_OUTPUT_TOKENS } from "open-sse/config/runtimeConfig.js";
@@ -31,9 +32,9 @@ import { resolveCursorModels } from "open-sse/services/cursorModels.js";
 import { resolveCodexModels } from "open-sse/services/codexModels.js";
 import { resolveGoogleOAuthModels } from "open-sse/services/googleOAuthModels.js";
 import { resolveZedModels } from "open-sse/shared/zedAuth.js";
-import { fetchProviderLiveModels } from "@/shared/utils/providerLiveModels";
+import { deriveModelsUrl, fetchProviderLiveModels } from "@/shared/utils/providerLiveModels";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
-import { capabilitiesFromServiceKind, DEFAULT_CAPABILITIES, getCapabilitiesForModel, withDeclaredCapabilities } from "open-sse/providers/capabilities.js";
+import { capabilitiesFromServiceKind, DEFAULT_CAPABILITIES, withDeclaredCapabilities } from "open-sse/providers/capabilities.js";
 import { canonicalizeProviderId as resolveProviderAlias, PROVIDER_IDENTITIES } from "open-sse/providers/identity.js";
 import { applyReviewedCapabilities, getReviewedModelMetadata } from "open-sse/providers/metadata/reviewed.js";
 import { getPublicModelMetadata } from "@/lib/modelCatalog/publicMetadata.js";
@@ -41,8 +42,11 @@ import { inferModelKind } from "open-sse/providers/models/schema.js";
 import { isModelRetired } from "open-sse/providers/modelLifecycle.js";
 import { API_CORS_HEADERS } from "@/shared/utils/cors.js";
 import { getComboTokenLimits, isComboFullyRetired, memberId, visitComboRoutes } from "./comboLimits.js";
-import { activeProviderConnections, addEnabledModels, advertisedThinking, stripRoutingPrefix } from "./providerScope.js";
-import { getCurrentModelsResponse, getModelsCacheControl } from "@/lib/modelsResponseCache.js";
+import { declarationForKind, indexDeclaration, unlisted } from "./modelDeclarations.js";
+import { activeProviderConnections, addEnabledModels, stripRoutingPrefix, validThinkingLevels } from "./providerScope.js";
+import { chatReference, projectChatFacts } from "./chatFacts.js";
+import { captureModelsRead, getCurrentModelsResponse, getModelsCacheControl } from "@/lib/modelsResponseCache.js";
+import { waitForProbe } from "@/lib/network/probeResponse.js";
 import { errorResponse } from "open-sse/utils/error.js";
 
 // Per-provider live model resolvers. Each receives a connection record and
@@ -71,6 +75,7 @@ const LIVE_MODEL_RESOLVERS = {
   kiro: (conn, proxyOptions, scope) => resolveKiroModels(conn, { ...scope, proxyOptions, allowRefresh: false }),
   qoder: async (conn, proxyOptions) => {
     const result = await resolveQoderModels({
+      id: conn.id,
       apiKey: conn.apiKey,
       accessToken: conn.accessToken,
       refreshToken: conn.refreshToken,
@@ -79,9 +84,14 @@ const LIVE_MODEL_RESOLVERS = {
       providerSpecificData: conn.providerSpecificData || {}
     }, { proxyOptions });
     if (!result?.models?.length) return null;
-    return {
-      models: result.models,
-    };
+    // The resolver's convenience flags default missing values to false. Only
+    // a real boolean on this exact key should override the capability table.
+    for (const model of result.models) {
+      const native = result.rawConfigs?.get(model.id);
+      if (typeof native?.is_vl === "boolean") (model.capabilities ??= {}).vision = native.is_vl;
+      if (typeof native?.is_reasoning === "boolean") (model.capabilities ??= {}).reasoning = native.is_reasoning;
+    }
+    return { models: result.models };
   },
   kimchi: async (conn, proxyOptions) => {
     const result = await resolveKimchiModels({
@@ -112,6 +122,7 @@ const LIVE_MODEL_RESOLVERS = {
   },
   cursor: async (conn, proxyOptions) => {
     const result = await resolveCursorModels({
+      id: conn.id,
       accessToken: conn.accessToken,
       providerSpecificData: conn.providerSpecificData || {},
     }, { log: console, proxyOptions });
@@ -183,14 +194,14 @@ async function readLiveCatalog({ providerId, connection, resolver, providerModel
       if (live?.accountPolicyDenied) rejectCatalogAccess(providerAccessDetails(live.policyReason, providerId));
       // Only an explicitly complete empty catalog hides every static candidate.
       if (!Array.isArray(live?.models) || (!live.models.length && live.complete !== true)) return null;
-      return { models: live.models, replace: true };
+      return { models: live.models, replace: true, incomplete: live.complete === false };
     }
 
     // A complete API-key catalog supersedes offline additions, but not curated
     // seeds for service kinds the provider does not enumerate.
     const dropFallback = providerModels.some(model => model.catalogFallback);
     const models = await fetchProviderLiveModels(providerId, connection.apiKey, {
-      ...account.options, connection, proxyOptions, ...(dropFallback && { allowEmptyCatalog: true }),
+      ...account.options, connection, proxyOptions, allowEmptyCatalog: true,
     });
     if (!await account.isCurrent()) return unavailable;
     return Array.isArray(models) ? { models, dropFallback } : null;
@@ -277,18 +288,20 @@ function comboMatchesKinds(combo, kindFilter) {
   return kindFilter.includes(kind);
 }
 
-const LIVE_EFFORTS = new Set([...EFFORT_LEVELS, "none", "auto", "thinking", "ultra"]);
-
 // Known typed catalog fields only; absent values must not erase capability floors.
 function modelMetadata(row, live = false) {
   if (!row) return null;
   const caps = {};
-  const inputs = row.architecture?.input_modalities || row.input_modalities;
-  if (Array.isArray(inputs)) {
-    caps.vision = inputs.includes("image");
+  const inputs = row.architecture?.input_modalities ?? row.input_modalities;
+  if (Array.isArray(inputs) && inputs.length && inputs.every(value => typeof value === "string")) {
+    if (inputs.includes("image")) caps.vision = true;
+    else if (inputs.includes("text")) caps.vision = false;
     if (inputs.includes("audio")) caps.audioInput = true;
+    if (inputs.includes("video")) caps.videoInput = true;
+    if (inputs.includes("pdf")) caps.pdf = true;
   }
-  const contextWindow = row.contextWindow ?? row.contextLength ?? row.context_length ?? row.context_window;
+  const contextWindow = row.contextWindow ?? row.context_window
+    ?? (row.contextLengthEstimated === true ? undefined : row.contextLength ?? row.context_length);
   const maxInput = row.maxInput ?? row.maxInputTokens ?? row.max_input_tokens;
   const maxOutput = row.maxOutput ?? row.maxOutputTokens ?? row.max_completion_tokens ?? row.max_output_tokens;
   if (Number.isSafeInteger(contextWindow) && contextWindow > 0) caps.contextWindow = contextWindow;
@@ -299,25 +312,30 @@ function modelMetadata(row, live = false) {
   // Only public typed facts may enter the shared catalog and passive lookups.
   for (const fields of [row.capabilities, row.caps]) {
     if (!fields || typeof fields !== "object" || Array.isArray(fields)) continue;
+    for (const { key, aliases } of MODEL_LIMIT_FIELDS) {
+      if (Object.hasOwn(fields, key)) continue;
+      for (const alias of aliases) {
+        if (row.contextLengthEstimated === true && (alias === "contextLength" || alias === "context_length")) continue;
+        const value = fields[alias];
+        if (value === null || (Number.isSafeInteger(value) && value > 0)) {
+          caps[key] = value;
+          break;
+        }
+      }
+    }
     for (const [key, value] of Object.entries(fields)) {
       if (typeof value === "boolean" && (typeof DEFAULT_CAPABILITIES[key] === "boolean"
         || key === "structuredOutput" || key === "temperature" || key === "forcedToolChoice"
         || key === "thinking" || key === "agentic")) caps[key] = value;
       else if ((key === "contextWindow" || key === "maxInput" || key === "maxOutput")
         && (value === null || (Number.isSafeInteger(value) && value > 0))) caps[key] = value;
-      else if (key === "thinkingEfforts" && Array.isArray(value) && value.length <= LIVE_EFFORTS.size
-        && value.every(level => LIVE_EFFORTS.has(level))) caps.thinkingEfforts = value;
+      else if (key === "thinkingEfforts" && validThinkingLevels(value)) caps.thinkingEfforts = value;
+      else if (key === "fixedThinkingEffort" && validThinkingLevels([value])) caps.fixedThinkingEffort = value;
+      else if (key === "thinkingRange" && Number.isSafeInteger(value?.min) && value.min >= 0
+        && Number.isSafeInteger(value.max) && value.max >= value.min) caps.thinkingRange = { min: value.min, max: value.max };
     }
   }
   return caps;
-}
-
-// Strip client annotations only as a fallback: a literal account model may
-// itself include a parenthesized suffix.
-function undecoratedModel(id) {
-  const model = stripModelContextMarker(id).model;
-  const { cleanModel, override } = parseSuffix(model);
-  return override ? stripModelContextMarker(cleanModel).model : model;
 }
 
 function indexModelRow(index, row, staticRows) {
@@ -347,7 +365,7 @@ function addWebRoutes(addModel, kindFilter, provider, alias, isDisabled) {
 
 // Dispatch declarations and alias targets once in configuration order. A
 // canonical ID and an advertised prefix can both refer to the same provider.
-function indexOverlays(providers, customModels, modelAliases, resolveComboProvider, declaredModels) {
+function indexOverlays(providers, customModels, modelAliases) {
   const targets = Object.values(modelAliases || {});
   if (!customModels.length && !targets.length) return;
   const byPrefix = new Map();
@@ -365,18 +383,12 @@ function indexOverlays(providers, customModels, modelAliases, resolveComboProvid
     }
   }
   for (const row of customModels) {
-    if (!row?.id) continue;
-    const kind = getModelKind(row) || LLM_KIND;
-    const id = String(row.id).trim();
-    const declaration = { ...row, kind, id };
+    if (typeof row?.id !== "string" || !row.id.trim()) continue;
     const canonical = providers.get(resolveProviderAlias(row.providerAlias));
-    if (canonical) indexModelRow(canonical.customRows, declaration);
+    if (canonical) indexDeclaration(canonical.customRows, row, canonical);
+    if (Object.hasOwn(PROVIDER_IDENTITIES, row.providerAlias)) continue;
     for (const provider of byPrefix.get(row.providerAlias) || []) {
-      if (provider !== canonical && provider.outputAlias === row.providerAlias) indexModelRow(provider.customRows, declaration);
-    }
-    if (declaredModels && row.providerAlias && typeof row.id === "string" && (kind === LLM_KIND || kind === "imageToText")) {
-      const key = `${resolveComboProvider(row.providerAlias)}/${id}`;
-      if (kind === LLM_KIND || !declaredModels.has(key)) declaredModels.set(key, row);
+      if (provider !== canonical && provider.outputAlias === row.providerAlias) indexDeclaration(provider.customRows, row, provider);
     }
   }
   for (const value of targets) {
@@ -402,14 +414,19 @@ export async function buildModelsList(kindFilter, now = Date.now(), requestedId 
   // A failed configuration read must not publish or cache an unfiltered list.
   // Only upstream metadata is optional, after a provider has been selected.
   const selection = {};
-  return listModelsFromState(kindFilter, {
-    generation: getDbImportGeneration(), now, requestedId, selection, attempt,
-    connections: await getProviderConnections({}, selection),
+  const generation = getDbImportGeneration();
+  const connections = await getProviderConnections({}, selection);
+  const uncached = requestedId || !kindFilter.includes(LLM_KIND);
+  const current = uncached && selection.isCurrent && await captureModelsRead(selection, now);
+  const rows = await listModelsFromState(kindFilter, {
+    generation, now, requestedId, selection, attempt, connections,
     combos: await getCombos(),
     customModels: await getCustomModels(),
     modelAliases: await getModelAliases(),
     disabledByAlias: await getDisabledModels(),
   });
+  if (current && !current()) throw Object.assign(new Error("Model selection changed"), { code: "MODEL_DISCOVERY_CHANGED" });
+  return rows;
 }
 
 // Only the explicit inventory export projects all providers. It never loads
@@ -424,7 +441,7 @@ async function listModelsFromState(kindFilter, {
   connections, inventory = false, combos, customModels, modelAliases, disabledByAlias, selection, attempt,
   now = Date.now(), generation = getDbImportGeneration(), requestedId = null,
 }) {
-  const activeConnectionByProvider = activeProviderConnections(connections);
+  const activeConnectionByProvider = activeProviderConnections(connections, now);
   const hasNodes = connections.some(conn => conn.isActive !== false &&
     (isOpenAICompatibleProvider(conn.provider) || isAnthropicCompatibleProvider(conn.provider) || isCustomEmbeddingProvider(conn.provider)));
   const providerNodes = hasNodes ? await getProviderNodes() : [];
@@ -476,7 +493,7 @@ async function listModelsFromState(kindFilter, {
   const llmCombos = [];
   const retirementLevels = [];
   const directLookup = requestedId?.includes("/");
-  const comboProviders = requestedId && !directLookup ? new Set() : null;
+  const comboProviders = requestedId && !directLookup ? new Map() : null;
 
   // Combos first (filtered by kind). Web combos expose `kind` so AI knows search vs fetch.
   for (const combo of combos) {
@@ -493,7 +510,11 @@ async function listModelsFromState(kindFilter, {
     if (!combo.kind || combo.kind === LLM_KIND) {
       llmCombos.push({ combo, entry });
       if (comboProviders) visitComboRoutes(combo, retirementContext, route => {
-        comboProviders.add(resolveComboProvider(route.slice(0, route.indexOf("/"))));
+        const slash = route.indexOf("/");
+        const provider = resolveComboProvider(route.slice(0, slash));
+        let seats = comboProviders.get(provider);
+        if (!seats) comboProviders.set(provider, seats = []);
+        seats.push(route.slice(slash + 1));
       });
     }
     addModel(entry);
@@ -518,26 +539,33 @@ async function listModelsFromState(kindFilter, {
     const isDisabled = createDisabledModelMatcher(providerId, disabledModelIdsByProvider(disabledByAlias, providerId, staticAlias, outputAlias));
     // A disabled provider or selector must not trigger a probe or refresh.
     if (isDisabled("*") || (requestedModel && isDisabled(requestedModel))) continue;
+    if (comboProviders && !comboProviders.get(providerId).some(id =>
+      id && !isDisabled(id) && !isDisabled(admissionModel(providerId, id)) && !isModelRetired(providerId, id, now, LLM_KIND))) continue;
     const compatible = isOpenAICompatibleProvider(providerId) || isAnthropicCompatibleProvider(providerId);
     const resolver = LIVE_MODEL_RESOLVERS[providerId];
-    const connection = !compatible && catalogConnection(providerId, group, resolver);
+    const connection = !attempt?.passive && !compatible && catalogConnection(providerId, group, resolver);
     const account = connection && selectCatalogAccount(connection, { selection, read: id => getProviderConnectionById(id) });
     providers.set(providerId, {
       providerId, outputAlias, staticAlias, isDisabled, group, requestedModel, compatible, resolver, connection, account, attempt,
+      apiType: nodesByProvider.get(providerId)?.apiType ?? group?.primary.providerSpecificData?.apiType,
       providerModels: getModelsByProviderId(providerId), customRows: new Map(), aliasModelIds: [],
     });
   }
 
   const catalogModels = llmCombos.length ? new Map() : null;
-  const declaredModels = llmCombos.length ? new Map() : null;
-  indexOverlays(providers, customModels, modelAliases, resolveComboProvider, declaredModels);
+  indexOverlays(providers, customModels, modelAliases);
   await visitCatalogs(providers, generation, (provider, live) => {
     const { providerId, outputAlias, isDisabled, group, requestedModel, compatible, providerModels, customRows, aliasModelIds } = provider;
     if (live === unavailable || (group && !catalogAllowed(group.primary, providerId))) {
       providers.delete(providerId);
       return;
     }
+    // An unavailable live source cannot establish a definitive negative for
+    // a dynamic ID. Known fallback models remain usable during an outage.
     const staticRows = indexModelRows(providerModels);
+    if (attempt && requestedModel && provider.connection && (!live || live.incomplete)
+      && !staticRows.has(requestedModel) && !customRows.has(requestedModel)
+      && (provider.resolver || deriveModelsUrl(providerId))) attempt.incomplete = true;
     const providerInfo = AI_PROVIDERS[providerId];
     // Ollama and no-auth speech candidates are not always in the general
     // table. Use the same index to keep their kind and deduplicate by ID.
@@ -573,7 +601,7 @@ async function listModelsFromState(kindFilter, {
       for (const id of customRows.keys()) mergedModelIds.add(id);
       for (const id of aliasModelIds) {
         const target = admissionModel(providerId, id);
-        const modelId = mergedModelIds.has(target) || staticRows.has(target) ? target : undecoratedModel(target);
+        const modelId = catalogSelector(target, value => mergedModelIds.has(value) || staticRows.has(value));
         if (modelId) mergedModelIds.add(modelId);
       }
     }
@@ -589,14 +617,22 @@ async function listModelsFromState(kindFilter, {
       if (!kinds.size) kinds.add(isCustomEmbeddingProvider(providerId) ? "embedding" : inferKindFromUnknownModelId(modelId));
       let kind;
       for (const candidate of kinds) {
+        // A cold lookup requests all services to identify a bare combo. Its
+        // chat seats must still use chat facts, not a same-ID media sibling.
+        if (comboProviders && candidate !== LLM_KIND && candidate !== "imageToText") continue;
         if (!kindFilter.includes(candidate)
           && !(candidate === "imageToText" && kindFilter.includes(LLM_KIND))
           && !(candidate === LLM_KIND && kindFilter.includes("imageToText"))) continue;
         // With one kind, isAdvertisedModel already checks retirement. For a
         // multi-kind ID, a retired candidate must not mask the next kind.
         if (kinds.size > 1 && isModelRetired(providerId, modelId, now, candidate)) continue;
-        kind = candidate;
-        break;
+        // A cold all-kind lookup must agree with the warm Chat response,
+        // even if a same-ID embedding declaration was stored first.
+        if (!kind || candidate === LLM_KIND || candidate === "imageToText") kind = candidate;
+        if (!requestedModel || kind === LLM_KIND || kind === "imageToText") break;
+      }
+      if (!kind && catalogModels && !kinds.has(LLM_KIND) && !kinds.has("imageToText")) {
+        catalogModels.set(`${providerId}/${modelId}`, null);
       }
       if (!kind || isDisabled(modelId)) continue;
       const allowAsLlm = kind === "imageToText" && kindFilter.includes(LLM_KIND);
@@ -605,7 +641,7 @@ async function listModelsFromState(kindFilter, {
       // Without this the flag was UI-only and the id still reached clients (e.g.
       // deepseek/deepseek-v4-flash, a compatibility alias). A custom declaration
       // may expose a deprecated model up to its verified shutdown.
-      const customRow = custom?.get(kind) || (kind === LLM_KIND ? custom?.get("imageToText") : null);
+      const customRow = declarationForKind(custom, kind);
       const staticRow = registered?.get(kind);
       const liveRow = discovered?.get(kind);
       if (customRow) {
@@ -615,15 +651,11 @@ async function listModelsFromState(kindFilter, {
       // Unlisted models and prefix collisions can still supply a combo's
       // token limits, but need no public capability/price projection.
       const id = `${outputAlias}/${modelId}`;
-      const visible = customRow?.caps?.unlisted !== true && customRow?.unlisted !== true && !seenModelIds.has(id);
+      const visible = !comboProviders && !unlisted(customRow) && !seenModelIds.has(id);
       const comboMember = catalogModels && (kind === LLM_KIND || allowAsLlm);
       if (!visible && !comboMember) continue;
       const model = { id, object: "model", owned_by: outputAlias };
-      // Live-catalog resolvers (kiro/qoder/github/clinepass) mostly only return
-      // { id, name } — no per-model capability data. Fall back to the same
-      // pattern-matched capabilities the dashboard uses (useModelCaps.js) so
-      // dynamically-discovered LLM models still surface vision/reasoning/search/tools.
-      const staticCaps = kind === LLM_KIND || kind === "imageToText" ? getCapabilitiesForModel(providerId, modelId) : null;
+      const staticCaps = kind === LLM_KIND || kind === "imageToText" ? chatReference(providerId, modelId, staticRow) : null;
       const baseCaps = {
         ...applyReviewedCapabilities({
           ...(staticCaps
@@ -642,47 +674,21 @@ async function listModelsFromState(kindFilter, {
         const { contextWindow, maxInput, maxOutput } = reviewed.capabilities;
         Object.assign(baseCaps, { contextWindow, maxInput, maxOutput });
       }
-      const declared = customRow && {
-        ...(customRow.kind === "imageToText" ? capabilitiesFromServiceKind("imageToText") : {}),
-        ...modelMetadata(customRow),
-      };
+      const declared = modelMetadata(customRow);
       const caps = withDeclaredCapabilities(baseCaps, declared, providerId, modelId);
-      if (Number.isFinite(declared?.maxInput) && declared.maxInput > 0) caps.maxInput = declared.maxInput;
       if (kindFilter.includes("imageToText") && !kindFilter.includes(LLM_KIND)
         && (kind === LLM_KIND || kind === "imageToText") && !caps?.vision) continue;
+      if (comboMember) catalogModels.set(`${providerId}/${modelId}`, caps);
       if (visible) {
         const metadata = getPublicModelMetadata(providerId, modelId, caps, declared);
         if (metadata) model.metadata = metadata;
         if (caps) model.capabilities = caps;
-        if (kind === LLM_KIND || allowAsLlm) {
-          const thinking = advertisedThinking(caps);
-          if (thinking) model.thinking = thinking;
-        }
+        if (kind === LLM_KIND || allowAsLlm) projectChatFacts(model, caps);
+        addModel(model);
+        // An unambiguous stable node ID is routable even when clients are
+        // shown its display prefix. Do not infer ownership from the suffix.
+        if (attempt && requestedModel === modelId) attempt.matched ??= model;
       }
-      // Token limits under the snake_case names the OpenAI/OpenRouter
-      // convention uses. `capabilities.contextWindow` is camelCase and nested,
-      // so clients matching context_length find nothing, fall back to guessing
-      // the window from the model name, and guess high — a 372k model read as
-      // 1.05M never reaches its compaction threshold and hard-fails upstream.
-      // Emitted at top level because not every client recurses into nested
-      // objects; the camelCase `capabilities` block stays for compatibility.
-      if (kind === LLM_KIND || allowAsLlm) {
-        let contextWindow = caps?.contextWindow;
-        let maxOutput = caps?.maxOutput;
-        // Live-catalog and service-kind capabilities are usually partial
-        // (often just { tools: true }), so fill the gaps from the static
-        // table rather than emitting null and leaving clients to guess.
-        if (!Number.isFinite(contextWindow) || !Number.isFinite(maxOutput)) {
-          const kimiLiveModel = providerId === "kimi" && discovered;
-          if (!Number.isFinite(contextWindow) && !(kimiLiveModel && contextWindow === null)) contextWindow = staticCaps.contextWindow;
-          if (!Number.isFinite(maxOutput) && !(kimiLiveModel && maxOutput === null)) maxOutput = staticCaps.maxOutput;
-        }
-        if (Number.isFinite(contextWindow)) model.context_length = contextWindow;
-        if (Number.isFinite(caps?.maxInput) && caps.maxInput > 0) model.max_input_tokens = caps.maxInput;
-        if (Number.isFinite(maxOutput)) model.max_completion_tokens = maxOutput;
-      }
-      if (comboMember) catalogModels.set(`${providerId}/${modelId}`, model);
-      if (visible) addModel(model);
     }
 
     addWebRoutes(addModel, kindFilter, providerInfo, outputAlias, isDisabled);
@@ -711,19 +717,31 @@ async function listModelsFromState(kindFilter, {
       if (!provider || !raw || provider.isDisabled(raw)) return null;
       const target = admissionModel(providerId, raw);
       if ((provider.allowed && !provider.allowed.has(target)) || (target !== raw && provider.isDisabled(target))) return null;
-      const modelId = catalogModels.has(`${providerId}/${target}`) ? target : undecoratedModel(target);
+      const modelId = catalogSelector(target, value => catalogModels.has(`${providerId}/${value}`));
       if (!modelId || isModelRetired(providerId, modelId, now, LLM_KIND)) return null;
       const key = `${providerId}/${modelId}`;
-      const listed = catalogModels.get(key);
-      const limits = listed ? {
-        contextWindow: listed.context_length,
-        maxInput: listed.max_input_tokens,
-        maxOutput: listed.max_completion_tokens,
-      } : withDeclaredCapabilities(
-        getCapabilitiesForModel(providerId, modelId),
-        modelMetadata(declaredModels.get(key)),
-        providerId, modelId,
-      );
+      let limits = catalogModels.get(key);
+      if (limits === null) return null; // An explicitly different service, not a Chat seat.
+      if (!limits) {
+        // Saved passthroughs can constrain the envelope even if not listed,
+        // but an absent catalog row is not a model-family specification.
+        const reviewed = getReviewedModelMetadata(providerId, modelId);
+        if (reviewed?.limits?.routeAvailable === false) return null;
+        const { contextWindow, maxInput, maxOutput } = withDeclaredCapabilities(
+          applyReviewedCapabilities(chatReference(providerId, modelId), providerId, modelId, reviewed),
+          null, providerId, modelId,
+        );
+        limits = { contextWindow, maxInput, maxOutput };
+      }
+      if (modelId !== target && limits.reasoning) {
+        const unmarked = stripModelContextMarker(target).model;
+        const override = modelId !== unmarked && parseSuffix(unmarked).override;
+        if (override) {
+          const level = override.mode === "level" ? override.level : override.mode === "none" ? "none" : null;
+          const efforts = level && limits.thinkingEfforts?.includes(level) ? [level] : null;
+          limits = { ...limits, thinkingEfforts: efforts, thinkingRange: null, thinkingCanDisable: level === "none" };
+        }
+      }
       // An adapter's hard ceiling constrains a combo override. It is not
       // proof that the account or model supports that many output tokens.
       if (!limits.maxOutput) {
@@ -737,10 +755,8 @@ async function listModelsFromState(kindFilter, {
   const limitLevels = [];
   for (const { combo, entry } of llmCombos) {
     const limits = getComboTokenLimits(combo, comboContext, limitLevels);
-    if (limits.contextWindow) entry.context_length = limits.contextWindow;
-    if (limits.maxInput) entry.max_input_tokens = limits.maxInput;
-    if (limits.maxOutput) entry.max_completion_tokens = limits.maxOutput;
-    if (limits.contextWindow || limits.maxInput || limits.maxOutput) entry.capabilities = limits;
+    projectChatFacts(entry, limits);
+    if (Object.keys(limits).length) entry.capabilities = limits;
   }
 
   return models;
@@ -759,21 +775,31 @@ export async function OPTIONS() {
   });
 }
 
+// A published snapshot is deeply frozen by the revisioned cache. All readers
+// can share its immutable UTF-8 bytes but must own separate bodies and headers.
+// No TTL here: discovery still revalidates before every read. Avoid retaining
+// a second representation of unusually large catalogs.
+const publicLists = new WeakMap();
+const MAX_CACHED_LIST_BYTES = 2 * 1024 * 1024;
+
 /**
  * GET /v1/models - OpenAI compatible models list (LLM/chat models only by default).
  * For other capabilities use /v1/models/{kind} (image, tts, stt, embedding, image-to-text, web).
  */
-export async function GET() {
+export async function GET(request) {
   try {
-    const data = await getCurrentModelsResponse("v1-models", (now, attempt) => buildModelsList([LLM_KIND], now, null, attempt));
-    return Response.json({ object: "list", data }, {
-      headers: {
-        "Access-Control-Allow-Origin": "*",
-        "Cache-Control": getModelsCacheControl(Date.now()),
-      },
-    });
-  } catch (error) {
-    console.log("Error fetching models:", error);
+    const load = () => getCurrentModelsResponse("v1-models", (now, attempt) => buildModelsList([LLM_KIND], now, null, attempt));
+    const data = request?.signal ? await waitForProbe(load, request.signal) : await load();
+    const headers = { "Access-Control-Allow-Origin": "*", "Cache-Control": getModelsCacheControl(Date.now()) };
+    if (!Object.isFrozen(data)) return Response.json({ object: "list", data }, { headers });
+    let body = publicLists.get(data);
+    if (!body) {
+      body = new Blob([JSON.stringify({ object: "list", data })], { type: "application/json;charset=utf-8" });
+      if (body.size <= MAX_CACHED_LIST_BYTES) publicLists.set(data, body);
+    }
+    return new Response(body, { headers });
+  } catch {
+    if (request?.signal?.aborted) return new Response(null, { status: 499 });
     return errorResponse(500, "Model discovery is temporarily unavailable. Try again shortly.", { code: "model_discovery_unavailable" });
   }
 }

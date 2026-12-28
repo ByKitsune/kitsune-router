@@ -1,6 +1,21 @@
 import { REQUEST_DETAIL_TOKEN_FIELDS as TOKEN_FIELDS, validDetailCount } from "@/shared/constants/requestDetailTokens.js";
 
-const allFields = Object.values(TOKEN_FIELDS).flat();
+const WRITE_PERIODS = [
+  ["cache_creation_5m_tokens", "Cache Write (5m/default)"],
+  ["cache_creation_1h_tokens", "Cache Write (1h)"],
+  ["cache_write_30m_tokens", "Cache Write (OpenAI 30m)"],
+  ["cache_write_12h_tokens", "Cache Write (OpenAI 12h)"],
+];
+const allFields = [...Object.values(TOKEN_FIELDS).flat(), ...WRITE_PERIODS.map(([field]) => field)];
+
+// TTLs are recorded subsets, never additional input or an inferred default.
+export function cacheWriteDetails(tokens) {
+  const rows = [];
+  for (const [field, label] of WRITE_PERIODS) {
+    if (validDetailCount(tokens?.[field])) rows.push({ label, value: Number(tokens[field]).toLocaleString() });
+  }
+  return rows;
+}
 
 export function getTokenCount(tokens, kind) {
   const fields = TOKEN_FIELDS[kind];

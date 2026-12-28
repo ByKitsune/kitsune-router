@@ -238,7 +238,7 @@ describe("native Gemini authoritative usage through the real repository", () => 
   });
 
   it.each([undefined, {}, { ...metadata, estimated: true }, { ...metadata, promptTokenCount: "3" }, { ...metadata, prompt_token_count: 99 },
-    { ...metadata, totalTokenCount: 100 }, { promptTokenCount: 0, candidatesTokenCount: 0, totalTokenCount: 0 }])(
+    { ...metadata, totalTokenCount: 100 }, { promptTokenCount: 0, candidatesTokenCount: 0, totalTokenCount: 0, token_counts_partial: true }])(
     "does not fabricate exact usage from missing, estimated or contradictory counters %#", async raw => {
       await relay((_req, res) => { res.setHeader("Content-Type", "application/json"); res.end(JSON.stringify({ ...audio, usageMetadata: raw })); });
       await (await dispatch()).text();

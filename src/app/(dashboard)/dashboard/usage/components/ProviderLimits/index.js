@@ -18,6 +18,9 @@ import {
   getHiddenQuotaRows,
   getQuotaVisibilityKey,
   getConnectionLabel,
+  canEnableQuotaPing,
+  canUseCodexCredit,
+  formatResetTime,
   getBulkQuotaTargets,
   getQuotaOverview,
   moveQuotaProvider,
@@ -38,7 +41,7 @@ import {
   QUOTA_SORT_OPTIONS,
 } from "./utils";
 import Card from "@/shared/components/Card";
-import { ConfirmModal, EditConnectionModal, Modal } from "@/shared/components";
+import { Button, EditConnectionModal, Modal } from "@/shared/components";
 import { AI_PROVIDERS, USAGE_SUPPORTED_PROVIDERS } from "@/shared/constants/providers";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
 
@@ -107,7 +110,7 @@ function AutoRefresh({ session }) {
   );
 }
 
-function ProviderOverview({ groups, order, saveOrder, reorder }) {
+function ProviderOverview({ groups, order, saveOrder, reorder, now }) {
   const [unsaved, setUnsaved] = useState(false);
   const ids = groups.map(group => group.provider);
   function move(index, direction) {
@@ -127,12 +130,27 @@ function ProviderOverview({ groups, order, saveOrder, reorder }) {
             <div className="min-w-0">
               <span data-i18n-skip="" className="font-semibold text-text-main">{providerName(group.provider)}</span>
               <div className="flex flex-wrap gap-x-3">
+                <span>{translate("{count} accounts", {
+                  count: group.active + group.paused + group.off + (group.restricted || 0) + (group.needs_reauth || 0),
+                })}</span>
                 <span>{translate("{count} active", { count: group.active })}</span>
                 <span>{translate("{count} paused", { count: group.paused })}</span>
                 <span>{translate("{count} turned off", { count: group.off })}</span>
                 {!!group.restricted && <span>{translate("{count} restricted", { count: group.restricted })}</span>}
                 {!!group.needs_reauth && <span>{translate("Sign-in required: {count}", { count: group.needs_reauth })}</span>}
                 <span>{translate("{count} active with quota readings", { count: group.measured })}</span>
+                {!!group.empty && (
+                  <span className="font-medium text-red-700 dark:text-red-300">
+                    {translate("{name} remaining", { name: "0%" })}: {group.empty}
+                  </span>
+                )}
+                {group.nextResetAt && (
+                  <span><span>Reset</span>:{" "}
+                    <time dateTime={group.nextResetAt} title={formatCreditDate(group.nextResetAt)}>
+                      {formatResetTime(group.nextResetAt, now)}
+                    </time>
+                  </span>
+                )}
               </div>
               {group.totals.map(sum => (
                 <p key={sum.name} className="mt-1 text-text-main">
@@ -235,15 +253,22 @@ function formatCreditDate(value) {
   });
 }
 
-function formatTimeRemaining(value) {
+function formatTimeRemaining(value, now) {
   if (!value) return "N/A";
-  const diffMs = new Date(value).getTime() - Date.now();
+  const diffMs = new Date(value).getTime() - now;
   if (!Number.isFinite(diffMs)) return "N/A";
   if (diffMs <= 0) return "Expired";
-  const totalHours = Math.ceil(diffMs / (60 * 60 * 1000));
-  const days = Math.floor(totalHours / 24);
-  const hours = totalHours % 24;
-  return days > 0 ? `${days}d ${hours}h` : `${hours}h`;
+  return formatResetTime(value, now);
+}
+
+function creditStatus(credit, now) {
+  return credit.status === "available" && Date.parse(credit.expiresAt) <= now ? "expired" : credit.status;
+}
+
+// Keep keyboard focus inside the existing modal when a failed selection
+// replaces the confirmation footer. No trip back through a tooltip trigger.
+function focusCreditNotice(element) {
+  element?.focus();
 }
 
 export default function ProviderLimits() {
@@ -259,8 +284,9 @@ export default function ProviderLimits() {
   const [mutationError, setMutationError] = useState(null);
   const writing = useRef(false);
   const [resettingLimitId, setResettingLimitId] = useState(null);
-  const [resetConfirmState, setResetConfirmState] = useState(null);
-  const [resetCreditsState, setResetCreditsState] = useState(null);
+  const [resetDialog, setResetDialog] = useState(null);
+  const resetConfirmState = resetDialog?.confirm ? resetDialog : null;
+  const resetCreditsState = resetDialog && !resetDialog.confirm ? resetDialog : null;
   const [resetNotices, setResetNotices] = useState({});
   const resetRequestRef = useRef(null);
   const creditReadRef = useRef(null);
@@ -293,12 +319,30 @@ export default function ProviderLimits() {
   const providerOptions = current?.providerOptions || snapshot?.providerOptions || [];
 
   useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 30000);
-    return () => clearInterval(timer);
-  }, []);
+    // Wake at a known reset/expiry even with auto-refresh off. This only
+    // updates local presentation and controls; it never polls or generates.
+    let deadline = now + 30_000;
+    const consider = time => { if (time > now && time < deadline) deadline = time; };
+    for (const conn of current?.connections || []) {
+      if (conn.pausedUntil) consider(Date.parse(conn.pausedUntil));
+      const reading = current.quotaData[conn.id];
+      if (!reading) continue;
+      consider(reading.observedAt + REFRESH_INTERVAL_MS);
+      if (reading.creditExpiresAt) consider(Date.parse(reading.creditExpiresAt));
+      for (const row of reading.quotas || []) if (row.resetAt) consider(Date.parse(row.resetAt));
+    }
+    for (const credit of resetCreditsState?.data?.credits || []) {
+      if (credit.status === "available") consider(Date.parse(credit.expiresAt));
+    }
+    const timer = setTimeout(() => setNow(Date.now()), Math.max(1, deadline - Date.now()));
+    return () => clearTimeout(timer);
+  }, [now, current, resetCreditsState]);
 
   useEffect(() => {
-    const owner = createQuotaPage({ ...query, acceptPage, publish: state => setSnapshot({ query, ...state }) });
+    const owner = createQuotaPage({ ...query, acceptPage, publish: state => {
+      setNow(Date.now());
+      setSnapshot({ query, ...state });
+    } });
     session.current = owner;
     void owner.refresh("initial");
     return () => {
@@ -345,28 +389,39 @@ export default function ProviderLimits() {
     resetRequestRef.current?.controller.abort();
   }, []);
 
-  function closeResetCredits() {
+  function closeResetDialog(event) {
+    // close() queues a native event. A rapid reopen can already belong to
+    // another account when the event for the previous dialog is delivered.
+    if (event?.type === "close" && event.currentTarget.open) return;
+    if (resetRequestRef.current) resetRequestRef.current.dismissed = true;
     creditReadRef.current?.abort();
     creditReadRef.current = null;
-    setResetCreditsState(null);
+    setResetDialog(null);
   }
 
   async function handleViewCodexResetCredits(connection, notice = null) {
+    const owner = session.current;
+    if (!owner?.owns(connection) || getConnectionHoldStatus(connection)) return;
     creditReadRef.current?.abort();
     const read = new AbortController();
     creditReadRef.current = read;
-    setResetCreditsState({ connection, notice, loading: true });
+    setResetDialog({ connection, notice, loading: true });
     const unavailable = "Unable to load Codex reset credits.";
+    const signal = AbortSignal.any([read.signal, AbortSignal.timeout(30_000)]);
     try {
-      const response = await fetch(`/api/usage/${connection.id}/codex-reset-credits`, {
-        cache: "no-store", redirect: "error", signal: read.signal,
+      const response = await fetch(`/api/usage/${encodeURIComponent(connection.id)}/codex-reset-credits`, {
+        cache: "no-store", redirect: "error", signal,
       });
       const result = await response.json();
-      if (read.signal.aborted) return;
+      signal.throwIfAborted();
+      if (!owner.owns(connection)) {
+        setResetDialog({ connection, error: RESET_MESSAGES.connection_changed });
+        return;
+      }
       if (response.status !== 200 || !Number.isSafeInteger(result?.availableCount) || result.availableCount < 0
         || !Array.isArray(result.credits) || !result.credits.every((credit) => typeof credit?.status === "string")) {
         const error = RESET_MESSAGES[codexResetDenial(response.status, result)] || unavailable;
-        setResetCreditsState({ connection, notice, error });
+        setResetDialog({ connection, notice, error });
         return;
       }
       result.credits.sort((a, b) => {
@@ -374,55 +429,60 @@ export default function ProviderLimits() {
         const bTime = b.expiresAt ? Date.parse(b.expiresAt) : Number.POSITIVE_INFINITY;
         return aTime - bTime;
       });
-      setResetCreditsState({ connection, notice, data: result });
+      const checkedAt = Date.now();
+      const next = result.credits.find(credit => credit.status === "available" && Date.parse(credit.expiresAt) > checkedAt);
+      owner.observeCreditList(connection, next ? result.availableCount : 0, next?.expiresAt);
+      setNow(checkedAt);
+      setResetDialog({ connection, notice, data: result });
     } catch {
-      if (!read.signal.aborted) setResetCreditsState({ connection, notice, error: unavailable });
+      if (!read.signal.aborted) setResetDialog({ connection, notice, error: unavailable });
     }
-  }
-
-  function closeResetConfirmation() {
-    if (resetRequestRef.current) resetRequestRef.current.dismissed = true;
-    setResetConfirmState(null);
   }
 
   async function handleResetCodexLimit() {
     const connection = resetConfirmState?.connection;
     if (connection?.provider !== "codex" || resetRequestRef.current) return;
-    const latest = connections.find(row => row.id === connection.id);
-    if (!latest || latest.isActive === false || latest.updatedAt !== connection.updatedAt ||
-        getConnectionHoldStatus(latest) || isConnectionPaused(latest)) {
+    const owner = session.current;
+    const quota = quotaData[connection.id];
+    if (!owner?.owns(connection) || !canUseCodexCredit(connection, quota)
+        || quota.resetCreditCount !== resetConfirmState.resetCreditCount) {
       setResetNotices(prev => ({ ...prev, [connection.id]: "connection_changed" }));
-      setResetConfirmState(null);
+      setResetDialog(null);
       return;
     }
 
     // Acquire before awaiting or rendering: rapid confirmations share one spend.
     const request = { controller: new AbortController(), dismissed: false };
     resetRequestRef.current = request;
-    const { signal } = request.controller;
+    const signal = AbortSignal.any([request.controller.signal, AbortSignal.timeout(30_000)]);
     const { id } = connection;
     setResettingLimitId(id);
     setResetNotices((prev) => ({ ...prev, [id]: null }));
 
     let outcome;
     try {
-      const response = await fetch(`/api/usage/${id}/codex-reset-credits`, {
+      const response = await fetch(`/api/usage/${encodeURIComponent(id)}/codex-reset-credits`, {
         method: "POST", redirect: "error", cache: "no-store", signal,
       });
       outcome = codexResetOutcome(response.status, await response.json());
+      signal.throwIfAborted();
     } catch {
       // A lost or invalid receipt does not prove the credit was not consumed.
       outcome = "uncertain";
     }
-    if (signal.aborted) return;
-    setResetNotices((prev) => ({ ...prev, [id]: outcome }));
-    setResetConfirmState(null);
-    if (outcome === "reset" || outcome === "no_credit") {
-      // Never choose another credit here. Refresh the affected account only.
-      if (outcome === "no_credit" && !request.dismissed) {
+    if (request.controller.signal.aborted) return;
+    const current = owner.owns(connection);
+    setResetNotices((prev) => ({ ...prev, [id]: current ? outcome : "connection_changed" }));
+    if (!request.dismissed) {
+      if (current && outcome === "no_credit") {
+        // Keep one native dialog open. Closing the confirmation and opening
+        // a second dialog briefly restored focus to the old trigger, whose
+        // tooltip could consume Escape instead of dismissing the review.
         void handleViewCodexResetCredits(connection, RESET_MESSAGES.no_credit);
-      }
-      session.current?.load(connection, { supersede: true });
+      } else setResetDialog(null);
+    }
+    if (current && (outcome === "reset" || outcome === "no_credit")) {
+      owner.load(connection, { supersede: true });
     }
     resetRequestRef.current = null;
     setResettingLimitId(null);
@@ -626,7 +686,7 @@ export default function ProviderLimits() {
         </div>
 
         {overview.length > 0 && (
-          <ProviderOverview groups={overview} order={order} saveOrder={saveOrder}
+          <ProviderOverview groups={overview} order={order} saveOrder={saveOrder} now={now}
             reorder={providerFilter === "all" && !expiringFirst && overview.length > 1} />
         )}
         {!current?.error && hidden.size > 0 && (
@@ -729,9 +789,10 @@ export default function ProviderLimits() {
 
           // Use table layout for all providers
           const isInactive = conn.isActive === false;
-          const held = !!getConnectionHoldStatus(conn);
+          const held = !!(getConnectionHoldStatus(conn) || quota?.hold);
           const isCodex = conn.provider === "codex";
-          const resetCreditCount = quota?.resetCreditCount;
+          const resetCreditCount = quota?.creditExpiresAt && Date.parse(quota.creditExpiresAt) <= now
+            ? null : quota?.resetCreditCount;
           const resetUnavailable = resetCreditCount == null ? "Codex reset credit count unavailable" : "No Codex reset credits available";
           const resetNotice = isCodex && resetNotices[conn.id];
           const isResettingLimit = resettingLimitId === conn.id;
@@ -767,6 +828,7 @@ export default function ProviderLimits() {
                           <span data-i18n-skip="" className="max-w-full text-xs font-medium capitalize text-text-muted [overflow-wrap:anywhere]">{quota.plan}</span>
                         )}
                         {isInactive && <span className="text-xs font-medium text-text-muted">Turned off</span>}
+                        {quota?.quotaRestricted && <span className="text-xs font-medium text-amber-800 dark:text-amber-300">Unavailable</span>}
                       </div>
                       {paused && (
                         <p className="text-xs font-medium text-amber-800 dark:text-amber-300">
@@ -830,55 +892,43 @@ export default function ProviderLimits() {
                   <div className="quota-account-actions flex max-w-full shrink-0 flex-wrap items-center gap-1">
                     {isCodex && (
                       <>
-                        <Tooltip
-                          text={
+                        <button
+                          type="button"
+                          onClick={() => setResetDialog({ connection: conn, resetCreditCount, confirm: true })}
+                          disabled={!canUseCodexCredit(conn, quota, now) || rowBusy || Boolean(resettingLimitId)}
+                          title={resetCreditCount > 0 ? `Use one Codex reset credit. Available: ${resetCreditCount}` : resetUnavailable}
+                          aria-label={resetCreditCount > 0 ? `Use one Codex reset credit. ${resetCreditCount} available.` : resetUnavailable}
+                          className={`flex h-8 min-w-10 items-center justify-center gap-1 rounded-lg border px-2 text-[11px] font-medium tabular-nums transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary/60 disabled:cursor-not-allowed disabled:opacity-60 ${
                             resetCreditCount > 0
-                              ? `Use one Codex reset credit. Available: ${resetCreditCount}`
-                              : resetUnavailable
-                          }
+                              ? "border-primary/30 bg-primary/5 text-primary hover:bg-primary/10"
+                              : "border-black/10 bg-black/[0.02] text-text-muted dark:border-white/10 dark:hover:bg-white/[0.03]"
+                          }`}
                         >
-                          <button
-                            type="button"
-                            onClick={() => setResetConfirmState({ connection: conn, resetCreditCount })}
-                            disabled={isInactive || held || paused || !(resetCreditCount > 0) || isLoading || rowBusy || Boolean(resettingLimitId)}
-                            aria-label={
-                              resetCreditCount > 0
-                                ? `Use one Codex reset credit. ${resetCreditCount} available.`
-                                : resetUnavailable
-                            }
-                            className={`flex h-8 min-w-10 items-center justify-center gap-1 rounded-lg border px-2 text-[11px] font-medium tabular-nums transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary/60 disabled:cursor-not-allowed disabled:opacity-60 ${
-                              resetCreditCount > 0
-                                ? "border-primary/30 bg-primary/5 text-primary hover:bg-primary/10"
-                                : "border-black/10 bg-black/[0.02] text-text-muted dark:border-white/10 dark:bg-white/[0.03]"
-                            }`}
-                          >
-                            <span className={`material-symbols-outlined text-[15px] ${isResettingLimit ? "animate-spin" : ""}`}>
-                              {isResettingLimit ? "progress_activity" : "restart_alt"}
-                            </span>
-                            <span>{resetCreditCount ?? "—"}</span>
-                          </button>
-                        </Tooltip>
-                        <Tooltip text="View Codex reset credit expiry">
-                          <button
-                            type="button"
-                            onClick={() => handleViewCodexResetCredits(conn)}
-                            disabled={held || isLoading || rowBusy}
-                            aria-label="View Codex reset credit expiry"
-                            className="flex size-9 items-center justify-center rounded-lg border border-black/10 text-text-muted transition-colors hover:bg-black/5 hover:text-primary disabled:cursor-not-allowed disabled:opacity-50 dark:border-white/10 dark:hover:bg-white/5"
-                          >
-                            <span className="material-symbols-outlined text-[17px]">schedule</span>
-                          </button>
-                        </Tooltip>
+                          <span className={`material-symbols-outlined text-[15px] ${isResettingLimit ? "animate-spin" : ""}`}>
+                            {isResettingLimit ? "progress_activity" : "restart_alt"}
+                          </span>
+                          <span>{resetCreditCount ?? "—"}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleViewCodexResetCredits(conn)}
+                          disabled={held || isLoading || rowBusy}
+                          title="View Codex reset credit expiry"
+                          aria-label="View Codex reset credit expiry"
+                          className="flex size-9 items-center justify-center rounded-lg border border-black/10 text-text-muted transition-colors hover:bg-black/5 hover:text-primary disabled:cursor-not-allowed disabled:opacity-50 dark:border-white/10 dark:hover:bg-white/5"
+                        >
+                          <span className="material-symbols-outlined text-[17px]">schedule</span>
+                        </button>
                       </>
                     )}
                     {(isCodex || conn.provider === "claude") && conn.authType === "oauth" && (
                       <Tooltip text={AUTO_PING_TOOLTIP}>
                         <button
                           type="button"
-                          onClick={() => settings.setPing(conn, !pingEnabled)}
+                          onClick={() => settings.setPing(conn, !pingEnabled, () => session.current?.canEnablePing(conn))}
                           aria-label="Toggle auto-ping"
                           aria-pressed={pingEnabled}
-                          disabled={settings.busy || rowBusy || (!pingEnabled && (held || paused || isInactive))}
+                          disabled={settings.busy || rowBusy || (!pingEnabled && !canEnableQuotaPing(conn, quota, now))}
                           className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors hover:bg-black/5 disabled:opacity-50 dark:hover:bg-white/5 ${pingEnabled ? "text-primary" : "text-text-muted"}`}
                         >
                           <span className="material-symbols-outlined text-[18px]">bolt</span>
@@ -954,7 +1004,7 @@ export default function ProviderLimits() {
                       <Toggle
                         size="sm"
                         checked={conn.isActive ?? true}
-                        disabled={rowBusy || (isInactive && held)}
+                        disabled={rowBusy || (isInactive && (held || paused))}
                         aria-label={(conn.isActive ?? true) ? "Disable connection" : "Enable connection"}
                         onChange={isActive => changeAccounts([conn.id], { isActive })}
                       />
@@ -1140,39 +1190,34 @@ export default function ProviderLimits() {
         </div>
 
       )}
-      <ConfirmModal
-        isOpen={Boolean(resetConfirmState)}
-        onClose={closeResetConfirmation}
-        onConfirm={handleResetCodexLimit}
-        title="Reset Codex limit?"
-        message={
+      <Modal
+        isOpen={Boolean(resetDialog)}
+        onClose={closeResetDialog}
+        title={resetConfirmState ? "Reset Codex limit?" : "Codex Reset Credit Expiry"}
+        size={resetConfirmState ? "sm" : "xl"}
+        footer={resetConfirmState && (
           <>
+            <Button variant="ghost" onClick={closeResetDialog} disabled={Boolean(resettingLimitId)}>Cancel</Button>
+            <Button variant="danger" onClick={handleResetCodexLimit} loading={Boolean(resettingLimitId)}>Reset limit</Button>
+          </>
+        )}
+      >
+        {resetConfirmState && (
+          <p className="text-text-muted">
             <strong data-i18n-skip="" className="mb-2 block text-text-main [overflow-wrap:anywhere]">
-              {getConnectionLabel(resetConfirmState?.connection || {}) || "Codex account"}
+              {getConnectionLabel(resetConfirmState.connection) || "Codex account"}
             </strong>
             <span>Use the eligible Codex reset credit that expires first. This cannot be undone.</span>
-            <span className="mt-2 block text-sm"><span>Available credits:</span> {resetConfirmState?.resetCreditCount}</span>
-          </>
-        }
-        confirmText="Reset limit"
-        cancelText="Cancel"
-        variant="danger"
-        loading={Boolean(resettingLimitId)}
-      />
-
-      <Modal
-        isOpen={Boolean(resetCreditsState)}
-        onClose={closeResetCredits}
-        title="Codex Reset Credit Expiry"
-        size="xl"
-      >
+            <span className="mt-2 block text-sm"><span>Available credits:</span> {resetConfirmState.resetCreditCount}</span>
+          </p>
+        )}
         {resetCreditsState && (
           <div className="min-w-0 space-y-3">
             <p data-i18n-skip="" className="text-sm font-medium text-text-main [overflow-wrap:anywhere]">
               {getConnectionLabel(resetCreditsState.connection) || "Codex account"}
             </p>
             {resetCreditsState.notice && (
-              <p role="alert" className="rounded-lg bg-amber-500/10 px-3 py-2 text-sm text-amber-800 dark:text-amber-300">
+              <p ref={focusCreditNotice} tabIndex={-1} role="alert" className="rounded-lg bg-amber-500/10 px-3 py-2 text-sm text-amber-800 dark:text-amber-300">
                 {resetCreditsState.notice}
               </p>
             )}
@@ -1187,13 +1232,16 @@ export default function ProviderLimits() {
               </div>
             ) : (
               <>
-                <p className="text-sm text-text-muted"><span>Available credits:</span> {resetCreditsState.data.availableCount}</p>
+                <p className="text-sm text-text-muted"><span>Available credits:</span> {Math.min(
+                  resetCreditsState.data.availableCount,
+                  resetCreditsState.data.credits.reduce((count, credit) => count + Number(creditStatus(credit, now) === "available"), 0),
+                )}</p>
                 {resetCreditsState.data.credits.length ? (
                   <ul className="divide-y divide-border-subtle">
                     {resetCreditsState.data.credits.map((credit, index) => (
                       <li key={index} className="grid grid-cols-2 gap-3 py-3 text-xs sm:grid-cols-4">
-                        <div><span className="block text-text-muted">Status</span><span className="capitalize">{credit.status}</span></div>
-                        <div><span className="block text-text-muted">Remaining</span>{formatTimeRemaining(credit.expiresAt)}</div>
+                        <div><span className="block text-text-muted">Status</span><span className="capitalize">{creditStatus(credit, now)}</span></div>
+                        <div><span className="block text-text-muted">Remaining</span>{formatTimeRemaining(credit.expiresAt, now)}</div>
                         <div><span className="block text-text-muted">Granted At</span>{formatCreditDate(credit.grantedAt)}</div>
                         <div><span className="block text-text-muted">Expires At</span>{formatCreditDate(credit.expiresAt)}</div>
                       </li>

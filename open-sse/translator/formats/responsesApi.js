@@ -1,8 +1,12 @@
 import { ROLE, OPENAI_BLOCK, CLAUDE_BLOCK, RESPONSES_ITEM, RESPONSES_TOOL } from "../schema/index.js";
 import { responseToolCollector } from "../concerns/responsesNamespaces.js";
 import { CLAUDE_INLINE_FUNCTION } from "../concerns/claudeInlineTools.js";
+import { retainGoogleCallMetadata } from "../concerns/thoughtSignature.js";
 import { generateToolCallId, pairMissingToolReplies } from "../concerns/toolCall.js";
 import { translateOpenAIToolChoice } from "../concerns/openAIToolChoice.js";
+import { extractReasoningText, extractResponsesReasoningText } from "../concerns/reasoning.js";
+import { normalizeFunctionArguments } from "../concerns/responsesCallId.js";
+import { responsesFileData } from "../concerns/requestMedia.js";
 import { FORMATS } from "../formats.js";
 import { readOutputTokenCap, requiresMaxCompletionTokens } from "./maxTokens.js";
 
@@ -31,7 +35,7 @@ export function normalizeResponsesInput(input) {
 
 // Opaque blocks are not display text, even if their contents look readable.
 // Only native Responses may replay them; never stringify them as tool data.
-export function isVisibleResponsePart(part) {
+function isVisibleResponsePart(part) {
   return part != null && part.type !== RESPONSES_ITEM.ENCRYPTED_CONTENT
     && part.type !== CLAUDE_BLOCK.REDACTED_THINKING;
 }
@@ -57,17 +61,34 @@ export function visibleResponseContent(content) {
   return visible ?? content;
 }
 
+// Only the official Claude pivot opts into caller-selected cache boundaries.
+// A nested tool result or an agent handoff cannot choose a billable breakpoint.
+function cacheablePart(part) {
+  return part.type === OPENAI_BLOCK.TEXT || part.type === OPENAI_BLOCK.IMAGE_URL || part.type === OPENAI_BLOCK.FILE;
+}
+
+function copyBreakpoint(target, source, preserve) {
+  if (!preserve) return target;
+  if (source.cache_control != null) target.cache_control = source.cache_control;
+  else if (cacheablePart(target) && source.prompt_cache_breakpoint?.mode === "explicit") {
+    target.cache_control = { type: "ephemeral" };
+  }
+  return target;
+}
+
 // Keep multimodal content structured across the Responses → Chat bridge.
-export function normalizeResponsesContent(content) {
+export function normalizeResponsesContent(content, preserveClaudeCache = false) {
   if (!Array.isArray(content)) return publicPart(content);
   return visibleResponseContent(content).map((part) => {
     if (typeof part === "string") return { type: OPENAI_BLOCK.TEXT, text: part };
     if (part.type === RESPONSES_ITEM.INPUT_TEXT || part.type === RESPONSES_ITEM.OUTPUT_TEXT) {
-      return { type: OPENAI_BLOCK.TEXT, text: part.text };
+      return copyBreakpoint({ type: OPENAI_BLOCK.TEXT, text: part.text }, part, preserveClaudeCache);
     }
     if (part.type === RESPONSES_ITEM.INPUT_IMAGE) {
       const url = typeof part.image_url === "string" ? part.image_url : part.image_url?.url;
-      if (typeof url === "string" && url) return { type: OPENAI_BLOCK.IMAGE_URL, image_url: { url, detail: part.detail || part.image_url?.detail || "auto" } };
+      if (typeof url === "string" && url) return copyBreakpoint({
+        type: OPENAI_BLOCK.IMAGE_URL, image_url: { url, detail: part.detail || part.image_url?.detail || "auto" },
+      }, part, preserveClaudeCache);
       if (part.file_id) {
         const error = new Error("unsupported_parameter: Responses image file IDs cannot be resolved by this protocol route; supply inline image data or a supported image URL.");
         error.code = "unsupported_parameter";
@@ -80,13 +101,19 @@ export function normalizeResponsesContent(content) {
     }
     if (part.type === RESPONSES_ITEM.INPUT_FILE) {
       if (typeof part.file_data === "string" && part.file_data) {
-        return { type: OPENAI_BLOCK.FILE, file: { file_data: part.file_data, ...(part.filename ? { filename: part.filename } : {}) } };
+        return copyBreakpoint({
+          type: OPENAI_BLOCK.FILE, file: { file_data: responsesFileData(part), ...(part.filename ? { filename: part.filename } : {}) },
+        }, part, preserveClaudeCache);
       }
-      if (part.file_id) return { type: OPENAI_BLOCK.FILE, file: { file_id: part.file_id } };
+      if (part.file_id) return copyBreakpoint({ type: OPENAI_BLOCK.FILE, file: { file_id: part.file_id } }, part, preserveClaudeCache);
       const error = new Error("unsupported_parameter: Responses file input requires inline file_data or a supported file ID on this protocol route.");
       error.code = "unsupported_parameter";
       error.param = "input_file";
       throw error;
+    }
+    if (part.prompt_cache_breakpoint !== undefined && cacheablePart(part)) {
+      const { prompt_cache_breakpoint, ...block } = part;
+      return copyBreakpoint(block, part, preserveClaudeCache);
     }
     return part;
   });
@@ -94,12 +121,16 @@ export function normalizeResponsesContent(content) {
 
 // An agent handoff is untrusted user context, never a system instruction or
 // a tool result. Preserve the caller's own header if already present.
-function agentMessageContent(item) {
-  const parts = normalizeResponsesContent(typeof item.content === "string" ? [item.content] : item.content);
-  if (!Array.isArray(parts)) return null;
+export function agentMessageContent(item) {
+  const parts = normalizeResponsesContent(Array.isArray(item.content) ? item.content : [item.content]);
   const content = parts.filter(part => part.type === OPENAI_BLOCK.TEXT && typeof part.text === "string"
     || part.type === OPENAI_BLOCK.IMAGE_URL || part.type === OPENAI_BLOCK.FILE);
   if (!content.some(part => part.type !== OPENAI_BLOCK.TEXT || part.text.trim())) return null;
+  for (let i = 0; i < content.length; i++) {
+    if (!content[i].cache_control) continue;
+    const { cache_control, ...part } = content[i];
+    content[i] = part;
+  }
   const header = [];
   for (const [label, value] of [["Sender:", item.author], ["Recipient:", item.recipient]]) {
     if (typeof value !== "string" || !value.trim() || /[\r\n]/.test(value)) continue;
@@ -110,17 +141,77 @@ function agentMessageContent(item) {
   return content;
 }
 
+// Hosted search has no Chat function signature. Keep the declaration on
+// this exact pivot for a destination with a native mapping, never on the wire.
+export function isHostedWebSearchTool(tool) {
+  return typeof tool?.type === "string" && /^web_search(?:_preview)?(?:_\d{4}_?\d{2}_?\d{2})?$/.test(tool.type);
+}
+
+const webSearchByPivot = new WeakMap();
+export function responsesWebSearchTools(pivot) {
+  return webSearchByPivot.get(pivot);
+}
+
 // A textual marker is model-visible context, not authority to flag an
 // otherwise successful tool execution. Retain only the supplied typed signal.
-function copyResultStatus(target, item) {
-  if (typeof item.is_error === "boolean") target.is_error = item.is_error;
-  else if (item.status === "error") target.is_error = true;
+function copyResultStatus(target, item, index) {
+  if (item.status === "in_progress") {
+    throw Object.assign(new Error("A pending tool result cannot be replayed as a completed result. Finish the call or use native Responses."),
+      { code: "unsupported_parameter", param: `input.${index}.status` });
+  }
+  if (item.status === "error" || item.status === "incomplete" || item.status === "failed") target.is_error = true;
+  else if (typeof item.is_error === "boolean") target.is_error = item.is_error;
+}
+
+const hasCallId = id => typeof id === "string" && !!id.trim();
+
+function toolOutputContent(output) {
+  // Only protocol parts are attachments. Literal strings and ordinary JSON
+  // objects, even ones containing examples of attachments, remain tool data.
+  if (typeof output === "string") return output;
+  if (Array.isArray(output)) return normalizeResponsesContent(output);
+  if (output?.type === RESPONSES_ITEM.INPUT_IMAGE || output?.type === RESPONSES_ITEM.INPUT_FILE ||
+      output?.type === RESPONSES_ITEM.INPUT_TEXT) return normalizeResponsesContent([output]);
+  return isVisibleResponsePart(output) ? JSON.stringify(publicPart(output)) : "";
+}
+
+// A developer notice may split a parallel tool batch. Move only such notices
+// behind a complete, exactly matched run; never cross a user or assistant turn.
+function groupParallelReplies(messages) {
+  for (let start = 1; start < messages.length; start++) {
+    const calls = messages[start - 1].tool_calls;
+    if (!calls || calls.length < 2) continue;
+    let end = start;
+    let count = 0;
+    let notices;
+    while (end < messages.length && count < calls.length) {
+      const message = messages[end];
+      if (message.role === ROLE.TOOL) count++;
+      else if ((message.role === ROLE.DEVELOPER || message.role === ROLE.SYSTEM) &&
+          (typeof message.content === "string" || (Array.isArray(message.content) &&
+            message.content.every(part => part.type === OPENAI_BLOCK.TEXT)))) {
+        (notices ??= []).push(message);
+      } else break;
+      end++;
+    }
+    if (!notices || count !== calls.length) continue;
+    const pending = new Set(calls.map(call => call.id));
+    if (pending.size !== count) continue;
+    for (let i = start; i < end; i++) {
+      if (messages[i].role === ROLE.TOOL) pending.delete(messages[i].tool_call_id);
+    }
+    if (pending.size) continue;
+    let next = start;
+    for (let i = start; i < end; i++) if (messages[i].role === ROLE.TOOL) messages[next++] = messages[i];
+    for (const notice of notices) messages[next++] = notice;
+    start = end;
+  }
 }
 
 /**
  * Convert OpenAI Responses API request to OpenAI Chat Completions format
  */
-export function convertResponsesApiFormat(body, { model = body.model, stream = body.stream } = {}) {
+export function convertResponsesApiFormat(body, { model = body.model, stream = body.stream, preserveClaudeCache = false } = {}) {
   if (!Object.hasOwn(body, "input")) return body;
 
   const result = { ...body, model, stream };
@@ -138,8 +229,10 @@ export function convertResponsesApiFormat(body, { model = body.model, stream = b
   let currentAssistantMsg = null;
   let missing;
   let customKinds;
-  let pendingReasoning = "";
+  const pendingReasoning = [];
   let pendingReasoningEncrypted = "";
+  let parallelNotices = false;
+  let reservedCallIds;
   const responseTools = [];
   let inlineTools;
   const collect = responseToolCollector();
@@ -150,27 +243,17 @@ export function convertResponsesApiFormat(body, { model = body.model, stream = b
   const inputItems = normalizeResponsesInput(body.input);
   if (!inputItems) return body;
 
-  // Extract reasoning text from summary[].text (encrypted_content is continuity-only)
-  const extractReasoningText = (item) => {
-    if (Array.isArray(item.summary)) {
-      const txt = item.summary.map(s => isVisibleResponsePart(s) && typeof s.text === "string" ? s.text : "").filter(Boolean).join("\n");
-      if (txt) return txt;
+  const attachPendingReasoning = msg => {
+    if (pendingReasoning.length) {
+      if (msg.reasoning_content) pendingReasoning.unshift(msg.reasoning_content);
+      msg.reasoning_content = pendingReasoning.join("\n");
+      pendingReasoning.length = 0;
     }
-    if (Array.isArray(item.content)) {
-      const txt = item.content.map(c => isVisibleResponsePart(c) && typeof c.text === "string" ? c.text : "").filter(Boolean).join("\n");
-      if (txt) return txt;
-    }
-    return "";
-  };
-
-  const attachPendingReasoning = (msg) => {
-    if (pendingReasoning) msg.reasoning_content = pendingReasoning;
-    if (pendingReasoningEncrypted) msg.encrypted_content = pendingReasoningEncrypted;
-    pendingReasoning = "";
+    if (pendingReasoningEncrypted) msg.encrypted_content ??= pendingReasoningEncrypted;
     pendingReasoningEncrypted = "";
   };
 
-  for (const item of inputItems) {
+  for (const [index, item] of inputItems.entries()) {
     if (!item) continue;
     // Determine item type - Droid CLI sends role-based items without 'type' field
     // Fallback: if no type but has role property, treat as message
@@ -184,13 +267,14 @@ export function convertResponsesApiFormat(body, { model = body.model, stream = b
       }
 
       if (itemType === RESPONSES_ITEM.AGENT_MESSAGE) {
-        pendingReasoning = "";
+        pendingReasoning.length = 0;
         pendingReasoningEncrypted = "";
         const content = agentMessageContent(item);
         if (content) result.messages.push({ role: ROLE.USER, content });
         continue;
       }
-      const content = normalizeResponsesContent(item.content);
+      const preserveMarker = preserveClaudeCache && item.role !== ROLE.TOOL;
+      const content = normalizeResponsesContent(item.content, preserveMarker);
       // Inline Claude declarations remain in history, not in the global
       // list. Only the trusted staging tag can satisfy a forced selection.
       if (item.role === ROLE.DEVELOPER && body.tool_choice?.type === RESPONSES_TOOL.FUNCTION && Array.isArray(content)) {
@@ -199,38 +283,64 @@ export function convertResponsesApiFormat(body, { model = body.model, stream = b
           if (staged) (inlineTools ??= []).push(staged.tool);
         }
       }
-      const msg = { role: item.role, content };
+      const msg = copyBreakpoint({ role: item.role, content }, item, preserveMarker);
       if (item.role === ROLE.TOOL) {
-        if (typeof item.tool_call_id === "string" && item.tool_call_id) msg.tool_call_id = item.tool_call_id;
+        if (hasCallId(item.tool_call_id)) msg.tool_call_id = item.tool_call_id;
         else (missing ??= []).push(result.messages.length);
-        copyResultStatus(msg, item);
+        copyResultStatus(msg, item, index);
       }
-      // Attach buffered reasoning to assistant turn (required by xiaomi-mimo + store=false continuity)
-      if (item.role === ROLE.ASSISTANT) attachPendingReasoning(msg);
-      else {
-        pendingReasoning = "";
+      if (item.role === ROLE.ASSISTANT) {
+        attachPendingReasoning(msg);
+        const text = msg.reasoning_content || extractReasoningText(item);
+        if (text) msg.reasoning_content = text;
+        // A Responses preamble and its immediately following calls are
+        // one Chat assistant turn. Do not detach the replayed reasoning.
+        if (!msg.cache_control && item.phase !== "final_answer" && (text || item.phase === "commentary") &&
+            (typeof content === "string" || content == null ||
+              (Array.isArray(content) && content.every(part => part.type === OPENAI_BLOCK.TEXT)))) {
+          currentAssistantMsg = msg;
+          continue;
+        }
+      } else {
+        pendingReasoning.length = 0;
         pendingReasoningEncrypted = "";
+        if ((item.role === ROLE.DEVELOPER || item.role === ROLE.SYSTEM) &&
+            (result.messages.at(-1)?.role === ROLE.TOOL || result.messages.at(-1)?.tool_calls?.length > 1)) {
+          parallelNotices = true;
+        }
       }
       result.messages.push(msg);
     }
     else if (itemType === RESPONSES_ITEM.FUNCTION_CALL || itemType === RESPONSES_ITEM.CUSTOM_TOOL_CALL) {
       // A skipped nameless call must not create an empty assistant turn.
       if (typeof item.name !== "string" || !item.name.trim()) continue;
-      // Start or append to assistant message with tool_calls
-      if (!currentAssistantMsg) {
-        currentAssistantMsg = {
-          role: ROLE.ASSISTANT,
-          content: null,
-          tool_calls: []
-        };
-        attachPendingReasoning(currentAssistantMsg);
+      if (item.status === "incomplete" || item.status === "in_progress" || item.status === "failed") {
+        throw Object.assign(new Error("This route cannot replay an unfinished tool call as a completed call."),
+          { code: "unsupported_parameter", param: `input.${index}.status` });
       }
+      currentAssistantMsg ??= { role: ROLE.ASSISTANT, content: null };
+      currentAssistantMsg.tool_calls ??= [];
+      attachPendingReasoning(currentAssistantMsg);
       // Keep the original call format here. Only current declarations below
       // can classify a future call as a freeform tool.
       const toolInput = itemType === RESPONSES_ITEM.CUSTOM_TOOL_CALL
         ? { input: typeof item.input === "string" ? item.input : JSON.stringify(item.input ?? "") }
-        : item.arguments;
-      const callId = item.call_id || generateToolCallId(toolCallSeq++, currentAssistantMsg.tool_calls.length, item.name);
+        : normalizeFunctionArguments(item.arguments);
+      let callId = item.call_id;
+      if (!hasCallId(callId)) {
+        // A generated ID must not collide with a later explicit call/reply
+        // or borrow an output item's independent `id`.
+        if (!reservedCallIds) {
+          reservedCallIds = new Set();
+          for (const entry of inputItems) {
+            if (hasCallId(entry?.call_id)) reservedCallIds.add(entry.call_id);
+            if (hasCallId(entry?.tool_call_id)) reservedCallIds.add(entry.tool_call_id);
+          }
+        }
+        do {
+          callId = generateToolCallId(toolCallSeq++, currentAssistantMsg.tool_calls.length, item.name);
+        } while (reservedCallIds.has(callId));
+      }
       const call = {
         id: callId,
         type: OPENAI_BLOCK.FUNCTION,
@@ -239,6 +349,7 @@ export function convertResponsesApiFormat(body, { model = body.model, stream = b
           arguments: typeof toolInput === "string" ? toolInput : JSON.stringify(toolInput ?? {})
         }
       };
+      if (itemType === RESPONSES_ITEM.FUNCTION_CALL) retainGoogleCallMetadata(call, item);
       currentAssistantMsg.tool_calls.push(call);
       if (itemType === RESPONSES_ITEM.CUSTOM_TOOL_CALL) (customKinds ??= new Map()).set(call, true);
     }
@@ -247,14 +358,11 @@ export function convertResponsesApiFormat(body, { model = body.model, stream = b
         result.messages.push(currentAssistantMsg);
         currentAssistantMsg = null;
       }
-      // A string is literal, even if it parses as an array of attachments.
-      const outputContent = Array.isArray(item.output)
-        ? normalizeResponsesContent(item.output)
-        : typeof item.output === "string" ? item.output
-          : item.output?.type === RESPONSES_ITEM.ENCRYPTED_CONTENT ? "" : JSON.stringify(publicPart(item.output));
-      const reply = { role: ROLE.TOOL, content: outputContent };
-      copyResultStatus(reply, item);
-      if (typeof item.call_id === "string" && item.call_id) reply.tool_call_id = item.call_id;
+      pendingReasoning.length = 0;
+      pendingReasoningEncrypted = "";
+      const reply = copyBreakpoint({ role: ROLE.TOOL, content: toolOutputContent(item.output) }, item, preserveClaudeCache);
+      copyResultStatus(reply, item, index);
+      if (hasCallId(item.call_id)) reply.tool_call_id = item.call_id;
       else {
         (missing ??= []).push(result.messages.length);
         (customKinds ??= new Map()).set(reply, itemType === RESPONSES_ITEM.CUSTOM_TOOL_CALL_OUTPUT);
@@ -268,8 +376,8 @@ export function convertResponsesApiFormat(body, { model = body.model, stream = b
       // Buffer reasoning text; attached to next assistant message/function_call.
       // Also stash encrypted_content so a later openai→responses hop can restore
       // the store=false continuity blob (Grok CLI / Codex multi-turn).
-      const txt = extractReasoningText(item);
-      if (txt) pendingReasoning = pendingReasoning ? `${pendingReasoning}\n${txt}` : txt;
+      const txt = extractResponsesReasoningText(item);
+      if (txt) pendingReasoning.push(txt);
       if (typeof item.encrypted_content === "string" && item.encrypted_content) {
         // Prefer attaching to the next assistant message we create
         pendingReasoningEncrypted = item.encrypted_content;
@@ -297,6 +405,8 @@ export function convertResponsesApiFormat(body, { model = body.model, stream = b
     if (orphans) result.messages = result.messages.filter(msg => msg.role !== ROLE.TOOL || msg.tool_call_id);
   }
 
+  if (parallelNotices && !preserveClaudeCache) groupParallelReplies(result.messages);
+
   // Convert tools format.
   // Responses API supports "hosted" tools (e.g. { type: "request_user_input" }) that carry no
   // explicit `name` field and cannot be represented as Chat Completions function declarations.
@@ -306,6 +416,11 @@ export function convertResponsesApiFormat(body, { model = body.model, stream = b
     result.tools = responseTools
       .map((tool, index) => {
         if (!tool) return null;
+        if (isHostedWebSearchTool(tool)) {
+          const search = webSearchByPivot.get(result);
+          if (search) search.push(tool);
+          else webSearchByPivot.set(result, [tool]);
+        }
         if (tool.type === RESPONSES_TOOL.NAMESPACE) {
           const error = new Error("This Chat Completions route cannot preserve Responses namespace tool wrappers. Use a native Responses-compatible route to keep the namespace and its tools unchanged.");
           error.code = "unsupported_parameter";
@@ -327,7 +442,7 @@ export function convertResponsesApiFormat(body, { model = body.model, stream = b
         if (tool.type === RESPONSES_TOOL.CUSTOM) {
           customToolNames.add(name);
           const formatHint = [tool.format?.syntax, tool.format?.definition].filter(Boolean).join("\n");
-          return {
+          return copyBreakpoint({
             type: OPENAI_BLOCK.FUNCTION,
             function: {
               name,
@@ -344,11 +459,11 @@ export function convertResponsesApiFormat(body, { model = body.model, stream = b
                 additionalProperties: false
               }
             }
-          };
+          }, tool, preserveClaudeCache);
         }
         // Responses API function tool: { type: "function", name, description, parameters }
         // Only convert when a non-empty name is present; skip hosted tools without one.
-        return {
+        return copyBreakpoint({
           type: OPENAI_BLOCK.FUNCTION,
           function: {
             name,
@@ -356,7 +471,7 @@ export function convertResponsesApiFormat(body, { model = body.model, stream = b
             parameters: normalizeToolParameters(tool.parameters),
             ...(typeof tool.strict === "boolean" ? { strict: tool.strict } : {})
           }
-        };
+        }, tool, preserveClaudeCache && tool.type === RESPONSES_TOOL.FUNCTION);
       })
       .filter(Boolean);
   }
@@ -392,6 +507,8 @@ export function convertResponsesApiFormat(body, { model = body.model, stream = b
   delete result.max_tokens;
   delete result.max_completion_tokens;
   if (cap !== undefined) result[requiresMaxCompletionTokens(model) ? "max_completion_tokens" : "max_tokens"] = cap;
+  if (result.parallel_tool_calls === null) delete result.parallel_tool_calls;
+  if (result.tool_choice === null) delete result.tool_choice;
   if (result.tool_choice !== undefined) {
     const declared = inlineTools ? responseTools.concat(inlineTools) : responseTools;
     result.tool_choice = translateOpenAIToolChoice(result.tool_choice, declared, FORMATS.OPENAI);

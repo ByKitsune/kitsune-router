@@ -9,8 +9,9 @@ import {
 } from "@/sse/services/auth.js";
 import { getSettings, isApiKeyRequired } from "@/lib/localDb";
 import { getDisabledModels } from "@/lib/disabledModelsDb";
-import { PROVIDER_MODELS } from "@/shared/constants/models";
-import { FETCH_CONNECT_TIMEOUT_MS, GEMINI_NATIVE_TTS_FETCH_TIMEOUT_MS } from "open-sse/config/runtimeConfig.js";
+import { FETCH_CONNECT_TIMEOUT_MS, GEMINI_NATIVE_TTS_FETCH_TIMEOUT_MS, STREAM_STALL_TIMEOUT_MS } from "open-sse/config/runtimeConfig.js";
+import { hasExplicitVeto, retryVetoed } from "open-sse/config/accountTransport.js";
+import { awaitProvider } from "open-sse/handlers/embeddingVideoResponse.js";
 import { PROVIDERS } from "open-sse/config/providers.js";
 import { FORMATS } from "open-sse/translator/formats.js";
 import { GOOGLE_RPC_HTTP } from "open-sse/config/errorConfig.js";
@@ -20,9 +21,9 @@ import { initTranslators } from "open-sse/translator/index.js";
 import { publicMessage, sanitizeClientError } from "open-sse/utils/clientErrors.js";
 import { API_CORS_HEADERS } from "@/shared/utils/cors.js";
 import { filteredHeaders } from "@/shared/utils/forwardedHeaders.js";
-import { isConnectionModelEnabled } from "@/shared/utils/enabledModels.js";
 import { createAccountTransport, discardAccountResponse, isAccountRoutingFailure } from "open-sse/utils/accountTransport.js";
-import { extractResetsAtMs, MAX_UPSTREAM_ERROR_BYTES, parseUpstreamError } from "open-sse/utils/error.js";
+import { completeErrorFraming, extractResetsAtMs, googleErrorAccounting, MAX_UPSTREAM_ERROR_BYTES, parseUpstreamError } from "open-sse/utils/error.js";
+import { hasIncurredUsage } from "open-sse/utils/incurredUsage.js";
 import { readMediaBody } from "open-sse/utils/mediaBody.js";
 import { extractResponseError, geminiResponseError } from "open-sse/translator/concerns/responseError.js";
 import { withInferenceLimit } from "@/lib/rateLimit/inferenceLimit.js";
@@ -32,23 +33,25 @@ import { getRetiredModelResponse } from "@/sse/utils/modelLifecycle.js";
 import { randomUUID } from "node:crypto";
 import { enqueueRequestUsage } from "@/lib/usageDb.js";
 import { canonicalizeUsage, extractUsage } from "open-sse/utils/usageTracking.js";
-import { geminiUsageMetadata } from "open-sse/translator/concerns/usage.js";
-import { geminiModelsResponse } from "../catalog.js";
+import { mergeGeminiUsageMetadata, reportedUsageCost } from "open-sse/translator/concerns/usage.js";
+import { GEMINI_ALLOWED_HEADERS, geminiModelsResponse } from "../catalog.js";
 import {
   admitsNativeAction, COUNT_TOKENS, GEMINI_JSON_LIMITS, GEMINI_JSON_METHODS, geminiModelDisabled,
-  geminiNativeModelId, nativeJsonModelKind, prepareGeminiJson, validGeminiJsonResponse,
+  geminiActionModelKind, geminiNativeModelId, prepareGeminiJson, validGeminiJsonResponse, validGeminiPrompt, validGeminiTokenDetails,
 } from "../nativeActions.js";
 
 let initialized = false;
 const GEMINI_NATIVE_BASE_URL = PROVIDERS.gemini.baseUrl;
-const GEMINI_TTS_MODELS = new Set([
-  ...PROVIDER_MODELS.gemini.filter(row => (row.kind || row.type) === "tts").map(row => row.id),
-  ...(PROVIDER_MODELS["gemini-tts-models"] || []).map(row => row.id),
-]);
-const NATIVE_USAGE_FIELDS = Object.freeze({
+const NATIVE_USAGE_FIELDS = Object.entries({
   promptTokenCount: "prompt_token_count", candidatesTokenCount: "candidates_token_count",
   thoughtsTokenCount: "thoughts_token_count", totalTokenCount: "total_token_count", cachedContentTokenCount: "cached_content_token_count",
+  toolUsePromptTokenCount: "tool_use_prompt_token_count",
 });
+const NATIVE_USAGE_DETAILS = [
+  ["promptTokensDetails", "prompt_tokens_details", "promptTokenCount"],
+  ["candidatesTokensDetails", "candidates_tokens_details", "candidatesTokenCount"],
+  ["cacheTokensDetails", "cache_tokens_details", "cachedContentTokenCount"],
+];
 
 /**
  * Initialize translators once
@@ -68,7 +71,7 @@ export async function OPTIONS() {
     headers: {
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-      "Access-Control-Allow-Headers": `${API_CORS_HEADERS["Access-Control-Allow-Headers"]}, X-Goog-Api-Key, X-Goog-Api-Client`,
+      "Access-Control-Allow-Headers": GEMINI_ALLOWED_HEADERS,
     }
   });
 }
@@ -107,25 +110,44 @@ export async function POST(request, { params }) {
 
     if (request.signal?.aborted) return cancelled();
     const apiKey = extractGeminiClientApiKey(request);
-    const settings = await getSettings();
-    const authError = await validateGeminiClientKey(settings, apiKey);
+    const settings = await awaitProvider(getSettings(), request.signal);
+    if (request.signal.aborted) return cancelled();
+    const authError = await awaitProvider(validateGeminiClientKey(settings, apiKey), request.signal);
     if (request.signal?.aborted) return cancelled();
     if (authError) return authError;
 
     let admitted = false;
     const response = await withInferenceLimit(request, apiKey, rateLimit => withInferenceJsonBody(request, async body => {
       admitted = true;
-      if (nativeJson || isGeminiNativeTtsRequest(model, body)) {
-        return forwardAdmittedGeminiNativeRequest(request, body, model, action, nativeJson);
+      if (request.signal.aborted) return cancelled();
+      const modelId = geminiNativeModelId(model);
+      const kind = geminiActionModelKind(modelId, action);
+      if (nativeJson || kind === "tts") {
+        return forwardAdmittedGeminiNativeRequest(request, body, modelId, action, kind, apiKey);
       }
 
-      await ensureInitialized();
+      // The public resource prefix is not a provider. Bind catalogued bare
+      // selectors (including Gemma) to their owner instead of guessing from
+      // a name prefix. Keep other provider namespaces and chat aliases intact.
+      const selector = model.replace(/^models\//i, "");
+      if (!selector || selector.startsWith("/") || /^models\//i.test(selector)
+          || (body.model !== undefined && (typeof body.model !== "string"
+            || (kind ? geminiNativeModelId(body.model) !== modelId : body.model.replace(/^models\//i, "") !== selector)))) {
+        return nativeError(400, "Invalid model or request model mismatch");
+      }
+      if (kind === "embedding" || ((kind || selector.startsWith("gemini/") || selector.startsWith("gemini-")) && hasAudioResponseModality(body))) {
+        return nativeError(404, publicMessage("provider_unsupported_modality"));
+      }
+      if (!validGeminiPrompt(body)) return nativeError(400, "Invalid Gemini contents or system instruction");
+      const target = kind ? `gemini/${modelId}` : selector;
+      await awaitProvider(ensureInitialized(), request.signal);
+      if (request.signal.aborted) return cancelled();
 
       // The URL action owns streaming intent. Pass the once-decoded request
       // and its admission through to chat without a synthetic second body.
       const stream = action === "streamGenerateContent";
       return handleChat(request, null, undefined, {
-        admission: { apiKey, settings, rateLimit, body: { ...body, model, stream } },
+        admission: { apiKey, settings, rateLimit, body: { ...body, model: target, stream } },
       });
     }));
     // The limiter and JSON reader are shared with OpenAI endpoints. Only
@@ -149,18 +171,9 @@ function extractGeminiClientApiKey(request) {
 }
 
 function hasAudioResponseModality(body) {
-  const modalities = body?.generationConfig?.responseModalities;
-  return Array.isArray(modalities)
-    && modalities.some((modality) => String(modality).toUpperCase() === "AUDIO");
-}
-
-function isGeminiNativeTtsRequest(model, body) {
-  const rawModel = String(model || "");
-  if (rawModel.includes("/") && !rawModel.startsWith("gemini/") && !rawModel.startsWith("models/")) {
-    return false;
-  }
-
-  return hasAudioResponseModality(body) || GEMINI_TTS_MODELS.has(geminiNativeModelId(model));
+  const config = body.generationConfig ?? body.generation_config;
+  const modalities = config?.responseModalities ?? config?.response_modalities;
+  return Array.isArray(modalities) && modalities.some(value => typeof value === "string" && value.toUpperCase() === "AUDIO");
 }
 
 function buildGeminiNativeUrl(requestUrl, modelId, action, nativeJson) {
@@ -170,7 +183,8 @@ function buildGeminiNativeUrl(requestUrl, modelId, action, nativeJson) {
   // output encodings to the account selected by the gateway.
   if (!nativeJson) {
     for (const [key, value] of new URL(requestUrl).searchParams) {
-      if (key === "fields" || key === "prettyPrint" || (key === "alt" && (value === "sse" || value === "json"))) {
+      if (key === "fields" || key === "prettyPrint" || (key === "alt" && (value === "json"
+          || (value === "sse" && action === "streamGenerateContent")))) {
         upstreamUrl.searchParams.append(key, value);
       }
     }
@@ -217,51 +231,79 @@ function corsHeadersFrom(response) {
   return headers;
 }
 
-function exactGeminiNativeUsage(raw, embedding) {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.estimated === true || raw.usage_invalid === true) return null;
+function nativeUsageSnapshot(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.estimated === true
+      || raw.usage_invalid === true || raw.token_counts_missing === true) return null;
   const normalized = {};
-  for (const [name, wireName] of Object.entries(NATIVE_USAGE_FIELDS)) {
+  for (const [name, wireName] of NATIVE_USAGE_FIELDS) {
     const camel = raw[name], snake = raw[wireName];
-    if (camel !== undefined && snake !== undefined && camel !== snake) return null;
-    const value = camel === undefined ? snake : camel;
-    if (value === undefined) continue;
+    if (camel != null && snake != null && camel !== snake) return null;
+    const value = camel ?? snake;
+    if (value == null) continue;
     if (!Number.isSafeInteger(value) || value < 0) return null;
     normalized[name] = value;
   }
-  const { promptTokenCount: prompt, candidatesTokenCount, totalTokenCount, cachedContentTokenCount, thoughtsTokenCount: thoughts = 0 } = normalized;
-  if (prompt === undefined || (candidatesTokenCount === undefined && totalTokenCount === undefined)) return null;
-  if (embedding && (totalTokenCount !== prompt || (candidatesTokenCount ?? 0) !== 0 || thoughts !== 0)) return null;
-  const output = candidatesTokenCount ?? totalTokenCount - prompt - thoughts;
-  const total = prompt + output + thoughts;
-  if (output < 0 || !Number.isSafeInteger(total) || total <= 0 ||
-      (totalTokenCount !== undefined && totalTokenCount !== total) ||
-      (cachedContentTokenCount ?? 0) > prompt) return null;
-  return canonicalizeUsage(extractUsage({ usageMetadata: normalized }));
+  for (const [name, wireName, counter] of NATIVE_USAGE_DETAILS) {
+    if (raw[name] != null && raw[wireName] != null) return null;
+    const details = raw[name] ?? raw[wireName];
+    if (details == null) continue;
+    if (!validGeminiTokenDetails(details, normalized[counter])) return null;
+    normalized[name] = details;
+  }
+  const cost = reportedUsageCost(raw);
+  if (cost !== undefined) normalized.cost = cost;
+  if (raw.token_counts_partial === true) normalized.token_counts_partial = true;
+  return normalized;
 }
 
-function createGeminiNativeUsageRecorder(request, credentials, model, embedding) {
+function consistentNativeUsage(metadata, embedding) {
+  const { promptTokenCount: prompt, candidatesTokenCount: candidates, totalTokenCount: total,
+    cachedContentTokenCount: cached, thoughtsTokenCount: thoughts = 0, toolUsePromptTokenCount: tools = 0 } = metadata;
+  if (embedding && ((candidates ?? 0) !== 0 || thoughts || tools
+      || (prompt !== undefined && total !== undefined && total !== prompt))) return false;
+  const known = (prompt ?? 0) + tools + (candidates ?? 0) + thoughts;
+  return Number.isSafeInteger(known) && !(cached > (prompt ?? total))
+    && (total === undefined || (known <= total && (prompt === undefined || candidates === undefined || total === known)));
+}
+
+function measuredZero(metadata) {
+  return metadata?.promptTokenCount === 0 && metadata.totalTokenCount === 0 && !metadata.token_counts_partial;
+}
+
+function createGeminiNativeUsageRecorder(request, credentials, model, embedding, apiKey) {
   const eventId = randomUUID();
   const timestamp = new Date().toISOString();
-  let tokens = null;
+  let metadata = null;
   let persisted = null;
   let failed = false;
   return {
     observe(value) {
       if (value?.error) failed = true;
-      if (embedding && value?.usageMetadata && value?.usage_metadata) return;
-      const usage = exactGeminiNativeUsage(geminiUsageMetadata(value), embedding);
-      // Gemini stream counters are cumulative, not per-audio-chunk increments.
-      if (usage && (!tokens || usage.total_tokens >= tokens.total_tokens)) tokens = usage;
+      if (value?.usageMetadata != null && value?.usage_metadata != null) return;
+      const snapshot = nativeUsageSnapshot(value?.usageMetadata ?? value?.usage_metadata);
+      if (!snapshot || !consistentNativeUsage(snapshot, embedding)) return;
+      // Merge cumulative native reports before deriving an output split.
+      // A leading placeholder cannot supply a missing leg of a later receipt.
+      const placeholder = metadata && (metadata.totalTokenCount === 0
+        || (metadata.promptTokenCount === 0 && metadata.candidatesTokenCount === 0));
+      const previous = placeholder && !hasIncurredUsage(metadata) && hasIncurredUsage(snapshot) ? null : metadata;
+      const merged = mergeGeminiUsageMetadata(previous, snapshot);
+      if (consistentNativeUsage(merged, embedding)) metadata = merged;
     },
     failed: () => failed,
-    measured: () => tokens !== null,
-    persist(status = "success") {
-      if (!tokens) return Promise.resolve();
+    measured: () => hasIncurredUsage(metadata),
+    persist(status = "success", completed = false) {
+      if (status === "success" && failed) status = "error";
+      if (!metadata || (!hasIncurredUsage(metadata) && metadata.cost === undefined
+          && !(status === "success" && completed && measuredZero(metadata)))) return Promise.resolve();
       if (!persisted) {
+        // A reasoning subtotal alone is not the complete generated output.
+        if (metadata.candidatesTokenCount === undefined && metadata.totalTokenCount === undefined) metadata.token_counts_partial = true;
+        const tokens = canonicalizeUsage(extractUsage({ usageMetadata: metadata }));
+        if (!tokens || tokens.usage_invalid) return Promise.resolve();
         const entry = {
           eventId, timestamp, provider: "gemini", model, connectionId: credentials.connectionId,
-          apiKey: extractGeminiClientApiKey(request), endpoint: new URL(request.url).pathname,
-          tokens, status: status === "success" && failed ? "error" : status,
+          apiKey, endpoint: new URL(request.url).pathname, tokens, status,
         };
         persisted = enqueueRequestUsage(entry).catch(() => {
           console.error("[GEMINI_NATIVE] Durable usage acceptance failed");
@@ -280,6 +322,11 @@ function createGeminiNativeJsonObserver(recorder) {
   let depth = 0;
   let rootArray = false;
   let keyDepth = 1;
+  let candidateDepth;
+  let sawCandidate = false;
+  let complete = false;
+  let envelope = false;
+  let nestedResponse = false;
   let inString = false;
   let escaped = false;
   let readingKey = false;
@@ -290,7 +337,7 @@ function createGeminiNativeJsonObserver(recorder) {
   let captured = null;
   let capturedDepth = 0;
   let oversized = false;
-  return text => {
+  function observe(text) {
     for (const char of text) {
       if (captured !== null && !oversized) {
         captured += char;
@@ -312,17 +359,26 @@ function createGeminiNativeJsonObserver(recorder) {
       if (expectValue && depth === keyDepth && !/\s/.test(char)) {
         expectValue = false;
         if ((key === "usageMetadata" || key === "usage_metadata") && char === "{") {
+          envelope = true;
           captured = "{";
           capturedDepth = depth;
           oversized = false;
         }
         if (key === "error" && char !== "n") recorder.observe({ error: true });
+        if (key === "candidates" && char === "[") candidateDepth = depth + 1;
+        if (key === "promptFeedback" || key === "prompt_feedback" || key === "modelVersion" || key === "responseId") envelope = true;
+        if (key === "response" && char === "{" && !nestedResponse) {
+          nestedResponse = true;
+          keyDepth++;
+          expectKey = true;
+        }
       }
       if (char === '"') {
         inString = true;
         readingKey = depth === keyDepth && expectKey;
         if (readingKey) { keyText = '"'; expectKey = false; }
       } else if (char === "{" || char === "[") {
+        if (depth === candidateDepth && char === "{") sawCandidate = true;
         if (depth === 0 && char === "[") rootArray = true;
         if (char === "{" && (depth === 0 || (rootArray && depth === 1))) {
           keyDepth = depth + 1;
@@ -331,6 +387,11 @@ function createGeminiNativeJsonObserver(recorder) {
         }
         depth++;
       } else if (char === "}" || char === "]") {
+        if (depth === candidateDepth) candidateDepth = undefined;
+        if (nestedResponse && depth === keyDepth) {
+          nestedResponse = false;
+          keyDepth--;
+        }
         depth--;
         if (captured !== null && depth === capturedDepth) {
           if (!oversized) {
@@ -338,7 +399,7 @@ function createGeminiNativeJsonObserver(recorder) {
           }
           captured = null;
         }
-        if (!depth) { rootArray = false; expectKey = false; expectValue = false; }
+        if (!depth) { complete = true; rootArray = false; expectKey = false; expectValue = false; }
       } else if (depth === keyDepth && char === ":") {
         expectValue = true;
       } else if (depth === keyDepth && char === ",") {
@@ -347,18 +408,22 @@ function createGeminiNativeJsonObserver(recorder) {
         key = null;
       }
     }
-  };
+  }
+  observe.complete = () => (sawCandidate || envelope) && complete && !inString && depth === 0;
+  observe.hasCandidate = () => sawCandidate;
+  return observe;
 }
 
 function observeGeminiNativeBody(response, recorder, request, attemptController, isSse, accountLoad, onSuccess) {
   const reader = response.body.getReader();
   accountLoad.until(reader.closed);
-  const decoder = new TextDecoder();
+  const decoder = new TextDecoder("utf-8", { fatal: true });
   const observeJson = createGeminiNativeJsonObserver(recorder);
   let prefix = "";
   let dataLine = false;
   let ignoredLine = false;
   let finished = false;
+  let bytes = 0;
   let streamController;
   const cleanup = () => request.signal?.removeEventListener("abort", onAbort);
   const observe = isSse ? (text) => {
@@ -378,13 +443,11 @@ function observeGeminiNativeBody(response, recorder, request, attemptController,
       }
     }
   } : observeJson;
-  const flush = () => observe(decoder.decode());
   let completion;
   const finish = (status, reason, cancelUpstream = false) => {
     if (completion) return completion;
     finished = true;
     cleanup();
-    flush();
     if (cancelUpstream) {
       attemptController.abort(reason);
       // A transport cleanup acknowledgment can hang after a disconnect.
@@ -392,19 +455,19 @@ function observeGeminiNativeBody(response, recorder, request, attemptController,
     }
     reader.releaseLock();
     completion = (async () => {
-      await recorder.persist(status);
+      await recorder.persist(status, !isSse && observeJson.hasCandidate());
       if (status === "success" && !recorder.failed() && !request.signal?.aborted) await onSuccess();
     })();
     return completion;
   };
-  const onAbort = () => {
+  const fail = (status, reason) => {
     if (finished) return;
-    const reason = request.signal.reason || new Error("Client closed request");
-    void finish("aborted", reason, true).then(
+    void finish(status, reason, true).then(
       () => streamController.error(reason),
       error => streamController.error(error),
     ).catch(() => {});
   };
+  const onAbort = () => fail("aborted", request.signal.reason || new Error("Client closed request"));
   return new ReadableStream({
     start(controller) {
       streamController = controller;
@@ -412,22 +475,27 @@ function observeGeminiNativeBody(response, recorder, request, attemptController,
       if (request.signal?.aborted) onAbort();
     },
     async pull(controller) {
-      let chunk;
-      try { chunk = await reader.read(); }
-      catch (error) {
+      // Time only active reads, not downstream backpressure.
+      const timer = setTimeout(() => fail("error", new Error("Gemini speech body timed out")), STREAM_STALL_TIMEOUT_MS);
+      timer.unref?.();
+      try {
+        const chunk = await reader.read();
         if (finished) return;
-        try { await finish(request.signal?.aborted ? "aborted" : "error", error, true); }
-        catch (acceptanceError) { controller.error(acceptanceError); return; }
-        controller.error(error);
-        return;
-      }
-      if (finished) return;
-      if (chunk.done) {
-        try { await finish("success"); controller.close(); }
-        catch (error) { controller.error(error); }
-      } else {
-        observe(decoder.decode(chunk.value, { stream: true }));
-        controller.enqueue(chunk.value);
+        observe(decoder.decode(chunk.value, { stream: !chunk.done }));
+        if (recorder.failed()) throw new Error("Gemini speech generation failed");
+        if (!chunk.done) {
+          bytes += chunk.value.byteLength;
+          controller.enqueue(chunk.value);
+        } else {
+          if (!observeJson.complete() || !completeErrorFraming(response, bytes)) throw new Error("Incomplete Gemini speech body");
+          await finish("success");
+          controller.close();
+        }
+      } catch (error) {
+        if (!finished) fail(request.signal?.aborted ? "aborted" : "error", error);
+        else if (error?.code === "usage_acceptance_failed") controller.error(error);
+      } finally {
+        clearTimeout(timer);
       }
     },
     async cancel(reason) {
@@ -471,27 +539,25 @@ async function fetchNativeResponse(request, credentials, url, body, action, nati
   try {
     // A transport still acquiring its dispatcher may outlast a disconnected
     // client. The account transport also discards any late response body.
-    let onAbort;
-    const interrupted = new Promise((_, reject) => { onAbort = () => reject(signal.reason); });
-    signal.addEventListener("abort", onAbort, { once: true });
-    try {
-      response = await Promise.race([transport.fetch(url, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "User-Agent": KITSUNE_API_USER_AGENT,
-          ...(credentials.apiKey ? { "x-goog-api-key": credentials.apiKey } : { Authorization: `Bearer ${credentials.accessToken}` }),
-        },
-        body,
-      }), interrupted]);
-    } finally {
-      signal.removeEventListener("abort", onAbort);
+    response = await awaitProvider(transport.fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "User-Agent": KITSUNE_API_USER_AGENT,
+        "x-goog-api-key": credentials.apiKey,
+      },
+      body,
+    }), signal, discardAccountResponse);
+    // Never expose a login/error page as native audio or trust its contents
+    // as a Google RPC. JSON and SSE have separate response readers below.
+    if (response.ok && /^text\/html(?:\s*;|$)/i.test(response.headers.get("content-type"))) {
+      discardAccountResponse(response);
+      return { status: 502, message: "Invalid upstream response", local: true };
     }
-    // Speech hands the live body to the stream observer; its deadline is
-    // headers-only. Unary actions require a complete bounded UTF-8 document.
     let value;
     if (nativeJson && response.ok) {
       const bytes = await readMediaBody(response, { signal, timeoutMs, maxBytes: GEMINI_JSON_LIMITS[action] });
+      if (!completeErrorFraming(response, bytes.byteLength)) throw new Error("Incomplete Gemini response");
       value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
     }
     return { response, value, attemptController };
@@ -503,7 +569,9 @@ async function fetchNativeResponse(request, credentials, url, body, action, nati
     const message = timedOut ? "Upstream request timed out" : response ? "Invalid upstream response" : publicMessage("upstream_failed");
     return {
       status, message: TRANSPORT_CODES.has(code) ? `${message} (${code})` : message,
-      local: Boolean(response) || isAccountRoutingFailure(error),
+      // A local deadline while waiting for headers says nothing about
+      // whether the provider already started generating paid audio.
+      local: Boolean(response) || attemptController.signal.aborted || isAccountRoutingFailure(error),
     };
   } finally {
     clearTimeout(timeout);
@@ -511,28 +579,26 @@ async function fetchNativeResponse(request, credentials, url, body, action, nati
 }
 
 function speechResponse(response, recorder, request, attemptController, accountLoad, credentials, modelId) {
-  const isSse = (response.headers.get("content-type") || "").includes("text/event-stream");
-  const body = response.body
-    ? observeGeminiNativeBody(response, recorder, request, attemptController, isSse, accountLoad,
-      () => clearNativeError(credentials, modelId))
-    : null;
-  return new Response(body, {
-    status: response.status,
-    statusText: response.statusText,
-    headers: corsHeadersFrom(response),
-  });
+  const isSse = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase() === "text/event-stream";
+  const body = observeGeminiNativeBody(response, recorder, request, attemptController, isSse, accountLoad,
+    () => clearNativeError(credentials, modelId));
+  return new Response(body, { headers: corsHeadersFrom(response) });
 }
 
 function observeNativeSnapshots(recorder, value) {
   if (!recorder) return;
-  if (Array.isArray(value)) {
-    for (const frame of value) {
-      recorder.observe(frame);
-      if (frame?.response) recorder.observe(frame.response);
+  const body = value?.data && typeof value.data === "object" ? value.data : value;
+  if (Array.isArray(body)) {
+    // Only frames belonging to one failed attempt are cumulative snapshots.
+    if (googleErrorAccounting(body).uncertain) return;
+    for (const frame of body) {
+      const source = frame.data ?? frame;
+      recorder.observe(source);
+      if (source.response) recorder.observe(source.response);
     }
   } else {
-    recorder.observe(value);
-    if (value?.response) recorder.observe(value.response);
+    recorder.observe(body);
+    if (body?.response) recorder.observe(body.response);
   }
 }
 
@@ -549,50 +615,50 @@ async function readHttpFailure(response, recorder, signal) {
         rpcStatus = googleRpcError(value)?.status;
         // The shared array projection is already normalized. Use only the
         // original complete snapshots to certify native integer counters.
-        if (completeBody && Array.isArray(value) && Buffer.byteLength(text) < MAX_UPSTREAM_ERROR_BYTES) {
+        if (completeBody && (Array.isArray(value) || Array.isArray(value?.data)) && Buffer.byteLength(text) < MAX_UPSTREAM_ERROR_BYTES) {
           observeNativeSnapshots(recorder, value);
         }
       } catch { /* Non-JSON diagnostics use the shared fallback. */ }
       return null;
     },
   }, (evidence, { complete, uncertain }) => {
-    completeBody = complete && !uncertain;
+    completeBody = complete && !uncertain && !signal.aborted;
     if (completeBody) observeNativeSnapshots(recorder, evidence);
   }, { signal });
   return { ...diagnostics, rpcStatus: rpcStatus ?? diagnostics.type, status: response.status };
 }
 
-const forwardAdmittedGeminiNativeRequest = withAccountLoad(async (accountLoad, request, body, model, action, nativeJson) => {
-  const modelId = geminiNativeModelId(model);
+async function nativePolicy(signal) {
+  try { return await awaitProvider(getDisabledModels(), signal); }
+  catch { return null; }
+}
+
+const forwardAdmittedGeminiNativeRequest = withAccountLoad(async (accountLoad, request, body, modelId, action, kind, apiKey) => {
   if (!modelId) return nativeError(400, "Invalid model");
-  if (request.signal?.aborted) return cancelled();
-  const kind = nativeJson ? nativeJsonModelKind(modelId, action) : "tts";
   if (!kind) return nativeError(404, publicMessage("provider_unsupported_modality"));
+  const nativeJson = GEMINI_JSON_METHODS.includes(action);
   const retirement = getRetiredModelResponse("gemini", modelId, kind);
   if (retirement) return retirement;
 
-  const payload = nativeJson ? prepareGeminiJson(body, modelId, action) : body;
-  if (!payload || (!nativeJson && body.model !== undefined && geminiNativeModelId(body.model) !== modelId)) {
-    return nativeError(400, "Invalid request body or model mismatch for the selected action");
-  }
-  let disabled;
-  try { disabled = await getDisabledModels(); }
-  catch { return request.signal?.aborted ? cancelled() : nativeError(503, publicMessage("all_accounts_unavailable")); }
-  if (request.signal?.aborted) return cancelled();
+  const payload = prepareGeminiJson(body, modelId, action);
+  if (!payload) return nativeError(400, "Invalid request body or model mismatch for the selected action");
+  const disabled = await nativePolicy(request.signal);
+  if (request.signal.aborted) return cancelled();
+  if (!disabled) return nativeError(503, publicMessage("all_accounts_unavailable"));
   if (geminiModelDisabled(disabled, modelId)) return nativeError(403, publicMessage("model_disabled"));
 
   const excludeConnectionIds = new Set();
   const upstreamUrl = buildGeminiNativeUrl(request.url, modelId, action, nativeJson);
-  const requiredConnectionId = nativeJson ? request.headers.get("x-connection-id") : null;
+  const requiredConnectionId = request.headers.get("x-connection-id");
   let bodyText;
   try { bodyText = JSON.stringify(payload); }
   catch { return nativeError(400, "Invalid request body"); }
   let lastStatus;
   while (true) {
     if (request.signal?.aborted) return cancelled();
-    const credentials = await getProviderCredentials("gemini", excludeConnectionIds, modelId, {
+    const credentials = await awaitProvider(getProviderCredentials("gemini", excludeConnectionIds, modelId, {
       accountLoad, service: kind, signal: request.signal, requiredConnectionId,
-    });
+    }), request.signal);
     if (request.signal?.aborted) return cancelled();
     if (!credentials || credentials.allRateLimited || excludeConnectionIds.has(credentials.connectionId)) {
       const status = lastStatus || (Number(credentials?.lastErrorCode) === 429 ? 429 : 503);
@@ -602,25 +668,28 @@ const forwardAdmittedGeminiNativeRequest = withAccountLoad(async (accountLoad, r
     // A skipped reservation has made no request. Re-select only before
     // dispatch; a unary action must never be replayed under another identity.
     const fence = credentials._healthWriteFence;
-    if (fence && !await revalidateAccountAdmission(credentials, credentials, modelId)) {
+    if (fence && !await awaitProvider(revalidateAccountAdmission(credentials, credentials, modelId), request.signal)) {
       excludeConnectionIds.add(credentials.connectionId);
       continue;
     }
-    if (request.signal?.aborted) return cancelled();
+    if (request.signal.aborted) return cancelled();
     const account = fence?.connection ?? credentials._connection ?? credentials;
-    const allowed = nativeJson
-      ? admitsNativeAction(account, modelId, kind, disabled) && credentials.apiKey === account.apiKey
-        && (!requiredConnectionId || requiredConnectionId === credentials.connectionId)
-      : isConnectionModelEnabled(account, "gemini", modelId);
-    if (!allowed) {
+    // Selection can wait on quota or pool I/O. The connection fence covers
+    // grant and route changes, not the independently stored disabled table.
+    const current = await nativePolicy(request.signal);
+    if (request.signal.aborted) return cancelled();
+    if (!current) return nativeError(503, publicMessage("all_accounts_unavailable"));
+    if (geminiModelDisabled(current, modelId)) return nativeError(403, publicMessage("model_disabled"));
+    if (!admitsNativeAction(account, modelId, kind, current) || credentials.apiKey !== account.apiKey
+        || (account.id ?? account.connectionId) !== credentials.connectionId
+        || (requiredConnectionId && requiredConnectionId !== credentials.connectionId)) {
       excludeConnectionIds.add(credentials.connectionId);
       continue;
     }
-    if (!credentials.apiKey && !credentials.accessToken) return nativeError(404, publicMessage("no_credentials"));
 
     // A tokenizer's totalTokens is a measurement of the supplied prompt, not
-    // incurred inference. Embeddings use only exact aggregate provider usage.
-    const recorder = action === COUNT_TOKENS ? null : createGeminiNativeUsageRecorder(request, credentials, modelId, nativeJson);
+    // incurred inference. Embeddings use only provider-reported counters.
+    const recorder = action === COUNT_TOKENS ? null : createGeminiNativeUsageRecorder(request, credentials, modelId, nativeJson, apiKey);
     const result = await fetchNativeResponse(request, credentials, upstreamUrl, bodyText, action, nativeJson);
     const { response, value, attemptController } = result;
     if (request.signal?.aborted && !(nativeJson && response?.ok)) {
@@ -631,7 +700,7 @@ const forwardAdmittedGeminiNativeRequest = withAccountLoad(async (accountLoad, r
       const { status, message, local } = result;
       const failure = !local && await markNativeFailure(credentials, modelId, status, message);
       if (request.signal?.aborted) return cancelled();
-      if (!nativeJson && failure?.shouldFallback) {
+      if (!nativeJson && !requiredConnectionId && failure?.shouldFallback) {
         lastStatus = status;
         excludeConnectionIds.add(credentials.connectionId);
         continue;
@@ -643,6 +712,10 @@ const forwardAdmittedGeminiNativeRequest = withAccountLoad(async (accountLoad, r
       return nativeError(502, "Invalid upstream response", { noRetry: true });
     }
     if (response.ok && !nativeJson) {
+      if (!response.body || response.status !== 200 || response.headers.has("content-range")) {
+        discardAccountResponse(response);
+        return nativeError(502, "Invalid upstream response", { noRetry: true });
+      }
       return speechResponse(response, recorder, request, attemptController, accountLoad, credentials, modelId);
     }
 
@@ -651,7 +724,8 @@ const forwardAdmittedGeminiNativeRequest = withAccountLoad(async (accountLoad, r
       observeNativeSnapshots(recorder, value);
       const inBand = extractResponseError(value, "gemini");
       if (inBand) {
-        failure = { ...inBand.error, status: inBand.status, rpcStatus: inBand.error.status };
+        failure = { ...inBand.error, status: inBand.status, rpcStatus: inBand.error.status,
+          requestScoped: inBand.requestScoped || inBand.error.requestScoped };
         if (inBand.status === 429 || inBand.status === 503) {
           failure.resetsAtMs ??= extractResetsAtMs(response, null);
         }
@@ -662,7 +736,7 @@ const forwardAdmittedGeminiNativeRequest = withAccountLoad(async (accountLoad, r
       failure = await readHttpFailure(response, recorder, request.signal);
     }
 
-    try { await recorder?.persist(request.signal?.aborted ? "aborted" : failure ? "error" : "success"); }
+    try { await recorder?.persist(request.signal?.aborted ? "aborted" : failure ? "error" : "success", !failure); }
     catch { return accountingFailure(); }
     if (request.signal?.aborted) return cancelled();
     if (!failure) {
@@ -672,14 +746,16 @@ const forwardAdmittedGeminiNativeRequest = withAccountLoad(async (accountLoad, r
     }
 
     const { status, rpcStatus, resetsAtMs } = failure;
-    const secret = credentials.apiKey || credentials.accessToken;
+    const secret = credentials.apiKey;
     const message = typeof failure.message === "string" ? failure.message.replaceAll(secret, "[REDACTED]") : publicMessage("upstream_failed");
     const denied = (status === 401 || status === 403) && !failure.googleQuota;
-    const requestScoped = denied || failure.requestScoped || (status < 500 && status !== 429 && !failure.googleQuota);
-    const noRetry = requestScoped || failure.noReplay || recorder?.measured();
+    const requestScoped = denied || failure.requestScoped || (action === COUNT_TOKENS && status === 501)
+      || (status < 500 && status !== 429 && !failure.googleQuota);
+    const noRetry = requestScoped || failure.noReplay || retryVetoed(response) || hasExplicitVeto(value)
+      || (Array.isArray(value) && value.some(hasExplicitVeto)) || recorder?.measured();
     const availability = !requestScoped && await markNativeFailure(credentials, modelId, status, message, resetsAtMs);
     if (request.signal?.aborted) return cancelled();
-    if (!nativeJson && !noRetry && availability?.shouldFallback) {
+    if (!nativeJson && !requiredConnectionId && !noRetry && availability?.shouldFallback) {
       lastStatus = status;
       excludeConnectionIds.add(credentials.connectionId);
       continue;

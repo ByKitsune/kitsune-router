@@ -1,143 +1,95 @@
 import { MEMORY_CONFIG } from "../config/runtimeConfig.js";
-import { cloneRequestBody } from "./requestBody.js";
 
 const sessionStartStore = new Map();
 const MAX_SESSION_STARTS = 5000;
+const MAX_SESSION_BYTES = 16 * 1024 * 1024;
+let sessionBytes = 0;
 
-
-
-function sessionKey(connectionId, conversationId) {
-  return `${connectionId || ""}:${conversationId || ""}`;
+function forget(key, entry) {
+  sessionBytes -= entry.bytes;
+  sessionStartStore.delete(key);
 }
 
-function ensureUserMessageModelId(message, modelId) {
-  if (message?.userInputMessage && !message.userInputMessage.modelId && modelId) {
-    message.userInputMessage.modelId = modelId;
+function remember(key, entry) {
+  while (sessionStartStore.size >= MAX_SESSION_STARTS || sessionBytes + entry.bytes > MAX_SESSION_BYTES) {
+    const oldest = sessionStartStore.keys().next().value;
+    forget(oldest, sessionStartStore.get(oldest));
   }
-  return message;
+  sessionStartStore.set(key, entry);
+  sessionBytes += entry.bytes;
 }
 
-function ensureHistoryModelIds(history, modelId) {
-  for (const item of history || []) {
-    ensureUserMessageModelId(item, modelId);
-  }
-  return history;
+function prefixed(message, prefix, modelId) {
+  const user = message?.userInputMessage;
+  const content = user?.content || "";
+  return { userInputMessage: { ...user, modelId, content: prefix && content ? `${prefix}\n\n${content}` : prefix || content } };
 }
 
-function prefixUserMessage(message, contentPrefix, modelId) {
-  const out = cloneRequestBody(message) || { userInputMessage: { content: "" } };
-  if (!out.userInputMessage) out.userInputMessage = { content: "" };
-  ensureUserMessageModelId(out, modelId);
-  if (contentPrefix) {
-    const content = out.userInputMessage.content || "";
-    out.userInputMessage.content = content
-      ? `${contentPrefix}\n\n${content}`
-      : contentPrefix;
-  }
-  return out;
+// Only plain text can be a frozen start. In particular, a compacted thread
+// starting with a tool reply must not persist that reply in an unrelated turn.
+function plainStart(message) {
+  const user = message?.userInputMessage;
+  return !!user && !user.images?.length && !user.userInputMessageContext?.toolResults?.length;
 }
 
-function findFirstUserIndex(history) {
-  return history.findIndex((item) => item?.userInputMessage);
-}
-
-function hasToolResults(message) {
-  return !!message?.userInputMessage?.userInputMessageContext?.toolResults?.length;
-}
-
-function canReplaceSessionStart(history, firstUserIndex) {
-  return firstUserIndex === 0 && !hasToolResults(history[firstUserIndex]);
-}
-
-function rememberSessionStart(key, entry) {
-  if (sessionStartStore.size >= MAX_SESSION_STARTS) {
-    sessionStartStore.delete(sessionStartStore.keys().next().value);
-  }
-  sessionStartStore.set(key, { ...entry, lastUsed: Date.now() });
-}
-
-/**
- * Preserve Kiro cacheability by freezing the first user message (`msg0`) for a
- * session, replaying that exact message as the first history user on later
- * turns, and injecting volatile current-time context only into the current turn.
- */
+/** Keep an explicit session's first timestamp, never replace caller-supplied history. */
 export function applyKiroSessionReplay({
-  conversationId,
-  connectionId,
-  modelId,
-  systemPrompt = "",
-  contentPrefix = "",
-  currentContentPrefix = "",
-  history = [],
-  currentMessage,
+  conversationId, connectionId, credentialEpoch, importRevision, modelId,
+  systemPrompt = "", contentPrefix = "", currentContentPrefix = "", history = [], currentMessage,
 } = {}) {
-  const key = sessionKey(connectionId, conversationId);
-  const existing = conversationId ? sessionStartStore.get(key) : null;
-  const baseHistory = cloneRequestBody(history) || [];
-  const baseCurrent = cloneRequestBody(currentMessage) || { userInputMessage: { content: "" } };
+  const key = connectionId && conversationId && JSON.stringify([connectionId, credentialEpoch, importRevision, conversationId]);
+  const now = Date.now();
+  const existing = key && sessionStartStore.get(key);
+  const first = history[0];
+  const supplied = plainStart(first);
+  const replay = existing && now - existing.lastUsed < MEMORY_CONFIG.sessionTtlMs &&
+    existing.modelId === modelId && existing.systemPrompt === systemPrompt &&
+    (!first?.userInputMessage || (supplied && existing.text === first.userInputMessage.content));
+  if (existing) forget(key, existing);
 
-  if (existing && existing.modelId === modelId && existing.systemPrompt === systemPrompt) {
-    existing.lastUsed = Date.now();
-    const firstUserIndex = findFirstUserIndex(baseHistory);
-    const sessionStart = ensureUserMessageModelId(cloneRequestBody(existing.sessionStart), modelId);
-    if (canReplaceSessionStart(baseHistory, firstUserIndex)) {
-      baseHistory[firstUserIndex] = sessionStart;
-    } else {
-      baseHistory.unshift(sessionStart);
-      if (baseHistory.length === 1) {
-        baseHistory.push({ assistantResponseMessage: { content: "..." } });
-      }
+  // The canonicalizer owns the final containers. Copy only the changed path
+  // here; never clone an entire image-bearing history for a timestamp.
+  const turns = history.slice();
+  let current;
+  if (replay) {
+    existing.lastUsed = now;
+    remember(key, existing);
+    const start = prefixed(null, existing.content, modelId);
+    if (supplied) turns[0] = start;
+    else {
+      turns.unshift(start);
+      if (!first) turns.push({ assistantResponseMessage: { content: "..." } });
     }
-    return {
-      history: ensureHistoryModelIds(baseHistory, modelId),
-      currentMessage: prefixUserMessage(baseCurrent, currentContentPrefix, modelId),
-      replayed: true,
-    };
-  }
-
-  const firstUserIndex = findFirstUserIndex(baseHistory);
-  let sessionStart;
-  let nextCurrent = ensureUserMessageModelId(baseCurrent, modelId);
-  if (canReplaceSessionStart(baseHistory, firstUserIndex)) {
-    sessionStart = prefixUserMessage(baseHistory[firstUserIndex], contentPrefix, modelId);
-    baseHistory[firstUserIndex] = cloneRequestBody(sessionStart);
-    nextCurrent = prefixUserMessage(baseCurrent, currentContentPrefix, modelId);
-  } else if (firstUserIndex >= 0) {
-    sessionStart = prefixUserMessage(
-      { userInputMessage: { content: "", modelId } },
-      contentPrefix,
-      modelId
-    );
-    baseHistory.unshift(cloneRequestBody(sessionStart));
-    nextCurrent = prefixUserMessage(baseCurrent, currentContentPrefix, modelId);
+    current = prefixed(currentMessage, currentContentPrefix, modelId);
   } else {
-    sessionStart = prefixUserMessage(baseCurrent, contentPrefix, modelId);
-    nextCurrent = cloneRequestBody(sessionStart);
+    const source = first ?? currentMessage;
+    if (first) {
+      if (first.userInputMessage) turns[0] = prefixed(first, contentPrefix, modelId);
+      else turns.unshift(prefixed(null, contentPrefix, modelId));
+      current = prefixed(currentMessage, currentContentPrefix, modelId);
+    } else {
+      current = prefixed(currentMessage, contentPrefix, modelId);
+    }
+    if (key && plainStart(source)) {
+      const text = source.userInputMessage.content;
+      const content = (first ? turns[0] : current).userInputMessage.content;
+      const bytes = Buffer.byteLength(key) + Buffer.byteLength(modelId) + Buffer.byteLength(text) + Buffer.byteLength(content) + Buffer.byteLength(systemPrompt);
+      if (bytes <= MAX_SESSION_BYTES) remember(key, { lastUsed: now, bytes, text, content, systemPrompt, modelId });
+    }
   }
-
-  if (conversationId) {
-    rememberSessionStart(key, {
-      sessionStart: cloneRequestBody(sessionStart),
-      modelId,
-      systemPrompt,
-    });
-  }
-
-  return {
-    history: ensureHistoryModelIds(baseHistory, modelId),
-    currentMessage: nextCurrent,
-    replayed: false,
-  };
+  return { history: turns, currentMessage: current, replayed: Boolean(replay) };
 }
 
 export function clearKiroSessionReplayStore() {
   sessionStartStore.clear();
+  sessionBytes = 0;
 }
 
 const cleanup = setInterval(() => {
-  const now = Date.now();
+  const cutoff = Date.now() - MEMORY_CONFIG.sessionTtlMs;
   for (const [key, entry] of sessionStartStore) {
-    if (now - entry.lastUsed > MEMORY_CONFIG.sessionTtlMs) sessionStartStore.delete(key);
+    if (entry.lastUsed > cutoff) break;
+    forget(key, entry);
   }
 }, MEMORY_CONFIG.sessionCleanupIntervalMs);
-if (cleanup.unref) cleanup.unref();
+cleanup.unref?.();

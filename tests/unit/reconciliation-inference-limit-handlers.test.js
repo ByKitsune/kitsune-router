@@ -136,7 +136,9 @@ const endpoints = [
     name: `video ${action}`,
     call: (options) => handleVideoCreate(request(`/v1/videos/${action}`, { model: "xai/grok-imagine-video", prompt: "fixture" }, options), action),
   })),
-  { name: "video polling", call: (options) => handleVideoGet(request("/v1/videos/fixture-job", undefined, options), "fixture-job") },
+  { name: "video polling", call: (options) => handleVideoGet(request("/v1/videos/fixture-job", undefined, {
+    ...options, headers: { ...options?.headers, "x-connection-id": account.connectionId },
+  }), "fixture-job") },
 ];
 
 function success() {

@@ -1,330 +1,131 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
-import { Card, Button, ModelSelectModal, ManualConfigModal } from "@/shared/components";
-import Image from "next/image";
-import BaseUrlSelect from "./BaseUrlSelect";
-import { rememberEndpoint } from "./cliEndpointPresets";
-import ApiKeySelect from "./ApiKeySelect";
-import { normalizeV1BaseUrl } from "open-sse/utils/providerNodeUrl.js";
-import { isHermesKey } from "@/lib/cliTools/keySyntax.js";
+import { useEffect, useState } from "react";
+import { Button, Card, ManualConfigModal, ModelSelectModal } from "@/shared/components";
+import { GatewayFields, SettingsNotice } from "./GatewayFields";
+import { useLocalClientSettings } from "./useLocalClientSettings";
 
 const ENDPOINT = "/api/cli-tools/hermes-settings";
+const DEFAULT = "default";
 
-export default function HermesToolCard({
-  tool,
-  isExpanded,
-  onToggle,
-  baseUrl,
-  hasActiveProviders,
-  apiKeys,
-  activeProviders,
-  cloudEnabled,
-  initialStatus,
-  tunnelEnabled,
-  tunnelPublicUrl,
-  tailscaleEnabled,
-  tailscaleUrl,
-}) {
-  const [hermesStatus, setHermesStatus] = useState(initialStatus || null);
-  const [checking, setChecking] = useState(false);
-  const [applying, setApplying] = useState(false);
-  const [restoring, setRestoring] = useState(false);
-  const [message, setMessage] = useState(null);
-  const [keyChoice, setKeyChoice] = useState(null);
-  const [selectedModel, setSelectedModel] = useState("");
-  const [modalOpen, setModalOpen] = useState(false);
-  const [modelAliases, setModelAliases] = useState({});
-  const [showManualConfigModal, setShowManualConfigModal] = useState(false);
-  const [customBaseUrl, setCustomBaseUrl] = useState(null);
-  const hasInitializedModel = useRef(false);
-
-  const currentBaseUrl = hermesStatus?.settings?.model?.base_url || "";
-
-  const effectiveBaseUrl = normalizeV1BaseUrl(customBaseUrl ?? (currentBaseUrl || baseUrl));
-  const selectedApiKey = keyChoice?.endpoint === effectiveBaseUrl ? keyChoice.value : "";
-  const configStatus = !hermesStatus?.installed ? null
-    : hermesStatus.hasKitsuneRouter ? "configured" : currentBaseUrl ? "other" : "not_configured";
-
-  const checkStatus = async () => {
-    setChecking(true);
-    try {
-      const res = await fetch(ENDPOINT, { cache: "no-store" });
-      const data = await res.json();
-      setHermesStatus(data);
-    } catch (error) {
-      setHermesStatus({ installed: false, error: error.message });
-    } finally {
-      setChecking(false);
-    }
-  };
-
-  useEffect(() => {
-    let cancelled = false;
-    if (initialStatus) {
-      const nextStatus = initialStatus;
-      (async () => {
-        if (!cancelled) setHermesStatus(nextStatus);
-      })();
-    }
-    return () => { cancelled = true; };
-  }, [initialStatus]);
-
+export default function HermesToolCard(client) {
+  const [profiles, setProfiles] = useState(null);
+  const [selected, setSelected] = useState(DEFAULT);
+  const [revision, setRevision] = useState(0);
+  const { isExpanded } = client;
   useEffect(() => {
     if (!isExpanded) return;
-    let cancelled = false;
-    if (!hermesStatus || (hermesStatus.installed && !hermesStatus.settings)) {
-      (async () => {
-        setChecking(true);
-        try {
-          const res = await fetch(ENDPOINT, { cache: "no-store" });
-          const data = await res.json();
-          if (!cancelled) setHermesStatus(data);
-        } catch (error) {
-          if (!cancelled) setHermesStatus({ installed: false, error: error.message });
-        } finally {
-          if (!cancelled) setChecking(false);
-        }
-      })();
-    }
+    const controller = new AbortController();
+    const { signal } = controller;
     (async () => {
       try {
-        const res = await fetch("/api/models/alias");
-        const data = await res.json();
-        if (res.ok && !cancelled) setModelAliases(data.aliases || {});
-      } catch (error) {
-        console.log("Error fetching model aliases:", error);
+        const response = await fetch("/api/cli-tools/hermes-profiles", { cache: "no-store", signal });
+        const data = response.ok && await response.json();
+        if (!Array.isArray(data?.profiles)) throw new Error("Invalid profile inventory");
+        const names = new Set([DEFAULT]);
+        for (const entry of data.profiles) {
+          if (typeof entry?.name === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(entry.name)) names.add(entry.name);
+        }
+        if (!signal.aborted) setProfiles([...names]);
+      } catch {
+        if (!signal.aborted) setProfiles([]);
       }
     })();
-    return () => { cancelled = true; };
-  }, [isExpanded, hermesStatus]);
+    return () => controller.abort();
+  }, [isExpanded, revision]);
 
-  useEffect(() => {
-    let cancelled = false;
-    if (hermesStatus?.settings && !hasInitializedModel.current) {
-      hasInitializedModel.current = true;
-      const cfg = hermesStatus.settings?.model;
-      if (cfg?.default) {
-        const nextModel = cfg.default;
-        (async () => {
-          if (!cancelled) setSelectedModel(nextModel);
-        })();
-      }
-    }
-    return () => { cancelled = true; };
-  }, [hermesStatus]);
+  if (!isExpanded) return null;
+  // A profile owns its complete draft, modals and credential selection. A
+  // previous profile's late read or receipt cannot populate a new editor.
+  return (
+    <Card padding="xs" className="integration-config-card overflow-hidden">
+      <ProfileEditor key={selected} client={client} profile={selected} profiles={profiles} onChange={setSelected}
+        onReload={() => { setProfiles(null); setRevision(value => value + 1); }} />
+    </Card>
+  );
+}
 
-  const handleApply = async () => {
-    setApplying(true);
-    setMessage(null);
-    try {
-      const res = await fetch(ENDPOINT, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          baseUrl: effectiveBaseUrl,
-          apiKey: selectedApiKey.trim() || undefined,
-          model: selectedModel,
-        }),
-      });
-      const data = await res.json();
-      if (res.ok) {
-        // Remember the endpoint so it stays selectable next time
-        rememberEndpoint(effectiveBaseUrl, { tunnelPublicUrl, tailscaleUrl });
-        setMessage({ type: "success", text: "Settings applied successfully!" });
-        await checkStatus();
-      } else {
-        setMessage({ type: "error", text: data.error || "Failed to apply settings" });
-      }
-    } catch (error) {
-      setMessage({ type: "error", text: error.message });
-    } finally {
-      setApplying(false);
-    }
+function ProfileEditor({ client, profile, profiles, onChange, onReload }) {
+  const named = profile !== DEFAULT;
+  const settings = useLocalClientSettings({
+    ...client, endpoint: named ? `${ENDPOINT}?profile=${encodeURIComponent(profile)}` : ENDPOINT,
+    initialStatus: named ? null : client.initialStatus,
+    getCurrentUrl: status => status?.settings?.model?.base_url,
+  });
+  const { status, checking, applying, restoring, effectiveBaseUrl, message, checkStatus } = settings;
+  const [draft, setDraft] = useState(null);
+  const [picking, setPicking] = useState(false);
+  const [manual, setManual] = useState(false);
+  const selectedModel = draft ?? status?.settings?.model?.default ?? "";
+  const busy = applying || restoring;
+  const error = status?.error || (status && (named || status.profile != null) && status.profile !== profile
+    ? "The profile changed. Reload the profile list." : null);
+  const root = named ? `~/.hermes/profiles/${profile}` : "~/.hermes";
+  const manualConfigs = () => [{
+    filename: status.configPath || `${root}/config.yaml`,
+    content: `model:\n  default: ${JSON.stringify(selectedModel.trim())}\n  provider: "custom"\n  base_url: ${JSON.stringify(effectiveBaseUrl)}\n  api_key: "\${KITSUNE_ROUTER_API_KEY}"\n`,
+  }, {
+    filename: status.envPath || `${root}/.env`,
+    content: "# Set KITSUNE_ROUTER_API_KEY to the key for this gateway on your own device.\n",
+  }];
+  const apply = async () => {
+    if (await settings.applySettings({ model: selectedModel.trim() }, "Settings applied successfully!")) setDraft(null);
   };
-
-  const handleReset = async () => {
-    setRestoring(true);
-    setMessage(null);
-    try {
-      const res = await fetch(ENDPOINT, { method: "DELETE" });
-      const data = await res.json();
-      if (res.ok) {
-        setMessage({ type: "success", text: "Settings reset successfully!" });
-        setSelectedModel("");
-        setKeyChoice(null);
-        await checkStatus();
-      } else {
-        setMessage({ type: "error", text: data.error || "Failed to reset settings" });
-      }
-    } catch (error) {
-      setMessage({ type: "error", text: error.message });
-    } finally {
-      setRestoring(false);
-    }
-  };
-
-  const handleModelSelect = (model) => {
-    setSelectedModel(model.value);
-    setModalOpen(false);
-  };
-
-  const getManualConfigs = () => {
-    if (!effectiveBaseUrl) return [];
-    const key = selectedApiKey.trim();
-    const yamlContent = `model:\n  default: ${JSON.stringify(selectedModel || "provider/model-id")}\n  provider: "custom"\n  base_url: ${JSON.stringify(effectiveBaseUrl)}\n  api_key: "\${KITSUNE_ROUTER_API_KEY}"\n`;
-    const envContent = isHermesKey(key)
-      ? `KITSUNE_ROUTER_API_KEY=${key}\n`
-      : "# Set KITSUNE_ROUTER_API_KEY to an active key for this gateway.\n";
-    return [
-      { filename: hermesStatus?.configPath || "~/.hermes/config.yaml", content: yamlContent },
-      { filename: hermesStatus?.envPath || "~/.hermes/.env", content: envContent },
-    ];
+  const reset = async () => {
+    if (await settings.resetSettings("Settings reset successfully!")) setDraft(null);
   };
 
   return (
-    <Card padding="xs" className="integration-config-card overflow-hidden">
-      <div className="flex items-start justify-between gap-3 hover:cursor-pointer sm:items-center" onClick={onToggle}>
-        <div className="flex min-w-0 items-center gap-3">
-          <div className="size-8 flex items-center justify-center shrink-0">
-            <Image src="/providers/hermes.png" alt={tool.name} width={32} height={32} className="size-8 object-contain rounded-lg" sizes="32px" onError={(e) => { e.target.style.display = "none"; }} loading="lazy" decoding="async" />
-          </div>
-          <div className="min-w-0">
-            <div className="flex min-w-0 flex-wrap items-center gap-2">
-              <h3 className="font-medium text-sm">{tool.name}</h3>
-              {configStatus === "configured" && <span className="px-1.5 py-0.5 text-[10px] font-medium bg-green-500/10 text-green-600 dark:text-green-400 rounded-full">Connected</span>}
-              {configStatus === "not_configured" && <span className="px-1.5 py-0.5 text-[10px] font-medium bg-yellow-500/10 text-yellow-600 dark:text-yellow-400 rounded-full">Not configured</span>}
-              {configStatus === "other" && <span className="px-1.5 py-0.5 text-[10px] font-medium bg-blue-500/10 text-blue-600 dark:text-blue-400 rounded-full">Other</span>}
-            </div>
-            <p className="text-xs text-text-muted truncate">{tool.description}</p>
-          </div>
-        </div>
-        <span className={`material-symbols-outlined text-text-muted text-[20px] integration-collapse-indicator transition-transform ${isExpanded ? "rotate-180" : ""}`}>expand_more</span>
+    <div className="flex min-w-0 flex-col gap-4">
+      <div className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[8rem_minmax(0,1fr)]">
+        <label className="text-sm font-medium" htmlFor="hermes-profile">Hermes profile</label>
+        <select id="hermes-profile" className="min-w-0 rounded-lg border border-border bg-surface px-3 text-sm"
+          disabled={busy || !profiles?.length} value={profile} onChange={event => onChange(event.target.value)}>
+          {(profiles?.length ? profiles : [profile]).map(name => <option key={name} value={name} data-i18n-skip>{name}</option>)}
+        </select>
       </div>
-
-      {isExpanded && (
-        <div className="mt-4 pt-4 border-t border-border flex flex-col gap-4">
-          {checking && (
-            <div className="flex items-center gap-2 text-text-muted">
-              <span className="material-symbols-outlined animate-spin">progress_activity</span>
-              <span>Checking Hermes Agent...</span>
-            </div>
-          )}
-
-          {!checking && hermesStatus?.error && (
-            <div role="alert" className="flex items-center justify-between gap-2 text-sm text-red-600">
-              <span>{hermesStatus.error}</span>
-              <Button size="sm" variant="outline" onClick={checkStatus}>Retry</Button>
-            </div>
-          )}
-
-          {!checking && hermesStatus && !hermesStatus.error && !hermesStatus.installed && (
-            <div className="flex flex-col gap-4">
-              <div className="flex flex-col gap-3 p-4 bg-yellow-500/10 border border-yellow-500/30 rounded-lg">
-                <div className="flex items-start gap-3">
-                  <span className="material-symbols-outlined text-yellow-500">warning</span>
-                  <div className="flex-1">
-                    <p className="font-medium text-yellow-600 dark:text-yellow-400">Hermes Agent not detected locally</p>
-                    <p className="text-sm text-text-muted">Install: curl -fsSL https://raw.githubusercontent.com/NousResearch/hermes-agent/main/scripts/install.sh | bash</p>
-                  </div>
-                </div>
-                <div className="flex flex-col sm:flex-row sm:items-center gap-2 pl-0 sm:pl-9">
-                  <Button variant="secondary" size="sm" onClick={() => setShowManualConfigModal(true)} className="w-full sm:w-auto !bg-yellow-500/20 !border-yellow-500/40 !text-yellow-700 dark:!text-yellow-300 hover:!bg-yellow-500/30">
-                    <span className="material-symbols-outlined text-[18px] mr-1">content_copy</span>
-                    Manual Config
-                  </Button>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {!checking && hermesStatus?.installed && (
-            <>
-              <div className="flex flex-col gap-2">
-                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-[8rem_auto_1fr] sm:items-center sm:gap-2">
-                  <span className="text-xs font-semibold text-text-main sm:text-right sm:text-sm">Select Endpoint</span>
-                  <span className="material-symbols-outlined hidden text-text-muted text-[14px] sm:inline">arrow_forward</span>
-                  <BaseUrlSelect
-                    value={customBaseUrl ?? effectiveBaseUrl ?? ""}
-                    onChange={setCustomBaseUrl}
-                    requiresExternalUrl={tool.requiresExternalUrl}
-                    tunnelEnabled={tunnelEnabled}
-                    tunnelPublicUrl={tunnelPublicUrl}
-                    tailscaleEnabled={tailscaleEnabled}
-                    tailscaleUrl={tailscaleUrl}
-                    currentUrl={currentBaseUrl}
-                  />
-                </div>
-
-                {hermesStatus?.settings?.model?.base_url && (
-                  <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-[8rem_auto_1fr_auto] sm:items-center sm:gap-2">
-                    <span className="text-xs font-semibold text-text-main sm:text-right sm:text-sm">Current</span>
-                    <span className="material-symbols-outlined hidden text-text-muted text-[14px] sm:inline">arrow_forward</span>
-                    <span className="min-w-0 truncate rounded bg-surface/40 px-2 py-2 text-xs text-text-muted sm:py-1.5">
-                      {hermesStatus.settings.model.base_url}
-                    </span>
-                  </div>
-                )}
-
-                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-[8rem_auto_1fr_auto] sm:items-center sm:gap-2">
-                  <span className="text-xs font-semibold text-text-main sm:text-right sm:text-sm">API Key</span>
-                  <span className="material-symbols-outlined hidden text-text-muted text-[14px] sm:inline">arrow_forward</span>
-                  <ApiKeySelect key={effectiveBaseUrl} value={selectedApiKey} autoSelectFirst={false}
-                    onChange={value => setKeyChoice({ endpoint: effectiveBaseUrl, value })} apiKeys={apiKeys} cloudEnabled={cloudEnabled} />
-                </div>
-
-                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-[8rem_auto_1fr_auto] sm:items-center sm:gap-2">
-                  <span className="text-xs font-semibold text-text-main sm:text-right sm:text-sm">Default Model</span>
-                  <span className="material-symbols-outlined hidden text-text-muted text-[14px] sm:inline">arrow_forward</span>
-                  <div className="relative w-full min-w-0">
-                    <input type="text" value={selectedModel} onChange={(e) => setSelectedModel(e.target.value)} placeholder="provider/model-id" className="w-full min-w-0 pl-2 pr-7 py-2 bg-surface rounded border border-border text-xs focus:outline-none focus:ring-1 focus:ring-primary/50 sm:py-1.5" />
-                    {selectedModel && <button onClick={() => setSelectedModel("")} className="absolute right-1 top-1/2 -translate-y-1/2 p-0.5 text-text-muted hover:text-red-500 rounded transition-colors" title="Clear"><span className="material-symbols-outlined text-[14px]">close</span></button>}
-                  </div>
-                  <button onClick={() => setModalOpen(true)} disabled={!hasActiveProviders} className={`w-full sm:w-auto rounded border px-2 py-2 text-xs transition-colors sm:py-1.5 whitespace-nowrap sm:shrink-0 ${hasActiveProviders ? "bg-surface border-border text-text-main hover:border-primary cursor-pointer" : "opacity-50 cursor-not-allowed border-border"}`}>Select</button>
-                </div>
-              </div>
-
-              {message && (
-                <div className={`flex items-center gap-2 px-2 py-1.5 rounded text-xs ${message.type === "success" ? "bg-green-500/10 text-green-600" : "bg-red-500/10 text-red-600"}`}>
-                  <span className="material-symbols-outlined text-[14px]">{message.type === "success" ? "check_circle" : "error"}</span>
-                  <span>{message.text}</span>
-                </div>
-              )}
-
-              <div className="flex flex-col sm:flex-row sm:items-center gap-2">
-                <Button variant="primary" size="sm" onClick={handleApply} disabled={!selectedModel.trim() || !effectiveBaseUrl || restoring} loading={applying} className="w-full sm:w-auto">
-                  <span className="material-symbols-outlined text-[14px] mr-1">save</span>Apply
-                </Button>
-                <Button variant="outline" size="sm" onClick={handleReset} disabled={!hermesStatus?.hasKitsuneRouter || applying} loading={restoring} className="w-full sm:w-auto">
-                  <span className="material-symbols-outlined text-[14px] mr-1">restore</span>Reset
-                </Button>
-                <Button variant="ghost" size="sm" disabled={!effectiveBaseUrl} onClick={() => setShowManualConfigModal(true)} className="w-full sm:w-auto">
-                  <span className="material-symbols-outlined text-[14px] mr-1">content_copy</span>Manual Config
-                </Button>
-              </div>
-            </>
-          )}
+      {profiles?.length === 0 && (
+        <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-red-600">
+          Could not load Hermes profiles.
+          <Button size="sm" variant="outline" onClick={onReload}>Retry</Button>
         </div>
       )}
-
-      {modalOpen && (
-        <ModelSelectModal
-          isOpen={modalOpen}
-          onClose={() => setModalOpen(false)}
-          onSelect={handleModelSelect}
-          selectedModel={selectedModel}
-          activeProviders={activeProviders}
-          modelAliases={modelAliases}
-          title="Select Model for Hermes Agent"
-        />
+      {checking ? <p role="status" className="text-sm text-text-muted">Checking Hermes Agent...</p> : error ? (
+        <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-red-600">
+          <span>{error}</span>
+          <Button size="sm" variant="outline" onClick={checkStatus}>Retry</Button>
+        </div>
+      ) : status && (
+        <>
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 text-sm text-text-muted">
+            <code data-i18n-skip className="break-all text-xs">{status.configPath || `${root}/config.yaml`}</code>
+            {status.installed === false ? <span>Hermes Agent not detected locally</span> :
+              status.hasKitsuneRouter ? <span>Connected</span> : <span>Not configured</span>}
+          </div>
+          <fieldset className="min-w-0 space-y-2" disabled={busy}>
+            <GatewayFields client={client} settings={settings} />
+            <div className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[8rem_minmax(0,1fr)_auto]">
+              <label htmlFor="hermes-default-model" className="text-sm font-medium">Default Model</label>
+              <input id="hermes-default-model" type="text" value={selectedModel} onChange={e => setDraft(e.target.value)}
+                placeholder="provider/model-id" className="w-full min-w-0 rounded border border-border bg-surface px-3 py-2 text-sm" />
+              <Button variant="secondary" size="sm" onClick={() => setPicking(true)}>Select</Button>
+            </div>
+          </fieldset>
+          <SettingsNotice message={message} />
+          <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
+            {status.installed && (
+              <>
+                <Button variant="primary" size="sm" onClick={apply} disabled={!selectedModel.trim() || !effectiveBaseUrl || busy} loading={applying}>Apply</Button>
+                <Button variant="outline" size="sm" onClick={reset} disabled={!(status.canReset ?? status.hasKitsuneRouter) || busy} loading={restoring}>Reset</Button>
+              </>
+            )}
+            <Button variant="ghost" size="sm" disabled={!effectiveBaseUrl || !selectedModel.trim() || busy} onClick={() => setManual(true)}>Manual Config</Button>
+          </div>
+          {picking && <ModelSelectModal isOpen onClose={() => setPicking(false)} onSelect={row => setDraft(row.value)}
+            selectedModel={selectedModel} activeProviders={client.activeProviders} modelAliases={settings.modelAliases} title="Select Model for Hermes Agent" />}
+          {manual && <ManualConfigModal isOpen onClose={() => setManual(false)} title="Hermes Agent - Manual Configuration" configs={manualConfigs()} />}
+        </>
       )}
-
-      <ManualConfigModal
-        isOpen={showManualConfigModal}
-        onClose={() => setShowManualConfigModal(false)}
-        title="Hermes Agent - Manual Configuration"
-        configs={showManualConfigModal ? getManualConfigs() : []}
-      />
-    </Card>
+    </div>
   );
 }

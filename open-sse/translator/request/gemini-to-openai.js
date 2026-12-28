@@ -97,6 +97,11 @@ function convertGeminiContent(content, toolIds, partsPath) {
   const reasoningChunks = [];
 
   for (const [partIndex, part] of nativeParts.entries()) {
+    if (part.toolCall || part.toolResponse) {
+      throw Object.assign(new Error("Google server tool history needs a native Google route. It cannot be replayed as a client function."), {
+        code: "unsupported_parameter", param: `${partsPath}.${partIndex}.${part.toolCall ? "toolCall" : "toolResponse"}`,
+      });
+    }
     if (typeof part.text === "string" && part.text !== "") {
       if (part.thought === true) {
         if (role === ROLE.ASSISTANT && typeof part.text === "string") reasoningChunks.push(part.text);

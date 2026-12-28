@@ -57,12 +57,16 @@ export function createResponsesLogger(model, logsDir = null) {
  *   declared as `type: "custom"`. Calls to those tools are emitted as
  *   `custom_tool_call` items (not `function_call`) so strict clients like
  *   codex accept the payload (9router #4276).
+ * @param {Map<string, string>} options.toolNameMap - This request's wire aliases.
+ * @param {Set<string>} options.wireToolNames - All wire declarations, including uncompressed names.
+ * @param {string} options.responseModel - Caller-visible route identity.
  * @returns {{readable: ReadableStream, writable: WritableStream, whenClosed: Promise<void>}}
  */
 export function createResponsesApiTransformStream(logger = null, options = {}) {
   const transform = createSSEStream({
     targetFormat: FORMATS.OPENAI, sourceFormat: FORMATS.OPENAI_RESPONSES,
-    customToolNames: options.customToolNames,
+    customToolNames: options.customToolNames, toolNameMap: options.toolNameMap,
+    wireToolNames: options.wireToolNames, responseModel: options.responseModel,
     reqLogger: logger ? {
       appendProviderChunk(chunk) { logger.logInput(`bytes=${chunk.byteLength ?? chunk.length}`); },
       appendConvertedChunk(chunk) { logger.logOutput(chunk.trim()); },

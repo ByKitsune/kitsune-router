@@ -2,38 +2,43 @@
 
 import { useSyncExternalStore } from "react";
 
-const STORAGE_KEY = "kitsune-router:sidebar-collapsed";
-const CHANGE_EVENT = "kitsune-router:sidebar-preference";
-let fallbackCollapsed = false;
-let storageUnavailable = false;
+export const REDUCED_EFFECTS_KEY = "kitsune-router:reduced-effects";
+const serverSnapshot = () => false;
 
-function readPreference() {
-  if (storageUnavailable) return fallbackCollapsed;
-  try { return window.localStorage.getItem(STORAGE_KEY) === "true"; }
-  catch { return fallbackCollapsed; }
-}
+function createPreference(key, changeEvent) {
+  let fallback = false;
+  let storageUnavailable = false;
 
-function subscribe(callback) {
-  const onStorage = event => {
-    if (event.key === STORAGE_KEY || event.key === null) callback();
+  function read() {
+    if (storageUnavailable) return fallback;
+    try { return window.localStorage.getItem(key) === "true"; }
+    catch { return fallback; }
+  }
+
+  function subscribe(callback) {
+    const onStorage = event => {
+      if (event.key === key || event.key === null) callback();
+    };
+    window.addEventListener("storage", onStorage);
+    window.addEventListener(changeEvent, callback);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener(changeEvent, callback);
+    };
+  }
+
+  function set(value) {
+    fallback = value;
+    try { window.localStorage.setItem(key, String(value)); }
+    catch { storageUnavailable = true; }
+    window.dispatchEvent(new Event(changeEvent));
+  }
+
+  return function usePreference() {
+    return [useSyncExternalStore(subscribe, read, serverSnapshot), set];
   };
-  window.addEventListener("storage", onStorage);
-  window.addEventListener(CHANGE_EVENT, callback);
-  return () => {
-    window.removeEventListener("storage", onStorage);
-    window.removeEventListener(CHANGE_EVENT, callback);
-  };
 }
 
-function setPreference(collapsed) {
-  fallbackCollapsed = collapsed;
-  try { window.localStorage.setItem(STORAGE_KEY, String(collapsed)); }
-  catch { storageUnavailable = true; }
-  window.dispatchEvent(new Event(CHANGE_EVENT));
-}
-
-/** A UI-only preference; server rendering always starts with the expanded rail. */
-export default function useSidebarPreference() {
-  const collapsed = useSyncExternalStore(subscribe, readPreference, () => false);
-  return [collapsed, setPreference];
-}
+const useSidebarPreference = createPreference("kitsune-router:sidebar-collapsed", "kitsune-router:sidebar-preference");
+export const useReducedEffectsPreference = createPreference(REDUCED_EFFECTS_KEY, "kitsune-router:effects-preference");
+export default useSidebarPreference;

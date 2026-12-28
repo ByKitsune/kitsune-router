@@ -52,10 +52,17 @@ export function createQuotaReader(ttlMs) {
   const entries = new Map();
   const pending = new Map();
   let active = 0;
-  return async function read(key, { signal, force } = {}, load) {
+  async function read(key, { signal, force } = {}, load) {
     signal?.throwIfAborted();
     const cached = entries.get(key);
-    if (!force && cached && Date.now() >= cached.observedAt && Date.now() < cached.expiresAt) return cached.result;
+    if (!force && cached) {
+      const now = Date.now();
+      if (now >= cached.observedAt && now < cached.expiresAt) {
+        // The dashboard measures freshness on its own clock. A new subscriber
+        // must not turn an older provider observation into a fresh reading.
+        return { ...cached.result, quotaAgeMs: now - cached.observedAt };
+      }
+    }
     if (cached) entries.delete(key);
     let operation = pending.get(key);
     if (force || !operation || operation.controller.signal.aborted || operation.deadline.aborted) {
@@ -64,7 +71,7 @@ export function createQuotaReader(ttlMs) {
       operation = createRefreshOperation(async transportSignal => {
         const result = await load(transportSignal, () => pending.get(key) === operation);
         transportSignal.throwIfAborted();
-        if (pending.get(key) === operation && result?.quotas && !result.message) {
+        if (pending.get(key) === operation && result?.quotas && !result.message && !result.organizationUsage) {
           const observedAt = Date.now();
           let expiresAt = observedAt + ttlMs;
           let measured = false;
@@ -89,5 +96,14 @@ export function createQuotaReader(ttlMs) {
       pending.set(key, operation);
     }
     return waitForRefresh(operation, signal ? AbortSignal.any([signal, operation.deadline]) : operation.deadline);
+  }
+
+  // A remote mutation invalidates even an already-running pre-mutation GET.
+  // Do not let that response repopulate the cache or reach a waiting reader.
+  read.invalidate = key => {
+    entries.delete(key);
+    pending.get(key)?.controller.abort();
+    pending.delete(key);
   };
+  return read;
 }

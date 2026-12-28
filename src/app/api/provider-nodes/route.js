@@ -18,8 +18,8 @@ export async function GET() {
 export async function POST(request) {
   try {
     const { fields, error, status = 400 } = await readNodeInput(request);
-    if (error) return NextResponse.json({ error }, { status });
     if (request.signal.aborted) return new Response(null, { status: 499 });
+    if (error) return NextResponse.json({ error }, { status });
     const node = await createProviderNode(fields, { checkPrefix: true });
     return NextResponse.json({ node: publicNode(node) }, { status: 201 });
   } catch (error) {

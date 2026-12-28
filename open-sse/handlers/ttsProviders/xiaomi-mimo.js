@@ -55,11 +55,10 @@ export async function synthesizeMiMo(text, model, apiKey, style, language, optio
 
   if (!res.ok) return audioRejection(res, "MiMo Speech", options);
   const data = await readTtsJson(res, signal, options.audio);
-  const audio = data?.choices?.[0]?.message?.audio?.data;
-  if (!audio) throw new Error("MiMo TTS returned no audio");
-
-  return {
-    base64: audio,
-    format: data?.choices?.[0]?.message?.audio?.format || "wav",
-  };
+  const choice = data?.choices?.[0];
+  const audio = choice?.message?.audio;
+  if (!audio?.data || (choice.finish_reason != null && choice.finish_reason !== "stop") || (audio.format != null && audio.format !== "wav")) {
+    throw new Error("MiMo TTS returned incomplete or unexpected speech audio");
+  }
+  return { base64: audio.data, format: "wav" };
 }

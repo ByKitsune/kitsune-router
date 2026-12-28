@@ -40,7 +40,7 @@ describe("testApiKeyConnection: generic validateUrl fallback (real registry data
     });
 
     const result = await testApiKeyConnection({ provider: "venice", apiKey: "test-key" }, null);
-    expect(result).toEqual({ valid: true, error: null });
+    expect(result).toEqual({ valid: true, error: null, verification: "catalog" });
   });
 
   it("Venice AI: invalid key (401) is reported, not 'Provider test not supported'", async () => {
@@ -74,7 +74,7 @@ describe("testApiKeyConnection: generic fallback branches (mocked registry)", ()
       return Response.json({ data: [{ id: "fixture-model" }] });
     });
     const result = await testApiKeyConnection({ provider: "fallback-test-openai-models", apiKey: "k" }, null);
-    expect(result).toEqual({ valid: true, error: null });
+    expect(result).toEqual({ valid: true, error: null, verification: "catalog" });
   });
 
   it.each([400, 404, 429, 503])("does not turn HTTP %s into an unsolicited paid generation or a credential rejection", async status => {

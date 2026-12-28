@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { enqueueRequestUsage } from "@/lib/usageDb.js";
 import { ACCESS_DECISION, providerAccessDetails } from "open-sse/services/providerAccess.js";
 import { retryVetoed } from "open-sse/config/accountTransport.js";
+import { awaitProvider } from "open-sse/handlers/embeddingVideoResponse.js";
+import { hasIncurredUsage } from "open-sse/utils/incurredUsage.js";
 import { errorResponse } from "open-sse/utils/error.js";
 import { discardAccountResponse } from "open-sse/utils/accountTransport.js";
 import { reportedUsageCost } from "open-sse/translator/concerns/usage.js";
@@ -18,6 +20,17 @@ export function terminalResponse(status, message, diagnostics) {
 
 export const cancelledResponse = () => terminalResponse(499, "Client closed request");
 
+// One deadline per client operation, not a fresh allowance for each account.
+// Only a caller disconnect (not our own timeout) is an aborted receipt.
+export function providerWindow(clientSignal, timeoutMs, timeoutStatus, message) {
+  const deadline = AbortSignal.timeout(timeoutMs);
+  const signal = clientSignal ? AbortSignal.any([clientSignal, deadline]) : deadline;
+  return {
+    signal, deadline, clientSignal,
+    stopped: () => clientSignal?.aborted ? cancelledResponse() : terminalResponse(timeoutStatus, message),
+  };
+}
+
 function stale() {
   return Object.assign(new Error("Credentials changed during refresh"), { code: "STALE_CONNECTION_WRITE" });
 }
@@ -33,7 +46,7 @@ export async function runAccountAttempt(selected, { provider, model, signal, pro
   };
   let credentials;
   try {
-    credentials = await checkAndRefreshToken(provider, selected, { signal, proxyOptions });
+    credentials = await awaitProvider(checkAndRefreshToken(provider, selected, { signal, proxyOptions }), signal);
     await admit(credentials);
   } catch (error) {
     if (signal?.aborted) return { response: cancelledResponse() };
@@ -65,11 +78,16 @@ export async function runAccountAttempt(selected, { provider, model, signal, pro
   return result;
 }
 
-function measurements(raw, embedding) {
-  if (!raw || raw.estimated === true) return null;
+function measurements(raw, embedding, provider) {
+  if (!raw) return null;
   const cost = reportedUsageCost(raw);
-  const amount = cost === undefined ? null : { cost, token_counts_missing: true,
+  // OpenRouter's usage.cost is denominated in credits, not an independent
+  // dollar invoice. Keep the API response intact and label the ledger unit.
+  const credits = provider === "openrouter" && cost !== undefined;
+  const amount = cost === undefined ? null : { token_counts_missing: true,
+    ...(credits ? { provider_credits_used: cost } : { cost }),
     ...(raw.cost_in_usd_ticks !== undefined && { cost_in_usd_ticks: raw.cost_in_usd_ticks }) };
+  if (raw.estimated === true) return amount;
   const prompt = raw.prompt_tokens ?? raw.input_tokens;
   const output = raw.completion_tokens ?? raw.output_tokens;
   const total = raw.total_tokens;
@@ -81,6 +99,10 @@ function measurements(raw, embedding) {
     return amount;
   }
   const tokens = { ...raw };
+  if (credits) {
+    tokens.provider_credits_used = cost;
+    delete tokens.cost;
+  }
   if (prompt !== undefined) tokens.prompt_tokens = prompt;
   if (output !== undefined) tokens.completion_tokens = output;
   else if (embedding && prompt !== undefined && total === prompt) tokens.completion_tokens = 0;
@@ -92,8 +114,15 @@ function measurements(raw, embedding) {
 // still restrict the grant. Neither a late abort nor a local outbox failure
 // permits another paid submission.
 export async function acceptMeasurements(result, { provider, model, connectionId, apiKey, endpoint, eventId, timestamp, signal, embedding }) {
-  const tokens = measurements(result.usage, embedding);
+  // Pending video responses can contain provisional all-zero usage. Do not
+  // occupy the job's unique receipt before a real measurement or final asset.
+  if (result.pending && !hasIncurredUsage(result.usage)) return null;
+  const tokens = measurements(result.usage, embedding, provider) ?? (result.hasOutput ? { token_counts_missing: true } : null);
   if (!tokens) return null;
+  if (!embedding) {
+    if (!result.meteredVideo) tokens.video_pricing_unavailable = true;
+    if (result.durationSeconds !== undefined) tokens.video_duration_seconds = result.durationSeconds;
+  }
   const aborted = signal?.aborted || result.status === 499;
   const status = aborted ? "aborted" : result.success && !result.jobFailed ? "success" : "error";
   if (status !== "success") result.response.headers.set("x-should-retry", "false");

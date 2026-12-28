@@ -18,6 +18,8 @@
 import { captureThinking, extractThinking, parseSuffix } from "../translator/concerns/thinkingUnified.js";
 import { effortToBudget } from "../translator/concerns/thinking.js";
 import { getCapabilitiesForModel } from "../providers/capabilities.js";
+import { getModelUpstreamId, getProviderModels } from "./providerModels.js";
+import { stripModelContextMarker } from "../utils/modelMarkers.js";
 
 export const KIRO_AGENTIC_SUFFIX = "-agentic";
 export const KIRO_THINKING_SUFFIX = "-thinking";
@@ -27,6 +29,8 @@ export const KIRO_TOOL_ID_MAX_LENGTH = 64;
 export const KIRO_CODEWHISPERER_TARGET =
   "AmazonCodeWhispererStreamingService.GenerateAssistantResponse";
 export const KIRO_ENDPOINT_FALLBACK_STATUSES = new Set([401, 403, 404]);
+export const KIRO_RESPONSE_POLICY = Symbol("Kiro local response policy");
+export const KIRO_REPAIR_BUFFER_MAX_BYTES = 8 * 1024 * 1024;
 
 // Public default CodeWhisperer profile ARNs (us-east-1), keyed by auth method.
 // Used when an account cannot resolve its own profileArn. Builder ID and social
@@ -70,7 +74,9 @@ export const KIRO_UNSUPPORTED_THINKING_FIELDS = Object.freeze([
  * The suffix is a kitsunerouter request override, not part of Kiro's upstream model id.
  */
 export function resolveKiroModelIntent(model) {
-  const { cleanModel, override } = parseSuffix(model);
+  const parsed = parseSuffix(stripModelContextMarker(model).model);
+  const cleanModel = stripModelContextMarker(parsed.cleanModel).model;
+  const override = parsed.override;
   return {
     model: cleanModel,
     ...resolveKiroModel(cleanModel),
@@ -82,13 +88,12 @@ export function resolveKiroModelIntent(model) {
 export function applyKiroThinkingOverride(body, override) {
   if (!override) return body;
 
-  const next = { ...body };
   const intent = captureThinking(body);
   const display = body.thinking?.display ?? (intent?.includeThoughts !== undefined ? intent.display : undefined);
+  // The returned object is only consulted for thinking. A superseded zero
+  // budget or boolean from another dialect must not disable a numeric suffix.
+  const next = { messages: body.messages, system: body.system };
   if (override.mode === "budget") {
-    delete next.output_config;
-    delete next.reasoning_effort;
-    delete next.reasoning;
     next.thinking = override.budget === 0 ? { type: "disabled" } : {
       type: "enabled", budget_tokens: override.budget, ...(display ? { display } : {}),
     };
@@ -101,6 +106,10 @@ export function applyKiroThinkingOverride(body, override) {
   };
   if (override.mode === "none") {
     next.thinking = { type: "disabled", ...(display ? { display } : {}) };
+  } else if (override.mode === "level" && ["disabled", "between_tools"].includes(body.thinking?.type)) {
+    // A Claude effort override can control the visible answer even when
+    // the client has independently disabled extended thinking.
+    next.thinking = body.thinking;
   } else {
     // Level overrides must not synthesize an adaptive thinking block: the
     // fields builder would read it as an explicit adaptive request and
@@ -271,7 +280,7 @@ export function buildKiroAdditionalModelRequestFields(body, effortPath = "output
       };
     }
 
-    const explicitAdaptive = type === "adaptive" || intent?.mode === "auto" || !!explicitDisplay;
+    const explicitAdaptive = type === "adaptive" || type === "auto" || intent?.mode === "auto" || !!explicitDisplay;
     // Other Claude models retain their native effort, without synthesizing
     // an adaptive display from Chat effort alone (#6077). A client budget
     // never becomes an enabled union arm in additionalModelRequestFields.
@@ -412,6 +421,20 @@ export function resolveKiroModel(model) {
   if (isThinkingModel(upstream)) {
     thinking = true;
     upstream = stripThinkingSuffix(upstream);
+  }
+  // Resolve synthetic flags before registry lookup: some registered aliases
+  // already point at a bare GPT wire ID. Only fold Anthropic snapshots onto a
+  // declared Kiro family/version, never guess the spelling of a custom model.
+  if (typeof upstream === "string") {
+    upstream = getModelUpstreamId("kiro", upstream);
+    const version = /^(claude-(?:opus|sonnet|haiku))[.-](\d+)(?:[.-](\d{1,2}))?(?:-\d{8})?$/.exec(upstream);
+    if (version) {
+      const candidate = `${version[1]}-${version[2]}${version[3] ? `.${version[3]}` : ""}`;
+      if (candidate !== upstream) {
+        const declared = getModelUpstreamId("kiro", candidate);
+        if (getProviderModels("kiro").some(entry => entry.id === declared)) upstream = declared;
+      }
+    }
   }
   return { upstream, agentic, thinking };
 }

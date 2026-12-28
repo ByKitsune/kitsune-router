@@ -509,7 +509,9 @@ describe("speech voice and binary formats", () => {
     io.fetch.mockResolvedValueOnce(Response.json({ candidates: [{ content: { parts: [{ inlineData: { mimeType: "audio/L16;rate=24000", data: "AAECAw==" } }] } }] }));
     const response = await speech("gemini/gemini-3.8-flash-tts", { voice: "Puck", response_format: "pcm" });
     expect(new Uint8Array(await response.arrayBuffer())).toEqual(Uint8Array.of(0, 1, 2, 3));
-    expect(JSON.parse(io.fetch.mock.calls[0][1].body).generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName).toBe("Puck");
+    expect(JSON.parse(io.fetch.mock.calls[0][1].body).generationConfig).toMatchObject({
+      speechConfig: { voiceConfig: { voice: "Puck" } }, responseFormat: { audio: { mimeType: "AUDIO_L16", sampleRate: 24000 } },
+    });
   });
 
   it.each([

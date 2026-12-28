@@ -21,7 +21,7 @@ const timedOut = () => new RequestBodyError(408, "Request body read timed out", 
 const clientAborted = () => new RequestBodyError(499, "Client Closed Request", "client_aborted");
 const invalidJson = () => new RequestBodyError(400, "Invalid JSON body", "bad_request");
 const invalidCompressed = () => new RequestBodyError(400, "Invalid compressed request body", "invalid_compressed_body");
-const unsupported = () => new RequestBodyError(415, "Unsupported Content-Encoding (supported: identity and zstd when available)", "unsupported_content_encoding", "Content-Encoding");
+const unsupported = () => new RequestBodyError(415, "Unsupported Content-Encoding (supported: identity, gzip, x-gzip and zstd when available)", "unsupported_content_encoding", "Content-Encoding");
 
 // RFC 8878 framing only, not a second decompressor: zlib still validates block
 // contents/checksums. Node 22 and some Bun versions accept truncated frames and
@@ -29,6 +29,7 @@ const unsupported = () => new RequestBodyError(415, "Unsupported Content-Encodin
 // Track completeness with at most 18 metadata bytes, and split at frame ends
 // before feeding zlib. Never accept a partially decoded but valid JSON prefix.
 function zstdFraming(maxDecodedBytes) {
+  const maxWindow = Math.min(2 ** REQUEST_BODY_STREAM.maxZstdWindowLog, Math.max(1024, maxDecodedBytes));
   const metadata = Buffer.alloc(18);
   let stage = "magic", needed = 4, used = 0, remaining = 0;
   let checksum = false, lastBlock = false, standardFrame = false, hasWindow = false;
@@ -85,12 +86,14 @@ function zstdFraming(maxDecodedBytes) {
           if (hasWindow) {
             const base = 2 ** (10 + (metadata[0] >>> 3));
             const windowBytes = base + (base / 8) * (metadata[0] & 7);
-            if (windowBytes > Math.max(1024, maxDecodedBytes)) throw tooLarge();
+            if (windowBytes > maxWindow) throw tooLarge();
           }
           if (contentSizeBytes) {
             const size = contentSizeBytes === 8 ? metadata.readBigUInt64LE(contentSizeOffset)
               : BigInt(metadata.readUIntLE(contentSizeOffset, contentSizeBytes) + (contentSizeBytes === 2 ? 256 : 0));
-            if (size > BigInt(maxDecodedBytes - declaredBytes)) throw tooLarge();
+            // A single-segment frame omits its window descriptor: the
+            // declared content size is also its native allocation request.
+            if (size > BigInt(maxDecodedBytes - declaredBytes) || (!hasWindow && size > BigInt(maxWindow))) throw tooLarge();
             declaredBytes += Number(size);
           }
           next("blockHeader", 3);
@@ -120,7 +123,7 @@ function zstdFraming(maxDecodedBytes) {
 }
 
 /**
- * Read identity or declared zstd JSON. Call only AFTER inbound auth/rate checks.
+ * Read identity, gzip or zstd JSON. Call only AFTER inbound auth/rate checks.
  * Wire and expanded counters are enforced while streaming, not after an
  * unbounded arrayBuffer()/json(). A single deadline covers reads + decoding;
  * cancellation destroys the native decoder and releases the Fetch reader.
@@ -155,7 +158,8 @@ export async function readRequestJson(request, maxBytes) {
 
   async function readBody() {
     checkBudget();
-    if (encoding !== "identity" && encoding !== "zstd") throw unsupported();
+    const gzip = encoding === "gzip" || encoding === "x-gzip";
+    if (encoding !== "identity" && encoding !== "zstd" && !gzip) throw unsupported();
     if (encoding === "zstd" && (typeof zlib.createZstdDecompress !== "function" || typeof zlib.constants?.ZSTD_d_windowLogMax !== "number")) {
       throw unsupported();
     }
@@ -183,13 +187,13 @@ export async function readRequestJson(request, maxBytes) {
     }
 
     if (!request?.body?.getReader) throw invalidJson();
-    if (encoding === "zstd") {
+    if (encoding !== "identity") {
       try {
-        decoder = zlib.createZstdDecompress({
-          chunkSize: REQUEST_BODY_STREAM.decodedChunkBytes,
-          // Bound decoder workspace as well as its output. Do not allow a
-          // hostile frame header to request an enormous native window.
-          params: { [zlib.constants.ZSTD_d_windowLogMax]: Math.max(REQUEST_BODY_STREAM.minZstdWindowLog, Math.ceil(Math.log2(limits.maxDecodedBytes))) },
+        const chunkSize = REQUEST_BODY_STREAM.decodedChunkBytes;
+        decoder = gzip ? zlib.createGunzip({ chunkSize }) : zlib.createZstdDecompress({
+          chunkSize,
+          params: { [zlib.constants.ZSTD_d_windowLogMax]: Math.min(REQUEST_BODY_STREAM.maxZstdWindowLog,
+            Math.max(REQUEST_BODY_STREAM.minZstdWindowLog, Math.ceil(Math.log2(limits.maxDecodedBytes)))) },
         });
       } catch (error) {
         if (["ERR_NOT_IMPLEMENTED", "ERR_METHOD_NOT_IMPLEMENTED", "ERR_NOT_SUPPORTED"].includes(error?.code)) throw unsupported();
@@ -230,7 +234,7 @@ export async function readRequestJson(request, maxBytes) {
         addDecoded(value);
       }
     } else {
-      const framing = zstdFraming(limits.maxDecodedBytes);
+      const framing = gzip ? null : zstdFraming(limits.maxDecodedBytes);
       source = Readable.from((async function* () {
         try {
           while (true) {
@@ -242,6 +246,7 @@ export async function readRequestJson(request, maxBytes) {
             for (let offset = 0; offset < value.byteLength; offset += REQUEST_BODY_STREAM.wireChunkBytes) {
               checkBudget();
               const chunk = value.subarray(offset, offset + REQUEST_BODY_STREAM.wireChunkBytes);
+              if (!framing) { yield chunk; continue; }
               let start = 0;
               for (const end of framing.push(chunk)) {
                 yield chunk.subarray(start, end);
@@ -250,7 +255,7 @@ export async function readRequestJson(request, maxBytes) {
               if (start < chunk.byteLength) yield chunk.subarray(start);
             }
           }
-          framing.finish();
+          framing?.finish();
         } catch (error) {
           if (error instanceof RequestBodyError) policyError ||= error;
           throw error;

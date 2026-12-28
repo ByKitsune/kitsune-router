@@ -98,7 +98,7 @@ export function createImageDeadline(callerSignal) {
           close();
           if (signal.reason instanceof ImageDeadlineExceeded) {
             const { message, code } = signal.reason;
-            const error = { message, code, type: "server_error" };
+            const error = { message, code, type: "server_error", status: 504 };
             const wire = sse ? `event: error\ndata: ${JSON.stringify(error)}\n\n` : JSON.stringify({ error });
             controller.enqueue(new TextEncoder().encode(wire));
             controller.close();

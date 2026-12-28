@@ -152,6 +152,31 @@ describe.each([
   });
 });
 
+describe("Google model resource ownership", () => {
+  it.each(["gemma-4-26b-a4b-it", "models/gemma-4-31b-it", "MODELS/gemini/gemini-3.8-flash"])(
+    "sends the advertised %s selector to its Developer API owner even without a gemini- name prefix", async selector => {
+      const id = selector.split("/").at(-1);
+      const path = `${selector}:generateContent`;
+      const response = await POST(new Request(`http://router.test/v1beta/models/${path}`, {
+        method: "POST", body: JSON.stringify({ model: `models/${id}`, contents: [{ parts: [{ text: "hello" }] }] }),
+      }), { params: { path: path.split("/") } });
+      const reply = await response.json();
+      expect(response.status, JSON.stringify(reply)).toBe(200);
+      expect(fixture.requests).toHaveLength(1);
+      expect(fixture.requests[0]).toMatchObject({ model: id, contents: [{ parts: [{ text: "hello" }] }] });
+    });
+
+  it("refuses a conflicting model owner before generation", async () => {
+    const path = "models/gemini-3.8-flash:generateContent";
+    const response = await POST(new Request(`http://router.test/v1beta/models/${path}`, {
+      method: "POST", body: JSON.stringify({ model: "ag/gemini-3.8-flash", contents: [{ parts: [{ text: "hello" }] }] }),
+    }), { params: { path: path.split("/") } });
+    expect(response.status).toBe(400);
+    expect((await response.json()).error.status).toBe("INVALID_ARGUMENT");
+    expect(fixture.requests).toEqual([]);
+  });
+});
+
 describe("Google SDK credentials on native Gemini chat", () => {
   it.each([
     { headers: { "x-goog-api-key": "synthetic-google-client" }, query: "", key: "synthetic-google-client" },

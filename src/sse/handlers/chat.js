@@ -22,6 +22,7 @@ import { createDisabledModelMatcher, disabledModelProviderKeys } from "@/shared/
 import { getModelInfo, getComboModels, resolveModelCapabilities } from "../services/model.js";
 import { getOpenCodeFreeCooldown, recordOpenCodeFreeCooldown } from "../services/opencodeFreeCooldown.js";
 import { OPENCODE_QUOTA } from "open-sse/utils/opencodeQuota.js";
+import { CLAUDE_SHARED_QUOTA } from "open-sse/utils/anthropicRateLimits.js";
 import { handleChatCore, createChatRoutingFailure } from "open-sse/handlers/chatCore.js";
 import { DEFAULT_HEADROOM_URL } from "@/lib/headroom/detect";
 import { getTransform as getPxpipeTransform } from "@/lib/pxpipe/loader.js";
@@ -30,12 +31,14 @@ import { createClaudeAccessError, createErrorResult, errorResponse, modelRetired
 import { recordClaudeAccessFailure } from "../services/claudeConnectionState.js";
 import { MIXED_COOLDOWN_MESSAGE, OPENCODE_FREE_COOLDOWN_MESSAGE, OPENCODE_QUOTA_CODES, OPENCODE_QUOTA_PROVIDERS, UPSTREAM_ACCOUNT_POLICY_DENIED } from "open-sse/config/errorConfig.js";
 import { handleComboChat, handleFusionChat, detectRequiredCapabilities, mediaCompatibleModels } from "open-sse/services/combo.js";
+import { COMPACTION_UNSUPPORTED, compactionParameter, supportsCompactEndpoint } from "open-sse/services/compact.js";
 import { classifyAvailabilityError } from "open-sse/services/accountFallback.js";
 import { augmentModelsWithCapacityAdapter, withCapacityAdapterStripping, getActiveAdapterStrategy, getCapacityAdapterModels } from "open-sse/services/capacityAdapter.js";
 import { handleBypassRequest } from "open-sse/utils/bypassHandler.js";
 import { findClaudeToolAddition, isGoKimiDeferredToolRoute } from "open-sse/translator/index.js";
-import { HTTP_STATUS, TOKEN_SAVER_HEADER } from "open-sse/config/runtimeConfig.js";
-import { correlateResponse } from "../utils/requestCorrelation.js";
+import { HTTP_STATUS, TOKEN_SAVER_HEADER, poolRecoveryWaitLimit } from "open-sse/config/runtimeConfig.js";
+import { getDbImportGeneration } from "@/lib/db/helpers/importGeneration.js";
+import { correlateResponse, withPoolDeadline } from "../utils/requestCorrelation.js";
 import { detectFormatByEndpoint, FORMATS } from "open-sse/translator/formats.js";
 import { detectFormat } from "open-sse/services/provider.js";
 import { getModelUpstreamId, getModelType, PROVIDER_ID_TO_ALIAS } from "open-sse/config/providerModels.js";
@@ -347,9 +350,13 @@ async function handleChatInternal(request, clientRawRequest = null, serverReques
     if (!body || typeof body !== "object" || Array.isArray(body)) {
       throw new RequestBodyError(HTTP_STATUS.BAD_REQUEST, "JSON body must be an object", "bad_request");
     }
+    if (options.prepareBody) body = options.prepareBody(body);
     // Compact shares the original request's auth, rate bucket, decoder and
     // signal. Apply its internal marker only after bounded JSON validation.
     if (options.compact === true) body = { ...body, _compact: true };
+    else if (Object.hasOwn(body, "_compact")) {
+      throw new RequestBodyError(400, "Use /v1/responses/compact instead of a private routing parameter.", "unsupported_parameter", "_compact");
+    }
   } catch (error) {
     if (error instanceof RequestBodyError) {
       log.warn("CHAT", error.message);
@@ -383,7 +390,7 @@ async function handleChatInternal(request, clientRawRequest = null, serverReques
   // Keep the decoded source for route-specific validation even if a capacity
   // adapter later compacts or reorders a private per-attempt copy.
   const requestContext = { settings, sourceFormat, sourceBody: body, trace: correlationContext,
-    requiredConnectionId: options.requiredConnectionId };
+    compactionParam: compactionParameter(body, correlationContext.sourceFormat), requiredConnectionId: options.requiredConnectionId };
   if (endpointPath.includes("/chat/completions") && body.stream === undefined) {
     body = { ...body, stream: false };
     if (clientRawRequest?.body) clientRawRequest.body = { ...clientRawRequest.body, stream: false };
@@ -419,7 +426,7 @@ async function handleChatInternal(request, clientRawRequest = null, serverReques
 
   // Bypass naming/warmup requests before combo rotation to avoid wasting rotation slots
   const userAgent = request?.headers?.get("user-agent") || "";
-  const bypassResponse = handleBypassRequest(body, modelStr, userAgent, !!settings.ccFilterNaming);
+  const bypassResponse = requestContext.compactionParam ? null : handleBypassRequest(body, modelStr, userAgent, !!settings.ccFilterNaming);
   if (bypassResponse) {
     const signal = request?.signal || null;
     const mayNeedAdmission = (sourceFormat || correlationContext?.sourceFormat) === FORMATS.CLAUDE && findClaudeToolAddition(body);
@@ -461,6 +468,12 @@ async function dispatchChatCombo(body, name, members, scope, required = detectRe
   const config = settings.comboStrategies?.[name];
   const strategy = solo ? getActiveAdapterStrategy(required, settings) : config?.fallbackStrategy || settings.comboStrategy || "fallback";
   const fusion = strategy === "fusion";
+  // A panel fans out one operation and appends a judge turn after the
+  // trigger. Neither its synthesized prompt nor its answer is compact state.
+  if (fusion && requestContext.compactionParam) {
+    return withRateLimitHeaders(errorResponse(400, COMPACTION_UNSUPPORTED,
+      { code: "unsupported_parameter", param: requestContext.compactionParam }), rateLimit);
+  }
   // A non-Fusion parent has already checked its whole tree and inserted
   // the global pool if needed. Never reinsert it on each failed branch.
   const checkAdapter = allowAdapter && !fusion;
@@ -512,7 +525,9 @@ async function dispatchChatCombo(body, name, members, scope, required = detectRe
 
     const collect = !deferred && eligible.length > 1 && eligible.some(id => !id.includes("/"));
     const queue = collect ? { attempts: [], clientRawRequest, request, panelSlots: scope.panelSlots } : deferred;
-    const adapterAdded = candidates === members ? [] : candidates.filter(id => !members.includes(id));
+    // A shorter replacement transcript must come from the compact operation
+    // itself, never from dropping the middle of its input to fit an adapter.
+    const adapterAdded = requestContext.compactionParam || candidates === members ? [] : candidates.filter(id => !members.includes(id));
     return await handleComboChat({
       ...options,
       deferredAttempts: collect ? queue.attempts : null,
@@ -543,6 +558,156 @@ async function dispatchChatCombo(body, name, members, scope, required = detectRe
       });
     }
   }
+}
+
+async function checkModelAccess(provider, model, modelStr, signal) {
+  try {
+    const routePrefix = modelStr.includes("/") ? modelStr.slice(0, modelStr.indexOf("/")) : null;
+    const [key, ...aliases] = disabledModelProviderKeys(provider, routePrefix);
+    const disabled = await getDisabledByProvider(key, aliases);
+    if (createDisabledModelMatcher(provider, disabled)(model)) {
+      log.warn("CHAT", `Model ${provider}/${model} is disabled by configuration`);
+      return errorResponse(HTTP_STATUS.FORBIDDEN, publicMessage("model_disabled"));
+    }
+  } catch {
+    log.warn("CHAT", "Unable to read the disabled-model policy");
+    return errorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, publicMessage("all_accounts_unavailable"));
+  }
+  if (signal?.aborted) return errorResponse(499, "Client Closed Request");
+  // Only a reviewed runtime retirement, not a catalog omission, authorizes
+  // the model-scoped 410. Never rotate an account to repair a retired model.
+  if (isRetiredChatModel(provider, model)) {
+    log.warn("CHAT", `Retired model requested: ${provider}/${model}`);
+    return modelRetiredResponse();
+  }
+  return null;
+}
+
+// Only registration and routing facts survive a streaming handoff. Closures
+// created in handleSingleModelChat would also retain the decoded request,
+// auth envelope and combo history until the client finished reading.
+function observeAccountAttempt({ provider, model, credentials, refreshedCredentials, proxyOptions, access, signal, entitlementContext }) {
+  const accessFence = () => refreshedCredentials._writeFence && { ...refreshedCredentials._writeFence, signal };
+  const denyGoogleAccess = access && (async (code, policyReason) => {
+    if (signal?.aborted) return;
+    const hold = blockGoogleAccess(credentials.connectionId, refreshedCredentials.accessToken, provider, proxyOptions, {
+      access, wireModel: access.wireModel, projectId: refreshedCredentials.projectId, code, policyReason,
+    });
+    if (hold) logGoogleDenial(credentials.connectionId, hold);
+    // The database verifies the registration separately. A cache revision
+    // may expire while a long stream is still returning policy evidence.
+    if (code === UPSTREAM_ACCOUNT_POLICY_DENIED && policyReason) {
+      await recordProviderAccessFailure(credentials.connectionId, policyReason, accessFence());
+    }
+  });
+
+  // A sibling request can establish a free-tier limit during translation or
+  // overload backoff. Recheck before authorizing a new send.
+  let newFreeCooldown;
+  const checkAdmission = provider === "opencode" || credentials._healthWriteFence ? async () => {
+    if (provider === "opencode") {
+      newFreeCooldown = await getOpenCodeFreeCooldown();
+      if (newFreeCooldown) return false;
+    }
+    return !credentials._healthWriteFence || revalidateAccountAdmission(credentials, refreshedCredentials, model);
+  } : null;
+  return {
+    checkAdmission, accessFence, denyGoogleAccess,
+    get entitlementContext() { return entitlementContext; },
+    get freeCooldown() { return newFreeCooldown; },
+    onCredentialsRefreshed: async (newCreds) => {
+      const committed = await updateProviderCredentials(credentials.connectionId, {
+        ...newCreds,
+        existingProviderSpecificData: refreshedCredentials.providerSpecificData,
+        testStatus: "active"
+      }, { expected: refreshedCredentials._writeFence });
+      if (!committed) {
+        throw Object.assign(new Error("Selected credentials changed during refresh"), { code: "STALE_CONNECTION_WRITE" });
+      }
+      if (refreshedCredentials._writeFence) {
+        const latest = await getProviderConnectionById(credentials.connectionId);
+        if (!latest || (newCreds.accessToken && latest.accessToken !== newCreds.accessToken)
+          || (newCreds.refreshToken && latest.refreshToken !== newCreds.refreshToken)) {
+          throw Object.assign(new Error("Selected credentials changed after refresh"), { code: "STALE_CONNECTION_WRITE" });
+        }
+        Object.defineProperty(refreshedCredentials, "_writeFence", { value: latest._writeFence, configurable: true });
+      }
+      // Admission compares the committed proof, never the private dispatch
+      // copy (which also contains the current client's session and headers).
+      for (const field of ["accessToken", "refreshToken", "idToken", "projectId"]) {
+        if (newCreds[field]) refreshedCredentials[field] = newCreds[field];
+      }
+      if (checkAdmission && !await checkAdmission()) {
+        throw Object.assign(new Error("Selected credentials changed after refresh"), { code: "STALE_CONNECTION_WRITE" });
+      }
+      entitlementContext = captureCodexEntitlementContext(provider, refreshedCredentials, signal, entitlementContext);
+    },
+    // A mid-stream provider rejection affects future calls only. Never replay this turn.
+    onStreamFailed: async ({ error: streamError = "upstream stream failed", status, errorCode, resetsAtMs, claudeAccessFailure, providerAccessFailure }) => {
+      if (provider === "opencode" && status === 429 && errorCode === OPENCODE_QUOTA_CODES.free) {
+        if (!signal?.aborted) await recordOpenCodeFreeCooldown(resetsAtMs);
+        return;
+      }
+      if (access && status === 403) {
+        await denyGoogleAccess(errorCode, providerAccessFailure);
+        return;
+      }
+      if (providerAccessFailure) {
+        await recordProviderAccessFailure(credentials.connectionId, providerAccessFailure, accessFence());
+        return;
+      }
+      if (provider === "claude" && claudeAccessFailure) {
+        await recordClaudeAccessFailure(credentials.connectionId, claudeAccessFailure, accessFence());
+        return;
+      }
+      log.warn("FALLBACK", `⇄ ACC:${redactAccountName(credentials.connectionName, credentials.connectionId)} mid-stream failure (${status}) — marking unavailable`);
+      await markAccountUnavailable(
+        credentials.connectionId,
+        status || 502,
+        errorCode ? { message: streamError, code: errorCode } : streamError,
+        provider,
+        model,
+        resetsAtMs,
+        entitlementContext,
+        credentials._healthWriteFence
+      );
+    },
+    onRequestSuccess: async ({ completedStream } = {}) => {
+      if (access) clearGoogleModelBackoff(access);
+      const clearResult = completedStream
+        ? await clearAccountError(credentials.connectionId, credentials, model, entitlementContext, { preserveNewerHealth: true })
+        : await clearAccountError(credentials.connectionId, credentials, model, entitlementContext);
+      // Antigravity: success resets "consecutive" strike counter so a future
+      // 429-burst must re-accumulate 3 strikes from scratch. Also clears any
+      // synthesized 15m block (but keeps a real upstream 0% block intact).
+      if (provider === "antigravity" && clearResult !== false) {
+        try {
+          clearAntigravityStrikes(credentials.connectionId, model, credentials._healthWriteFence);
+        } catch {
+          // never let quota bookkeeping crash a successful response
+        }
+      }
+    }
+  };
+}
+
+// A recovery wait is only allowed before the first dispatch. Keep the
+// provider mutex free, bound the retained request population and never
+// select a credential on the strength of a timer alone.
+let waitingForRecovery = 0;
+const MAX_RECOVERY_WAITERS = 64;
+function waitForRecovery(ms, signal) {
+  waitingForRecovery++;
+  return new Promise(resolve => {
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      waitingForRecovery--;
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener("abort", done, { once: true });
+  });
 }
 
 /**
@@ -584,32 +749,15 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
     return withRateLimitHeaders(errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid model format", { param: "model" }), rateLimit);
   }
 
-  // Dashboard rows may be stored by canonical provider, short alias, or a
-  // legacy provider-node prefix. Match them before any upstream selection.
-  try {
-    const routePrefix = modelStr.includes("/") ? modelStr.slice(0, modelStr.indexOf("/")) : null;
-    const [key, ...aliases] = disabledModelProviderKeys(provider, routePrefix);
-    const disabled = await getDisabledByProvider(key, aliases);
-    if (createDisabledModelMatcher(provider, disabled)(model)) {
-      log.warn("CHAT", `Model ${provider}/${model} is disabled by configuration`);
-      return errorResponse(HTTP_STATUS.FORBIDDEN, publicMessage("model_disabled"));
-    }
-  } catch {
-    log.warn("CHAT", "Unable to read the disabled-model policy");
-    return errorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, publicMessage("all_accounts_unavailable"));
+  const unavailable = await checkModelAccess(provider, model, modelStr, request?.signal);
+  if (unavailable) return withRateLimitHeaders(unavailable, rateLimit);
+  // These routes cannot use native compact state. In particular, don't
+  // perform an OAuth project check for a turn that cannot be represented.
+  if (requestContext.compactionParam && !supportsCompactEndpoint(provider) &&
+      (body._compact === true || provider === "antigravity" || provider === "gemini-cli")) {
+    return withRateLimitHeaders(errorResponse(400, COMPACTION_UNSUPPORTED,
+      { code: "unsupported_parameter", param: requestContext.compactionParam }), rateLimit);
   }
-
-  // Reject only proven runtime retirements, after alias resolution but before
-  // credentials/refresh/project lookup. A model-scoped 410 lets an explicitly
-  // configured combo advance without account rotation, health writes or usage.
-  // Never infer retirement by scanning generated prose or from deprecated flags.
-  if (request?.signal?.aborted) return withRateLimitHeaders(errorResponse(499, "Client Closed Request"), rateLimit);
-  if (isRetiredChatModel(provider, model)) {
-    log.warn("CHAT", `Retired model requested: ${provider}/${model}`);
-    return withRateLimitHeaders(modelRetiredResponse(), rateLimit);
-  }
-
-  // Routing shown in the unified "▶" line (client model → provider/model)
 
   // Extract userAgent from request
   const userAgent = request?.headers?.get("user-agent") || "";
@@ -618,12 +766,14 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
   // or generate random identifiers for unbound requests on the hot path.
   const strategy = settings.providerStrategies?.[provider]?.fallbackStrategy || settings.fallbackStrategy;
   const sessionKey = strategy === "session-sticky" ? resolveAffinityKey(clientRawRequest?.headers, body, provider) : "";
+  const providerServiceTier = settings.providerServiceTier?.[provider]?.mode || null;
+  const tierRequest = provider === "codex" || provider === "openai" ? { body, mode: providerServiceTier } : null;
 
   // Selection, quota gating and the access check must agree on the wire alias.
   const googleOAuth = provider === "antigravity" || provider === "gemini-cli";
   const mode = settings.providerThinking?.[provider]?.mode;
   const thinkingIntent = googleOAuth
-    ? extractThinking(body) || (mode && mode !== "auto" ? extractThinking({ reasoning_effort: mode }) : null)
+    ? extractThinking(body, sourceFormat) || (mode && mode !== "auto" ? extractThinking({ reasoning_effort: mode }) : null)
     : null;
   const excluded = excludedTokenSavers(settings.comboTokenSaverRules, comboScope.ancestors, requestContext.comboIds);
   const pxpipeEnabled = !!settings.pxpipeEnabled && !excluded?.has("pxpipe") &&
@@ -634,12 +784,12 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
   // Accounts already granted one immediate retry for a sporadic 5xx.
   const retriedConnectionIds = new Set();
   let pendingRetry = null;
-  let lastError = null;
+  let waitedForRecovery = false;
   let lastStatus = null;
-  // Structured error response built by the engine for the last failure. Its
-  // body is Zen-authored (type/code/param), so it is safe to forward; the raw
-  // upstream text lives in lastError and is never sent to a client.
+  // Keep the engine's structured diagnostics, not raw upstream bodies.
   let lastResponse = null;
+  let earliestQuota = null;
+  let lastTimedQuota = false;
   let lastServiceTierDenial = null;
   let consecutiveSameErrors = 0;
   const MAX_CONSECUTIVE_SAME_ERRORS = 3;
@@ -674,7 +824,7 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
     try {
       credentials = await getProviderCredentials(provider, excludeConnectionIds, model, {
         accountLoad, sessionKey, preferredConnectionId, retryConnectionId: retry?.connectionId, signal: request?.signal,
-        service: "llm", surfaceClaudeAccessFailure: true, ...(thinkingIntent && { thinkingIntent }),
+        service: "llm", surfaceClaudeAccessFailure: true, tierRequest, ...(thinkingIntent && { thinkingIntent }),
         ...(requiredConnectionId && { requiredConnectionId, probeOnly: true }),
       });
     } finally { selectionDone(); }
@@ -684,30 +834,56 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
     }
 
     // All accounts unavailable
-    if (!credentials || credentials.allRateLimited) {
+    if (!credentials || credentials.allRateLimited || credentials.serviceTierError) {
       if (retry?.response) return withRateLimitHeaders(retry.response, rateLimit);
       // Locally known tier ineligibility is not quota exhaustion. If no
       // eligible account was attempted, retain the actionable tier error.
       if (lastServiceTierDenial && !lastResponse) return withRateLimitHeaders(lastServiceTierDenial, rateLimit);
-      // A fresh structured upstream/request failure is more precise than the
-      // aggregate cooldown snapshot created by that same failed attempt.
-      if (lastResponse) return withRateLimitHeaders(lastResponse, rateLimit);
+      if (credentials?.serviceTierError && !lastResponse) {
+        const error = credentials.serviceTierError;
+        return withRateLimitHeaders(errorResponse(400, error.message, error), rateLimit);
+      }
+      // An actionable upstream failure still wins. For a timed quota
+      // rejection, however, the last account's wait is not the pool's wait.
+      const deadline = credentials?.retryAfter ? Date.parse(credentials.retryAfter) : null;
+      if (lastResponse && !(lastTimedQuota && credentials?.allRateLimited && deadline > Date.now())) {
+        return withRateLimitHeaders(lastResponse, rateLimit);
+      }
       if (credentials?.allRateLimited) {
-        const errorMsg = lastError || credentials.lastError || "Unavailable";
+        if (credentials.canAwaitOpening && !waitedForRecovery && !trace.attempts && !excludeConnectionIds.size &&
+            !requiredConnectionId && !comboScope.ancestors?.length && waitingForRecovery < MAX_RECOVERY_WAITERS) {
+          const waitMs = deadline - Date.now();
+          if (waitMs > 0 && waitMs <= poolRecoveryWaitLimit() && !attemptBudget?.expired(waitMs)) {
+            waitedForRecovery = true;
+            const generation = getDbImportGeneration();
+            await waitForRecovery(waitMs, request?.signal);
+            if (request?.signal?.aborted) return withRateLimitHeaders(errorResponse(499, "Client Closed Request"), rateLimit);
+            if (isShuttingDown() || generation !== getDbImportGeneration()) {
+              return withRateLimitHeaders(createErrorResult(503, "Routing state changed while waiting for recovery", null,
+                { code: "routing_state_changed", noReplay: true }).response, rateLimit);
+            }
+            if (attemptBudget?.expired()) return exhausted();
+            const blocked = await checkModelAccess(provider, model, modelStr, request?.signal);
+            if (blocked) return withRateLimitHeaders(blocked, rateLimit);
+            continue;
+          }
+        }
         const status = Number(credentials.lastErrorCode) === 429
           ? HTTP_STATUS.RATE_LIMITED : HTTP_STATUS.SERVICE_UNAVAILABLE;
         if (status === 429 && OPENCODE_QUOTA_PROVIDERS.has(provider)) trace.openCodeThrottled = true;
-        log.warn("CHAT", `[${provider}/${model}] ${errorMsg} (${credentials.retryAfterHuman})`);
-        // The client gets a neutral message: the previous body embedded
-        // `[provider/model]` plus the raw upstream error text, which leaked both
-        // the routing provider and internal wording.
-        return unavailableResponse(
+        log.warn("CHAT", `[${provider}/${model}] Pool unavailable (${status}, ${credentials.retryAfterHuman || "no known deadline"})`);
+        // Keep a fresh diagnostic (including official rate headers) only
+        // for the opening it describes. Never quote a cached account error.
+        const matching = status === 429 && earliestQuota?.until === deadline;
+        const response = withRateLimitHeaders(matching ? earliestQuota.response : unavailableResponse(
           status,
-          credentials.mixedCooldown ? MIXED_COOLDOWN_MESSAGE
-            : publicMessage("all_accounts_unavailable"),
+          credentials.mixedCooldown ? MIXED_COOLDOWN_MESSAGE : publicMessage("all_accounts_unavailable"),
           credentials.retryAfter,
           credentials.retryAfterHuman,
-        );
+        ), rateLimit);
+        const usageLimit = credentials.usageLimitResetMs === deadline && deadline > 0;
+        return usageLimit || (matching && sourceFormat === FORMATS.CLAUDE)
+          ? withPoolDeadline(response, deadline, usageLimit) : response;
       }
       if (excludeConnectionIds.size === 0) {
         // Full detail stays in the operator log; the client gets a neutral message
@@ -716,15 +892,7 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
         return errorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, publicMessage("no_credentials"));
       }
       log.warn("CHAT", "No more accounts available", { provider });
-      // Prefer the structured error the engine already built for this failure.
-      //
-      // That response carries machine-readable diagnostics produced by Zen
-      // itself (`type`/`code`/`param`, e.g. `output_budget_exhausted` with a
-      // "increase max_tokens or reduce reasoning effort" message) which are
-      // actionable for the caller and reveal nothing about routing. Only the
-      // free-text `lastError` — which can quote an upstream body naming the
-      // provider/account — is withheld in favour of a neutral message.
-      return lastResponse || errorResponse(
+      return errorResponse(
         lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE,
         publicMessage("all_accounts_unavailable"),
       );
@@ -769,10 +937,6 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
     if (attemptBudget?.expired()) return exhausted();
     entitlementContext = captureCodexEntitlementContext(provider, refreshedCredentials, request?.signal, entitlementContext);
 
-    // A reactive refresh may replace this fence after dispatch. Capture its
-    // latest identity only on a denial, and never mutate the shared snapshot.
-    const accessFence = () => refreshedCredentials._writeFence && { ...refreshedCredentials._writeFence, signal: request?.signal };
-
     let verifiedGoogleModel;
     let access;
     // A saved project alone does not prove that this token is entitled to it.
@@ -783,6 +947,7 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
         access = await verifyGoogleAccess({
           wireModel,
           provider, model, proxyOptions, connectionId: credentials.connectionId,
+          googleAccount: refreshedCredentials._writeFence?.connection ?? refreshedCredentials,
           accessToken: refreshedCredentials.accessToken, projectId: refreshedCredentials.projectId,
           signal: request?.signal, policy: settings.providerStrategies?.[provider],
         });
@@ -796,7 +961,8 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
         if (request?.signal?.aborted) return withRateLimitHeaders(errorResponse(499, "Client Closed Request"), rateLimit);
         logGoogleDenial(credentials.connectionId, access);
         if (access?.accountPolicyDenied) {
-          await recordProviderAccessFailure(credentials.connectionId, access.reason, accessFence());
+          const fence = refreshedCredentials._writeFence;
+          await recordProviderAccessFailure(credentials.connectionId, access.reason, fence && { ...fence, signal: request?.signal });
         }
         const retryAfterSec = access?.resetsAtMs > Date.now() ? (access.resetsAtMs - Date.now()) / 1000 : null;
         const blocked = errorResponse(access?.httpStatus || 503,
@@ -828,33 +994,13 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
       }
     }
 
-    const denyGoogleAccess = googleOAuth && (async (code, policyReason) => {
-      if (request?.signal?.aborted) return;
-      const hold = blockGoogleAccess(credentials.connectionId, refreshedCredentials.accessToken, provider, proxyOptions, {
-        access, wireModel: verifiedGoogleModel, projectId: refreshedCredentials.projectId, code, policyReason,
-      });
-      if (hold) logGoogleDenial(credentials.connectionId, hold);
-      // The database verifies the registration separately. A cache revision
-      // may expire while a long stream is still returning policy evidence.
-      if (code === UPSTREAM_ACCOUNT_POLICY_DENIED && policyReason) {
-        await recordProviderAccessFailure(credentials.connectionId, policyReason, accessFence());
-      }
-    });
+    const health = observeAccountAttempt({ provider, model, credentials, refreshedCredentials,
+      proxyOptions, access, signal: request?.signal, entitlementContext });
+    const { checkAdmission, accessFence, denyGoogleAccess } = health;
 
     // Keep feature defaults consistent with the authenticated request snapshot.
     const chatSettings = settings;
     const providerThinking = (chatSettings.providerThinking || {})[provider] || null;
-    const providerServiceTier = (chatSettings.providerServiceTier || {})[provider]?.mode || null;
-    // A sibling request can establish a Free limit during translation or
-    // overload backoff. Recheck it at the same boundary as account eligibility.
-    let newFreeCooldown;
-    const checkAdmission = provider === "opencode" || credentials._healthWriteFence ? async () => {
-      if (provider === "opencode") {
-        newFreeCooldown = await getOpenCodeFreeCooldown();
-        if (newFreeCooldown) return false;
-      }
-      return !credentials._healthWriteFence || revalidateAccountAdmission(credentials, refreshedCredentials, model);
-    } : null;
     const pxpipeTransform = pxpipeEnabled ? await getPxpipeTransform() : null;
     if (request?.signal?.aborted) return withRateLimitHeaders(errorResponse(499, "Client Closed Request"), rateLimit);
     if (attemptBudget?.expired()) return exhausted();
@@ -891,86 +1037,17 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
       pxpipeTransform,
       onPxpipeEvent: appendPxpipeEvent,
       sourceBody: requestContext?.sourceBody,
+      compactionParam: requestContext.compactionParam,
       providerThinking,
       providerServiceTier,
       clientSignal: request?.signal || null,
       sourceFormatOverride: sourceFormat,
-      onCredentialsRefreshed: async (newCreds) => {
-        const committed = await updateProviderCredentials(credentials.connectionId, {
-          ...newCreds,
-          existingProviderSpecificData: refreshedCredentials.providerSpecificData,
-          testStatus: "active"
-        }, { expected: refreshedCredentials._writeFence });
-        if (!committed && refreshedCredentials._writeFence) {
-          throw Object.assign(new Error("Selected credentials changed during refresh"), { code: "STALE_CONNECTION_WRITE" });
-        }
-        if (committed && refreshedCredentials._writeFence) {
-          const latest = await getProviderConnectionById(credentials.connectionId);
-          if (!latest || (newCreds.accessToken && latest.accessToken !== newCreds.accessToken)
-            || (newCreds.refreshToken && latest.refreshToken !== newCreds.refreshToken)) {
-            throw Object.assign(new Error("Selected credentials changed after refresh"), { code: "STALE_CONNECTION_WRITE" });
-          }
-          Object.defineProperty(refreshedCredentials, "_writeFence", { value: latest._writeFence, configurable: true });
-        }
-        if (checkAdmission && !await checkAdmission()) {
-          throw Object.assign(new Error("Selected credentials changed after refresh"), { code: "STALE_CONNECTION_WRITE" });
-        }
-        entitlementContext = captureCodexEntitlementContext(provider, refreshedCredentials, request?.signal, entitlementContext);
-      },
-      // Mid-stream failure: the upstream returned 200 + SSE and then failed
-      // inside the body (Codex response.failed, quota exhausted mid-generation).
-      // Previously the account was only marked on the pre-stream error path, so
-      // a consistently failing account stayed in rotation and every request
-      // returned 200 with truncated content — invisible to status-based
-      // monitoring. No byte can be un-sent at this point, so failover is not
-      // possible; the account is still marked so the NEXT request uses another
-      // one. A client disconnect never reaches here (it takes the abort path).
-      onStreamFailed: async ({ error: streamError = "upstream stream failed", status, errorCode, resetsAtMs, claudeAccessFailure, providerAccessFailure }) => {
-        if (provider === "opencode" && status === 429 && errorCode === OPENCODE_QUOTA_CODES.free) {
-          if (!request?.signal?.aborted) await recordOpenCodeFreeCooldown(resetsAtMs);
-          return;
-        }
-        if (googleOAuth && status === 403) {
-          await denyGoogleAccess(errorCode, providerAccessFailure);
-          return;
-        }
-        if (providerAccessFailure) {
-          await recordProviderAccessFailure(credentials.connectionId, providerAccessFailure, accessFence());
-          return;
-        }
-        if (provider === "claude" && claudeAccessFailure) {
-          await recordClaudeAccessFailure(credentials.connectionId, claudeAccessFailure, accessFence());
-          return;
-        }
-        log.warn("FALLBACK", `⇄ ACC:${redactAccountName(credentials.connectionName, credentials.connectionId)} mid-stream failure (${status}) — marking unavailable`);
-        await markAccountUnavailable(
-          credentials.connectionId,
-          status || 502,
-          errorCode ? { message: streamError, code: errorCode } : streamError,
-          provider,
-          model,
-          resetsAtMs,
-          entitlementContext,
-          credentials._healthWriteFence
-        );
-      },
-      onRequestSuccess: async ({ completedStream } = {}) => {
-        if (access) clearGoogleModelBackoff(access);
-        const clearResult = completedStream
-          ? await clearAccountError(credentials.connectionId, credentials, model, entitlementContext, { preserveNewerHealth: true })
-          : await clearAccountError(credentials.connectionId, credentials, model, entitlementContext);
-        // Antigravity: success resets "consecutive" strike counter so a future
-        // 429-burst must re-accumulate 3 strikes from scratch. Also clears any
-        // synthesized 15m block (but keeps a real upstream 0% block intact).
-        if (provider === "antigravity" && clearResult !== false) {
-          try {
-            clearAntigravityStrikes(credentials.connectionId, model, credentials._healthWriteFence);
-          } catch {
-            // never let quota bookkeeping crash a successful response
-          }
-        }
-      }
+      onCredentialsRefreshed: health.onCredentialsRefreshed,
+      onStreamFailed: health.onStreamFailed,
+      onRequestSuccess: health.onRequestSuccess,
     });
+    entitlementContext = health.entitlementContext;
+    const newFreeCooldown = health.freeCooldown;
 
     // A combo may already have returned 499 while this attempt finishes its
     // accounting. Keep a privacy-safe operator signal if acceptance failed.
@@ -1040,7 +1117,13 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
         return withRateLimitHeaders(result.response, rateLimit);
       }
     }
-    if (result.credentialsSuperseded === true || result.response?.headers?.get("x-should-retry") === "false") return withRateLimitHeaders(result.response, rateLimit);
+    if (result.credentialsSuperseded === true || result.response?.headers?.get("x-should-retry") === "false") {
+      if (!result.credentialsSuperseded && !request?.signal?.aborted && result.diagnostics?.[CLAUDE_SHARED_QUOTA]) {
+        await markAccountUnavailable(credentials.connectionId, result.status, result.diagnostics,
+          provider, model, result.resetsAtMs, entitlementContext, credentials._healthWriteFence);
+      }
+      return withRateLimitHeaders(result.response, rateLimit);
+    }
 
     // Client abort: client disconnected / cancelled. Do not lock account or retry/fallback.
     const isClientAborted = request?.signal?.aborted || result.error === "client_aborted" || Number(result.status) === 499;
@@ -1120,9 +1203,12 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
       } else {
         consecutiveSameErrors = 1;
       }
-      lastError = result.error;
       lastStatus = result.status;
       lastResponse = result.response;
+      lastTimedQuota = availability.kind === "quota" && result.response?.status === 429 && resetsAtMs > Date.now();
+      if (lastTimedQuota && (!earliestQuota || resetsAtMs < earliestQuota.until)) {
+        earliestQuota = { until: resetsAtMs, response: result.response };
+      }
 
       if (consecutiveSameErrors >= MAX_CONSECUTIVE_SAME_ERRORS) {
         log.warn("FALLBACK", `Circuit breaker: fast-failing ${provider}/${model} after ${consecutiveSameErrors} consecutive accounts failed with status ${result.status}`);

@@ -3,14 +3,21 @@ import { requiresOfficialAgent } from "open-sse/services/antigravityAccess.js";
 import { AI_PROVIDERS, ALIAS_TO_ID } from "@/shared/constants/providers";
 import { getModelKind } from "@/shared/constants/models";
 import { getModelInfo } from "@/sse/services/model.js";
-import { getCustomModels, getModelAliases, getProviderConnections } from "@/lib/localDb";
+import { getCustomModels, getModelAliases, getProviderConnections, getProviderNodes } from "@/lib/localDb";
+import { isAnthropicCompatibleProvider, isCustomEmbeddingProvider, isOpenAICompatibleProvider } from "@/shared/constants/providerNodeTypes.js";
+import { declaredModelCaps, providerModelPrefix } from "@/shared/utils/providerCustomModels.js";
 import { getDisabledModels } from "@/lib/disabledModelsDb";
 import { createDisabledModelMatcher, disabledModelIdsByProvider } from "@/shared/utils/disabledModels.js";
-import { activeProviderConnections, advertisedThinking, findAdvertisedModel, stripRoutingPrefix } from "../providerScope.js";
+import { activeProviderConnections, addEnabledModels, findAdvertisedModel, stripRoutingPrefix } from "../providerScope.js";
+import { catalogSelector } from "@/shared/utils/catalogSelector.js";
+import { chatReference, projectChatFacts } from "../chatFacts.js";
+import { buildModelsList } from "../route.js";
 import { memberId } from "../comboLimits.js";
+import { declarationForKind, indexDeclaration, unlisted } from "../modelDeclarations.js";
+import { providerPrefixError } from "@/shared/utils/providerNodePrefix.js";
 import { getCachedPublicModels } from "@/lib/modelsResponseCache.js";
-import { hasAccountModelAllowlist, isConnectionModelEnabled } from "@/shared/utils/enabledModels.js";
-import { getCapabilitiesForModel, withDeclaredCapabilities } from "open-sse/providers/capabilities.js";
+import { admissionModel, hasAccountModelAllowlist, isConnectionModelEnabled } from "@/shared/utils/enabledModels.js";
+import { capabilitiesFromServiceKind, withDeclaredCapabilities } from "open-sse/providers/capabilities.js";
 import { applyReviewedCapabilities, getReviewedModelMetadata } from "open-sse/providers/metadata/reviewed.js";
 import { getPublicModelMetadata } from "@/lib/modelCatalog/publicMetadata.js";
 import { canonicalizeProviderId, PROVIDER_IDENTITIES } from "open-sse/providers/identity.js";
@@ -32,7 +39,7 @@ const KIND_ENDPOINT = {
 
 const TTS_VOICES_API = new Set(["elevenlabs", "edge-tts", "deepgram", "inworld", "local-device"]);
 
-function buildInfo({ alias, providerId, model, kind, providerInfo, declaredCapabilities, advertised }) {
+function buildInfo({ alias, providerId, model, kind, providerInfo, registered, declaredCapabilities, advertised }) {
   if (requiresOfficialAgent(providerId)) return null;
   const out = {
     id: `${alias}/${model.id}`,
@@ -46,20 +53,17 @@ function buildInfo({ alias, providerId, model, kind, providerInfo, declaredCapab
   const isChat = kind === "llm" || kind === "imageToText";
   const usesTokenLimits = isChat || kind === "embedding";
   const capabilities = advertised?.capabilities ?? (usesTokenLimits ? withDeclaredCapabilities(
-    isChat ? getCapabilitiesForModel(providerId, model.id) : applyReviewedCapabilities({
-      contextWindow: null, maxInput: null, maxOutput: null, tools: false, search: false, reasoning: false,
-    }, providerId, model.id), {
-      ...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
-      ...(model.maxInput ? { maxInput: model.maxInput } : {}),
-      ...(model.maxOutput ? { maxOutput: model.maxOutput } : {}),
-      ...model.capabilities, ...model.caps,
-    }, providerId, model.id,
+    applyReviewedCapabilities({
+      ...(isChat ? chatReference(providerId, model.id, registered) : {
+        contextWindow: null, maxInput: null, maxOutput: null, tools: false, search: false, reasoning: false,
+      }),
+      ...(registered && declaredModelCaps(registered)), ...registered?.capabilities, ...registered?.caps,
+      ...capabilitiesFromServiceKind(registered ? getModelKind(registered, kind) : kind),
+    }, providerId, model.id), declaredCapabilities, providerId, model.id,
   ) : undefined);
+  if (kind === "imageToText" && capabilities?.vision !== true) return null;
   if (capabilities) out.capabilities = capabilities;
-  if (isChat) {
-    const thinking = advertisedThinking(capabilities);
-    if (thinking) out.thinking = thinking;
-  }
+  if (isChat) projectChatFacts(out, capabilities);
   const metadata = advertised ? advertised.metadata : getPublicModelMetadata(providerId, model.id, capabilities, declaredCapabilities);
   if (metadata) out.metadata = metadata;
   if (model.options) out.options = model.options;
@@ -85,20 +89,45 @@ function buildInfo({ alias, providerId, model, kind, providerInfo, declaredCapab
 
 // An explicitly saved passthrough selector can have capabilities even when
 // it has no static registry entry. Do not infer arbitrary upstream access.
-async function hasSavedRoute(providerId, alias, modelId) {
-  const active = activeProviderConnections(await getProviderConnections());
+async function hasSavedRoute(providerId, alias, modelId, active, customModels) {
+  active ??= activeProviderConnections(await getProviderConnections());
   if (!active.has(providerId)) return false;
   const group = active.get(providerId);
-  if (group?.selections?.some(row => isConnectionModelEnabled(row, providerId, modelId))) return true;
-  if (group && !group.unrestricted && hasAccountModelAllowlist(providerId)) return false;
-  const provider = { providerId, outputAlias: alias };
-  return Object.values(await getModelAliases()).some(target => stripRoutingPrefix(memberId(target), provider) === modelId);
+  const prefix = group?.primary.providerSpecificData?.prefix;
+  const provider = { providerId, outputAlias: prefix && !providerPrefixError(prefix) ? prefix : alias };
+  const strict = hasAccountModelAllowlist(providerId);
+  // A native namespace may itself be a routing prefix. Use the same exact
+  // registration set as listing so a hidden nvidia/id cannot become id.
+  const known = new Set(getModelsByProviderId(providerId).map(row => row.id));
+  if (!strict) {
+    for (const row of customModels) {
+      if (row && (row.providerAlias === provider.outputAlias || canonicalizeProviderId(row.providerAlias) === providerId)) known.add(row.id);
+    }
+  }
+  const selected = new Set();
+  if (group?.selections) {
+    addEnabledModels(selected, group.selections, id => known.has(id), provider);
+    if (selected.has(modelId)) return true;
+  }
+  if (group && !group.unrestricted && strict) return false;
+  return Object.values(await getModelAliases()).some(target => {
+    const raw = stripRoutingPrefix(memberId(target), provider);
+    return raw && catalogSelector(admissionModel(providerId, raw), id => known.has(id) || selected.has(id)) === modelId;
+  });
 }
 
 // id format: "{alias}/{modelId}" - alias may also be providerId
 // requestedKind: optional, disambiguates duplicate ids across kinds (e.g. gemini-2.5-pro llm vs stt)
 async function lookup(fullId, requestedKind) {
-  if (!fullId || !fullId.includes("/")) return null;
+  if (!fullId.includes("/")) {
+    if (requestedKind && requestedKind !== "llm") return null;
+    // Do not start or join a provider request from this reference endpoint.
+    // On a cold cache, evaluate only the configured seats of this named combo.
+    const rows = await getCachedPublicModels() ?? await buildModelsList(["llm"], Date.now(), fullId, { passive: true });
+    const combo = rows.find(row => row.id === fullId && row.owned_by === "combo");
+    if (!combo) return null;
+    return { ...combo, name: fullId, kind: "llm", endpoint: KIND_ENDPOINT.llm, contextWindow: combo.context_length };
+  }
   const slash = fullId.indexOf("/");
   const alias = fullId.slice(0, slash);
   const modelId = fullId.slice(slash + 1);
@@ -110,47 +139,63 @@ async function lookup(fullId, requestedKind) {
   providerId = canonicalizeProviderId(providerId);
   if (requiresOfficialAgent(providerId)) return null;
   const providerInfo = AI_PROVIDERS[providerId];
-  const disabled = disabledModelIdsByProvider(await getDisabledModels(), providerId, alias);
+  const disabledByAlias = await getDisabledModels();
+  const customModels = await getCustomModels();
+  const declarations = customModels.filter(row => row?.id === modelId);
+  const active = declarations.length || Object.keys(disabledByAlias).length
+    ? activeProviderConnections(await getProviderConnections()) : null;
+  const group = active?.get(providerId);
+  const compatible = isOpenAICompatibleProvider(providerId) || isAnthropicCompatibleProvider(providerId) || isCustomEmbeddingProvider(providerId);
+  const nodes = compatible && group ? await getProviderNodes() : null;
+  const node = nodes?.find(row => row.id === providerId);
+  const prefix = node?.prefix || group?.primary.providerSpecificData?.prefix;
+  const label = nodes ? providerModelPrefix(providerId, prefix, nodes) : prefix && !providerPrefixError(prefix) ? prefix : null;
+  if (nodes && alias !== providerId && alias !== label) return null;
+  const disabled = disabledModelIdsByProvider(disabledByAlias, providerId, alias, label);
   if (createDisabledModelMatcher(providerId, disabled)(modelId)) return null;
 
   const list = PROVIDER_MODELS[alias] || getModelsByProviderId(providerId);
   const now = Date.now();
+  const matches = kind => list.find(x => x.id === modelId && getModelKind(x, "llm") === kind
+    && !isModelRetired(providerId, modelId, now, kind));
   const m = requestedKind
-    ? list.find((x) => x.id === modelId && getModelKind(x, "llm") === requestedKind)
-    : list.find((x) => x.id === modelId && !isModelRetired(providerId, modelId, now, getModelKind(x, "llm")));
+    ? matches(requestedKind) ?? (requestedKind === "imageToText" ? matches("llm") : undefined)
+    : matches("llm") ?? list.find(x => x.id === modelId && !isModelRetired(providerId, modelId, now, getModelKind(x, "llm")));
   // Keep passive built-in pricing/metadata lookup available before setup,
   // but a saved declaration must not resurrect a disconnected provider.
-  let custom = (await getCustomModels()).find(row => row.id === modelId
-    && (row.providerAlias === alias || canonicalizeProviderId(row.providerAlias) === providerId)
-    && getModelKind(row, "llm") === (requestedKind || (m ? getModelKind(m, "llm") : getModelKind(row, "llm"))));
-  if (custom?.caps?.unlisted === true || custom?.unlisted === true) return null;
-  if (custom) {
-    const active = activeProviderConnections(await getProviderConnections());
-    const group = active.get(providerId);
-    if (!active.has(providerId) || (group && !group.unrestricted && hasAccountModelAllowlist(providerId)
-      && !group.selections.some(connection => isConnectionModelEnabled(connection, providerId, modelId)))) custom = null;
+  const index = new Map();
+  for (const row of declarations) {
+    if (row.providerAlias === alias || (label && row.providerAlias === label) || canonicalizeProviderId(row.providerAlias) === providerId) {
+      indexDeclaration(index, row, { providerId, apiType: node?.apiType ?? group?.primary.providerSpecificData?.apiType });
+    }
   }
+  const kinds = index.get(modelId);
+  const service = requestedKind || (kinds?.has("llm") ? "llm" : m && getModelKind(m, "llm")) || kinds?.keys().next().value;
+  let custom = declarationForKind(kinds, service);
+  if (unlisted(custom)) return null;
+  if (custom && (!active.has(providerId) || (group && !group.unrestricted && hasAccountModelAllowlist(providerId)
+    && !group.selections.some(connection => isConnectionModelEnabled(connection, providerId, modelId))))) custom = null;
   // A reference lookup is passive: use current published facts when present,
   // never fetch account data or reuse an admin or invalidated snapshot.
-  const advertised = !requestedKind || requestedKind === "llm"
+  const advertised = !requestedKind || requestedKind === "llm" || requestedKind === "imageToText"
     ? findAdvertisedModel(await getCachedPublicModels(), fullId) : null;
   if (m || custom || advertised) {
     const kind = requestedKind || (advertised ? "llm" : getModelKind(m || custom, "llm"));
     if (isModelRetired(providerId, modelId, Date.now(), kind)) return null;
-    const customForKind = custom && getModelKind(custom, "llm") === kind ? custom : null;
+    const customForKind = custom && (getModelKind(custom, "llm") === kind || kind === "imageToText") ? custom : null;
     if (!advertised && !customForKind && (m?.deprecated || getReviewedModelMetadata(providerId, modelId)?.limits?.routeAvailable === false)) return null;
     return buildInfo({ alias, providerId, model: { ...m, ...customForKind, id: modelId }, kind, providerInfo,
-      declaredCapabilities: customForKind?.caps, advertised });
+      registered: m, declaredCapabilities: customForKind?.caps, advertised });
   }
 
   // Web search/fetch — virtual model id "search" / "fetch"
-  if (modelId === "search" && (providerInfo?.searchConfig || providerInfo?.searchViaChat)) {
+  if ((!requestedKind || requestedKind === "webSearch") && modelId === "search" && (providerInfo?.searchConfig || providerInfo?.searchViaChat)) {
     return buildInfo({
       alias, providerId, kind: "webSearch", providerInfo,
       model: { id: "search", name: `${providerInfo.name} Search`, params: ["query", "max_results", "country", "language", "time_range", "domain_filter", "search_type"] },
     });
   }
-  if (modelId === "fetch" && providerInfo?.fetchConfig) {
+  if ((!requestedKind || requestedKind === "webFetch") && modelId === "fetch" && providerInfo?.fetchConfig) {
     return buildInfo({
       alias, providerId, kind: "webFetch", providerInfo,
       model: { id: "fetch", name: `${providerInfo.name} Fetch`, params: ["url", "format", "max_characters"] },
@@ -158,7 +203,7 @@ async function lookup(fullId, requestedKind) {
   }
   if ((!requestedKind || requestedKind === "llm") && modelId && !list.some(row => row.id === modelId)
     && getModelKind({ id: modelId }, "llm") === "llm" && isAdvertisedModel(providerId, { id: modelId }, now, "llm")
-    && await hasSavedRoute(providerId, alias, modelId)) {
+    && await hasSavedRoute(providerId, alias, modelId, active, customModels)) {
     return buildInfo({ alias, providerId, model: { id: modelId }, kind: "llm", providerInfo });
   }
   return null;

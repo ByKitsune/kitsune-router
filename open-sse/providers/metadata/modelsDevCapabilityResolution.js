@@ -33,9 +33,17 @@ function getBundledReference(provider, model) {
   return upstream !== model ? references.get(key(canonical, upstream)) || null : null;
 }
 
-export function getModelsDevCapabilityReference(provider, model) {
+export function getModelsDevCapabilityReference(provider, model, includeUnbundled = false) {
   const bundled = getBundledReference(provider, model);
-  return (bundled && globalThis.__kitsuneRouterCatalogSource?.getNewerReference?.(bundled)) || bundled;
+  const source = globalThis.__kitsuneRouterCatalogSource;
+  if (bundled) return source?.getNewerReference?.(bundled) || bundled;
+  // A synced row can supersede a secondary review that predates both bundles.
+  // Raw tables already consume unbundled fields through refine(), which keeps
+  // deliberate literal overrides; do not overlay them twice.
+  if (includeUnbundled && provider && typeof model === "string") {
+    return source?.getLiveReference?.(canonicalizeProviderId(provider), model) || null;
+  }
+  return null;
 }
 
 /** Fill family guesses from an exact product while respecting stronger facts. */
@@ -62,13 +70,8 @@ export function applyExactCatalogCapabilities(base, provider, model, reviewed, p
   return result;
 }
 
-function discoveryReference(provider, model) {
-  const reference = getModelsDevCapabilityReference(provider, model);
-  return reference || (typeof model === "string" && globalThis.__kitsuneRouterCatalogSource?.getLiveReference?.(canonicalizeProviderId(provider), model));
-}
-
 export function getPublicCapabilityCatalogReference(provider, model) {
-  const reference = discoveryReference(provider, model);
+  const reference = getModelsDevCapabilityReference(provider, model, true);
   return reference ? {
     source: reference.source.sourceUrl,
     repository: reference.source.repository,
@@ -85,7 +88,7 @@ export function getPublicCapabilityCatalogReference(provider, model) {
 // tool compatibility must not make an assumed/default flag look independently
 // established in model discovery or the dashboard.
 export function getCapabilityVerification(provider, model, capabilities, reviewed, declared) {
-  const reference = discoveryReference(provider, model);
+  const reference = getModelsDevCapabilityReference(provider, model, true);
   const result = {};
   for (const field of ["vision", "pdf", "audioInput", "videoInput", "imageOutput", "audioOutput", "tools", "reasoning", "search", "contextWindow", "maxInput", "maxOutput", "structuredOutput", "temperature"]) {
     const value = capabilities?.[field];

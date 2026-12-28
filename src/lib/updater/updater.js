@@ -44,40 +44,26 @@ async function checkGlobalInstallation(options, directory, name, signal) {
   }
 }
 
-async function relaunch({ directory, address, port, tray, showLog, recoveryMode, pkg }, waitServerReady) {
-  const manifest = JSON.parse(fs.readFileSync(path.join(directory, "package.json"), "utf8"));
+async function relaunch({ directory, address, port, tray, showLog, smol, recoveryMode, pkg }, waitForLauncher, version) {
   const entry = path.join(directory, "cli.js");
-  if (manifest.name !== pkg.name || !/^\d+\.\d+\.\d+$/.test(manifest.version) ||
-      globalThis.Bun.semver.order(manifest.version, pkg.version) < 0 || fs.realpathSync(directory) !== directory ||
+  if (!version || globalThis.Bun.semver.order(version, pkg.version) < 0 || fs.realpathSync(directory) !== directory ||
       !fs.lstatSync(entry).isFile() || !fs.lstatSync(path.join(directory, "app/custom-server.js")).isFile()) {
     return false;
   }
 
   // Only the replacement CLI gets the original launcher's operator settings.
   // It resolves the same DATA_DIR and secrets, and generates a fresh peer proof.
-  const env = { ...process.env, TRAY_MODE: tray ? "1" : "0" };
+  const env = { ...process.env, TRAY_MODE: tray ? "1" : "0", KITSUNE_ROUTER_LAUNCH_HANDOFF: "1" };
   delete env.KITSUNE_ROUTER_PEER_TOKEN;
   delete env.KITSUNE_ROUTER_LAUNCH_ADDRESS;
   delete env.KITSUNE_ROUTER_MANAGED_SHUTDOWN;
   if (recoveryMode) env.KITSUNE_ROUTER_DISABLE_MITM = "1";
   const child = spawn(process.execPath, ["--no-env-file", "--dns-result-order=ipv4first", entry,
     "--skip-update", "--no-browser", "--host", address, "--port", String(port),
-    ...(tray ? ["--tray"] : []), ...(showLog ? ["--log"] : [])], {
+    ...(tray ? ["--tray"] : []), ...(showLog ? ["--log"] : []), ...(smol ? ["--smol"] : [])], {
     env, detached: true, windowsHide: true, shell: false, stdio: ["ignore", "ignore", "ignore", "ipc"],
   });
-  const startup = new AbortController();
-  const cancel = () => startup.abort();
-  child.once("exit", cancel);
-  child.once("close", cancel);
-  child.once("error", cancel);
-  child.once("disconnect", cancel);
-  try {
-    const ready = await waitServerReady(child, { managed: true, port, signal: startup.signal, timeoutMs: 20000 });
-    return ready && !startup.signal.aborted;
-  } finally {
-    if (child.connected) child.disconnect();
-    child.unref();
-  }
+  return waitForLauncher(child, { port, address, version, tray });
 }
 
 function prepareUpdate(options) {
@@ -87,7 +73,8 @@ function prepareUpdate(options) {
   if (!process.versions.bun || pkg.name !== BRAND.npmPackage || !/^[a-f0-9-]{36}$/.test(id) ||
       !Number.isInteger(statusPort) || statusPort < 1 || statusPort > 65535 ||
       !Number.isInteger(lingerMs) || lingerMs < 0 || lingerMs > 60000) throw new Error("INVALID_UPDATE");
-  const { checkListenAddress, waitServerReady } = require(path.join(directory, "hooks/serverRuntime.js"));
+  const { checkListenAddress, waitForLauncher } = require(path.join(directory, "hooks/serverRuntime.js"));
+  const { installedVersion } = require(path.join(directory, "src/cli/utils/releaseVersion.js"));
   const { shutdownGraceMs } = require(path.join(directory, "hooks/serverShutdown.js"));
   const statusDir = path.join(process.env.DATA_DIR, "update");
   const state = {
@@ -174,6 +161,9 @@ function prepareUpdate(options) {
     await once(server, "listening");
     await checkGlobalInstallation(installOptions, directory, pkg.name, preparation.signal);
     if (preparation.signal.aborted) return;
+    // Another owner may already have upgraded this installation on disk.
+    // Don't stop the running gateway to overwrite an unseen replacement.
+    if (installedVersion(directory, pkg.name) !== pkg.version) throw new Error("INSTALLATION_CHANGED");
     fs.mkdirSync(statusDir, { recursive: true, mode: 0o700 });
     if (!fs.lstatSync(statusDir).isDirectory()) throw new Error("INVALID_STATUS_DIRECTORY");
     ready = true;
@@ -188,6 +178,10 @@ function prepareUpdate(options) {
       try {
         error = "Application address unavailable";
         await checkListenAddress(address, port);
+        error = "The installed launcher changed during shutdown";
+        if (fs.realpathSync(directory) !== directory || installedVersion(directory, pkg.name) !== pkg.version) {
+          throw new Error("INSTALLATION_CHANGED");
+        }
         error = "Package installation failed";
         state.attempt = 1;
         record("installing");
@@ -199,7 +193,7 @@ function prepareUpdate(options) {
         if (code === 0 && !signal) {
           error = "Replacement launcher did not confirm readiness";
           record("relaunching");
-          if (await relaunch(options, waitServerReady)) error = null;
+          if (await relaunch(options, waitForLauncher, installedVersion(directory, pkg.name))) error = null;
         }
       } catch { /* Keep the fixed failure for this phase; never publish raw diagnostics. */ }
     }

@@ -1,10 +1,10 @@
 import { BaseExecutor } from "./base.js";
-import { agentDocumentFailure, agentFailure, agentPolicy, agentUsage, checkAgentDispatch, fetchAgentRequest, readAgentDocument } from "./agentTransport.js";
+import { agentDocumentFailure, agentFailure, agentPolicy, agentUsage, checkAgentDispatch, fetchAgentRequest, readAgentDocument, textAgentMessages } from "./agentTransport.js";
 import { envelopeErrorResponse, wrapChatEnvelopeStream } from "./chatEnvelopeStream.js";
 import { retryVetoResponses, unconfirmedDelivery } from "../config/accountTransport.js";
 import { FETCH_CONNECT_TIMEOUT_MS, HTTP_STATUS } from "../config/runtimeConfig.js";
 import { consumeSSEStream, SSE_LIMITS } from "../utils/sse.js";
-import { OPENAI_FINISH, ROLE } from "../translator/schema/index.js";
+import { OPENAI_BLOCK, OPENAI_FINISH, ROLE } from "../translator/schema/index.js";
 import { checkAttemptWindow } from "../services/attemptBudget.js";
 import { PROVIDERS } from "../config/providers.js";
 import { TRAE_APP_VERSION } from "../config/clientVersions.js";
@@ -28,25 +28,13 @@ const TRAE_UA =
   "(KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36";
 
 function flattenQuery(messages) {
-  const parts = [];
-  for (const m of messages) {
-    let content = "";
-    if (typeof m.content === "string") content = m.content;
-    else if (Array.isArray(m.content)) {
-      content = m.content
-        .map((p) => {
-          if (typeof p === "string") return p;
-          if (p && typeof p === "object") return String(p.text ?? "");
-          return "";
-        })
-        .join("");
-    }
-    if (m.role === "system") parts.push(`[System]\n${content}`);
-    else if (m.role === "assistant") parts.push(`[Assistant]\n${content}`);
-    else parts.push(content);
-  }
+  const parts = messages.map(({ role, content }) => {
+    if (role === ROLE.SYSTEM || role === ROLE.DEVELOPER) return `[System]\n${content}`;
+    if (role === ROLE.ASSISTANT) return `[Assistant]\n${content}`;
+    return content;
+  });
   // Trae expects query as a JSON-encoded string of typed content blocks.
-  return JSON.stringify([{ type: "text", data: { content: parts.join("\n\n") } }]);
+  return JSON.stringify([{ type: OPENAI_BLOCK.TEXT, data: { content: parts.join("\n\n") } }]);
 }
 
 function sessionIdentifier(value) {
@@ -60,7 +48,8 @@ async function readTurn(response, model, stream, signal, initialUsage, onUsageOb
   const turnSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
   const identity = { id: `chatcmpl-trae-${Date.now()}`, created: Math.floor(Date.now() / 1000), model };
   const thoughts = new Map();
-  let sent = 0, events = 0;
+  const fragments = stream ? null : [];
+  let sent = 0, events = 0, visible = false;
   let usage = initialUsage;
   let emittedUsage;
   const interrupted = () => ({
@@ -76,7 +65,11 @@ async function readTurn(response, model, stream, signal, initialUsage, onUsageOb
     let value;
     try { value = JSON.parse(data); } catch { return { failure: interrupted() }; }
     if (!value || typeof value !== "object" || Array.isArray(value)) return { failure: interrupted() };
-    if (event === "error" || ((!event || event === "done" || event === "message") && (value.error || value.type === "error" || value.response?.error))) {
+    const terminal = event === "done";
+    const failed = terminal && (value.success === false || value.code != null && value.code !== 0 && value.code !== "0" ||
+      ["failed", "error", "cancelled", "canceled"].includes(value.status) || Number(value.status_code ?? value.status) >= 400);
+    if (event === "error" || failed || ((!event || terminal || event === "message") &&
+        (value.error || value.type === "error" || value.response?.error))) {
       return { failure: agentFailure("trae", value, usage, onUsageObserved) };
     }
     if (event === "token_usage") {
@@ -85,9 +78,9 @@ async function readTurn(response, model, stream, signal, initialUsage, onUsageOb
       emittedUsage = usage;
       return { metadata: true, body: { ...identity, object: "chat.completion.chunk", choices: [], usage } };
     }
-    if (event === "done") {
+    if (terminal) {
       usage = agentUsage(usage, value.usage, onUsageObserved);
-      if (!sent) return { failure: interrupted() };
+      if (!visible) return { failure: interrupted() };
       return { done: true, body: { ...chunk({}, OPENAI_FINISH.STOP), ...(usage !== emittedUsage && { usage }) } };
     }
     if (event !== "plan_item" || !value.thought) return null;
@@ -95,18 +88,24 @@ async function readTurn(response, model, stream, signal, initialUsage, onUsageOb
     const text = value.thought;
     if (id === null || typeof text !== "string") return { failure: interrupted() };
     const previous = thoughts.get(id) ?? "";
-    if (text.length <= previous.length) return null;
+    if (previous.startsWith(text)) return null; // Repeated or stale cumulative snapshot.
     if (!text.startsWith(previous) || (!previous && thoughts.size >= SSE_LIMITS.outputItems) ||
         sent + text.length - previous.length > SSE_LIMITS.eventChars) return { failure: interrupted() };
     const first = sent === 0;
-    sent += text.length - previous.length;
+    const content = text.slice(previous.length);
+    visible ||= /\S/.test(content);
+    sent += content.length;
     thoughts.set(id, text);
-    if (!stream) return null;
-    return { body: chunk({ ...(first && { role: ROLE.ASSISTANT }), content: text.slice(previous.length) }) };
+    // Different plan items may progress concurrently. Concatenating their
+    // final values by ID would reorder bytes already seen by streaming callers.
+    if (!stream) { fragments.push(content); return null; }
+    const body = chunk({ ...(first && { role: ROLE.ASSISTANT }), content });
+    if (usage && usage !== emittedUsage) body.usage = emittedUsage = usage;
+    return { body };
   }
 
   try {
-    if (stream) return await wrapChatEnvelopeStream(response, turnSignal, { decode, usage: () => usage });
+    if (stream) return await wrapChatEnvelopeStream(response, turnSignal, { decode, usage: () => usage, watchReads: true });
     let terminal;
     await consumeSSEStream(response.body, event => {
       const frame = decode(event);
@@ -115,7 +114,7 @@ async function readTurn(response, model, stream, signal, initialUsage, onUsageOb
     turnSignal.throwIfAborted();
     if (!terminal?.done) return envelopeErrorResponse(terminal?.failure ?? interrupted(), response);
     return Response.json({ ...identity, object: "chat.completion",
-      choices: [{ index: 0, message: { role: ROLE.ASSISTANT, content: Array.from(thoughts.values()).join("") }, finish_reason: OPENAI_FINISH.STOP }],
+      choices: [{ index: 0, message: { role: ROLE.ASSISTANT, content: fragments.join("") }, finish_reason: OPENAI_FINISH.STOP }],
       usage,
     }, { headers: { "x-should-retry": "false" } });
   } catch {
@@ -221,7 +220,7 @@ export default class TraeExecutor extends BaseExecutor {
     const policy = agentPolicy(options);
     const headers = this.buildHeaders(credentials, stream !== false);
     const context = { url: this.base(), headers, transformedBody: body };
-    const session = await this.createSession(headers, flattenQuery(body?.messages || []), model,
+    const session = await this.createSession(headers, flattenQuery(textAgentMessages(body)), model,
       credentials?.providerSpecificData || {}, signal, policy, options);
     signal?.throwIfAborted();
     if (session.response) return { ...context, response: session.response };

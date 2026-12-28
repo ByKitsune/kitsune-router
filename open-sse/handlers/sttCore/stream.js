@@ -1,18 +1,23 @@
 import { AUDIO_RESPONSE_BODY_TIMEOUT_MS, MAX_TRANSCRIPTION_RESPONSE_BYTES } from "../../config/mediaConfig.js";
 import { createSSEParser, parseSSEEvent, streamEventPayload } from "../../utils/sse.js";
 import { MediaBodyError } from "../../utils/mediaBody.js";
-import { invalidTranscript } from "./transcripts.js";
+import { invalidTranscript, validDiarizedSegment } from "./transcripts.js";
 import { AudioProviderError, observeAudioDocument } from "../audioTransport.js";
 
 // File transcripts end in transcript.text.done, not a chat [DONE] sentinel.
 // Own exactly one reader. A downstream cancel, a stalled or broken body and
 // a native error are not evidence of successful account recovery.
-export function streamTranscript(response, signal, audio) {
+export function streamTranscript(response, signal, audio, format) {
   if (!response.body) throw invalidTranscript();
   const reader = response.body.getReader();
-  const parser = createSSEParser({ maxEventChars: MAX_TRANSCRIPTION_RESPONSE_BYTES });
+  const parser = createSSEParser({
+    maxEventChars: MAX_TRANSCRIPTION_RESPONSE_BYTES,
+    emptyEvents: new Set(["error", "transcript.text.done", "transcript.text.segment"]),
+  });
   const encoder = new TextEncoder();
   let bytes = 0;
+  let heardSpeech = false;
+  let hasSegments = false;
   let events;
   let ended = false;
   let settled = false;
@@ -91,12 +96,23 @@ export function streamTranscript(response, signal, audio) {
             continue;
           }
           const frame = streamEventPayload(event, parseSSEEvent(event));
-          if (event.event && event.event !== frame.type && !(event.event === "error" && frame.error)) throw invalidTranscript();
+          if (event.event && event.event !== frame.type && !(event.event === "error" && frame.error)) {
+            // Retain measurements, not access-policy evidence, from a frame
+            // whose SSE event name contradicts its JSON payload.
+            audio?.observe(frame);
+            throw invalidTranscript();
+          }
           observeAudioDocument(frame, audio);
           const terminal = frame.type === "transcript.text.done";
-          if (!(terminal && typeof frame.text === "string"
-            || frame.type === "transcript.text.delta" && typeof frame.delta === "string"
-            || frame.type === "transcript.text.segment" && typeof frame.text === "string")) throw invalidTranscript();
+          if (terminal) {
+            if (typeof frame.text !== "string" || (heardSpeech && !frame.text.trim())
+              || (format === "diarized_json" && frame.text.trim() && !hasSegments)) throw invalidTranscript();
+          } else if (frame.type === "transcript.text.delta" && typeof frame.delta === "string") {
+            heardSpeech ||= !!frame.delta.trim();
+          } else if (frame.type === "transcript.text.segment" && validDiarizedSegment(frame)) {
+            hasSegments = true;
+            heardSpeech = true;
+          } else throw invalidTranscript();
           if (terminal && audio?.complete) {
             clearTimeout(timer);
             await audio.complete("success");

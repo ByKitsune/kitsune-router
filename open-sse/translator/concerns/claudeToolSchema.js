@@ -1,4 +1,5 @@
-import { CLAUDE_BLOCK, OPENAI_BLOCK, RESPONSES_TOOL, ROLE } from "../schema/index.js";
+import { CLAUDE_BLOCK, CLAUDE_TOOL_DEFINITION, OPENAI_BLOCK, RESPONSES_TOOL, ROLE } from "../schema/index.js";
+import { continuesClaudeThread, mergeClaudeCacheMarkers } from "./claudeContent.js";
 import { forEachToolSubschema } from "../../utils/toolSchemaTraversal.js";
 
 const COUNTS = new Set(["minItems", "maxItems", "minLength", "maxLength", "minProperties", "maxProperties", "minContains", "maxContains"]);
@@ -100,6 +101,10 @@ export function normalizeClaudeToolSchema(tool, index) {
   if (fn === tool && tool.type !== OPENAI_BLOCK.FUNCTION && input_schema === tool.input_schema &&
       strict === tool.strict && !Object.hasOwn(tool, "parameters")) return tool;
   const { parameters, function: wrapper, type, strict: originalStrict, ...rest } = tool;
+  if (wrapper?.defer_loading === true || wrapper?.deferLoading === true) rest.defer_loading = true;
+  if (wrapper?.cache_control != null) {
+    rest.cache_control = mergeClaudeCacheMarkers(rest.cache_control, wrapper.cache_control, path);
+  }
   return {
     ...rest, ...(type === RESPONSES_TOOL.CUSTOM ? { type } : {}),
     name: fn.name, ...(wrapper?.description != null ? { description: wrapper.description } : {}),
@@ -110,8 +115,14 @@ export function normalizeClaudeToolSchema(tool, index) {
 // Accept both the nested Chat and flat Responses selector, but never let an
 // invalid restriction silently become auto. Allowlist narrowing and namespace
 // resolution belong to the registry, before this point.
-export function claudeToolChoice(choice, parallel, body) {
+export function claudeToolChoice(choice, parallel, body, legacy = null) {
   const invalid = () => unsupported("tool_choice", "Select auto, none, required or one unambiguous declared tool.");
+  if (legacy != null) {
+    if (choice != null) unsupported("function_call", "Use either function_call or tool_choice, not both.");
+    if (legacy === "auto" || legacy === "none") choice = legacy;
+    else if (typeof legacy.name === "string" && Object.keys(legacy).length === 1) choice = { type: "tool", name: legacy.name };
+    else unsupported("function_call", "Select auto, none or a declared function by name.");
+  }
   if (parallel != null && typeof parallel !== "boolean") unsupported("parallel_tool_calls", "parallel_tool_calls must be a boolean.");
   const object = choice != null && typeof choice === "object";
   let type = choice == null ? "auto" : object ? choice.type : choice;
@@ -127,7 +138,7 @@ export function claudeToolChoice(choice, parallel, body) {
     const name = choice?.function?.name ?? choice?.name;
     if (type === "tool") {
       if (typeof name !== "string" || !name.trim() || (choice.name != null && choice.name !== name) ||
-          (choice.function != null && (choice.function.name !== name || choice.function.namespace != null))) invalid();
+          (choice.function != null && (choice.function.name !== name || Object.keys(choice.function).length !== 1))) invalid();
       result.name = name;
     }
     let matches = 0;
@@ -135,10 +146,11 @@ export function claudeToolChoice(choice, parallel, body) {
     if (!matches || type === "tool") for (const message of body.messages ?? []) {
       if (message.role !== ROLE.SYSTEM || !Array.isArray(message.content)) continue;
       for (const block of message.content) {
-        if (block.type === CLAUDE_BLOCK.TOOL_ADDITION && (type === "any" || block.tool?.definition?.name === name)) matches++;
+        if (block.type === CLAUDE_BLOCK.TOOL_ADDITION && block.tool?.type === CLAUDE_TOOL_DEFINITION &&
+            block.tool.definition?.name && (type === "any" || block.tool.definition.name === name)) matches++;
       }
     }
-    if (!matches || (type === "tool" && matches !== 1)) invalid();
+    if ((!matches && !(body.tools == null && continuesClaudeThread(body))) || (type === "tool" && matches > 1)) invalid();
   }
   if (type !== "none" && (parallel != null || disable != null)) result.disable_parallel_tool_use = disable ?? !parallel;
   return result;

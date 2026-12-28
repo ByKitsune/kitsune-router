@@ -30,7 +30,7 @@ export function googleAuthorizationUrl(config, redirectUri, state, challenge) {
     code_challenge: challenge,
     code_challenge_method: "S256",
   });
-  pending.set(state, { clientId: config.clientId, redirectUri, challenge, expires: now + LOGIN_TTL_MS });
+  pending.set(state, Object.freeze({ clientId: config.clientId, redirectUri, challenge, expires: now + LOGIN_TTL_MS }));
   return `${config.authorizeUrl}?${params}`;
 }
 
@@ -45,9 +45,15 @@ export function cancelGoogleSignIn(config, redirectUri, verifier, state) {
   return pending.delete(state);
 }
 
-export function consumeGoogleSignIn(config, code, redirectUri, verifier, state) {
+// Management may attach a receipt to a verified attempt. The provider still
+// consumes this challenge exactly once, including for standalone CLI logins.
+export function pendingGoogleSignIn(config, redirectUri, verifier, state) {
   const login = pending.get(state);
-  if (!matchesLogin(config, login, redirectUri, verifier) || login.expires <= Date.now()
+  return matchesLogin(config, login, redirectUri, verifier) && login.expires > Date.now() ? login : null;
+}
+
+export function consumeGoogleSignIn(config, code, redirectUri, verifier, state) {
+  if (!pendingGoogleSignIn(config, redirectUri, verifier, state)
       || typeof code !== "string" || !/^[!-~]+$/.test(code) || (code.startsWith("eyJ") && code.includes("."))) {
     throw new Error("Invalid or expired Google sign-in. Start a new login.");
   }

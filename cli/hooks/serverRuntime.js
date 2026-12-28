@@ -144,6 +144,39 @@ function waitServerReady(child, { managed, host, port, signal, timeoutMs = 15000
   });
 }
 
+// Hide to Tray and the packaged updater both transfer ownership to a new
+// launcher. A spawn or a TCP listener alone confirms neither the selected
+// package nor a working tray. Disconnect before acceptance cancels its boot.
+async function waitForLauncher(child, { port, address, version, tray, timeoutMs = 20000 }) {
+  const startup = new AbortController();
+  const cancel = () => startup.abort();
+  let accepted = false;
+  const receive = message => {
+    if (message?.type !== "kitsune-router:handoff-ready" || accepted) return;
+    if (!child.connected || message.port !== port || message.address !== address ||
+        message.version !== version || message.tray !== tray) return cancel();
+    accepted = true;
+    try { child.send({ type: "kitsune-router:accept-handoff", port }, error => { if (error) cancel(); }); }
+    catch { cancel(); }
+  };
+  child.on("message", receive);
+  child.once("error", cancel);
+  child.once("exit", cancel);
+  child.once("close", cancel);
+  child.once("disconnect", cancel);
+  try {
+    const ready = await waitServerReady(child, { managed: true, port, signal: startup.signal, timeoutMs });
+    return ready && accepted && !startup.signal.aborted;
+  } finally {
+    child.off("message", receive);
+    child.off("exit", cancel);
+    child.off("close", cancel);
+    child.off("disconnect", cancel);
+    if (child.connected) child.disconnect();
+    child.unref();
+  }
+}
+
 module.exports = {
-  resolveServerRuntime, resolveServerInterpreter, probeBuiltinBunSqlite, checkListenAddress, waitServerReady,
+  resolveServerRuntime, resolveServerInterpreter, probeBuiltinBunSqlite, checkListenAddress, waitServerReady, waitForLauncher,
 };

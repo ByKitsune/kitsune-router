@@ -75,6 +75,7 @@ describe("token endpoint document integrity", () => {
     ["an invalid declared length", { headers: { "content-length": "12.5" } }],
     ["an identity length mismatch", { headers: { "content-length": "1", "content-encoding": "identity" } }],
     ["an HTML envelope", { headers: { "content-type": "text/html" } }],
+    ["a challenge marked as a successful JSON grant", { headers: { "cf-mitigated": "challenge" } }],
   ])("rejects %s before credentials reach persistence", async (label, options) => {
     send.mockResolvedValueOnce(Response.json(grant, options));
     expect(await refreshProviderCredentials("codex", { refreshToken: `bad-envelope-${label.replaceAll(" ", "-")}` })).toBeNull();
@@ -176,6 +177,7 @@ describe("trusted grant failure evidence", () => {
       Response.json({ error: "invalid_grant", error_code: "server_error" }, { status: 400 }),
       Response.json(held, { status: 503 }),
       Response.json(policy("TOS_VIOLATION", "unrelated.invalid"), { status: 403 }),
+      Response.json(policy("TOS_VIOLATION"), { status: 403, headers: { "cf-mitigated": "challenge" } }),
       unmarked,
     ];
     for (const [index, response] of cases.entries()) {
@@ -305,7 +307,7 @@ describe("bounded grant ownership", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("aborts an abandoned success body without waiting for stream cleanup or caching a denial", async () => {
+  it("aborts an abandoned success body without waiting for cleanup or replaying a potentially consumed proof", async () => {
     const caller = new AbortController();
     const started = Promise.withResolvers();
     const stopped = Promise.withResolvers();
@@ -319,7 +321,8 @@ describe("bounded grant ownership", () => {
     caller.abort(reason);
     expect(await result).toBe(reason);
     expect(await stopped.promise).toBe(reason);
-    expect((await refreshCodexToken("abandoned-body")).refreshToken).toBe(grant.refresh_token);
+    await expect(refreshCodexToken("abandoned-body")).rejects.toMatchObject({ code: "UPSTREAM_DELIVERY_UNCONFIRMED" });
+    expect((await refreshCodexToken("replacement-after-abort")).refreshToken).toBe(grant.refresh_token);
     expect(send).toHaveBeenCalledTimes(2);
   });
 

@@ -10,6 +10,7 @@ export const CLAUDE_FEATURE_BETAS = Object.freeze({
   toolSearch: "tool-search-tool-2025-10-19",
   advancedTools: "advanced-tool-use-2025-11-20",
   contextManagement: "context-management-2025-06-27",
+  safeguards: "dangerous-tool-use-2026-09-03",
   structuredOutputs: "structured-outputs-2025-12-15",
   effort: "effort-2025-11-24",
   fastMode: "fast-mode-2026-02-01",

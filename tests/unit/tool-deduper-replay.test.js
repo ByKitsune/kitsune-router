@@ -43,6 +43,51 @@ function freeze(value) {
 
 beforeEach(() => { wire.requests.length = 0; });
 
+describe("malformed Chat input is rejected before provider dispatch", () => {
+  const call = { id: "a", type: "function", function: { name: "read", arguments: "{}" } };
+  const assistant = { role: "assistant", content: null, tool_calls: [call] };
+  it.each([
+    [[null], "messages.0"],
+    [[{ role: "user", content: [null] }], "messages.0.content.0"],
+    [[{ role: "assistant", tool_calls: [null] }], "messages.0.tool_calls.0"],
+    [[{ role: "assistant", tool_calls: [7] }], "messages.0.tool_calls.0"],
+    [[{ role: "assistant", tool_calls: { ...call } }], "messages.0.tool_calls"],
+    [[{ role: "assistant", tool_calls: [{ id: "!", function: { name: 123 } }] }], "messages.0.tool_calls.0.function.name"],
+    [[assistant, { role: "tool", tool_call_id: "a", content: "not yet", status: "in_progress" }], "messages.1.status"],
+    [[assistant, { role: "tool", content: "not for this call", name: "write" }], "messages.1.tool_call_id"],
+  ])("returns a request-scoped 400 for %#", async (messages, param) => {
+    const body = freeze({ model: "fixture", stream: false, messages,
+      tools: [{ type: "function", function: { name: "private_tool_".repeat(8), parameters: { type: "object" } } }] });
+    const outcome = await handleChatCore({
+      body, sourceFormatOverride: FORMATS.OPENAI,
+      modelInfo: { provider: "openai-compatible-fixture", model: body.model },
+      credentials: { apiKey: "synthetic", providerSpecificData: { baseUrl: "https://vendor.example/v1" } },
+      log: { debug() {}, info() {}, warn() {}, error() {} },
+    });
+    expect(outcome.status).toBe(400);
+    expect(outcome.diagnostics).toMatchObject({ code: "unsupported_parameter", param });
+    expect(await outcome.response.text()).not.toContain("private_tool_");
+    expect(wire.requests).toEqual([]);
+  });
+});
+
+it.each(["minimax", "minimax-cn"])("defaults only missing/falsy Messages tool types on the %s wire", async provider => {
+  const model = "MiniMax-M3";
+  const declarations = [tool("regular"), { ...tool("nullable"), type: null }, { ...tool("empty"), type: "" }];
+  const body = freeze({ model, stream: false, max_tokens: 512, tools: declarations, messages: [{ role: "user", content: "Inspect" }] });
+  const outcome = await handleChatCore({
+    body, sourceFormatOverride: FORMATS.CLAUDE, modelInfo: { provider, model },
+    credentials: { apiKey: "synthetic-tool-fixture" }, log: { debug() {}, info() {}, warn() {}, error() {} },
+  });
+  expect(outcome.success, outcome.error).toBe(true);
+  await outcome.response.text();
+  expect(wire.requests).toHaveLength(1);
+  expect(wire.requests[0].tools.map(t => [t.name, t.type])).toEqual([
+    ["regular", "custom"], ["nullable", "custom"], ["empty", "custom"],
+  ]);
+  expect(declarations.map(t => t.type)).toEqual([undefined, null, ""]);
+});
+
 describe("MCP-equivalent dedup preserves replay and explicit selection", () => {
   it.each([
     ["no MCP trigger", [tool("lookup"), tool("WebSearch")]],

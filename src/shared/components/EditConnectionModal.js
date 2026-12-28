@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useRef } from "react";
 import { isConnectionPaused, supportsQuotaCaps, validQuotaCaps } from "@/shared/utils/quotaCaps.js";
+import { getConnectionHoldStatus } from "@/shared/utils/connectionStatus.js";
 import PropTypes from "prop-types";
 import Modal from "@/shared/components/Modal";
 import Input from "@/shared/components/Input";
@@ -45,6 +46,8 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
   const [validationState, setValidationState] = useState(null);
   const validationRequest = useRef(null);
   const testRequest = useRef(null);
+  const modelRequest = useRef(null);
+  const [modelCheck, setModelCheck] = useState(null);
   const [saving, setSaving] = useState(false);
   const [saveFailed, setSaveFailed] = useState(false);
 
@@ -58,9 +61,11 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
           priority: connection.priority || 1,
           session: connection.quotaCaps?.session ?? "",
           weekly: connection.quotaCaps?.weekly ?? "",
+          requireExtraUsageOff: connection.quotaCaps?.requireExtraUsageOff === true,
           pause: isConnectionPaused(connection) ? localMinute(new Date(connection.pausedUntil)) : "",
           pauseEdited: false,
           apiKey: "",
+          chatModelId: "",
         });
         setSaveFailed(false);
       }
@@ -86,6 +91,7 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
         if (!cancelled) setRegion(savedRegion);
       }
       if (!cancelled) setTestResult(null);
+      if (!cancelled) setModelCheck(null);
       if (!cancelled) setValidationState(null);
     })();
     return () => { cancelled = true; };
@@ -126,7 +132,20 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
   // endpoint. Save those edits before testing the stored connection again.
   const hasCredentialEdits = Boolean(formData.apiKey
     || (connectionBaseUrl && baseUrl.trim() !== (connection?.providerSpecificData?.baseUrl || "").trim())
+    || (isAzure && Object.keys(azureData).some(key => azureData[key] !== (connection.providerSpecificData?.[key] || (key === "apiVersion" ? "2024-10-01-preview" : ""))))
+    || (isCloudflareAi && cloudflareData.accountId !== (connection.providerSpecificData?.accountId || ""))
     || (providerRegions && region !== savedRegion));
+  const modelId = formData.chatModelId?.trim() || "";
+  const modelKey = JSON.stringify([isOpen, connection?.id, connection?.provider, connection?.updatedAt, hasCredentialEdits, modelId]);
+  const currentModelCheck = modelCheck?.key === modelKey && !modelCheck.signal.aborted ? modelCheck : null;
+  const modelPending = currentModelCheck?.pending;
+  const entry = AI_PROVIDERS[connection?.provider];
+  const supportsChat = isCompatible || (entry && !entry.noAuth && (entry.serviceKinds || ["llm"]).includes("llm"));
+
+  useEffect(() => () => {
+    modelRequest.current?.controller.abort();
+    modelRequest.current = null;
+  }, [modelKey]);
 
   useEffect(() => () => {
     // Fetch implementations may still resolve after abort. The signal and
@@ -138,6 +157,7 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
   const handleClose = () => {
     validationRequest.current?.abort();
     testRequest.current?.abort();
+    modelRequest.current?.controller.abort();
     onClose();
   };
 
@@ -206,12 +226,49 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
   for (const window of ["session", "weekly"]) {
     if (formData[window] != null && formData[window] !== "") caps[window] = Number(formData[window]);
   }
+  const showUsageCredits = isOAuth && connection?.provider === "claude";
+  if (showUsageCredits && formData.requireExtraUsageOff) caps.requireExtraUsageOff = true;
   const quotaCaps = Object.keys(caps).length ? caps : null;
-  const invalidCaps = showCaps && !validQuotaCaps(quotaCaps);
+  const invalidCaps = showCaps && !validQuotaCaps(quotaCaps, connection?.provider);
   const invalidPause = formData.pauseEdited && formData.pausedUntil === undefined;
+  const modelBlocked = !connection?.id || connection.isActive === false || getConnectionHoldStatus(connection)
+    || isConnectionPaused(connection) || hasCredentialEdits || formData.pauseEdited
+    || (showCaps && (connection.quotaCaps != null || quotaCaps != null));
+
+  const handleModelTest = async () => {
+    if (!supportsChat || !modelId || modelBlocked || modelRequest.current?.pending || saving || validating || testing) return;
+    const controller = new AbortController();
+    modelRequest.current = { controller, pending: true };
+    setModelCheck({ key: modelKey, signal: controller.signal, pending: true });
+    let result = { variant: "warning", label: "Unable to verify" };
+    try {
+      const response = await fetch(`/api/providers/${encodeURIComponent(connection.id)}/test-models`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ modelId }), signal: controller.signal,
+      });
+      const data = await response.json();
+      const row = Array.isArray(data?.results) && data.results.length === 1 ? data.results[0] : null;
+      if (response.ok && data?.connectionId === connection.id && data.provider === connection.provider
+        && row?.modelId === modelId && row.kind === "llm") {
+        if (row.skipped) result = { variant: "warning", label: "Model not tested" };
+        else if (row.ok === true && row.status === 200 && !row.inconclusive && !row.note && !row.error) {
+          result = { variant: "success", label: "Chat output received" };
+        } else if (row.note) result = { variant: "warning", label: "No chat output" };
+        else if (row.ok === false && !row.inconclusive) result = { variant: "error", label: "Model test failed" };
+      } else if ([400, 404, 409].includes(response.status)) {
+        result = { variant: "warning", label: "Choose an enabled chat model on this connection." };
+      }
+    } catch {
+      // A network failure cannot prove the model failed or justify a retry.
+    } finally {
+      if (modelRequest.current?.controller === controller && !controller.signal.aborted) {
+        modelRequest.current.pending = false;
+        setModelCheck({ key: modelKey, signal: controller.signal, ...result });
+      }
+    }
+  };
 
   const handleSubmit = async () => {
-    if (!connection || saving || validating || invalidCaps || invalidPause) return;
+    if (!connection || saving || validating || modelPending || invalidCaps || invalidPause) return;
     setSaveFailed(false);
     setSaving(true);
     try {
@@ -223,7 +280,7 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
         updates.pausedUntil = formData.pausedUntil;
         updates.expectedPausedUntil = connection.pausedUntil ?? null;
       }
-      if (showCaps && ["session", "weekly"].some(window => quotaCaps?.[window] !== connection.quotaCaps?.[window])) {
+      if (showCaps && ["session", "weekly", "requireExtraUsageOff"].some(window => quotaCaps?.[window] !== connection.quotaCaps?.[window])) {
         updates.quotaCaps = quotaCaps;
       }
       if (isAzure || isCloudflareAi || providerRegions || connectionBaseUrl) {
@@ -299,6 +356,17 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
                 onChange={e => setFormData({ ...formData, weekly: e.target.value })} />
             </div>
             <p className="text-xs text-text-muted">Leave blank for no limit. Routing skips this account if either limit is reached or usage cannot be verified.</p>
+            {showUsageCredits && (
+              <div className="space-y-1 border-t border-border pt-2">
+                <label className="flex items-center gap-2 text-sm font-medium">
+                  <input type="checkbox" checked={!!formData.requireExtraUsageOff} disabled={saving}
+                    aria-describedby="claude-usage-credits-help"
+                    onChange={e => setFormData({ ...formData, requireExtraUsageOff: e.target.checked })} />
+                  Require Claude usage credits to be off
+                </label>
+                <p id="claude-usage-credits-help" className="text-xs text-text-muted">Skip this account unless Claude reports that extra usage is disabled. Change billing in Claude, not here.</p>
+              </div>
+            )}
             {invalidCaps && <p role="alert" className="text-xs text-red-500">Enter a percentage above 0 and up to 100.</p>}
           </fieldset>
         )}
@@ -390,9 +458,9 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
           />
         )}
 
-        {!isCompatible && !isAzure && !isCloudflareAi && (
+        {!isAzure && !isCloudflareAi && (
           <div className="flex flex-wrap items-center gap-3">
-            <Button onClick={handleTest} variant="secondary" disabled={testing || saving || validating || hasCredentialEdits}>
+            <Button onClick={handleTest} variant="secondary" disabled={testing || saving || validating || modelPending || hasCredentialEdits}>
               {testing ? "Testing..." : "Test Connection"}
             </Button>
             {currentTestResult && (
@@ -403,8 +471,25 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
           </div>
         )}
 
+        {supportsChat && (
+          <div className="flex flex-col gap-2 border-t border-border pt-4">
+            <Input label="Chat Model ID (optional)" value={formData.chatModelId || ""} autoComplete="off"
+              disabled={saving || modelPending} placeholder="vendor/model"
+              onChange={e => { setFormData({ ...formData, chatModelId: e.target.value }); setModelCheck(null); }}
+              hint="Use the listed model ID without the router prefix. This sends a chat request on the saved connection and may incur charges." />
+            <div className="flex flex-wrap items-center gap-3">
+              <Button onClick={handleModelTest} variant="secondary"
+                disabled={!modelId || Boolean(modelBlocked) || testing || modelPending || saving || validating}>
+                {modelPending ? "Testing..." : "Test Model"}
+              </Button>
+              {modelBlocked ? <span className="text-xs text-text-muted">Requires an enabled, unpaused connection without quota caps or unsaved credential changes.</span>
+                : currentModelCheck?.label && <Badge variant={currentModelCheck.variant}><span role="status">{currentModelCheck.label}</span></Badge>}
+            </div>
+          </div>
+        )}
+
         <div className="flex gap-2">
-          <Button onClick={handleSubmit} fullWidth disabled={saving || validating || invalidCaps || invalidPause}>{saving ? "Saving..." : "Save"}</Button>
+          <Button onClick={handleSubmit} fullWidth disabled={saving || validating || modelPending || invalidCaps || invalidPause}>{saving ? "Saving..." : "Save"}</Button>
           <Button onClick={handleClose} variant="ghost" fullWidth>Cancel</Button>
         </div>
         {saveFailed && <p role="alert" className="text-sm text-red-500">Connection not saved. Reload and check for other changes.</p>}
@@ -420,8 +505,10 @@ EditConnectionModal.propTypes = {
     name: PropTypes.string,
     email: PropTypes.string,
     priority: PropTypes.number,
-    quotaCaps: PropTypes.shape({ session: PropTypes.number, weekly: PropTypes.number }),
+    quotaCaps: PropTypes.shape({ session: PropTypes.number, weekly: PropTypes.number, requireExtraUsageOff: PropTypes.bool }),
     pausedUntil: PropTypes.string,
+    isActive: PropTypes.bool,
+    updatedAt: PropTypes.string,
     authType: PropTypes.string,
     provider: PropTypes.string,
     proxyPoolId: PropTypes.string,

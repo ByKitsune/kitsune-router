@@ -159,7 +159,13 @@ function fixture({ provider = "openai", googleEnabled = false, settings = {}, cu
         // Render the actual shared provider composition; styles have no behavior
         // in this deterministic hook/network fixture.
         if (id === "../components/ProviderWorkspace") return load("../components/ProviderWorkspace");
+        if (id === "../components/DeleteProviderNode") return load("../components/DeleteProviderNode");
         if (id === "../useConnectionMove") return load("../useConnectionMove");
+        if (id === "../components/ConnectionView") return load("../components/ConnectionView");
+        if (id === "../connectionView.js") return load("../connectionView");
+        if (id === "./[id]/CooldownTimer.js") return load("CooldownTimer");
+        if (id === "../[id]/ConnectionRow") return { __esModule: true, default: "ConnectionRow" };
+        if (id === "@/shared/hooks/useVisibleSelection.js") return load("../../../../../shared/hooks/useVisibleSelection");
         if (id === "@/shared/components/ModelLifecycleBadge") return load("../../../../../shared/components/ModelLifecycleBadge");
         if (id.endsWith(".css")) return {};
         if (id === "@/shared/components") return ui;
@@ -403,6 +409,53 @@ describe("Provider processing speed UI", () => {
     expect(page.requests.filter((request) => request.url.endsWith("/models")).map((request) => request.url)).toEqual(["/api/providers/fixture-account/models"]);
     await testModel(tree, codexRoute);
     expect(tests(page).at(-1).body).toEqual({ model: codexRoute, kind: "llm", service_tier: "ultrafast" });
+  });
+
+  it("does not move a filtered neighbor or reuse a range after the view order changes", async () => {
+    const accounts = ["Ten", "Ace", "Two", "Jack"].map((name, index) => ({
+      id: String(index), name, provider: "openai", isActive: true, priority: index + 1,
+    }));
+    const page = fixture({ accounts });
+    let tree = await page.mount();
+    const control = label => nodes(tree).find(node => node.props["aria-label"] === label);
+    const rows = () => nodes(tree).filter(node => node.type === "ConnectionRow");
+    const boxes = () => nodes(tree).filter(node => node.type === "input" && node.props.type === "checkbox" && node.props["aria-label"]);
+    const first = rows()[0].props;
+    tree = await page.change(control("Sort connections"), "name");
+    expect(rows().map(node => node.props.connection.name)).toEqual(["Ace", "Jack", "Ten", "Two"]);
+    await first.onMoveDown(first.index);
+    boxes()[0].props.onChange({ target: { checked: true }, nativeEvent: {} });
+    tree = await page.flush();
+    boxes()[2].props.onChange({ target: { checked: true }, nativeEvent: { shiftKey: true } });
+    tree = await page.flush();
+    expect(boxes().map(node => node.props.checked)).toEqual([true, true, true, false]);
+    tree = await page.change(control("Search connections"), "Ten");
+    expect(boxes().map(node => node.props.checked)).toEqual([false]);
+    expect(rows()[0].props.isLast).toBe(true);
+    expect(page.requests.filter(request => request.method !== "GET")).toEqual([]);
+  });
+
+  it("changes only the selected auto-ping opt-in and keeps the previous switch after a rejected save", async () => {
+    const page = fixture({ provider: "codex", accounts: [
+      { id: "managed", provider: "codex", authType: "oauth", name: "Managed", isActive: true },
+    ] });
+    let tree = await page.mount();
+    const row = () => nodes(tree).find(node => node.type === "ConnectionRow").props;
+    page.replaceSettings({ codexAutoPing: { connections: { sibling: true } } });
+    page.failWrite();
+    await row().onAutoPingToggle("managed", true);
+    tree = await page.flush();
+    expect(patches(page).at(-1).body).toEqual({ codexAutoPing: { connections: { sibling: true, managed: true } } });
+    expect(row().autoPingOn).toBe(false);
+    expect(row().onAutoPingToggle).toBeNull();
+    expect(nodes(tree).some(node => node.props.role === "alert" && /Could not confirm/.test(text(node)))).toBe(true);
+    page.failWrite(false);
+    page.refresh();
+    tree = await page.flush();
+    await row().onAutoPingToggle("managed", true);
+    tree = await page.flush();
+    expect(row().autoPingOn).toBe(true);
+    expect(page.settings().codexAutoPing.connections).toEqual({ sibling: true, managed: true });
   });
 
   it("bounds large connection lists and keeps the original priority indexes (#6100)", async () => {

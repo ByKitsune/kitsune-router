@@ -1,17 +1,17 @@
 import { googleRpcError } from "../services/googleEligibility.js";
 import {
-  CLAUDE_EXTRA_USAGE_DENIAL, ERROR_TYPES, DEFAULT_ERROR_MESSAGES, GOOGLE_QUOTA_RESET_HINTS,
+  CLAUDE_EXTRA_USAGE_DENIAL, ERROR_TYPES, DEFAULT_ERROR_MESSAGES, EXHAUSTED_QUOTA, GOOGLE_QUOTA_RESET_HINTS,
   GOOGLE_RPC_HTTP, GOOGLE_RPC_STATUSES, GROQ_REQUEST_TOKEN_BUDGET_CODE, MAX_RATE_LIMIT_COOLDOWN_MS,
   NON_RETRYABLE_ROUTER_CODES, OPENCODE_LIMIT_CODES, OPENCODE_OVERLOAD_CODE, OPENCODE_QUOTA_PROVIDERS, REQUEST_REFUSAL_PATTERN,
   UPSTREAM_ACCOUNT_POLICY_DENIED, UPSTREAM_REQUEST_BLOCKED, UPSTREAM_ERROR_BODY_TIMEOUT_MS, UPSTREAM_ERROR_DETAIL_LIMITS,
 } from "../config/errorConfig.js";
 import { HTTP_STATUS } from "../config/runtimeConfig.js";
-import { classifyAvailabilityError, extractResetsAtMs, isRequestRefusal, isRequestValidationError, retryAfterDateMs } from "../services/accountFallback.js";
+import { classifyAvailabilityError, classifySpecificBadRequest, extractResetsAtMs, isRequestRefusal, isRequestValidationError, retryAfterDateMs } from "../services/accountFallback.js";
 import { classifyClaudeRequestDenial, claudeAccessDetails } from "../services/claudeAccountPolicy.js";
 import { hasInvalidUsageCounters, reportedUsageCost, toOpenAIUsage } from "../translator/concerns/usage.js";
 import { ollamaUsage } from "../translator/concerns/ollamaUsage.js";
 import { hasIncurredUsage, hasResponseWork } from "./incurredUsage.js";
-import { hasExplicitVeto, retryVetoResponses } from "../config/accountTransport.js";
+import { RETRY_INSPECTION, hasExplicitVeto, retryVetoed, retryVetoResponses } from "../config/accountTransport.js";
 import { unmarkedManagedRelayDenials } from "../config/managedRelay.js";
 import { ACCESS_DECISION, classifyProviderAccess } from "../services/providerAccess.js";
 import { mergeUsageSnapshot } from "./usageTracking.js";
@@ -19,6 +19,8 @@ import { redactClientDiagnostic, safeClientMessage, sanitizeClientError } from "
 import { readAntigravityPolicyDenial } from "./antigravityPolicy.js";
 import { classifyOpenCodeQuota, isOpenCodeOverload, openCodeDeadline, openCodeRetryAt } from "./opencodeQuota.js";
 import { parseQuotaTimestamp } from "./quotaTimestamp.js";
+import { createUtf8Text } from "./utf8Text.js";
+import { createSSEParser, parseSSEEvent } from "./sse.js";
 
 export { extractResetsAtMs } from "../services/accountFallback.js";
 export { openCodeRetryAt, parseQuotaTimestamp };
@@ -37,16 +39,16 @@ export function completeErrorFraming(response, bytes) {
   return !!(encoding && encoding.toLowerCase() !== "identity") || Number(declared) === bytes;
 }
 
-async function readBoundedErrorBody(response, maxBytes = MAX_UPSTREAM_ERROR_BYTES, signal) {
+// Both the retry clone and final parser must count empty reads. Otherwise
+// a synchronously producing stream can starve the deadline indefinitely.
+export async function readBoundedErrorBody(response, maxBytes, signal, inspectionTimeout) {
   const reader = response.body?.getReader?.();
-  if (!reader) return { body: "", diagnostic: "", complete: completeErrorFraming(response, 0), bytes: 0 };
-  const decoder = new TextDecoder("utf-8", { fatal: true });
-  const diagnosticDecoder = new TextDecoder();
-  const chunks = [];
-  const diagnosticChunks = [];
-  let bytesRead = 0;
+  if (!reader) return { body: "", complete: completeErrorFraming(response, 0), bytes: 0 };
+  const text = createUtf8Text(MAX_UPSTREAM_ERROR_BYTES, Number(response.headers?.get?.("content-length")));
+  let body = "";
   let complete = false;
   let cancelled = false;
+  let timedOut = false;
   const cancel = reason => {
     if (cancelled) return;
     cancelled = true;
@@ -54,35 +56,35 @@ async function readBoundedErrorBody(response, maxBytes = MAX_UPSTREAM_ERROR_BYTE
     void reader.cancel(reason).catch(() => {});
   };
   const onAbort = () => cancel(signal.reason);
-  const timer = setTimeout(cancel, UPSTREAM_ERROR_BODY_TIMEOUT_MS);
+  const timer = setTimeout(() => { timedOut = true; cancel(); }, inspectionTimeout ?? UPSTREAM_ERROR_BODY_TIMEOUT_MS);
   timer.unref?.();
   signal?.addEventListener("abort", onAbort, { once: true });
   try {
     if (signal?.aborted) onAbort();
-    for (;;) {
+    for (let reads = 0, empty = 0; !cancelled; reads++) {
       const { done, value } = await reader.read();
-      if (done) { complete = !cancelled && completeErrorFraming(response, bytesRead); break; }
-      if (!value.byteLength) continue;
-      // At the inclusive limit, require actual EOF under the same deadline.
-      // Do not decode or retain a byte from a trailing chunk.
-      if (bytesRead === maxBytes) break;
-      const remaining = maxBytes - bytesRead;
-      const chunk = value.byteLength > remaining ? value.subarray(0, remaining) : value;
-      chunks.push(decoder.decode(chunk, { stream: true }));
-      if (bytesRead < MAX_UPSTREAM_ERROR_BYTES) {
-        diagnosticChunks.push(diagnosticDecoder.decode(chunk.subarray(0, MAX_UPSTREAM_ERROR_BYTES - bytesRead), { stream: true }));
+      if (done) { complete = !cancelled && completeErrorFraming(response, text.bytes); break; }
+      if (inspectionTimeout && reads >= RETRY_INSPECTION.maxChunks) break;
+      if (reads && reads % RETRY_INSPECTION.maxChunks === 0) {
+        await new Promise(resolve => setImmediate(resolve));
+        if (cancelled) break;
       }
-      bytesRead += chunk.byteLength;
+      if (!value.byteLength) {
+        if (++empty >= RETRY_INSPECTION.maxChunks) break;
+        continue;
+      }
+      empty = 0;
+      // At the inclusive limit, require actual EOF under the same deadline.
+      if (text.bytes === maxBytes) break;
+      const remaining = maxBytes - text.bytes;
+      text.append(value.byteLength > remaining ? value.subarray(0, remaining) : value);
       if (value.byteLength > remaining) break;
     }
-    chunks.push(decoder.decode());
-    diagnosticChunks.push(diagnosticDecoder.decode());
+    body = text.finish();
   } catch {
     // A corrupt encoding or failed read must not promote the last decodable
     // prefix to trusted access or billing evidence.
     complete = false;
-    chunks.length = 0;
-    diagnosticChunks.length = 0;
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", onAbort);
@@ -91,9 +93,9 @@ async function readBoundedErrorBody(response, maxBytes = MAX_UPSTREAM_ERROR_BYTE
   }
   // An aborted read is a deliberate stop, not truncated input: the caller left,
   // so the body is treated as complete-but-uncertain rather than as a stall.
-  const truncated = !complete && bytesRead === maxBytes;
+  const truncated = !complete && text.bytes === maxBytes;
   if (signal?.aborted) complete = true;
-  return { body: chunks.join(""), diagnostic: diagnosticChunks.join(""), complete, truncated, bytes: bytesRead };
+  return { body, complete, truncated, bytes: text.bytes, timedOut };
 }
 
 const usageFields = new Set([
@@ -141,7 +143,7 @@ function accountingEvidence(value, provider) {
   const project = source => {
     if (!source || typeof source !== "object" || Array.isArray(source)) return undefined;
     const result = {};
-    for (const key of ["usage", "usageMetadata", "usage_metadata"]) {
+    for (const key of ["usage", "usageMetadata", "usage_metadata", "cpaUsageMetadata", "cpa_usage_metadata"]) {
       const usage = boundedUsageFields(source[key]);
       if (usage) result[key] = usage;
     }
@@ -152,6 +154,10 @@ function accountingEvidence(value, provider) {
   };
   const result = project(value);
   if (!result) return null;
+  if (value.type === "message_start" && value.message?.usage) {
+    const usage = boundedUsageFields(value.message.usage);
+    if (usage) { result.type = value.type; result.message = { usage }; }
+  } else if (value.type === "message_delta" && result.usage) result.type = value.type;
   // Native response and envelope receipts outrank either error-local
   // fallback. Never search rejected input, tool examples or diagnostics.
   if (value.usage == null) {
@@ -217,17 +223,27 @@ export function googleErrorAccounting(body) {
   let errors = 0;
   let uncertain = false;
   let generated = false;
+  let responseId;
   for (const frame of frames) {
     if (!frame || typeof frame !== "object" || Array.isArray(frame)) { uncertain = true; continue; }
     const source = frame.data && typeof frame.data === "object" ? frame.data : frame;
+    const id = source.response?.responseId ?? source.response?.response_id ?? source.responseId ?? source.response_id;
+    if (id != null) {
+      if (typeof id !== "string" || !id.trim() || (responseId && id !== responseId)) {
+        uncertain = true;
+        break;
+      }
+      responseId = id;
+    }
     const candidates = source.response?.candidates ?? source.candidates;
     const error = googleRpcError(frame);
     if (error) errors++;
     if (hasResponseWork(source)) generated = true;
     const tier = source.response?.service_tier ?? source.service_tier;
     if (typeof tier === "string" && tier.length <= 128) serviceTier = tier;
-    if (source.usage || source.usageMetadata || source.usage_metadata || source.error?.usage ||
-        source.response?.usage || source.response?.usageMetadata || source.response?.usage_metadata || source.response?.error?.usage) {
+    if (source.usage || source.usageMetadata || source.usage_metadata || source.cpaUsageMetadata || source.cpa_usage_metadata || source.error?.usage ||
+        source.response?.usage || source.response?.usageMetadata || source.response?.usage_metadata || source.response?.error?.usage ||
+        source.response?.cpaUsageMetadata || source.response?.cpa_usage_metadata) {
       const next = mergeUsageSnapshot(usage, accountingEvidence(source));
       if (next === null) uncertain = true;
       usage = next;
@@ -376,7 +392,13 @@ export function requestRefusalDetails(error, provider) {
   };
 }
 
-function requestRejection(status, body, text) {
+function challengeFailure(response) {
+  return { statusCode: response.status, type: ERROR_TYPES[response.status].type, code: UPSTREAM_REQUEST_BLOCKED,
+    requestScoped: true, noReplay: true, request_id: safeRequestId(response),
+    message: "Request blocked: the upstream service did not accept this client." };
+}
+
+function requestRejection(status, body) {
   const error = body?.error;
   const message = typeof error?.message === "string" ? error.message.trim() : "";
   // Kimi's Messages surface reports this specific route miss as an auth
@@ -389,12 +411,101 @@ function requestRejection(status, body, text) {
       && /^unknown provider for model [\w./:-]{1,256}$/i.test(message)) {
     return { ...ERROR_TYPES[404], message: "The requested model is not available on this route.", requestScoped: true };
   }
-  // Cloudflare's browser-signature refusal is not rejected credentials.
-  if (status === 403 && /^error code:\s*1010$/i.test(message || text.trim())) {
-    return { type: ERROR_TYPES[403].type, code: UPSTREAM_REQUEST_BLOCKED, requestScoped: true,
-      message: "Request blocked: the upstream service did not accept this client." };
-  }
   return null;
+}
+
+// Inspect only the actual response or exact scalar diagnostic. An ordinary
+// origin error page with a CDN footer is not a browser challenge.
+const HTML_DOCUMENT = /^\s*(?:(?:upstream error|\[\d{3}\]):\s*)?(?:<!doctype\s+html\b|<(?:html|head|title|body|script|h1)\b|<!--)/i;
+const EDGE_CODE = /^(?:(?:upstream error|\[\d{3}\]):\s*)?(?:browser_signature_banned|error\s+(?:code\s*:\s*)?1010)$/i;
+const CHALLENGE_PAGE = /\/cdn-cgi\/challenge-platform\/|\b_cf_chl_opt\b|(?:^|>)\s*(?:just a moment(?:\.{3}|…)?|error\s+(?:code\s*:\s*)?1010|browser_signature_banned)\s*(?:<|$)/i;
+
+export function hasChallengeHeader(response) {
+  return /(?:^|,)\s*challenge\s*(?:,|$)/i.test(response.headers?.get?.("cf-mitigated") || "");
+}
+
+export function isHtmlResponse(response, text = "") {
+  return /^(?:text\/html|application\/xhtml\+xml)\s*(?:;|$)/i.test(response.headers?.get?.("content-type") || "") ||
+    HTML_DOCUMENT.test(text);
+}
+
+export function isEdgeChallenge(response, parsed, text) {
+  if (response.status !== HTTP_STATUS.FORBIDDEN && response.status !== HTTP_STATUS.SERVICE_UNAVAILABLE) return false;
+  if (hasChallengeHeader(response)) return true;
+  if (parsed === undefined && isHtmlResponse(response, text) && CHALLENGE_PAGE.test(text)) return true;
+  const error = parsed?.error ?? parsed;
+  if (error?.param != null || parsed?.param != null) return false;
+  const message = typeof error === "string" ? error : error?.message ?? parsed?.message ?? (parsed === undefined ? text : null);
+  return (typeof message === "string" && (EDGE_CODE.test(message.trim()) || (HTML_DOCUMENT.test(message) && CHALLENGE_PAGE.test(message)))) ||
+    error?.code === "browser_signature_banned" || error?.type === "browser_signature_banned";
+}
+
+// A complete 429 may carry a reset in the error envelope rather than a
+// header. Do not mine request fields, arbitrary metadata or quoted text.
+// A body-provided millisecond interval is not an absolute epoch.
+export function errorRetryAt(body, now = Date.now()) {
+  if (!body || typeof body !== "object" || Array.isArray(body) || body.param != null) return null;
+  let deadline = null;
+  for (const source of [body, body.error]) {
+    if (!source || typeof source !== "object" || Array.isArray(source)) continue;
+    if (source.param != null || source.type === "invalid_request_error" || source.type === "invalid_argument") return null;
+    const timestamp = parseQuotaTimestamp(source.retryAfter);
+    if (timestamp > now) deadline = Math.max(deadline || 0, timestamp);
+    for (const value of [source.retryAfterMs, source.retry_after_ms]) {
+      if (Number.isSafeInteger(value) && value > 0 && value <= MAX_RATE_LIMIT_COOLDOWN_MS) {
+        deadline = Math.max(deadline || 0, now + value);
+      }
+    }
+  }
+  return deadline;
+}
+
+export function isBinaryError(response, text) {
+  return text.includes("\0") || /^(?:(?:audio|image|video)\/|application\/(?:octet-stream|pdf|zip)\b)/i.test(response.headers?.get?.("content-type") || "");
+}
+
+// A chained router can preserve an explicit terminal result in JSON even
+// when its intermediary stripped x-should-retry. This can only stop replay;
+// it never certifies a provider-specific account verdict.
+export function hasErrorVeto(body) {
+  if (hasExplicitVeto(body)) return true;
+  const code = body?.error?.code ?? body?.response?.error?.code ?? body?.code;
+  return typeof code === "string" && (NON_RETRYABLE_ROUTER_CODES.has(code) ||
+    code === "upstream_delivery_unconfirmed" || code === "upstream_outcome_unknown");
+}
+
+export function errorStreamMode(response, text) {
+  const type = response.headers?.get?.("content-type") || "";
+  if (/^\s*(?:data:|event:|id:|retry:|:)/i.test(text) || /^text\/event-stream\b/i.test(type)) return "sse";
+  if (/^application\/(?:x-)?ndjson\b/i.test(type) || /^\s*\{[^\r\n]*\}\s*[\r\n]\s*\{/.test(text)) return "ndjson";
+  return null;
+}
+
+// An HTTP error may contain actual SSE or NDJSON events. They never grant
+// permission to repeat the POST, refresh a grant or persist an account hold.
+// Recover only native, same-generation accounting, not assistant/error text.
+function errorStreamReceipt(text, mode, provider) {
+  const parser = createSSEParser({ mode, allowIndentedData: true, responses: true });
+  let usage = null, generation, tier;
+  frames: for (const events of [parser.feed(text), parser.end()]) {
+    for (const event of events) {
+      const data = event.data.trim();
+      if (!data) continue;
+      if (data === "[DONE]") break frames;
+      let frame;
+      try { frame = parseSSEEvent(event); } catch { break frames; }
+      const id = frame.response?.id ?? frame.response_id ?? frame.message?.id ?? frame.response?.responseId ??
+        frame.response?.response_id ?? frame.responseId ?? frame.id;
+      if (id != null) {
+        if (typeof id !== "string" || !id.trim() || (generation && id !== generation)) break frames;
+        generation = id;
+      }
+      const evidence = accountingEvidence(frame, provider);
+      usage = mergeUsageSnapshot(usage, evidence);
+      tier = evidence.response?.service_tier ?? evidence.service_tier ?? tier;
+    }
+  }
+  return { usage, service_tier: tier };
 }
 
 /**
@@ -403,27 +514,44 @@ function requestRejection(status, body, text) {
  * @param {object} [executor] - Optional executor with parseError() override for provider-specific parsing
  * @returns {Promise<{statusCode: number, message: string, type?: string, param?: string, code?: string|number, request_id?: string, resetsAtMs?: number}>}
  */
-export async function parseUpstreamError(response, executor = null, onResponseBody = null, { signal } = {}) {
+export async function parseUpstreamError(response, executor = null, onResponseBody = null, { signal, hasAdditionalWork } = {}) {
   const capture = await readBoundedErrorBody(response, onResponseBody ? MAX_UPSTREAM_ACCOUNTING_BYTES : MAX_UPSTREAM_ERROR_BYTES, signal);
-  const bodyText = capture.diagnostic;
   const framed = capture.complete && !capture.truncated && !signal?.aborted;
+  // Never give a provider parser a prefix it could mistake for a complete
+  // diagnostic. The larger accounting buffer is not a public-message budget.
+  const bodyText = framed && capture.bytes <= MAX_UPSTREAM_ERROR_BYTES ? capture.body : "";
+  const parsed = parseErrorJson(capture.body);
   const unmarked = unmarkedManagedRelayDenials.has(response);
-  const complete = framed && !unmarked;
-  if (!complete) retryVetoResponses.add(response);
-  const diagnosticComplete = complete && capture.body === bodyText;
+  const challenge = isEdgeChallenge(response, parsed, capture.body);
+  const html = isHtmlResponse(response, capture.body);
+  const intercepted = html || hasChallengeHeader(response) || (parsed === undefined && isBinaryError(response, capture.body));
+  const mode = parsed === undefined && !intercepted && errorStreamMode(response, capture.body);
+  const complete = framed && !unmarked && !intercepted && !mode;
+  const diagnosticComplete = complete && capture.bytes <= MAX_UPSTREAM_ERROR_BYTES;
   const inspectPolicyDenial = ["antigravity", "gemini-cli"].includes(executor?.provider) && response.status === 403 && complete;
   const inspectClaudeDenial = executor?.provider === "claude" && [400, 401, 403].includes(response.status) && complete;
   const inspectExtraUsage = executor?.provider === "claude" && response.status === HTTP_STATUS.BAD_REQUEST && diagnosticComplete;
-  const parsed = parseErrorJson(capture.body);
   const google = GOOGLE_QUOTA_RESET_HINTS.providers.has(executor?.provider);
   const accounting = google && googleErrorAccounting(parsed);
   // The transport may not have needed to evaluate a retry (e.g. 401).
   // Preserve accepted work even when no billable split can be recovered.
-  if (accounting?.generated || hasExplicitVeto(parsed) || hasResponseWork(parsed)) retryVetoResponses.add(response);
+  // Adapters may recognize additional billable work in a complete native
+  // envelope. The predicate can only veto replay, never authorize it.
+  const uncertain = capture.truncated === true || !capture.complete || signal?.aborted === true || (accounting ? accounting.uncertain
+    : Array.isArray(parsed) || (parsed === undefined && !mode && !html && /^\s*(?:upstream error:\s*)?[\[{]/i.test(capture.body)));
+  const explicitVeto = hasErrorVeto(parsed);
+  if (!complete || challenge || uncertain || accounting?.generated || explicitVeto || hasResponseWork(parsed) ||
+      (complete && parsed !== undefined && hasAdditionalWork?.(parsed))) retryVetoResponses.add(response);
   if (onResponseBody) {
-    const uncertain = capture.truncated === true || !capture.complete || (accounting ? accounting.uncertain
-      : Array.isArray(parsed) || (parsed === undefined && /^\s*(?:upstream error:\s*)?[\[{]/i.test(capture.body)));
-    onResponseBody(accounting?.projection ?? accountingEvidence(parsed, complete ? executor?.provider : null), { complete: capture.complete, uncertain });
+    const projection = mode ? errorStreamReceipt(capture.body, mode, executor?.provider)
+      : accounting?.projection ?? accountingEvidence(parsed, complete ? executor?.provider : null);
+    onResponseBody(projection, { complete: capture.complete, uncertain });
+  }
+  if (intercepted || mode) {
+    if (challenge) return challengeFailure(response);
+    unreadErrorBodies.set(response, describeErrorBody(response, capture, undefined));
+    return { statusCode: response.status, message: executor?.parseError ? `HTTP ${response.status}` : DEFAULT_ERROR_MESSAGES[response.status] || `HTTP ${response.status}`,
+      request_id: safeRequestId(response), noReplay: true, requestScoped: true };
   }
   if (unmarked) {
     // An intermediary may be the source of this rejection. Accept an
@@ -437,8 +565,8 @@ export async function parseUpstreamError(response, executor = null, onResponseBo
   }
   // A complete accounting document may exceed the diagnostic limit. Never
   // promote an independently parseable prefix into routing evidence.
-  const generic = readDiagnostics(response, diagnosticComplete ? parsed : undefined, bodyText);
-  if (!complete || accounting?.generated || accounting?.uncertain || hasExplicitVeto(parsed)) generic.noReplay = true;
+  const generic = httpDiagnostics(response, diagnosticComplete ? parsed : undefined, bodyText, executor?.provider);
+  if (!complete || uncertain || accounting?.generated || explicitVeto) generic.noReplay = true;
   if (!generic.message) unreadErrorBodies.set(response, describeErrorBody(response, capture, parsed));
   if (inspectExtraUsage && isClaudeExtraUsageDenial(parsed)) {
     return {
@@ -467,8 +595,18 @@ export async function parseUpstreamError(response, executor = null, onResponseBo
       return { ...failure, type: ERROR_TYPES[failure.status].type, statusCode: failure.status, request_id: generic.request_id };
     }
   }
-  const rejection = diagnosticComplete && requestRejection(response.status, parsed, bodyText);
+  if (challenge) return challengeFailure(response);
+  const rejection = diagnosticComplete && requestRejection(response.status, parsed);
   if (rejection) return { statusCode: response.status, ...rejection, request_id: generic.request_id };
+  if (diagnosticComplete && response.status === 400 && !retryVetoed(response)) {
+    const specific = classifySpecificBadRequest(parsed ?? bodyText);
+    if (specific) {
+      const missingModel = specific.code === ERROR_TYPES[404].code;
+      return { statusCode: 400, ...specific, request_id: generic.request_id,
+        message: missingModel ? "The requested model ID is not available on this route." : "Usage credits too low.",
+        ...(missingModel ? { requestScoped: true } : { resetsAtMs: extractResetsAtMs(response, null) }) };
+    }
+  }
   if (diagnosticComplete && isCopilotContextOverflow(response, executor, parsed)) {
     generic.code = "context_length_exceeded";
   }
@@ -489,7 +627,7 @@ export async function parseUpstreamError(response, executor = null, onResponseBo
   }
   if (OPENCODE_QUOTA_PROVIDERS.has(executor?.provider) && RESET_BEARING_STATUSES.has(response.status)) {
     const now = Date.now();
-    const headerReset = openCodeRetryAt(response, now);
+    const headerReset = openCodeRetryAt(response, now) ?? openCodeDeadline(generic.resetsAtMs, now);
     const openCode = diagnosticComplete && classifyOpenCodeQuota(response.status, parsed ?? bodyText, headerReset, now);
     if (openCode) return { ...diagnostics, ...openCode };
     if (executor.provider === "opencode" && response.status === 429 && diagnosticComplete && isOpenCodeOverload(bodyText)) {
@@ -521,6 +659,11 @@ export async function parseUpstreamError(response, executor = null, onResponseBo
   let structuredHeaderReset = structuredReset ? extractResetsAtMs(response, null) : null;
   if (structuredReset?.individualQuota && structuredHeaderReset <= structuredReset.resetsAtMs) structuredHeaderReset = null;
   const quotaEvidence = routing?.googleQuota ? { type: "quota_error", googleQuota: true } : null;
+  if (quotaEvidence && rpc.status === "RESOURCE_EXHAUSTED" && Array.isArray(rpc.details) &&
+      rpc.details.slice(0, GOOGLE_QUOTA_RESET_HINTS.maxDetails).some(detail => quotaDetail(detail) &&
+        detail.reason === "QUOTA_EXHAUSTED") && (structuredReset || extractResetsAtMs(response, null))) {
+    quotaEvidence[EXHAUSTED_QUOTA] = true;
+  }
   if (google && [401, 403].includes(response.status) && !quotaEvidence) diagnostics.noReplay = true;
 
   // Let executor-specific parser extract provider-specific fields (e.g. codex resetsAtMs)
@@ -537,11 +680,15 @@ export async function parseUpstreamError(response, executor = null, onResponseBo
         const availability = classifyAvailabilityError(response.status, msg, {
           code: parsed.code ?? diagnostics.code, type: parsed.type ?? diagnostics.type,
         });
-        const resetsAtMs = parsed.resetsAtMs ?? structuredHeaderReset ?? hint?.resetsAtMs ?? (RESET_BEARING_STATUSES.has(response.status) || availability.kind ? extractResetsAtMs(response, msg) : null);
+        // A Codex refusal can carry contradictory timing in HTTP headers,
+        // embedded hints and prose. Do not repopulate a vetoed schedule.
+        const veto = executor.provider === "codex" && parsed.noReplay === true;
+        const resetsAtMs = veto ? null : parsed.resetsAtMs ?? structuredHeaderReset ?? hint?.resetsAtMs
+          ?? (RESET_BEARING_STATUSES.has(response.status) || availability.kind ? extractResetsAtMs(response, msg) : null);
         return {
           statusCode: Number.isInteger(parsed.status) && parsed.status >= 400 && parsed.status <= 599 ? parsed.status : response.status,
           message: withLocationGateHint(msg),
-          ...(diagnostics.noReplay ? { noReplay: true } : {}),
+          ...(veto || diagnostics.noReplay ? { noReplay: true } : {}),
           type: safeDiagnostic(parsed.type) ?? diagnostics.type,
           param: safeDiagnostic(parsed.param) ?? diagnostics.param,
           code: safeDiagnosticCode(parsed.code) ?? diagnostics.code,
@@ -576,7 +723,7 @@ export async function parseUpstreamError(response, executor = null, onResponseBo
   // matches loose wording like "retry in 5 minutes" — applying that to a client
   // error would cool down a perfectly healthy account.
   if (RESET_BEARING_STATUSES.has(response.status) || classifyAvailabilityError(response.status, finalMessage, diagnostics).kind) {
-    const resetsAtMs = extractResetsAtMs(response, finalMessage);
+    const resetsAtMs = diagnostics.resetsAtMs ?? extractResetsAtMs(response, finalMessage);
     if (resetsAtMs) return { statusCode: response.status, message: finalMessage, ...diagnostics, resetsAtMs, ...quotaEvidence };
   }
 
@@ -631,16 +778,43 @@ function quotaDetail(detail) {
   return detail?.["@type"] === policy.errorInfoType && policy.domains.has(detail.domain) && policy.reasons.has(detail.reason);
 }
 
+function quotaIdentifier(value) {
+  return typeof value === "string" && value.length <= 512 && /^[a-z0-9._:/-]+$/i.test(value);
+}
+
 function hardQuotaDetail(detail) {
   // A typed, domain-less exhaustion on an actual 429 can veto an early replay;
   // its metadata is not trusted to set a deadline or change another status.
-  return detail?.["@type"] === GOOGLE_QUOTA_RESET_HINTS.errorInfoType &&
-    (detail.domain == null || GOOGLE_QUOTA_RESET_HINTS.domains.has(detail.domain)) &&
-    GOOGLE_QUOTA_RESET_HINTS.reasons.has(detail.reason) && detail.reason !== "RATE_LIMIT_EXCEEDED";
+  const policy = GOOGLE_QUOTA_RESET_HINTS;
+  if (detail?.["@type"] !== policy.errorInfoType || (detail.domain != null && !policy.domains.has(detail.domain))) return false;
+  if (detail.reason !== "RATE_LIMIT_EXCEEDED") return policy.reasons.has(detail.reason);
+  const metadata = detail.metadata;
+  return policy.domains.has(detail.domain) && (quotaIdentifier(metadata?.quotaMetric ?? metadata?.quota_metric)
+    || quotaIdentifier(metadata?.quotaLimit ?? metadata?.quota_limit));
+}
+
+function diagnosticOnly(details) {
+  if (details == null) return true;
+  const policy = GOOGLE_QUOTA_RESET_HINTS;
+  return Array.isArray(details) && details.length <= policy.maxDetails && details.every(detail =>
+    detail?.["@type"] === "type.googleapis.com/google.rpc.RequestInfo" || detail?.["@type"] === policy.localizedMessageType);
 }
 
 function hardQuotaMessage(error) {
   return typeof error.message === "string" && /^QUOTA_(?:(?:ENDPOINT|PRODUCT|RECIPE)_)?EXHAUSTED\b/.test(error.message.trimStart());
+}
+
+// Header presence alone is not a reset signal. The retry hook and the
+// request-scoped 429 classifier must agree on malformed or expired hints.
+export function antigravityRetryAt(headers, now = Date.now()) {
+  if (!headers?.get) return null;
+  const standard = extractResetsAtMs({ headers }, null, now);
+  if (standard != null) return standard;
+  const millis = value => /^\d+(?:\.\d+)?$/.test(value || "") ? Math.ceil(Number(value) * 1000) : 0;
+  const delay = millis(headers.get("x-ratelimit-reset-after"));
+  if (delay && now + delay <= 8.64e15) return now + delay;
+  const reset = millis(headers.get("x-ratelimit-reset"));
+  return reset > now && reset <= 8.64e15 ? reset : null;
 }
 
 // Apply the same typed evidence before a transport retry, during HTTP error
@@ -662,15 +836,22 @@ export function googleErrorRouting(provider, status, error, headers, now = Date.
     }
   }
   if (provider === "antigravity" && status === 429) {
+    const policy = GOOGLE_QUOTA_RESET_HINTS;
+    if (error.status === "RESOURCE_EXHAUSTED" && Array.isArray(error.details) &&
+        error.details.slice(0, policy.maxDetails).some(detail => detail?.["@type"] === policy.errorInfoType &&
+          policy.domains.has(detail.domain) && policy.billingReasons.has(detail.reason))) {
+      // A depleted paid balance is neither a short transient nor proof of an
+      // account ban. Never probe or replay the request against another seat.
+      return { statusCode: HTTP_STATUS.SERVICE_UNAVAILABLE, status: "UNAVAILABLE", requestScoped: true, noReplay: true,
+        type: ERROR_TYPES[402].type, code: "insufficient_credits", message: "The upstream provider reported insufficient credits." };
+    }
     const individual = parseAntigravityIndividualQuotaDeadline(status, error, now);
     if (individual) return individual;
     // This generic rejection is also returned for specific request content.
     // It cannot establish exhausted credential quota or justify a replay.
     if (error.status === "RESOURCE_EXHAUSTED" && error.message === "Resource has been exhausted (e.g. check quota)."
-        && (error.details == null || (Array.isArray(error.details) && !error.details.length))
-        && !headers?.has("retry-after") && !headers?.has("retry-after-ms")
-        && !headers?.has("x-ratelimit-reset") && !headers?.has("x-ratelimit-reset-after")) {
-      return { requestScoped: true, code: "request_rate_limited", type: ERROR_TYPES[429].type };
+        && diagnosticOnly(error.details) && !antigravityRetryAt(headers, now)) {
+      return { requestScoped: true, noReplay: true, code: "request_rate_limited", type: ERROR_TYPES[429].type };
     }
   }
   const deadline = parseGoogleRetryDeadline(status, error, now);
@@ -772,8 +953,19 @@ export function parseErrorJson(bodyText) {
   catch { return undefined; }
 }
 
-export function parseUpstreamErrorBody(response, bodyText) {
-  return readDiagnostics(response, parseErrorJson(bodyText), bodyText);
+function httpDiagnostics(response, body, bodyText, provider) {
+  const diagnostics = readDiagnostics(response, body, bodyText);
+  // Typed Google RPC metadata has its own deadline contract. A lookalike
+  // compatible-node field must not override it or an ambiguous rejection.
+  if (response.status === HTTP_STATUS.RATE_LIMITED && !GOOGLE_QUOTA_RESET_HINTS.providers.has(provider)) {
+    const reset = errorRetryAt(body);
+    if (reset) diagnostics.resetsAtMs = extractResetsAtMs(response, null) ?? reset;
+  }
+  return diagnostics;
+}
+
+export function parseUpstreamErrorBody(response, bodyText, provider) {
+  return httpDiagnostics(response, parseErrorJson(bodyText), bodyText, provider);
 }
 
 export function googleInBandFailure(data, provider, status, rpc) {
@@ -783,6 +975,7 @@ export function googleInBandFailure(data, provider, status, rpc) {
   if (refusal) return { status: refusal.status, error: refusal, googleRpc: true, usage: accounting.usage, requestScoped: true };
   const routing = policy || googleErrorRouting(provider, status, rpc);
   if (policy) status = 403;
+  else if (routing?.statusCode) status = routing.statusCode;
   else if (routing?.googleQuota) status = 429;
   const auth = status === 401 || status === 403;
   const error = policy || {
@@ -847,6 +1040,12 @@ function safeMessageDiagnostic(value) {
   if (typeof value === "string" && /^\s*(?:upstream error|\[\d{3}\]):\s*[\[{]/i.test(value)) {
     value = value.length <= MAX_UPSTREAM_ERROR_BYTES ? googleRpcError(parseErrorJson(value))?.message : undefined;
   }
+  if (typeof value === "string") {
+    // A proxy may put the entire login/error page or the original request
+    // inside its JSON message. Never log or return that document as prose.
+    if (/<!doctype\s+html\b|<(?:html|body|head|script)\b/i.test(value)) return undefined;
+    value = value.replace(/\b(?:(?:set-)?cookie\s*[:=]|(?:request[_ -]?body|payload|rejected[_ -]?input)\s*[:=]\s*[\[{])[\s\S]*$/i, "");
+  }
   const message = safeDiagnostic(value);
   if (!message || typeof value !== "string") return message;
   const original = value.slice(0, MAX_UPSTREAM_ERROR_BYTES);
@@ -902,7 +1101,7 @@ function safeRequestId(response, value) {
 export function createErrorResult(statusCode, message, resetsAtMs, diagnostics = {}) {
   const availability = classifyAvailabilityError(statusCode, message, diagnostics);
   const status = availability.statusCode;
-  const resetCandidate = resetsAtMs ?? (availability.kind ? extractResetsAtMs(null, message) : null);
+  const resetCandidate = resetsAtMs ?? (availability.kind && !diagnostics.noReplay ? extractResetsAtMs(null, message) : null);
   const reset = (status === 429 || status === 503) && Number.isFinite(resetCandidate) && resetCandidate <= 8.64e15 && resetCandidate > Date.now()
     ? resetCandidate : null;
   const responseDiagnostics = status !== Number(statusCode) ? {
@@ -953,11 +1152,12 @@ export function unavailableResponse(statusCode, message, retryAfter, retryAfterH
  * @returns {string} Formatted error message
  */
 export function formatProviderError(error, provider, model, statusCode) {
-  const code = statusCode || error.code || "FETCH_FAILED";
-  const message = error.message || "Unknown error";
-  // Expose low-level cause (e.g. UND_ERR_SOCKET, ECONNRESET, ETIMEDOUT) for diagnosing fetch failures
-  const causeCode = error.cause?.code;
-  const causeMsg = error.cause?.message;
-  const causeStr = causeCode || causeMsg ? ` (cause: ${[causeCode, causeMsg].filter(Boolean).join(": ")})` : "";
-  return `[${code}]: ${message}${causeStr}`;
+  // A transport's raw cause can contain addresses, proxy credentials or
+  // request fragments. Only a recognizable network code is diagnostic.
+  const networkCode = value => typeof value === "string" &&
+    /^(?:UND_ERR_[A-Z_]{1,48}|E(?:CONNRESET|CONNREFUSED|TIMEDOUT|HOSTUNREACH|NETUNREACH|PIPE|AI_AGAIN|NOTFOUND))$/.test(value);
+  const code = /^\d{3}$/.test(statusCode) ? statusCode : networkCode(error.code) ? error.code : "FETCH_FAILED";
+  const message = safeMessageDiagnostic(error.message) || "Upstream request failed";
+  const cause = error.cause?.code;
+  return `[${code}]: ${message}${networkCode(cause) ? ` (cause: ${cause})` : ""}`;
 }

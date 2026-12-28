@@ -11,11 +11,11 @@ import { ANTIGRAVITY_MAX_OUTPUT_TOKENS } from "../config/antigravity.js";
 import { GOOGLE_QUOTA_RESET_HINTS } from "../config/errorConfig.js";
 import { isGemini4Model } from "../config/models.js";
 import { readOutputTokenCap } from "../translator/formats/maxTokens.js";
-import { resolveSessionId } from "../utils/sessionManager.js";
+import { resolveAntigravitySessionId } from "../utils/sessionManager.js";
 import { refreshGoogleToken } from "../services/tokenRefresh/providers.js";
 import { readCloudCodeProjectId, requireCloudCodeProjectId } from "../utils/cloudCodeProject.js";
-import { cleanJSONSchemaForAntigravity, cloudCodeToolConfig, normalizeGoogleRequestAliases, normalizeGeminiContents } from "../translator/formats/gemini.js";
-import { renameGeminiToolReferences } from "../translator/concerns/geminiToolNames.js";
+import { createCloudCodeToolProjector, cloudCodeToolConfig, normalizeGoogleRequestAliases, normalizeGeminiContents } from "../translator/formats/gemini.js";
+import { googleFunctionName, renameGeminiToolReferences } from "../translator/concerns/geminiToolNames.js";
 import { FORMATS } from "../translator/formats.js";
 import { GEMINI_ROLE } from "../translator/schema/index.js";
 import { applyThinking, captureThinking } from "../translator/concerns/thinkingUnified.js";
@@ -25,15 +25,8 @@ import { sanitizeAntigravitySystemPrompt } from "../translator/request/openai-to
 import { normalizeThoughtSignaturePart, validateGoogleThoughtSignatures } from "../translator/concerns/thoughtSignature.js";
 import { extractResetsAtMs } from "../services/accountFallback.js";
 import { googleRpcError } from "../services/googleEligibility.js";
-import { MAX_UPSTREAM_ERROR_BYTES, googleErrorAccounting, googleErrorRouting, parseErrorJson } from "../utils/error.js";
+import { MAX_UPSTREAM_ERROR_BYTES, antigravityRetryAt, googleErrorAccounting, googleErrorRouting, parseErrorJson } from "../utils/error.js";
 import { readMediaBody } from "../utils/mediaBody.js";
-
-// Sanitize function name: Gemini requires [a-zA-Z_][a-zA-Z0-9_.:\-]{0,63}
-function sanitizeFunctionName(name) {
-  let s = name.replace(/[^a-zA-Z0-9_.:\-]/g, "_");
-  if (!/^[a-zA-Z_]/.test(s)) s = "_" + s;
-  return s.substring(0, 64);
-}
 
 const MAX_RETRY_AFTER_MS = 10000;
 const ANTIGRAVITY_TRANSIENT_RETRY_MAX_MS = 15000;
@@ -117,7 +110,7 @@ function normalizeClaudeParts(parts) {
   // The end of the turn also flushes any unsigned fragments, without signing them.
   for (let i = 0; i <= parts.length; i++) {
     const part = parts[i];
-    const payload = part?.functionCall || part?.functionResponse ||
+    const payload = part?.functionCall || part?.functionResponse || part?.toolCall || part?.toolResponse ||
       part?.inlineData || part?.inline_data || part?.fileData || part?.file_data ||
       part?.executableCode || part?.executable_code || part?.codeExecutionResult || part?.code_execution_result;
     const thought = !payload && part?.thought === true && (part.text == null || typeof part.text === "string");
@@ -245,6 +238,12 @@ export class AntigravityExecutor extends BaseExecutor {
 
     // ─── Image generation: completely different request structure ───
     if (isImageModel(model)) {
+      if ((body.request || body).generationConfig?.responseMimeType != null) {
+        throw Object.assign(new Error("The selected image route cannot preserve a text output format."), {
+          code: "unsupported_parameter", type: "invalid_request_error", status: 400,
+          param: `${body.request ? "request." : ""}generationConfig.responseMimeType`,
+        });
+      }
       const imageConfig = parseImageConfig(model);
 
       // Build simplified contents — text + inline images (image models accept
@@ -268,12 +267,7 @@ export class AntigravityExecutor extends BaseExecutor {
       }
 
       validateGoogleThoughtSignatures(contents, cleanModel);
-      const sessionId = resolveSessionId({
-        headers: credentials?.rawHeaders,
-        body,
-        connectionId: credentials?.email || credentials?.connectionId,
-        scope: "antigravity",
-      });
+      const sessionId = resolveAntigravitySessionId(body, credentials);
 
       const request = {
         contents,
@@ -357,21 +351,26 @@ export class AntigravityExecutor extends BaseExecutor {
     // Keep one declaration per group for Antigravity's prefix cache. Native
     // grounding is a separate tool, not a parameterless function declaration.
     const groups = source.tools;
+    const disableFunctions = source.toolConfig?.functionCallingConfig?.mode === "NONE";
     const tools = groups?.length ? [] : groups;
     let aliases;
     if (groups?.length) {
-      const seenToolNames = new Map();
+      const seenToolNames = disableFunctions ? null : new Set();
+      const projectSchema = disableFunctions ? null : createCloudCodeToolProjector();
       for (const group of groups) {
         if (group.googleSearch) tools.push({ googleSearch: group.googleSearch });
         if (group.googleSearchRetrieval) tools.push({ googleSearchRetrieval: group.googleSearchRetrieval });
+        // An explicit NONE must not advertise a callable function, even on a
+        // backend that ignores the mode. Prior calls and results remain history.
+        if (disableFunctions) continue;
         for (const fn of group.functionDeclarations || []) {
-          const name = sanitizeFunctionName(fn.name);
-          const previous = seenToolNames.get(name);
-          if (previous) {
-            if (previous === fn || JSON.stringify(previous) === JSON.stringify(fn)) continue;
-            throw Object.assign(new Error("Ambiguous Google function declarations"), { code: "unsupported_parameter", param: "tools" });
+          const name = googleFunctionName(fn.name);
+          if (seenToolNames.has(name)) {
+            throw Object.assign(new Error("Ambiguous Google function declarations"), {
+              code: "unsupported_parameter", type: "invalid_request_error", status: 400, param: "tools",
+            });
           }
-          seenToolNames.set(name, fn);
+          seenToolNames.add(name);
           if (name !== fn.name) (aliases ??= new Map()).set(fn.name, name);
           // As on the Google → Chat bridge, a JSON Schema supersedes a
           // shadowed legacy schema. Cloud Code only gets the projected field.
@@ -380,7 +379,7 @@ export class AntigravityExecutor extends BaseExecutor {
           declaration.name = name;
           declaration.parameters = schema == null
             ? { type: "object", properties: {} }
-            : cleanJSONSchemaForAntigravity(structuredClone(schema));
+            : projectSchema(schema);
           tools.push({ functionDeclarations: [declaration] });
         }
       }
@@ -404,12 +403,6 @@ export class AntigravityExecutor extends BaseExecutor {
     stripBlacklisted(requestWithoutTools);
 
     const systemParts = requestWithoutTools.systemInstruction?.parts;
-    if (systemParts !== undefined && (!Array.isArray(systemParts) || systemParts.some(part =>
-      !part || typeof part !== "object" || Array.isArray(part)))) {
-      throw Object.assign(new Error("systemInstruction.parts must be an array of objects"), {
-        code: "unsupported_parameter", param: "request.systemInstruction.parts",
-      });
-    }
     // Rewrite competing-client branding in system prompts (e.g. Zed's Claude prompt,
     // OpenCode naming) so Antigravity doesn't flag the request with a 429 Quota Exhausted.
     if (systemParts) {
@@ -496,11 +489,18 @@ export class AntigravityExecutor extends BaseExecutor {
       ...requestWithoutTools,
       generationConfig,
       ...(contents && { contents }),
-      ...(tools && { tools }),
-      sessionId: source.sessionId || resolveSessionId({ headers: credentials?.rawHeaders, body, connectionId: credentials?.email || credentials?.connectionId, scope: "antigravity" }),
+      ...(tools && (!disableFunctions || tools.length) && { tools }),
+      sessionId: resolveAntigravitySessionId(body, credentials),
       safetySettings: undefined,
       ...(toolConfig && { toolConfig })
     };
+
+    // Keep one spelling at the protocol position, never an outer copy.
+    delete transformedRequest.session_id;
+    delete transformedRequest.sessionID;
+    delete outboundBody.sessionId;
+    delete outboundBody.session_id;
+    delete outboundBody.sessionID;
 
     // Strip outbound-only fields without erasing intent reused on retries/refresh.
     delete outboundBody.tools;
@@ -548,18 +548,9 @@ export class AntigravityExecutor extends BaseExecutor {
   }
 
   parseRetryHeaders(headers) {
-    if (!headers?.get) return null;
-
     const now = Date.now();
-    const retryAt = extractResetsAtMs({ headers }, null, now);
-    if (retryAt != null) return Math.ceil(retryAt - now);
-
-    const numeric = value => /^\d+(?:\.\d+)?$/.test(value || "") ? Number(value) : NaN;
-    const resetAfter = numeric(headers.get("x-ratelimit-reset-after")) * 1000;
-    if (resetAfter > 0 && now + resetAfter <= 8.64e15) return Math.ceil(resetAfter);
-
-    const resetAt = numeric(headers.get("x-ratelimit-reset")) * 1000;
-    return resetAt > now && resetAt <= 8.64e15 ? Math.ceil(resetAt - now) : null;
+    const retryAt = antigravityRetryAt(headers, now);
+    return retryAt == null ? null : retryAt - now;
   }
 
   isTransientAntigravityError(status, message) {

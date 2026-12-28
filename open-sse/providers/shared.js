@@ -87,6 +87,7 @@ export function requiredAnthropicBetaFlags(body, explicit = null) {
   const feature = CLAUDE_FEATURE_BETAS;
   if (body?.thinking?.block_binding != null) required.add(feature.thinkingBinding);
   if (body?.context_management != null) required.add(feature.contextManagement);
+  if (body?.safeguards != null) required.add(feature.safeguards);
   if (body?.output_format != null || body?.output_config?.format != null) required.add(feature.structuredOutputs);
   if (body?.output_config?.effort != null) required.add(feature.effort);
   if (body?.speed === "fast") required.add(feature.fastMode);

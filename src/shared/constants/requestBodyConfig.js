@@ -10,4 +10,6 @@ export const REQUEST_BODY_STREAM = Object.freeze({
   wireChunkBytes: 64 * 1024,
   decodedChunkBytes: 16 * 1024,
   minZstdWindowLog: 10,
+  // RFC 9659's interoperable decoder window, independent of total output.
+  maxZstdWindowLog: 23,
 });

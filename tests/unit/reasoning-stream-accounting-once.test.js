@@ -85,7 +85,10 @@ describe("request-level streaming accounting once", () => {
         await reader.cancel("client consumed terminal");
       }
       await vi.waitFor(() => expect(cancelUpstream).toHaveBeenCalledTimes(1));
-      expect(streamController.signal.aborted).toBe(true);
+      // Closing the unread upstream tail is cleanup after delivery, not
+      // cancellation of a successfully accepted client-visible response.
+      expect(streamController.signal.aborted).toBe(false);
+      expect(streamController.isConnected()).toBe(false);
       expect(db.enqueueRequestUsage).toHaveBeenCalledTimes(1);
       expect(db.enqueueRequestUsage.mock.calls[0][0].tokens).toMatchObject(storedUsage);
       expect(db.saveRequestDetail.mock.calls.map(([detail]) => detail.status)).toEqual(["streaming", "success"]);

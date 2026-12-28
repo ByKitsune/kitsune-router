@@ -1,19 +1,22 @@
-import { createErrorResult, formatProviderError } from "../utils/error.js";
+import { createErrorResult, formatProviderError, modelRetiredResponse } from "../utils/error.js";
+import { isModelRetired } from "../providers/modelLifecycle.js";
 import { HTTP_STATUS } from "../config/runtimeConfig.js";
 import { refreshWithRetry } from "../services/tokenRefresh.js";
 import { isRequestValidationError } from "../services/accountFallback.js";
 import { ACCESS_DECISION, providerAccessDetails, refreshAccessDecision } from "../services/providerAccess.js";
 import { getExecutor } from "../executors/index.js";
 import { getImageAdapter } from "./imageProviders/index.js";
-import { decodeImageBase64, imageProviderDenial, parseMediaError, reportedImageUsage, readImageUrl, fetchImageProvider, readImageProviderJson } from "./imageProviders/_base.js";
+import { imageProviderDenial, parseMediaError, reportedImageUsage, readImageUrl, fetchImageProvider, readImageProviderJson } from "./imageProviders/_base.js";
+import { failedImageState, missingImage, validateImageResult } from "./imageProviders/results.js";
 import { createAccountTransport, discardAccountResponse, isAccountRoutingFailure } from "../utils/accountTransport.js";
 import { createImageDeadline, imageFailureStatus, imageInterruption, waitForImage } from "./imageProviders/lifecycle.js";
 import { prepareImageRequest } from "./imageProviders/references.js";
 import { IMAGE_MODEL_REJECTION_CODES } from "../config/codexImage.js";
 import { IMAGE_OUTPUT_MIME_TYPES } from "../config/mediaConfig.js";
+import { detectImageMime } from "../translator/concerns/image.js";
 
-function invalidRequest(message) {
-  return { ...createErrorResult(HTTP_STATUS.BAD_REQUEST, message), requestRejected: true, allowAccountFallback: false };
+function invalidRequest(message, code) {
+  return { ...createErrorResult(HTTP_STATUS.BAD_REQUEST, message, null, { code, noReplay: true }), requestRejected: true, allowAccountFallback: false };
 }
 
 function acceptedImageWork(value) {
@@ -22,11 +25,11 @@ function acceptedImageWork(value) {
   // resubmitted. They are not necessarily valid counters to enter into usage.
   if (value.usage != null || value.usageMetadata != null || value.usage_metadata != null ||
       value.success === true || value.accepted === true || value.created != null ||
-      (typeof value.status === "string" && /^(?:pending|processing|in_progress|queued|running|completed|succeeded)$/i.test(value.status))) return true;
+      (typeof value.status === "string" && /^(?:pending|processing|in_progress|in_queue|queued|running|submitted|completed|succeeded|failed|cancelled|canceled)$/i.test(value.status))) return true;
   if ([value.id, value.taskId, value.task_id, value.job_id, value.generation_id, value.polling_url,
     value.status_url, value.response_url, value.image, value.b64_json, value.url].some(field =>
     (typeof field === "string" && field.length > 0) || Number.isSafeInteger(field))) return true;
-  return [value.data, value.output, value.images, value.candidates].some(items => Array.isArray(items) && items.length > 0);
+  return [value.data, value.output, value.images, value.candidates, value.responses].some(items => Array.isArray(items) && items.length > 0);
 }
 
 /**
@@ -63,16 +66,40 @@ async function runImageAttempt({
   const { provider, model } = modelInfo;
   const cancelled = () => imageInterruption(clientSignal);
   if (clientSignal?.aborted) return cancelled();
+  if (isModelRetired(provider, model, undefined, "image")) {
+    const response = modelRetiredResponse();
+    response.headers.set("x-should-retry", "false");
+    return { success: false, status: response.status, response, error: "The requested model is retired", requestRejected: true, allowAccountFallback: false };
+  }
+  if (typeof model !== "string" || !model.trim() || model !== model.trim()) return invalidRequest("Missing or invalid model");
+  if (["fal-ai", "black-forest-labs", "cloudflare-ai", "huggingface"].includes(provider) &&
+      !model.split("/").every(segment => /^[\w@.-]+$/.test(segment) && segment !== "." && segment !== "..")) {
+    return invalidRequest("Invalid image model");
+  }
   if (body && typeof body === "object" && !Array.isArray(body) && body.prompt == null) return invalidRequest("Missing required field: prompt");
   if (!body || typeof body !== "object" || Array.isArray(body) || typeof body.prompt !== "string" || !body.prompt.trim()) {
     return invalidRequest("prompt must be a nonempty string");
   }
   if (body.n != null && (!Number.isSafeInteger(body.n) || body.n < 1)) return invalidRequest("n must be a positive integer");
-  if (body.output_format != null && typeof body.output_format !== "string") return invalidRequest("output_format must be a string");
+  if (body.stream != null && typeof body.stream !== "boolean") return invalidRequest("stream must be a boolean");
+  if (body.response_format != null && !["b64_json", "url"].includes(body.response_format)) return invalidRequest("Use b64_json or url for response_format");
+  for (const key of ["size", "quality", "style", "output_format", "aspect_ratio", "resolution", "background", "moderation", "input_fidelity"]) {
+    if (body[key] != null && typeof body[key] !== "string") return invalidRequest(`${key} must be a string`);
+  }
+  if (body.output_compression != null && (!Number.isSafeInteger(body.output_compression) || body.output_compression < 0 || body.output_compression > 100)) {
+    return invalidRequest("output_compression must be an integer from 0 to 100");
+  }
   if (binaryOutput && body.n != null && body.n !== 1) return invalidRequest("Binary image output requires n=1");
   if (binaryOutput && body.output_format && !Object.hasOwn(IMAGE_OUTPUT_MIME_TYPES, body.output_format.toLowerCase())) return invalidRequest("Unsupported binary image format; request JSON output");
   const adapter = getImageAdapter(provider);
-  if (!adapter) return invalidRequest(`Provider '${provider}' does not support image generation`);
+  if (!adapter) return invalidRequest("This model does not support image generation", "model_not_supported");
+  if (!adapter.stream && (body.stream === true || body.partial_images != null)) {
+    return invalidRequest("Progressive image streaming is not supported on this route; request JSON output", "unsupported_parameter");
+  }
+  if (adapter.singleImage && body.n > 1) return invalidRequest("This image route supports only n=1", "unsupported_parameter");
+  if (adapter.responseFormat && body.response_format != null && body.response_format !== adapter.responseFormat) {
+    return invalidRequest(`This image route requires response_format=${adapter.responseFormat}`, "unsupported_parameter");
+  }
   try { body = prepareImageRequest(body, provider, model); }
   catch (error) { return invalidRequest(error.message); }
   const transport = createAccountTransport(credentials, { signal: clientSignal, proxyOptions });
@@ -92,11 +119,27 @@ async function runImageAttempt({
     // Some asynchronous APIs can return a job alongside an error. Once an
     // identifier or polling route exists, submitting on another account may
     // create a second billable job even if token usage is not reported.
-    if (!submissionAccepted && [value, value?.data, value?.result, value?.response, value?.error, value?.response?.error].some(acceptedImageWork)) {
-      submissionAccepted = true;
+    if (!submissionAccepted) {
+      const envelopes = [value, value?.data, value?.result, value?.response, value?.error, value?.response?.error];
+      // The Fal queue's request_id is a job handle, not just a trace ID.
+      submissionAccepted = envelopes.some(acceptedImageWork) ||
+        (provider === "fal-ai" && envelopes.some(entry => entry?.request_id != null));
     }
-    const usage = reportedImageUsage(value) || reportedImageUsage(value?.result) || reportedImageUsage(value?.error);
-    if (usage && (!measured || usage.total_tokens >= measured.total_tokens)) measured = usage;
+    const usage = reportedImageUsage(value, provider) || reportedImageUsage(value?.result, provider) ||
+      reportedImageUsage(value?.data, provider) || reportedImageUsage(value?.error, provider);
+    if (!usage) return;
+    // Polling may report the charge separately from the token snapshot.
+    if (!measured || (usage.total_tokens ?? -1) > (measured.total_tokens ?? -1) ||
+        (usage.total_tokens === measured.total_tokens && measured.token_counts_partial && !usage.token_counts_partial)) {
+      if (measured?.cost !== undefined && usage.cost === undefined) {
+        usage.cost = measured.cost;
+        if (measured.cost_in_usd_ticks !== undefined) usage.cost_in_usd_ticks = measured.cost_in_usd_ticks;
+      }
+      measured = usage;
+    } else if (usage.cost !== undefined) {
+      measured.cost = usage.cost;
+      if (usage.cost_in_usd_ticks !== undefined) measured.cost_in_usd_ticks = usage.cost_in_usd_ticks;
+    }
   };
   const acceptUsage = (usage = measured, terminal = {}) => {
     if (!usage || !onUsage) return Promise.resolve();
@@ -112,25 +155,27 @@ async function runImageAttempt({
     // must not be held by a callback that never completes.
     return standalone ? waitForImage(accepted, clientSignal) : accepted;
   };
-  const isModelRejection = (status, diagnostics = {}) => provider === "codex" &&
-    ([400, 403, 404, 422].includes(status) && (status === 403 || IMAGE_MODEL_REJECTION_CODES.has(diagnostics.code)));
+  const isModelRejection = (status, diagnostics = {}) => [400, 403, 404, 422].includes(status) &&
+    ((provider === "codex" && status === 403) || IMAGE_MODEL_REJECTION_CODES.has(diagnostics.code));
   const rejection = (status, message, explicitlyRejected = true, diagnostics = {}) => {
     const requestRejected = isModelRejection(status, diagnostics) || isRequestValidationError(status, message, diagnostics);
+    const allowAccountFallback = !requestRejected && !diagnostics.noReplay && explicitlyRejected && !measured && !submissionAccepted
+      && [HTTP_STATUS.UNAUTHORIZED, HTTP_STATUS.FORBIDDEN, HTTP_STATUS.RATE_LIMITED].includes(status);
     const result = createErrorResult(status, message, diagnostics.resetsAtMs, diagnostics);
+    if (!allowAccountFallback) result.response.headers.set("x-should-retry", "false");
     if (diagnostics.quotaResetAtMs) {
       result.response.headers.set("X-Quota-Reset-At", String(Math.ceil(diagnostics.quotaResetAtMs / 1000)));
       result.response.headers.append("Access-Control-Expose-Headers", "X-Quota-Reset-At");
     }
     return {
       ...result,
-      allowAccountFallback: !requestRejected && !diagnostics.noReplay && explicitlyRejected && !measured && !submissionAccepted
-        && [HTTP_STATUS.UNAUTHORIZED, HTTP_STATUS.FORBIDDEN, HTTP_STATUS.RATE_LIMITED].includes(status),
+      allowAccountFallback,
       ...(requestRejected ? { requestRejected: true } : {}),
     };
   };
   const fail = error => {
-    if (error?.code === "usage_acceptance_failed" || error?.code === "STALE_CONNECTION_WRITE") {
-      return { ...createErrorResult(503, error.message, null, { code: error.code }), localFailure: true };
+    if (error?.code === "usage_acceptance_failed" || error?.code === "STALE_CONNECTION_WRITE" || error?.code === "image_account_state_failed") {
+      return { ...createErrorResult(503, error.message, null, { code: error.code, noReplay: true }), localFailure: true, allowAccountFallback: false };
     }
     if (clientSignal?.aborted) return cancelled();
     if (provider === "antigravity" && error?.code === "google_image_access_failed") {
@@ -141,11 +186,14 @@ async function runImageAttempt({
     }
     if (error?.name === "TimeoutError") {
       const status = standalone ? HTTP_STATUS.REQUEST_TIMEOUT : HTTP_STATUS.GATEWAY_TIMEOUT;
-      return { ...createErrorResult(status, "Image provider response timed out", null, { code: "upstream_timeout" }), localFailure: true };
+      return { ...createErrorResult(status, "Image provider response timed out", null, { code: "upstream_timeout", noReplay: true }), localFailure: true };
     }
-    if (error?.status === 400 && error.retryable === false) return invalidRequest(error.message);
+    if (error?.status === 400 && error.retryable === false) return invalidRequest(error.message, error.code);
     if (isAccountRoutingFailure(error) || error?.code === "unsafe_image_provider_route") {
       return { ...createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Configured account proxy unavailable"), localFailure: true };
+    }
+    if (error?.code === "image_not_returned") {
+      return rejection(502, "Image provider did not return a completed image", false, { code: error.code, noReplay: true });
     }
     if (error?.code === "unsafe_image_asset") {
       return { ...createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Remote image download rejected or unavailable"), localFailure: true };
@@ -155,9 +203,9 @@ async function runImageAttempt({
       ? upstreamStatus : HTTP_STATUS.BAD_GATEWAY;
     return rejection(status, formatProviderError(error, provider, model, status), error?.allowAccountFallback === true, error);
   };
-  const finishBody = async responseBody => {
+  const finishBody = async (responseBody, responseHeaders) => {
     observeUsage(responseBody);
-    const denied = imageProviderDenial(provider, responseBody);
+    const denied = imageProviderDenial(provider, responseBody, responseHeaders);
     if (denied) {
       await acceptUsage(measured, { status: "error" });
       return rejection(denied.status, denied.message, false, denied);
@@ -166,26 +214,31 @@ async function runImageAttempt({
     let binary;
     try {
       clientSignal?.throwIfAborted();
-      const normalized = adapter.normalize(responseBody, body.prompt);
-      finalBody = Array.isArray(normalized?.data) ? normalized : responseBody;
-      if (responseBody?.error || responseBody?.success === false || !Array.isArray(finalBody?.data) ||
-          !finalBody.data.length || finalBody.data.some(image =>
-            !image || !(typeof image.b64_json === "string" && image.b64_json.trim() || typeof image.url === "string" && image.url.trim()))) {
-        throw Object.assign(new Error("Image provider did not return a completed image"), { code: "image_not_returned" });
-      }
-      if (binaryOutput && finalBody.data.length !== 1) throw new Error("Image provider returned multiple images for a binary response");
-      if (binaryOutput) {
-        const image = finalBody.data[0];
-        if (image.b64_json) binary = decodeImageBase64(image.b64_json);
-        else if (image.url) {
-          const downloaded = await readImageUrl(image.url, clientSignal, transport);
-          binary = {
-            bytes: Buffer.from(downloaded.base64, "base64"),
-            mimeType: downloaded.mimeType,
-            extension: downloaded.mimeType.split("/")[1],
-          };
+      if (binaryOutput && Buffer.isBuffer(responseBody)) {
+        // Raw raster adapters need no base64 round-trip for binary clients.
+        const mimeType = responseBody.length >= 12 && detectImageMime(responseBody);
+        if (!mimeType) throw missingImage();
+        binary = { bytes: responseBody, mimeType };
+      } else {
+        if (failedImageState(responseBody) || failedImageState(responseBody?.response)) throw missingImage();
+        finalBody = adapter.normalize(responseBody, body.prompt);
+        const mimeType = validateImageResult(finalBody, {
+          native: provider === "codex", responseFormat: body.response_format,
+          allowSvg: !binaryOutput && (body.output_format === "svg" || (provider === "recraft" && model.endsWith("_vector"))),
+        });
+        if (binaryOutput) {
+          if (finalBody.data.length !== 1) throw missingImage();
+          const image = finalBody.data[0];
+          if (image.b64_json) binary = { bytes: Buffer.from(image.b64_json, "base64"), mimeType };
+          else {
+            const downloaded = await readImageUrl(image.url, clientSignal, transport);
+            binary = {
+              bytes: Buffer.from(downloaded.base64, "base64"),
+              mimeType: downloaded.mimeType,
+              extension: downloaded.mimeType.split("/")[1],
+            };
+          }
         }
-        if (!binary) throw new Error("Image provider did not return a supported binary image");
       }
       clientSignal?.throwIfAborted();
     } catch (error) {
@@ -207,7 +260,7 @@ async function runImageAttempt({
         "Content-Disposition": `inline; filename="image.${extension}"`,
         "Access-Control-Allow-Origin": "*",
       };
-      if (provider === "codex" && measured) {
+      if (measured?.total_tokens !== undefined) {
         const usageHeaders = {
           ...(measured.prompt_tokens !== undefined && { "X-Usage-Prompt-Tokens": String(measured.prompt_tokens) }),
           ...(measured.completion_tokens !== undefined && { "X-Usage-Completion-Tokens": String(measured.completion_tokens) }),
@@ -245,7 +298,7 @@ async function runImageAttempt({
   } catch (error) {
     if (clientSignal?.aborted) return cancelled();
     if (isAccountRoutingFailure(error)) return fail(error);
-    return invalidRequest(error.message || "Invalid image request");
+    return invalidRequest(error.message || "Invalid image request", error.code);
   }
 
   const fetchAttempt = async () => {
@@ -317,10 +370,11 @@ async function runImageAttempt({
     // A successful submit is accepted before body parsing/polling starts.
     // A later error cannot authorize another image-generation POST.
     submissionAccepted = true;
+    if (providerResponse.status === 206 || providerResponse.headers.has("content-range")) throw missingImage();
     let parsed;
     if (adapter.parseResponse) {
       parsed = await adapter.parseResponse(providerResponse, {
-        headers, log, streamToClient: streamToClient && !binaryOutput, deferUsage: !streamToClient || binaryOutput, onRequestSuccess,
+        provider, headers, log, binaryOutput, streamToClient: streamToClient && !binaryOutput, deferUsage: !streamToClient || binaryOutput, onRequestSuccess,
         onUsage: acceptUsage, onAccessDenied, observeUsage, clientSignal, url, requestBody, model, body, transport,
       });
       if (parsed?.sseResponse) {
@@ -330,7 +384,7 @@ async function runImageAttempt({
         return { success: true, response: parsed.sseResponse };
       }
     } else parsed = await readImageProviderJson(providerResponse, clientSignal);
-    return await finishBody(parsed);
+    return await finishBody(parsed, providerResponse.headers);
   } catch (error) {
     if (!providerResponse?.body?.locked) void providerResponse?.body?.cancel().catch(() => {});
     try { await acceptUsage(measured, { status: imageFailureStatus(clientSignal) }); }

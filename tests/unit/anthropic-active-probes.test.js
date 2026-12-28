@@ -40,12 +40,7 @@ describe("Anthropic credential probe models", () => {
   });
   afterEach(() => vi.unstubAllGlobals());
 
-  it.each(paths.filter(([, , operation]) => operation === "validate"))("%s uses active inexpensive Haiku", async (_, provider, operation) => {
-    expect((await probe(provider, operation)).valid).toBe(true);
-    expect(JSON.parse(fetch.mock.calls[0][1].body).model).toBe(activeHaiku);
-  });
-
-  it.each(paths.filter(([, , operation]) => operation === "retest"))("%s verifies access with a read-only catalog, not a paid model", async (_, provider, operation) => {
+  it.each(paths)("%s verifies access with a read-only catalog, not a paid model", async (_, provider, operation) => {
     expect((await probe(provider, operation, "private-deployment")).valid).toBe(true);
     expect(fetch).toHaveBeenCalledOnce();
     const [url, init] = fetch.mock.calls[0];
@@ -55,11 +50,6 @@ describe("Anthropic credential probe models", () => {
     expect(new Headers(init.headers).get("x-api-key")).toBe("synthetic-probe-key");
   });
 
-  it.each(paths.filter(([, provider, operation]) => provider === compatibleProvider && operation === "validate"))("%s preserves configured model", async (_, provider, operation) => {
-    await probe(provider, operation, "custom-upstream-model");
-    expect(JSON.parse(fetch.mock.calls[0][1].body).model).toBe("custom-upstream-model");
-  });
-
   it.each(paths)("%s rejects unauthorized credentials", async (_, provider, operation) => {
     fetch.mockResolvedValue(new Response("{}", { status: 401 }));
     expect((await probe(provider, operation)).valid).toBe(false);
@@ -67,6 +57,6 @@ describe("Anthropic credential probe models", () => {
 
   it.each(paths)("%s does not mistake a saved permission rejection for success", async (_, provider, operation) => {
     fetch.mockResolvedValue(new Response("{}", { status: 403 }));
-    expect((await probe(provider, operation)).valid).toBe(provider === "anthropic" && operation === "validate");
+    expect(await probe(provider, operation)).toMatchObject({ valid: false, statusCode: 403, inconclusive: true });
   });
 });

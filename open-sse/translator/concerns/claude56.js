@@ -16,7 +16,7 @@ const ADVISOR = /^claude-(?:(?:mythos|fable)-5(?:-[12])?|opus-5(?:-[56])?)$/;
 export function claude56Family(provider, model) {
   if (provider && !["claude", "anthropic", "cc"].includes(provider)) return null;
   if (typeof model !== "string") return null;
-  return model.trim().match(/^(?:(?:cc|claude|anthropic)\/)?claude-(opus|sonnet)-5[.-]6(?:\[1m\])?(?:\([^()]+\))?$/i)?.[1].toLowerCase() || null;
+  return model.trim().match(/^(?:(?:cc|claude|anthropic)\/)?claude-(opus|sonnet)-5[.-]6(?:-\d{8})?(?:\[1m\])?(?:\([^()]+\))?$/i)?.[1].toLowerCase() || null;
 }
 
 function reject(param, message) {
@@ -64,7 +64,7 @@ function validateTools(body, family) {
 function canContinueAnswer(list) {
   const last = list.at(-1);
   if (last.tool_calls?.length || last.function_call || (last.type && last.type !== RESPONSES_ITEM.MESSAGE)) return false;
-  const parts = last.content;
+  const parts = last.content && typeof last.content === "object" && !Array.isArray(last.content) ? [last.content] : last.content;
   if (Array.isArray(parts)) {
     let visible = false;
     let thinking = false;
@@ -80,13 +80,16 @@ function canContinueAnswer(list) {
     }
     if (thinking && !visible) return false;
   } else if (typeof parts !== "string") return false;
-  return list.some(turn => turn?.role === ROLE.USER && (typeof turn.content === "string"
-    ? turn.content.trim() : Array.isArray(turn.content) && turn.content.some(part => {
-      if (part?.type === CLAUDE_BLOCK.TEXT || part?.type === RESPONSES_ITEM.INPUT_TEXT) return typeof part.text === "string" && part.text.trim();
-      if (part?.type === CLAUDE_BLOCK.IMAGE || part?.type === CLAUDE_BLOCK.DOCUMENT) return !!part.source;
-      if (part?.type === OPENAI_BLOCK.IMAGE_URL || part?.type === RESPONSES_ITEM.INPUT_IMAGE) return !!part.image_url;
-      return false;
-    })));
+  const prompt = part => {
+    if (typeof part === "string") return !!part.trim();
+    if (part?.type === CLAUDE_BLOCK.TEXT || part?.type === RESPONSES_ITEM.INPUT_TEXT) return typeof part.text === "string" && part.text.trim();
+    if (part?.type === CLAUDE_BLOCK.IMAGE || part?.type === CLAUDE_BLOCK.DOCUMENT) return !!part.source;
+    if (part?.type === OPENAI_BLOCK.IMAGE_URL || part?.type === RESPONSES_ITEM.INPUT_IMAGE) return !!part.image_url;
+    if (part?.type === OPENAI_BLOCK.FILE || part?.type === RESPONSES_ITEM.INPUT_FILE) return !!(part.file?.file_data || part.file_data);
+    return false;
+  };
+  return list.some(turn => turn?.role === ROLE.USER &&
+    (Array.isArray(turn.content) ? turn.content.some(prompt) : prompt(turn.content)));
 }
 
 export function validateClaude56Request(provider, model, body, rawHeaders = null) {

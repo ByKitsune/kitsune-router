@@ -24,9 +24,10 @@ const DEEPGRAM_ENCODINGS = {
   pcm: { encoding: "linear16", container: "none" },
 };
 
-async function deepgram({ baseUrl, apiKey, text, modelId, fetch = globalThis.fetch, signal, audio, responseFormat }) {
-  const url = new URL(baseUrl);
+async function deepgram({ baseUrl, apiKey, text, modelId, fetch = globalThis.fetch, signal, audio, responseFormat, deepgram: controls }) {
+  const url = controls?.flux ? new URL("/v2/speak", baseUrl) : new URL(baseUrl);
   url.searchParams.set("model", modelId);
+  for (const [name, value] of Object.entries(controls?.query ?? {})) url.searchParams.set(name, value);
   const format = responseFormat === "json" ? "mp3" : responseFormat ?? "mp3";
   for (const [field, value] of Object.entries(DEEPGRAM_ENCODINGS[format])) url.searchParams.set(field, value);
   const res = await fetch(url.toString(), {
@@ -65,7 +66,7 @@ async function huggingface({ baseUrl, apiKey, text, modelId, fetch = globalThis.
 }
 
 // Fish Audio: model travels in an HTTP header, the voice is a reference_id, returns binary
-async function fishAudio({ baseUrl, apiKey, text, modelId, voiceId, fetch = globalThis.fetch, signal, audio, responseFormat }) {
+async function fishAudio({ baseUrl, apiKey, text, modelId, voiceId, fetch = globalThis.fetch, signal, audio, responseFormat, fish }) {
   const format = responseFormat === "json" ? "mp3" : responseFormat ?? "mp3";
   const res = await fetch(baseUrl, {
     signal,
@@ -79,6 +80,7 @@ async function fishAudio({ baseUrl, apiKey, text, modelId, voiceId, fetch = glob
       text,
       format,
       ...(voiceId ? { reference_id: voiceId } : {}),
+      ...fish,
     }),
   });
   if ([400, 404, 422].includes(res.status)) return audioRejection(res, "Fish Audio", { signal, audio });

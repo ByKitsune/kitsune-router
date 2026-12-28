@@ -110,6 +110,34 @@ describe.each(providers)("%s loopback Chat", (provider, Executor) => {
     expect(await result.response.json()).toMatchObject({ choices: [{ message: { content: "回答" }, finish_reason: "length" }], usage: measured });
   });
 
+  it("sends equivalent object-valued array item schemas without editing examples, property names or other rules", async () => {
+    const parameters = { type: "object", additionalProperties: false, properties: {
+      items: { type: "array", items: true, default: [{ items: true }] },
+      nested: { anyOf: [{ type: "array", items: false }, { type: "string" }] },
+      data: { type: "boolean", examples: [{ items: false }] },
+    } };
+    const body = { messages: [{ role: "user", content: "go" }],
+      tools: [{ type: "function", function: { name: "patch", parameters } }] };
+    const before = structuredClone(body);
+    const response = await post(Executor, body);
+    await response.body.cancel();
+    expect(sent.tools[0].function.parameters).toEqual({
+      ...parameters, properties: { ...parameters.properties,
+        items: { ...parameters.properties.items, items: {} },
+        nested: { anyOf: [{ type: "array", items: { not: {} } }, { type: "string" }] },
+      },
+    });
+    expect(body).toEqual(before);
+  });
+
+  it("uses the explicitly zoned reset in a typed native msg without promoting quoted examples", async () => {
+    const msg = "当前模型超出频率限制，请于 2099-09-28 14:30:00+08:00 后重试";
+    const parsed = await parseUpstreamError(Response.json({ error: { code: "6004", msg } }, { status: 400 }), new Executor());
+    expect(parsed).toMatchObject({ statusCode: 429, resetsAtMs: Date.parse("2099-09-28T06:30:00Z") });
+    const rejected = await parseUpstreamError(Response.json({ code: "invalid_request_error", message: msg }, { status: 400 }), new Executor());
+    expect(rejected.statusCode).toBe(400);
+  });
+
   it("reports a typed 6004 deadline without interpreting local dates in the router timezone", async () => {
     const error = async (suffix, headers) => parseUpstreamError(Response.json({ code: 6004,
       message: `当前模型超出频率限制，请于 2099-09-28 14:30:00${suffix} 后重试` }, { status: 400, headers }), new Executor());
@@ -205,6 +233,32 @@ it.each([
   const result = await handleForcedSSEToJson(ctx("codebuddy-cn", upstream(wire), body));
   expect(result.response.status).toBe(502);
   expect((await result.response.json()).error).toBeDefined();
+});
+
+it.each(["nested", "choice"])("does not deliver a successful stop after a %s 6004 or drop its receipt", async shape => {
+  const error = { code: 6004, msg: "private", usage: measured };
+  const failure = shape === "nested" ? { error } : { choices: [{ index: 0, delta: { error } }] };
+  const wire = frame(chunk({ content: "partial" }, "stop")) + frame(failure) + done;
+  const complete = vi.fn();
+  const live = await handleStreamingResponse({ ...ctx("codebuddy-intl", upstream(wire)), onStreamComplete: complete });
+  const text = await live.response.text();
+  expect(text).not.toMatch(/private|"finish_reason":"stop"/);
+  expect(chunks(text).at(-1).error.code).toBe("rate_limit_exceeded");
+  expect(complete).toHaveBeenCalledOnce();
+  expect(complete.mock.calls[0][1]).toMatchObject(measured);
+  expect(complete.mock.calls[0][3]).toMatchObject({ failed: true, status: 429 });
+  const result = await handleForcedSSEToJson(ctx("codebuddy-cn", upstream(wire)));
+  expect(result.response.status).toBe(429);
+  expect(result.response.headers.get("x-should-retry")).toBe("false");
+  expect(fixture.usage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ status: "error", tokens: expect.objectContaining(measured) }));
+});
+
+it.each(["length", "content_filter"])("does not replace a native %s with a generic successful stop", async native => {
+  const record = chunk({ content: "incomplete", tool_calls: [] }, "stop");
+  record.choices[0].native_finish_reason = native;
+  const wire = frame(record) + done;
+  const result = await handleForcedSSEToJson(ctx("codebuddy-cn", upstream(wire)));
+  expect((await result.response.json()).choices[0].finish_reason).toBe(native);
 });
 
 it("keeps a late channel denial terminal instead of releasing a held finish or dropping incurred usage", async () => {

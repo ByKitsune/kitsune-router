@@ -1,20 +1,22 @@
-import { responsesToolIdentity } from "../../translator/concerns/responsesNamespaces.js";
+import { bufferedResponsesTool, validateResponsesTools } from "../../translator/response/openai-responses.js";
+import { restoredCustomNames } from "../../translator/concerns/responsesNamespaces.js";
 import { FORMATS, isGoogleFormat } from "../../translator/formats.js";
-import { ROLE, GEMINI_ROLE, CLAUDE_BLOCK, RESPONSES_ITEM, OPENAI_FINISH } from "../../translator/schema/index.js";
+import { ROLE, CLAUDE_BLOCK, RESPONSES_ITEM, OPENAI_FINISH } from "../../translator/schema/index.js";
 import { extractReasoningText } from "../../translator/concerns/reasoning.js";
-import { CLAUDE_REFUSAL_ERROR, fromOpenAIFinish, geminiFinishReason, refusalDiagnostic, responsesIncompleteReason, responsesMessagePhase, responsesSchemaError } from "../../translator/concerns/finishReason.js";
-import { chatTextFields } from "../../translator/concerns/responsesText.js";
+import { CLAUDE_REFUSAL_ERROR, fromOpenAIFinish, geminiFinishReason, refusalDiagnostic, responsesIncompleteDetails, responsesIncompleteReason, responsesMessagePhase, responsesSchemaError } from "../../translator/concerns/finishReason.js";
+import { chatTextFields, splitChatThinking } from "../../translator/concerns/responsesText.js";
 import { toResponsesUsage } from "../../translator/concerns/responsesUsage.js";
 import { SSE_LIMITS } from "../../utils/sse.js";
 import { geminiFunctionCall } from "../../translator/concerns/geminiToolIds.js";
 import { filterUsageForFormat } from "../../utils/usageTracking.js";
-import { blocksChatToolFinish, isCompleteChatTool, parseChatToolInput } from "../../utils/chatToolCalls.js";
+import { blocksChatToolFinish, isCompleteChatTool } from "../../utils/chatToolCalls.js";
+import { interruptedChatFinish, invalidClaudeTool, messagesToolInput, normalizeReadInput } from "../../translator/response/openai-to-claude.js";
 import { toGeminiUsage, toClaudeUsage } from "../../translator/concerns/usage.js";
 import { createErrorResult } from "../../utils/error.js";
 import { HTTP_STATUS } from "../../config/runtimeConfig.js";
 import { NONFINAL_CHAT_FINISH_REASONS } from "../../config/errorConfig.js";
 import { hasIncurredUsage } from "../../utils/incurredUsage.js";
-import { openAIContentToGeminiParts, openAIToolCallToGeminiPart } from "../../translator/concerns/googleResponseParts.js";
+import { googleCandidate, openAIContentToGeminiParts, openAIToolCallToGeminiPart } from "../../translator/concerns/googleResponseParts.js";
 import { googleResponseEnvelope, googleTimestamp } from "../../translator/concerns/googleResponse.js";
 import { responsesAnnotations } from "../../translator/concerns/googleGrounding.js";
 
@@ -101,7 +103,11 @@ export function emptyNonfinalCompletionError(responseBody, usage) {
 // quota deadline, but never repeat measured work on another account.
 export function bufferedFailureDiagnostics(failure, usage) {
   const error = failure.error;
-  if (error.noReplay || !hasIncurredUsage(usage)) return error;
+  // Framing faults are synthesized by the local decoder. A truncated 200
+  // is not proof of an unused account, even when no counter arrived.
+  const protocolFailure = error.code === "stream_disconnected" || error.code === "invalid_stream" ||
+    error.code === "stream_stall_timeout" || error.code === "response_cancelled";
+  if (error.noReplay || (!failure.noReplay && !protocolFailure && !hasIncurredUsage(usage))) return error;
   return { ...error, noReplay: true };
 }
 
@@ -166,28 +172,31 @@ export function openAICompletionToClaudeMessage(responseBody) {
   const choice = responseBody.choices.find(item => (item.index ?? 0) === 0) || responseBody.choices[0];
   const message = choice.message || {};
   const content = [];
-  let repairFinish = message.tool_calls?.length && mayRepairToolFinish(choice);
+  const interrupted = interruptedChatFinish(choice, chatTextFields(message).refusal);
+  if ((message.tool_calls != null && !Array.isArray(message.tool_calls)) ||
+      (!interrupted && choice.finish_reason === OPENAI_FINISH.TOOL_CALLS && !message.tool_calls?.length)) invalidClaudeTool();
+  let ids;
 
   for (const { field, value } of messageSegments(message, choice.finish_reason)) {
     if (field === "reasoning_content") {
-      content.push({ type: CLAUDE_BLOCK.THINKING, thinking: value });
+      if (value.trim()) content.push({ type: CLAUDE_BLOCK.THINKING, thinking: value });
       continue;
     }
     if (field !== "tool_calls") {
       content.push({ type: CLAUDE_BLOCK.TEXT, text: value });
       continue;
     }
-    const toolCall = value;
-    if (!toolCall) { repairFinish = false; continue; }
-    const fn = toolCall.function || {};
-    const input = parseChatToolInput(fn.arguments ?? toolCall.arguments);
-    if (repairFinish && (toolCall.custom || !isCompleteChatTool(toolCall, input))) repairFinish = false;
-    content.push({
-      type: CLAUDE_BLOCK.TOOL_USE,
-      id: toolCall.id || `toolu_${Date.now()}_${content.length}`,
-      name: fn.name || toolCall.name || "",
-      input: input ?? {},
-    });
+    // Messages has no representation of a partial input object. Retain
+    // the provider's interrupted outcome and any accompanying prose instead.
+    let call = value;
+    if (!interrupted && call && (call.id == null || call.id === "") &&
+        [OPENAI_FINISH.STOP, OPENAI_FINISH.TOOL_CALLS].includes(choice.finish_reason)) {
+      call = { ...call, id: `call_${crypto.randomUUID()}` };
+    }
+    const input = messagesToolInput(call, ids ??= new Set(), interrupted);
+    if (!input) continue;
+    content.push({ type: CLAUDE_BLOCK.TOOL_USE, id: call.id, name: call.custom?.name ?? call.function.name,
+      input: call.function?.name === "Read" ? normalizeReadInput(input) : input });
   }
   if (content.length === 0) content.push({ type: CLAUDE_BLOCK.TEXT, text: "" });
 
@@ -198,7 +207,7 @@ export function openAICompletionToClaudeMessage(responseBody) {
     role: ROLE.ASSISTANT,
     model: responseBody.model || "unknown",
     content,
-    stop_reason: fromOpenAIFinish(repairFinish ? OPENAI_FINISH.TOOL_CALLS : choice.finish_reason, FORMATS.CLAUDE),
+    stop_reason: fromOpenAIFinish(interrupted || (ids?.size && mayRepairToolFinish(choice) ? OPENAI_FINISH.TOOL_CALLS : choice.finish_reason), FORMATS.CLAUDE),
     stop_sequence: null,
     usage: filterUsageForFormat(toClaudeUsage(usage,
       usage.prompt_tokens == null && usage.input_tokens != null ? "responses" : "openai"), FORMATS.CLAUDE),
@@ -210,15 +219,19 @@ export function nativeGeminiResponseToClient(responseBody, sourceFormat = FORMAT
 }
 
 export function openAICompletionToGemini(responseBody, sourceFormat = FORMATS.GEMINI, orderedParts = null) {
-  const choice = responseBody?.choices?.[0];
-  if (!choice) return responseBody;
-  const message = choice.message || {};
-  const parts = orderedParts ? [...orderedParts] : openAIContentToGeminiParts(message);
-  for (const toolCall of message.tool_calls || []) parts.push(openAIToolCallToGeminiPart(toolCall));
-  if (parts.length === 0) parts.push({ text: "" });
+  if (!responseBody?.choices?.length) return responseBody;
+  const candidates = responseBody.choices.map((choice, position) => {
+    const message = choice.message || {};
+    const ordered = orderedParts?.[position];
+    const parts = ordered ? (message.tool_calls?.length || !ordered.length ? ordered.slice() : ordered)
+      : openAIContentToGeminiParts(message);
+    if (!ordered) for (const toolCall of message.tool_calls || []) parts.push(openAIToolCallToGeminiPart(toolCall));
+    if (!parts.length) parts.push({ text: "" });
+    return googleCandidate(choice.index ?? position, parts, choice.finish_reason, ordered && message.tool_calls);
+  });
+  if (candidates.length > 1) candidates.sort((a, b) => a.index - b.index);
   const response = {
-    candidates: [{ content: { role: GEMINI_ROLE.MODEL, parts }, index: 0,
-      ...(choice.finish_reason ? { finishReason: fromOpenAIFinish(choice.finish_reason, FORMATS.GEMINI) } : {}) }],
+    candidates,
     modelVersion: responseBody.model || "unknown",
     responseId: responseBody.id || `resp_${Date.now()}`,
     createTime: googleTimestamp(responseBody.created),
@@ -253,67 +266,60 @@ export function openAICompletionToClient(responseBody, sourceFormat, customToolN
 }
 
 
-function extractCustomToolInput(argumentsValue) {
-  const argumentsText = typeof argumentsValue === "string" ? argumentsValue : JSON.stringify(argumentsValue || {});
-  try {
-    const parsed = JSON.parse(argumentsText);
-    if (parsed && typeof parsed === "object" && typeof parsed.input === "string") return parsed.input;
-  } catch { /* raw freeform input */ }
-  return argumentsText;
-}
-
 export function openAICompletionToResponses(responseBody, customToolNames = null) {
-  const choice = responseBody?.choices?.[0];
+  const choices = responseBody?.choices;
+  const choice = choices?.length > 1 ? choices.find(item => (item.index ?? 0) === 0) || choices[0] : choices?.[0];
   if (!choice) return responseBody;
-  const customNames = customToolNames instanceof Set ? customToolNames : new Set(customToolNames || []);
+  const customNames = customToolNames instanceof Set ? customToolNames : restoredCustomNames(customToolNames);
 
   const message = choice.message || {};
+  const id = `resp_${responseBody.id || crypto.randomUUID()}`.replace(/^resp_chatcmpl-/, "resp_");
   const output = [];
 
   const incomplete = responsesIncompleteReason(choice.finish_reason);
   const failure = responsesSchemaError(choice.finish_reason);
   const status = failure ? "failed" : incomplete ? "incomplete" : "completed";
-  for (const { field, value, phase, start = 0 } of messageSegments(message, choice.finish_reason)) {
+  if (!failure) validateResponsesTools(message.tool_calls, choice.finish_reason);
+  let toolIds;
+  const appendReasoning = text => output.push({
+    id: `rs_${id}_${output.length}`, type: RESPONSES_ITEM.REASONING, status: "completed",
+    summary: [{ type: RESPONSES_ITEM.SUMMARY_TEXT, text }],
+  });
+  if (!failure) for (const { field, value, phase, start = 0 } of messageSegments(message, choice.finish_reason)) {
     if (field === "reasoning_content") {
-      output.push({
-        type: RESPONSES_ITEM.REASONING, status: "completed",
-        summary: [{ type: RESPONSES_ITEM.SUMMARY_TEXT, text: value }],
-      });
+      appendReasoning(value);
     } else if (field === "tool_calls") {
-      const fn = value.function || {};
-      const custom = customNames.has(fn.name);
+      output.push(bufferedResponsesTool(value, customNames, incomplete, toolIds ??= new Set(), choice.finish_reason));
+    } else if (field === "refusal") {
       output.push({
-        type: custom ? RESPONSES_ITEM.CUSTOM_TOOL_CALL : RESPONSES_ITEM.FUNCTION_CALL,
-        status: incomplete ? "incomplete" : "completed",
-        id: `${custom ? "ctc" : "fc"}_${value.id || ""}`,
-        call_id: value.id || "",
-        ...responsesToolIdentity(customToolNames, fn.name),
-        ...(custom
-          ? { input: extractCustomToolInput(fn.arguments) }
-          : { arguments: typeof fn.arguments === "string" ? fn.arguments : JSON.stringify(fn.arguments || {}) }),
+        id: `msg_${id}_${output.length}`, type: RESPONSES_ITEM.MESSAGE, status: "completed", role: ROLE.ASSISTANT,
+        content: [{ type: RESPONSES_ITEM.REFUSAL, refusal: value }],
       });
     } else {
-      output.push({
-        type: RESPONSES_ITEM.MESSAGE, status: "completed", role: ROLE.ASSISTANT,
-        ...(phase ? { phase } : {}),
-        content: [field === "refusal" ? { type: RESPONSES_ITEM.REFUSAL, refusal: value }
-          : { type: RESPONSES_ITEM.OUTPUT_TEXT, text: value, annotations: responsesAnnotations(message.annotations, start, value.length) }],
+      splitChatThinking({}, value, true, (text, thinking, offset) => {
+        if (thinking) return appendReasoning(text);
+        output.push({
+          id: `msg_${id}_${output.length}`, type: RESPONSES_ITEM.MESSAGE, status: "completed", role: ROLE.ASSISTANT,
+          ...(phase && offset + text.length === value.length ? { phase } : {}),
+          content: [{ type: RESPONSES_ITEM.OUTPUT_TEXT, text, annotations: responsesAnnotations(message.annotations, start + offset, text.length) }],
+        });
       });
     }
   }
+  if (incomplete && output.length) output.at(-1).status = "incomplete";
   const usage = toResponsesUsage(responseBody.usage, true);
 
   return {
-    id: `resp_${responseBody.id || ""}`.replace(/^resp_chatcmpl-/, "resp_"),
+    id,
     object: "response",
     created_at: responseBody.created || Math.floor(Date.now() / 1000),
     model: responseBody.model || "unknown",
     status,
     ...(typeof responseBody.service_tier === "string" ? { service_tier: responseBody.service_tier } : {}),
-    ...(incomplete ? { incomplete_details: { reason: incomplete } } : {}),
+    ...(incomplete ? { incomplete_details: responsesIncompleteDetails(incomplete) } : {}),
     background: false,
     error: incomplete === OPENAI_FINISH.CONTENT_FILTER ? responseBody[CLAUDE_REFUSAL_ERROR] ?? null : failure,
-    output: failure ? [] : output,
+    output,
     ...(usage ? { usage } : {}),
   };
 }
@@ -322,7 +328,15 @@ export function outputBudgetError(responseBody, sourceFormat, body = {}, ordered
   const gemini = isGoogleFormat(sourceFormat);
   const message = responseBody?.choices?.[0]?.message;
   const typedParts = gemini && Array.isArray(message?.content) ? openAIContentToGeminiParts(message) : null;
-  if (!isTruncatedEmptyCompletion(responseBody, gemini ? orderedGoogleParts || typedParts : null)) return null;
+  if (!isTruncatedEmptyCompletion(responseBody, gemini ? orderedGoogleParts?.[0] || typedParts : null)) return null;
+  // GenerateContent can expose MAX_TOKENS on one candidate while returning
+  // a usable answer on another. Do not discard the sibling as an empty turn.
+  if (gemini && responseBody?.choices?.length > 1) {
+    for (let i = 1; i < responseBody.choices.length; i++) {
+      const sibling = responseBody.choices[i].message || {};
+      if (sibling.tool_calls?.length || (orderedGoogleParts?.[i] || openAIContentToGeminiParts(sibling)).some(part => !part.thought)) return null;
+    }
+  }
   const param = sourceFormat === FORMATS.OPENAI_RESPONSES ? "max_output_tokens"
     : gemini ? "generationConfig.maxOutputTokens"
       : body.max_completion_tokens !== undefined ? "max_completion_tokens" : "max_tokens";

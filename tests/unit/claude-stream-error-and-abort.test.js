@@ -13,19 +13,13 @@ describe("claude-to-openai — mid-stream error events", () => {
       { type: "error", error: { type: "overloaded_error", message: "Overloaded" } },
       freshState()
     );
-    expect(out).not.toBeNull();
-    expect(out.length).toBe(2);
-    const text = JSON.stringify(out);
-    expect(text).toContain("overloaded_error");
-    expect(text).toContain("Overloaded");
-    // terminal STOP chunk present
-    expect(text).toContain('"finish_reason":"stop"');
+    expect(out).toMatchObject([{ error: { type: "overloaded_error", message: "Overloaded" } }]);
+    expect(out[0]).not.toHaveProperty("choices");
   });
 
-  it("marks finish sent so a later message_stop does not double-emit", () => {
+  it("does not let a later message_stop turn an error into success", () => {
     const state = freshState();
     claudeToOpenAIResponse({ type: "error", error: { message: "boom" } }, state);
-    expect(state.finishReasonSent).toBe(true);
     const after = claudeToOpenAIResponse({ type: "message_stop" }, state);
     expect(after).toBeNull();
   });

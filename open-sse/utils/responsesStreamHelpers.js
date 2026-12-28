@@ -2,9 +2,11 @@
 import { FORMATS } from "../translator/formats.js";
 import { formatSSE } from "./streamHelpers.js";
 import { parseSSEEvent, SSE_LIMITS } from "./sse.js";
-import { MAX_UPSTREAM_ACCOUNTING_BYTES } from "./error.js";
+import { MAX_UPSTREAM_ACCOUNTING_BYTES, requestRefusalDetails } from "./error.js";
 import { ERROR_EVENT_METADATA } from "../config/errorConfig.js";
-import { reportedUsageCost } from "../translator/concerns/usage.js";
+import { hasInvalidUsageCounters, mergeOpenAIUsage, reportedUsageCost } from "../translator/concerns/usage.js";
+import { toResponsesUsageEvidence } from "../translator/concerns/responsesUsage.js";
+import { normalizeGrokCliError } from "../translator/response/grok-cli.js";
 
 // Responses API events that signal the stream has reached a terminal state
 const OPENAI_RESPONSES_TERMINAL_EVENTS = new Set([
@@ -37,24 +39,8 @@ function completeUsage(usage) {
     (usage?.output_tokens !== undefined || usage?.completion_tokens !== undefined);
 }
 
-function mergeResponsesUsage(previous, next) {
-  if (!next || typeof next !== "object" || Array.isArray(next)) return previous;
-  if (!previous) return next;
-  if (completeUsage(next)) {
-    const cost = reportedUsageCost(previous);
-    return cost !== undefined && next.cost === undefined ? { ...next, cost } : next;
-  }
-  const merged = { ...previous, ...next };
-  const input = merged.input_tokens ?? merged.prompt_tokens;
-  const output = merged.output_tokens ?? merged.completion_tokens;
-  if (Number.isSafeInteger(input) && Number.isSafeInteger(output) && Number.isSafeInteger(input + output)) {
-    merged.total_tokens = input + output;
-  }
-  return merged;
-}
-
 // A stream may begin with the failure itself, without response.created.
-function consistentFailureIds(data, id) {
+function consistentResponseIds(data, id) {
   return (id == null || (typeof id === "string" && !!id.trim())) &&
     (data.response?.id == null || data.response.id === id) &&
     (data.response_id == null || data.response_id === id) &&
@@ -69,7 +55,7 @@ function pairedFailureReceipt(data, responseId, events) {
   const error = data.error ?? data.response?.error ?? data;
   const code = error.code ?? error.error_code;
   const id = responseId ?? data.response?.id ?? data.response_id ?? error.response_id;
-  if (!events || !consistentFailureIds(data, id) || (code == null && !error.message)) return null;
+  if (!events || !consistentResponseIds(data, id) || (code == null && !error.message)) return null;
   try {
     const frame = events.next().value;
     if (!frame || frame.data.length > MAX_UPSTREAM_ACCOUNTING_BYTES) return null;
@@ -77,7 +63,7 @@ function pairedFailureReceipt(data, responseId, events) {
     const response = next.response;
     if (getOpenAIResponsesEventName(frame.event, next) !== "response.failed" || !response?.error ||
         (response.status != null && response.status !== "failed") || (id != null && response.id !== id) ||
-        !consistentFailureIds(next, response.id)) return null;
+        !consistentResponseIds(next, response.id)) return null;
     const other = response.error;
     if ((other.code ?? other.error_code) !== code || (code == null && error.message !== other.message)) return null;
     return response.usage ?? next.usage ?? other.usage;
@@ -91,7 +77,7 @@ function pairedFailureReceipt(data, responseId, events) {
 // One lifecycle for native SSE, translated SSE and forced JSON. The input is
 // owned by JSON.parse. Hold only completed items, never partial tool arguments
 // or text deltas, when repairing an omitted/empty terminal output snapshot.
-export function createResponsesStreamState({ collectOutput = false } = {}) {
+export function createResponsesStreamState({ collectOutput = false, publicCodex = false, grokCli = false } = {}) {
   let items;
   let itemChars = 0;
   let nextItemIndex = 0;
@@ -100,12 +86,13 @@ export function createResponsesStreamState({ collectOutput = false } = {}) {
   let terminalUsage = null;
   let responseId;
   let sequence;
+  let filtered = 0;
   const completedItems = () => items
     ? [...items.entries()].sort(([left], [right]) => left - right).map(([, entry]) => entry.item)
     : [];
   return {
     get responseId() { return responseId; },
-    get nextSequence() { return sequence === undefined ? undefined : sequence + 1; },
+    get nextSequence() { return sequence === undefined ? (filtered ? 0 : undefined) : sequence + 1; },
     get usage() { return usage; },
     get terminal() { return terminal; },
     get hasFinalUsage() { return completeUsage(terminalUsage); },
@@ -124,26 +111,65 @@ export function createResponsesStreamState({ collectOutput = false } = {}) {
       if (type) data.type = type;
       const response = data.response && typeof data.response === "object" && !Array.isArray(data.response) ? data.response : null;
       const status = response?.status;
+      const id = response?.id ?? data.response_id;
       const incomplete = type === "response.incomplete" || status === "incomplete";
-      const cancelled = type === "response.cancelled" || status === "cancelled";
+      const cancelled = type === "response.cancelled" || type === "response.canceled" || status === "cancelled" || status === "canceled";
       const failed = type === "response.failed" || status === "failed" || cancelled ||
         data.error || (!incomplete && response?.error);
+      const numbered = Number.isSafeInteger(data.sequence_number) && data.sequence_number >= 0;
       let report = response?.usage ?? data.usage;
+      if (publicCodex && !failed && typeof type === "string" && (type === "response.metadata" ||
+          type === "response.subscription_usage" || type.startsWith("codex.") || type.startsWith("responsesapi."))) {
+        if (numbered) filtered++;
+        // Subscription balances and arbitrary telemetry are not receipts.
+        // Only accept counters explicitly bound to this known generation.
+        if (!terminal && report && type === "response.metadata" && responseId && responseId === id &&
+            consistentResponseIds(data, responseId)) {
+          const receipt = toResponsesUsageEvidence(report);
+          const cost = reportedUsageCost(report);
+          if (receipt || cost !== undefined) {
+            const counts = receipt || {};
+            if (cost !== undefined) counts.cost = cost;
+            if (hasInvalidUsageCounters(report)) counts.usage_invalid = true;
+            usage = mergeOpenAIUsage(usage, counts, true);
+          }
+        }
+        return null;
+      }
+      // Both top-level and nested identity have to agree. A foreign
+      // trailer cannot replace the response, its items or its accounting.
+      if (!consistentResponseIds(data, responseId ?? id)) {
+        if (terminal) return null;
+        // A first-frame prompt refusal is final even when a relay stamps
+        // a different outer ID. Keep only the native refusal, never its
+        // ambiguous usage, companion receipt, arbitrary output or policy.
+        if (responseId == null && failed && typeof response?.id === "string" && response.id.trim()) {
+          const refusal = requestRefusalDetails(response.error);
+          if (refusal) {
+            responseId = response.id;
+            const error = { code: refusal.code, message: refusal.message, type: refusal.type };
+            return { type: type === "error" ? type : "response.failed", ...(numbered && { sequence_number: data.sequence_number }),
+              response: { id: responseId, status: "failed", error } };
+          }
+        }
+        throw new TypeError("Mismatched upstream response identity");
+      }
       if (type === "error" || failed) {
         report ??= data.error?.usage ?? response?.error?.usage;
         if (!completeUsage(report) && (type === "error" || data.error)) {
-          report = mergeResponsesUsage(report, pairedFailureReceipt(data, responseId, bufferedEvents));
+          report = mergeOpenAIUsage(report, pairedFailureReceipt(data, responseId, bufferedEvents), true);
         }
+        // Pair native diagnostics before canonicalizing status or code.
+        if (grokCli) normalizeGrokCliError(data, eventName);
       }
 
       // During terminal grace only usage and real failures belong to this
       // result. A repeated completion must not erase its output or change an
       // incomplete response into a success.
-      if (terminal && responseId && response?.id && response.id !== responseId) return null;
       if (terminal && !failed && type !== "error") {
         if (report && (!type || type === "usage" || type === "response.usage" || OPENAI_RESPONSES_TERMINAL_EVENTS.has(type))) {
-          terminalUsage = mergeResponsesUsage(terminalUsage, report);
-          usage = mergeResponsesUsage(usage, report);
+          terminalUsage = mergeOpenAIUsage(terminalUsage, report, true);
+          usage = mergeOpenAIUsage(usage, report, true);
           if (usage) terminal.response.usage = usage;
           const tier = response?.service_tier ?? data.service_tier;
           if (typeof tier === "string" && tier) terminal.response.service_tier = tier;
@@ -151,9 +177,12 @@ export function createResponsesStreamState({ collectOutput = false } = {}) {
         return null;
       }
 
-      if (typeof response?.id === "string" && response.id) responseId = response.id;
-      if (Number.isSafeInteger(data.sequence_number)) sequence = data.sequence_number;
-      usage = mergeResponsesUsage(usage, report);
+      if (typeof id === "string" && id) responseId = id;
+      if (numbered) {
+        if (filtered && data.sequence_number >= filtered) data.sequence_number -= filtered;
+        sequence = data.sequence_number;
+      }
+      usage = mergeOpenAIUsage(usage, report, true);
       if (type === "error") {
         if (usage) data.usage = usage;
         return data;
@@ -180,10 +209,13 @@ export function createResponsesStreamState({ collectOutput = false } = {}) {
         if (items && !response.output?.length) response.output = completedItems();
         items = undefined;
         terminal = data;
-        terminalUsage = mergeResponsesUsage(null, report);
+        terminalUsage = mergeOpenAIUsage(null, report, true);
         if (usage) response.usage = usage;
       } else if (collectOutput && type === "response.output_item.done" && data.item) {
         if (typeof data.item !== "object" || Array.isArray(data.item)) throw new TypeError("Invalid upstream Responses output item");
+        // A provider can close an item without having finished it. Do
+        // not graft an in-progress operation onto a successful response.
+        if (data.item.status === "in_progress" || data.item.status === "queued") return data;
         items ??= new Map();
         const index = data.output_index ?? nextItemIndex;
         nextItemIndex = Math.max(nextItemIndex, index + 1);

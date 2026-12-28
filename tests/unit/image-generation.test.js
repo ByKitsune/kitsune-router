@@ -14,6 +14,8 @@ import { CODEX_CLI_VERSION } from "../../open-sse/config/clientVersions.js";
 import { handleImageGenerationCore } from "../../open-sse/handlers/imageGenerationCore.js";
 import * as imageDownload from "../../open-sse/translator/concerns/image.js";
 
+vi.mock("open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: (url, init) => globalThis.fetch(url, init) }));
+
 const originalFetch = global.fetch;
 const nativeCodexImage = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQWQAAAAASUVORK5CYII=";
 
@@ -35,8 +37,8 @@ describe("handleImageGenerationCore", () => {
 
   it("validates required prompt field", async () => {
     const result = await handleImageGenerationCore({
-      body: { model: "openai/dall-e-3" },
-      modelInfo: { provider: "openai", model: "dall-e-3" },
+      body: { model: "openai/gpt-image-2.5-flare" },
+      modelInfo: { provider: "openai", model: "gpt-image-2.5-flare" },
       credentials: { apiKey: "test-key" },
       log: null,
     });
@@ -59,7 +61,8 @@ describe("handleImageGenerationCore", () => {
     expect(result.error).toContain("does not support image generation");
   });
 
-  it("generates image with OpenAI format", async () => {
+  it("preserves the historical DALL-E URL response before retirement", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-05-01T00:00:00Z"));
     global.fetch.mockResolvedValueOnce(
       new Response(
         JSON.stringify({
@@ -104,7 +107,7 @@ describe("handleImageGenerationCore", () => {
               content: {
                 parts: [
                   { text: "Generated image" },
-                  { inlineData: { data: "base64imagedata" } },
+                  { inlineData: { data: nativeCodexImage } },
                 ],
               },
             },
@@ -132,7 +135,7 @@ describe("handleImageGenerationCore", () => {
 
     const responseBody = await result.response.json();
     expect(responseBody.data).toHaveLength(1);
-    expect(responseBody.data[0].b64_json).toBe("base64imagedata");
+    expect(responseBody.data[0].b64_json).toBe(nativeCodexImage);
   });
 
   it("generates image with Minimax format", async () => {
@@ -219,7 +222,7 @@ describe("handleImageGenerationCore", () => {
   it("generates image with SD WebUI format", async () => {
     global.fetch.mockResolvedValueOnce(
       new Response(
-        JSON.stringify({ images: ["base64sdwebui1", "base64sdwebui2"] }),
+        JSON.stringify({ images: [nativeCodexImage, "R0lGODlhAQABAAAAACwAAAAAAQABAAA="] }),
         { status: 200, headers: { "Content-Type": "application/json" } }
       )
     );
@@ -305,7 +308,7 @@ describe("handleImageGenerationCore", () => {
   });
 
   it("handles HuggingFace binary response", async () => {
-    const imageBuffer = new Uint8Array([0x89, 0x50, 0x4e, 0x47]); // PNG header
+    const imageBuffer = Buffer.from(nativeCodexImage, "base64");
     global.fetch.mockResolvedValueOnce(
       new Response(imageBuffer, {
         status: 200,
@@ -373,7 +376,7 @@ describe("handleImageGenerationCore", () => {
     global.fetch.mockResolvedValueOnce(
       new Response(
         JSON.stringify({
-          result: { image: "base64cloudflare" },
+          result: { image: nativeCodexImage },
           success: true,
           errors: [],
           messages: [],
@@ -411,14 +414,14 @@ describe("handleImageGenerationCore", () => {
     expect(requestBody.height).toBe(1536);
 
     const responseBody = await result.response.json();
-    expect(responseBody.data[0].b64_json).toBe("base64cloudflare");
+    expect(responseBody.data[0].b64_json).toBe(nativeCodexImage);
   });
 
   it("uses multipart form data for Cloudflare FLUX.2 models", async () => {
     global.fetch.mockResolvedValueOnce(
       new Response(
         JSON.stringify({
-          result: { image: "base64flux2" },
+          result: { image: nativeCodexImage },
           success: true,
         }),
         { status: 200, headers: { "Content-Type": "application/json" } }
@@ -447,7 +450,8 @@ describe("handleImageGenerationCore", () => {
     expect(form.get("steps")).toBe("4");
   });
 
-  it("resolves Cloudflare img2img and inpainting URL inputs before sending", async () => {
+  it("resolves historical Cloudflare img2img and inpainting URL inputs before sending", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-11-01T00:00:00Z"));
     const source = [137, 80, 78, 71, 1, 2, 3];
     const mask = [255, 216, 255, 4, 5, 6];
     const download = vi.spyOn(imageDownload, "fetchImageAsBase64")
@@ -456,7 +460,7 @@ describe("handleImageGenerationCore", () => {
     global.fetch
       .mockResolvedValueOnce(
         new Response(
-          JSON.stringify({ result: { image: "base64inpaint" }, success: true }),
+          JSON.stringify({ result: { image: nativeCodexImage }, success: true }),
           { status: 200, headers: { "Content-Type": "application/json" } }
         )
       );
@@ -500,7 +504,7 @@ describe("handleImageGenerationCore", () => {
 
     const result = await handleImageGenerationCore({
       body: { prompt: "test" },
-      modelInfo: { provider: "openai", model: "dall-e-3" },
+      modelInfo: { provider: "openai", model: "gpt-image-2.5-flare" },
       credentials: { apiKey: "test-key" },
       log: null,
     });
@@ -534,7 +538,7 @@ describe("handleImageGenerationCore", () => {
 
     const result = await handleImageGenerationCore({
       body: { prompt: "test" },
-      modelInfo: { provider: "openai", model: "dall-e-3" },
+      modelInfo: { provider: "openai", model: "gpt-image-2.5-flare" },
       credentials: { apiKey: "test-key" },
       log: null,
     });
@@ -559,7 +563,7 @@ describe("handleImageGenerationCore", () => {
 
     const result = await handleImageGenerationCore({
       body: { prompt: "test" },
-      modelInfo: { provider: "openai", model: "dall-e-3" },
+      modelInfo: { provider: "openai", model: "gpt-image-2.5-flare" },
       credentials: { apiKey: "test-key" },
       log: null,
       onRequestSuccess,

@@ -1,12 +1,13 @@
 // TOML filter engine tests — parity verified against upstream's stable
 // [[tests]] vectors from rtk-ai/rtk v1.2.1 src/filters/*.toml.
-import { describe, it, expect } from "vitest";
-import { readFileSync, readdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { afterEach, describe, it, expect, vi } from "vitest";
+import { readFileSync, readdirSync, mkdtempSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseFilterToml, applyTomlFilter, loadTomlFilters } from "../../open-sse/rtk/tomlEngine.js";
 import { autoDetectFilter } from "../../open-sse/rtk/autodetect.js";
+import { compressMessages } from "../../open-sse/rtk/index.js";
 
 const BUILTIN_DIR = join(dirname(fileURLToPath(import.meta.url)), "../../open-sse/rtk/custom-filters");
 
@@ -138,8 +139,38 @@ describe("loader + autodetect routing", () => {
 });
 
 describe("user filter dir is honored", () => {
-  it("loads a custom TOML from RTK_FILTERS_DIR", async () => {
-    const tmp = mkdtempSync(join(tmpdir(), "rtk-filters-"));
+  let tmp;
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    if (tmp) rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("does not let an incomplete filter claim every output and detects same-timestamp replacements", () => {
+    tmp = mkdtempSync(join(tmpdir(), "rtk-filters-"));
+    vi.stubEnv("RTK_FILTERS_DIR", tmp);
+    const filename = join(tmp, "command.toml");
+    const config = marker => `[filters.mine]\nmatch_command = "^mytool:"\nstrip_lines_matching = ["^${marker}"]\n`;
+    const timestamp = new Date("2026-03-01T12:00:00Z");
+    const text = ["mytool: results", "first".repeat(150), "later".repeat(150)].join("\n");
+    const compact = () => {
+      const body = { messages: [{ role: "tool", content: text }] };
+      compressMessages(body, true);
+      return body.messages[0].content;
+    };
+    writeFileSync(filename, '[filters.broken]\nstrip_lines_matching = ["^first"]\n');
+    expect(compact()).toBe(text);
+    writeFileSync(filename, config("first"));
+    utimesSync(filename, timestamp, timestamp);
+    expect(compact()).toBe(`mytool: results\n${"later".repeat(150)}`);
+    const next = join(tmp, "new");
+    writeFileSync(next, config("later"));
+    utimesSync(next, timestamp, timestamp);
+    renameSync(next, filename);
+    expect(compact()).toBe(`mytool: results\n${"first".repeat(150)}`);
+  });
+
+  it("loads a custom TOML from RTK_FILTERS_DIR", () => {
+    tmp = mkdtempSync(join(tmpdir(), "rtk-filters-"));
     writeFileSync(join(tmp, "mytool.toml"), `
 [filters.mytool]
 description = "test fixture"
@@ -147,15 +178,12 @@ match_command = "^mytool:"
 strip_lines_matching = ["^chatter"]
 on_empty = "mytool: nothing"
 `);
-    process.env.RTK_FILTERS_DIR = tmp;
-    delete globalThis.__rtkTomlCache;
+    vi.stubEnv("RTK_FILTERS_DIR", tmp);
     const defs = loadTomlFilters();
     const mine = defs.find((d) => d.__source.endsWith("mytool.toml"));
     expect(mine).toBeDefined();
 
     const out = applyTomlFilter(mine, "chatter line\nchatter line\n");
     expect(out).toBe("mytool: nothing");
-    delete process.env.RTK_FILTERS_DIR;
-    delete globalThis.__rtkTomlCache;
   });
 });

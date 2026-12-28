@@ -11,7 +11,11 @@ import { getModelsByProviderId, isAdvertisedModel } from "@/shared/constants/mod
 import { OAUTH_PROVIDERS, APIKEY_PROVIDERS, FREE_PROVIDERS, FREE_TIER_PROVIDERS, AI_PROVIDERS, isOpenAICompatibleProvider,
   isAnthropicCompatibleProvider, isCustomEmbeddingProvider, getProviderAlias } from "@/shared/constants/providers";
 import { filterEnabledConnections, visibleNoAuthProviderIds } from "@/shared/utils/modelPickerFilter";
-import { catalogModelKind, getProviderCustomModelRows, mediaModelChoices, providerModelKinds, providerModelPrefix, supportsChatAudio } from "@/shared/utils/providerCustomModels";
+import { catalogModelKind, declaredModelCaps, getProviderCustomModelRows, mediaModelChoices, providerModelKinds, providerModelPrefix, supportsChatAudio, validModelKeyPart } from "@/shared/utils/providerCustomModels";
+import { canonicalizeProviderId } from "open-sse/providers/identity.js";
+import { withDeclaredCapabilities } from "open-sse/providers/capabilities.js";
+import { getReviewedModelMetadata } from "open-sse/providers/metadata/reviewed.js";
+import { getCapabilityVerification } from "open-sse/providers/metadata/modelsDevCapabilityResolution.js";
 import { createDisabledModelMatcher, disabledModelIdsByProvider } from "@/shared/utils/disabledModels";
 import { connectionModelSelection, enabledModelId, hasAccountModelAllowlist, routableAccount } from "@/shared/utils/enabledModels";
 import { isConnectionPaused } from "@/shared/utils/quotaCaps";
@@ -24,32 +28,54 @@ const KEYLESS = visibleNoAuthProviderIds(Object.keys(AI_PROVIDERS).filter(id => 
 const EMPTY = [];
 const NO_ALIASES = {};
 const CATALOG_CONCURRENCY = 4;
+const OBJECT_TYPES = new Set(["model", "base", "fine-tuned"]);
+const explicitKind = row => row.kind || (OBJECT_TYPES.has(row.type) ? null : row.type);
 const providerAsModel = kind => kind === "webSearch" || kind === "webFetch";
 
-function availableProviders(connections, kind) {
-  const enabled = filterEnabledConnections(connections).filter(row => routableAccount(row) && !isConnectionPaused(row));
-  const configured = new Set(connections.map(row => row?.provider));
+function supportsKind(id, kind) {
+  const kinds = providerModelKinds(id);
+  return kinds.includes(kind) || (kind === "imageToText" && kinds.includes("llm") && !AI_PROVIDERS[id]?.hiddenKinds?.includes(kind));
+}
+
+function availableProviders(connections, kind, metadata) {
+  if (!metadata || metadata.failed) return EMPTY;
+  const configured = new Set(connections.map(row => canonicalizeProviderId(row?.provider)));
   const providers = new Map();
-  for (const connection of enabled) {
-    const id = connection.provider;
-    if (!id || !providerModelKinds(id).includes(kind)) continue;
+  for (const connection of filterEnabledConnections(connections)) {
+    const id = canonicalizeProviderId(connection.provider);
+    if (!id || !supportsKind(id, kind) || !routableAccount(connection) || isConnectionPaused(connection)) continue;
     if (!providers.has(id)) providers.set(id, []);
     providers.get(id).push(connection);
   }
   for (const id of KEYLESS) {
-    if (!configured.has(id) && providerModelKinds(id).includes(kind)) providers.set(id, EMPTY);
+    if (!configured.has(id) && supportsKind(id, kind)) providers.set(id, EMPTY);
   }
-  return [...providers].sort(([a], [b]) => (PROVIDER_ORDER.get(a) ?? Infinity) - (PROVIDER_ORDER.get(b) ?? Infinity));
+  const groups = [];
+  for (const [providerId, accounts] of providers) {
+    const info = AI_PROVIDERS[providerId];
+    const compatible = isOpenAICompatibleProvider(providerId) || isAnthropicCompatibleProvider(providerId) || isCustomEmbeddingProvider(providerId);
+    const node = compatible ? metadata.nodes.find(entry => entry.id === providerId) : null;
+    const primary = accounts[0];
+    const prefix = node?.prefix || primary?.providerSpecificData?.prefix;
+    if (compatible && !node && !prefix) continue;
+    const alias = compatible ? providerModelPrefix(providerId, prefix, metadata.nodes) : getProviderAlias(providerId);
+    const disabled = createDisabledModelMatcher(providerId, disabledModelIdsByProvider(metadata.disabled, providerId, alias));
+    if (disabled("*")) continue;
+    groups.push({ providerId, accounts, info, compatible, alias, disabled,
+      apiType: node?.apiType || primary?.providerSpecificData?.apiType,
+      name: node?.name || info?.name || primary?.name || alias });
+  }
+  return groups.sort((a, b) => (PROVIDER_ORDER.get(a.providerId) ?? Infinity) - (PROVIDER_ORDER.get(b.providerId) ?? Infinity));
 }
 
 function catalogRequests(providers, kind) {
   if (providerAsModel(kind)) return [];
   const first = [], rest = [];
-  for (const [id, connections] of providers) {
-    if (isCustomEmbeddingProvider(id)) continue;
-    if (id === "kilocode" && kind === "llm") first.push([id, "/api/providers/kilo/free-models"]);
-    for (const [index, connection] of connections.entries()) {
-      if (connection.id) (index ? rest : first).push([id, `/api/providers/${encodeURIComponent(connection.id)}/models`]);
+  for (const { providerId, accounts } of providers) {
+    if (isCustomEmbeddingProvider(providerId)) continue;
+    if (providerId === "kilocode" && kind === "llm") first.push([providerId, "/api/providers/kilo/free-models"]);
+    for (const [index, connection] of accounts.entries()) {
+      if (connection.id) (index ? rest : first).push([connection, `/api/providers/${encodeURIComponent(connection.id)}/models`]);
     }
   }
   return first.concat(rest);
@@ -57,21 +83,13 @@ function catalogRequests(providers, kind) {
 
 // Model IDs are not a cross-service identity. Resolve the requested service
 // before deduplication, including when two enabled accounts disagree on kind.
-function buildGroup(providerId, connections, kind, metadata, live, aliases, getCaps, capFilter) {
-  const info = AI_PROVIDERS[providerId];
-  const compatible = isOpenAICompatibleProvider(providerId) || isAnthropicCompatibleProvider(providerId) || isCustomEmbeddingProvider(providerId);
-  const node = compatible ? metadata.nodes.find(entry => entry.id === providerId) : null;
-  const primary = connections[0];
-  const prefix = node?.prefix || primary?.providerSpecificData?.prefix;
-  if (compatible && !node && !prefix) return null;
-  const alias = compatible ? providerModelPrefix(providerId, prefix, metadata.nodes) : getProviderAlias(providerId);
+function buildGroup(provider, kind, metadata, catalogs, aliases, getCaps, capFilter) {
+  const { providerId, accounts, info, compatible, name, alias, disabled, apiType } = provider;
   const storage = compatible ? providerId : alias;
-  const name = node?.name || info?.name || primary?.name || alias;
   const group = { providerId, name, alias, color: info?.color, models: [] };
-  const disabled = createDisabledModelMatcher(providerId, disabledModelIdsByProvider(metadata.disabled, providerId, alias));
   if (providerAsModel(kind)) {
     if (disabled(kind === "webSearch" ? "search" : "fetch")) return null;
-    group.models.push({ id: providerId, name, value: providerId, kind });
+    group.models.push({ id: providerId, providerId, name, value: providerId, kind });
     return group;
   }
 
@@ -79,16 +97,43 @@ function buildGroup(providerId, connections, kind, metadata, live, aliases, getC
   const custom = getProviderCustomModelRows({ providerAlias: storage, displayAlias: alias, type: null,
     customModels: metadata.custom, modelAliases: aliases, includeLegacyAliases: kind === "llm" });
   const selections = new Set();
-  let restricted = connections.length > 0;
-  for (const connection of connections) {
-    const values = connectionModelSelection(connection);
-    if (!values) { restricted = false; continue; }
-    for (const value of values) {
-      const id = enabledModelId(value, providerId, connection.providerSpecificData?.prefix);
-      if (id) selections.add(id);
+  const strict = hasAccountModelAllowlist(providerId);
+  let literalIds;
+  let restricted = accounts.length > 0;
+  let eligible = !accounts.length;
+  const live = [];
+  const free = catalogs?.get(providerId);
+  if (free) live.push(free);
+  for (const account of accounts) {
+    const rows = catalogs?.get(account);
+    if (rows === null) continue; // Explicit account refusal, not a catalog outage.
+    eligible = true;
+    const values = connectionModelSelection(account);
+    if (!values) {
+      restricted = false;
+      if (rows?.length) live.push(rows);
+      continue;
     }
+    const prefix = account.providerSpecificData?.prefix || (strict ? undefined : alias);
+    const allowed = rows?.length ? new Set() : null;
+    let liveIds;
+    const literal = id => {
+      if (!literalIds) {
+        literalIds = new Set(registered.map(row => row.id));
+        if (!strict) for (const row of custom) if (row.source === "custom") literalIds.add(row.id);
+      }
+      if (literalIds.has(id)) return true;
+      if (strict || !rows?.length) return false;
+      liveIds ??= new Set(rows.map(row => row.id));
+      return liveIds.has(id);
+    };
+    for (const value of values) {
+      const id = enabledModelId(value, providerId, prefix, literal);
+      if (id) { selections.add(id); allowed?.add(id); }
+    }
+    if (allowed) live.push(rows.filter(row => allowed.has(row.id)));
   }
-  const enforce = restricted && hasAccountModelAllowlist(providerId);
+  if (!eligible) return null;
   const seen = new Set();
   const knownKinds = new Map();
   const recordKind = (id, service) => {
@@ -107,35 +152,59 @@ function buildGroup(providerId, connections, kind, metadata, live, aliases, getC
       chatDeclarations.set(row.id, sibling ? { ...sibling, ...row.caps } : row.caps);
     }
   }
-  const apiType = node?.apiType || primary?.providerSpecificData?.apiType;
   const chatPicker = kind === "llm" || kind === "imageToText";
+  const observed = new Map();
+  // A live media-only declaration must also govern fallback rows from an
+  // alias or enabledModels, even if its opaque ID looks like a chat model.
+  for (const rows of live) {
+    for (const row of rows) {
+      const service = explicitKind(row);
+      if (service) recordKind(row.id, service);
+    }
+  }
+  // Only use this service's live facts. Account priority, not response
+  // completion order, breaks ties between identical native IDs.
+  for (const rows of live) {
+    for (const row of rows) {
+      const service = explicitKind(row) || knownKinds.get(row.id) || catalogModelKind(row);
+      if (service !== kind && !(chatPicker && (service === "llm" || service === "imageToText"))) continue;
+      if (!observed.has(row.id) || (service === kind && observed.get(row.id).service !== kind)) observed.set(row.id, { row, service });
+    }
+  }
   const add = (row, service, isCustom = false) => {
     const id = row.id;
-    if (typeof id !== "string" || !id.trim() || seen.has(id)) return;
+    if (seen.has(id) || !validModelKeyPart(id) || id !== id.trim()) return;
     if (service !== kind && !(chatPicker && (service === "llm" || service === "imageToText"))) return;
-    if (disabled(id) || (enforce && !selections.has(id))) return;
-    if (!isAdvertisedModel(providerId, isCustom ? { id, isCustom: true } : row, undefined, service)) return;
+    if (disabled(id) || (restricted && (strict || !isCustom) && !selections.has(id))) return;
+    const explicitOverride = isCustom && (row.source !== "legacyAlias" || row.alias === id);
+    if (!isAdvertisedModel(providerId, explicitOverride ? { id, isCustom: true } : row, undefined, service)) return;
     const value = `${alias}/${id}`;
     let caps;
     if (chatPicker) {
-      const effective = getCaps(`${providerId}/${id}`);
-      caps = effective;
-      // Match routing: an explicit chat denial wins over a same-ID
-      // image-to-text declaration, even on a later live/registry duplicate.
+      caps = getCaps(`${providerId}/${id}`);
+      const observedRow = observed.get(id);
       const declared = chatDeclarations.get(id);
-      if (declared) {
-        caps = { ...effective };
-        for (const key of ["vision", "audioInput", "reasoning"]) {
-          if (typeof declared[key] === "boolean") caps[key] = declared[key];
+      if (observedRow || declared || service === "imageToText") {
+        const metadata = getReviewedModelMetadata(providerId, id);
+        const facts = observedRow && declaredModelCaps(observedRow.row);
+        if (facts && metadata?.limits?.tokenLimitsReference) {
+          delete facts.contextWindow;
+          delete facts.maxInput;
+          delete facts.maxOutput;
         }
+        // A live partial row cannot erase an independent custom limit or
+        // override a negative chat declaration with a vision sibling.
+        const vision = service === "imageToText" || observedRow?.service === "imageToText";
+        caps = withDeclaredCapabilities({ ...caps, ...(vision && { vision: true }), ...facts }, declared, providerId, id);
+        caps = { ...caps, capabilityVerification: getCapabilityVerification(providerId, id, caps, metadata, declared) };
       }
-      if (caps?.audioInput && !supportsChatAudio(providerId, id, apiType)) caps = { ...caps, audioInput: false };
+      if (caps?.audioInput && !supportsChatAudio(providerId, id, apiType, declared?.upstreamApi)) caps = { ...caps, audioInput: false };
       if (kind === "imageToText" && caps?.vision !== true) return;
     }
     if (capFilter && caps?.[capFilter] !== true) return;
     const displayName = row.name || row.alias;
     seen.add(id);
-    group.models.push({ id, value, kind: service, name: typeof displayName === "string" ? displayName : id,
+    group.models.push({ id, providerId, value, kind: service, name: typeof displayName === "string" ? displayName : id,
       ...(isCustom || row.isCustom === true ? { isCustom: true } : {}), caps });
   };
 
@@ -144,10 +213,7 @@ function buildGroup(providerId, connections, kind, metadata, live, aliases, getC
   if (chatPicker) {
     for (const row of custom) if (row.source === "custom" && row.type !== kind) add(row, row.type, true);
   }
-  for (const row of live) {
-    const service = !row.kind && !row.type && knownKinds.has(row.id) ? knownKinds.get(row.id) : catalogModelKind(row);
-    add(row, service);
-  }
+  for (const { row, service } of observed.values()) add(row, service);
   // Cursor's authenticated catalog replaces its static fallback, not explicit
   // user declarations. Other providers expose additive live suggestions.
   if (providerId !== "cursor" || !live.length) {
@@ -157,10 +223,10 @@ function buildGroup(providerId, connections, kind, metadata, live, aliases, getC
     }
   }
   for (const row of custom) {
-    if (row.source !== "legacyAlias" || (registered.length && !compatible && !info?.passthroughModels && row.alias !== row.id)) continue;
+    if (row.source !== "legacyAlias") continue;
     add(row, knownKinds.get(row.id) || catalogModelKind({ id: row.id }), true);
   }
-  for (const id of selections) add({ id }, knownKinds.get(id) || catalogModelKind({ id }));
+  for (const id of selections) add({ id }, knownKinds.get(id) || (isCustomEmbeddingProvider(providerId) ? "embedding" : catalogModelKind({ id })));
   // Bare media-provider aliases resolve as model names on a different
   // provider. Only offer a qualified default the registry actually declares.
   if (!group.models.length && (kind === "tts" || kind === "image")) {
@@ -172,29 +238,42 @@ function buildGroup(providerId, connections, kind, metadata, live, aliases, getC
 
 async function readJson(url, signal) {
   const response = await fetch(url, { signal, cache: "no-store" });
-  if (!response.ok) throw new Error(`Catalog HTTP ${response.status}`);
-  return response.json();
+  if (!response.ok || response.status === 206 || response.headers?.has("content-range")) {
+    throw Object.assign(new Error(`Catalog HTTP ${response.status}`), { refused: response.headers?.get("x-should-retry") === "false" });
+  }
+  const data = await response.json();
+  if (!data || data.error || data.success === false) throw new Error("Invalid catalog");
+  return data;
 }
 
 export default function ModelSelectModal({
-  isOpen, onClose, onSelect, onDeselect, selectedModel, activeProviders = EMPTY,
+  isOpen, onClose, onSelect, onSelectAll, onDeselect, selectedModel, activeProviders = EMPTY,
   title = "Select Model", modelAliases = NO_ALIASES, kindFilter = null, capFilter = null,
   addedModelValues = EMPTY, closeOnSelect = true,
 }) {
   const { getCaps } = useModelCaps();
-  const [searchQuery, setSearchQuery] = useState("");
+  const [search, setSearch] = useState(null);
   const [catalog, setCatalog] = useState(null);
   const [liveCatalog, setLiveCatalog] = useState(null);
   const [comboCatalog, setComboCatalog] = useState(null);
   const [reload, setReload] = useState(0);
   const kind = kindFilter || "llm";
+  const searchScope = useMemo(() => ({ isOpen, kindFilter, capFilter }), [isOpen, kindFilter, capFilter]);
+  const searchQuery = search?.scope === searchScope ? search.value : "";
   const offerCombos = !kindFilter && !capFilter;
-  const providers = useMemo(() => availableProviders(activeProviders, kind), [activeProviders, kind]);
-  const requests = useMemo(() => catalogRequests(providers, kind), [providers, kind]);
   const session = useMemo(() => ({ isOpen, reload }), [isOpen, reload]);
-  const scope = useMemo(() => ({ session, requests }), [session, requests]);
   const metadata = catalog?.session === session ? catalog : null;
-  const live = liveCatalog?.scope === scope ? liveCatalog.rows : null;
+  const providers = useMemo(() => availableProviders(activeProviders, kind, metadata), [activeProviders, kind, metadata]);
+  const scope = useMemo(() => ({ session, requests: catalogRequests(providers, kind) }), [session, providers, kind]);
+  const live = liveCatalog?.scope === scope ? liveCatalog : null;
+  const discovering = !!scope.requests.length && !live?.complete;
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const refresh = () => setReload(value => value + 1);
+    window.addEventListener("customModelChanged", refresh);
+    return () => window.removeEventListener("customModelChanged", refresh);
+  }, [isOpen]);
 
   useEffect(() => {
     if (!session.isOpen) return;
@@ -204,7 +283,9 @@ export default function ModelSelectModal({
       readJson("/api/provider-nodes", signal), readJson("/api/models/custom", signal),
       readJson("/api/models/disabled", signal),
     ]).then(([nodes, custom, disabled]) => {
-      if (!Array.isArray(custom.models) || !Array.isArray(nodes.nodes) || !disabled.disabled || typeof disabled.disabled !== "object") throw new Error();
+      if (!Array.isArray(custom.models) || !Array.isArray(nodes.nodes) || !nodes.nodes.every(node => typeof node?.id === "string")
+        || !disabled.disabled || typeof disabled.disabled !== "object"
+        || Array.isArray(disabled.disabled) || !Object.values(disabled.disabled).every(Array.isArray)) throw new Error();
       if (!signal.aborted) setCatalog({ session, nodes: nodes.nodes, custom: custom.models, disabled: disabled.disabled });
     }).catch(() => {
       if (!signal.aborted) setCatalog({ session, failed: true });
@@ -216,7 +297,8 @@ export default function ModelSelectModal({
     if (!session.isOpen || !offerCombos) return;
     const controller = new AbortController();
     readJson("/api/combos", controller.signal).then(data => {
-      if (!controller.signal.aborted) setComboCatalog({ session, rows: data.combos.filter(combo => !combo.kind || combo.kind === "llm") });
+      if (!controller.signal.aborted) setComboCatalog({ session, rows: data.combos.filter(combo =>
+        typeof combo?.name === "string" && (!combo.kind || combo.kind === "llm")) });
     }).catch(() => {
       if (!controller.signal.aborted) setComboCatalog({ session, rows: EMPTY });
     });
@@ -228,51 +310,54 @@ export default function ModelSelectModal({
     const controller = new AbortController();
     const { signal } = controller;
     const queue = scope.requests.values();
-    const seen = new Map();
     const worker = async () => {
-      for (const [provider, url] of queue) {
+      for (const [source, url] of queue) {
         if (signal.aborted) break;
-        let data;
-        try { data = await readJson(url, signal); }
-        catch { continue; } // A failed account does not cancel its siblings or the static fallback.
-        if (signal.aborted || !Array.isArray(data.models)) continue;
-        if (!seen.has(provider)) seen.set(provider, new Set());
-        const known = seen.get(provider);
-        const additions = [];
-        for (const row of data.models) {
-          if (typeof row?.id !== "string" || !row.id.trim()) continue;
-          const key = `${catalogModelKind(row)}|${row.id}`;
-          if (known.has(key)) continue;
-          known.add(key);
-          additions.push(row);
+        let rows;
+        try {
+          const data = await readJson(url, signal);
+          if (!Array.isArray(data.models) || (source.id && data.connectionId && data.connectionId !== source.id)
+            || (source.provider && data.provider && canonicalizeProviderId(data.provider) !== canonicalizeProviderId(source.provider))) continue;
+          rows = data.models.filter(row => validModelKeyPart(row?.id) && row.id === row.id.trim());
+          if (!rows.length) continue;
+        } catch (error) {
+          if (!error.refused) continue; // A transient miss leaves the static fallback and siblings available.
+          rows = null;
         }
-        if (additions.length) setLiveCatalog(previous => {
-          const rows = previous?.scope === scope ? previous.rows : null;
-          return { scope, rows: { ...rows, [provider]: (rows?.[provider] || EMPTY).concat(additions) } };
+        if (!signal.aborted) setLiveCatalog(previous => {
+          const catalogs = new Map(previous?.scope === scope ? previous.catalogs : undefined);
+          catalogs.set(source, rows);
+          return { scope, catalogs };
         });
       }
     };
-    for (let index = 0; index < Math.min(CATALOG_CONCURRENCY, scope.requests.length); index++) void worker();
+    Promise.all(Array.from({ length: Math.min(CATALOG_CONCURRENCY, scope.requests.length) }, worker)).then(() => {
+      if (!signal.aborted) setLiveCatalog(previous => ({
+        scope, catalogs: previous?.scope === scope ? previous.catalogs : null, complete: true,
+      }));
+    });
     return () => controller.abort();
   }, [scope]);
 
   const groups = useMemo(() => {
     if (!metadata || metadata.failed) return EMPTY;
     const result = [];
-    for (const [id, connections] of providers) {
-      const group = buildGroup(id, connections, kind, metadata, live?.[id] || EMPTY, modelAliases, getCaps, capFilter);
+    for (const provider of providers) {
+      const group = buildGroup(provider, kind, metadata, live?.catalogs, modelAliases, getCaps, capFilter);
       if (group) result.push(group);
     }
     return result;
-  }, [metadata, providers, kind, live, modelAliases, getCaps, capFilter]);
+  }, [metadata, providers, kind, live?.catalogs, modelAliases, getCaps, capFilter]);
   const added = useMemo(() => new Set(addedModelValues), [addedModelValues]);
   const query = searchQuery.trim().toLowerCase();
   const visibleGroups = useMemo(() => {
     const result = [];
     for (const group of groups) {
-      const matchesProvider = !query || group.name.toLowerCase().includes(query) || group.alias.toLowerCase().includes(query);
+      const matchesProvider = !query || group.name.toLowerCase().includes(query) || group.alias.toLowerCase().includes(query)
+        || group.providerId.toLowerCase().includes(query);
       const models = matchesProvider ? group.models.slice() : group.models.filter(model =>
-        model.name.toLowerCase().includes(query) || model.value.toLowerCase().includes(query));
+        model.name.toLowerCase().includes(query) || model.value.toLowerCase().includes(query)
+        || `${group.providerId}/${model.id}`.toLowerCase().includes(query));
       if (!models.length) continue;
       models.sort((a, b) => Number(added.has(b.value)) - Number(added.has(a.value)) || a.name.localeCompare(b.name));
       result.push({ ...group, models });
@@ -281,7 +366,7 @@ export default function ModelSelectModal({
   }, [groups, query, added]);
   const combos = offerCombos && comboCatalog?.session === session
     ? comboCatalog.rows.filter(combo => !query || combo.name.toLowerCase().includes(query)) : EMPTY;
-  const close = () => { setSearchQuery(""); onClose(); };
+  const close = () => { setSearch(null); onClose(); };
   const choose = model => {
     if (added.has(model.value) && onDeselect) onDeselect(model);
     else onSelect(model);
@@ -308,8 +393,17 @@ export default function ModelSelectModal({
       {capFilter === "audioInput" && <p className="mb-3 text-xs leading-5 text-text-muted">Only chat models with audio input are eligible. Transcription models use a separate endpoint.</p>}
       {selectedModel && <ModelLifecycleBadge route={modelAliases[selectedModel] || selectedModel} kind={kindFilter} showRoute />}
       <input type="search" aria-label="Search models..." placeholder="Search models..." value={searchQuery} autoFocus
-        onChange={event => setSearchQuery(event.target.value)}
+        onChange={event => setSearch({ scope: searchScope, value: event.target.value })}
         className="mb-3 min-h-10 w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-primary/40" />
+      {onSelectAll && <button type="button"
+        disabled={discovering || !visibleGroups.length} aria-busy={discovering}
+        onClick={() => {
+          onSelectAll(visibleGroups.flatMap(group => group.models));
+          close();
+        }}
+        className="mb-3 min-h-10 rounded-lg bg-primary px-3 text-sm font-medium text-[var(--color-on-primary)] hover:bg-primary-hover focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-50">
+        {query ? "Add matching models" : "Add all active models"}
+      </button>}
       {!metadata ? <p role="status" className="text-sm text-text-muted">Fetching...</p> : metadata.failed ? (
         <div role="alert" className="flex items-center gap-2 text-sm text-red-500">
           Failed to fetch models
@@ -334,7 +428,9 @@ export default function ModelSelectModal({
               <div className="flex flex-wrap gap-1.5">{group.models.map(option)}</div>
             </div>
           ))}
-          {!visibleGroups.length && !combos.length && <p role="status" className="py-4 text-center text-sm text-text-muted">No models found</p>}
+          {discovering || (offerCombos && comboCatalog?.session !== session)
+            ? <p role="status" className="py-2 text-center text-sm text-text-muted">Fetching...</p>
+            : !visibleGroups.length && !combos.length && <p role="status" className="py-4 text-center text-sm text-text-muted">No models found</p>}
         </div>
       )}
     </Modal>
@@ -345,6 +441,7 @@ ModelSelectModal.propTypes = {
   isOpen: PropTypes.bool.isRequired,
   onClose: PropTypes.func.isRequired,
   onSelect: PropTypes.func.isRequired,
+  onSelectAll: PropTypes.func,
   onDeselect: PropTypes.func,
   selectedModel: PropTypes.string,
   activeProviders: PropTypes.arrayOf(PropTypes.shape({ provider: PropTypes.string.isRequired })),

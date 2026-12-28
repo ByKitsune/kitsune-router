@@ -6,20 +6,23 @@
  */
 import { register } from "../index.js";
 import { FORMATS } from "../formats.js";
-import { convertResponsesApiFormat, isVisibleResponsePart, normalizeToolParameters, visibleResponseContent } from "../formats/responsesApi.js";
-import { isCodexAudioRoute, isInlineChatWav } from "../concerns/requestMedia.js";
+import { convertResponsesApiFormat, normalizeToolParameters, visibleResponseContent } from "../formats/responsesApi.js";
+import { extractReasoningText } from "../concerns/reasoning.js";
+import { safeParseJSON } from "../concerns/json.js";
+import { isResponsesAudioRoute, isInlineChatWav } from "../concerns/requestMedia.js";
 import { encodeDataUri } from "../concerns/image.js";
 import { ROLE, OPENAI_BLOCK, RESPONSES_ITEM, RESPONSES_TOOL, TOOL_ERROR_PREFIX } from "../schema/index.js";
 import { normalizeMediaPart, splitToolResultContent } from "../concerns/multimodal.js";
 import { expandToolResultMessages } from "../concerns/toolCall.js";
 import { translateOpenAIToolChoice } from "../concerns/openAIToolChoice.js";
 import { readOutputTokenCap } from "../formats/maxTokens.js";
-import { responsesCallIdMapper } from "../concerns/responsesCallId.js";
+import { normalizeFunctionArguments, responsesCallIdMapper } from "../concerns/responsesCallId.js";
 import { isGpt62Model, usesOpenAIModernPromptCache } from "../../config/models.js";
 import { stripThinkingSuffix } from "../concerns/thinkingUnified.js";
 
-export function openaiResponsesToOpenAIRequest(model, body, stream) {
-  return convertResponsesApiFormat(body, { model, stream });
+export function openaiResponsesToOpenAIRequest(model, body, stream, credentials, provider, capabilities, preserveCallerCache) {
+  const preserveClaudeCache = preserveCallerCache === true && (provider === "anthropic" || provider === "claude");
+  return convertResponsesApiFormat(body, { model, stream, preserveClaudeCache });
 }
 
 /**
@@ -36,27 +39,34 @@ function buildReasoningInputItem(msg) {
     (typeof msg.reasoning?.encrypted_content === "string" && msg.reasoning.encrypted_content) ||
     "";
 
-  let summaryText = "";
-  if (typeof msg.reasoning_content === "string" && msg.reasoning_content.trim()) {
-    summaryText = msg.reasoning_content;
-  } else if (typeof msg.reasoning === "string" && msg.reasoning.trim()) {
-    summaryText = msg.reasoning;
-  } else if (Array.isArray(msg.reasoning_details)) {
-    summaryText = msg.reasoning_details
-      .map((d) => !isVisibleResponsePart(d) ? "" : typeof d.text === "string" ? d.text : typeof d.content === "string" ? d.content : "")
-      .filter(Boolean)
-      .join("\n");
-  }
-
-  if (!encrypted && !summaryText) return null;
+  const summaryText = extractReasoningText(msg);
+  const readable = !!summaryText.trim();
+  if (!encrypted && !readable) return null;
 
   const item = { type: RESPONSES_ITEM.REASONING };
-  if (summaryText) {
+  if (readable) {
     item.summary = [{ type: RESPONSES_ITEM.SUMMARY_TEXT, text: summaryText }];
   }
   // encrypted_content is the continuity token for store=false backends
   if (encrypted) item.encrypted_content = encrypted;
   return item;
+}
+
+// The Responses reply codec wraps a custom call in a Chat function taking
+// exactly {input: string}. Only an unambiguous current declaration can undo
+// that wrapper; a function that happens to have an `input` argument cannot.
+function replayableCustomNames(tools) {
+  if (!Array.isArray(tools) || !tools.some(tool => tool?.type === RESPONSES_TOOL.CUSTOM)) return null;
+  const names = new Set();
+  for (const tool of tools) {
+    if (tool?.type !== RESPONSES_TOOL.CUSTOM || tool.namespace != null || tool.function != null) continue;
+    const name = tool.custom?.name ?? tool.name;
+    if (typeof name === "string" && name.trim() && (tool.name == null || tool.name === name)) names.add(name);
+  }
+  for (const tool of tools) {
+    if (tool?.type !== RESPONSES_TOOL.CUSTOM) names.delete(tool?.function?.name ?? tool?.name);
+  }
+  return names;
 }
 
 /**
@@ -86,6 +96,7 @@ export function openaiToOpenAIResponsesRequest(model, body, stream, credentials,
   let hasSystemMessage = false;
   const messages = body.messages || [];
   const clampCallId = responsesCallIdMapper({ messages });
+  let customNames;
   let customCalls;
   let pendingToolMedia = [];
   const flushToolMedia = () => {
@@ -131,7 +142,7 @@ export function openaiToOpenAIResponsesRequest(model, body, stream, credentials,
           ? visible.map(c => {
             if (c.type === OPENAI_BLOCK.INPUT_AUDIO || c.type === OPENAI_BLOCK.AUDIO_URL ||
                 c.type === OPENAI_BLOCK.INPUT_VIDEO || c.type === OPENAI_BLOCK.VIDEO_URL) {
-              if (msg.role === ROLE.USER && isCodexAudioRoute(provider, model) && isInlineChatWav(c)) {
+              if (msg.role === ROLE.USER && isResponsesAudioRoute(provider, model, credentials) && isInlineChatWav(c)) {
                 return { type: OPENAI_BLOCK.INPUT_AUDIO, audio_url: encodeDataUri("audio/wav", c.input_audio.data) };
               }
               // The registry guard reports the original path; direct codec
@@ -169,7 +180,7 @@ export function openaiToOpenAIResponsesRequest(model, body, stream, credentials,
       // Only push a message block if content is non-empty.
       // Assistant messages with only tool_calls have content: null — skip the
       // message block in that case; the tool_calls are pushed separately below.
-      if (content.length > 0) {
+      if (content.length > 0 && !(msg.role === ROLE.ASSISTANT && msg.content === "" && msg.tool_calls?.length)) {
         result.input.push({
           type: RESPONSES_ITEM.MESSAGE,
           role: msg.role,
@@ -182,19 +193,36 @@ export function openaiToOpenAIResponsesRequest(model, body, stream, credentials,
     if (msg.role === ROLE.ASSISTANT && msg.tool_calls) {
       for (const tc of msg.tool_calls) {
         if (!tc) continue;
-        if (tc.type === RESPONSES_TOOL.CUSTOM && tc.custom) {
+        let custom = tc.type === RESPONSES_TOOL.CUSTOM ? tc.custom : null;
+        if (!custom && tc.type === OPENAI_BLOCK.FUNCTION && tc.function) {
+          if (customNames === undefined) customNames = replayableCustomNames(body.tools);
+          if (customNames?.has(tc.function.name)) {
+            const wrapped = safeParseJSON(tc.function.arguments, null);
+            if (typeof wrapped?.input === "string" && Object.keys(wrapped).length === 1) {
+              custom = { name: tc.function.name, input: wrapped.input };
+            }
+          }
+        }
+        const name = (custom || tc.function)?.name;
+        if (typeof name !== "string" || !name.trim()) {
+          throw Object.assign(new Error("A tool call in Chat history requires a name."),
+            { code: "unsupported_parameter", param: "messages.tool_calls" });
+        }
+        if (custom) {
           (customCalls ??= new Set()).add(tc.id);
           result.input.push({
             type: RESPONSES_ITEM.CUSTOM_TOOL_CALL, call_id: clampCallId(tc.id),
-            name: tc.custom.name, input: tc.custom.input,
+            name, input: custom.input,
           });
           continue;
         }
+        customCalls?.delete(tc.id);
+        const args = normalizeFunctionArguments(tc.function?.arguments);
         result.input.push({
           type: RESPONSES_ITEM.FUNCTION_CALL,
           call_id: clampCallId(tc.id),
-          name: tc.function?.name || "_unknown",
-          arguments: tc.function?.arguments || "{}"
+          name,
+          arguments: typeof args === "string" ? args : JSON.stringify(args ?? {})
         });
       }
     }

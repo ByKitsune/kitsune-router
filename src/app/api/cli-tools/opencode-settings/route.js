@@ -29,6 +29,20 @@ export async function GET() {
   }
 }
 
+function checkModelEndpoints(provider, fields, endpoint) {
+  function check(settings) {
+    for (const url of [settings?.[fields.settings]?.baseURL, settings?.provider?.api]) {
+      if (url !== undefined && normalizeProviderNodeBaseUrl(url) !== endpoint) {
+        throw new CliConfigError("An OpenCode model specifies a different gateway. Review its endpoint before applying a provider key.", 409);
+      }
+    }
+  }
+  for (const model of Object.values(provider.models || {})) {
+    check(model);
+    if (model?.variants) for (const variant of Object.values(model.variants)) check(variant);
+  }
+}
+
 // POST - Apply Kitsune Router as openai-compatible provider (multi-model support)
 export async function POST(request) {
   try {
@@ -43,7 +57,7 @@ export async function POST(request) {
     if (!selection) return NextResponse.json({ error: "At least one model is required" }, { status: 400 });
 
     const explicitKey = selectedKey(apiKey);
-    const unsafe = /[\p{Cc}\p{Zl}\p{Zp}]|\{(?:file|env):/iu;
+    const unsafe = /[\p{Cc}\p{Cs}\p{Zl}\p{Zp}]|\$\{|\{(?:file|env):/iu;
     if (unsafe.test(baseUrl) || selection.ids.some(id => unsafe.test(id))) {
       throw new CliConfigError("Use literal OpenCode settings without variable references or control characters.", 400);
     }
@@ -52,6 +66,7 @@ export async function POST(request) {
       const provider = config[fields.providers]?.kitsunerouter;
       const previous = provider?.[fields.settings];
       const sameDestination = normalizeProviderNodeBaseUrl(previous?.baseURL) === normalizedBaseUrl;
+      if (sameDestination) checkModelEndpoints(provider, fields, normalizedBaseUrl);
       const configured = previous?.apiKey == null
         ? Array.isArray(provider?.env) && provider.env.some(name => typeof name === "string" && name.trim())
         : usableKey(previous.apiKey) || (typeof previous.apiKey === "string" && /^\{(?:file|env):[^{}]+\}$/.test(previous.apiKey));

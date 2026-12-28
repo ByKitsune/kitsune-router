@@ -1,10 +1,16 @@
 // Shared helpers for image provider adapters
 import { setTimeout as delay } from "node:timers/promises";
 import { canonicalizeUsage, extractUsage } from "../../utils/usageTracking.js";
-import { MAX_UPSTREAM_ERROR_BYTES, parseUpstreamError, requestRefusalDetails } from "../../utils/error.js";
+import { completeErrorFraming, MAX_UPSTREAM_ERROR_BYTES, parseUpstreamError, requestRefusalDetails } from "../../utils/error.js";
+import { extractResponseError } from "../../translator/concerns/responseError.js";
+import { geminiFinishReason, geminiGenerationFailure, toOpenAIFinish } from "../../translator/concerns/finishReason.js";
+import { GEMINI_FINISH, OPENAI_FINISH } from "../../translator/schema/finishReasons.js";
+import { reportedUsageCost } from "../../translator/concerns/usage.js";
+import { providerMeasurements } from "../embeddingVideoResponse.js";
+import { missingImage } from "./results.js";
 import { sanitizeClientError } from "../../utils/clientErrors.js";
 import { mediaBodyChunks, readMediaBody } from "../../utils/mediaBody.js";
-import { detectImageMime, fetchImageAsBase64, parseDataUri } from "../../translator/concerns/image.js";
+import { fetchImageAsBase64, parseDataUri } from "../../translator/concerns/image.js";
 import { discardAccountResponse, hasAccountProxyPolicy } from "../../utils/accountTransport.js";
 import { codexQuotaCode, codexQuotaResetAtMs } from "../../utils/codexQuota.js";
 import { isRequestValidationError } from "../../services/accountFallback.js";
@@ -16,17 +22,9 @@ import { unmarkedManagedRelayDenials } from "../../config/managedRelay.js";
 import { imageFailureStatus, waitForImage } from "./lifecycle.js";
 import { IMAGE_POLLING_ORIGINS } from "../../config/imagePolling.js";
 import {
-  IMAGE_BASE64_PATTERN, MAX_IMAGE_RESPONSE_BYTES, IMAGE_RESPONSE_BODY_TIMEOUT_MS, IMAGE_RESPONSE_CHUNK_BATCH,
+  MAX_IMAGE_RESPONSE_BYTES, IMAGE_RESPONSE_BODY_TIMEOUT_MS, IMAGE_RESPONSE_CHUNK_BATCH,
   MEDIA_ERROR_BODY_TIMEOUT_MS, IMAGE_REFERENCE_CONCURRENCY, MAX_IMAGE_BYTES, MAX_IMAGE_REFERENCE_BYTES,
 } from "../../config/mediaConfig.js";
-
-export function decodeImageBase64(value, maxBytes = MAX_IMAGE_RESPONSE_BYTES) {
-  if (typeof value !== "string" || !value || value.length % 4 || value.length > 4 * Math.ceil(maxBytes / 3) || !IMAGE_BASE64_PATTERN.test(value)) return null;
-  const bytes = Buffer.from(value, "base64");
-  if (bytes.length < 12 || bytes.length > maxBytes || bytes.toString("base64") !== value) return null;
-  const mimeType = detectImageMime(bytes);
-  return mimeType ? { bytes, mimeType } : null;
-}
 
 export const POLL_INTERVAL_MS = 1500;
 export const POLL_TIMEOUT_MS = 120000;
@@ -67,50 +65,89 @@ export async function fetchImageProvider(transport, url, init = {}) {
   }
 }
 
+function modelDiagnostic(message) {
+  if (typeof message !== "string") return;
+  if (/^The '[a-z0-9.-]+' model is not supported when using Codex with a ChatGPT account\.?$/i.test(message)) return "model_not_supported";
+  if (/^The '[a-z0-9.-]+' model requires a newer version of Codex\. Please upgrade to the latest app or CLI and try again\.?$/i.test(message)) return "client_upgrade_required";
+}
+
+function imageQuotaReset(error, headers) {
+  const reset = codexQuotaResetAtMs(error);
+  if (reset) return reset;
+  const header = headers?.get("x-codex-primary-reset-at");
+  if (!header || !/^\d+$/.test(header)) return null;
+  // Apply the same epoch-unit and valid-range checks as a native body.
+  return codexQuotaResetAtMs({ code: codexQuotaCode(error), resets_at: Number(header) });
+}
+
 // Only inspect protocol error fields in a completed JSON body or SSE event.
-export function imageProviderDenial(provider, value) {
+// Never promote candidate text, a revised prompt or an item-level diagnostic
+// to account evidence. In-band failures cannot authorize another submission.
+export function imageProviderDenial(provider, value, headers) {
   const error = value?.error ?? value?.response?.error ?? (value?.type === "error" ? value : null);
   const refusal = error && requestRefusalDetails(error, provider);
   if (refusal) return refusal;
   const denied = classifyProviderAccess(provider, 200, value);
-  if (denied || provider !== "codex" || !IMAGE_MODEL_REJECTION_CODES.has(error?.code)) return denied;
-
-  // In-band model denials have no HTTP status to carry the distinction between
-  // an unsupported model, a missing model and an account's model entitlement.
-  const explicit = Number(error.status ?? error.status_code ?? error.statusCode);
-  const status = [400, 403, 404, 422].includes(explicit) ? explicit
-    : error.code === "model_not_found" ? 404
-    : ["model_not_supported", "unsupported_model"].includes(error.code) ? 400 : 403;
-  return { ...sanitizeClientError(error, { status, providerIds: [provider] }), status, requestScoped: true, noReplay: true };
+  if (denied) return denied;
+  const google = provider === "gemini" || provider === "antigravity";
+  if (google && !error) {
+    const failure = geminiGenerationFailure(value, provider);
+    if (failure) return { ...failure.error, status: failure.status, requestScoped: failure.requestScoped, noReplay: true };
+    const candidate = (value?.response?.candidates ?? value?.candidates)?.[0];
+    const reason = geminiFinishReason(candidate);
+    if (toOpenAIFinish(reason, "gemini") === OPENAI_FINISH.CONTENT_FILTER) {
+      return requestRefusalDetails({ code: "content_filter" }, provider);
+    }
+    if (reason && reason !== GEMINI_FINISH.STOP) throw missingImage();
+  }
+  const detail = !error && provider === "codex" && typeof value?.detail === "string" && modelDiagnostic(value.detail);
+  if (!error && !detail) return null;
+  const source = detail ? { message: value.detail, code: detail } : error;
+  const failure = extractResponseError({ error: source }, provider);
+  const quotaCode = provider === "codex" && codexQuotaCode(source);
+  const code = quotaCode || source.code || (provider === "codex" && modelDiagnostic(source.message ?? source.detail));
+  let status = failure?.status ?? 502;
+  let requestScoped = failure?.requestScoped;
+  if (IMAGE_MODEL_REJECTION_CODES.has(code) || code === "client_upgrade_required") {
+    const explicit = Number(source.status ?? source.status_code ?? source.statusCode);
+    status = [400, 403, 404, 422].includes(explicit) ? explicit
+      : code === "model_not_found" ? 404
+      : ["model_not_supported", "unsupported_model", "client_upgrade_required"].includes(code) ? 400 : 403;
+    requestScoped = true;
+  } else if (quotaCode) status = 429;
+  else if (status === 502 && isRequestValidationError(400, source.message, source)) status = 400;
+  if ([400, 404, 422].includes(status)) requestScoped = true;
+  const diagnostics = sanitizeClientError(failure?.error ?? source, { status, providerIds: [provider] });
+  const reset = quotaCode && imageQuotaReset(source, headers);
+  return {
+    ...diagnostics, status, requestScoped, noReplay: true,
+    ...((quotaCode || code === "model_not_supported" || code === "client_upgrade_required") && { code }),
+    ...(reset ? { quotaResetAtMs: reset, resetsAtMs: reset } : failure?.resetsAtMs && { resetsAtMs: failure.resetsAtMs }),
+  };
 }
 
-export function reportedImageUsage(value) {
-  const raw = value?.response?.usage ?? value?.usage ?? value?.error?.usage ?? value?.response?.error?.usage ??
-    value?.usageMetadata ?? value?.usage_metadata ?? value?.response?.usageMetadata ?? value?.response?.usage_metadata;
-  if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.estimated === true) return null;
-  // A provider can report an exact aggregate without giving a split. Retain
-  // only that measurement; do not infer token prices from an image count.
-  const aggregate = raw.total_tokens ?? raw.totalTokenCount ?? raw.total_token_count;
-  if (Number.isSafeInteger(aggregate) && aggregate > 0 && raw.prompt_tokens === undefined && raw.input_tokens === undefined
-      && raw.completion_tokens === undefined && raw.output_tokens === undefined && raw.promptTokenCount === undefined
-      && raw.prompt_token_count === undefined && raw.candidatesTokenCount === undefined && raw.candidates_token_count === undefined) {
-    const counts = canonicalizeUsage(extractUsage(value));
-    if (counts?.total_tokens !== aggregate || counts.usage_invalid || counts.cache_write_invalid) return null;
-    return counts;
-  }
+function tokenMeasurements(value, raw) {
+  if (raw.usage_invalid || raw.cache_write_invalid) return null;
   const prompt = raw.prompt_tokens ?? raw.input_tokens ?? raw.promptTokenCount ?? raw.prompt_token_count;
+  const output = raw.completion_tokens ?? raw.output_tokens ?? raw.candidatesTokenCount ?? raw.candidates_token_count;
+  const total = raw.total_tokens ?? raw.totalTokenCount ?? raw.total_token_count;
   const thoughts = raw.thoughtsTokenCount ?? raw.thoughts_token_count ?? 0;
-  const total = raw.totalTokenCount ?? raw.total_token_count;
-  const output = raw.completion_tokens ?? raw.output_tokens ?? raw.candidatesTokenCount ?? raw.candidates_token_count ??
-    (Number.isSafeInteger(total) ? total - prompt - thoughts : undefined);
-  if (!Number.isSafeInteger(prompt) || prompt < 0 || !Number.isSafeInteger(output) || output < 0 ||
-      !Number.isSafeInteger(thoughts) || thoughts < 0 || !Number.isSafeInteger(prompt + output + thoughts) || prompt + output + thoughts <= 0) return null;
-  if ((raw.input_tokens !== undefined && raw.input_tokens !== prompt) ||
-      (raw.output_tokens !== undefined && raw.output_tokens !== output) ||
-      (raw.total_tokens !== undefined && raw.total_tokens !== prompt + output)) return null;
-  if (total !== undefined && total !== prompt + output + thoughts) return null;
-  const tokens = canonicalizeUsage(extractUsage(value));
-  if (!tokens || tokens.usage_invalid === true || tokens.cache_write_invalid === true) return null;
+  const tools = raw.toolUsePromptTokenCount ?? raw.tool_use_prompt_token_count ?? 0;
+  if ([prompt, output, total, thoughts, tools].some(n => n !== undefined && (!Number.isSafeInteger(n) || n < 0)) ||
+      (raw.input_tokens !== undefined && raw.input_tokens !== prompt) ||
+      (raw.output_tokens !== undefined && raw.output_tokens !== output)) return null;
+  const sum = (prompt ?? 0) + (output ?? 0) + thoughts + tools;
+  if (!Number.isSafeInteger(sum) || (total !== undefined && total < sum)) return null;
+  if (prompt === undefined || output === undefined) {
+    // A lone counter can be a pre-work placeholder. Only a complete total can
+    // establish a partial split here; do not infer a missing output as free.
+    if (!total) return null;
+  } else if (total !== undefined ? total !== sum : sum === 0) return null;
+  const observed = extractUsage(value);
+  if (!observed) return null;
+  if (raw.total_tokens !== undefined && (prompt === undefined || output === undefined)) observed.token_counts_partial = true;
+  const tokens = canonicalizeUsage(observed);
+  if (!tokens || tokens.usage_invalid || tokens.cache_write_invalid || (total !== undefined && tokens.total_tokens !== total)) return null;
   // Usage payloads can include diagnostic strings and private vendor fields.
   // Keep measured billing units, not an unrestricted copy of the document.
   if (raw.input_tokens !== undefined) tokens.input_tokens = prompt;
@@ -127,13 +164,24 @@ export function reportedImageUsage(value) {
   return tokens;
 }
 
+export function reportedImageUsage(value, provider) {
+  const raw = value?.response?.usage ?? value?.usage ?? value?.error?.usage ?? value?.response?.error?.usage ??
+    value?.usageMetadata ?? value?.usage_metadata ?? value?.response?.usageMetadata ?? value?.response?.usage_metadata;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.estimated === true) return null;
+  const tokens = tokenMeasurements(value, raw);
+  // A provider can charge for an image without reporting any text tokens.
+  // Reuse the native xAI tick conversion; never apply it to another provider.
+  const amount = provider === "xai" ? providerMeasurements({ usage: raw }, provider) : raw;
+  const cost = reportedUsageCost(amount);
+  if (cost === undefined) return tokens;
+  const result = tokens ?? { token_counts_missing: true };
+  result.cost = cost;
+  if (provider === "xai" && amount.cost_in_usd_ticks !== undefined) result.cost_in_usd_ticks = amount.cost_in_usd_ticks;
+  return result;
+}
+
 function checkImageBodyLength(response, size) {
-  const encoding = response.headers?.get("content-encoding");
-  const declared = response.headers?.get("content-length");
-  // Fetch returns decoded bytes, not the advertised compressed wire length.
-  if ((!encoding || encoding === "identity") && declared != null && Number(declared) !== size) {
-    throw new Error("Incomplete image provider response");
-  }
+  if (!completeErrorFraming(response, size)) throw new Error("Incomplete image provider response");
 }
 
 export async function readImageProviderBytes(response, signal, maxBytes = MAX_IMAGE_RESPONSE_BYTES, timeoutMs = IMAGE_RESPONSE_BODY_TIMEOUT_MS) {
@@ -186,6 +234,10 @@ export async function parseMediaError(response, observeUsage, clientSignal, prov
   if (unmarkedManagedRelayDenials.has(response)) unmarkedManagedRelayDenials.add(captured);
   const diagnostics = await parseUpstreamError(captured, provider ? { provider } : null, null, { signal: clientSignal });
   if (retryVetoed(response) || hasExplicitVeto(value) || hasResponseWork(value)) diagnostics.noReplay = true;
+  if (bodyComplete && isRequestValidationError(400, "", diagnostics)) {
+    diagnostics.requestScoped = true;
+    diagnostics.noReplay = true;
+  }
   clientSignal?.throwIfAborted();
   const error = value?.error ?? value?.response?.error ?? value;
   const rejected = bodyComplete && (typeof error === "string" ? !!error.trim() :
@@ -195,16 +247,19 @@ export async function parseMediaError(response, observeUsage, clientSignal, prov
     !isRequestValidationError(response.status, diagnostics.message, diagnostics) && codexQuotaCode(error);
   if (quotaCode) {
     diagnostics.code = quotaCode;
-    const header = response.headers.get("x-codex-primary-reset-at");
-    const reset = codexQuotaResetAtMs(error) ?? (/^\d+$/.test(header) ? Number(header) * 1000 : null);
-    if (Number.isSafeInteger(reset) && reset > Date.now() && Number.isFinite(new Date(reset).getTime())) {
+    const reset = imageQuotaReset(error, response.headers);
+    if (reset) {
       diagnostics.quotaResetAtMs = reset;
       diagnostics.resetsAtMs = Math.max(diagnostics.resetsAtMs || 0, reset);
     }
   }
-  if (provider === "codex" && response.status === 400 && !diagnostics.code &&
-      /^The '[a-z0-9.-]+' model is not supported when using Codex with a ChatGPT account\.?$/i.test(diagnostics.message)) {
-    diagnostics.code = "model_not_supported";
+  if (provider === "codex" && response.status === 400 && !diagnostics.code && bodyComplete) {
+    const code = modelDiagnostic(diagnostics.message);
+    if (code) Object.assign(diagnostics, { code, requestScoped: true, noReplay: true });
+  }
+  if (provider === "cloudflare-ai" && bodyComplete && value.success === false && !value.error &&
+      Array.isArray(value.errors) && value.errors[0]?.code === 5006 && response.status === 400) {
+    Object.assign(diagnostics, { code: "invalid_argument", message: "The requested image parameters are not supported.", requestScoped: true, noReplay: true });
   }
   return { ...diagnostics, bodyComplete, rejected };
 }
@@ -230,9 +285,18 @@ export async function readImageProviderJson(
   const blocks = [];
   let bytes = 0;
   let complete = false;
+  let closedBeforeAbort = false;
   let rejectRead;
+  // A caller can leave between the last bytes and the continuation that
+  // observes EOF. Only a naturally closed body can still supply a receipt;
+  // cancelling a reader must never turn an open JSON prefix into evidence.
+  void reader.closed.then(() => { closedBeforeAbort = !signal.aborted; }, () => {});
   const discard = () => { try { void reader.cancel(signal?.reason).catch(() => {}); } catch {} };
-  const onAbort = () => { discard(); rejectRead?.(signal.reason); };
+  const onAbort = () => {
+    if (closedBeforeAbort) return;
+    discard();
+    rejectRead?.(signal.reason);
+  };
   signal?.addEventListener("abort", onAbort, { once: true });
   try {
     if (signal?.aborted) onAbort();
@@ -247,7 +311,7 @@ export async function readImageProviderJson(
         try { Promise.resolve(reader.read()).then(resolve, reject); } catch (error) { reject(error); }
       });
       rejectRead = null;
-      signal?.throwIfAborted();
+      if (!closedBeforeAbort) signal.throwIfAborted();
       if (done) { complete = true; break; }
       if (!value.byteLength) continue;
       bytes += value.byteLength;
@@ -278,15 +342,14 @@ export async function readImageProviderJson(
 
 // Map OpenAI size to provider-specific aspect ratio
 export function sizeToAspectRatio(size) {
-  if (!size || typeof size !== "string") return "1:1";
-  const map = {
-    "1024x1024": "1:1",
-    "1024x1792": "9:16",
-    "1792x1024": "16:9",
-    "1024x1536": "2:3",
-    "1536x1024": "3:2",
-  };
-  return map[size] || "1:1";
+  if (size == null || size === "auto") return "1:1";
+  if (size === "1024x1792") return "9:16";
+  if (size === "1792x1024") return "16:9";
+  if (typeof size !== "string" || !/^[1-9]\d{0,4}[x:][1-9]\d{0,4}$/.test(size)) throw invalidImageReference("Invalid image size or aspect ratio");
+  const [width, height] = size.split(/[x:]/).map(Number);
+  let a = width, b = height;
+  while (b) [a, b] = [b, a % b];
+  return `${width / a}:${height / a}`;
 }
 
 // Keep arbitrary image URLs behind the same pinned public-IP, byte-budget and

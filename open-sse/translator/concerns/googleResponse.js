@@ -1,15 +1,17 @@
 import { FORMATS } from "../formats.js";
 import { isValidStreamIndex, SSE_LIMITS } from "../../utils/sse.js";
 import { collectGeminiGrounding, normalizeGroundingSource } from "./googleGrounding.js";
-import { geminiFinishReason } from "./finishReason.js";
+import { geminiFinishReason, geminiPromptBlock, GOOGLE_TOOL_CONFLICT } from "./finishReason.js";
+import { malformedGeminiCall } from "./googleFunctionCalls.js";
 import { geminiUsageMetadata, mergeGeminiUsageMetadata } from "./usage.js";
 
 const envelopeFields = ["responseId", "modelVersion", "createTime", "promptFeedback", "modelStatus"];
 const wrappedFields = [...envelopeFields, "candidates"];
 const candidateFields = ["finishReason", "finishMessage", "groundingMetadata", "citationMetadata", "safetyRatings", "avgLogprobs", "logprobsResult", "urlContextMetadata"];
-const partFields = ["thoughtSignature", "thoughtText", "inlineData", "fileData", "functionCall", "functionResponse", "executableCode", "codeExecutionResult"];
+const toolFields = ["functionCall", "functionResponse", "toolCall", "toolResponse"];
+const partFields = ["thoughtSignature", "thoughtText", "inlineData", "fileData", ...toolFields, "executableCode", "codeExecutionResult"];
 const blobFields = ["mimeType", "fileUri", "displayName"];
-const callFields = ["thoughtSignature", "partialArgs", "willContinue"];
+const callFields = ["thoughtSignature", "partialArgs", "willContinue", "toolType"];
 const feedbackFields = ["blockReason", "blockReasonMessage", "safetyRatings"];
 const groundingFields = ["groundingChunks", "groundingSupports", "webSearchQueries", "searchEntryPoint", "retrievalMetadata", "retrievalQueries"];
 const supportFields = ["groundingChunkIndices", "confidenceScores"];
@@ -35,42 +37,81 @@ function fields(value, names) {
   return result;
 }
 
-function normalizedList(values, normalize, preserveSlots = false) {
+function normalizedList(values, normalize, preserveSlots = false, slotMap = null) {
   if (!Array.isArray(values)) return values;
   let result;
   for (let index = 0; index < values.length; index++) {
     const source = values[index];
-    const item = object(source) ? normalize(source) : preserveSlots ? {} : null;
+    const item = object(source) ? normalize(source, index) : preserveSlots ? {} : null;
+    if (slotMap) slotMap.push(item === null ? -1 : result?.length ?? index);
     if (!result && (item === null || item !== source)) result = values.slice(0, index);
     if (result && item !== null) result.push(item);
   }
   return result || values;
 }
 
-export function googleThoughtSignature(value) {
-  const google = value?.extra_content?.google;
-  const signature = value?.thoughtSignature || value?.thought_signature || google?.thoughtSignature || google?.thought_signature;
-  return typeof signature === "string" && signature ? signature : undefined;
+function readSignature(value, signature) {
+  if (!value) return signature;
+  for (const key of ["thoughtSignature", "thought_signature"]) {
+    const candidate = value[key];
+    if (typeof candidate !== "string" || !candidate.trim()) continue;
+    if (signature && signature !== candidate) return GOOGLE_TOOL_CONFLICT;
+    signature = candidate;
+  }
+  return signature;
 }
 
-function normalizePart(part) {
+function signatureFields(value, previous) {
+  const direct = readSignature(value, previous);
+  const extension = readSignature(value?.extra_content?.google, direct);
+  return readSignature(value?.extraContent?.google, extension);
+}
+
+export function googleThoughtSignature(value, requireAgreement = false) {
+  const direct = signatureFields(value);
+  const signature = requireAgreement ? signatureFields(value?.function, direct) : direct;
+  if (signature !== GOOGLE_TOOL_CONFLICT) return signature;
+  if (requireAgreement) throw malformedGeminiCall();
+  return undefined;
+}
+
+function normalizePart(part, _index, embedded = false) {
   let result = fields(part, partFields);
   for (const key of ["inlineData", "fileData"]) {
     if (!object(result[key])) continue;
     const blob = fields(result[key], blobFields);
     if (blob !== result[key]) result = { ...result, [key]: blob };
   }
-  const call = object(result.functionCall) && fields(result.functionCall, callFields);
-  const signature = googleThoughtSignature(result) || googleThoughtSignature(call);
-  if (signature && signature !== result.thoughtSignature) result = { ...result, thoughtSignature: signature };
-  if (call) {
-    let normalized = call;
-    if (call.thoughtSignature !== undefined || call.args === null) {
-      normalized = { ...call };
-      delete normalized.thoughtSignature;
-      if (call.args === null) normalized.args = {};
+  let signature = signatureFields(part);
+  let active;
+  for (const key of toolFields) {
+    const raw = result[key];
+    if (raw == null) continue;
+    if (active || !object(raw) || (part[key] != null && part[snake.get(key)] != null)) {
+      return { ...result, [GOOGLE_TOOL_CONFLICT]: true };
     }
-    if (normalized !== result.functionCall) result = { ...result, functionCall: normalized };
+    active = key;
+    signature = signatureFields(raw, signature);
+    let tool = fields(raw, callFields);
+    if (tool.thoughtSignature !== undefined || (key === "functionCall" && tool.args === null)) {
+      if (tool === raw) tool = { ...tool };
+      delete tool.thoughtSignature;
+      if (key === "functionCall" && tool.args === null) tool.args = {};
+    }
+    // FunctionResponse.parts is a typed carrier. Its response Struct and
+    // every arguments dictionary are application data, not nested carriers.
+    if (!embedded && key === "functionResponse" && Array.isArray(tool.parts)) {
+      const parts = normalizedList(tool.parts, (child, index) => normalizePart(child, index, true));
+      if (parts.some(child => child[GOOGLE_TOOL_CONFLICT])) return { ...result, [GOOGLE_TOOL_CONFLICT]: true };
+      if (parts !== tool.parts) tool = { ...tool, parts };
+    }
+    if (tool !== raw) result = { ...result, [key]: tool };
+  }
+  if (signature === GOOGLE_TOOL_CONFLICT) return { ...result, [GOOGLE_TOOL_CONFLICT]: true };
+  if (signature !== result.thoughtSignature) {
+    if (result === part) result = { ...result };
+    if (signature) result.thoughtSignature = signature;
+    else delete result.thoughtSignature;
   }
   if (result.thoughtText && !result.text) {
     result = { ...result, text: result.thoughtText, thought: true };
@@ -86,30 +127,40 @@ function normalizePart(part) {
   return result;
 }
 
-function normalizeSupport(value) {
+function normalizeSupport(value, slots) {
   const support = fields(value, supportFields);
   if (!object(support.segment)) return support;
   const segment = fields(support.segment, segmentFields);
+  if (slots && segment.partIndex != null) {
+    const index = segment.partIndex;
+    if (!Number.isSafeInteger(index) || index < 0 || index >= slots.length || slots[index] < 0) return null;
+    if (slots[index] !== index) return { ...support, segment: { ...segment, partIndex: slots[index] } };
+  }
   return segment === support.segment ? support : { ...support, segment };
 }
 
-function normalizeCandidate(value) {
+function normalizeCandidate(value, position) {
   let result = fields(value, candidateFields);
+  if (position && value.index == null) result = { ...result, index: position };
   const reason = geminiFinishReason(value);
   if (reason && reason !== result.finishReason) result = { ...result, finishReason: reason };
   if (value.content === null) {
     result = { ...result };
     delete result.content;
   }
+  let slots;
   if (Array.isArray(value.content?.parts)) {
-    const parts = normalizedList(value.content.parts, normalizePart);
+    const grounding = result.groundingMetadata;
+    if (grounding?.groundingSupports?.length || grounding?.grounding_supports?.length) slots = [];
+    const parts = normalizedList(value.content.parts, normalizePart, false, slots);
+    if (parts.length === value.content.parts.length) slots = null;
     if (parts !== value.content.parts) result = { ...result, content: { ...value.content, parts } };
   }
   if (object(result.groundingMetadata)) {
     let metadata = fields(result.groundingMetadata, groundingFields);
     const sources = normalizedList(metadata.groundingChunks, normalizeGroundingSource, true);
     if (sources !== metadata.groundingChunks) metadata = { ...metadata, groundingChunks: sources };
-    const supports = normalizedList(metadata.groundingSupports, normalizeSupport);
+    const supports = normalizedList(metadata.groundingSupports, support => normalizeSupport(support, slots));
     if (supports !== metadata.groundingSupports) metadata = { ...metadata, groundingSupports: supports };
     if (metadata !== result.groundingMetadata) result = { ...result, groundingMetadata: metadata };
   }
@@ -137,7 +188,9 @@ export function normalizeGeminiFrame(chunk) {
   if (candidates !== response.candidates) response = { ...response, candidates };
   if (object(response.promptFeedback)) {
     const feedback = fields(response.promptFeedback, feedbackFields);
-    if (feedback !== response.promptFeedback) response = { ...response, promptFeedback: feedback };
+    const reason = geminiPromptBlock(chunk);
+    if (reason && reason !== feedback.blockReason) response = { ...response, promptFeedback: { ...feedback, blockReason: reason } };
+    else if (feedback !== response.promptFeedback) response = { ...response, promptFeedback: feedback };
   }
   const inner = geminiUsageMetadata(response);
   const outer = wrapped && geminiUsageMetadata(root);
@@ -156,7 +209,8 @@ export function normalizeGeminiFrame(chunk) {
     const { response: _unset, ...unwrapped } = response;
     return unwrapped;
   }
-  if (outer || root.usageMetadata === null || root.usage_metadata === null) {
+  if (root.usageMetadata !== undefined || root.usage_metadata !== undefined ||
+      root.cpaUsageMetadata !== undefined || root.cpa_usage_metadata !== undefined) {
     if (root === chunk) root = { ...root };
     delete root.usageMetadata;
     delete root.usage_metadata;
@@ -178,7 +232,7 @@ export function observeGeminiFinish(open, candidates) {
       open.delete(index);
       finished = true;
     } else if (candidate.content?.parts?.some(part => part.text || part.functionCall || part.inlineData ||
-        part.fileData || part.executableCode || part.codeExecutionResult)) open.add(index);
+        part.fileData || part.executableCode || part.codeExecutionResult || part.toolCall || part.toolResponse)) open.add(index);
   }
   return finished && !open.size;
 }
@@ -218,6 +272,7 @@ export function collectGeminiResponse(state, chunk, metadata) {
     if (!entry) {
       entry = { candidate: {} };
       entries.set(index, entry);
+      if (index < (candidates.at(-1)?.index ?? 0)) state.unsortedGeminiCandidates = true;
       candidates.push(entry.candidate);
     }
     const candidate = entry.candidate;
@@ -233,11 +288,17 @@ export function collectGeminiResponse(state, chunk, metadata) {
         if (parts.length + content.parts.length > SSE_LIMITS.outputItems) throw new RangeError("Upstream Gemini parts exceed limit");
         for (const part of content.parts) parts.push(part);
       }
+      const role = candidate.content?.role;
       candidate.content = { ...candidate.content, ...content, parts };
+      if (role && !content.role) candidate.content.role = role;
     }
     if (groundingMetadata) {
       candidate.groundingMetadata = collectGeminiGrounding(entry.grounding ??= {}, groundingMetadata);
     }
+  }
+  if (state.unsortedGeminiCandidates && !state.geminiOpenCandidates?.size) {
+    candidates.sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+    state.unsortedGeminiCandidates = false;
   }
   state.nativeResponse = chunk.response || state.nativeResponse?.response
     ? { ...(state.nativeResponse?.response && state.nativeResponse), ...(chunk.response && chunk), response: native }

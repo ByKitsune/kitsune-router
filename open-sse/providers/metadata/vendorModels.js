@@ -25,6 +25,12 @@ function caps(contextWindow, maxOutput, extra = {}) {
 function reviewed(rows, common) {
   return Object.fromEntries(Object.entries(rows).map(([id, row]) => {
     const capabilities = { contextWindow: null, maxInput: null, maxOutput: null, ...row.capabilities };
+    // A model-card review alone must not manufacture an explicit unknown
+    // tariff or a billing review date that predates the model's release.
+    if (row.limits?.scope === "capability-only") return [id, {
+      ...row, capabilities,
+      limits: { ...row.limits, authenticatedRouteVerified: false, catalogProvider: common.catalogProvider, catalogModelId: id },
+    }];
     const pricing = { ...unknownUsd, ...row.pricing };
     if (row.pricing?.reasoning === undefined) pricing.reasoning = pricing.output;
     const billing = {
@@ -98,6 +104,8 @@ const codingRowsIntl = regionalCodingRows(alibabaOpenCodeIntl);
 const codingNote = "Coding Plan's exact allowlist has six models. Dedicated sk-sp keys and coding endpoints consume request quotas, not PAYG tokens: 6000/5h rolling, 45000/week (Monday 00:00 UTC+8), 90000/subscription month. Interactive supported-tool use only; not application backends or batch API traffic. The regional client configuration supplies context and output budgets. No API-dollar token or cache tariff is implied by the monthly subscription price.";
 const tokenPlanSource = "https://www.alibabacloud.com/help/en/model-studio/token-plan-personal-overview";
 const qwen4Source = "https://www.alibabacloud.com/help/en/model-studio/qwen4-max";
+const qwen435bSource = "https://www.alibabacloud.com/help/en/model-studio/qwen4-35b-a3b";
+const qwenPawSource = "https://www.alibabacloud.com/help/en/model-studio/qwenpaw";
 const tokenPlanQwen4 = {
   capabilities: caps(1000000, 262144, { vision: true, reasoning: true }),
   sources: [alibabaOpenCodeIntl],
@@ -112,6 +120,16 @@ const tokenPlanNote = "Personal Token Plan, Singapore Global deployment only. Dy
 const tokenPlanRows = {
   "auto": { capabilities: { reasoning: true } },
   "qwen4-max": tokenPlanQwen4,
+  "qwen4-35b-a3b": {
+    capabilities: caps(1000000, 262144, { maxInput: 983616, reasoning: true, vision: true }),
+    sources: [alibabaOpenCodeIntl, qwenPawSource],
+    billing: { reviewedAt: "2026-12-28" },
+    limits: {
+      reviewedAt: "2026-12-28", catalogAsOf: null, scope: "Singapore Token Plan client configuration",
+      fieldSources: { vision: tokenPlanSource, reasoning: tokenPlanSource, contextWindow: alibabaOpenCodeIntl,
+        maxInput: qwenPawSource, maxOutput: qwenPawSource },
+    },
+  },
   "qwen4-max-preview": {
     ...tokenPlanQwen4,
     limits: { ...tokenPlanQwen4.limits, catalogModelId: "qwen4-max", lifecycle: { status: "retired", replacement: "qwen4-max", afterRetirement: "Preview requests are served and charged credits as qwen4-max." } },
@@ -197,8 +215,16 @@ const minimaxM4Limits = (sdkPage) => ({
 });
 
 const kimiSource = "https://www.kimi.com/code/docs/en/kimi-code/models.html";
+const kimiPlanSource = "https://www.kimi.com/code/docs/en/third-party-tools/opencode.html";
+const kimiFlashTransition = {
+  effectiveAt: "2027-01-12T20:00:00+08:00", model: "k3.2-flash", source: kimiSource,
+};
 const kimiNote = "Kimi Code subscription, not Moonshot PAYG. k3 1,048,576 context needs Pro/Allegretto or above; Plus/Moderato is limited to 262,144. k3-256k is fixed 262,144 and image-only. kimi-for-coding is now K2.8 Preview (1,048,576); HighSpeed is K2.7 Code, Pro/Allegretto+, roughly 6x speed and 3x quota consumption. Thinking off on K3/K2.8 routes to non-thinking K2.8 Preview. Switching model/effort can invalidate cache. No independent output ceiling or API-dollar tariff verified.";
 const kimiLegacyNote = "Compatibility ID absent from the current Kimi Code model table. Exact Code support and retirement remain unverified.";
+const kimiCodeEffort = {
+  thinkingFormat: "kimi", thinkingCanDisable: true, thinkingEffortSupported: true,
+  thinkingEfforts: ["none", "low", "high", "max"],
+};
 const kimiK31 = {
   capabilities: caps(null, null, { vision: true, videoInput: true, tools: true, reasoning: true, thinkingFormat: "kimi", thinkingCanDisable: false, thinkingEffortSupported: true, thinkingEfforts: ["low", "high", "max"] }),
   limits: { catalogAsOf: "2026-12-02", planContextWindowMax: 1048576, apiDefaultReasoningEffort: "high", rejectsDisabledThinking: true, fieldSources: { planContextWindowMax: kimiSource } },
@@ -346,6 +372,19 @@ export default {
     billing: { unit: "credits", kind: "subscription", quoteStatus: "subscription-unknown", region: "Singapore-Global", note: tokenPlanNote },
   }),
   "alims-intl": reviewed({
+    "qwen4-35b-a3b": {
+      capabilities: caps(1000000, 262144, { maxInput: 991808, vision: true, videoInput: true,
+        tools: true, reasoning: true, structuredOutput: true }),
+      sources: [qwen435bSource, catalogSource],
+      limits: {
+        scope: "capability-only", reviewedAt: "2026-12-28", catalogAsOf: "2026-12-22",
+        nonThinkingMode: { maxInputLiteral: "991K", maxOutputLiteral: "128K" },
+        thinkingMode: { maxInputLiteral: "983K", maxOutputLiteral: "256K" },
+        fieldSources: { contextWindow: qwen435bSource, vision: qwen435bSource, videoInput: qwen435bSource,
+          maxInput: catalogSource, maxOutput: catalogSource },
+        note: "The exact numeric maxima are catalog references across modes, not simultaneous allowances. Input and output share the context window.",
+      },
+    },
     "qwen4-max": {
       capabilities: caps(1000000, 262144, { maxInput: 991808, vision: true, videoInput: true, tools: true, reasoning: true, thinkingCanDisable: true, structuredOutput: true }),
       limits: {
@@ -469,9 +508,23 @@ export default {
     billing: { currency: "CNY", unit: "per_1000000_tokens", kind: "payg-or-subscription", quoteStatus: "unpublished", region: "China", note: `${minimaxNote} China prices are CNY, preserved only in nativeQuote; no catalog FX conversion to dollars. Current text API documentation uses api.minimax.cn; subscription-key entitlement still must be established separately.` },
   }),
   kimi: reviewed({
+    "k3.2-flash": {
+      capabilities: caps(1048576, null, { vision: true, videoInput: true, reasoning: true, thinkingFormat: "kimi",
+        thinkingCanDisable: false, thinkingEffortSupported: true, thinkingEfforts: ["low", "high", "max"] }),
+      limits: {
+        reviewedAt: "2026-12-28", catalogAsOf: null, apiDefaultReasoningEffort: "high", rejectsDisabledThinking: true,
+        contextWindowStatus: "Up to 1,048,576 on eligible Plus or legacy Andante plans and above. Account discovery takes precedence.",
+        fieldSources: { contextWindow: kimiPlanSource, vision: kimiSource, videoInput: kimiSource },
+      },
+      sources: [kimiPlanSource],
+      billing: { reviewedAt: "2026-12-28", note: "Kimi Code subscription. No per-token API tariff is implied by access to Flash." },
+    },
     "k3.1-pro": {
       ...kimiK31,
-      limits: { ...kimiK31.limits, contextWindowStatus: "Available from Plus/Moderato. The documented 1,048,576 plan ceiling needs Pro/Allegretto or above; the account catalog determines the actual ceiling." },
+      sources: [kimiPlanSource],
+      limits: { ...kimiK31.limits, contextWindowByPlan: { plusOrModerato: 262144, proOrAllegrettoAndAbove: 1048576 },
+        contextWindowStatus: "Plus/Moderato: 262,144. Pro/Allegretto and above: up to 1,048,576. The account catalog determines the actual ceiling.",
+        fieldSources: { ...kimiK31.limits.fieldSources, contextWindowByPlan: kimiPlanSource } },
       billing: { ...kimiK31.billing, note: "Kimi Code subscription quota. The native endpoint supports low, high or max reasoning effort and rejects requests with thinking disabled. An independent output limit and a per-token USD tariff remain unverified." },
     },
     "k3.1-pro-highspeed": {
@@ -479,9 +532,14 @@ export default {
       limits: { ...kimiK31.limits, contextWindowStatus: "Requires Pro/Allegretto or above. Up to 1,048,576 context is published for higher-tier members; the account catalog determines the actual ceiling." },
       billing: { ...kimiK31.billing, note: "Kimi Code subscription quota. The native endpoint supports low, high or max reasoning effort and rejects requests with thinking disabled. Highspeed is approximately 2–3 times faster and uses about twice the quota of K3.1 Pro. An independent output limit and a per-token USD tariff remain unverified." },
     },
-    "k3": { capabilities: caps(1048576, null, { vision: true, videoInput: true, tools: true, reasoning: true, structuredOutput: true, thinkingCanDisable: true, thinkingEffortSupported: true }) },
-    "k3-256k": { capabilities: caps(262144, null, { vision: true, tools: true, reasoning: true, structuredOutput: true, thinkingCanDisable: true, thinkingEffortSupported: true }) },
-    "kimi-for-coding": { capabilities: caps(1048576, null, { vision: true, videoInput: true, tools: true, reasoning: true, thinkingCanDisable: true, thinkingEffortSupported: true }) },
+    "k3": { capabilities: caps(1048576, null, { vision: true, videoInput: true, tools: true, reasoning: true, structuredOutput: true, ...kimiCodeEffort }) },
+    "k3-256k": { capabilities: caps(262144, null, { vision: true, tools: true, reasoning: true, structuredOutput: true, ...kimiCodeEffort }) },
+    "kimi-for-coding": {
+      capabilities: caps(1048576, null, { vision: true, videoInput: true, tools: true, reasoning: true, ...kimiCodeEffort }),
+      sources: [kimiPlanSource],
+      limits: { servingModelTransition: kimiFlashTransition },
+      billing: { note: "Kimi Code subscription. The service ID switches from K2.8 Preview to K3.2 Flash on January 12, 2027 at 20:00 UTC+8." },
+    },
     "kimi-for-coding-highspeed": { capabilities: caps(262144, null, { vision: true, videoInput: true, tools: true, reasoning: true, structuredOutput: true }) },
     "kimi-k3": { billing: { kind: "unverified-route", note: kimiLegacyNote } },
     "kimi-k2.7-code": { billing: { kind: "unverified-route", note: kimiLegacyNote } },

@@ -88,11 +88,11 @@ describe("public Ollama embeddings route", () => {
       ], model: "nomic-embed-text", usage: { prompt_tokens: 2, total_tokens: 2 } }));
     });
     connect(`${base}/v1`);
-    const response = await POST(request({ input: ["one", "two"], dimensions: 512, encoding_format: "float" }));
+    const response = await POST(request({ input: ["one", "two"], dimensions: 2, encoding_format: "float" }));
     expect(response.status).toBe(200);
     expect((await response.json()).data.map(row => row.embedding)).toEqual([[0.1, 0.2], [0.3, 0.4]]);
     expect(received).toEqual({ path: "/v1/embeddings", auth: "Bearer synthetic-key", body: {
-      model: "nomic-embed-text", input: ["one", "two"], dimensions: 512, encoding_format: "float",
+      model: "nomic-embed-text", input: ["one", "two"], dimensions: 2, encoding_format: "float",
     } });
     expect(attempts).toHaveLength(1);
     expect(attempts[0].options.redirect).toBe("error");
@@ -125,7 +125,7 @@ describe("public Ollama embeddings route", () => {
       }));
     });
     connect(base);
-    const response = await POST(request({ dimensions: 0 }));
+    const response = await POST(request({ dimensions: 513 }));
     expect(response.status).toBe(400);
     expect((await response.json()).error).toMatchObject({ message: "Invalid parameter: dimensions", code: "invalid_parameter", param: "dimensions" });
     expect(state.successes).toHaveLength(0);

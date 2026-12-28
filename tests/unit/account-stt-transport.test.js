@@ -87,8 +87,10 @@ function credentials(policy = {}) {
 }
 
 function core(format, policy, signal = null) {
+  const formData = inputForm();
+  if (format === "huggingface-asr") formData.set("language", "auto");
   return handleSttCore({
-    provider: "offline", model: "fixture-transcriber", formData: inputForm(), signal,
+    provider: "offline", model: "fixture-transcriber", formData, signal,
     credentials: credentials(policy),
     sttConfig: format === "assemblyai" ? assembly.sttConfig : { baseUrl: `${direct}/transcribe`, authType: "bearer", authHeader: "bearer", format },
   });

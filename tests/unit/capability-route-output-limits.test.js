@@ -29,6 +29,14 @@ describe("CommandCode advertises its actual configured wire ceiling", () => {
     }
   });
 
+  it("does not bypass the Cloud Code output ceiling by combining an effort and a context marker", () => {
+    const id = "gemini-4-argon(high)[1m]";
+    const base = getCapabilitiesForModel("ag", id);
+    expect(withDeclaredCapabilities(base, { maxOutput: 1000000 }, "ag", id)).toMatchObject({
+      maxOutput: 65536, contextWindow: 1048576, maxInput: null,
+    });
+  });
+
   it("does not impose CommandCode's transport restriction on a native vendor API", () => {
     expect(getCapabilitiesForModel("deepseek", "deepseek-v4.1-flash").maxOutput).toBe(393216);
   });

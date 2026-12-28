@@ -132,6 +132,39 @@ describe("handleVideoProxyCore", () => {
     expect(await result.response.json()).toEqual(payload);
   });
 
+  it.each(["expired", "cancelled", "error"])("marks a %s poll as failed even without an error object", async status => {
+    global.fetch.mockResolvedValueOnce(jsonResponse({ status, debug: "private", usage: { cost_in_usd_ticks: 10_000_000 } }));
+    const result = await handleVideoProxyCore({ provider: "xai", requestId: "terminal", credentials: { apiKey: "synthetic" } });
+    expect(result).toMatchObject({ jobFailed: true, jobId: "terminal", usage: { cost: 0.001 } });
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    const body = await result.response.json();
+    expect(body.status).toBe(status);
+    expect(JSON.stringify(body)).not.toContain("private");
+    expect(global.fetch).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    [{ status: "unknown" }, 502],
+    [{ status: "completed", video: { url: "invalid" } }, 502],
+    [{ status: "done", video: { url: "https://private:secret@fixture.invalid/asset" } }, 502],
+    [{ status: "done", video: { url: "https://fixture.invalid/asset", respect_moderation: false } }, 403],
+  ])("never publishes an invalid or moderated terminal asset (%#)", async (metadata, status) => {
+    global.fetch.mockResolvedValueOnce(jsonResponse({ ...metadata, usage: { cost_in_usd_ticks: 125_000_000 } }));
+    const result = await handleVideoProxyCore({ provider: "xai", requestId: "job", credentials: { apiKey: "synthetic" } });
+    expect(result).toMatchObject({ success: false, status, jobId: "job", usage: { cost: 0.0125 } });
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    expect(await result.response.text()).not.toContain("fixture.invalid");
+    expect(global.fetch).toHaveBeenCalledOnce();
+  });
+
+  it("does not accept a failed submission merely because it includes a request ID", async () => {
+    global.fetch.mockResolvedValueOnce(jsonResponse({ request_id: "rejected", status: "expired", usage: { cost_in_usd_ticks: 500_000_000 } }));
+    const result = await handleVideoProxyCore({ provider: "xai", action: "generations", rawBody: "{}", credentials: { apiKey: "synthetic" } });
+    expect(result).toMatchObject({ success: false, status: 502, usage: { cost: 0.05 } });
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    expect(global.fetch).toHaveBeenCalledOnce();
+  });
+
   it("passes a failed job (HTTP 200, status failed) through without translating", async () => {
     const payload = { status: "failed", error: { code: "internal_error", message: "render crashed" } };
     global.fetch.mockResolvedValueOnce(jsonResponse(payload));

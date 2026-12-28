@@ -45,6 +45,24 @@ describe("Responses tool output without call_id (#4091)", () => {
     ]);
   });
 
+  it("reserves a late keyed answer across a developer notice without using the notice as a tool reply", () => {
+    const out = convertResponsesApiFormat({ input: [
+      call("first"), call("second"), { type: "function_call_output", output: "unkeyed second" },
+      { role: "developer", content: "notice" }, { type: "function_call_output", call_id: "first", output: "explicit first" },
+    ] });
+    expect(toolMessages(out).map(m => [m.tool_call_id, m.content])).toEqual([
+      ["second", "unkeyed second"], ["first", "explicit first"],
+    ]);
+    expect(out.messages.at(-1)).toMatchObject({ role: "developer", content: "notice" });
+    expect(out.messages.at(-1)).not.toHaveProperty("tool_call_id");
+  });
+
+  it("does not silently assign one unkeyed result to the first of several compatible calls", () => {
+    expect(() => convertResponsesApiFormat({ input: [
+      call("first"), call("second"), { type: "function_call_output", output: "ambiguous" },
+    ] })).toThrow(expect.objectContaining({ code: "unsupported_parameter", param: "input" }));
+  });
+
   it("drops true orphan output instead of emitting an invalid tool message", () => {
     const body = openaiResponsesToOpenAIRequest("m", {
       input: [user("hi"), { type: "function_call_output", output: "late" }], tools: TOOLS,

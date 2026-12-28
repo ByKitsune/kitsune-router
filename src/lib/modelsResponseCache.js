@@ -1,5 +1,5 @@
 import { getAdapter } from "./db/driver.js";
-import { getScopedCache, hasScopedCache } from "./db/helpers/scopedCache.js";
+import { getScopedCache, hasScopedCache, readScopeRevision } from "./db/helpers/scopedCache.js";
 import { CONFIG_SCOPES } from "./db/helpers/cacheRevisions.js";
 import { getModelLifecycleRevision, getNextModelRetirement } from "open-sse/providers/modelLifecycle.js";
 import { requiresOfficialAgent } from "open-sse/services/antigravityAccess.js";
@@ -19,6 +19,17 @@ export async function invalidateModelsResponse() {
 // reuse a warmed list or an in-progress builder across a change of decision.
 function discoveryRevision(now) {
   return `${getModelLifecycleRevision(now)}:${requiresOfficialAgent("antigravity")}:${requiresOfficialAgent("gemini-cli")}`;
+}
+
+// Filtered lists and cold detail lookups are not retained. They still need
+// the same publication fence when an earlier account finishes before a slow
+// sibling, or the operator changes an exclusion during a live request.
+export async function captureModelsRead(selection, now) {
+  const db = await getAdapter();
+  const configuration = readScopeRevision(db, CONFIG_SCOPES);
+  const policy = discoveryRevision(now);
+  return () => selection.isCurrent() && configuration === readScopeRevision(db, CONFIG_SCOPES)
+    && policy === discoveryRevision(Date.now());
 }
 
 function descriptor({ access = "public", params = null, dataset = "v1-models", now = Date.now() } = {}) {

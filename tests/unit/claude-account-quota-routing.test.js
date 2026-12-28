@@ -74,7 +74,10 @@ beforeAll(async () => {
   transport.mockImplementation(async (url, init) => {
     const target = new URL(url);
     if (target.origin !== "https://api.anthropic.com" || target.pathname !== "/v1/messages") throw new Error("Unexpected provider request");
-    return nativeFetch(fixture, init);
+    // Preserve the selected destination's origin on this loopback-only double.
+    const result = await nativeFetch(fixture, init);
+    Object.defineProperty(result, "url", { value: url });
+    return result;
   });
   vi.resetModules();
   db = await import("@/lib/db/index.js");
@@ -91,7 +94,8 @@ beforeEach(async () => {
   failure = null;
   await db.deleteProviderConnectionsByProvider("claude");
   const account = name => db.createProviderConnection({ provider: "claude", authType: "oauth", name: `${name}@example.test`,
-    accessToken: `synthetic-oauth-${name}`, expiresAt: new Date(epoch + 86_400_000).toISOString() });
+    // Keep the credential valid beyond the longest simulated quota hold.
+    accessToken: `synthetic-oauth-${name}`, expiresAt: new Date(epoch + 3 * 86_400_000).toISOString() });
   first = await account("first");
   second = await account("second");
 });
@@ -125,6 +129,78 @@ afterAll(async () => {
 });
 
 describe("Claude subscription limits through the public Messages route", () => {
+  const at = seconds => String(epoch / 1000 + seconds);
+  const rateDenied = { type: "rate_limit_error", message: "Account rate limit reached." };
+  const unified = fields => Object.fromEntries(Object.entries({ status: "rejected", ...fields })
+    .map(([key, value]) => [`Anthropic-RateLimit-Unified-${key}`, value]));
+
+  it.each([
+    ["weekly", { "5h-status": "allowed", "5h-reset": at(18000), "7d-status": "rejected", "7d-reset": at(3600) }, 20, 3600],
+    ["both exhausted", { "5h-status": "rejected", "5h-reset": at(120), "7d-status": "rejected", "7d-reset": at(172800) }, 180, 172800],
+    ["representative", { "5h-status": "rejected", "representative-claim": "five_hour", reset: at(900) }, 60, 900],
+    ["longer explicit delay", { "5h-status": "rejected", "5h-reset": at(120) + "000" }, 23000, 23000],
+  ])("holds all models until the last confirmed shared deadline (%s), without probing or exposing windows", async (_name, headers, retry, seconds) => {
+    await db.updateProviderConnection(second.id, { isActive: false });
+    reject(429, rateDenied, { ...unified(headers), "retry-after": String(retry) });
+    expectRejection(429, 429);
+    const answer = await request();
+    expect(answer.status).toBe(429);
+    expect(answer.headers.get("retry-after")).toBe(String(seconds));
+    expect(answer.headers.get("anthropic-ratelimit-unified-status")).toBeNull();
+    expect((await db.getProviderConnectionById(first.id)).modelLock___all).toBe(new Date(epoch + seconds * 1000).toISOString());
+    vi.setSystemTime(epoch + seconds * 1000 - 500);
+    expect((await request(sonnet)).status).toBe(429);
+    expect(attempts).toHaveLength(1);
+    vi.setSystemTime(epoch + seconds * 1000 + 1);
+    expect((await request(sonnet)).status).toBe(200);
+    expect(attempts.at(-1)).toEqual(["Bearer synthetic-oauth-first", sonnet]);
+  });
+
+  it("records a verified shared cooldown but does not try a sibling after a retry veto", async () => {
+    reject(429, rateDenied, { ...unified({ "7d-status": "rejected", "7d-reset": at(180) }), "x-should-retry": "false" });
+    expectRejection(429);
+    diagnostics.expectError(expect.stringContaining(`claude [429]: ${rateDenied.message}`));
+    const denied = await request();
+    expect(denied.headers.get("x-should-retry")).toBe("false");
+    expect((await db.getProviderConnectionById(first.id)).modelLock___all).toBe(new Date(epoch + 180_000).toISOString());
+    expect(attempts).toHaveLength(1);
+    expect((await request(sonnet)).status).toBe(200);
+    expect(attempts.at(-1)).toEqual(["Bearer synthetic-oauth-second", sonnet]);
+  });
+
+  it.each([
+    ["rejected overage", { "representative-claim": "seven_day_overage_included", "7d-status": "allowed", "7d_oi-status": "rejected",
+      "overage-status": "rejected", reset: at(2064000) }, 97273],
+    ["unscoped monthly boundary", { "representative-claim": "overage", "overage-status": "rejected", reset: at(2064000) }, null],
+    ["unknown", { "5h-status": "allowed", "7d-status": "rejected", "7d-reset": "1, 2" }, null],
+    ["contradictory", { status: "allowed", "5h-status": "rejected", "5h-reset": at(1800) }, null],
+    ["implausible", { "7d-status": "rejected", "7d-reset": at(2064000) }, null],
+    ["expired", { "7d-status": "rejected", "7d-reset": at(-100) }, null],
+  ])("does not convert %s into an account-wide hold", async (_name, headers, retry) => {
+    reject(429, rateDenied, { ...unified(headers), ...(retry && { "retry-after": String(retry) }) });
+    expectRejection(429, 429);
+    expect((await request()).status).toBe(200);
+    const account = await db.getProviderConnectionById(first.id);
+    expect(account.modelLock___all).toBeFalsy();
+    expect(account[lock]).toBe(new Date(epoch + (retry || 2) * 1000).toISOString());
+    expect((await request(sonnet)).status).toBe(200);
+    expect(attempts.at(-1)).toEqual(["Bearer synthetic-oauth-first", sonnet]);
+  });
+
+  it("reports a long-context credit requirement once, leaving the account available for smaller requests", async () => {
+    reject(429, { type: "rate_limit_error", message: "Extra usage is required for long context requests." }, { "retry-after": "86399" });
+    expectRejection(429);
+    const response = await request();
+    expect(response.status).toBe(429);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(response.headers.get("retry-after")).toBeNull();
+    expect((await response.json()).error).toMatchObject({ code: "extra_usage_required" });
+    expect(attempts).toEqual([["Bearer synthetic-oauth-first", fable]]);
+    expect((await db.getProviderConnectionById(first.id))[lock]).toBeFalsy();
+    expect((await request(sonnet)).status).toBe(200);
+    expect(attempts.at(-1)).toEqual(["Bearer synthetic-oauth-first", sonnet]);
+  });
+
   it.each([
     [429, { type: "rate_limit_error", message: "This request would exceed your account's rate limit. Please try again later." }, 429, null],
     [429, { type: "rate_limit_error", code: "credits_required", message: "Usage credits are required for this model" }, 429, null],

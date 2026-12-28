@@ -21,7 +21,6 @@ const WIRE_TYPE_FIXED64 = 1;
 const WIRE_TYPE_LENGTH_DELIMITED = 2;
 const WIRE_TYPE_FIXED32 = 5;
 
-const GRPC_WEB_TRAILER_FLAG_BIT = 0x80;
 const MAX_VARINT_SHIFT_BITS = 70n;
 
 /**
@@ -117,18 +116,26 @@ function decodeFields(buffer) {
 }
 
 function findDataFramePayload(buffer) {
-  let offset = 0;
-  while (offset < buffer.length) {
-    const frame = probeFrameHeader(buffer, offset);
-    if (!frame) return null;
-    const frameEnd = frame.payloadStart + frame.payloadLength;
-    const isTrailer = (frame.flag & GRPC_WEB_TRAILER_FLAG_BIT) !== 0;
-    if (!isTrailer) {
-      return buffer.subarray(frame.payloadStart, frameEnd);
+  // Unary gRPC-web: one uncompressed data message, optionally followed by
+  // one complete successful trailer. A data prefix alone cannot override an
+  // error status, a truncated trailer or another data message.
+  const frame = probeFrameHeader(buffer);
+  if (!frame || frame.flag !== 0) return null;
+  const end = frame.payloadStart + frame.payloadLength;
+  if (end < buffer.length) {
+    const trailer = probeFrameHeader(buffer, end);
+    if (!trailer || trailer.flag !== 0x80 || trailer.payloadStart + trailer.payloadLength !== buffer.length) return null;
+    let success = false;
+    for (const line of buffer.toString("latin1", trailer.payloadStart).split("\r\n")) {
+      if (!line) continue;
+      if (!/^[a-z0-9_-]+:[\t\x20-\x7e]*$/i.test(line)) return null;
+      if (!/^grpc-status:/i.test(line)) continue;
+      if (success || !/^grpc-status:\s*0\s*$/i.test(line)) return null;
+      success = true;
     }
-    offset = frameEnd;
+    if (!success) return null;
   }
-  return null;
+  return buffer.subarray(frame.payloadStart, end);
 }
 
 function extractNestedMessage(field) {
@@ -151,10 +158,12 @@ function extractResetAt(field) {
 
   const secondsField = timestampFields.get(TIMESTAMP_FIELD_SECONDS);
   const nanosField = timestampFields.get(TIMESTAMP_FIELD_NANOS);
-  const seconds = secondsField?.wireType === WIRE_TYPE_VARINT ? secondsField.value : 0;
-  const nanos = nanosField?.wireType === WIRE_TYPE_VARINT ? nanosField.value : 0;
+  if (secondsField?.wireType !== WIRE_TYPE_VARINT || (nanosField && nanosField.wireType !== WIRE_TYPE_VARINT)) return null;
+  const seconds = secondsField.value;
+  const nanos = nanosField?.value ?? 0;
+  if (!Number.isSafeInteger(seconds) || seconds < 1 || nanos >= 1e9) return null;
 
-  const millis = seconds * 1000 + Math.round(nanos / 1_000_000);
+  const millis = seconds * 1000 + Math.ceil(nanos / 1_000_000);
   const parsed = new Date(millis);
   return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
 }
@@ -178,13 +187,12 @@ export function decodeGrokCreditsFrame(buffer) {
     const creditsInfo = extractNestedMessage(topLevelFields.get(FIELD_CREDITS_INFO));
     if (!creditsInfo) return null;
 
+    const reset = creditsInfo.get(CREDITS_FIELD_RESET_TIMESTAMP);
+    const resetAt = extractResetAt(reset);
+    if ((reset && !resetAt) || (!resetAt && !creditsInfo.has(CREDITS_FIELD_USAGE_RATIO))) return null;
     const usageRatio = extractUsageRatio(creditsInfo.get(CREDITS_FIELD_USAGE_RATIO));
-    if (usageRatio === null || !Number.isFinite(usageRatio) || usageRatio < 0) return null;
-
-    return {
-      percentUsed: Math.min(100, usageRatio * 100),
-      resetAt: extractResetAt(creditsInfo.get(CREDITS_FIELD_RESET_TIMESTAMP)),
-    };
+    if (!Number.isFinite(usageRatio) || usageRatio < 0) return null;
+    return { percentUsed: Math.min(100, usageRatio * 100), resetAt };
   } catch {
     return null;
   }

@@ -36,7 +36,8 @@ function options(relay, extra = {}) {
   return {
     modelInfo: { provider: "claude", model: "claude-sonnet-4-6" },
     body: { messages: [{ role: "user", content: "hello" }], stream: false, max_tokens: 37 },
-    credentials: { accessToken: "expired-fixture", refreshToken: "refresh-fixture",
+    // Every test relay owns a different rotating grant.
+    credentials: { accessToken: "expired-fixture", refreshToken: `refresh-fixture-${new URL(relay).port}`,
       providerSpecificData: { strictProxy: true, vercelRelayUrl: relay } },
     log, ...extra,
   };

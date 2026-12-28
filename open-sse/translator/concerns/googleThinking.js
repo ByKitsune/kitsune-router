@@ -2,8 +2,14 @@ import { getThinkingContext, setThinkingContext } from "./thinking.js";
 
 const isRecord = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const GENERATION = ["generationConfig", "generation_config"];
+const SAMPLING = [["temperature"], ["topP", "top_p"], ["topK", "top_k"]];
 const THINKING = ["thinkingConfig", "thinking_config"];
 const LEVELS = new Set(["minimal", "low", "medium", "high", "xhigh", "max", "ultra", "none", "disabled", "off", "auto"]);
+// ProtoJSON also admits enum numbers. These are wire codes, not effort
+// ranks; in particular MINIMAL is 4 and newer Cloud Code XHIGH is 100.
+const PROTO_LEVEL = new Map([[1, "low"], [2, "medium"], [3, "high"], [4, "minimal"],
+  [5, "xhigh"], [6, "max"], [7, "xhigh"], [100, "xhigh"]]);
+const FLAGS = [["includeThoughts", "include_thoughts"], ["enableThinking", "enable_thinking"], ["includeRawThoughts", "include_raw_thoughts"]];
 
 function invalid(param, message, code = "unsupported_parameter") {
   throw Object.assign(new Error(`${param}: ${message}`), { code, param });
@@ -11,9 +17,12 @@ function invalid(param, message, code = "unsupported_parameter") {
 
 function levelValue(value) {
   if (value == null || value === 0 || (isRecord(value) && !Object.keys(value).length)) return undefined;
+  if (typeof value === "number") return PROTO_LEVEL.get(value) ?? value;
   if (typeof value !== "string") return value;
   const name = value.trim().toLowerCase().replace(/^thinking_(?:level|effort)_/, "");
-  return !name || name === "unspecified" ? undefined : name;
+  if (!name || name === "unspecified" || name === "0") return undefined;
+  if (/^\d+$/.test(name)) return PROTO_LEVEL.get(Number(name)) ?? name;
+  return name === "extra_high" ? "xhigh" : name;
 }
 
 // A level and a budget form a single choice. Never assemble it from different
@@ -27,13 +36,18 @@ function readContainer(owner, prefix, result, validate) {
       if (validate) invalid(path, "expected a thinking configuration object.");
       continue;
     }
-    if (result.includeThoughts === undefined) {
-      if (validate && config.includeThoughts != null && config.include_thoughts != null && config.includeThoughts !== config.include_thoughts) {
-        invalid(`${path}.include_thoughts`, "conflicting visibility settings; supply one value.");
+    for (const [camel, snake] of FLAGS) {
+      if (result[camel] !== undefined) continue;
+      if (validate && config[camel] != null && config[snake] != null && config[camel] !== config[snake]) {
+        invalid(`${path}.${snake}`, "conflicting thinking switches; supply one value.");
       }
-      const include = config.includeThoughts ?? config.include_thoughts;
-      if (typeof include === "boolean") result.includeThoughts = include;
-      else if (include != null && validate) invalid(`${path}.${config.includeThoughts != null ? "includeThoughts" : "include_thoughts"}`, "expected a boolean.");
+      const value = config[camel] ?? config[snake];
+      if (value == null) continue;
+      const field = config[camel] != null ? camel : snake;
+      if (typeof value === "boolean") {
+        result[camel] = value;
+        if (camel === "enableThinking") result.enableParam = `${path}.${field}`;
+      } else if (validate) invalid(`${path}.${field}`, "expected a boolean.");
     }
     if (result.level !== undefined || result.budget !== undefined) continue;
     const camelLevel = levelValue(config.thinkingLevel);
@@ -93,7 +107,29 @@ export function readGoogleThinking(body, validate = false) {
   const context = getThinkingContext(body);
   if (result.levelParam && context?.googleLevelParam) result.levelParam = context.googleLevelParam;
   if (result.budgetParam && context?.googleBudgetParam) result.budgetParam = context.googleBudgetParam;
+  if (result.enableParam && context?.googleEnableParam) result.enableParam = context.googleEnableParam;
   return result;
+}
+
+// Both the thinking pass and Google wire preparation can move generation
+// controls. Keep only their source paths, never a second copy of the request.
+function samplingPaths(source, prefix, paths) {
+  for (const name of GENERATION) {
+    const config = source[name];
+    if (config == null) continue;
+    for (const [camel, snake] of SAMPLING) {
+      const key = config[camel] != null ? camel : snake;
+      if (key && config[key] != null) (paths ??= {})[camel] ??= `${prefix}${name}.${key}`;
+    }
+  }
+  return paths;
+}
+
+export function googleSamplingParams(body) {
+  const previous = getThinkingContext(body)?.googleSamplingParams;
+  if (previous) return previous;
+  const paths = samplingPaths(body, "");
+  return body.request ? samplingPaths(body.request, "request.", paths) : paths;
 }
 
 function generationConfig(source, prefix, context) {
@@ -103,6 +139,7 @@ function generationConfig(source, prefix, context) {
   if (snake != null && !isRecord(snake)) invalid(`${prefix}generation_config`, "expected a generation configuration object.");
   if (snake == null && camel?.max_output_tokens === undefined && camel?.maxOutputTokens !== null && camel?.thinking_config === undefined) return camel;
   const merged = { ...snake, ...camel };
+  let selected;
   for (const name of GENERATION) {
     const generation = source[name];
     if (generation?.maxOutputTokens != null && generation.max_output_tokens != null && generation.maxOutputTokens !== generation.max_output_tokens) {
@@ -119,9 +156,9 @@ function generationConfig(source, prefix, context) {
     }
     const param = `${prefix}${name}.${generation.maxOutputTokens != null ? "maxOutputTokens" : "max_output_tokens"}`;
     if (!Number.isSafeInteger(cap) || cap <= 0) invalid(param, "expected a positive integer.", "invalid_output_budget");
-    merged.maxOutputTokens = cap;
+    if (selected !== undefined && selected !== cap) invalid(param, "conflicting output caps; supply one value.", "invalid_output_budget");
+    selected = merged.maxOutputTokens = cap;
     context.outputParam ??= param;
-    break;
   }
   delete merged.max_output_tokens;
   delete merged.thinking_config;
@@ -131,16 +168,21 @@ function generationConfig(source, prefix, context) {
 function canonicalConfig(choice) {
   if (!choice?.config) return undefined;
   const config = choice.config;
-  const { level, budget, includeThoughts } = choice;
-  if (config.thinkingLevel === level && config.thinkingBudget === budget && config.includeThoughts === includeThoughts
-      && config.thinking_level === undefined && config.thinking_budget === undefined && config.include_thoughts === undefined) {
+  const { level, budget } = choice;
+  if (config.thinkingLevel === level && config.thinkingBudget === budget &&
+      config.thinking_level === undefined && config.thinking_budget === undefined &&
+      FLAGS.every(([camel, snake]) => config[camel] === choice[camel] && config[snake] === undefined)) {
     return Object.keys(config).length ? config : undefined;
   }
   const result = { ...config };
-  for (const key of ["thinkingLevel", "thinking_level", "thinkingBudget", "thinking_budget", "includeThoughts", "include_thoughts"]) delete result[key];
+  for (const key of ["thinkingLevel", "thinking_level", "thinkingBudget", "thinking_budget"]) delete result[key];
   if (level !== undefined) result.thinkingLevel = level;
   if (budget !== undefined) result.thinkingBudget = budget;
-  if (includeThoughts !== undefined) result.includeThoughts = includeThoughts;
+  for (const [camel, snake] of FLAGS) {
+    delete result[snake];
+    if (choice[camel] !== undefined) result[camel] = choice[camel];
+    else delete result[camel];
+  }
   return Object.keys(result).length ? result : undefined;
 }
 
@@ -155,6 +197,10 @@ export function normalizeGoogleThinkingAliases(body) {
       && body.generationConfig?.maxOutputTokens !== null && request?.generationConfig?.maxOutputTokens !== null
       && !(hybridCap && (request || body).generationConfig?.maxOutputTokens != null)) return body;
   const context = {};
+  if (body.generation_config != null || request?.generation_config != null) {
+    const params = googleSamplingParams(body);
+    if (params) context.googleSamplingParams = params;
+  }
   const config = canonicalConfig(choice);
   const source = request || body;
   let generation = generationConfig(source, request ? "request." : "", context);
@@ -175,6 +221,12 @@ export function normalizeGoogleThinkingAliases(body) {
     // An outer compatibility cap can supply a missing one. Other root fields
     // stay at their original paths for sampling/structured-output admission.
     const outer = { ...generationConfig(body, "", context) };
+    if (outer.maxOutputTokens != null && generation?.maxOutputTokens != null && outer.maxOutputTokens !== generation.maxOutputTokens) {
+      const name = body.generationConfig?.maxOutputTokens != null || body.generationConfig?.max_output_tokens != null
+        ? "generationConfig" : "generation_config";
+      const key = body[name].maxOutputTokens != null ? "maxOutputTokens" : "max_output_tokens";
+      invalid(`${name}.${key}`, "conflicting output caps; supply one value.", "invalid_output_budget");
+    }
     if (outer.maxOutputTokens != null && generation?.maxOutputTokens == null) {
       body.request = { ...body.request, generationConfig: { ...generation, maxOutputTokens: outer.maxOutputTokens } };
     }
@@ -208,6 +260,7 @@ export function normalizeGoogleThinkingAliases(body) {
   const prefix = request ? "request.generationConfig.thinkingConfig." : "generationConfig.thinkingConfig.";
   if (!previous?.googleLevelParam && choice?.levelParam && choice.levelParam !== `${prefix}thinkingLevel`) context.googleLevelParam = choice.levelParam;
   if (!previous?.googleBudgetParam && choice?.budgetParam && choice.budgetParam !== `${prefix}thinkingBudget`) context.googleBudgetParam = choice.budgetParam;
+  if (!previous?.googleEnableParam && choice?.enableParam && choice.enableParam !== `${prefix}enableThinking`) context.googleEnableParam = choice.enableParam;
   // An OpenAI-shaped source can carry a Google override without any effort.
   // Keep that cap through converters which rebuild generationConfig from scratch.
   const cap = (body.request || body).generationConfig?.maxOutputTokens;
@@ -235,6 +288,6 @@ function hasCompatibilityControls(body) {
 // Special modes and foreign controls still need the model-aware writer.
 export function needsGoogleThinkingNormalization(body) {
   const config = (body.request || body).generationConfig?.thinkingConfig;
-  return hasCompatibilityControls(body) || hasCompatibilityControls(body.request) || config?.thinkingBudget === -1
+  return hasCompatibilityControls(body) || hasCompatibilityControls(body.request) || config?.enableThinking !== undefined || config?.thinkingBudget === -1
     || config?.thinkingBudget === 0 || ["none", "off", "disabled", "auto", "max", "ultra"].includes(config?.thinkingLevel);
 }

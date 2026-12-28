@@ -1,15 +1,24 @@
 // NanoBanana API — async submit + poll record-info
-import { nowSec, parseMediaError, readImageProviderJson, sizeToAspectRatio, fetchImageProvider, POLL_INTERVAL_MS, POLL_TIMEOUT_MS } from "./_base.js";
+import { nowSec, sizeToAspectRatio } from "./_base.js";
+import { pollImageJob } from "./jobs.js";
+import { missingImage } from "./results.js";
 import { PROVIDER_MEDIA } from "../../providers/index.js";
-import { createAccountTransport } from "../../utils/accountTransport.js";
+import { getReviewedModelMetadata } from "../../providers/metadata/reviewed.js";
 
 const IMG_CFG = PROVIDER_MEDIA["nanobanana"]?.imageConfig || {};
 const SUBMIT_URL = IMG_CFG.baseUrl;
 const POLL_BASE = IMG_CFG.pollUrl;
 
 export default {
-  async: true,
-  buildUrl: () => SUBMIT_URL,
+  responseFormat: "url",
+  buildUrl: model => {
+    // The legacy endpoint selects Flash implicitly. Pro has a different
+    // endpoint and request format; do not bill a Flash job as another model.
+    if (getReviewedModelMetadata("nanobanana", model)?.limits?.routeSupported !== true) {
+      throw Object.assign(new Error("Unsupported image model on this route"), { code: "model_not_supported" });
+    }
+    return SUBMIT_URL;
+  },
   buildHeaders: (creds) => {
     const headers = { "Content-Type": "application/json" };
     const key = creds?.apiKey || creds?.accessToken;
@@ -30,35 +39,21 @@ export default {
     if (isEdit) req.imageUrls = body.images;
     return req;
   },
-  // Async: parse submit → poll until SUCCESS, return raw poll data
-  async parseResponse(response, { headers, clientSignal, observeUsage, transport = createAccountTransport(null, { signal: clientSignal }) }) {
-    const submitData = await readImageProviderJson(response, clientSignal);
-    observeUsage?.(submitData);
-    if (submitData.code !== 200) throw new Error(submitData.msg || "NanoBanana submit failed");
-    const taskId = submitData.data?.taskId;
-    if (!taskId) throw new Error("NanoBanana: no taskId returned");
-    const pollUrl = `${POLL_BASE}?taskId=${encodeURIComponent(taskId)}`;
-    const deadline = Date.now() + POLL_TIMEOUT_MS;
-    while (Date.now() < deadline) {
-      await transport.sleep(POLL_INTERVAL_MS);
-      const r = await fetchImageProvider(transport, pollUrl, { headers, signal: clientSignal });
-      if (!r.ok) {
-        const diagnostics = await parseMediaError(r, observeUsage, clientSignal);
-        throw Object.assign(new Error(diagnostics.message || `NanoBanana status ${r.status}`), { upstreamStatus: r.status });
-      }
-      const s = await readImageProviderJson(r, clientSignal);
-      observeUsage?.(s);
-      observeUsage?.(s.data);
-      clientSignal?.throwIfAborted();
-      const flag = s.data?.successFlag;
-      if (flag === 1) return s.data;
-      if (flag === 2 || flag === 3) throw new Error(s.data?.errorMessage || "NanoBanana generation failed");
-    }
-    throw new Error("NanoBanana polling timeout");
-  },
-  normalize: (responseBody, prompt) => {
-    const url = responseBody.response?.resultImageUrl || responseBody.response?.originImageUrl;
-    if (url) return { created: nowSec(), data: [{ url, revised_prompt: prompt }] };
-    return { created: nowSec(), data: [] };
+  parseResponse: (response, options) => pollImageJob(response, options, data => {
+    const id = data.data?.taskId;
+    if (data.code !== 200 || typeof id !== "string" || !id.trim()) throw missingImage();
+    return {
+      url: `${POLL_BASE}?taskId=${encodeURIComponent(id)}`,
+      result(value) {
+        if (value.code != null && value.code !== 200) throw missingImage();
+        const flag = value.data?.successFlag;
+        if (flag === 1) return value.data;
+        if (flag !== 0) throw missingImage();
+      },
+    };
+  }),
+  normalize: responseBody => {
+    const url = responseBody.response?.resultImageUrl;
+    return { created: nowSec(), data: url ? [{ url }] : [] };
   },
 };

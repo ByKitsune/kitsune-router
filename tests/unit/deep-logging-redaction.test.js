@@ -62,6 +62,52 @@ describe("request diagnostics redact credentials and preserve useful metadata", 
     expect(output).toContain("request-id");
   });
 
+  it("drops native prompt fields, binary contents and serialized or malformed payload tails", async () => {
+    const log = await import("@/sse/utils/logger.js");
+    const sensitive = "private-canary";
+    const bytes = new Uint8Array([42, 123, 153]);
+    const large = new Array(1_000_000);
+    large[0] = "first";
+    Object.defineProperty(large, 2, { get() { throw new Error("unused"); }, enumerable: true });
+    log.warn("TEST", "shape", { instructions: sensitive, input: sensitive, output: sensitive, status: 409,
+      idToken: sensitive, accountId: sensitive, message: { content: sensitive }, headers: { custom: sensitive }, bytes, large });
+    log.error("TEST", `upstream JSON: {"messages":[{"content":"${sensitive}`);
+    log.error("TEST", "Authorization: Bearer", sensitive);
+    log.error("TEST", "Proxy-Authorization: ApiKey", sensitive);
+    log.error("TEST", "Prompt:", sensitive);
+    log.error("TEST", `ID_TOKEN=${sensitive} x-session-id=${sensitive} https://example.invalid?q=${sensitive}&status=401`);
+    log.request("POST", `/v1/chat\nforged?prompt=${sensitive}`, { systemInstruction: sensitive });
+    const output = [console.info, console.error, console.warn].flatMap(method => method.mock.calls.flat()).join(" ");
+    expect(output).not.toMatch(/canary|153|[\n\r]/);
+    expect(output).toContain("[Binary]");
+    expect(output).toContain('"status":409');
+    expect(output).toContain("[truncated]");
+    expect(output).toContain("status=401");
+  });
+
+  it("correlates concurrent dispatcher and fallback logs even before global console capture is installed", async () => {
+    const logger = await import("@/sse/utils/logger.js");
+    const { requestLogContext } = await import("open-sse/utils/requestLogContext.js");
+    vi.stubGlobal("_consoleLogBufferState", undefined);
+    try {
+      await Promise.all(["one", "two"].map((id, i) => requestLogContext.run({ requestId: id, attempt: i + 1 }, async () => {
+        await Promise.resolve();
+        logger.line("tag", ">", `begin ${id}`);
+        logger.info("COMBO", `fallback ${id}`);
+        logger.codexDispatch("unknown-tier-canary", "unknown-effort-canary", 200);
+      })));
+      expect(console.log).toHaveBeenCalledTimes(2);
+      expect(console.info).toHaveBeenCalledTimes(4);
+      for (const [line] of [...console.log.mock.calls, ...console.info.mock.calls]) {
+        expect(line).toMatch(/^\[request_id=(one|two)\] \[attempt=[12]\] /);
+        if (line.includes("[WIRE]")) {
+          expect(line).toContain("service_tier=unknown reasoning.effort=unknown");
+          expect(line).not.toContain("canary");
+        } else expect(line.endsWith("one") ? line.startsWith("[request_id=one] [attempt=1]") : line.startsWith("[request_id=two] [attempt=2]")).toBe(true);
+      }
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   it("applies the same credential and line boundary to development debug output", async () => {
     const log = await import("open-sse/utils/debugLog.js");
     log.dbg("FETCH", "Authorization: Bearer synthetic-debug-canary\r\nforged output");

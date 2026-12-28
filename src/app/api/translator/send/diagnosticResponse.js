@@ -1,7 +1,9 @@
 import { acceptUsageRecord } from "open-sse/handlers/chatCore/streamingHandler.js";
 import { extractUsageFromResponse } from "open-sse/handlers/chatCore/requestDetail.js";
 import { completeErrorFraming, parseUpstreamError } from "open-sse/utils/error.js";
-import { extractResponseError } from "open-sse/translator/concerns/responseError.js";
+import { chatChoiceFailure, extractResponseError } from "open-sse/translator/concerns/responseError.js";
+import { acceptsChatEnvelope, unwrapChatEnvelope } from "open-sse/utils/compatibleChat.js";
+import { FORMATS } from "open-sse/translator/formats.js";
 import { getGeminiServiceTierSelection, getServiceTierAccounting } from "open-sse/providers/serviceTiers.js";
 import { hasIncurredUsage } from "open-sse/utils/incurredUsage.js";
 import { mergeUsageSnapshot } from "open-sse/utils/usageTracking.js";
@@ -18,7 +20,8 @@ import { DIAGNOSTIC_BYTES } from "../contract.js";
 // The workbench displays a complete provider capture, not live inference.
 // Inspect native replies before releasing anything: an HTTP 200 may carry a
 // denial, including a private verification URL, after several ordinary deltas.
-async function captureReply(response, provider, signal, receipt) {
+async function captureReply(response, provider, signal, receipt, selectedApi) {
+  const wrappedChat = selectedApi !== "responses" && acceptsChatEnvelope(provider, FORMATS.OPENAI);
   const mime = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
   const ndjson = mime === "application/x-ndjson" || mime === "application/ndjson";
   const framed = ndjson || mime === "text/event-stream";
@@ -31,8 +34,8 @@ async function captureReply(response, provider, signal, receipt) {
   let terminal = false;
   let done = false;
   let failure;
-  function observe(data) {
-    const batch = google ? data?.data ?? data : data;
+  function observe(data, event) {
+    const batch = google ? data?.data ?? data : wrappedChat ? unwrapChatEnvelope(data, event) : data;
     if (Array.isArray(batch)) {
       if (!google || !batch.length || batch.length > SSE_LIMITS.outputItems) throw new TypeError("Unexpected batch");
       for (const item of batch) inspect(item);
@@ -46,7 +49,7 @@ async function captureReply(response, provider, signal, receipt) {
     if (payload.service_tier != null || payload.response?.service_tier != null || payload.usage?.service_tier != null) {
       receipt.serviceTier = getServiceTierAccounting(provider, receipt.serviceTier, payload);
     }
-    failure ??= extractResponseError(payload, provider);
+    failure ??= extractResponseError(payload, provider) || chatChoiceFailure(payload, provider);
     if (!failure && (payload.type === "response.failed" || payload.status === "failed")) throw new TypeError("Failed response");
     done ||= payload.done === true || payload.type === "message_stop" || payload.type === "response.completed" || payload.type === "response.incomplete";
     terminal ||= done || payload.choices?.some(choice => choice?.finish_reason)
@@ -55,7 +58,7 @@ async function captureReply(response, provider, signal, receipt) {
   function event(frame) {
     if (frames.length >= SSE_LIMITS.outputItems) throw new RangeError("Too many events");
     if (frame.data.trim() === "[DONE]") terminal = done = true;
-    else observe(streamEventPayload(frame, parseSSEEvent(frame, { allowGoogleBatch: google })));
+    else observe(streamEventPayload(frame, parseSSEEvent(frame, { allowGoogleBatch: google })), frame);
     if (!failure) frames.push(ndjson ? `${frame.data}\n` : `${frame.event ? `event: ${frame.event}\n` : ""}data: ${frame.data.replaceAll("\n", "\ndata: ")}\n\n`);
   }
   for await (const chunk of mediaBodyChunks(response, { signal, maxBytes: DIAGNOSTIC_BYTES, timeoutMs: UPSTREAM_JSON_TIMEOUT_MS })) {
@@ -82,13 +85,13 @@ async function captureReply(response, provider, signal, receipt) {
 
 // Each dispatch has its own event. A later credential exchange is permitted
 // only after a complete uncharged rejection. Cancellation retains measured work.
-export async function inspectDiagnostic(response, { provider, model, connectionId, selectedTier, timestamp, executor, signal, onFailure }) {
+export async function inspectDiagnostic(response, { provider, model, connectionId, selectedTier, timestamp, executor, signal, onFailure, selectedApi }) {
   const selection = provider === "gemini" ? getGeminiServiceTierSelection(selectedTier, response.headers) : { requestedServiceTier: selectedTier };
   const receipt = { provider, model, connectionId, timestamp, eventId: crypto.randomUUID(), endpoint: "/api/translator/send",
     silent: true, serviceTier: getServiceTierAccounting(provider, selection), tokens: null };
   try {
     if (response.ok) {
-      const reply = await captureReply(response, provider, signal, receipt);
+      const reply = await captureReply(response, provider, signal, receipt, selectedApi);
       if (!reply.failure) {
         receipt.status = "ok";
         return { reply: new Response(reply.text, { headers: {

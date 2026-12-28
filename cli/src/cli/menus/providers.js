@@ -697,7 +697,7 @@ async function showCustomNodeDetail(node, breadcrumb = []) {
         action: async () => {
           const confirmed = await confirm(`Delete "${terminalText(node.name)}" and all its connections?`);
           if (confirmed) {
-            const res = await api.deleteProviderNode(node.id);
+            const res = await api.deleteProviderNode(node.id, node.updatedAt);
             if (res.success) {
               showStatus("Node deleted!", "success");
             } else {

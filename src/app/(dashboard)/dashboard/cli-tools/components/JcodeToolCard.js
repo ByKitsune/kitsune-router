@@ -5,7 +5,6 @@ import { Card, Button, ModelSelectModal, ManualConfigModal } from "@/shared/comp
 import Image from "next/image";
 import BaseUrlSelect from "./BaseUrlSelect";
 import { useLocalClientSettings } from "./useLocalClientSettings.js";
-import { isHermesKey as isEnvKey } from "@/lib/cliTools/keySyntax.js";
 import { PROVIDER_NODE_URL_ERROR } from "open-sse/utils/providerNodeUrl.js";
 import ApiKeySelect from "./ApiKeySelect";
 import { matchKnownEndpoint } from "./cliEndpointMatch";
@@ -33,7 +32,14 @@ export default function JcodeToolCard({
     getCurrentUrl: status => status?.config?.providers?.kitsunerouter?.base_url,
   });
   const [modelDraft, setSelectedModel] = useState(null);
-  const selectedModel = modelDraft ?? jcodeStatus?.config?.providers?.kitsunerouter?.default_model ?? "";
+  const configured = jcodeStatus?.config?.providers?.kitsunerouter;
+  const selectedModel = modelDraft ?? configured?.default_model ?? "";
+  const [extraDraft, setExtraDraft] = useState(null);
+  const [modelInput, setModelInput] = useState("");
+  const savedRows = configured?.models || [];
+  const ids = extraDraft ?? savedRows.map(row => row.id);
+  const models = [...new Set([selectedModel.trim(), ...ids].filter(Boolean))];
+  const manual = new Set(savedRows.filter(row => !row.managed).map(row => row.id));
   const [modalOpen, setModalOpen] = useState(false);
   const [showManualConfigModal, setShowManualConfigModal] = useState(false);
 
@@ -47,22 +53,38 @@ export default function JcodeToolCard({
 
   const configStatus = getConfigStatus();
 
+  const clearDraft = () => {
+    setSelectedModel(null);
+    setExtraDraft(null);
+    setModelInput("");
+  };
   const handleApplySettings = async () => {
-    if (await applySettings({ models: [selectedModel] }, "Settings applied successfully!")) setSelectedModel(null);
+    const kept = new Set(models);
+    const removeModels = savedRows.filter(row => row.managed && !kept.has(row.id)).map(row => row.id);
+    if (await applySettings({ models, ...(removeModels.length && { removeModels }) }, "Settings applied successfully!")) clearDraft();
   };
 
   const handleResetSettings = async () => {
-    if (await resetSettings("Settings reset successfully!")) setSelectedModel(null);
+    if (await resetSettings("Settings reset successfully!")) clearDraft();
   };
 
-  const handleModelSelect = (model) => {
-    setSelectedModel(model.value);
+  const addModel = value => {
+    const id = value.trim();
+    if (!id || models.includes(id)) return;
+    if (!selectedModel.trim()) setSelectedModel(id);
+    setExtraDraft([...models, id]);
+    setModelInput("");
+  };
+
+  const handleModelSelect = model => {
+    if (modalOpen === "additional") addModel(model.value);
+    else setSelectedModel(model.value);
     setModalOpen(false);
   };
 
   const getManualConfigs = () => {
     if (!effectiveBaseUrl) return [];
-    const model = JSON.stringify(selectedModel || "provider/model-id");
+    const entries = models.length ? models : ["provider/model-id"];
 
     const configToml = `[providers.kitsunerouter]
 type = "openai-compatible"
@@ -70,15 +92,12 @@ base_url = ${JSON.stringify(effectiveBaseUrl)}
 auth = "bearer"
 api_key_env = "JCODE_KITSUNE_ROUTER_API_KEY"
 env_file = "provider-kitsunerouter.env"
-default_model = ${model}
+default_model = ${JSON.stringify(entries[0])}
 requires_api_key = true
 
-[[providers.kitsunerouter.models]]
-id = ${model}`;
+${entries.map(id => `[[providers.kitsunerouter.models]]\nid = ${JSON.stringify(id)}`).join("\n\n")}`;
 
-    const envContent = isEnvKey(selectedApiKey)
-      ? `JCODE_KITSUNE_ROUTER_API_KEY="${selectedApiKey}"`
-      : "# Set JCODE_KITSUNE_ROUTER_API_KEY to an active key for this gateway.";
+    const envContent = "# Set JCODE_KITSUNE_ROUTER_API_KEY to an active key for this gateway.";
 
     return [
       {
@@ -220,6 +239,26 @@ id = ${model}`;
                   <button onClick={() => setModalOpen(true)} disabled={!hasActiveProviders} className={`w-full sm:w-auto rounded border px-2 py-2 text-xs transition-colors sm:py-1.5 whitespace-nowrap sm:shrink-0 ${hasActiveProviders ? "bg-surface border-border text-text-main hover:border-primary cursor-pointer" : "opacity-50 cursor-not-allowed border-border"}`}>Select</button>
                 </div>
 
+                <fieldset className="min-w-0 space-y-2 border-t border-border-subtle pt-3" disabled={applying || restoring}>
+                  <legend className="text-sm font-semibold">Additional models</legend>
+                  <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-center">
+                    <input type="text" aria-label="Additional model ID" value={modelInput} onChange={event => setModelInput(event.target.value)}
+                      onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); addModel(modelInput); } }}
+                      className="min-w-0 flex-1 rounded-lg border border-border bg-surface px-3 py-2 text-sm" />
+                    <Button size="sm" variant="secondary" disabled={!modelInput.trim() || models.includes(modelInput.trim())} onClick={() => addModel(modelInput)}>Add</Button>
+                    <Button size="sm" variant="outline" onClick={() => setModalOpen("additional")}>Select Model</Button>
+                  </div>
+                  <ul className="max-h-64 divide-y divide-border-subtle overflow-y-auto">
+                    {models.filter(id => id !== selectedModel.trim()).map(id => (
+                      <li key={id} className="flex min-w-0 flex-wrap items-center gap-2 py-2 text-sm">
+                        <code className="min-w-0 flex-1 break-all text-xs" data-i18n-skip>{id}</code>
+                        <Button size="sm" variant="ghost" onClick={() => { setExtraDraft(models); setSelectedModel(id); }}>Set as default</Button>
+                        {!manual.has(id) && <Button size="sm" variant="ghost" onClick={() => setExtraDraft(ids.filter(other => other !== id))}>Remove</Button>}
+                      </li>
+                    ))}
+                  </ul>
+                </fieldset>
+
                 {/* Usage hint */}
                 <div className="flex flex-col gap-1 p-3 bg-blue-500/5 border border-blue-500/20 rounded-lg">
                   <p className="text-xs font-medium text-blue-600 dark:text-blue-400">Usage:</p>
@@ -253,7 +292,7 @@ id = ${model}`;
 
       {modalOpen && (
         <ModelSelectModal
-          isOpen={modalOpen}
+          isOpen={!!modalOpen}
           onClose={() => setModalOpen(false)}
           onSelect={handleModelSelect}
           selectedModel={selectedModel}

@@ -30,7 +30,23 @@ const proDiscounted = longContext([1, 6, 0.2], [2, 9, 0.4]);
 const proPreview = tiers(longContext([2, 12, 0.2], [4, 18, 0.4]), proDiscounted, proDiscounted,
   longContext([3.6, 21.6, 0.36], [7.2, 32.4, 0.72]));
 
-const gemini4Promotion = { initial: gemini4Intro, next: gemini4List, nextOn: "2026-12-01", through: "2026-11-30" };
+// https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes
+// Starting January 12, 2027 measured 5m writes replace ordinary input
+// at 1.25x the delivered tier's input rate. Batch has no write surcharge.
+const paidWritesOn = "2027-01-12";
+function withCacheWrites(base, standard, flex, priority) {
+  const modes = base.service_tiers;
+  return { ...base, cache_creation: standard, service_tiers: {
+    batch: { ...modes.batch, cache_creation: modes.batch.input },
+    flex: { ...modes.flex, cache_creation: flex },
+    priority: { ...modes.priority, cache_creation: priority },
+  } };
+}
+
+const gemini4Promotion = { initial: gemini4Intro, next: gemini4List, nextOn: "2026-12-01", through: "2026-11-30",
+  paidWrites: withCacheWrites(gemini4List, 5, 2.5, 9) };
+const neon = conventional([3, 15, 0.15], [1.5, 7.5, 0.075], [5.4, 27, 0.27]);
+const hydrogen = conventional([1.5, 7.5, 0.075], [0.75, 3.75, 0.0375], [2.7, 13.5, 0.135]);
 const flashPromotion = {
   initial: flashIntro, next: flashList, nextOn: "2027-01-01", through: "2026-12-31",
   storage: { default: 0.5, batch: 0.5, flex: 0.5, priority: 0.5 },
@@ -45,14 +61,14 @@ const schedules = {
     effectiveFrom: "2026-12-22T16:52:12.470Z",
   },
   "gemini-4-neon": {
-    initial: conventional([3, 15, 0.15], [1.5, 7.5, 0.075], [5.4, 27, 0.27]),
+    initial: neon, paidWrites: withCacheWrites(neon, 3.75, 1.875, 6.75),
     effectiveFrom: "2026-11-19T00:00:00Z",
   },
   "gemini-4-argon": { ...gemini4Promotion, effectiveFrom: "2026-10-14T00:00:00Z",
     redirectTo: "gemini-4-carbon", redirectOn: "2026-12-15", sameRatesAtRedirect: true },
   "gemini-4-carbon": { ...gemini4Promotion, effectiveFrom: "2026-11-11T00:00:00Z" },
   "gemini-4-hydrogen": {
-    initial: conventional([1.5, 7.5, 0.075], [0.75, 3.75, 0.0375], [2.7, 13.5, 0.135]),
+    initial: hydrogen, paidWrites: withCacheWrites(hydrogen, 1.875, 0.9375, 3.375),
     effectiveFrom: "2026-11-13T00:00:00Z",
   },
   "gemini-3.8-flash": { ...flashPromotion, effectiveFrom: "2026-09-03T00:00:00Z" },
@@ -106,6 +122,7 @@ function scheduleAt(model, timestamp) {
     if (redirect === "uncertain" && !schedule.sameRatesAtRedirect) return { schedule, status: "uncertain" };
     if (redirect === "next") schedule = getGeminiApiPriceSchedule(schedule.redirectTo);
   }
+  if (schedule.paidWrites && switchStatus(date, paidWritesOn) === "next") return { schedule, status: "paidWrites" };
   return { schedule, status: switchStatus(date, schedule.nextOn) };
 }
 

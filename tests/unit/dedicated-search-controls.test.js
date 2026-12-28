@@ -89,6 +89,9 @@ describe("provider-native JSON search controls", () => {
 
   it.each([
     ["exa", { provider_options: { exa: { stream: true } } }],
+    ["exa", { provider_options: { exa: { startPublishedDate: "2026-02-30T00:00:00Z" } } }],
+    ["exa", { provider_options: { exa: { startPublishedDate: "2026-02-10T00:00:00Z", endPublishedDate: "2026-02-09T19:00:00Z" } } }],
+    ["exa", { content_options: { format: "markdown" } }],
     ["exa", { provider_options: { exa: { contents: { text: { headers: { authorization: "unexpected" } } } } } }],
     ["tavily", { provider_options: { tavily: { baseUrl: "https://other.example/" } } }],
     ["tavily", { provider_options: { tavily: { include_answer: "maybe" } } }],
@@ -105,6 +108,97 @@ describe("provider-native JSON search controls", () => {
     expect(result).toMatchObject({ success: false, status: 400, localFailure: true, errorScope: "request" });
     expect(result.response.headers.get("x-should-retry")).toBe("false");
     expect(guarded).not.toHaveBeenCalled();
+  });
+});
+
+describe("native details and result counts", () => {
+  it("keeps native Exa text and highlight controls when generic switches enable them", async () => {
+    const url = "https://example.org/source";
+    const contents = {
+      text: { maxCharacters: 73 }, highlights: { maxCharacters: 50, query: "Financial results" },
+      summary: { query: "Highlights" }, extras: { links: 1, imageLinks: 2 },
+      subpages: 2, subpageTarget: ["investors"], livecrawlTimeout: 1500, maxAgeHours: -1,
+    };
+    const native = {
+      type: "deep", category: "financial report", userLocation: { country: "US", latitude: 0, longitude: 0 },
+      moderation: false, objective: "Source comparison", systemPrompt: "Use official filings", compliance: "hipaa",
+      startPublishedDate: "2026-10-01T00:00:00Z", endPublishedDate: "2026-11-01T00:00:00Z", contents,
+    };
+    guarded.mockResolvedValueOnce(Response.json({ results: [{
+      url, title: "Example", text: "Complete", highlights: ["Revenue", "Expenses"], highlightScores: [0.9, 0.8],
+      entities: [{ id: "entity", type: "company", properties: { name: "Example", url, private: "ignored", image: "file:///root" } }],
+      subpages: [{ url: `${url}/investors`, summary: "Summary", text: "Statement", private: "ignored" }, { url: "http://localhost/" }],
+      extras: { links: [url], imageLinks: ["javascript:bad", `${url}/image`] },
+    }] }));
+    const result = await search("exa", { content_options: { full_page: true, snippet: true }, provider_options: { exa: native } });
+    expect(JSON.parse(guarded.mock.calls[0][1].body)).toMatchObject({ query, ...native });
+    expect(result.data.results[0].provider_raw).toEqual({
+      highlights: ["Revenue", "Expenses"], highlightScores: [0.9, 0.8],
+      entities: [{ id: "entity", type: "company", properties: { name: "Example", url } }],
+      subpages: [{ url: `${url}/investors`, title: null, publishedDate: null, summary: "Summary", text: "Statement" }],
+      extras: { links: [url], imageLinks: [`${url}/image`] },
+    });
+    expect(result.data.metrics.total_results_available).toBeNull();
+  });
+
+  it("does not turn Tavily text into markdown on a generic full-page opt-in", async () => {
+    guarded.mockResolvedValueOnce(Response.json({ results: [{ url: "https://example.org/", raw_content: "plain" }],
+      usage: { credits: 0 } }));
+    const result = await search("tavily", { content_options: { full_page: true }, provider_options: {
+      tavily: { include_raw_content: "text", include_images: true, include_image_descriptions: true,
+        include_usage: true, auto_parameters: false, exact_match: false, safe_search: false },
+    } });
+    expect(JSON.parse(guarded.mock.calls[0][1].body)).toMatchObject({ include_raw_content: "text", include_images: true,
+      include_image_descriptions: true, include_usage: true, auto_parameters: false, exact_match: false, safe_search: false });
+    expect(result.data.results[0].content).toEqual({ format: "text", text: "plain", length: 5 });
+    expect(result.data.usage.provider_credits_used).toBe(0);
+  });
+
+  it("validates JSON-RPC ownership before presenting GLM tool results", async () => {
+    const item = { title: "Result", link: "https://example.org/", content: "Source" };
+    const reply = id => Response.json({ id, jsonrpc: "2.0", result: { content: [{ type: "text", text: JSON.stringify([item]) }] } });
+    guarded.mockImplementationOnce((_url, init) => {
+      const body = JSON.parse(init.body);
+      expect(body.params).toEqual({ name: "web_search_prime", arguments: { search_query: query, count: 3 } });
+      return reply(body.id);
+    }).mockResolvedValueOnce(reply("other-request"));
+    const first = await search("glm", { max_results: 3 });
+    expect(first.data.results[0]).toMatchObject({ title: "Result", url: item.link, snippet: "Source" });
+    const stale = await search("glm");
+    expect(stale).toMatchObject({ success: false, status: 502, localFailure: true });
+    expect(stale.response.headers.get("x-should-retry")).toBe("false");
+  });
+
+  it.each([
+    ["serper", { message: "no results field" }], ["brave-search", { web: {} }],
+    ["google-pse", { searchInformation: { totalResults: "7" } }], ["searchapi", { search_metadata: { status: "Processing" }, organic_results: [] }],
+    ["jina-reader", { code: 429, data: [] }], ["youcom", { results: { news: [] } }],
+    ["tavily", { status: "failed", results: [] }], ["exa", { results: [{ title: "missing source" }] }],
+  ])("distinguishes a broken %s reply from an actual zero-result page", async (provider, payload) => {
+    guarded.mockResolvedValueOnce(Response.json(payload));
+    const result = await search(provider, provider === "google-pse" ? { provider_options: { cx: "cx-id" } } : {});
+    expect(result).toMatchObject({ success: false, status: 502, localFailure: true });
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+  });
+
+  it.each([
+    ["google-pse", { searchInformation: { totalResults: "0" } }, 0],
+    ["searchapi", { search_metadata: { status: "Success" }, organic_results: [], search_information: { total_results: "72" } }, 72],
+    ["brave-search", { web: { results: [], totalCount: -1 } }, null],
+    ["serper", { organic: [], searchParameters: { totalResults: 1.5 } }, null],
+    ["tavily", { results: [] }, null],
+  ])("keeps only a reported valid total for %s", async (provider, payload, expected) => {
+    guarded.mockResolvedValueOnce(Response.json(payload));
+    const result = await search(provider, provider === "google-pse" ? { provider_options: { cx: "cx-id" } } : {});
+    expect(result.data).toMatchObject({ results: [], metrics: { total_results_available: expected } });
+  });
+
+  it("charges returned Xquik rows independently of the safe, deduplicated page", async () => {
+    guarded.mockResolvedValueOnce(Response.json({ tweets: [{ id: "11" }, { id: "11" }, { id: "12" }, { id: "13" }] }));
+    const result = await search("xquik", { max_results: 2 });
+    expect(result.data.results.map(item => item.url)).toEqual(["https://x.com/i/web/status/11", "https://x.com/i/web/status/12"]);
+    expect(result.data.usage.provider_credits_used).toBe(4);
+    expect(result.data.metrics.total_results_available).toBeNull();
   });
 });
 

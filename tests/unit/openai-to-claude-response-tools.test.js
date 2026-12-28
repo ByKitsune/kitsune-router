@@ -28,7 +28,8 @@ describe("openaiToClaudeResponse tool argument sanitization", () => {
       }],
     }, state);
 
-    expect(JSON.parse(getInputJsonDelta(events))).toEqual({
+    const complete = [...(events || []), ...openaiToClaudeResponse(null, state)];
+    expect(JSON.parse(getInputJsonDelta(complete))).toEqual({
       file_path: "F:/repo/file.js",
       offset: 0,
       limit: 2000,
@@ -53,7 +54,8 @@ describe("openaiToClaudeResponse tool argument sanitization", () => {
       }],
     }, state);
 
-    expect(JSON.parse(getInputJsonDelta(events))).toEqual({
+    const complete = [...(events || []), ...openaiToClaudeResponse(null, state)];
+    expect(JSON.parse(getInputJsonDelta(complete))).toEqual({
       file_path: "F:/repo/doc.pdf",
       pages: "1-3",
     });

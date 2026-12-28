@@ -48,74 +48,114 @@ export function clearSessionStore() {
   continuationStore.clear();
 }
 
+const MAX_SESSION_LENGTH = 256;
+
 // Check bounds before trimming, parsing metadata or projecting IDs to HTTP.
 export function normalizeSessionId(value) {
-  if (typeof value !== "string" || value.length > 256 || /[^\x20-\x7e]/.test(value)) return null;
+  if (typeof value !== "string" || value.length > MAX_SESSION_LENGTH || /[^\x20-\x7e]/.test(value)) return null;
   return value.trim() || null;
 }
 
 const CLAUDE_SESSION = /_session_([a-f0-9-]+)$/i;
-const ANTIGRAVITY_CONVERSATION = /^[a-z]+\/([0-9a-f-]{36})\//i;
-const HEADER_KEYS = [
-  "x-claude-code-session-id", "x-opencode-session-id", "x-session-id", "session-id", "session_id",
+const ANTIGRAVITY_CONVERSATION = /^[a-z]+\/([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\//i;
+const SESSION_HEADERS = [
+  "x-opencode-session-id", "session-id", "session_id", "x-session-id",
   "x-http-session-id", "x-amp-thread-id", "x-opencode-session", "x-nara-session-id",
-  "x-naracli-session-id", "x-cline-session-id", "x-roo-session-id", "x-client-request-id",
+  "x-naracli-session-id", "x-cline-session-id", "x-roo-session-id", "x-slot-session-id",
+  "x-conversation-id", "conversation-id", "conversation_id",
 ];
-const HEADER_RANK = new Map(HEADER_KEYS.map((key, index) => [key, index]));
+const THREAD_HEADERS = ["x-thread-id", "thread-id", "thread_id"];
+const TASK_HEADERS = ["x-task-id", "x-task_id", "task-id", "task_id"];
+const KNOWN_HEADERS = new Set([
+  ...SESSION_HEADERS, ...THREAD_HEADERS, ...TASK_HEADERS, "x-claude-code-session-id",
+  "x-session-affinity", "x-client-request-id", "x-agent-id", "x-claude-code-agent-id",
+  "x-parent-agent-id", "x-claude-code-parent-agent-id", "x-codex-parent-thread-id",
+]);
+const MAX_HEADER_NAME = Math.max(...Array.from(KNOWN_HEADERS, name => name.length));
 
-// A record need not have canonical casing. Scan it once, not once per alias.
-function sessionHeader(headers, kiro) {
-  if (!headers) return null;
-  let rank = HEADER_KEYS.length - Number(kiro);
-  let id = null;
-  if (typeof headers.get === "function") {
-    for (let i = 0; i < rank; i++) {
-      id = normalizeSessionId(headers.get(HEADER_KEYS[i]));
-      if (id) { rank = i; break; }
-    }
-  } else {
-    for (const key in headers) {
-      const index = HEADER_RANK.get(key.toLowerCase());
-      if (index === undefined || index >= rank || !Object.hasOwn(headers, key)) continue;
-      const value = normalizeSessionId(headers[key]);
-      if (value) { id = value; rank = index; }
-      if (rank === 0) break;
-    }
+// Fetch Headers already provide case-insensitive lookup. Index a plain record
+// once, reading only known fields. Conflicting spellings are not a single ID.
+function sessionHeaders(headers) {
+  if (!headers || typeof headers.get === "function") return headers;
+  let fields;
+  for (const key in headers) {
+    if (key.length > MAX_HEADER_NAME || !Object.hasOwn(headers, key)) continue;
+    const name = key.toLowerCase();
+    if (!KNOWN_HEADERS.has(name)) continue;
+    fields ??= Object.create(null);
+    fields[name] = Object.hasOwn(fields, name) ? null : headers[key];
   }
-  if (!id) return null;
-  return rank === 0 ? `claude:${id}` : id;
+  return fields;
+}
+
+function header(headers, name) {
+  if (!headers) return null;
+  const id = normalizeSessionId(headers.get ? headers.get(name) : headers[name]);
+  // Fetch joins repeated values with a comma. Never bind that composite.
+  return id && !/[ ,]/.test(id) ? id : null;
+}
+
+function firstHeader(headers, names) {
+  if (headers) for (const name of names) {
+    const id = header(headers, name);
+    if (id) return id;
+  }
+  return null;
 }
 
 function claudeSession(userId) {
   if (typeof userId !== "string" || !userId || userId.length > 4096) return null;
-  if (userId[0] === "{") {
+  if (userId.trimStart()[0] === "{") {
     try {
-      const user = JSON.parse(userId);
-      return normalizeSessionId(user.session_id) || normalizeSessionId(user.sessionId);
+      return sessionField(JSON.parse(userId));
     } catch { return null; }
   }
   return normalizeSessionId(CLAUDE_SESSION.exec(userId)?.[1]);
+}
+
+// A structured user_id can contain unrelated metadata. An absent or invalid
+// session within it must never turn the entire JSON document into a header.
+function legacyUserId(value) {
+  const id = normalizeSessionId(value);
+  return id?.startsWith("{") || id?.startsWith("[") ? null : id;
 }
 
 function field(obj, snake, camel) {
   return normalizeSessionId(obj?.[snake]) || normalizeSessionId(obj?.[camel]);
 }
 
-function nativeSession(request, body, labels) {
-  const rawId = request?.sessionId ?? request?.session_id;
-  const session = Number.isSafeInteger(rawId) ? String(rawId) : normalizeSessionId(rawId);
-  const id = session || field(labels, "cascade_id", "cascadeId") || field(labels, "trajectory_id", "trajectoryId")
-    || field(labels, "root_cascade_id", "rootCascadeId")
-    || (typeof body?.requestId === "string" && ANTIGRAVITY_CONVERSATION.exec(body.requestId)?.[1]);
-  return id ? `antigravity:${id}` : null;
+function sessionField(obj) {
+  return field(obj, "session_id", "sessionId") || normalizeSessionId(obj?.sessionID);
+}
+
+function nativeId(value) {
+  if (Number.isSafeInteger(value)) return String(value);
+  const id = normalizeSessionId(value);
+  return id && !/[ ,]/.test(id) ? id : null;
+}
+
+function tagged(prefix, id) {
+  return prefix + (prefix.length + id.length <= MAX_SESSION_LENGTH ? id : keyHash(prefix, id));
+}
+
+function nativeSession(request, labels) {
+  const id = nativeId(request?.sessionId) || nativeId(request?.session_id) || nativeId(request?.sessionID)
+    || field(labels, "cascade_id", "cascadeId") || field(labels, "trajectory_id", "trajectoryId")
+    || field(labels, "root_cascade_id", "rootCascadeId");
+  return id ? tagged("antigravity:", id) : null;
 }
 
 function conversationId(body) {
   const metadata = body?.metadata;
-  return field(body, "session_id", "sessionId") || field(body, "conversation_id", "conversationId")
+  return sessionField(body) || field(body, "conversation_id", "conversationId")
     || normalizeSessionId(body?.conversation) || normalizeSessionId(body?.conversation?.id)
-    || field(metadata, "session_id", "sessionId") || normalizeSessionId(metadata?.session)
-    || field(metadata, "conversation_id", "conversationId");
+    || sessionField(metadata) || normalizeSessionId(metadata?.session)
+    || field(metadata, "conversation_id", "conversationId")
+    || sessionField(body?.extra_body) || sessionField(body?.extraBody);
+}
+
+function workId(body, snake, camel) {
+  return field(body, snake, camel) || field(body?.metadata, snake, camel);
 }
 
 // Only short, explicitly selected identifier segments may be hashed. Never
@@ -124,28 +164,67 @@ function keyHash(...segments) {
   return crypto.createHash("sha256").update(JSON.stringify(segments)).digest("hex").slice(0, 32);
 }
 
-function extractClientSessionId(headers, body, scope) {
-  const kiro = scope === "kiro";
-  const request = Array.isArray(body?.contents) && body.contents.length ? null : body?.request;
+// An agent or a fork source alone cannot establish a conversation. Scope each
+// branch to its actual root, regardless of where that root was supplied.
+function bindChild(client, headers, body, request, labels, child) {
   const metadata = body?.metadata;
   const nested = request?.metadata;
-  const labels = request?.labels ?? body?.labels;
-  const claude = claudeSession(metadata?.user_id) || claudeSession(nested?.user_id);
-  const header = claude ? null : sessionHeader(headers, kiro);
-  const client = claude ? `claude:${claude}` : header?.startsWith("claude:") ? header
-    : nativeSession(request, body, labels) || header || normalizeSessionId(body?.prompt_cache_key)
-      || conversationId(body) || conversationId(request)
-      || (!kiro && (normalizeSessionId(metadata?.user_id) || normalizeSessionId(nested?.user_id)));
-  if (!client) return null;
-
-  // Subagents must never overwrite a parent's or a sibling's cache binding.
-  // Parent identifiers are only meaningful inside their own root conversation.
   const agent = field(metadata, "subagent_id", "subagentId") || field(nested, "subagent_id", "subagentId")
-    || field(metadata, "agent_id", "agentId") || field(nested, "agent_id", "agentId");
+    || field(metadata, "agent_id", "agentId") || field(nested, "agent_id", "agentId")
+    || header(headers, "x-agent-id") || header(headers, "x-claude-code-agent-id");
   const parentCascade = field(labels, "parent_cascade_id", "parentCascadeId");
-  if ((!agent || agent === "main") && !parentCascade && body?.requestType !== "custom_agent" && request?.requestType !== "custom_agent") return client;
-  const parent = field(metadata, "parent_agent_id", "parentAgentId") || field(nested, "parent_agent_id", "parentAgentId");
-  return `agent:${keyHash(client, agent, parent === "main" || parent === agent ? null : parent, parentCascade)}`;
+  const custom = body?.requestType === "custom_agent" || request?.requestType === "custom_agent"
+    || body?.request_type === "custom_agent" || request?.request_type === "custom_agent";
+  const parentThread = header(headers, "x-codex-parent-thread-id");
+  const thread = parentThread && (firstHeader(headers, THREAD_HEADERS)
+    || workId(body, "thread_id", "threadId") || workId(request, "thread_id", "threadId"));
+  const branch = child && child !== client ? child : thread !== parentThread && thread !== client ? thread : null;
+  const cascade = field(labels, "cascade_id", "cascadeId") || field(labels, "trajectory_id", "trajectoryId");
+  const root = field(labels, "root_cascade_id", "rootCascadeId");
+  // A native session can stay on the root while the active cascade advances.
+  // If the cascade itself supplied the key, it is already the active ID.
+  const childCascade = root && cascade && root !== cascade && client !== tagged("antigravity:", cascade);
+  const source = sessionField(body?.forkSource) || sessionField(body?.fork_source)
+    || sessionField(request?.forkSource) || sessionField(request?.fork_source);
+  const forkChild = child && source && child !== source;
+  if ((!agent || agent === "main") && !parentCascade && !custom && !branch && !childCascade && !forkChild) return client;
+
+  const parent = field(metadata, "parent_agent_id", "parentAgentId") || field(nested, "parent_agent_id", "parentAgentId")
+    || header(headers, "x-parent-agent-id") || header(headers, "x-claude-code-parent-agent-id");
+  const parentAgent = parent === "main" || parent === agent ? null : parent;
+  return `agent:${keyHash("agent", client, agent, parentAgent, parentCascade, cascade, root, branch, source, thread && parentThread)}`;
+}
+
+function childSession(body, request) {
+  return workId(body, "child_session_id", "childSessionId") || workId(request, "child_session_id", "childSessionId");
+}
+
+function extractClientSessionId(rawHeaders, body, scope) {
+  const headers = sessionHeaders(rawHeaders);
+  const kiro = scope === "kiro";
+  const request = Array.isArray(body?.contents) && body.contents.length ? null : body?.request;
+  const labels = request?.labels ?? body?.labels;
+  const child = childSession(body, request);
+  const claude = header(headers, "x-claude-code-session-id")
+    || claudeSession(body?.metadata?.user_id) || claudeSession(request?.metadata?.user_id);
+  // A request ID can change every turn. Keep it only as a legacy fallback
+  // after explicit conversation, session, cache and work identifiers.
+  const native = scope === "antigravity" && Array.isArray(body?.contents) && !request ? body : request;
+  let root = claude ? tagged("claude:", claude) : nativeSession(native, labels)
+    || firstHeader(headers, SESSION_HEADERS) || conversationId(body) || conversationId(request) || child
+    || (!kiro && header(headers, "x-session-affinity"))
+    || normalizeSessionId(body?.prompt_cache_key) || normalizeSessionId(request?.prompt_cache_key)
+    || (!kiro && (firstHeader(headers, THREAD_HEADERS) || workId(body, "thread_id", "threadId")
+      || workId(request, "thread_id", "threadId") || firstHeader(headers, TASK_HEADERS)
+      || workId(body, "task_id", "taskId") || workId(request, "task_id", "taskId")));
+  if (!root) {
+    const requestId = normalizeSessionId(body?.requestId);
+    const conversation = requestId && ANTIGRAVITY_CONVERSATION.exec(requestId)?.[1];
+    if (conversation) root = `antigravity:${conversation}`;
+    else if (!kiro) root = header(headers, "x-client-request-id")
+      || legacyUserId(body?.metadata?.user_id) || legacyUserId(request?.metadata?.user_id);
+  }
+  return root ? bindChild(root, headers, body, request, labels, child) : null;
 }
 
 function assistantAnchor(body) {
@@ -154,7 +233,7 @@ function assistantAnchor(body) {
   if (!Array.isArray(items)) return null;
   let text = "";
   for (const item of items) {
-    const role = typeof item?.role === "string" ? item.role.toLowerCase() : null;
+    const role = typeof item?.role === "string" && item.role.length <= ROLE.ASSISTANT.length ? item.role.toLowerCase() : null;
     if (role !== ROLE.ASSISTANT && role !== GEMINI_ROLE.MODEL) continue;
     const content = item.content ?? item.parts;
     if (typeof content === "string") text += content.slice(0, ASSISTANT_ANCHOR_LENGTH - text.length);
@@ -206,14 +285,60 @@ export function resolveContinuationId({ sessionId, connectionId, scope = "", eph
 }
 
 export function captureSessionId(body, credentials, connectionId, scope = "") {
-  return resolveSessionId({ headers: credentials?.rawHeaders, body, connectionId, scope });
+  if (scope === "antigravity") connectionId ??= credentials?.connectionId;
+  const id = resolveSessionId({ headers: credentials?.rawHeaders, body, connectionId, scope });
+  return scope === "antigravity" ? projectedSession(id, credentials, connectionId) : id;
+}
+
+function numericHash(value) {
+  const hash = crypto.createHash("sha256").update(value).digest();
+  const number = hash.readBigUInt64BE(0) & 0x7fffffffffffffffn;
+  return number ? `-${number}` : "0";
 }
 
 // Native numeric Antigravity IDs pass through. Other sessions use a stable int64.
 export function toNumericSessionId(sessionId) {
   const value = normalizeSessionId(sessionId);
   if (!value) return null;
-  if (/^-?\d+$/.test(value)) return value;
-  const hash = crypto.createHash("sha256").update(value).digest();
-  return `-${hash.readBigUInt64BE(0) & 0x7fffffffffffffffn}`;
+  if (/^(?:0|-?[1-9]\d{0,18})$/.test(value)) {
+    const number = BigInt(value);
+    if (BigInt.asIntN(64, number) === number) return value;
+  }
+  return numericHash(value);
+}
+
+// Only synthesized Cloud Code IDs use the selected account's local scope.
+// A token refresh is not a new registration. Never include tokens or projects.
+function projectedSession(id, credentials, connectionId) {
+  const account = connectionId || credentials?.connectionId;
+  if (!account) return numericHash(generateBinaryStyleId());
+  return numericHash(JSON.stringify(["antigravity", account,
+    credentials?.credentialEpoch ?? credentials?._writeFence?.connection?.credentialEpoch ?? credentials?._connection?.credentialEpoch,
+    credentials?._writeFence?.importRevision, id]));
+}
+
+export function resolveAntigravitySessionId(body, credentials) {
+  const request = body.request;
+  let native;
+  for (const source of request ? [request, body] : [body]) {
+    for (const key of ["sessionId", "session_id", "sessionID"]) {
+      if (source[key] == null) continue;
+      const id = nativeId(source[key]);
+      if (!id || (native && id !== native)) {
+        throw Object.assign(new Error("Supply one valid Antigravity session identifier."), {
+          code: "unsupported_parameter", type: "invalid_request_error", status: 400,
+          param: source === request ? `request.${key}` : key,
+        });
+      }
+      native = id;
+    }
+  }
+  if (!native) return captureSessionId(body, credentials, credentials?.connectionId, "antigravity");
+  // Translation already projected the original request before removing its
+  // metadata. Never bind its agent a second time from the surviving headers.
+  if (native === credentials?._clientSessionId) return native;
+  const root = tagged("antigravity:", native);
+  const child = bindChild(root, sessionHeaders(credentials?.rawHeaders), body, request,
+    request?.labels ?? body.labels, childSession(body, request));
+  return child === root ? native : projectedSession(child, credentials);
 }

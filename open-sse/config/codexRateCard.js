@@ -1,3 +1,6 @@
+import { getDeclaredUpstreamModelId } from "../providers/identity.js";
+import { stripModelContextMarker } from "../utils/modelMarkers.js";
+
 // Published Codex ChatGPT sign-in rates per million tokens, in
 // (input, cached input, output) order. Each column has its own source.
 export const CODEX_RATE_CARD_VERIFIED_AT = "2026-12-22T16:50:10Z";
@@ -20,6 +23,13 @@ export const CODEX_TOKEN_RATES = {
   "gpt-5.3-codex": { credits: [43.75, 4.375, 350], usd: [1.75, 0.175, 14], scope: "code-review" },
   "gpt-5.2": { credits: [43.75, 4.375, 350], usd: [1.75, 0.175, 14], scope: "legacy-usage" },
 };
+
+// A context annotation changes neither the selected text product nor its
+// published rates. Do not apply this to unknown products or image aliases.
+export function getCodexContextBase(model) {
+  const { model: base, contextMarker } = stripModelContextMarker(model.replace(/^(?:cx|codex)\//, ""));
+  return contextMarker && Object.hasOwn(CODEX_TOKEN_RATES, getDeclaredUpstreamModelId("codex", base)) ? base : null;
+}
 
 export function getCodexStandardCreditRates(id) {
   const values = CODEX_TOKEN_RATES[id]?.credits;

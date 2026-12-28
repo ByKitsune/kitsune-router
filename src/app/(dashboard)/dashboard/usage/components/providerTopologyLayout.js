@@ -1,7 +1,64 @@
 import {
-  AI_PROVIDERS, isAnthropicCompatibleProvider, isOpenAICompatibleProvider,
+  AI_PROVIDERS, FREE_PROVIDERS, isAnthropicCompatibleProvider, isOpenAICompatibleProvider,
 } from "@/shared/constants/providers";
+import { isCustomEmbeddingProvider } from "@/shared/constants/providerNodeTypes";
 import { getProviderIconSrc } from "@/shared/utils/providerIcon";
+
+function isLLMProvider(id) {
+  if (!id || typeof id !== "string" || isCustomEmbeddingProvider(id)) return false;
+  const p = Object.hasOwn(AI_PROVIDERS, id) ? AI_PROVIDERS[id] : null;
+  return !p?.hidden && !p?.hiddenKinds?.includes("llm") && (!p?.serviceKinds || p.serviceKinds.includes("llm"));
+}
+
+const NO_AUTH_ROUTES = Object.values(FREE_PROVIDERS)
+  .filter(p => p.noAuth && isLLMProvider(p.id))
+  .map(p => ({ provider: p.id, name: p.name }));
+
+export function topologyConnections(connections, nodes) {
+  const byId = new Map(nodes.map(node => [node.id, node]));
+  const unique = new Map();
+  for (const c of connections) {
+    if (c.isActive === false || unique.has(c.provider) || !isLLMProvider(c.provider)) continue;
+    const node = byId.get(c.provider);
+    unique.set(c.provider, {
+      provider: c.provider, name: c.name, nodeName: node?.name,
+      apiType: node?.apiType ?? c.providerSpecificData?.apiType,
+    });
+  }
+  return [...unique.values()];
+}
+
+// A first in-flight request can precede the first committed report. The
+// all-time recent tail and error hint alone don't establish period usage.
+export function selectTopology(connections, byProvider, activeRequests = [], lastProvider = "", errorProvider = "") {
+  const active = new Set();
+  for (const request of activeRequests) {
+    if (request.provider && request.count !== 0) active.add(request.provider.toLowerCase());
+  }
+  let providers = connections;
+  for (const route of NO_AUTH_ROUTES) {
+    const id = route.provider;
+    const requests = byProvider?.[id]?.requests;
+    if (!active.has(id) && !(Number.isSafeInteger(requests) && requests > 0)) continue;
+    if (connections.some(c => c.provider === id)) continue;
+    if (providers === connections) providers = connections.slice();
+    providers.push(route);
+  }
+
+  const states = new Map();
+  const last = lastProvider.toLowerCase();
+  const error = errorProvider.toLowerCase();
+  let activeCount = 0;
+  for (const { provider } of providers) {
+    const id = provider.toLowerCase();
+    if (active.has(id)) {
+      states.set(id, "active");
+      activeCount++;
+    } else if (id === error) states.set(id, "error");
+    else if (id === last) states.set(id, "recent");
+  }
+  return { providers, activity: { states, activeCount } };
+}
 
 const CUSTOM_COLORS = ["#a63f23", "#258067", "#3975b8", "#a05587", "#7062b5", "#097d94"];
 
@@ -75,7 +132,7 @@ export function buildLayout(providers, compact) {
   const nodes = [{
     id: "router", type: "router", ...hub,
     position: { x: -hub.width / 2, y: compact ? 0 : -hub.height / 2 },
-    data: { activeCount: 0 },
+    data: {},
   }];
   const edges = [];
   const positions = compact ? null : radialPositions(providers.length, card.width, card.height);
@@ -92,40 +149,15 @@ export function buildLayout(providers, compact) {
     const vertical = !compact && Math.abs(y) > Math.abs(x) / 2;
     const sourceHandle = compact ? "bottom" : vertical ? (y < 0 ? "top" : "bottom") : (x < 0 ? "left" : "right");
     const targetHandle = vertical ? (y < 0 ? "bottom" : "top") : (x < 0 ? "right" : "left");
+    const display = providerDisplay(provider);
     nodes.push({
       id, type: "provider", ...card, position,
-      data: { ...providerDisplay(provider), phase, state: "connected" },
+      data: { ...display, phase },
     });
     edges.push({
       id: `e-${id}`, type: "topology", source: "router", target: id,
-      sourceHandle, targetHandle, data: { phase, state: "connected" },
+      sourceHandle, targetHandle, data: { phase, provider: display.provider },
     });
   });
   return { nodes, edges };
-}
-
-// Activity is transient and never changes node positions, measurements or
-// handles. Preserve the original objects for all unaffected nodes and edges.
-export function withActivity(layout, activeRequests, lastProvider, errorProvider) {
-  const active = new Set();
-  for (const request of activeRequests) {
-    if (request.provider) active.add(request.provider.toLowerCase());
-  }
-  const last = lastProvider.toLowerCase();
-  const error = errorProvider.toLowerCase();
-  let result = layout;
-  let activeCount = 0;
-  for (let i = 0; i < layout.edges.length; i++) {
-    const node = layout.nodes[i + 1];
-    const { provider } = node.data;
-    const state = active.has(provider) ? "active" : provider === error ? "error" : provider === last ? "recent" : null;
-    if (!state) continue;
-    if (state === "active") activeCount++;
-    if (result === layout) result = { nodes: layout.nodes.slice(), edges: layout.edges.slice() };
-    const edge = layout.edges[i];
-    result.nodes[i + 1] = { ...node, data: { ...node.data, state } };
-    result.edges[i] = { ...edge, data: { ...edge.data, state } };
-  }
-  if (activeCount) result.nodes[0] = { ...layout.nodes[0], data: { activeCount } };
-  return result;
 }

@@ -1,6 +1,11 @@
-import { createHash } from "crypto";
-
+import { createHash } from "node:crypto";
 import { proxyAwareFetch } from "../utils/proxyFetch.js";
+import { getDbImportGeneration } from "../../src/lib/db/helpers/importGeneration.js";
+import { catalogAllowed, catalogDenial, catalogIdentity, inspectCatalogPage, inspectCatalogResponse } from "./catalogAccess.js";
+import { catalogModelFields, catalogRouteOptions, readCatalogPage, shareCatalogRead } from "../utils/modelCatalog.js";
+import { MODEL_CATALOG_MAX_CACHE_BYTES } from "../config/modelCatalog.js";
+import { refreshPolicy, validToken } from "./tokenRefresh/grant.js";
+import { isAccountRoutingFailure } from "../utils/accountTransport.js";
 import { getRefreshProxyKey } from "./tokenRefresh/dedup.js";
 import { KIMCHI_USER_AGENT } from "../config/clientVersions.js";
 import { KIMCHI_API_BASE, KIMCHI_CATALOG_CONFIG, KIMCHI_ORGANIZATION_HEADER,
@@ -12,26 +17,46 @@ export const KIMCHI_API = KIMCHI_API_BASE;
 // Re-exported here for legacy callers that import from this module.
 export { KIMCHI_USER_AGENT };
 
-const RETRYABLE_STATUSES = new Set([429, 500, 502, 503, 504]);
-
-/** @type {Map<string, { expiresAt: number, models: object[], rawModels: object[] }>} */
-const catalogCache = new Map();
-const metadataByScope = new Map();
+const cache = globalThis[Symbol.for("kitsunerouter.kimchi.catalog")] ??= {
+  entries: new Map(), bytes: 0, generation: 0, imported: getDbImportGeneration(),
+};
 
 export function buildKimchiModelsUrl(endpoint) {
   return `${normalizeKimchiEndpoint(endpoint)}/v1/models/metadata?include_in_cli=true`;
 }
 
-function cacheKey(credentials, endpoint) {
-  return createHash("sha256")
-    .update(JSON.stringify([normalizeKimchiEndpoint(endpoint), readKimchiToken(credentials), readKimchiOrganizationId(credentials)]))
-    .digest("hex");
+function cacheKey(credentials, options, route) {
+  const endpoint = normalizeKimchiEndpoint(credentials.providerSpecificData?.kimchiEndpoint || options.endpoint);
+  const policy = getRefreshProxyKey(catalogRouteOptions(route, endpoint));
+  const registration = credentials.id ? credentials : credentials._writeFence?.connection
+    ?? credentials._healthWriteFence?.connection ?? credentials._connection ?? credentials;
+  const revision = options.importRevision ?? credentials._writeFence?.importRevision ?? credentials._healthWriteFence?.importRevision;
+  return createHash("sha256").update(JSON.stringify([
+    catalogIdentity(registration, revision), readKimchiToken(credentials), readKimchiOrganizationId(credentials), endpoint, policy,
+  ])).digest("hex");
 }
 
-function setBounded(cache, key, value) {
-  cache.delete(key);
-  cache.set(key, value);
-  while (cache.size > KIMCHI_CATALOG_CONFIG.maxEntries) cache.delete(cache.keys().next().value);
+function forget(key) {
+  const entry = cache.entries.get(key);
+  if (entry) cache.bytes -= entry.bytes;
+  cache.entries.delete(key);
+}
+
+function remember(key, result) {
+  forget(key);
+  const bytes = Buffer.byteLength(JSON.stringify(result));
+  if (bytes > MODEL_CATALOG_MAX_CACHE_BYTES) return;
+  while (cache.entries.size >= KIMCHI_CATALOG_CONFIG.maxEntries || cache.bytes + bytes > MODEL_CATALOG_MAX_CACHE_BYTES) {
+    forget(cache.entries.keys().next().value);
+  }
+  const byId = new Map(result.models.map(model => [model.id, model]));
+  cache.entries.set(key, { result, bytes, byId });
+  cache.bytes += bytes;
+}
+
+function tokenLimit(value) {
+  if (typeof value === "string" && /^\d+$/.test(value)) value = Number(value);
+  return Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
 function toModelKind(inputModalities) {
@@ -42,32 +67,30 @@ function toModelKind(inputModalities) {
 
 export function normalizeKimchiModel(item) {
   if (!item || typeof item !== "object") return null;
-  const id = item.slug || item.id || item.model || item.name;
+  const id = item.slug ?? item.id ?? item.model ?? item.name;
   if (typeof id !== "string" || id.trim() === "") return null;
 
-  const inputModalities = Array.isArray(item.input_modalities)
-    ? item.input_modalities.filter((value) => value === "text" || value === "image")
-    : [];
-  const limits = item.limits && typeof item.limits === "object" ? item.limits : {};
-  const contextLength = Number(limits.context_window || item.contextLength || item.context_length) || undefined;
-  const maxOutputTokens = Number(limits.max_output_tokens || item.maxOutputTokens || item.max_output_tokens) || undefined;
+  const fields = catalogModelFields(item);
+  const inputModalities = fields.input_modalities;
+  const contextLength = tokenLimit(item.limits?.context_window ?? item.contextLength ?? item.context_length);
+  const maxOutputTokens = tokenLimit(item.limits?.max_output_tokens ?? item.maxOutputTokens ?? item.max_output_tokens);
   const upstreamProvider = typeof item.provider === "string" ? item.provider : "";
-  const reasoning = item.reasoning === true;
+  const reasoning = typeof item.reasoning === "boolean" ? item.reasoning : undefined;
   const kind = toModelKind(inputModalities);
 
   const model = {
-    ...item,
+    ...fields,
     id: id.trim(),
-    name: String(item.display_name || item.displayName || item.name || id).trim(),
+    name: [item.display_name, item.displayName, item.name, id].find(value => typeof value === "string" && value.trim()).trim(),
     provider: upstreamProvider,
     upstreamProvider,
-    reasoning,
-    inputModalities,
+    ...(reasoning !== undefined ? { reasoning } : {}),
+    ...(inputModalities ? { inputModalities } : {}),
     kind,
     type: kind,
     capabilities: {
-      vision: inputModalities.includes("image"),
-      reasoning,
+      ...(inputModalities ? { vision: inputModalities.includes("image") } : {}),
+      ...(reasoning !== undefined ? { reasoning } : {}),
       ...(contextLength ? { contextWindow: contextLength } : {}),
       ...(maxOutputTokens ? { maxOutput: maxOutputTokens } : {}),
       ...(upstreamProvider ? { upstreamProvider } : {}),
@@ -83,96 +106,83 @@ export function normalizeKimchiModel(item) {
   return model;
 }
 
-function rememberModels(scope, models, expiresAt) {
-  setBounded(metadataByScope, scope, { expiresAt, models: new Map(models.map(model => [model.id, model])) });
-}
-
 export function getCachedKimchiModelMetadata(modelId, credentials, options = {}) {
-  if (typeof modelId !== "string" || !modelId || !readKimchiToken(credentials)) return null;
-  const endpoint = credentials?.providerSpecificData?.kimchiEndpoint || options.endpoint || KIMCHI_API;
-  const scope = cacheKey(credentials, endpoint);
-  const entry = metadataByScope.get(scope);
+  if (!modelId || !readKimchiToken(credentials) || !catalogAllowed(credentials, "kimchi")
+    || cache.imported !== getDbImportGeneration()) return null;
+  const key = cacheKey(credentials, options, refreshPolicy(credentials, options.proxyOptions));
+  const entry = cache.entries.get(key);
   if (!entry) return null;
-  if (entry.expiresAt <= Date.now()) { metadataByScope.delete(scope); return null; }
-  // Literal hosted IDs are case-sensitive; do not invent vendor/slash aliases.
-  return entry.models.get(modelId) || null;
-}
-
-async function fetchKimchiCatalogRaw(token, endpoint, options = {}) {
-  const url = buildKimchiModelsUrl(endpoint);
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(new Error("Kimchi models fetch timeout")), KIMCHI_CATALOG_CONFIG.fetchTimeoutMs);
-  const signal = options.signal
-    ? AbortSignal.any([options.signal, controller.signal])
-    : controller.signal;
-
-  try {
-    const response = await proxyAwareFetch(url, {
-      method: "GET",
-      headers: {
-        "Accept": "application/json",
-        "Authorization": `Bearer ${token}`,
-        "User-Agent": KIMCHI_USER_AGENT,
-        ...(options.organizationId ? { [KIMCHI_ORGANIZATION_HEADER]: options.organizationId } : {}),
-      },
-      cache: "no-store",
-      signal,
-    }, options.proxyOptions || null);
-
-    if (!response.ok) {
-      const error = new Error(`Kimchi models ${response.status}: ${response.statusText}`);
-      error.status = response.status;
-      error.retryable = RETRYABLE_STATUSES.has(response.status);
-      throw error;
-    }
-
-    const data = await response.json();
-    return Array.isArray(data?.models) ? data.models : [];
-  } finally {
-    clearTimeout(timeout);
-  }
+  if (entry.result.expiresAt <= Date.now()) { forget(key); return null; }
+  // Never hand a caller a mutable reference used by the inference executor.
+  const model = entry.byId.get(modelId);
+  return model ? structuredClone(model) : null;
 }
 
 export async function resolveKimchiModels(credentials, options = {}) {
+  options.signal?.throwIfAborted();
   const token = readKimchiToken(credentials);
-  if (!token) return null;
+  if (!validToken(token) || !catalogAllowed(credentials, "kimchi")) return null;
+  if (cache.imported !== getDbImportGeneration()) clearKimchiCatalog();
+  const { generation, imported } = cache;
+  const endpoint = credentials.providerSpecificData?.kimchiEndpoint || options.endpoint;
+  const organizationId = readKimchiOrganizationId(credentials);
+  const selected = refreshPolicy(credentials, options.proxyOptions);
+  const route = selected ? Object.freeze({ ...selected }) : null;
+  const key = cacheKey(credentials, options, route);
+  const current = () => imported === getDbImportGeneration() && generation === cache.generation
+    && catalogAllowed(credentials, "kimchi") && key === cacheKey(credentials, options, route);
+  if (options.isCurrent && !await options.isCurrent(options.signal)) return null;
+  options.signal?.throwIfAborted();
+  if (!current()) return null;
+  const cached = cache.entries.get(key);
+  if (!options.forceRefresh && cached?.result.expiresAt > Date.now()) return structuredClone(cached.result);
 
-  const endpoint = credentials?.providerSpecificData?.kimchiEndpoint || options.endpoint || KIMCHI_API;
-  const scope = cacheKey(credentials, endpoint);
-  const key = JSON.stringify([scope, getRefreshProxyKey(options.proxyOptions)]);
-  const now = Date.now();
-  if (!options.forceRefresh) {
-    const cached = catalogCache.get(key);
-    if (cached && cached.expiresAt > now) {
-      rememberModels(scope, cached.models, cached.expiresAt);
-      return cached;
-    }
-    if (cached) catalogCache.delete(key);
-  }
-
-  let rawModels;
   try {
-    rawModels = await fetchKimchiCatalogRaw(token, endpoint, { ...options, organizationId: readKimchiOrganizationId(credentials) });
+    const result = await shareCatalogRead(`kimchi:${generation}:${imported}:${key}`, options.signal, KIMCHI_CATALOG_CONFIG.fetchTimeoutMs, async signal => {
+      const response = await proxyAwareFetch(buildKimchiModelsUrl(endpoint), {
+        method: "GET", redirect: "error", cache: "no-store", signal,
+        headers: {
+          Accept: "application/json", Authorization: `Bearer ${token}`, "User-Agent": KIMCHI_USER_AGENT,
+          ...(organizationId ? { [KIMCHI_ORGANIZATION_HEADER]: organizationId } : {}),
+        },
+      }, route);
+      await inspectCatalogResponse("kimchi", response, signal);
+      if (!response.ok) {
+        if (current() && (response.status === 401 || response.status === 403)) forget(key);
+        return null;
+      }
+      const data = await readCatalogPage(response, signal, undefined, undefined, page => inspectCatalogPage("kimchi", page));
+      if (!Array.isArray(data?.models)) return null;
+      const rows = new Map();
+      for (const item of data.models) {
+        const model = normalizeKimchiModel(item);
+        if (!model) return null;
+        if (!rows.has(model.id)) rows.set(model.id, model);
+      }
+      if (options.isCurrent && !await options.isCurrent(signal)) return null;
+      signal.throwIfAborted();
+      if (!current()) return null;
+      const entry = { expiresAt: Date.now() + KIMCHI_CATALOG_CONFIG.ttlMs, models: [...rows.values()], rawModels: data.models };
+      remember(key, entry);
+      return entry;
+    });
+    if (options.isCurrent && !await options.isCurrent(options.signal)) return null;
+    options.signal?.throwIfAborted();
+    if (!result || !current() || result.expiresAt <= Date.now()) return null;
+    return structuredClone(result);
   } catch (error) {
-    if (error?.message?.includes("strictProxy=true")) throw error;
-    options.log?.warn?.("KIMCHI_MODELS", error.message);
+    options.signal?.throwIfAborted();
+    if (!current()) return null;
+    if (catalogDenial(error)) { forget(key); throw error; }
+    if (isAccountRoutingFailure(error) || error?.message?.includes("strictProxy=true")) throw error;
+    options.log?.warn?.("KIMCHI_MODELS", "Live model catalog unavailable");
     return null;
   }
-
-  const models = rawModels.map(normalizeKimchiModel).filter(Boolean);
-  if (models.length === 0) return null;
-
-  const entry = {
-    expiresAt: Date.now() + KIMCHI_CATALOG_CONFIG.ttlMs,
-    models,
-    rawModels,
-  };
-  rememberModels(scope, models, entry.expiresAt);
-  setBounded(catalogCache, key, entry);
-  return entry;
 }
 
 export function clearKimchiCatalog() {
-  catalogCache.clear();
-  metadataByScope.clear();
+  cache.entries.clear();
+  cache.bytes = 0;
+  cache.generation++;
+  cache.imported = getDbImportGeneration();
 }

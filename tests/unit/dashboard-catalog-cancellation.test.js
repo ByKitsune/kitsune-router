@@ -54,7 +54,7 @@ const dispatch = signal => GET({ nextUrl: new URL("http://localhost/api/provider
 });
 
 describe("dashboard model lookup preserves the real request cancellation boundary", () => {
-  it.each(["cursor", "kiro", "qoder", "claude", "kimchi"])("does not dispatch an already cancelled %s lookup", async provider => {
+  it.each(["cursor", "kiro", "qoder", "claude", "kimchi", "clinepass", "cline"])("does not dispatch an already cancelled %s lookup", async provider => {
     select(provider);
     const controller = new AbortController();
     controller.abort(new Error("synthetic-caller-stopped"));
@@ -65,7 +65,7 @@ describe("dashboard model lookup preserves the real request cancellation boundar
     expect(response.status).toBe(500);
   });
 
-  it.each(["cursor", "kiro", "qoder", "claude"])("cancels a stalled %s body when the dashboard request disconnects", async provider => {
+  it.each(["cursor", "kiro", "qoder", "claude", "kimchi", "clinepass", "cline"])("cancels a stalled %s body when the dashboard request disconnects", async provider => {
     select(provider);
     let source, headersArrived;
     const arrived = new Promise(resolve => { headersArrived = resolve; });

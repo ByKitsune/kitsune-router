@@ -37,7 +37,8 @@ async function fixture() {
   };
   for (const file of ["cli.js", "hooks/serverRuntime.js", "hooks/serverShutdown.js", "hooks/sqliteRuntime.js",
     "hooks/dataDirectory.js", "hooks/runtimeSecrets.js", "hooks/installationIdentity.js", "src/cli/api/client.js",
-    "src/cli/utils/input.js", "src/cli/utils/display.js", "src/cli/utils/format.js", "src/cli/utils/endpoint.js"]) {
+    "src/cli/utils/input.js", "src/cli/utils/display.js", "src/cli/utils/format.js", "src/cli/utils/endpoint.js",
+    "src/cli/utils/releaseVersion.js"]) {
     copy(`cli/${file}`, file);
   }
   copy("custom-server.js", "app/custom-server.js");
@@ -48,8 +49,35 @@ async function fixture() {
   write("package.json", JSON.stringify({ name: "launcher-fixture", version: "1.0.0" }));
   write("app/.next/BUILD_ID", "synthetic-build");
   write("hooks/trayRuntime.js", `exports.ensureTrayRuntime = () => console.log('tray setup requested');`);
-  write("src/cli/tray/tray.js", `exports.initTray = options => options.onReady(); exports.killTray = () => Promise.resolve();`);
-  write("guard.js", `import https from 'node:https'; https.get = () => { throw new Error('No external update checks'); };`);
+  write("src/cli/tray/tray.js", `
+    const fs = require('node:fs');
+    const path = require('node:path');
+    exports.initTray = options => {
+      if (!process.argv.includes('--tray') || !process.env.FIXTURE?.startsWith('hide-')) return options.onReady();
+      if (process.env.FIXTURE === 'hide-failure') return options.onError(new Error('synthetic tray failure'));
+      const watcher = fs.watch(process.env.DATA_DIR, (_event, file) => {
+        if (file !== 'release-tray') return;
+        watcher.close();
+        options.onReady();
+      });
+      fs.writeFileSync(path.join(process.env.DATA_DIR, 'starting-tray'), JSON.stringify({ host: options.host, port: options.port }));
+    };
+    exports.killTray = () => Promise.resolve();
+  `);
+  write("guard.js", `
+    import https from 'node:https';
+    import { EventEmitter } from 'node:events';
+    import { Readable } from 'node:stream';
+    https.get = (_url, _options, callback) => {
+      if (!process.env.REGISTRY_FIXTURE) throw new Error('No external update checks');
+      const { name, version, statusCode } = JSON.parse(process.env.REGISTRY_FIXTURE);
+      if (statusCode === 0) throw new Error('unavailable registry transport');
+      const res = Readable.from([Buffer.from(JSON.stringify({ name, version }))]);
+      Object.assign(res, { complete: true, headers: {}, statusCode });
+      queueMicrotask(() => callback(res));
+      return new EventEmitter();
+    };
+  `);
   write("app/server.js", `
     const fs = require('node:fs');
     const http = require('node:http');
@@ -58,12 +86,20 @@ async function fixture() {
     record('launch:' + process.env.TRAY_MODE + ':' + (process.env.KITSUNE_ROUTER_DISABLE_MITM || '0'));
     console.log('fixture stdout');
     console.error('fixture stderr');
+    if (process.env.TRAY_MODE === '1' && process.env.FIXTURE?.startsWith('hide-')) {
+      // Also release a detached fixture if an assertion fails before /stop.
+      setTimeout(() => process.emit('SIGTERM'), 4000).unref();
+    }
     registerShutdownHook('usage', 30, async () => {
       await Bun.sleep(60);
       record('drained');
     });
     const server = http.createServer((req, res) => {
       if (req.url === '/stop') { res.end('stopping'); process.emit('SIGTERM'); return; }
+      if (req.url === '/runtime') {
+        res.end(JSON.stringify({ bun: process.versions.bun, flags: process.execArgv, install: process.env.KITSUNE_ROUTER_INSTALL_TYPE }));
+        return;
+      }
       if (req.url === '/fail') process.exit(23);
       if (req.url === '/signal') process.kill(process.pid, 'SIGKILL');
       if (req.headers['x-kitsune-router-cli-token']) record('cli request');
@@ -138,6 +174,29 @@ describe("Bun foreground and tray supervision", () => {
       expect(instance.output()).toContain("fixture stdout");
       expect(instance.output()).toContain("fixture stderr");
     }
+  });
+
+  it.each([false, true])("respects the Bun low-memory choice in the actual worker (smol=%s)", async smol => {
+    const f = await fixture();
+    const instance = f.run(["--foreground", ...(smol ? ["--smol"] : [])]);
+    await instance.waitFor(`Server: ${f.url}`);
+    const runtime = await (await fetch(f.url + "/runtime")).json();
+    expect(runtime.bun).toBe(process.versions.bun);
+    expect(runtime.install).toBe("cli");
+    expect(runtime.flags.includes("--smol")).toBe(smol);
+    expect(runtime.flags.some(flag => /--preload|--max-old-space-size/.test(flag))).toBe(false);
+    await fetch(f.url + "/stop", { method: "POST" });
+    expect(await instance.exited).toBe(0);
+  });
+
+  it("can suppress worker output under a foreground supervisor without swallowing its exit status", async () => {
+    const f = await fixture();
+    const instance = f.run(["--foreground", "--no-logs"]);
+    await instance.waitFor(`Server: ${f.url}`);
+    await fetch(f.url + "/fail", { method: "POST" }).catch(() => {});
+    expect(await instance.exited).toBe(23);
+    expect(instance.output()).not.toMatch(/fixture stdout|fixture stderr|Restarting/);
+    expect(f.trace()).toEqual(["launch:0:0"]);
   });
 
   it.skipIf(process.platform === "win32")("returns failure for a signalled worker without restarting or losing the signal reason", async () => {
@@ -234,7 +293,87 @@ describe("Bun foreground and tray supervision", () => {
     expect(f.trace()).toEqual(["launch:0:0", "cli request", "drained"]);
   });
 
-  it.each([["--tray", "--foreground"], ["--port", "123abc"], ["--host", "--tray"]])("rejects conflicting or unsafe launcher arguments %s %s before setup", async (...args) => {
+  it.skipIf(process.platform === "win32")("overrides a tray preference without losing the interactive menu or accidentally selecting Hide", async () => {
+    const f = await fixture();
+    const instance = f.run(["--no-tray"], { TRAY_MODE: "1", KITSUNE_ROUTER_DISABLE_UPDATE_CHECK: "1" }, true);
+    await instance.waitFor("Choose Interface");
+    expect(instance.output()).not.toMatch(/Checking for updates|tray setup|Hide to Tray/);
+    instance.child.terminal.write("\x1b[A\r");
+    expect(await instance.exited).toBe(0);
+    expect(f.trace()).toEqual(["launch:0:0", "cli request", "drained"]);
+  });
+
+  it.skipIf(process.platform === "win32").each([
+    { name: "launcher-fixture", statusCode: 200, update: true },
+    { name: "launcher-fixture", statusCode: 503, update: false },
+    { name: "another-package", statusCode: 200, update: false },
+    { name: "launcher-fixture", statusCode: 0, update: false },
+  ])("shows an update only for the actual release document: $name HTTP $statusCode", async ({ name, statusCode, update }) => {
+    const f = await fixture();
+    const instance = f.run(["--no-tray"], {
+      REGISTRY_FIXTURE: JSON.stringify({ name, version: "2.1.3", statusCode }),
+    }, true);
+    await instance.waitFor("Choose Interface");
+    expect(instance.output().includes("Update to v2.1.3")).toBe(update);
+    instance.child.terminal.write("\x03");
+    expect(await instance.exited).toBe(0);
+  });
+
+  it.skipIf(process.platform !== "linux")("waits for the detached launcher's own server and tray before completing Hide", async () => {
+    const f = await fixture();
+    const instance = f.run(["--skip-update", "--smol"], { FIXTURE: "hide-delayed" }, true);
+    await instance.waitFor("Hide to Tray");
+    instance.child.terminal.write("\x1b[B\x1b[B\r");
+    const pending = join(f.data, "starting-tray");
+    await expect.poll(() => existsSync(pending), { timeout: 2500, interval: 10 }).toBe(true);
+    expect(JSON.parse(readFileSync(pending, "utf8"))).toEqual({ host: "127.0.0.1", port: f.port });
+    expect(instance.child.exitCode).toBeNull();
+    expect(instance.output()).not.toContain("Background launcher started");
+    expect(f.trace()).toEqual(["launch:0:0", "cli request", "drained", "launch:1:0"]);
+    f.write("state/release-tray", "go");
+    expect(await instance.exited).toBe(0);
+    expect(instance.output()).toContain("Background launcher started");
+    expect(await (await fetch(f.url)).json()).toEqual({ serving: true });
+    expect((await (await fetch(f.url + "/runtime")).json()).flags).toContain("--smol");
+    await fetch(f.url + "/stop", { method: "POST" });
+    await expect.poll(f.trace, { timeout: 1500, interval: 10 }).toEqual(["launch:0:0", "cli request", "drained", "launch:1:0", "drained"]);
+  });
+
+  it.skipIf(process.platform !== "linux")("drains the replacement when the old launcher exits before tray ownership transfers", async () => {
+    const f = await fixture();
+    const instance = f.run(["--skip-update"], { FIXTURE: "hide-delayed" }, true);
+    await instance.waitFor("Hide to Tray");
+    instance.child.terminal.write("\x1b[B\x1b[B\r");
+    await expect.poll(() => existsSync(join(f.data, "starting-tray")), { timeout: 2500, interval: 10 }).toBe(true);
+    instance.child.kill("SIGTERM");
+    expect(await instance.exited).toBe(0);
+    expect(instance.output()).not.toContain("Background launcher started");
+    await expect.poll(f.trace, { timeout: 1500, interval: 10 }).toEqual(["launch:0:0", "cli request", "drained", "launch:1:0", "drained"]);
+  });
+
+  it.skipIf(process.platform !== "linux")("does not announce or orphan a replacement whose tray failed", async () => {
+    const f = await fixture();
+    const instance = f.run(["--skip-update"], { FIXTURE: "hide-failure" }, true);
+    await instance.waitFor("Hide to Tray");
+    instance.child.terminal.write("\x1b[B\x1b[B\r");
+    expect(await instance.exited).toBe(1);
+    expect(instance.output()).toContain("did not confirm the server and tray");
+    expect(instance.output()).not.toContain("Background launcher started");
+    expect(f.trace()).toEqual(["launch:0:0", "cli request", "drained", "launch:1:0", "drained"]);
+  });
+
+  it.each([["--version", "1.0.0"], ["--help", "Usage: kitsune-router"]])("returns %s without setting up a server", async (flag, text) => {
+    const f = await fixture();
+    const instance = f.run([flag]);
+    expect(await instance.exited).toBe(0);
+    expect(instance.output()).toContain(text);
+    expect(existsSync(join(f.data, "secrets.json"))).toBe(false);
+    expect(f.trace()).toEqual([]);
+  });
+
+  it.each([["--tray", "--foreground"], ["--port", "123abc"], ["--host", "--tray"], ["--host", "-h"],
+    ["--port", "--version"], ["--host", "--check-install"], ["--tray", "--no-tray"], ["--log", "--no-logs"],
+    ["unrecognized", "--version"]])("rejects conflicting or unsafe launcher arguments %s %s before setup", async (...args) => {
     const f = await fixture();
     const instance = f.run(args);
     expect(await instance.exited).toBe(1);

@@ -152,6 +152,9 @@ describe("native usage accuracy at the actual SQLite acceptance boundary", () =>
   });
 
   afterEach(async () => {
+    const details = await import("../../src/lib/db/repos/requestDetailsRepo.js");
+    await usage.flushUsageQueue({ stop: true });
+    await details.flushRequestDetails();
     for (const timer of Object.values(global._pendingTimers || {})) clearTimeout(timer);
     for (const timer of Object.values(global._statsEmitTimers || {})) clearTimeout(timer);
     await global._dbAdapter?.instance?.close();
@@ -180,6 +183,25 @@ describe("native usage accuracy at the actual SQLite acceptance boundary", () =>
     expect(row.tokens).not.toHaveProperty("completion_tokens");
     const stats = await usage.getUsageStats("all");
     expect(stats).toMatchObject({ totalRequests: 1, totalPromptTokens: 17, totalCompletionTokens: null, totalCost: null });
+  });
+
+  it.each(["json", "sse", "forced"])("records exactly one explicit total of zero without fabricating its split on %s", async mode => {
+    const { handleNonStreamingResponse } = await import("../../open-sse/handlers/chatCore/nonStreamingHandler.js");
+    const { handleForcedSSEToJson } = await import("../../open-sse/handlers/chatCore/sseToJsonHandler.js");
+    const report = { total_tokens: 0 };
+    const upstream = mode === "json" ? Response.json({ choices: [{ message: { role: "assistant", content: "OK" }, finish_reason: "stop" }],
+      usage: report }) : chatSSE(chatChunk, { choices: [], usage: report });
+    const handler = mode === "forced" ? handleForcedSSEToJson : handleNonStreamingResponse;
+    const result = await handler(chatContext(upstream));
+    expect(result.response.status).toBe(200);
+    await result.response.text();
+    await usage.flushUsageQueue();
+    const rows = await usage.getUsageHistory();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].tokens).toMatchObject({ total_tokens: 0, token_counts_partial: true });
+    expect(rows[0].tokens).not.toHaveProperty("prompt_tokens");
+    expect(rows[0].tokens).not.toHaveProperty("completion_tokens");
+    expect((await usage.getUsageStats("all")).totalRequests).toBe(1);
   });
 
   it("does not silently skip a native numeric-string request as zero usage", async () => {

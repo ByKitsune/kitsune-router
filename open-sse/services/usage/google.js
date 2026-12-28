@@ -1,19 +1,29 @@
-import { CLIENT_METADATA, GEMINI_CLI_CLIENT_METADATA } from "../../config/appConstants.js";
+import { LOAD_CODE_ASSIST_METADATA, GEMINI_CLI_CLIENT_METADATA } from "../../config/appConstants.js";
+import { UPSTREAM_QUOTA_TIMEOUT_MS } from "../../config/runtimeConfig.js";
 import { GEMINI_AUTH_USER_AGENT, GEMINI_CLI_API_CLIENT } from "../../config/clientVersions.js";
 import { UPSTREAM_ACCOUNT_POLICY_DENIED } from "../../config/errorConfig.js";
 import { ANTIGRAVITY_CLI_USER_AGENT, ANTIGRAVITY_CLI_VERSION } from "../../providers/shared.js";
 import { PROVIDER_MODELS } from "../../providers/index.js";
+import { stripThinkingSuffix } from "../../translator/concerns/thinkingUnified.js";
 import { requiresOfficialAgent } from "../antigravityAccess.js";
 import {
-  googleDescriptorVisible, googleField, googleLoadedProject, isGoogleAccountPolicyReason, normalizeCloudCodeProjectId,
+  googleDescriptorVisible, googleField, googleLoadedProject, googleModelRows, googleProjectBinding, isGoogleAccountPolicyReason,
 } from "../googleEligibility.js";
 import {
-  googleMetadataScope, googleRestriction, postGoogleMetadata, restrictGoogleCredential, shareGoogleLookup,
+  googleFailure, googleGrantFailure, googleMetadataScope, googleRestriction, googleTransportFailure,
+  requestGoogleMetadata, restrictGoogleCredential, shareGoogleLookup, waitForGoogleMetadata,
 } from "../googleMetadata.js";
 import { addGoogleQuota, normalizeGoogleQuota, parseAntigravityQuotaSummary } from "./antigravity.js";
 import { U } from "./shared.js";
 
-const antigravityModelIds = new Set((PROVIDER_MODELS.ag || []).map(({ id }) => id));
+const antigravityModelIds = new Set();
+for (const { id, upstreamModelId } of PROVIDER_MODELS.ag || []) {
+  antigravityModelIds.add(id);
+  if (upstreamModelId) {
+    antigravityModelIds.add(upstreamModelId);
+    antigravityModelIds.add(stripThinkingSuffix(upstreamModelId));
+  }
+}
 
 function usageHeaders(provider, accessToken) {
   return {
@@ -55,7 +65,7 @@ function parseGeminiBuckets(buckets, token) {
 
 function parseAntigravityModels(models, token) {
   const quotas = {};
-  for (const [id, info] of Object.entries(models)) {
+  for (const [id, info] of models) {
     if (!antigravityModelIds.has(id) || !googleDescriptorVisible(info)) continue;
     const displayName = label(googleField(info, "displayName", "display_name"), token) || id;
     const quota = normalizeGoogleQuota(googleField(info, "quotaInfo", "quota_info"), displayName);
@@ -69,22 +79,43 @@ function quotaError(name, failure) {
     code: UPSTREAM_ACCOUNT_POLICY_DENIED, accountPolicyDenied: true, policyReason: failure.policyReason, httpStatus: 403,
     message: `${name} requires account authorization or verification. Check the account with the provider.`,
   };
-  if (failure?.httpStatus === 401) return { httpStatus: 401, message: `${name} quota API authentication expired (401).` };
-  if (failure?.httpStatus === 403) return { message: `${name} quota API access forbidden (403).` };
-  return { message: `${name} quota unavailable.`, ...(failure?.resetsAtMs ? { resetsAtMs: failure.resetsAtMs } : {}) };
+  if (failure?.httpStatus === 401) return {
+    httpStatus: 401, message: `${name} quota API authentication expired (401).`, ...(failure.noReplay && { noReplay: true }),
+  };
+  if (failure?.httpStatus === 403) {
+    const message = failure.reason === "subscription_required" ? "Check the project's Code Assist license."
+      : failure.reason === "project_access_denied" ? "Check Code Assist access for the configured project."
+        : ["invalid_scope", "insufficient_scope"].includes(failure.reason) ? "Reconnect with the required Cloud Platform permission."
+          : "Quota API access forbidden (403).";
+    return { httpStatus: 403, message: `${name}: ${message}` };
+  }
+  const hint = failure?.reason === "lookup_dns" ? " Check DNS and proxy connectivity."
+    : failure?.reason === "lookup_timeout" ? " The provider request timed out." : "";
+  return {
+    message: `${name} quota unavailable.${hint}`, ...(failure?.httpStatus && { httpStatus: failure.httpStatus }),
+    ...(failure?.resetsAtMs && { resetsAtMs: failure.resetsAtMs }),
+  };
 }
 
-async function readUsage(scope, token, storedProject, signal) {
+async function readUsage(scope, token, storedProject, signal, account, isCurrent) {
   const { provider } = scope;
   const ag = provider === "antigravity";
   const config = U(provider);
   const headers = usageHeaders(provider, token);
-  const send = (url, body) => postGoogleMetadata(scope, url, headers, body, signal);
+  const grant = { provider, connectionId: scope.connectionId, accessToken: token };
+  const deadline = performance.now() + UPSTREAM_QUOTA_TIMEOUT_MS;
+  const send = async (url, body) => {
+    signal.throwIfAborted();
+    if (isCurrent && !await waitForGoogleMetadata(isCurrent(), signal)) return { failure: googleFailure() };
+    const failure = googleGrantFailure(account, grant);
+    return failure ? { failure } : requestGoogleMetadata(scope, url, headers, body, signal, { deadline });
+  };
   let project = storedProject;
   let plan = "Unknown";
   if (ag || !project) {
     const lookup = await send(ag ? config.loadProjectApiUrl : config.loadCodeAssistUrl, ag
-      ? { metadata: { ...CLIENT_METADATA, clientVersion: ANTIGRAVITY_CLI_VERSION }, mode: 1 }
+      ? { metadata: { ...LOAD_CODE_ASSIST_METADATA, clientVersion: ANTIGRAVITY_CLI_VERSION }, mode: 1,
+        ...(storedProject && { cloudaicompanionProject: storedProject }) }
       : { metadata: GEMINI_CLI_CLIENT_METADATA });
     if (lookup.failure) return lookup;
     const bound = googleLoadedProject(provider, lookup.data);
@@ -102,8 +133,8 @@ async function readUsage(scope, token, storedProject, signal) {
     if (!Array.isArray(result.data.buckets)) return null;
     return { plan, quotas: parseGeminiBuckets(result.data.buckets, token) };
   }
-  const models = result.data.models;
-  if (!models || typeof models !== "object" || Array.isArray(models)) return null;
+  const models = googleModelRows(result.data);
+  if (!models) return null;
   const quotas = parseAntigravityModels(models, token);
   // An optional summary can be absent. Never turn a partial response into
   // new windows, log a raw exception, or suppress a typed policy decision.
@@ -121,29 +152,34 @@ async function readUsage(scope, token, storedProject, signal) {
   return { plan, quotas };
 }
 
-async function googleUsage(provider, token, data, proxyOptions, { signal, connectionId, projectId, deferRestriction } = {}) {
+async function googleUsage(provider, token, data, proxyOptions, { signal, connectionId, projectId, deferRestriction, googleAccount, isCurrent } = {}) {
   signal?.throwIfAborted();
   if (requiresOfficialAgent(provider)) return { message: "Check usage in the official agent.", code: "official_agent_required" };
   const name = provider === "antigravity" ? "Antigravity" : "Gemini CLI";
   const scope = googleMetadataScope(connectionId, token, provider, proxyOptions, { usage: true });
   if (!scope) return { message: `${name} access token not available.` };
-  const original = googleField(data, "projectId", "project_id");
-  const project = normalizeCloudCodeProjectId(projectId ?? original);
-  if ((projectId != null && !project) || (original != null && (!project || normalizeCloudCodeProjectId(original) !== project))) {
-    return { message: `${name} project ID is invalid.` };
-  }
+  const grant = { provider, connectionId, accessToken: token };
+  const denied = googleRestriction(scope) ?? googleGrantFailure(googleAccount, grant);
+  if (denied) return quotaError(name, denied);
+  const project = googleProjectBinding({ projectId }, data);
+  if (project === undefined) return { message: `${name} project ID is invalid.` };
   try {
-    const result = await shareGoogleLookup(scope, `usage:${project ?? ""}`, signal,
-      shared => readUsage(scope, token, project, shared), { isolateResult: true });
+    // An automatic observation must not borrow a dashboard read's write
+    // authority, nor leave it responsible for a cancelled routing attempt.
+    const action = JSON.stringify(["usage", project, !!deferRestriction, googleAccount?.credentialEpoch]);
+    const result = await shareGoogleLookup(scope, action, signal,
+      shared => readUsage(scope, token, project, shared, googleAccount, isCurrent), { isolateResult: true });
     signal?.throwIfAborted();
     // The automatic refresh path first revalidates its registration fence and
     // commits the decision. It must not publish a stale in-memory denial here.
-    if (result?.failure?.accountPolicyDenied && !deferRestriction) restrictGoogleCredential(scope, result.failure);
-    if (!result || result.failure) return quotaError(name, googleRestriction(scope) ?? result?.failure);
+    const changed = googleGrantFailure(googleAccount, grant);
+    if (result?.failure?.accountPolicyDenied && !deferRestriction && !changed) restrictGoogleCredential(scope, result.failure);
+    const failure = googleRestriction(scope) ?? changed ?? result?.failure;
+    if (!result || failure) return quotaError(name, failure);
     return result;
-  } catch {
+  } catch (error) {
     signal?.throwIfAborted();
-    return quotaError(name);
+    return quotaError(name, googleTransportFailure(error));
   }
 }
 

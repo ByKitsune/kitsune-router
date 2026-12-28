@@ -38,14 +38,16 @@ describe("researched media: exact IDs through existing text embedding routes", (
     expect(sentUrl).toBe(url);
     expect(init.method).toBe("POST");
     expect(init.headers.Authorization).toBe("Bearer offline-fixture");
-    expect(JSON.parse(init.body)).toEqual({ model, input: ["sample"], encoding_format: "float" });
+    const encoding = provider === "voyage-ai" ? {} : provider === "jina-ai" ? { embedding_type: "float" } : { encoding_format: "float" };
+    expect(JSON.parse(init.body)).toEqual({ model, input: ["sample"], ...encoding });
     expect(await result.response.json()).toEqual(upstream);
   });
   it.each(["sample", ["sample"]])("Gemini Embedding 2 handles scalar/batch input %j", async input => {
     const model = "gemini-embedding-2";
     listed("gemini", model, "embedding");
     const batch = Array.isArray(input);
-    fetch.mockResolvedValueOnce(jsonResponse(batch ? { embeddings: [{ values: [0.1] }] } : { embedding: { values: [0.1] } }));
+    const values = Array(768).fill(0.1);
+    fetch.mockResolvedValueOnce(jsonResponse(batch ? { embeddings: [{ values }] } : { embedding: { values } }));
     const result = await handleEmbeddingsCore({ modelInfo: { provider: "gemini", model }, credentials, body: { input, dimensions: 768 } });
     expect(result.success).toBe(true);
     const [url, init] = fetch.mock.calls[0];
@@ -53,9 +55,10 @@ describe("researched media: exact IDs through existing text embedding routes", (
     expect(init.headers).toMatchObject({ "x-goog-api-key": "offline-fixture", "User-Agent": expect.stringMatching(/^kitsune-router\//) });
     const request = { model: `models/${model}`, content: { parts: [{ text: "sample" }] }, outputDimensionality: 768 };
     expect(JSON.parse(init.body)).toEqual(batch ? { requests: [request] } : request);
-    expect((await result.response.json()).data).toEqual([{ object: "embedding", index: 0, embedding: [0.1] }]);
+    expect((await result.response.json()).data).toEqual([{ object: "embedding", index: 0, embedding: values }]);
   });
 });
+const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQWQAAAAASUVORK5CYII=";
 const images = [
   ["openai", "gpt-image-2.5-flare", "https://api.openai.com/v1/images/generations"],
   ["openai", "gpt-image-2.5-sunburst", "https://api.openai.com/v1/images/generations"],
@@ -66,7 +69,7 @@ const images = [
 describe("researched media: basic image JSON generation", () => {
   it.each(images)("%s/%s uses its proven JSON route", async (provider, model, url) => {
     listed(provider, model, "image");
-    const upstream = { created: 1, data: [provider === "openai" ? { b64_json: "AAECAw==" } : { url: "https://example.invalid/offline-image.png" }] };
+    const upstream = { created: 1, data: [provider === "openai" ? { b64_json: png } : { url: "https://example.invalid/offline-image.png" }] };
     fetch.mockResolvedValueOnce(jsonResponse(upstream));
     const result = await handleImageGenerationCore({ modelInfo: { provider, model }, credentials, body: { prompt: "sample" } });
     expect(result.success).toBe(true);
@@ -81,14 +84,14 @@ describe("researched media: basic image JSON generation", () => {
   it("Gemini Flash Lite Image forwards text only and normalizes inline image data", async () => {
     const model = "gemini-3.1-flash-lite-image";
     listed("gemini", model, "image");
-    fetch.mockResolvedValueOnce(jsonResponse({ candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: "fixture" } }] } }] }));
+    fetch.mockResolvedValueOnce(jsonResponse({ candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: png } }] } }] }));
     const result = await handleImageGenerationCore({ modelInfo: { provider: "gemini", model }, credentials, body: { prompt: "sample" } });
     expect(result.success).toBe(true);
     const [url, init] = fetch.mock.calls[0];
     expect(url).toBe(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`);
     expect(init.headers).toMatchObject({ "x-goog-api-key": "offline-fixture", "User-Agent": expect.stringMatching(/^kitsune-router\//) });
     expect(JSON.parse(init.body)).toEqual({ contents: [{ parts: [{ text: "sample" }] }], generationConfig: { responseModalities: ["TEXT", "IMAGE"] } });
-    expect((await result.response.json()).data).toEqual([{ b64_json: "fixture" }]);
+    expect((await result.response.json()).data).toEqual([{ b64_json: png }]);
   });
 });
 
@@ -99,7 +102,7 @@ describe("GPT Image 2.6 direct JSON generation", () => {
 
   it.each([
     [{ output_format: "svg", complexity: "low" }, "PHN2Zy8+"],
-    [{ output_format: "gif", complexity: "medium", frame_count: 5, frame_duration_ms: 150 }, "R0lGODlh"],
+    [{ output_format: "gif", complexity: "medium", frame_count: 5, frame_duration_ms: 150 }, "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="],
   ])("forwards model-specific settings and returns the base64 output unchanged: %j", async (fields, b64_json) => {
     const upstream = { created: 1, data: [{ b64_json }] };
     fetch.mockResolvedValueOnce(jsonResponse(upstream));
@@ -140,7 +143,7 @@ describe("researched media: TTS IDs, known-model parsing and voice tables", () =
       const [url, init] = fetch.mock.calls.at(-1);
       expect(url).toBe(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`);
       expect(init.headers).toMatchObject({ "x-goog-api-key": "offline-fixture", "User-Agent": expect.stringMatching(/^kitsune-router\//) });
-      expect(JSON.parse(init.body)).toEqual({ contents: [{ parts: [{ text: "Say: sample" }] }], generationConfig: { responseModalities: ["AUDIO"], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: suffix ? "Puck" : "Kore" } } } } });
+      expect(JSON.parse(init.body)).toEqual({ contents: [{ parts: [{ text: "sample" }] }], generationConfig: { responseModalities: ["AUDIO"], speechConfig: { voiceConfig: { voice: suffix ? "Puck" : "Kore" } } } });
       expect(audio.format).toBe("wav");
       expect(Buffer.from(audio.base64, "base64").subarray(0, 4).toString()).toBe("RIFF");
     }

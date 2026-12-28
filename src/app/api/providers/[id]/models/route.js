@@ -20,6 +20,7 @@ import { resolveOllamaLocalHost } from "open-sse/config/providers.js";
 import { getModelsByProviderId, filterAdvertisedModels } from "open-sse/config/providerModels.js";
 import { resolveKiroModels } from "open-sse/services/kiroModels.js";
 import { resolveKimchiModels } from "open-sse/services/kimchiModels.js";
+import { resolveClineModels, resolveClinepassModels } from "open-sse/services/clinepassModels.js";
 import { resolveQoderModels } from "open-sse/services/qoderModels.js";
 import { resolveGrokCliModels } from "open-sse/services/grokCliModels.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
@@ -158,9 +159,21 @@ const googleModelsResolver = provider => async (connection, proxyOptions, signal
   return { models: getStaticProviderModels(provider), warning: "Live Google model catalog unavailable; using configured model suggestions." };
 };
 
+function clineCatalog(resolve) {
+  return {
+    customResolver: async (connection, proxyOptions, signal, account) => {
+      if (!connection.apiKey && !connection.accessToken) return { error: "No valid token found", status: 401 };
+      const result = await resolve(connection, { ...account.options, proxyOptions, signal });
+      return result || { error: "Failed to fetch the Cline model catalog", status: 502 };
+    },
+  };
+}
+
 // Provider models endpoints configuration
 const PROVIDER_MODELS_CONFIG = {
   kimi: createNativeApiModelsConfig("kimi"),
+  cline: clineCatalog(resolveClineModels),
+  clinepass: clineCatalog(resolveClinepassModels),
   claude: {
     customResolver: async (connection, proxyOptions, signal, account) => {
       // Match execution's credential priority and the publisher's separate
@@ -278,16 +291,11 @@ const PROVIDER_MODELS_CONFIG = {
   assemblyai: { customResolver: () => ({ models: getStaticProviderModels("assemblyai") }) },
   "vercel-ai-gateway": createOpenAIModelsConfig("https://ai-gateway.vercel.sh/v1/models"),
   kimchi: {
-    customResolver: async (connection, proxyOptions, signal) => {
-      const result = await resolveKimchiModels({
-        id: connection.id,
-        accessToken: connection.accessToken,
-        apiKey: connection.apiKey,
-        providerSpecificData: connection.providerSpecificData || {},
-      }, { forceRefresh: true, log: console, proxyOptions, signal });
-      if (result?.models?.length) {
-        return { models: result.models };
-      }
+    customResolver: async (connection, proxyOptions, signal, account) => {
+      const result = await resolveKimchiModels(connection, {
+        ...account.options, forceRefresh: true, log: console, proxyOptions, signal,
+      });
+      if (result) return { models: result.models };
       return {
         models: getStaticProviderModels("kimchi"),
         warning: "Kimchi returned no live models; falling back to static catalog.",

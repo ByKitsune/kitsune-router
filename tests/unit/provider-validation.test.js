@@ -29,9 +29,9 @@ describe("compatible node draft validation", () => {
     ["openai-compatible", "responses", "/responses"],
     ["anthropic-compatible", undefined, "/messages"],
   ])("checks the catalog first for %s %s with only that protocol's credentials", async (type, apiType, path) => {
-    guarded.mockResolvedValueOnce(Response.json({ data: [] }));
+    guarded.mockResolvedValueOnce(Response.json({ data: [{ id: "vendor/model" }] }));
     const result = await validate({ type, apiType, baseUrl: baseUrl + path + "///", modelId: "vendor/model" });
-    expect(await result.json()).toEqual({ valid: true });
+    expect(await result.json()).toEqual({ valid: true, modelListed: true });
     expect(guarded).toHaveBeenCalledOnce();
     const [url, init, policy] = guarded.mock.calls[0];
     expect(url).toBe(`${baseUrl}/models`);
@@ -41,6 +41,40 @@ describe("compatible node draft validation", () => {
     expect(headers.get("authorization")).toBe(`Bearer ${apiKey}`);
     expect(headers.get("x-api-key")).toBe(type === "anthropic-compatible" ? apiKey : null);
     expect(headers.has("anthropic-version")).toBe(type === "anthropic-compatible");
+  });
+
+  it.each([
+    [], [{ id: "model" }], [{ id: "vendor/model", available: false }], [{ id: "vendor/model", enabled: false }],
+    [{ id: "different", name: "vendor/model" }], [{ id: "vendor/model", deprecated: true }],
+  ].map(data => [data]))("does not infer model access from an unrelated or restricted list %j (#2032)", async data => {
+    guarded.mockResolvedValueOnce(Response.json({ data, has_more: true }));
+    const result = await (await validate({ modelId: "vendor/model" })).json();
+    expect(result).toMatchObject({ valid: false, inconclusive: true, modelListed: false });
+    expect(guarded).toHaveBeenCalledOnce();
+    expect(guarded.mock.calls[0][1].method).toBe("GET");
+  });
+
+  it.each([
+    ["chat", { choices: [{ message: {} }] }],
+    ["chat", { choices: [{ message: { content: "echo", role: "user" } }] }],
+    ["chat", { choices: [{ message: { content: "rejected", refusal: "no" } }] }],
+    ["messages", { content: [] }],
+    ["messages", { content: [{ type: "text", text: "private" }], stop_reason: "refusal" }],
+    ["responses", { output: [] }],
+    ["responses", { output: [{ type: "message", content: [] }] }],
+    ["responses", { status: "incomplete", output: [{ type: "message", content: [{ type: "output_text", text: "private" }] }] }],
+  ])("requires a real %s answer and never retries a malformed success (%j)", async (method, data) => {
+    guarded.mockResolvedValueOnce(new Response(null, { status: 404 })).mockResolvedValueOnce(Response.json(data));
+    const fields = method === "messages" ? { type: "anthropic-compatible" } : { apiType: method };
+    const result = await (await validate({ ...fields, modelId: "vendor/model" })).json();
+    expect(result).toMatchObject({ valid: false, inconclusive: true, method });
+    expect(JSON.stringify(result)).not.toContain("private");
+    expect(guarded).toHaveBeenCalledTimes(2);
+  });
+
+  it("refuses oversized credential uploads before contacting a provider", async () => {
+    expect((await validate({ apiKey: "x".repeat(1024 * 1024) })).status).toBe(413);
+    expect(guarded).not.toHaveBeenCalled();
   });
 
   it.each(["null", "[]", "not JSON", "{}", '{"baseUrl":"relative","apiKey":"sample"}'])("returns 400 for invalid input %s before credentialed dispatch", async body => {

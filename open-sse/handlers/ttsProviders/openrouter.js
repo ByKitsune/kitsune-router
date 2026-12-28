@@ -1,7 +1,7 @@
 // OpenRouter Speech (#6049). Retain the old event-stream reader for relays.
 import { Buffer } from "node:buffer";
 import { openRouterSpeech } from "../../providers/metadata/openrouterSpeech.js";
-import { audioRejection, observeAudioDocument } from "../audioTransport.js";
+import { audioRejection, isAudioBase64, observeAudioDocument } from "../audioTransport.js";
 import { createErrorResult } from "../../utils/error.js";
 import { PROVIDER_MEDIA } from "../../providers/index.js";
 import { discardTtsBody, getTtsTransport, parseModelVoice, responseToBase64, ttsBodyChunks } from "./_base.js";
@@ -51,7 +51,7 @@ export default {
       throw new MediaBodyError("invalid_media_body", "OpenRouter returned a non-audio response");
     }
 
-    const parser = createSSEParser();
+    const parser = createSSEParser({ emptyEvents: new Set(["error"]) });
     const chunks = [];
     let complete = false;
     const invalid = () => new MediaBodyError("invalid_media_body", "Invalid OpenRouter audio stream");
@@ -60,16 +60,15 @@ export default {
         let value;
         try { value = streamEventPayload(event, parseSSEEvent(event)); } catch { throw invalid(); }
         observeAudioDocument(value, options.audio);
-        if (value.done) { complete = true; return true; }
+        if (event.event === "error") throw invalid();
+        if (event.data.trim() === "[DONE]") { complete = true; return true; }
+        if (value.done) throw invalid();
         const choice = value.choices?.[0];
         if (choice?.finish_reason && choice.finish_reason !== "stop") throw invalid();
         const encoded = choice?.delta?.audio?.data;
-        if (encoded) {
-          if (typeof encoded !== "string") throw invalid();
-          const bytes = Buffer.from(encoded, "base64");
-          const canonical = bytes.toString("base64");
-          if (encoded !== canonical && encoded !== canonical.replace(/=+$/, "")) throw invalid();
-          chunks.push(bytes);
+        if (encoded != null) {
+          if (complete || !isAudioBase64(encoded)) throw invalid();
+          chunks.push(Buffer.from(encoded, "base64"));
         }
         if (choice?.finish_reason === "stop") complete = true;
       }

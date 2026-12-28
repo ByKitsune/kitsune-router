@@ -119,6 +119,16 @@ describe("Copilot embeddings HTTP contract", () => {
     } finally { dispatch.mockRestore(); }
   });
 
+  it("does not retry or confirm a text-only acknowledgement as a Copilot embedding", async () => {
+    const dispatch = vi.fn(async () => new Response("OK", { headers: { "content-type": "text/plain" } }));
+    vi.stubGlobal("fetch", dispatch);
+    const result = await embed("github", "first document", { copilotToken: "synthetic-copilot-token" });
+    expect(result).toMatchObject({ success: false, status: 502 });
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(dispatch.mock.calls[0][0]).toBe("https://api.githubcopilot.com/embeddings");
+  });
+
   it("does not follow a redirect with embedding input or a bearer credential", async () => {
     const cancel = vi.fn();
     const dispatch = vi.fn(async () => new Response(new ReadableStream({ cancel }), {

@@ -10,7 +10,8 @@ import crypto from "crypto";
 import http2 from "http2";
 import { PROVIDER_OAUTH } from "../providers/index.js";
 import { buildCursorHeaders } from "../utils/cursorChecksum.js";
-import { cursorProtocolError, cursorString, decodeMessage } from "../utils/cursorProtobuf.js";
+import { completeCursorBody, cursorProtocolError, cursorString, decodeMessage } from "../utils/cursorProtobuf.js";
+import { completeErrorFraming } from "../utils/error.js";
 import { getEnvProxyUrl, proxyAwareFetch } from "../utils/proxyFetch.js";
 import { getAccountRoutingPolicy, hasAccountProxyPolicy } from "../utils/accountTransport.js";
 import { readMediaBody } from "../utils/mediaBody.js";
@@ -87,14 +88,14 @@ export function parseCursorUsableModels(payload) {
     if (entry.wireType !== 2) throw cursorProtocolError("invalid model entry");
     const detail = decodeMessage(entry.value);
     const id = cursorString(detail, MODEL_ID_FIELD).trim();
+    // Validate all declared string fields before deduplication. A malformed
+    // duplicate is still a corrupt catalog, not permission to cache a prefix.
+    const display = cursorString(detail, DISPLAY_NAME_FIELD).trim();
+    const short = cursorString(detail, DISPLAY_NAME_SHORT_FIELD).trim();
+    const picker = cursorString(detail, DISPLAY_MODEL_ID_FIELD).trim();
     if (!id || seen.has(id)) continue;
     seen.add(id);
-
-    const name = cursorString(detail, DISPLAY_NAME_FIELD).trim()
-      || cursorString(detail, DISPLAY_NAME_SHORT_FIELD).trim()
-      || cursorString(detail, DISPLAY_MODEL_ID_FIELD).trim()
-      || id;
-    models.push({ id, name });
+    models.push({ id, name: display || short || picker || id });
   }
 
   return models;
@@ -154,6 +155,7 @@ function http2PostProto(url, headers, body, signal) {
       });
       req.on("end", () => {
         if (settled) return;
+        if (!completeCursorBody(responseHeaders, bytes)) return onError(cursorProtocolError("incomplete catalog"));
         const body = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, bytes);
         finish(resolve, { status: Number(responseHeaders[":status"] || 0), body }, true);
       });
@@ -218,6 +220,7 @@ async function fetchCursorCatalog(credentials, signal, proxyOptions, url) {
       throw error;
     }
     const body = await readMediaBody(res, { signal, maxBytes: MODEL_CATALOG_MAX_BYTES, timeoutMs: FETCH_TIMEOUT_MS });
+    if (!completeErrorFraming(res, body.byteLength)) throw cursorProtocolError("incomplete catalog");
     response = { status: res.status, body };
   } else {
     response = await http2PostProto(url, headers, new Uint8Array(), signal);

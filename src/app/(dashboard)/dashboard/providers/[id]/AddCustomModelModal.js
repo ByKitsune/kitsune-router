@@ -3,7 +3,8 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import PropTypes from "prop-types";
 import { Button, Modal, Toggle } from "@/shared/components";
-import { CAPACITY_META, getModelKind } from "@/shared/constants/models";
+import { CAPACITY_META, getModelKind, getModelsByProviderId } from "@/shared/constants/models";
+import { isOpenAICompatibleProvider } from "@/shared/constants/providerNodeTypes.js";
 import { getCapabilitiesForModel } from "open-sse/providers/capabilities.js";
 import {
   canProbeModelKind, modelCapabilityPatch, MODEL_KIND_LABELS, MODEL_LIMIT_FIELDS,
@@ -30,12 +31,22 @@ function ModelEditor({ providerId, providerAlias, providerDisplayAlias, apiType,
   // A saved ID is already native: a namespace matching the provider's own
   // prefix must not be stripped a second time on an unrelated edit.
   const enteredId = modelId.trim();
-  const cleanId = !isEditing && enteredId.startsWith(`${providerDisplayAlias}/`)
-    ? enteredId.slice(providerDisplayAlias.length + 1).trim() : enteredId;
+  let cleanId = enteredId;
+  if (!isEditing && enteredId.startsWith(`${providerDisplayAlias}/`)) {
+    const bare = enteredId.slice(providerDisplayAlias.length + 1).trim();
+    // NIM publishes native nvidia/name IDs as well as bare speech IDs.
+    // Strip only an actual routing prefix, never the sole native namespace.
+    const nim = providerId === "nvidia" && getModelsByProviderId(providerId);
+    const native = nim && (nim.some(row => row.id === enteredId)
+      || (bare && !bare.includes("/") && !nim.some(row => row.id === bare)));
+    if (!native) cleanId = bare;
+  }
   const isChat = type === "llm" || type === "imageToText";
   const canTest = allowTest && canProbeModelKind(type);
+  const selectApi = type === "llm" && isOpenAICompatibleProvider(providerId);
+  const unsavedApi = selectApi && (initialCaps.upstreamApi ?? null) !== (caps.upstreamApi ?? null);
   const validId = validModelKeyPart(cleanId);
-  const probe = canTest && validId ? probeFor(cleanId, type) : null;
+  const probe = canTest && validId && !unsavedApi ? probeFor(cleanId, type) : null;
   const reference = useMemo(() => isChat && validId ? getCapabilitiesForModel(providerId, cleanId) : null, [providerId, cleanId, isChat, validId]);
   const effective = isChat && validId ? getCaps?.(`${providerId}/${cleanId}`) : null;
   const edit = (key, value) => {
@@ -97,11 +108,24 @@ function ModelEditor({ providerId, providerAlias, providerDisplayAlias, apiType,
       </div>
       {enteredId && !validId && <p role="alert" className="text-xs text-red-500">Enter a model ID without a pipe or control characters.</p>}
       {validId && <code className="-mt-2 break-all text-xs text-text-muted">{providerDisplayAlias}/{cleanId}</code>}
+      {selectApi && (
+        <div>
+          <label htmlFor={`${fieldId}-upstream-api`} className={labelClass}>Upstream API</label>
+          <select id={`${fieldId}-upstream-api`} className={inputClass} disabled={!!pending} value={caps.upstreamApi || ""}
+            onChange={event => edit("upstreamApi", event.target.value || null)}>
+            <option value="">Provider default</option>
+            <option value="chat">Chat Completions</option>
+            <option value="responses">Responses API</option>
+            <option value="match">Match Chat and Responses clients</option>
+          </select>
+          {unsavedApi && canTest && <p className="mt-1.5 text-xs text-text-muted">Save the API selection before testing this model.</p>}
+        </div>
+      )}
       {isChat && (
         <fieldset disabled={!!pending} className="min-w-0 divide-y divide-border-subtle">
           <legend className="mb-1 text-sm font-semibold">Capabilities</legend>
           {Object.entries(CAPACITY_META).map(([key, meta]) => {
-            if (key === "audioInput" && !supportsChatAudio(providerId, cleanId, apiType)) return null;
+            if (key === "audioInput" && !supportsChatAudio(providerId, cleanId, apiType, caps.upstreamApi)) return null;
             const declared = typeof caps[key] === "boolean";
             const typedVision = key === "vision" && type === "imageToText";
             const inherited = typedVision || (caps[key] === null ? reference?.[key] : effective?.[key] ?? reference?.[key]);

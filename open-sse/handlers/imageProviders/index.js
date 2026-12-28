@@ -36,9 +36,9 @@ const ADAPTERS = {
 };
 
 export function getImageAdapter(provider) {
-  return ADAPTERS[provider] || null;
+  return Object.hasOwn(ADAPTERS, provider) ? ADAPTERS[provider] : null;
 }
 
 export function isImageProvider(provider) {
-  return provider in ADAPTERS;
+  return Object.hasOwn(ADAPTERS, provider);
 }

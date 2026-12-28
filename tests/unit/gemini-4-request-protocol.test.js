@@ -250,6 +250,55 @@ describe.each(nativeRoutes)("$name Gemini 4 unsupported sampling intent", (targe
   });
 });
 
+describe("Google generation control source paths", () => {
+  const target = targets[2];
+  it.each([
+    ["generation_config", "top_p", 0],
+    ["generationConfig", "top_k", 7],
+    ["generation_config", "temperature", 0],
+  ])("retains the outer %s.%s source through envelope merging", async (container, key, value) => {
+    const body = { ...wrap(target, nativeHistory(false)), [container]: { [key]: value } };
+    await expectUnsupported(target, body, target.format, `${container}.${key}`);
+    expect(() => new AntigravityExecutor().transformRequest(MODEL, body, false, credentials()))
+      .toThrow(expect.objectContaining({ code: "unsupported_parameter", param: `${container}.${key}` }));
+  });
+
+  it("keeps a nested sampling alias distinct from disjoint outer controls", async () => {
+    const body = { ...wrap(target, { ...nativeHistory(false), generationConfig: { top_p: 0 } }),
+      generation_config: { seed: 0 } };
+    await expectUnsupported(target, body, target.format, "request.generationConfig.top_p");
+  });
+
+  it("rejects duplicate live controls before the model-specific sampling check", async () => {
+    const body = { ...wrap(target, { ...nativeHistory(false), generationConfig: { topP: 0.75 } }),
+      generation_config: { top_p: 0 } };
+    await expectUnsupported(target, body, target.format, "generationConfig");
+  });
+
+  it("keeps typed validation and the original path for malformed outer sampling", async () => {
+    const body = { ...wrap(target, nativeHistory(false)), generation_config: { top_k: false } };
+    expect(() => translateRequest(target.format, target.format, MODEL, body, false, credentials(), target.provider))
+      .toThrow(expect.objectContaining({ code: "unsupported_parameter", param: "generation_config.top_k",
+        message: expect.stringContaining("Invalid Google generation control") }));
+    await expectUnsupported(target, body, target.format, "generation_config.top_k");
+  });
+
+  it("merges both spellings on a supported model without leaking diagnostic paths", async () => {
+    const model = "gemini-3.8-flash";
+    const generationConfig = { topK: 9, seed: 0, maxOutputTokens: 8192, thinkingConfig: { thinkingLevel: "low", includeThoughts: true } };
+    const body = { ...wrap(target, { ...nativeHistory(false), generationConfig }, model),
+      generation_config: { top_p: 0, temperature: 0 } };
+    const before = structuredClone(body);
+    const result = await dispatch(target, body, target.format, model);
+    expect(result.success).toBe(true);
+    const wire = fixture.requests.at(-1).body;
+    expect(wire.request.generationConfig).toEqual({ ...generationConfig, topP: 0, temperature: 0 });
+    expect(wire).not.toHaveProperty("generation_config");
+    expect(wire).not.toHaveProperty("generationConfig");
+    expect(body).toEqual(before);
+  });
+});
+
 it.each(targets)("preserves supported Gemini 3 sampling on $name", async (target) => {
   const body = { ...chatHistory(), temperature: 0, top_p: 0.25, top_k: 17 };
   const result = await dispatch(target, body, FORMATS.OPENAI, "gemini-3.8-flash");

@@ -104,7 +104,7 @@ describe("request ownership and canonical preparation", () => {
     const first = body.messages[3];
     fixMissingToolResponses(body);
     expect(body.messages.filter(message => message.role === "tool")).toEqual([
-      first, { role: "tool", tool_call_id: "b", content: "" },
+      first, { role: "tool", tool_call_id: "b", is_error: true, content: expect.stringMatching(/no result/i) },
     ]);
     const messages = body.messages;
     fixMissingToolResponses(body);
@@ -120,7 +120,9 @@ describe("request ownership and canonical preparation", () => {
       { role: "user", content: [first, text] },
     ] };
     fixMissingToolResponses(body);
-    expect(body.messages[1].content).toEqual([first, { type: "tool_result", tool_use_id: "b", content: "" }, text]);
+    expect(body.messages[1].content).toEqual([first, {
+      type: "tool_result", tool_use_id: "b", is_error: true, content: expect.stringMatching(/no result/i),
+    }, text]);
     expect(body.messages[1].content[0]).toBe(first);
     expect(body.messages).toHaveLength(2);
     const messages = body.messages;

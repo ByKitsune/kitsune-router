@@ -67,23 +67,69 @@ function boundedInteger(value, fallback, minimum, maximum) {
   return Number.isSafeInteger(number) && number >= minimum && number <= maximum ? number : fallback;
 }
 
+// Shared by the ordinary listener and downgraded h2c requests. Acquire
+// synchronously in this process, without a queue or a second body consumer.
+// Wire bytes + decoder workspace are admission units, not a heap estimate.
+let inFlightUploadBytes = 0;
+function reserveUpload(limit, length, encoding, socket) {
+  const type = encoding?.trim().toLowerCase();
+  const workspace = type === "zstd" ? 8 * MEBIBYTE : type === "gzip" || type === "x-gzip" ? 256 * 1024 : 0;
+  if (length + workspace > limit - inFlightUploadBytes) return null;
+  let reserved = length + workspace;
+  inFlightUploadBytes += reserved;
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    inFlightUploadBytes -= reserved;
+    socket.off("close", release);
+  };
+  socket.once("close", release);
+  return {
+    release,
+    // Chunked uploads have no reliable Content-Length. Charge only the
+    // extra bytes, never admit a partial body when capacity is exhausted.
+    admit(received) {
+      if (released) return false;
+      const extra = received + workspace - reserved;
+      if (extra <= 0) return true;
+      if (extra > limit - inFlightUploadBytes) return false;
+      reserved += extra;
+      inFlightUploadBytes += extra;
+      return true;
+    },
+  };
+}
+
 function rejectHttpUpload(req, res, status, code, message) {
   if (res.headersSent) {
     req.destroy();
     return;
   }
   res.shouldKeepAlive = false;
+  if (status === 503) res.setHeader("Retry-After", "1");
   res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store", Connection: "close" });
-  res.end(JSON.stringify({ error: { code, message, type: "invalid_request_error" } }));
+  res.end(JSON.stringify({ error: { code, message, type: status === 503 ? "server_error" : "invalid_request_error" } }));
 }
 
-function guardHttpUpload(req, res, maxBytes, deadlineMs) {
+function guardHttpUpload(req, res, maxBytes, deadlineMs, aggregateLimit, lease) {
   const length = Number(req.headers["content-length"] ?? 0);
   if (length > maxBytes) {
     rejectHttpUpload(req, res, 413, "request_body_too_large", "Request body too large");
     return false;
   }
   if (!length && !req.headers["transfer-encoding"]) return true;
+  if (aggregateLimit) {
+    lease ??= reserveUpload(aggregateLimit, length, req.headers["content-encoding"], req.socket);
+    if (!lease) {
+      rejectHttpUpload(req, res, 503, "request_body_capacity", "Request body capacity exhausted");
+      return false;
+    }
+    // A request can hold its parsed input for as long as the response
+    // streams. IncomingMessage's end only means the upload is complete.
+    res.once("finish", lease.release);
+    res.once("close", lease.release);
+  }
 
   const emit = req.emit;
   let bytes = 0;
@@ -99,12 +145,16 @@ function guardHttpUpload(req, res, maxBytes, deadlineMs) {
   // Count the same chunks that the framework reads. A separate data listener
   // would put the stream into flowing mode before Next attaches its consumers.
   const guardedEmit = function (event, ...args) {
+    if (rejected && (event === "data" || event === "end")) return false;
     if (event === "data") {
-      if (rejected) return false;
       const chunk = args[0];
       bytes += typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.byteLength;
       if (bytes > maxBytes) {
         reject(413, "request_body_too_large", "Request body too large");
+        return false;
+      }
+      if (lease && !lease.admit(bytes)) {
+        reject(503, "request_body_capacity", "Request body capacity exhausted");
         return false;
       }
     }
@@ -169,7 +219,8 @@ http.createServer = (...args) => {
   if (!handler) return origCreate(...args);
   const httpBodyLimit = boundedInteger(process.env.KITSUNE_ROUTER_HTTP_MAX_BODY_BYTES, 128 * MEBIBYTE, 1, 512 * MEBIBYTE);
   const httpBodyDeadline = boundedInteger(process.env.KITSUNE_ROUTER_HTTP_BODY_DEADLINE_MS, 30000, 100, 120000);
-  const wrapped = (req, res) => {
+  const aggregateLimit = boundedInteger(process.env.KITSUNE_ROUTER_HTTP_MAX_IN_FLIGHT_BODY_BYTES, 0, 1, Number.MAX_SAFE_INTEGER);
+  const wrapped = (req, res, upgradeLease) => {
     if (String(req.headers.connection || "").split(",").some(value => value.trim().toLowerCase() === "close")) {
       const originalWriteHead = res.writeHead;
       res.writeHead = function (statusCode, statusMessage, headers) {
@@ -197,7 +248,11 @@ http.createServer = (...args) => {
       return;
     }
     const bodyLimit = INFERENCE_REQUEST_PATH.test(req.url || "") ? Math.min(httpBodyLimit, INFERENCE_REQUEST_BODY_BYTES) : httpBodyLimit;
-    if (!guardHttpUpload(req, res, bodyLimit, httpBodyDeadline)) return;
+    if (!guardHttpUpload(req, res, bodyLimit, httpBodyDeadline, aggregateLimit, upgradeLease)) return;
+    // This server does not accept on-demand framework revalidation from
+    // external clients. Keep these internal controls out of route handling.
+    delete req.headers["x-prerender-revalidate"];
+    delete req.headers["x-prerender-revalidate-if-generated"];
     // Static Asset URL Normalizer: fix encoded dynamic segments in _next/static
     // e.g. /_next/static/chunks/app/(dashboard)/dashboard/providers/%5Bid%5D/page-*.js
     // Browser encodes [ ] ( ) but disk files are decoded. Without this, ChunkLoadError 2134.
@@ -356,7 +411,8 @@ http.createServer = (...args) => {
 
     const reject = status => {
       socket.once("error", () => socket.destroy());
-      socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`, () => socket.destroy());
+      const retry = status === "503 Service Unavailable" ? "Retry-After: 1\r\n" : "";
+      socket.end(`HTTP/1.1 ${status}\r\n${retry}Connection: close\r\nContent-Length: 0\r\n\r\n`, () => socket.destroy());
     };
     const rawLength = req.headers["content-length"] ?? "0";
     const contentLength = Number(rawLength);
@@ -374,6 +430,16 @@ http.createServer = (...args) => {
       return true;
     }
 
+    // Reserve before allocating the upgrade buffer. Transfer the same
+    // reservation to the ordinary handler rather than charging it twice.
+    let lease;
+    if (aggregateLimit && contentLength) {
+      lease = reserveUpload(aggregateLimit, contentLength, req.headers["content-encoding"], socket);
+      if (!lease) {
+        reject("503 Service Unavailable");
+        return true;
+      }
+    }
     reservedUpgradeBytes += contentLength;
     let reserved = true;
     const release = () => {
@@ -418,7 +484,7 @@ http.createServer = (...args) => {
         if (res.socket === socket) res.detachSocket(socket);
         if (!socket.destroyed) socket.end(() => socket.destroy());
       });
-      Promise.resolve().then(() => wrapped(replay, res)).catch(() => {
+      Promise.resolve().then(() => wrapped(replay, res, lease)).catch(() => {
         console.error("Failed to downgrade h2c request");
         abandon();
       });

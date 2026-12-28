@@ -1,10 +1,10 @@
 export const PROVIDER_NODE_URL_ERROR =
   "Base URL must be an absolute HTTP(S) API base or a matching endpoint, without credentials, a query, or a fragment";
 
-const NODE_ENDPOINT = /\/(?:chat\/completions|responses|messages|embeddings|models)$/;
+const NODE_ENDPOINT = /\/(?:chat\/+completions|responses|messages|embeddings|models)$/;
 
 export function normalizeProviderNodeBaseUrl(value, endpointSuffix = "") {
-  if (typeof value !== "string" || /[\p{Cc}\p{Cs}\p{Zl}\p{Zp}]/u.test(value)) return null;
+  if (typeof value !== "string" || /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(value)) return null;
   const base = value.trim();
   // Check the original spelling before URL can consume an empty authority,
   // backslashes, empty userinfo or dot segments and silently change the route.
@@ -14,7 +14,7 @@ export function normalizeProviderNodeBaseUrl(value, endpointSuffix = "") {
   let url;
   try {
     const decoded = rawPath.includes("%") ? decodeURIComponent(rawPath) : rawPath;
-    if (/%2f/i.test(rawPath) || /[\\?#\p{Cc}\p{Zl}\p{Zp}]|%[\da-f]{2}|(?:^|\/)\.{1,2}(?:\/|$)/iu.test(decoded)) return null;
+    if (/%2f/i.test(rawPath) || /[\\?#\p{Cc}\p{Cf}\p{Zl}\p{Zp}]|%[\da-f]{2}|(?:^|\/)\.{1,2}(?:\/|$)/iu.test(decoded)) return null;
     url = new URL(base);
   } catch { return null; }
   if (url.username || url.password || url.port === "0") return null;
@@ -22,7 +22,9 @@ export function normalizeProviderNodeBaseUrl(value, endpointSuffix = "") {
   if (endpointSuffix && NODE_ENDPOINT.exec(endpointSuffix)?.[0] === endpointSuffix) {
     const terminal = NODE_ENDPOINT.exec(path)?.[0];
     if (terminal) {
-      if (terminal !== endpointSuffix && terminal !== "/models") return null;
+      // Tolerate redundant separators in a pasted Chat endpoint only.
+      // The spelling of the reverse proxy's own path is not ours to change.
+      if (terminal !== "/models" && terminal.replace(/\/{2,}/g, "/") !== endpointSuffix) return null;
       path = path.slice(0, -terminal.length).replace(/\/+$/, "");
       if (NODE_ENDPOINT.test(path)) return null;
     }

@@ -1,4 +1,12 @@
 {
+  "Add all active models": "Tüm etkin modelleri ekle",
+  "Add by ID": "Kimliğe göre ekle",
+  "All pages": "Tüm sayfalar",
+  "Average": "Ortalama",
+  "Provider default": "Sağlayıcı varsayılanı",
+  "Release notes": "Sürüm notları",
+  "Upstream API": "Sağlayıcı API’si",
+  "Weekly": "Haftalık",
   "Cancel": "İptal",
   "Delete": "Sil",
   "Edit": "Düzenle",

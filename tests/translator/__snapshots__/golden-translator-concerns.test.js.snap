@@ -126,12 +126,34 @@ exports[`GOLDEN response stream: Kiro → OpenAI (finish after tool) > toolUse t
           "tool_calls": [
             {
               "function": {
-                "arguments": "{"q":"x"}",
+                "arguments": "",
                 "name": "search",
               },
               "id": "tu_1",
               "index": 0,
               "type": "function",
+            },
+          ],
+        },
+        "finish_reason": null,
+        "index": 0,
+      },
+    ],
+    "created": 0,
+    "id": "chatcmpl-<TS>",
+    "model": "kiro",
+    "object": "chat.completion.chunk",
+  },
+  {
+    "choices": [
+      {
+        "delta": {
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{"q":"x"}",
+              },
+              "index": 0,
             },
           ],
         },

@@ -459,21 +459,25 @@ describe("delegated project discovery and onboarding", () => {
   it("interrupts onboarding backoff with no later request after caller cancellation", async () => {
     const connection = `delegated-${++identity}`;
     const entered = deferred();
-    let requests = 0;
-    const policy = await relay((req, res) => {
-      requests++;
-      if (req.headers["x-relay-path"].includes("loadCodeAssist")) res.end('{"allowedTiers":[{"id":"fixture-tier","isDefault":true}]}');
-      else { res.end('{"done":false}'); setTimeout(entered.resolve, 20); }
-    });
+    const requests = [];
+    state.seam = (url, { method }) => {
+      requests.push([method, url]);
+      if (url.endsWith(":loadCodeAssist")) return Response.json({ allowedTiers: [{ id: "fixture-tier", isDefault: true }] });
+      // Let the named operation reach its first polling delay before cancelling.
+      setImmediate(entered.resolve);
+      return Response.json({ name: "operations/enroll_123", done: false }, { status: 202 });
+    };
     const caller = new AbortController();
-    const pending = outcome(projects.getProjectIdForConnection(connection, "synthetic-access", "gemini-cli", policy, caller.signal, true));
+    const pending = projects.getProjectIdForConnection(connection, "synthetic-access", "gemini-cli", { strictProxy: true }, caller.signal, true);
     await entered.promise;
     const reason = new Error("left during project backoff");
     caller.abort(reason);
-    const result = await promptly(pending);
+    await expect(promptly(pending)).rejects.toBe(reason);
     await new Promise(resolve => setTimeout(resolve, 2100));
-    expect(result).toBe(reason);
-    expect(requests).toBe(2);
+    expect(requests).toEqual([
+      ["POST", "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"],
+      ["POST", "https://cloudcode-pa.googleapis.com/v1internal:onboardUser"],
+    ]);
   });
 
   it("keeps post-refresh project I/O attached to the HTTP caller after the rotating grant commits", async () => {

@@ -129,6 +129,21 @@ describe("quota account evidence", () => {
     expect(getBulkQuotaTargets([{ id: "a", provider: "kiro" }], { a: entry(trial) }, now).disable).toEqual([]);
   });
 
+  it("keeps live Kiro trials out of bulk shutdown without treating a grant as activation authority (#1328)", () => {
+    const credit = { total: 50, used: 50, resetAt: future };
+    const grant = { total: 500, used: 499.99, resetAt: future };
+    const cases = {
+      live: grant, off: grant, spent: { ...grant, used: 500 }, stale: { ...grant, resetAt: past },
+      undated: { ...grant, resetAt: null }, missing: { ...grant, used: null }, other: grant,
+    };
+    const accounts = Object.keys(cases).map(id => ({ id, provider: "kiro", isActive: id !== "off" }));
+    const readings = Object.fromEntries(Object.entries(cases).map(([id, trial]) =>
+      [id, entry(parseQuotaData("kiro", { quotas: { credit, credit_freetrial: trial, ...(id === "other" && { requests: credit }) } }))]));
+    expect(getBulkQuotaTargets(accounts, readings, now)).toEqual({
+      enable: [], disable: ["spent", "stale", "undated", "missing", "other"],
+    });
+  });
+
   it("retains measured windows even when the account also carries an advisory", () => {
     const rows = parseQuotaData("claude", { message: "Notice", quotas: { "session (5h)": { used: 5, total: 100 } } });
     expect(rows.map(getRemainingPercentage)).toEqual([95]);

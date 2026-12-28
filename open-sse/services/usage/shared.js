@@ -37,7 +37,12 @@ export async function fetchQuotaJson(url, { headers, signal, authErrorMaxBytes, 
   signal.throwIfAborted();
   let response;
   try {
-    response = await proxyAwareFetch(url, { method: "GET", headers, signal, redirect: "error" }, proxyOptions);
+    response = await proxyAwareFetch(url, { method: "GET", headers, signal, redirect: "error", cache: "no-store" }, proxyOptions);
+    if (signal.aborted || response.redirected) {
+      discardAccountResponse(response);
+      signal.throwIfAborted();
+      throw new Error("Redirected quota response");
+    }
     const { status } = response;
     if (!response.ok) {
       if (authErrorMaxBytes && (status === 401 || status === 403)) {
@@ -51,7 +56,7 @@ export async function fetchQuotaJson(url, { headers, signal, authErrorMaxBytes, 
     return { status, data: await readQuotaJson(response, signal, UPSTREAM_QUOTA_MAX_RESPONSE_BYTES) };
   } catch {
     signal.throwIfAborted();
-    if (response && !response.ok) return { status: response.status };
+    if (response && !response.redirected && !response.ok) return { status: response.status };
     // Both transport and parser errors can quote credentials or payloads.
     throw new Error("Provider quota request failed.");
   }

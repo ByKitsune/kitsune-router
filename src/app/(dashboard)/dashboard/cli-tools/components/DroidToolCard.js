@@ -79,9 +79,7 @@ export default function DroidToolCard({
         baseUrl: effectiveBaseUrl || "",
         apiKey: "",
         displayName: m,
-        maxOutputTokens: 131072,
-        noImageSupport: false,
-        provider: "openai",
+        provider: "generic-chat-completion-api",
       })),
     };
 

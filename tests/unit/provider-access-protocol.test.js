@@ -88,6 +88,13 @@ describe("trusted account signals at provider boundaries", () => {
   it.each([
     ["openai", 403, { error: { message: 'Bad argument "account_suspended"', details: [{ code: "account_suspended" }] } }],
     ["codex", 401, { error: { code: "token_revoked" } }],
+    ["codex", 403, { error: { ...suspended.error, status: 429 } }],
+    ["openai", 403, { error: { ...suspended.error, param: "messages.0.content" } }],
+    ["claude", 200, { type: "content_block_delta", ...suspended }],
+    ["openai", 200, { type: "tool_result", ...suspended }],
+    ["openai", 200, { role: "assistant", ...suspended }],
+    ["openai", 200, { choices: [], ...suspended }],
+    ["codex", 200, { type: "response.completed", response: { status: "completed", ...suspended } }],
     ["antigravity", 403, suspended],
     ["codex", 429, { error: { ...suspended.error, status: 429 } }],
     ["qoder", 403, { error: { code: 403, message: 'User said {"code":"105"}' } }],

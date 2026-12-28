@@ -5,8 +5,13 @@ import { redactCredentialSecrets } from "./credentialRedaction.js";
 const REDACTED = "[REDACTED]";
 const TRUNCATED = "[truncated]";
 const SENSITIVE_KEY = /authorization|authentication|api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|relay[-_]?(?:grant|token)|provider[-_]?seed|cookie|password|passwd|credential|signature|(?:^|[-_])(?:token|secret|session|auth|plt|jwt|private[-_]?key|access[-_]?key)(?:$|[-_])/i;
-const PAYLOAD_KEY = /^(?:prompt|messages|contents|(?:request|response|raw)[-_]?body|body)$/i;
-const CREDENTIAL_ASSIGNMENT = /((?<![a-zA-Z0-9_-])(?:["']?)(?:authorization|proxy-authorization|token|secret|(?:x-kitsune-router-)?relay[-_]?(?:token|grant)|provider[-_]?seed|x-goog-api-key|api[-_ ]?key|x-api-key|access[-_]?token|refresh[-_]?token|client[-_]?secret|password|passwd|credential|cookie|set-cookie|signature)(?:["']?)\s*[:=]\s*)(?:(?:Bearer|Basic)\s+)?(?:\[REDACTED\]|"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;&)\]}]+)/gi;
+const PAYLOAD_FIELD = /prompt|messages|contents?|parts|input|output|instructions|system(?:_?instruction)?|(?:(?:input|output)[-_]?)?text|reasoning[-_]?content|tool[-_]?(?:calls?|results?)|function[-_]?(?:call|response)|arguments|payload|query|(?:inline|file)[-_]?data|image[-_]?url|(?:request|response|raw)?[-_ ]?body/;
+const PAYLOAD_KEY = new RegExp(`^(?:${PAYLOAD_FIELD.source}|thinking|(?:request|response|raw|provider)?[-_]?headers|provider[-_]?body|(?:provider[-_]?)?(?:request|response))$`, "i");
+const PRIVATE_KEY = /^(?:idToken|authToken|bearerToken|sessionId|clientToken|accessKeyId|secretAccessKey|privateKey|promptCacheKey|prompt_cache_key|(?:chatgpt[-_])?(?:account|workspace|project|user|tenant|organization)[-_]?id)$/i;
+// A diagnostic can already contain serialized (even truncated) request data.
+// Don't try to find the end of an untrusted, possibly malformed JSON value.
+const PAYLOAD_TEXT = new RegExp(String.raw`(?<![\w-])["']?(?:${PAYLOAD_FIELD.source})["']?\s*[:=](?!\s*(?:["']?\[REDACTED\]|\d+(?:\s*(?:bytes?|chars?|tokens?)\b|(?=\s*[,|}\]]|$))))`, "i");
+const CREDENTIAL_ASSIGNMENT = /((?<![a-zA-Z0-9_-])(?:["']?)(?:authorization|proxy-authorization|token|secret|(?:x-kitsune-router-)?relay[-_]?(?:token|grant)|provider[-_]?seed|x-goog-api-key|api[-_ ]?key|x-api[-_]key|(?:x-)?(?:access|auth|bearer|client|id|refresh|session)[-_]?token|(?:x-)?session[-_]?id|prompt[-_]?cache[-_]?key|client[-_]?secret|password|passwd|credential|cookie|set-cookie|signature)(?:["']?)\s*[:=]\s*)(?:(?:Bearer|Basic|Token|Key|API[-_]?Key)\s+)?(?:\[REDACTED\]|"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;&)\]}]+)/gi;
 
 export function isSensitiveLogKey(key) {
   return SENSITIVE_KEY.test(key);
@@ -25,15 +30,19 @@ export function truncateLogText(text, maxBytes = LOG_FORMAT_LIMITS.maxBytes) {
 
 function redactText(input) {
   let text = stripVTControlCharacters(input.slice(0, LOG_FORMAT_LIMITS.maxInputChars));
+  const payload = PAYLOAD_TEXT.exec(text);
+  if (payload) text = text.slice(0, payload.index + payload[0].length) + REDACTED;
   text = text.replace(/(?:https?|wss?):\/\/[^\s<>"']+/gi, candidate => {
     try {
       const url = new URL(candidate);
       url.username = "";
       url.password = "";
       url.hash = "";
-      for (const key of [...url.searchParams.keys()]) {
-        if (isSensitiveLogKey(key) || /^(?:code|state|key)$/i.test(key)) url.searchParams.set(key, REDACTED);
-      }
+      // Query names and values are caller-controlled, including signed URLs,
+      // redirect targets and search prompts. Retain only an HTTP status hint.
+      const status = url.searchParams.get("status");
+      url.search = "";
+      if (status && /^[1-5]\d\d$/.test(status)) url.searchParams.set("status", status);
       return url.toString();
     } catch { return "[invalid URL]"; }
   });
@@ -42,7 +51,7 @@ function redactText(input) {
   // Cookie headers can carry multiple independent secrets on one line.
   text = text.replace(/(\b(?:set-cookie|cookie)\s*:\s*)[^\r\n]*/gi, `$1${REDACTED}`);
   text = redactCredentialSecrets(text.replace(CREDENTIAL_ASSIGNMENT, `$1${REDACTED}`));
-  text = text.replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, character => {
+  text = text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, character => {
     if (character === "\n") return "\\n";
     if (character === "\r") return "\\r";
     if (character === "\t") return "\\t";
@@ -66,40 +75,52 @@ function projectValue(value, depth, seen, budget) {
   if (typeof value === "number") return Number.isFinite(value) ? value : String(value);
   if (typeof value === "undefined") return "undefined";
   if (typeof value === "bigint") return `${value}n`;
-  if (typeof value === "symbol") return String(value);
+  if (typeof value === "symbol") return "[Symbol]";
   if (typeof value === "function") return "[Function]";
+  // Never enumerate an image or request buffer as millions of numeric keys.
+  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return "[Binary]";
   if (seen.has(value)) return "[Circular]";
   if (depth >= LOG_FORMAT_LIMITS.maxDepth) return Array.isArray(value) ? "[Array]" : "[Object]";
   seen.add(value);
   if (value instanceof Error) {
     const stack = dataProperty(value, "stack");
     const message = dataProperty(value, "message");
-    return redactText(typeof stack === "string" ? stack : typeof message === "string" ? message : "Error");
+    return projectValue(typeof stack === "string" ? stack : typeof message === "string" ? message : "Error", depth, seen, budget);
   }
   if (value instanceof Date) {
     try { return Date.prototype.toISOString.call(value); } catch { return "[Invalid Date]"; }
   }
-  const array = Array.isArray(value);
-  const result = array ? [] : Object.create(null);
-  // Fetch also accepts headers as [name, value] tuples.
-  const tupleName = array && value.length === 2 ? dataProperty(value, "0") : null;
-  const sensitiveTuple = typeof tupleName === "string" && isSensitiveLogKey(tupleName);
+  if (Array.isArray(value)) {
+    const result = [];
+    // Use bounded indexed reads even for sparse arrays. A for-in enumeration
+    // can allocate the keys for the entire array before we check the budget.
+    const length = dataProperty(value, "length");
+    let privateValue = false;
+    for (let i = 0; i < length; i++) {
+      if (budget.entries-- <= 0 || budget.chars <= 0) { result.push(TRUNCATED); break; }
+      const item = dataProperty(value, i);
+      result.push(privateValue ? REDACTED : projectValue(item, depth + 1, seen, budget));
+      // Both Fetch tuples and flat HTTP rawHeaders use alternating pairs.
+      privateValue = i % 2 === 0 && typeof item === "string" && item.length <= 128 &&
+        (isSensitiveLogKey(item) || PRIVATE_KEY.test(item) || PAYLOAD_KEY.test(item));
+    }
+    return result;
+  }
+  const result = Object.create(null);
 
   // Read descriptors rather than invoking getters or application toJSON hooks.
   for (const key in value) {
     const descriptor = Object.getOwnPropertyDescriptor(value, key);
     if (!descriptor?.enumerable) continue;
-    if (budget.entries-- <= 0 || budget.chars <= 0) {
-      if (array) result.push(TRUNCATED);
-      else result[TRUNCATED] = true;
+    if (budget.entries-- <= 0 || budget.chars <= 0 || key.length > 128) {
+      result[TRUNCATED] = true;
       break;
     }
     const policyFlag = "value" in descriptor && typeof descriptor.value === "boolean"
       && /^(?:require|has|is|enable|disable)/i.test(key);
-    const projected = (sensitiveTuple && key === "1") || (isSensitiveLogKey(key) && !policyFlag) || PAYLOAD_KEY.test(key) ? REDACTED
+    const projected = (isSensitiveLogKey(key) && !policyFlag) || PRIVATE_KEY.test(key) || PAYLOAD_KEY.test(key) ? REDACTED
       : "value" in descriptor ? projectValue(descriptor.value, depth + 1, seen, budget) : "[Accessor]";
-    if (array) result.push(projected);
-    else result[redactText(key).slice(0, 100)] = projected;
+    result[redactText(key).slice(0, 100)] = projected;
   }
   return result;
 }

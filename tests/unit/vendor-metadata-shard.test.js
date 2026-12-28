@@ -18,6 +18,12 @@ describe("vendor factual metadata shard", () => {
         const value = entry.capabilities[field];
         expect(value === null || Number.isSafeInteger(value) && value > 0).toBe(true);
       }
+      if (entry.limits.scope === "capability-only") {
+        expect(entry).not.toHaveProperty("pricing");
+        expect(entry).not.toHaveProperty("billing");
+        expect(entry.limits.authenticatedRouteVerified).toBe(false);
+        continue;
+      }
       for (const field of ["input", "output", "cached", "reasoning", "cache_creation"]) {
         const value = entry.pricing[field];
         expect(value === null || Number.isFinite(value) && value >= 0).toBe(true);

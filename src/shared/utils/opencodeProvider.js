@@ -78,8 +78,11 @@ export function openCodeStatus(config) {
 
 function rebindProvider(previous, fields) {
   const provider = { ...fields.adapter };
-  // The Responses adapter is another supported first-party package.
-  if (fields === native && previous.package === "@opencode/ai/providers/openai-compatible/responses") provider.package = previous.package;
+  // OpenCode 2.6 exports the slash form. Keep Responses intent on a rebind
+  // even when the previous profile used the older hyphenated spelling.
+  if (fields === native && ["@opencode/ai/providers/openai-compatible/responses", "@opencode/ai/providers/openai-compatible-responses"].includes(previous.package)) {
+    provider.package = "@opencode/ai/providers/openai-compatible/responses";
+  }
   if (typeof previous.name === "string") provider.name = previous.name;
   const timeout = previous[fields.settings]?.timeout;
   if (Number.isFinite(timeout)) provider[fields.settings] = { timeout };
@@ -106,6 +109,10 @@ export function applyOpenCodeSelection(config, selection, baseURL, apiKey, resol
   const previous = providers.kitsunerouter;
   const sameDestination = Boolean(previous && normalizeProviderNodeBaseUrl(previous[fields.settings]?.baseURL) === baseURL);
   const provider = sameDestination ? previous : previous ? rebindProvider(previous, fields) : { ...fields.adapter };
+  if (sameDestination && !provider.canonical) {
+    if (fields === native) provider.package ??= fields.adapter.package;
+    else provider.npm ??= fields.adapter.npm;
+  }
   providers.kitsunerouter = provider;
   provider[fields.settings] = { ...provider[fields.settings], baseURL, ...(apiKey && { apiKey }) };
   const additions = selection.ids.filter((id) => !Object.hasOwn(provider.models || {}, id)).map((id) => {
@@ -114,7 +121,7 @@ export function applyOpenCodeSelection(config, selection, baseURL, apiKey, resol
   });
   provider.models = { ...provider.models, ...Object.fromEntries(additions) };
   if (selection.model) config.model = retainSelectedVariant(config.model, selection.model, fields);
-  else delete config.model;
+  else if (kitsuneModelId(config.model, fields)) delete config.model;
   const agents = config[fields.agents] ??= {};
   agents.explorer = {
     ...explorerDefaults, ...agents.explorer,

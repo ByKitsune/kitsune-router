@@ -1,7 +1,7 @@
 export const SSE_LIMITS = Object.freeze({ eventChars: 64 * 1024 * 1024, outputItems: 65536 });
 export const SSE_COMPLETION_GRACE_MS = 3000;
 
-export function createSSEParser({ mode = "sse", maxEventChars = SSE_LIMITS.eventChars, allowIndentedData = false, responses = false, emptyEvents } = {}) {
+export function createSSEParser({ mode = "sse", maxEventChars = SSE_LIMITS.eventChars, allowIndentedData = false, responses = false, emptyEvents, onUnknownField } = {}) {
   if (mode !== "sse" && mode !== "ndjson") throw new TypeError("Unsupported stream framing");
   // Replacement decoding can silently change tool arguments or make a
   // malformed denial look like trustworthy provider JSON.
@@ -92,6 +92,8 @@ export function createSSEParser({ mode = "sse", maxEventChars = SSE_LIMITS.event
       // if another complete JSON record actually follows without a separator.
       if (responses && firstData !== null) trailingName = content || null;
       else eventName = content || null;
+    } else if (onUnknownField && field !== "id" && field !== "retry" && value.trim()) {
+      onUnknownField();
     }
     return previous;
   };
@@ -195,7 +197,7 @@ export function parseSSEEvent(event, options) {
   return value;
 }
 
-function validateStreamEvent(value) {
+export function validateStreamEvent(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new TypeError("Invalid upstream stream event");
   for (const field of ["output_index", "content_index", "summary_index", "index"]) {
     if (value[field] !== undefined && !isValidStreamIndex(value[field])) throw new RangeError("Invalid upstream stream index");

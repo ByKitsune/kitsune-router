@@ -4,9 +4,17 @@
  * Each normalizer maps a provider-specific response into the unified SearchResult shape.
  */
 
-import { limitWebText, publicWebUrl } from "../fetch/webContent.js";
+import { failedWebEnvelope, limitWebText, publicWebUrl } from "../fetch/webContent.js";
 
 const stringOrNull = value => typeof value === "string" ? value : null;
+
+// A page length is not the number of matches available upstream. Some
+// engines return decimal strings (notably Programmable Search), others omit
+// totals, or report a placeholder zero alongside nonempty rows.
+function reportedTotal(raw, rows = 0) {
+  const count = typeof raw === "string" && /^\d+$/.test(raw) ? Number(raw) : raw;
+  return Number.isSafeInteger(count) && count >= rows ? count : null;
+}
 
 // Only expose documented result fields. Private transport data, billing
 // metadata, headers, and untrusted link schemes are not part of provider_raw.
@@ -20,15 +28,44 @@ function images(items) {
   return output;
 }
 
-function exaDetails(item) {
+// Exa entity attributes can include arbitrary nested data. Preserve the
+// public identity fields only, not the entire provider object.
+function entityDetails(item) {
+  const result = {};
+  for (const name of ["id", "type", "name", "description", "industry"]) {
+    if (typeof item?.[name] === "string") result[name] = item[name];
+  }
+  for (const name of ["url", "website", "image"]) {
+    if (publicWebUrl(item?.[name])) result[name] = item[name];
+  }
+  return Object.keys(result).length ? result : null;
+}
+
+function exaDetails(item, content, subpage = false) {
   const raw = {};
   if (typeof item.id === "string") raw.id = item.id;
   if (typeof item.summary === "string") raw.summary = item.summary;
-  if (Array.isArray(item.highlights)) raw.highlights = item.highlights.filter(value => typeof value === "string");
-  if (Array.isArray(item.highlightScores)) raw.highlightScores = item.highlightScores.filter(Number.isFinite);
-  if (Array.isArray(item.subpages)) {
+  if (Array.isArray(item.highlights) && content?.snippet !== false) {
+    raw.highlights = item.highlights.filter(value => typeof value === "string");
+    // Scores are positional: never pair a later score with an earlier quote.
+    if (Array.isArray(item.highlightScores) && item.highlightScores.length === raw.highlights.length &&
+        raw.highlights.length === item.highlights.length && item.highlightScores.every(Number.isFinite)) {
+      raw.highlightScores = item.highlightScores;
+    }
+  }
+  if (Array.isArray(item.entities)) {
+    raw.entities = [];
+    for (const entity of item.entities) {
+      const fields = entityDetails(entity);
+      const properties = entityDetails(entity?.properties);
+      if (fields || properties) raw.entities.push(properties ? { ...fields, properties } : fields);
+    }
+  }
+  if (!subpage && Array.isArray(item.subpages)) {
     raw.subpages = item.subpages.filter(page => publicWebUrl(page?.url)).map(page => ({
       url: page.url, title: stringOrNull(page.title), publishedDate: stringOrNull(page.publishedDate),
+      ...exaDetails(page, content, true),
+      ...(content?.full_page !== false && typeof page.text === "string" && { text: limitWebText(page.text, content?.max_characters) }),
     }));
   }
   for (const key of ["links", "imageLinks"]) {
@@ -50,7 +87,7 @@ function makeResult(providerId, item, idx, now) {
     display_url: url.replace(/^https?:\/\/(www\.)?/i, "").split("?")[0],
     snippet: stringOrNull(item.snippet) || "",
     position: idx + 1,
-    score: typeof item.score === "number" ? Math.min(1, Math.max(0, item.score)) : null,
+    score: Number.isFinite(item.score) ? Math.min(1, Math.max(0, item.score)) : null,
     published_at: stringOrNull(item.published_at),
     favicon_url: publicWebUrl(item.favicon_url),
     content: typeof item.full_text === "string"
@@ -70,6 +107,7 @@ function makeResult(providerId, item, idx, now) {
 // Stop projecting when the requested page is full. Invalid links and
 // duplicate sources do not consume a slot or introduce holes in ranks.
 function mapResults(items, params, project) {
+  if (!Array.isArray(items)) throw new Error("Missing search results");
   const results = [];
   const seen = new Set();
   for (const item of items) {
@@ -86,25 +124,24 @@ function mapResults(items, params, project) {
     results.push(result);
     if (results.length === params.maxResults) break;
   }
+  if (items.length && !results.length) throw new Error("No usable search sources");
   return results;
 }
 
 function normalizeSerper(data, params, searchType) {
   const now = new Date().toISOString();
   const items = searchType === "news" ? data.news : data.organic;
-  if (!Array.isArray(items)) return { results: [], totalResults: null };
   const results = mapResults(items, params, (item, idx) =>
     makeResult("serper", { title: item.title, url: item.link, snippet: item.snippet || item.description, published_at: item.date }, idx, now)
   );
   const total = data.searchParameters?.totalResults;
-  return { results, totalResults: typeof total === "number" ? total : null };
+  return { results, totalResults: reportedTotal(total, items.length) };
 }
 
 function normalizeBrave(data, params, searchType) {
   const now = new Date().toISOString();
   const container = searchType === "news" ? data.news || data : data.web;
   const items = container?.results;
-  if (!Array.isArray(items)) return { results: [], totalResults: null };
   const results = mapResults(items, params, (item, idx) =>
     makeResult("brave-search", {
       title: item.title,
@@ -114,29 +151,28 @@ function normalizeBrave(data, params, searchType) {
       favicon_url: item.meta_url?.favicon || item.favicon,
     }, idx, now)
   );
-  return { results, totalResults: container?.totalCount ?? null };
+  return { results, totalResults: reportedTotal(container?.totalCount, items.length) };
 }
 
 function normalizePerplexity(data, params) {
   const now = new Date().toISOString();
   const items = data.results;
-  if (!Array.isArray(items)) return { results: [], totalResults: null };
   const results = mapResults(items, params, (item, idx) =>
     makeResult("perplexity", { title: item.title, url: item.url, snippet: item.snippet, published_at: item.date || item.last_updated }, idx, now)
   );
-  return { results, totalResults: items.length };
+  return { results, totalResults: null };
 }
 
 function normalizeExa(data, params) {
   const now = new Date().toISOString();
   const items = data.results;
-  if (!Array.isArray(items)) return { results: [], totalResults: null };
   const results = mapResults(items, params, (item, idx) =>
     makeResult("exa", {
       title: item.title,
       url: item.url,
-      snippet: item.highlights?.[0] || stringOrNull(item.text)?.slice(0, 300) || "",
-      provider_raw: exaDetails(item),
+      snippet: (Array.isArray(item.highlights) && stringOrNull(item.highlights[0])) ||
+        (typeof item.text === "string" ? limitWebText(item.text, 300) : ""),
+      provider_raw: exaDetails(item, params.contentOptions),
       score: item.score,
       published_at: item.publishedDate,
       favicon_url: item.favicon,
@@ -146,7 +182,7 @@ function normalizeExa(data, params) {
       text_format: "text",
     }, idx, now)
   );
-  return { results, totalResults: items.length };
+  return { results, totalResults: null };
 }
 
 function normalizeTavily(data, params) {
@@ -168,14 +204,16 @@ function normalizeTavily(data, params) {
     }, idx, now);
   });
   return {
-    results, totalResults: data.results.length, images: images(data.images),
+    results, totalResults: null, images: images(data.images),
     answer: typeof data.answer === "string" && data.answer ? { source: "tavily", text: data.answer } : null,
   };
 }
 
 function normalizeGooglePse(data, params) {
   const now = new Date().toISOString();
-  const items = Array.isArray(data.items) ? data.items : [];
+  const raw = data.searchInformation?.totalResults ?? data.queries?.request?.[0]?.totalResults;
+  // Google omits items entirely on a genuine zero-match page.
+  const items = data.items === undefined && reportedTotal(raw) === 0 ? [] : data.items;
   const results = mapResults(items, params, (item, idx) =>
     makeResult("google-pse", {
       title: item.title,
@@ -184,14 +222,12 @@ function normalizeGooglePse(data, params) {
       image_url: item.pagemap?.cse_image?.[0]?.src || item.pagemap?.cse_thumbnail?.[0]?.src || item.pagemap?.metatags?.[0]?.["og:image"],
     }, idx, now)
   );
-  const raw = data.searchInformation?.totalResults ?? data.queries?.request?.[0]?.totalResults ?? null;
-  const total = typeof raw === "string" ? Number(raw) : raw;
-  return { results, totalResults: Number.isFinite(total) ? total : null };
+  return { results, totalResults: reportedTotal(raw, items.length) };
 }
 
 function normalizeLinkup(data, params) {
   const now = new Date().toISOString();
-  const items = Array.isArray(data.results) ? data.results : [];
+  const items = data.results;
   const results = mapResults(items, params, (item, idx) =>
     makeResult("linkup", {
       title: item.name || item.title,
@@ -203,12 +239,16 @@ function normalizeLinkup(data, params) {
       text_format: "text",
     }, idx, now)
   );
-  return { results, totalResults: items.length };
+  return { results, totalResults: null };
 }
 
-function normalizeSearchApi(data, params) {
+function normalizeSearchApi(data, params, searchType) {
   const now = new Date().toISOString();
-  const items = Array.isArray(data.organic_results) ? data.organic_results : Array.isArray(data.top_stories) ? data.top_stories : [];
+  const status = data.search_metadata?.status;
+  if (status != null && (typeof status !== "string" || status.toLowerCase() !== "success")) throw new Error("Unsuccessful search");
+  const rows = searchType === "news" ? data.news_results ?? data.top_stories ?? data.organic_results : data.organic_results;
+  const raw = data.search_information?.total_results;
+  const items = rows === undefined && reportedTotal(raw) === 0 ? [] : rows;
   const results = mapResults(items, params, (item, idx) =>
     makeResult("searchapi", {
       title: item.title,
@@ -220,16 +260,12 @@ function normalizeSearchApi(data, params) {
       image_url: item.thumbnail || null,
     }, idx, now)
   );
-  const raw = data.search_information?.total_results;
-  const total = typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw) : null;
-  return { results, totalResults: Number.isFinite(total) ? total : items.length };
+  return { results, totalResults: reportedTotal(raw, items.length) };
 }
 
 function normalizeYouCom(data, params, searchType) {
   const now = new Date().toISOString();
-  const container = data?.results && typeof data.results === "object" ? data.results : undefined;
-  const section = searchType === "news" ? container?.news || [] : container?.web || [];
-  const items = Array.isArray(section) ? section : [];
+  const items = searchType === "news" ? data.results?.news : data.results?.web;
   const results = mapResults(items, params, (item, idx) => {
     const firstSnippet = Array.isArray(item.snippets) ? item.snippets.find((v) => typeof v === "string") : null;
     const livecrawlText = typeof item.markdown === "string" ? item.markdown : typeof item.html === "string" ? item.html : undefined;
@@ -246,12 +282,12 @@ function normalizeYouCom(data, params, searchType) {
       text_format: livecrawlText ? livecrawlFormat : undefined,
     }, idx, now);
   });
-  return { results, totalResults: items.length };
+  return { results, totalResults: null };
 }
 
 function normalizeSearxng(data, params) {
   const now = new Date().toISOString();
-  const items = Array.isArray(data.results) ? data.results : [];
+  const items = data.results;
   const results = mapResults(items, params, (item, idx) =>
     makeResult("searxng", {
       title: item.title,
@@ -262,18 +298,20 @@ function normalizeSearxng(data, params) {
       image_url: item.thumbnail || item.img_src || null,
     }, idx, now)
   );
-  const total = data.number_of_results;
-  return { results, totalResults: Number.isSafeInteger(total) && total >= items.length ? total : items.length };
+  if (!results.length && Array.isArray(data.unresponsive_engines) && data.unresponsive_engines.length) {
+    throw new Error("Search engines unavailable");
+  }
+  return { results, totalResults: reportedTotal(data.number_of_results, items.length) };
 }
 
 function normalizeXquik(data, params) {
   const now = new Date().toISOString();
   const items = data.tweets;
-  if (!Array.isArray(items)) throw new Error("Invalid post search results");
   const results = mapResults(items, params, (item, idx) => {
-    const username = typeof item?.author?.username === "string" ? item.author.username : "";
-    const authorName = typeof item?.author?.name === "string" ? item.author.name : "";
-    const tweetId = typeof item?.id === "string" ? item.id : String(item?.id || "");
+    const username = typeof item.author?.username === "string" && /^\w+$/.test(item.author.username) ? item.author.username : "";
+    const authorName = typeof item.author?.name === "string" ? item.author.name : "";
+    const tweetId = typeof item.id === "string" && /^\d+$/.test(item.id) ? item.id
+      : Number.isSafeInteger(item.id) && item.id > 0 ? String(item.id) : "";
     const url = username && tweetId
       ? `https://x.com/${encodeURIComponent(username)}/status/${encodeURIComponent(tweetId)}`
       : tweetId
@@ -310,7 +348,7 @@ function normalizeXquik(data, params) {
 
 function normalizeOllamaSearch(data, params) {
   const now = new Date().toISOString();
-  const items = Array.isArray(data?.results) ? data.results : (Array.isArray(data) ? data : []);
+  const items = Array.isArray(data) ? data : data.results;
   const results = mapResults(items, params, (item, idx) =>
     makeResult("ollama-search", {
       title: item.title,
@@ -322,19 +360,22 @@ function normalizeOllamaSearch(data, params) {
       source_type: item.source || null,
     }, idx, now)
   );
-  return { results, totalResults: items.length };
+  return { results, totalResults: null };
 }
 
 function normalizeGlmSearch(data, params) {
   const now = new Date().toISOString();
   // MCP envelope: { result: { content: [{ type: "text", text: "<json>" }] } }
   let payload = data;
-  const textContent = data?.result?.content?.[0]?.text;
-  if (typeof textContent === "string") {
-    payload = JSON.parse(textContent);
+  if (data.result != null || data.jsonrpc != null) {
+    const blocks = data.result?.content;
+    if (!Array.isArray(blocks) || blocks.length !== 1 || blocks[0]?.type !== "text" || typeof blocks[0].text !== "string") {
+      throw new Error("Invalid search tool result");
+    }
+    payload = JSON.parse(blocks[0].text);
   }
   const items = payload?.results ?? payload?.news ?? payload;
-  if (payload?.error || !Array.isArray(items)) throw new Error("Invalid search tool result");
+  if (failedWebEnvelope(payload)) throw new Error("Invalid search tool result");
   const results = mapResults(items, params, (item, idx) =>
     makeResult("glm", {
       title: item.title,
@@ -345,17 +386,17 @@ function normalizeGlmSearch(data, params) {
       source_type: item.media || null,
     }, idx, now)
   );
-  return { results, totalResults: items.length };
+  return { results, totalResults: null };
 }
 
 function normalizeJina(data, params) {
   const now = new Date().toISOString();
-  const items = data?.data;
-  if (!Array.isArray(items)) return { results: [], totalResults: null };
+  if (data.code != null && data.code !== 200) throw new Error("Unsuccessful search");
+  const items = data.data;
   const results = mapResults(items, params, (item, idx) =>
     makeResult("jina-reader", { title: item.title, url: item.url, snippet: item.description, published_at: item.date }, idx, now)
   );
-  return { results, totalResults: items.length };
+  return { results, totalResults: null };
 }
 
 const NORMALIZERS = {
@@ -381,10 +422,7 @@ const NORMALIZERS = {
  */
 export function normalizeSearchResponse(providerId, data, _query, searchType, params = {}) {
   if (!Object.hasOwn(NORMALIZERS, providerId) || !data || typeof data !== "object" ||
-      data.error != null || data.success === false || data.result?.isError === true ||
-      (["searxng", "exa", "tavily", "linkup", "perplexity"].includes(providerId) && !Array.isArray(data.results)) ||
-      (providerId === "jina-reader" && !Array.isArray(data.data)) ||
-      (providerId === "ollama-search" && !Array.isArray(data.results) && !Array.isArray(data))) {
+      failedWebEnvelope(data) || data.result?.isError === true) {
     throw new Error("Invalid search results");
   }
   return NORMALIZERS[providerId](data, params, searchType);

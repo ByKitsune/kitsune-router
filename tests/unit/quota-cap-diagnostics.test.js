@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 const io = vi.hoisted(() => ({
   list: vi.fn(), read: vi.fn(), update: vi.fn(), resolve: vi.fn(),
-  fetch: vi.fn(), getExecutor: vi.fn(), ping: vi.fn(),
+  fetch: vi.fn(), getExecutor: vi.fn(), ping: vi.fn(), declared: vi.fn(),
 }));
 vi.mock("@/lib/localDb", () => ({
   getProviderConnections: io.list, getProviderConnectionById: io.read, updateProviderConnection: io.update,
@@ -12,6 +12,7 @@ vi.mock("@/dashboardGuard", () => ({ hasValidCliToken: async () => true, isAuthe
 vi.mock("@/lib/network/connectionProxy", () => ({ resolveConnectionProxyConfig: io.resolve }));
 vi.mock("@/app/api/models/test/ping", () => ({ pingModelByKind: io.ping }));
 vi.mock("open-sse/index.js", () => ({ getExecutor: io.getExecutor }));
+vi.mock("open-sse/providers/declaredCaps.js", () => ({ getDeclaredModelCaps: io.declared }));
 vi.mock("open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: io.fetch }));
 
 import { POST as send } from "@/app/api/translator/send/route.js";
@@ -47,6 +48,32 @@ describe("quota caps outside the inference selector (#6243)", () => {
     expect(res.headers.get("x-should-retry")).toBe("false");
     expect((await testModels(request({}), ctx)).status).toBe(409);
     for (const call of [io.resolve, io.fetch, io.getExecutor, io.ping, io.update]) expect(call).not.toHaveBeenCalled();
+  });
+
+  it("uses the saved model endpoint and refuses to send a stale preview on a different wire", async () => {
+    const provider = "openai-compatible-chat-test";
+    const stored = { apiType: "chat", baseUrl: "https://fixture.invalid/v1" };
+    io.list.mockResolvedValue([{ id: "active", provider, authType: "apikey", apiKey: "fixture", providerSpecificData: stored }]);
+    io.declared.mockResolvedValue({ upstreamApi: "responses" });
+    const execute = vi.fn(async () => ({ response: Response.json({ object: "response", status: "completed", output: [] }) }));
+    io.getExecutor.mockReturnValue({ execute });
+    const data = { provider, model: "vendor/m", body: { input: "test", stream: false } };
+    expect((await send(request(data))).status).toBe(200);
+    expect(execute.mock.calls[0][0].credentials.providerSpecificData).toEqual({ ...stored, apiType: "responses" });
+    expect(stored.apiType).toBe("chat");
+    io.declared.mockResolvedValue(undefined);
+    expect((await send(request(data))).status).toBe(409);
+    expect((await send(request({ ...data, body: { ...data.body, messages: [] } }))).status).toBe(400);
+    expect(execute).toHaveBeenCalledOnce();
+    expect(io.update).not.toHaveBeenCalled();
+  });
+
+  it("does not dispatch an operator diagnostic to a retired direct model", async () => {
+    const response = await send(request({ provider: "openai", model: "o1-mini", body: { input: "ping" } }));
+    expect(response.status).toBe(410);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(io.list).not.toHaveBeenCalled();
+    expect(io.getExecutor).not.toHaveBeenCalled();
   });
 
   it("never routes an active operator pause through a direct diagnostic or another account", async () => {

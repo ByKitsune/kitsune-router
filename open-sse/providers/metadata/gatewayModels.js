@@ -8144,6 +8144,55 @@ for (const [id, maxOutput] of Object.entries({
   };
 }
 
+// Hosted request schemas, not the underlying weights' maximum output or
+// modalities. In particular, Kimi's NIM endpoint only accepts text and images.
+const nimKimiApi = "https://build.nvidia.com/moonshotai/kimi-k3_1-pro/apireference";
+const nimKimiCard = "https://build.nvidia.com/moonshotai/kimi-k3_1-pro/modelcard";
+gatewayModels.nvidia["moonshotai/kimi-k3.1-pro"] = {
+  sources: [nimKimiApi, nimKimiCard],
+  capabilities: {
+    ...textAdapterOnly, vision: true, pdf: false, tools: true, reasoning: true,
+    thinkingFormat: "openai", thinkingCanDisable: false, thinkingEffortSupported: true,
+    thinkingEfforts: ["low", "high", "max"], contextWindow: 1048576, maxOutput: 65536,
+  },
+  limits: {
+    reviewedAt: "2026-12-28", authenticatedRouteVerified: false, unverifiedCapabilityFields: ["maxInput"],
+    fieldSources: { contextWindow: nimKimiCard, maxOutput: nimKimiApi, vision: nimKimiApi, videoInput: nimKimiApi },
+  },
+};
+const stepPreview = gatewayModels.nvidia["stepfun-ai/step-5-preview"];
+Object.assign(stepPreview.capabilities, {
+  contextWindow: 1048576, vision: true, tools: true, reasoning: true, thinkingCanDisable: false,
+  videoInput: false, audioInput: false,
+});
+
+// https://developers.cloudflare.com/workers-ai/configuration/open-ai-compatibility/
+// The Workers AI cards give a shared window, not separate input/output caps.
+// Preserve any earlier route-specific billing review independently.
+for (const [id, contextWindow, efforts] of [
+  ["@cf/google/gemma-4-26b-a4b-it", 256000],
+  ["@cf/deepseek-ai/deepseek-v4.1-flash-1017", 1048576, ["none", "low", "high", "max"]],
+  ["@cf/deepseek-ai/deepseek-v4.1-flash-1214", 1048576, ["none", "low", "high", "max"]],
+  ["@cf/thinkingmachines/inkling-2-small", 1048576, ["none", "minimal", "low", "medium", "high", "max"]],
+]) {
+  const source = `https://developers.cloudflare.com/workers-ai/models/${id.split("/").at(-1)}/`;
+  const previous = gatewayModels["cloudflare-ai"][id];
+  gatewayModels["cloudflare-ai"][id] = {
+    ...previous,
+    sources: [source, ...(previous?.sources || [])],
+    capabilities: {
+      contextWindow, vision: true, tools: true, reasoning: true, thinkingFormat: "openai",
+      ...(efforts && { thinkingEffortSupported: true, thinkingEfforts: efforts, thinkingCanDisable: true }),
+    },
+    limits: {
+      reviewedAt: "2026-12-28", authenticatedRouteVerified: false,
+      ...(!previous && { scope: "capability-only", catalogProvider: "cloudflare-workers-ai", catalogModelId: id }),
+      fieldSources: { contextWindow: source, vision: source, tools: source, reasoning: source },
+      unverifiedCapabilityFields: ["maxInput", "maxOutput"],
+    },
+  };
+}
+
 const superVlId = "nvidia/nemotron-3.5-super-vl-120b-a12b";
 const superVl = gatewayModels.nvidia[superVlId];
 const superVlSource = `https://build.nvidia.com/${superVlId}/apireference.md`;

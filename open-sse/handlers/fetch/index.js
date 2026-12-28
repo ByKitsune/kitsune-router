@@ -3,9 +3,8 @@ import { fetchPublic } from "../../../src/shared/utils/ssrfGuard.js";
 import { getAccountRoutingPolicy, hasAccountProxyPolicy } from "../../utils/accountTransport.js";
 import { DEFAULT_WEB_FETCH_FORMAT, getWebFetchFormatError } from "../../config/webFetchFormats.js";
 import { PROVIDER_MEDIA } from "../../providers/index.js";
-import { parseUpstreamError } from "../../utils/error.js";
 import { classifyProviderAccess } from "../../services/providerAccess.js";
-import { limitWebText, publicWebUrl, readWebBody } from "./webContent.js";
+import { failedWebEnvelope, limitWebText, publicWebUrl, readWebBody, readWebError } from "./webContent.js";
 
 const DEFAULT_TIMEOUT_MS = 15000;
 
@@ -56,37 +55,55 @@ function buildRequest(provider, config, url, format, apiKey, maxCharacters) {
   }
 }
 
+// Match echoed request identifiers, not a crawler's final redirect URL.
+// Browsers never send a fragment to the origin.
+function sameTarget(echo, target) {
+  if (echo == null) return true;
+  if (!publicWebUrl(echo)) return false;
+  const original = new URL(target);
+  const reported = new URL(echo);
+  original.hash = reported.hash = "";
+  return original.href === reported.href;
+}
+
 // Each extraction request contains exactly one URL. Neither a failed URL
 // inside a 200 nor a malformed success document is a reason to bill a second
 // account or to record success against the first one.
-function extractDocument(provider, format, body, contentType) {
+function extractDocument(provider, format, body, contentType, url) {
   if (provider === "jina-reader") {
     if (!body || (contentType && !["text/plain", `text/${format}`].includes(contentType))) return null;
     return { title: parseJinaTitle(body), text: body };
   }
+  // Ollama may label the JSON envelope with the fetched page's MIME type.
+  // Read the envelope once, independent of that header.
   const data = JSON.parse(body);
   const denial = classifyProviderAccess(provider, 200, data);
   if (denial) return { denial };
-  if (data?.error != null || data?.success === false) return null;
+  if (failedWebEnvelope(data)) return null;
   switch (provider) {
     case "firecrawl":
-      if (data?.success !== true) return null;
-      return { title: data.data?.metadata?.title, text: data.data?.[format] };
+      if (data?.success !== true || !sameTarget(data.data?.metadata?.sourceURL, url)) return null;
+      if (data.data?.metadata?.statusCode >= 400) return { targetFailed: true };
+      return { title: data.data?.metadata?.title, text: data.data?.[format], credits: data.data?.metadata?.creditsUsed };
     case "tavily":
       if (data?.failed_results != null && !Array.isArray(data.failed_results)) return null;
       if (data?.failed_results?.length) return { targetFailed: true };
       if (!Array.isArray(data?.results) || data.results.length !== 1) return null;
-      return { text: data.results[0]?.raw_content };
+      if (!sameTarget(data.results[0]?.url, url)) return null;
+      return { title: data.results[0]?.title, text: data.results[0]?.raw_content, credits: data.usage?.credits };
     case "exa":
       if (data?.statuses != null) {
         if (!Array.isArray(data.statuses) || data.statuses.length !== 1) return null;
+        if (!sameTarget(data.statuses[0]?.id, url)) return null;
         if (data.statuses[0]?.status === "error") return { targetFailed: true };
         if (data.statuses[0]?.status !== "success") return null;
       }
       if (!Array.isArray(data?.results) || data.results.length !== 1) return null;
-      return { title: data.results[0]?.title, text: data.results[0]?.text };
+      if (data.statuses?.[0]?.id == null && !sameTarget(data.results[0]?.url, url)) return null;
+      return { title: data.results[0]?.title, text: data.results[0]?.text, cost: data.costDollars?.total };
     case "ollama":
-      return { title: data?.title, text: data?.content, links: data?.links };
+      if (typeof data?.content !== "string" || !/\S/.test(data.content)) return null;
+      return { title: data.title, text: data.content, links: data.links };
   }
 }
 
@@ -94,7 +111,9 @@ export async function handleFetchCore({ url, format, maxCharacters, provider, pr
   if (signal?.aborted) return terminal(499, "Client closed request");
   if (!publicWebUrl(url)) return terminal(400, "A public HTTP(S) URL without credentials is required");
   if (!provider) return terminal(400, "provider is required");
-  if (maxCharacters !== undefined && !Number.isSafeInteger(maxCharacters)) return terminal(400, "max_characters must be an integer");
+  if (maxCharacters !== undefined && (!Number.isSafeInteger(maxCharacters) || maxCharacters < 0)) {
+    return terminal(400, "max_characters must be a nonnegative integer");
+  }
   const formatError = getWebFetchFormatError(provider, format);
   if (formatError) return terminal(400, formatError);
   const routingFailure = getFetchAccountTransportFailure(credentials, proxyOptions);
@@ -115,17 +134,12 @@ export async function handleFetchCore({ url, format, maxCharacters, provider, pr
     }, { maxRedirects: 0 });
     const upstreamMs = Date.now() - startedAt;
     if (!response.ok) {
-      const diagnostics = await parseUpstreamError(response, { provider }, null, { signal: requestSignal });
-      if (signal?.aborted) return terminal(499, "Client closed request");
-      if (response.status < 400) return terminal(502, "Unexpected upstream response");
-      if (diagnostics.requestScoped || diagnostics.noReplay || [400, 403, 422].includes(response.status)) {
-        return { ...terminal(diagnostics.statusCode, "Web extraction request rejected"), diagnostics };
-      }
-      return { success: false, status: response.status, error: diagnostics.message };
+      const failure = await readWebError(response, provider, requestSignal);
+      return { ...failure, error: failure.localFailure ? "Web extraction request rejected" : failure.diagnostics.message };
     }
     const body = await readWebBody(response, requestSignal, timeoutMs);
     const contentType = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
-    const document = extractDocument(provider, fmt, body, contentType);
+    const document = extractDocument(provider, fmt, body, contentType, url);
     if (document?.denial) return { ...terminal(document.denial.status, document.denial.message), diagnostics: document.denial };
     if (document?.targetFailed) return terminal(422, "The target page could not be extracted");
     if (typeof document?.text !== "string") return terminal(502, "Invalid web extraction response");
@@ -137,7 +151,10 @@ export async function handleFetchCore({ url, format, maxCharacters, provider, pr
         content: { format: fmt, text, length: text.length },
         metadata: { author: null, published_at: null, language: null },
         ...(Array.isArray(document.links) ? { links: document.links.filter(publicWebUrl) } : {}),
-        usage: { fetch_cost_usd: providerConfig?.costPerQuery ?? null },
+        usage: {
+          fetch_cost_usd: Number.isFinite(document.cost) && document.cost >= 0 ? document.cost : providerConfig?.costPerQuery ?? null,
+          ...(Number.isFinite(document.credits) && document.credits >= 0 && { provider_credits_used: document.credits }),
+        },
         metrics: { response_time_ms: Date.now() - startedAt, upstream_latency_ms: upstreamMs },
       },
     };

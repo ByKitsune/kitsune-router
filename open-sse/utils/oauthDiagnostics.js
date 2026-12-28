@@ -3,7 +3,7 @@ import { FETCH_CONNECT_TIMEOUT_MS } from "../config/runtimeConfig.js";
 import { unmarkedManagedRelayDenials } from "../config/managedRelay.js";
 import { classifyClaudeRefreshDenial } from "../services/claudeAccountPolicy.js";
 import { discardAccountResponse } from "./accountTransport.js";
-import { completeErrorFraming, MAX_UPSTREAM_ERROR_BYTES } from "./error.js";
+import { completeErrorFraming, hasChallengeHeader, MAX_UPSTREAM_ERROR_BYTES } from "./error.js";
 import { readMediaBody } from "./mediaBody.js";
 
 // A transport exception carrying a numeric status and a similarly named
@@ -28,7 +28,7 @@ export async function readOAuthGrantBody(response, signal) {
   // Some successful native grants omit Content-Type. Never grant the same
   // latitude to a denial: a proxy's text response is not an OAuth error.
   if (response.redirected || (response.ok && !success) || response.headers?.has("content-range")
-      || unmarkedManagedRelayDenials.has(response)
+      || unmarkedManagedRelayDenials.has(response) || hasChallengeHeader(response)
       || ((!success || type != null) && !json)) {
     discardAccountResponse(response);
     signal?.throwIfAborted();

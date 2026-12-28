@@ -121,6 +121,18 @@ describe("normalizeToolSchemasForProvider", () => {
     expect(debug).not.toHaveBeenCalled();
   });
 
+  it("does not relax an explicit strict contract or drop valid lookaround and Unicode patterns", () => {
+    const properties = {
+      output: { type: "string", pattern: "^(?!-$).+" },
+      text: { type: "string", pattern: String.raw`^\p{L}+$` },
+    };
+    const explicit = { type: "function", function: { ...tools[0].function, strict: true } };
+    const compatible = { type: "function", function: { name: "lookup", parameters: { type: "object", properties } } };
+    const out = normalizeToolSchemasForProvider("openrouter", [explicit, compatible]);
+    expect(out[0].function.parameters.properties.nested.properties.value.pattern).toBe("[");
+    expect(out[1].function.parameters.properties).toEqual(properties);
+  });
+
   it("does not modify schemas for other providers", () => {
     expect(normalizeToolSchemasForProvider("groq", tools)).toBe(tools);
   });

@@ -45,6 +45,9 @@ vi.mock("../../src/app/api/cli-tools/claude-settings/route", () => ({ GET: async
 }) }));
 vi.mock("../../src/app/api/cli-tools/codex-settings/route", () => ({ GET: async () => NextResponse.json({ installed: false }) }));
 vi.mock("../../src/app/api/cli-tools/opencode-settings/route", () => ({ GET: async () => NextResponse.json({ installed: false }) }));
+vi.mock("../../src/app/api/cli-tools/pi-settings/route", () => ({ GET: async () => NextResponse.json({
+  installed: true, hasKitsuneRouter: true, settings: { models: [{ id: "private-route" }] },
+}) }));
 vi.mock("../../src/app/api/cli-tools/droid-settings/route", () => ({ GET: async () => NextResponse.json({ installed: false }) }));
 vi.mock("../../src/app/api/cli-tools/openclaw-settings/route", () => ({ GET: async () => NextResponse.json({ installed: false }) }));
 vi.mock("../../src/app/api/cli-tools/hermes-settings/route", () => ({ GET: async () => NextResponse.json({ installed: false }) }));
@@ -105,6 +108,7 @@ describe("CLI status host-secret boundary", () => {
     expect(response.headers.get("cache-control")).toBe("no-store");
     const data = await response.json();
     expect(data.claude).toMatchObject({ installed: true, hasKitsuneRouter: true });
+    expect(data.pi).toEqual({ installed: true, hasKitsuneRouter: true });
     expect(data.cowork).toEqual({ error: "Local only: CLI token required" });
     expectNoSecrets(data);
     expect(fixture.fs.access).not.toHaveBeenCalled();

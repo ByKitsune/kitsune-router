@@ -41,6 +41,16 @@ function envMs(name, def) {
   return n > 0 && n <= 2_147_483_647 ? n : def;
 }
 
+// Read only on a failed selection or when computing a local health lock.
+// These controls never override a provider deadline or a manual pause.
+export function capComputedCooldown(ms) {
+  return Math.min(ms, Math.max(1000, envMs("KITSUNE_ROUTER_COMPUTED_COOLDOWN_MAX_MS", Infinity)));
+}
+
+export function poolRecoveryWaitLimit() {
+  return Math.min(30000, envMs("KITSUNE_ROUTER_POOL_WAIT_MS", 0));
+}
+
 function envUrl(name, def) {
   const raw = process.env[name]?.trim();
   return raw || def;
@@ -59,6 +69,11 @@ export const UPSTREAM_JSON_MAX_BYTES = 64 * 1024 * 1024;
 
 // Time-to-first-token timeout (prompt prefill). Env: STREAM_FIRST_CHUNK_TIMEOUT_MS.
 export const STREAM_FIRST_CHUNK_TIMEOUT_MS = envMs("STREAM_FIRST_CHUNK_TIMEOUT_MS", 200 * 1000);
+
+// Optional bounded HTTP-200 inspection for Chat and Google streams. The
+// ordinary read watchdog remains authoritative after the prefix is handed off.
+export const STREAM_PREFLIGHT_MS = Math.min(1000, STREAM_FIRST_CHUNK_TIMEOUT_MS, envMs("KITSUNE_ROUTER_STREAM_PREFLIGHT_MS", 0));
+export const STREAM_DIAGNOSTICS = process.env.KITSUNE_ROUTER_STREAM_DIAGNOSTICS === "1";
 
 // SSE keepalive ping interval (ms) during upstream silence / reasoning thinking.
 // Positive milliseconds. Unset or zero uses the default. Env: SSE_KEEPALIVE_MS.
@@ -115,6 +130,9 @@ export const DEFAULT_MAX_TOKENS = 64000;
 export const DEFAULT_MIN_TOKENS = 32000;
 export const REASONING_MIN_OUTPUT_FLOOR = 65536;
 export const CLAUDE_MIN_THINKING_BUDGET = 1024;
+// Codex HTTP generation rejects smaller allowances; never round up a
+// caller's budget to satisfy the observed endpoint minimum.
+export const CODEX_MIN_OUTPUT_TOKENS = 16;
 // CommandCode /alpha/generate rejects max_tokens above this with a 400
 // ("integer above maximum value"). Clients send the advertised model ceiling
 // (384000 for deepseek-v4-pro, 1000000 elsewhere), so every output-cap

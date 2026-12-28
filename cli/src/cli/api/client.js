@@ -136,7 +136,7 @@ async function readResult(response, validate) {
   return { success: true, data, statusCode: status };
 }
 
-async function makeRequest(method, path, body = null, { signal, validate, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
+async function makeRequest(method, path, body = null, { signal, validate, timeoutMs = REQUEST_TIMEOUT_MS, comboRevision } = {}) {
   if (signal?.aborted) return failure("Request cancelled");
   if (!path) return failure("Invalid API identifier");
   const origin = getLocalOrigin();
@@ -169,6 +169,7 @@ async function makeRequest(method, path, body = null, { signal, validate, timeou
       headers: {
         "Content-Type": "application/json", Accept: "application/json",
         "Accept-Encoding": "identity", [CLI_TOKEN_HEADER]: cliToken,
+        ...(comboRevision != null && { "x-kitsune-router-combo-updated-at": encodeURIComponent(comboRevision) }),
       },
     });
     const result = await readResult(response, validate);
@@ -382,8 +383,8 @@ async function createCombo(data) {
  * @param {Object} data - Update data { name?, models? }
  * @returns {Promise<Object>} { success, data: combo }
  */
-async function updateCombo(id, data) {
-  return makeRequest("PUT", route`/api/combos/${id}`, data);
+async function updateCombo(id, data, updatedAt) {
+  return makeRequest("PUT", route`/api/combos/${id}`, data, { comboRevision: updatedAt, validate: result => String(result.id) === id });
 }
 
 /**
@@ -391,8 +392,8 @@ async function updateCombo(id, data) {
  * @param {string} id - Combo ID
  * @returns {Promise<Object>} { success, data: { success } }
  */
-async function deleteCombo(id) {
-  return makeRequest("DELETE", route`/api/combos/${id}`);
+async function deleteCombo(id, updatedAt) {
+  return makeRequest("DELETE", route`/api/combos/${id}`, null, { comboRevision: updatedAt, validate: data => data.success === true });
 }
 
 // ============================================================================
@@ -494,8 +495,13 @@ async function updateProviderNode(id, data) {
   return makeRequest("PATCH", route`/api/provider-nodes/${id}`, data, { validate: result => result.node?.id === id });
 }
 
-async function deleteProviderNode(id) {
-  return makeRequest("DELETE", route`/api/provider-nodes/${id}`);
+async function deleteProviderNode(id, updatedAt) {
+  const path = route`/api/provider-nodes/${id}`;
+  if (!path || updatedAt != null && (typeof updatedAt !== "string" || !updatedAt.trim() || /[\p{Cc}\p{Cs}]/u.test(updatedAt))) {
+    return failure("Invalid provider node or version");
+  }
+  const target = updatedAt ? path + "?updatedAt=" + encodeURIComponent(updatedAt) : path;
+  return makeRequest("DELETE", target, null, { validate: data => data.success === true });
 }
 
 async function validateProviderNode(data) {

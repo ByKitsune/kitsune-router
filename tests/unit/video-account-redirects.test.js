@@ -97,7 +97,8 @@ describe.each(["POST", "GET"])("video %s rejects redirected requests", method =>
     const source = await server((_entry, response) => { response.writeHead(307, { location: "/credential-trap" }); response.end(); });
     fixture.baseUrl = `${source.origin}/v1/videos`;
     const request = new Request(`http://localhost/v1/videos/${method === "POST" ? "generations" : "synthetic-job"}`, method === "POST"
-      ? { method, body: rawBody, headers: { "content-type": "application/json" } } : {});
+      ? { method, body: rawBody, headers: { "content-type": "application/json" } }
+      : { headers: { "x-connection-id": fixture.credentials.connectionId } });
     const response = method === "POST" ? await handleVideoCreate(request, "generations") : await handleVideoGet(request, "synthetic-job");
     expect(response.status).toBe(502);
     expect(source.requests).toHaveLength(1);

@@ -1,4 +1,6 @@
-import { CLAUDE_BLOCK, OPENAI_BLOCK, REASONING_DETAIL, RESPONSES_ITEM } from "../schema/index.js";
+import { CLAUDE_BLOCK, GEMINI_ROLE, OPENAI_BLOCK, REASONING_DETAIL, RESPONSES_ITEM } from "../schema/index.js";
+import { FORMATS } from "../formats.js";
+import { fromOpenAIFinish } from "./finishReason.js";
 import { extractReasoningText } from "./reasoning.js";
 import { splitToolCallId } from "./thoughtSignature.js";
 import { normalizeMediaPart } from "./multimodal.js";
@@ -74,15 +76,44 @@ export function openAIContentToGeminiParts(message) {
 }
 
 export function openAIToolCallToGeminiPart(call, toolNameMap = null) {
+  if (!call || (call.id != null && typeof call.id !== "string") || (call.function && call.custom)) throw malformedGeminiCall();
   const fn = call.function || call.custom || call;
   const name = toolNameMap?.get(fn.name) || fn.name;
-  const args = call.custom && typeof fn.input === "string" ? { input: fn.input }
+  const args = call.custom ? (typeof fn.input === "string" ? { input: fn.input } : null)
     : fn.arguments == null || fn.arguments === "" ? {} : parseChatToolInput(fn.arguments);
   if (!args || typeof name !== "string" || !name.trim()) throw malformedGeminiCall();
   const { rawId, thoughtSignature: encoded } = splitToolCallId(call.id);
   const id = encoded ? rawId : call.id;
-  const supplied = googleThoughtSignature(call);
+  const supplied = googleThoughtSignature(call, true);
   if (encoded && supplied && encoded !== supplied) throw malformedGeminiCall();
   const thoughtSignature = encoded || supplied;
   return { functionCall: { ...(id ? { id } : {}), name, args }, ...(thoughtSignature ? { thoughtSignature } : {}) };
+}
+
+// An ordered Chat stream can resume visible text after opening a tool. Keep
+// its position private until the complete, validated arguments are available.
+export const GOOGLE_TOOL_POSITION = Symbol("googleToolPosition");
+
+// A signature can arrive with a later fragment (including a name-less one).
+// Keep exactly one on the owning collector entry, never on the next tool.
+export function observeGoogleToolSignature(tool, call) {
+  const signature = googleThoughtSignature(call, true);
+  if (!signature) return 0;
+  const saved = tool.extraContent?.google?.thought_signature;
+  if (saved && saved !== signature) throw malformedGeminiCall();
+  if (saved) return 0;
+  tool.extraContent = { google: { thought_signature: signature } };
+  return signature.length;
+}
+
+export function googleCandidate(index, parts, reason, orderedTools, toolNameMap) {
+  if (orderedTools) {
+    let next = 0;
+    for (let i = 0; i < parts.length; i++) {
+      if (parts[i] === GOOGLE_TOOL_POSITION) parts[i] = openAIToolCallToGeminiPart(orderedTools[next++], toolNameMap);
+    }
+    if (next !== orderedTools.length) throw malformedGeminiCall();
+  }
+  return { index, content: { role: GEMINI_ROLE.MODEL, parts },
+    ...(reason ? { finishReason: fromOpenAIFinish(reason, FORMATS.GEMINI) } : {}) };
 }

@@ -12,8 +12,8 @@ export default {
     color: "#8B5CF6",
     textIcon: "SA",
     website: "https://stability.ai",
-    notice: {
-      apiKeyUrl: "https://platform.stability.ai/account/keys",
+    kindNotice: {
+      image: "Stability AI retired its direct image API on December 10, 2026. Your saved connections are unchanged. Choose another image provider to generate images.",
     },
   },
   category: "apikey",

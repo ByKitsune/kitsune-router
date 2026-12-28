@@ -2,7 +2,7 @@ import { register } from "../index.js";
 import { FORMATS } from "../formats.js";
 import { readOutputTokenCap } from "../formats/maxTokens.js";
 import { parseDataUri } from "../concerns/image.js";
-import { safeParseJSON } from "../concerns/json.js";
+import { parseChatToolInput } from "../../utils/chatToolCalls.js";
 import { translateOpenAIToolChoice } from "../concerns/openAIToolChoice.js";
 import { ROLE, OPENAI_BLOCK, RESPONSES_TOOL, TOOL_ERROR_PREFIX } from "../schema/index.js";
 import { expandToolResultMessages } from "../concerns/toolCall.js";
@@ -105,8 +105,13 @@ function normalizeMessages(messages) {
         ? TOOL_ERROR_PREFIX + split.text : split.text;
       for (const image of images) toolImages.push(image);
 
-      // Get tool_name from map or use msg.name as fallback
-      const toolName = toolCallMap.get(msg.tool_call_id) || msg.name || "unknown_tool";
+      const declared = toolCallMap.get(msg.tool_call_id);
+      const supplied = msg.tool_name || msg.name;
+      if (declared && supplied && supplied !== declared) {
+        throw Object.assign(new Error("Tool result name does not match its tool call."), { code: "unsupported_parameter", param: "messages" });
+      }
+      const toolName = declared || supplied || "unknown_tool";
+      toolCallMap.delete(msg.tool_call_id);
 
       result.push({
         role: ROLE.TOOL,
@@ -130,15 +135,23 @@ function normalizeMessages(messages) {
       if (Array.isArray(msg.tool_calls) && msg.tool_calls.length) {
         out.tool_calls = msg.tool_calls.map((tc, position) => {
           const name = tc.function?.name || "";
+          if (tc.id && toolCallMap.has(tc.id)) {
+            throw Object.assign(new Error("Each pending tool call must have a distinct ID."), { code: "unsupported_parameter", param: "messages" });
+          }
           if (tc.id && name) toolCallMap.set(tc.id, name);
           const args = tc.function?.arguments;
+          const input = args === undefined ? {} : parseChatToolInput(args);
+          if (!input) {
+            throw Object.assign(new Error("Tool arguments must be a complete JSON object. Resend the original tool call."),
+              { code: "unsupported_parameter", param: "messages" });
+          }
           return {
             ...(tc.id ? { id: tc.id } : {}),
             type: OPENAI_BLOCK.FUNCTION,
             function: {
               index: isValidStreamIndex(tc.index) ? tc.index : position,
               name,
-              arguments: typeof args === "string" ? safeParseJSON(args || "{}", {}) : args || {},
+              arguments: input,
             },
           };
         });

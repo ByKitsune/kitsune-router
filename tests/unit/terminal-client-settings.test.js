@@ -41,7 +41,7 @@ beforeEach(async () => {
   vi.stubEnv("XDG_CONFIG_HOME", path.join(home, "xdg"));
   vi.stubEnv("PORT", "20128");
   vi.stubEnv("BASE_URL", "https://operator.example/routed");
-  for (const name of ["CODEWHALE_HOME", "NEXT_PUBLIC_BASE_URL", "PATH"]) vi.stubEnv(name, "");
+  for (const name of ["CODEWHALE_HOME", "JCODE_HOME", "NEXT_PUBLIC_BASE_URL", "PATH"]) vi.stubEnv(name, "");
   envFile = path.join(home, "xdg/jcode/provider-kitsunerouter.env");
   jcodeFile = path.join(home, ".jcode/config.toml");
   grokFile = path.join(home, ".grok/config.toml");
@@ -175,6 +175,37 @@ describe.each(profiles)("%s settings", (name, route, filename) => {
 });
 
 describe("jcode split credential ownership", () => {
+  it("registers all selected models without guessing a default and removes only unchanged generated rows", async () => {
+    const custom = path.join(home, "jcode-work");
+    vi.stubEnv("JCODE_HOME", custom);
+    const file = path.join(custom, "config.toml");
+    const toml = '# personal\n[ui]\ntheme = "dark"\n';
+    await seed(file, toml);
+    expect((await apply(jcode, "selected", local, { models: undefined })).status).toBe(400);
+    expect(await read(file)).toBe(toml);
+    const models = ["team/one", "team/two", "team/three"];
+    expect((await apply(jcode, "selected", local, { models })).status).toBe(200);
+    await fs.appendFile(file, "context_window = 345678 # personal limit\n");
+    const profile = (await (await jcode.GET()).json()).config.providers.kitsunerouter;
+    expect(profile).toEqual({
+      default_model: models[0], base_url: `${local}/v1`, models: [
+        { id: models[0], managed: true }, { id: models[1], managed: true }, { id: models[2], managed: false },
+      ],
+    });
+    const modified = await read(file);
+    expect((await apply(jcode, "new", local, { models: [models[1]], removeModels: [models[2]] })).status).toBe(409);
+    expect(await read(file)).toBe(modified);
+    expect(await read(envFile)).not.toContain('"new"');
+    expect((await apply(jcode, undefined, local, { models: [models[1]], removeModels: [models[0]] })).status).toBe(200);
+    expect(parseTOML(await read(file)).providers.kitsunerouter).toMatchObject({
+      default_model: models[1], models: [{ id: models[1] }, { id: models[2], context_window: 345678 }],
+    });
+    expect((await jcode.DELETE()).status).toBe(200);
+    expect(parseTOML(await read(file)).providers.kitsunerouter).toEqual({ models: [{ id: models[2], context_window: 345678 }] });
+    expect(await read(file)).toContain("# personal limit");
+    await expect(fs.stat(jcodeFile)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   it("retains unrelated TOML tables, model overrides and env lines across Apply and Reset", async () => {
     const other = '# operator\n[providers.private]\napi_key = "unrelated-secret"\n[ui]\ntheme = "dark"\n';
     const customEnv = '# retain\r\nexport PRIVATE="unrelated-env" # note\r\n';
@@ -187,7 +218,7 @@ describe("jcode split credential ownership", () => {
     expect(result).toContain(other);
     expect(parseTOML(result).providers.kitsunerouter).toMatchObject({
       default_model: "fixture/custom", api_key_env: envName, env_file: path.basename(envFile),
-      models: [{ id: "fixture/custom", context_window: 321000 }],
+      models: [{ id: initialModel }, { id: "fixture/custom", context_window: 321000 }],
     });
     expect(await read(envFile)).toBe(`${customEnv}${envName}="jcode-next"\r\n`);
     expect(await (await jcode.GET()).text()).not.toMatch(/unrelated-secret|unrelated-env|jcode-next/);

@@ -127,6 +127,7 @@ describe("Copilot endpoint evidence", () => {
 
   it.each([
     [{ error: { message: "The requested model is not supported.", code: "model_not_supported" } }],
+    [{ error: { code: "unsupported_api_for_model", message: "This model does not support Responses API." } }],
     [{ error: { message: "Invalid value: 'not accessible via the /chat/completions endpoint'", code: "invalid_request_body" } }],
     [{ error: { message: "not accessible via the /chat/completions endpoint", code: "client_not_allowed" } }],
     [{ ...endpointError, usage: { input_tokens: 6 } }],
@@ -145,6 +146,39 @@ describe("Copilot endpoint evidence", () => {
     expect(result.response).toBe(original);
     expect(await result.response.json()).toEqual(body);
     expect(proxyAwareFetch).toHaveBeenCalledOnce();
+  });
+
+  it("rechecks admission before the alternate wire rather than sending a second request on a stale account", async () => {
+    const checkAdmission = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    proxyAwareFetch.mockResolvedValueOnce(chatError(endpointError));
+    await expect(new GithubExecutor().execute({ ...options, checkAdmission })).rejects.toMatchObject({ code: "STALE_CONNECTION_WRITE" });
+    expect(proxyAwareFetch).toHaveBeenCalledOnce();
+  });
+
+  it("deduplicates equal Gemini declarations and enforces the final tool limit without truncation or mutation", async () => {
+    const executor = new GithubExecutor();
+    const tools = Array.from({ length: 512 }, (_, index) => ({ type: "function", function: { name: `lookup_${index}`, parameters: { type: "object" } } }));
+    const body = { ...options.body, tools: [...tools, structuredClone(tools[0])] };
+    proxyAwareFetch.mockResolvedValueOnce(Response.json({}));
+    const selected = { ...options, body, model: "gemini-3.1-pro-preview" };
+    await executor.execute(selected);
+    expect(JSON.parse(proxyAwareFetch.mock.calls[0][1].body).tools).toEqual(tools);
+    expect(body.tools).toHaveLength(513);
+    body.tools[512].function.name = "one_more";
+    for (const stream of [false, true]) await expect(executor.execute({ ...selected, stream }))
+      .rejects.toMatchObject({ code: "unsupported_parameter", param: "tools", message: expect.stringMatching(/512.*513/) });
+    expect(proxyAwareFetch).toHaveBeenCalledOnce();
+    proxyAwareFetch.mockResolvedValueOnce(Response.json({}));
+    await executor.execute({ ...options, body });
+    expect(JSON.parse(proxyAwareFetch.mock.calls[1][1].body).tools).toEqual(body.tools);
+  });
+
+  it("rejects contradictory Gemini schemas instead of silently redefining the tool", async () => {
+    const body = { ...options.body, tools: ["string", "integer"].map(type =>
+      ({ type: "function", function: { name: "lookup", parameters: { type: "object", properties: { key: { type } } } } })) };
+    await expect(new GithubExecutor().execute({ ...options, body, model: "gemini-3.1-pro-preview" }))
+      .rejects.toMatchObject({ code: "unsupported_parameter", param: "tools.1.function.name" });
+    expect(proxyAwareFetch).not.toHaveBeenCalled();
   });
 
   it("does not contradict a Chat-only catalog or trust arbitrary endpoint URLs", async () => {
@@ -210,7 +244,7 @@ describe("Copilot endpoint evidence", () => {
     expect((await executor.execute(options)).url).toBe(executor.config.baseUrl);
   });
 
-  it("honors account-declared Grok Responses with no schema substitution or mutation of literal tool data", async () => {
+  it("inlines Grok tool constraints without changing literal output data or the borrowed schema", async () => {
     const model = "grok-4.7";
     await catalog(model, ["ws:/responses", "/responses"]);
     const parameters = {
@@ -223,7 +257,8 @@ describe("Copilot endpoint evidence", () => {
         { type: "function_call_output", call_id: "example", output: '{"type":"reasoning","content":null}' },
         { type: "message", role: "user", content: "continue" },
       ],
-      tools: [{ type: "function", name: "inspect", strict: false, parameters }, { type: "web_search", external_web_access: false }],
+      tools: [{ type: "function", name: "inspect", strict: false, parameters },
+        { type: "web_search", external_web_access: true, filters: { allowed_domains: ["example.org"] } }],
     };
     const original = structuredClone(body);
     proxyAwareFetch.mockResolvedValueOnce(Response.json({}));
@@ -232,7 +267,12 @@ describe("Copilot endpoint evidence", () => {
     const sent = JSON.parse(proxyAwareFetch.mock.calls[0][1].body);
     expect(sent.input[0]).toEqual({ type: "reasoning", summary: [], encrypted_content: "opaque" });
     expect(sent.input.slice(1)).toEqual(original.input.slice(1));
-    expect(sent.tools).toEqual(original.tools);
+    expect(sent.tools).toEqual([
+      { type: "function", name: "inspect", strict: false, parameters: { type: "object", properties: {
+        literal: { type: "string" }, required: { oneOf: [{ type: "boolean" }, { type: "number" }] },
+      } } },
+      { type: "web_search", filters: original.tools[1].filters },
+    ]);
     expect(body).toEqual(original);
   });
 

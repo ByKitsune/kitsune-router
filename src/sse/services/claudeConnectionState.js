@@ -1,4 +1,5 @@
-import { getProviderConnectionById, updateProviderConnection } from "@/lib/localDb";
+import { getProviderConnectionById } from "@/lib/localDb";
+import { commitAccessDecision } from "./providerAccessState.js";
 import { CLAUDE_ACCESS, claudeAccessDetails, isClaudeOAuthProvider, savedClaudeAccessRestriction } from "open-sse/services/claudeAccountPolicy.js";
 import * as log from "../utils/logger.js";
 
@@ -11,18 +12,16 @@ export async function recordClaudeAccessFailure(connectionId, reason, expected) 
       !isClaudeOAuthProvider(account.provider) || expected.importRevision == null || expected.signal?.aborted) return;
   try {
     const current = await getProviderConnectionById(connectionId);
-    if (expected.signal?.aborted || current?.provider !== account.provider || savedClaudeAccessRestriction(current)) return;
+    const prior = savedClaudeAccessRestriction(current);
+    if (expected.signal?.aborted || current?.provider !== account.provider
+      || (prior && (prior !== CLAUDE_ACCESS.reauth || details.status !== 403))) return;
     const patch = {
       lastError: details.message, lastErrorAt: new Date().toISOString(), errorCode: details.status,
       claudeAccessFailure: reason, isActive: false,
       testStatus: reason === CLAUDE_ACCESS.reauth ? "needs_reauth" : "restricted",
     };
 
-    const updated = await updateProviderConnection(connectionId, patch, {
-      expected,
-      expectedValues: { claudeAccessFailure: current.claudeAccessFailure },
-      resolveHealth: () => expected.signal?.aborted ? null : patch,
-    });
+    const updated = await commitAccessDecision(connectionId, patch, expected);
     if (updated) log.warn("AUTH", "Claude access decision recorded", { reason, status: details.status });
   } catch (error) {
     if (error?.code !== "STALE_CONNECTION_WRITE") log.warn("AUTH", "Could not persist Claude access decision", { reason });

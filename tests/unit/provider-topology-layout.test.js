@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { adoptUserNodes, ConnectionMode, getEdgePosition } from "@xyflow/system";
-import { buildLayout, withActivity } from "../../src/app/(dashboard)/dashboard/usage/components/providerTopologyLayout.js";
+import { buildLayout, selectTopology, topologyConnections } from "../../src/app/(dashboard)/dashboard/usage/components/providerTopologyLayout.js";
 
 const providers = [
   { provider: "openai", name: "OpenAI" },
@@ -23,14 +23,19 @@ describe("ProviderTopology buildLayout measured seeding", () => {
     const lookup = new Map();
     const parents = new Map();
     for (const compact of [false, true, false]) {
-      const idle = buildLayout(providers, compact);
-      const busy = withActivity(idle, [{ provider: "OpenAI" }], "gemini", "anthropic");
-      for (const { nodes, edges } of [idle, busy, idle]) {
+      const idle = selectTopology(providers);
+      const busy = selectTopology(providers, {}, [{ provider: "OpenAI" }], "gemini", "anthropic");
+      const highlights = { "provider-openai": "active", "provider-gemini": "recent", "provider-anthropic": "error" };
+      for (const { providers: routes, activity } of [idle, busy, idle]) {
+        const { nodes, edges } = buildLayout(routes, compact);
         // Exercise the installed React Flow adoption path without a single
         // ResizeObserver callback. A missing or stale handle drops the edge.
         expect(adoptUserNodes(nodes, lookup, parents).nodesInitialized).toBe(true);
         for (const edge of edges) {
           const target = lookup.get(edge.target);
+          const expected = activity === busy.activity ? highlights[edge.target] : undefined;
+          expect(activity.states.get(edge.data.provider)).toBe(expected);
+          expect(activity.states.get(target.data.provider)).toBe(expected);
           const position = getEdgePosition({
             ...edge, sourceNode: lookup.get(edge.source), targetNode: target, connectionMode: ConnectionMode.Strict,
           });
@@ -42,19 +47,46 @@ describe("ProviderTopology buildLayout measured seeding", () => {
           if (compact) expect(Math.abs(position.targetX)).toBe(10);
         }
       }
-      expect(busy.nodes.slice(1).map(node => node.data.state)).toEqual(["active", "error", "recent"]);
-      expect(busy.edges.map(edge => edge.data.state)).toEqual(["active", "error", "recent"]);
-      expect(idle.nodes.slice(1).every(node => node.data.state === "connected")).toBe(true);
     }
   });
 
   it("counts only visible providers and keeps ambiguous last/error signals consistent", () => {
-    const live = withActivity(buildLayout(providers, false), [
+    const { activity } = selectTopology(providers, {}, [
       { provider: "OpenAI" }, { provider: "openai" }, { provider: "other" }, { provider: "gen,gemini" },
+      { provider: "gemini", count: 0 },
     ], "Anthropic", "anthropic");
-    expect(live.nodes[0].data.activeCount).toBe(1);
-    expect(live.nodes.slice(1).map(node => node.data.state)).toEqual(["active", "error", "connected"]);
-    expect(live.edges.map(edge => edge.data.state)).toEqual(["active", "error", "connected"]);
+    expect(activity.activeCount).toBe(1);
+    expect(activity.states).toEqual(new Map([["openai", "active"], ["anthropic", "error"]]));
+  });
+
+  it("adds only eligible no-auth routes with selected usage or positive current activity (#4187)", () => {
+    const connections = topologyConnections([
+      { provider: "openai", isActive: false }, { provider: "gemini" }, { provider: "gemini" },
+      { provider: "mimo-free" }, { provider: "custom-embedding-local" }, { provider: "edge-tts" },
+    ], []);
+    const ids = result => result.providers.map(row => row.provider);
+    const unused = { opencode: { requests: 0 }, "mimo-free": { requests: 7 }, "edge-tts": { requests: 5 } };
+    expect(ids(selectTopology(connections, unused, [{ provider: "opencode", count: 0 }], "opencode"))).toEqual(["gemini"]);
+    expect(ids(selectTopology(connections, { opencode: { requests: "1" } }))).toEqual(["gemini"]);
+    const live = selectTopology(connections, unused, [
+      { provider: "OpenCode", count: 1 }, { provider: "opencode", count: 2 },
+      { provider: "mimo-free", count: 1 }, { provider: "edge-tts", count: 1 },
+    ]);
+    expect(ids(live)).toEqual(["gemini", "opencode"]);
+    expect(live.activity.activeCount).toBe(1);
+    expect(live.activity.states.get("opencode")).toBe("active");
+    const recorded = { opencode: { requests: 2 } };
+    expect(ids(selectTopology(connections, recorded))).toEqual(["gemini", "opencode"]);
+    expect(ids(selectTopology([...connections, { provider: "opencode" }], recorded))).toEqual(["gemini", "opencode"]);
+    expect(ids(selectTopology(connections, unused))).toEqual(["gemini"]);
+  });
+
+  it("matches compatible activity by route ID, not a shared display name", () => {
+    const ids = ["openai-compatible-one", "openai-compatible-two"];
+    const connections = topologyConnections(ids.map(provider => ({ provider })), ids.map(id => ({ id, name: "Shared" })));
+    const live = selectTopology(connections, {}, [{ provider: ids[1] }], ids[0]);
+    expect(live.activity.states).toEqual(new Map([[ids[0], "recent"], [ids[1], "active"]]));
+    expect(buildLayout(live.providers, false).nodes.slice(1).map(row => row.data.label)).toEqual(["Shared", "Shared"]);
   });
 
   it("keeps diagonal neighbors separate in dense, odd-sized and phone layouts", () => {

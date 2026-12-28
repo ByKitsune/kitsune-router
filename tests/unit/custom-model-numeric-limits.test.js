@@ -22,6 +22,22 @@ describe("custom model explicit token limits", () => {
     expect((await post({ id: "ambiguous|row" })).status).toBe(400);
   });
 
+  it("accepts operator dialects only for compatible chat rows and resets without erasing saved limits", async () => {
+    const providerAlias = "openai-compatible-chat-unit";
+    const caps = { upstreamApi: "match", maxInput: 10000 };
+    expect((await post({ providerAlias, caps })).status).toBe(200);
+    expect(saved.rows[0].caps).toEqual(caps);
+    const patch = modelCapabilityPatch(caps, { ...caps, upstreamApi: null }, providerAlias, base.id);
+    expect((await post({ providerAlias, ...patch })).status).toBe(200);
+    expect(saved.rows[1].caps).toBeUndefined();
+    expect(saved.rows[1].resetCaps).toEqual(["upstreamApi"]);
+    for (const input of [{ providerAlias, type: "embedding", caps }, { providerAlias: "openai", caps },
+      { providerAlias, caps: { upstreamApi: "https://elsewhere.invalid/" } }, { providerAlias, caps: { upstreamApi: false } }]) {
+      expect((await post(input)).status).toBe(400);
+    }
+    expect(saved.rows).toHaveLength(2);
+  });
+
   it("preserves separate total context, maximum input and output within caps", async () => {
     const caps = { contextWindow: 1050000, maxInput: 922000, maxOutput: 128000, vision: false };
     expect((await post({ caps })).status).toBe(200);

@@ -41,7 +41,7 @@ describe("claude -> openai stream usage keeps the cache split", () => {
       prompt_tokens: 22561,
       completion_tokens: 6,
       total_tokens: 22567,
-      prompt_tokens_details: { cached_tokens: 22548 },
+      prompt_tokens_details: { cached_tokens: 22548, cache_creation_tokens: 0 },
     });
   });
 
@@ -49,7 +49,7 @@ describe("claude -> openai stream usage keeps the cache split", () => {
     const state = {};
     runStream(state);
     const client = filterUsageForFormat(state.usage, FORMATS.OPENAI);
-    expect(client.prompt_tokens_details).toEqual({ cached_tokens: 22548 });
+    expect(client.prompt_tokens_details).toEqual({ cached_tokens: 22548, cache_creation_tokens: 0 });
     expect(client.cached_tokens).toBe(22548);
     expect(client.prompt_tokens).toBe(22561);
     expect(client.cache_read_input_tokens).toBeUndefined();
@@ -72,7 +72,7 @@ describe("claude -> openai stream usage keeps the cache split", () => {
     }, state);
     const final = claudeToOpenAIResponse({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 3 } }, state).at(-1);
     expect(final.usage.prompt_tokens).toBe(510);
-    expect(final.usage.prompt_tokens_details).toEqual({ cache_creation_tokens: 500 });
+    expect(final.usage.prompt_tokens_details).toEqual({ cached_tokens: 0, cache_creation_tokens: 500 });
     expect(canonicalizeUsage(state.usage).prompt_tokens).toBe(510);
   });
 

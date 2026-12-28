@@ -175,6 +175,20 @@ describe("audio access evidence and replay ownership", () => {
     await unchanged(id);
   });
 
+  it.each([[403, "stt"], [200, "tts"]])("keeps an HTTP %i challenge on %s terminal without losing a measured receipt", async (status, kind) => {
+    const id = await add("openai");
+    await add("openai");
+    io.fetch.mockResolvedValueOnce(Response.json({ ...suspension, usage }, {
+      status, headers: { "cf-mitigated": "challenge", "retry-after": "15" },
+    }));
+    const result = await (kind === "stt" ? stt() : tts());
+    await terminal(result, status === 200 ? 502 : status);
+    expect(result.headers.has("retry-after")).toBe(false);
+    expect(io.fetch).toHaveBeenCalledOnce();
+    await unchanged(id);
+    expect(await history()).toEqual([expect.objectContaining({ connectionId: id, status: "error", tokens: measured })]);
+  });
+
   it("allows safe pre-work quota fallback and keeps the account-specific cooldown", async () => {
     const first = await add("openai");
     const second = await add("openai");

@@ -1,6 +1,7 @@
 import { CLAUDE_CONFIG } from "../constants/oauth.js";
 import { claudeAccessDetails } from "open-sse/services/claudeAccountPolicy.js";
 import { readClaudeOAuthError } from "open-sse/utils/oauthDiagnostics.js";
+import { refreshTokenDeadline } from "open-sse/services/tokenRefresh/grant.js";
 import { readModelCatalogResponse } from "open-sse/utils/modelCatalog.js";
 import { FETCH_CONNECT_TIMEOUT_MS } from "open-sse/config/runtimeConfig.js";
 import { OAuthInputError } from "../utils/server.js";
@@ -71,14 +72,18 @@ const claude = {
   mapTokens: (tokens) => {
     const organizationType = planLabel(tokens.organization?.organization_type);
     const rateLimitTier = planLabel(tokens.organization?.rate_limit_tier);
+    const issued = Date.now();
+    const refreshTokenExpiresAt = tokens.refresh_token ? refreshTokenDeadline(tokens, issued) : null;
     const mapped = {
+      lastRefreshAt: new Date(issued).toISOString(),
       accessToken: tokens.access_token,
       refreshToken: tokens.refresh_token,
       expiresIn: tokens.expires_in,
       scope: tokens.scope,
     };
-    if (organizationType || rateLimitTier) {
+    if (organizationType || rateLimitTier || refreshTokenExpiresAt) {
       mapped.providerSpecificData = {
+        ...(refreshTokenExpiresAt ? { refreshTokenExpiresAt } : {}),
         ...(organizationType ? { organizationType } : {}),
         ...(rateLimitTier ? { rateLimitTier } : {}),
       };

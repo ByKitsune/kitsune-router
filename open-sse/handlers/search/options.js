@@ -6,7 +6,12 @@ const string = value => typeof value === "string" && value.trim().length > 0;
 const integer = (min, max) => value => Number.isSafeInteger(value) && value >= min && value <= max;
 const oneOf = (...choices) => value => choices.includes(value);
 const isoCountry = value => typeof value === "string" && /^[a-z]{2}$/i.test(value);
-const timestamp = value => typeof value === "string" && /^\d{4}-\d\d-\d\dT.*(?:Z|[+-]\d\d:\d\d)$/.test(value) && Number.isFinite(Date.parse(value));
+function timestamp(value) {
+  if (typeof value !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)$/.test(value) ||
+      !Number.isFinite(Date.parse(value))) return false;
+  // Date.parse otherwise normalizes nonexistent dates into the next month.
+  return new Date(value.slice(0, 10)).toISOString().slice(0, 10) === value.slice(0, 10);
+}
 const fields = rules => value => record(value) && Object.keys(value).every(key =>
   Object.hasOwn(rules, key) && rules[key](value[key]));
 const location = fields({ country: isoCountry,
@@ -70,6 +75,7 @@ const countryProviders = new Set(["serper", "brave-search", "jina-reader", "exa"
 const languageProviders = new Set(["serper", "brave-search", "jina-reader", "tavily", "google-pse", "searchapi", "youcom", "ollama-search", "searxng", "xquik"]);
 
 export function searchOptionError(provider, config, body) {
+  if (body.stream !== undefined && body.stream !== false) return "Web search supports JSON responses only";
   if (body.max_results !== undefined && (!Number.isSafeInteger(body.max_results) || body.max_results < 1)) return "max_results must be a positive integer";
   if (body.search_type !== undefined && !(config?.searchTypes ?? ["web"]).includes(body.search_type)) return "Unsupported search_type for this search route";
   if (body.offset !== undefined && (!Number.isSafeInteger(body.offset) || body.offset < 0 || (body.offset && !pagingProviders.has(provider)))) return "Invalid or unsupported search offset";
@@ -92,11 +98,16 @@ export function searchOptionError(provider, config, body) {
     if (options.include_image_descriptions && !options.include_images) return "Image descriptions require include_images";
     if (options.include_domains_mode && !body.domain_filter?.some(domain => !domain.startsWith("-"))) return "Domain mode requires included domains";
   }
-  if (provider === "exa" && options?.additionalQueries && !options.type?.startsWith("deep")) return "Additional queries require a deep search type";
+  if (provider === "exa" && options) {
+    if (options.additionalQueries && !options.type?.startsWith("deep")) return "Additional queries require a deep search type";
+    if (options.startPublishedDate && options.endPublishedDate && (!body.time_range || body.time_range === "any") &&
+        Date.parse(options.startPublishedDate) > Date.parse(options.endPublishedDate)) return "Published date range is reversed";
+  }
   const content = body.content_options;
   if (content !== undefined && (!validContentOptions(content) ||
       ((content.full_page || content.format) && !["exa", "tavily", "youcom"].includes(provider)) ||
-      (content.format === "html" && provider !== "youcom") || (content.format === "text" && provider === "youcom"))) return "Invalid or unsupported content_options";
+      (content.format === "html" && provider !== "youcom") || (content.format === "text" && provider === "youcom") ||
+      (content.format === "markdown" && provider === "exa"))) return "Invalid or unsupported content_options";
   return null;
 }
 

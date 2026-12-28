@@ -2,7 +2,7 @@ import { execFile } from "child_process";
 import { readdir, realpath } from "node:fs/promises";
 import path from "node:path";
 import { fetchPublic, fetchTrustedLocal } from "@/shared/utils/ssrfGuard.js";
-import { parseHeadroomUrl } from "open-sse/rtk/headroomUrl.js";
+import { headroomApiPath, parseHeadroomUrl } from "open-sse/rtk/headroomUrl.js";
 import { readMediaBody } from "open-sse/utils/mediaBody.js";
 import { headroomProfileStatus, readHeadroomProfile } from "./profile.js";
 
@@ -16,7 +16,7 @@ const PYTHON_CANDIDATES = ["python3.14", "python3.13", "python3.12", "python3.11
 const PYTHON_MIN_MINOR = 11;
 const DISCOVERY_TIMEOUT_MS = 10_000;
 const COMMAND_TIMEOUT_MS = 2000;
-const HEADROOM_PIP_TIMEOUT_MS = 8000;
+const HEADROOM_METADATA_TIMEOUT_MS = 8000;
 const MAX_COMMAND_OUTPUT = 1024 * 1024;
 const HEADROOM_HEALTH_TIMEOUT_MS = 1500;
 const MAX_HEALTH_BYTES = 64 * 1024;
@@ -73,8 +73,25 @@ async function pythonBins() {
       else bins.push(path.join(dir, "bin"));
     }
   }
+  const absolute = dir => dir && path.isAbsolute(dir) && !dir.includes(path.delimiter);
+  for (const env of [process.env.VIRTUAL_ENV, process.env.CONDA_PREFIX]) {
+    if (absolute(env)) bins.push(path.join(env, IS_WIN ? "Scripts" : "bin"));
+  }
   if (!IS_WIN) {
-    if (process.env.HOME) bins.push(path.join(process.env.HOME, ".local", "bin"));
+    const home = process.env.HOME;
+    if (absolute(home)) bins.push(path.join(home, ".local", "bin"));
+    const data = absolute(process.env.XDG_DATA_HOME) ? process.env.XDG_DATA_HOME
+      : absolute(home) ? path.join(home, ".local", "share") : null;
+    if (data) bins.push(path.join(data, "headroom-venv", "bin"));
+    // Services do not source interactive shell startup scripts. Probe only
+    // versioned interpreter bins, never project-local shims or shell commands.
+    const mise = absolute(process.env.MISE_DATA_DIR) ? process.env.MISE_DATA_DIR : data && path.join(data, "mise");
+    if (mise) {
+      const python = path.join(mise, "installs", "python");
+      const versions = (await readdir(python).catch(() => [])).filter(name => /^3\.\d+\.\d+$/.test(name));
+      versions.sort((a, b) => b.localeCompare(a, "en", { numeric: true }));
+      for (const version of versions.slice(0, MAX_PROBES)) bins.push(path.join(python, version, "bin"));
+    }
     bins.push("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin");
   }
   return bins;
@@ -132,10 +149,12 @@ function distributionName(name) {
 }
 
 async function readPackages(python, env, signal) {
-  // -E/-P exclude ambient PYTHON* variables and the process working directory
-  // without disabling an operator's user site. A probe must never query PyPI.
-  const output = await probeCommand(python, ["-E", "-P", "-m", "pip", "list", "--format=json",
-    "--no-index", "--disable-pip-version-check"], env, signal, HEADROOM_PIP_TIMEOUT_MS);
+  // uv and other external environments can have no pip. Read distribution
+  // metadata in the CLI's interpreter without importing Headroom, querying
+  // PyPI, inheriting PYTHON* variables or adding the current directory.
+  const output = await probeCommand(python, ["-E", "-P", "-c",
+    "import importlib.metadata as m, json; print(json.dumps([dict(name=d.name, version=d.version) for d in m.distributions()]))",
+  ], env, signal, HEADROOM_METADATA_TIMEOUT_MS);
   if (!output) return null;
   let packages;
   try { packages = JSON.parse(output); } catch { return null; }
@@ -213,7 +232,7 @@ async function checkHealth(endpoint, trustedLocal, owner) {
 export async function probeProxyRunning(url, { trustedLocal = false, signal } = {}) {
   const endpoint = parseHeadroomUrl(url);
   if (!endpoint) return false;
-  endpoint.pathname = `${endpoint.pathname.replace(/\/+$/, "")}/health`;
+  endpoint.pathname = headroomApiPath(endpoint, "/health");
   endpoint.search = "";
   try {
     const local = trustedLocal === true;

@@ -2,13 +2,11 @@
 
 import withRuntimeI18nPage from "@/i18n/withRuntimeI18nPage";
 
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { translate } from "@/i18n/runtime";
 import { setRowsActive } from "@/shared/hooks/useVisibleSelection.js";
-import { getConnectionHoldStatus, getStatusVariant } from "@/shared/utils/connectionStatus";
-import { isConnectionPaused } from "@/shared/utils/quotaCaps.js";
+import { EMPTY_STATS, getStatusDisplay, providerToggleTargets, useProviderHealth } from "./components/ProviderHealth";
 import { UPSTREAM_ACCOUNT_POLICY_DENIED } from "open-sse/config/errorConfig.js";
-import { cooldownDeadline } from "./[id]/CooldownTimer";
 import { CONNECTIONS_PER_PAGE } from "./useConnectionMove";
 import { ProviderPageHeader, ProviderLoadingState } from "./components/ProviderWorkspace";
 import PropTypes from "prop-types";
@@ -18,6 +16,7 @@ import {
   Button,
   Toggle,
   Modal,
+  ConfirmModal,
 } from "@/shared/components";
 import ProviderIcon from "@/shared/components/ProviderIcon";
 import { getProviderIconSrc } from "@/shared/utils/providerIcon";
@@ -30,70 +29,11 @@ import {
   ANTHROPIC_COMPATIBLE_PREFIX,
 } from "@/shared/constants/providers";
 import Link from "next/link";
-import { getErrorCode, getRelativeTime } from "@/shared/utils";
 import { useNotificationStore } from "@/store/notificationStore";
 import { useHeaderSearchStore } from "@/store/headerSearchStore";
 import AddCompatibleModal from "./components/AddCompatibleModal";
 import OfficialProvider from "./components/OfficialProvider";
 import { STATUS_FILTER_OPTIONS, matchesStatusFilter, orderProviderCards } from "./utils";
-
-function getStatusDisplay(stats) {
-  if (!stats.total) return <span className="text-text-muted">No connections</span>;
-  const { connected, error, errorCode, restricted, reauth, paused, unknown, disabled } = stats;
-  return (
-    <>
-      {connected > 0 && <Badge variant="success" size="sm" dot>{connected} Connected</Badge>}
-      {error > 0 && <Badge variant="error" size="sm" dot>{errorCode ? `${error} Error (${errorCode})` : `${error} Error`}</Badge>}
-      {restricted > 0 && <Badge variant="error" size="sm" dot>{translate("{count} restricted", { count: restricted })}</Badge>}
-      {reauth > 0 && <Badge variant="error" size="sm" dot>{translate("Sign-in required: {count}", { count: reauth })}</Badge>}
-      {paused > 0 && <Badge variant="warning" size="sm">{translate("{count} paused", { count: paused })}</Badge>}
-      {unknown > 0 && <Badge variant="default" size="sm">{translate("{count} unverified", { count: unknown })}</Badge>}
-      {disabled > 0 && <Badge variant="default" size="sm">{disabled === stats.total ? "Disabled" : translate("{count} disabled", { count: disabled })}</Badge>}
-    </>
-  );
-}
-
-function getConnectionErrorTag(connection) {
-  if (!connection) return null;
-
-  const explicitType = connection.lastErrorType;
-  if (explicitType === "runtime_error") return "RUNTIME";
-  if (
-    explicitType === "upstream_auth_error" ||
-    explicitType === "auth_missing" ||
-    explicitType === "token_refresh_failed" ||
-    explicitType === "token_expired"
-  )
-    return "AUTH";
-  if (explicitType === "upstream_rate_limited") return "429";
-  if (explicitType === "upstream_unavailable") return "5XX";
-  if (explicitType === "network_error") return "NET";
-
-  const numericCode = Number(connection.errorCode);
-  if (Number.isFinite(numericCode) && numericCode >= 400)
-    return String(numericCode);
-
-  const fromMessage = getErrorCode(connection.lastError);
-  if (fromMessage === "401" || fromMessage === "403") return "AUTH";
-  if (fromMessage && fromMessage !== "ERR") return fromMessage;
-
-  const msg = (connection.lastError || "").toLowerCase();
-  if (
-    msg.includes("runtime") ||
-    msg.includes("not runnable") ||
-    msg.includes("not installed")
-  )
-    return "RUNTIME";
-  if (
-    msg.includes("invalid api key") ||
-    msg.includes("token invalid") ||
-    msg.includes("revoked") ||
-    msg.includes("unauthorized")
-  )
-    return "AUTH";
-
-  return "ERR";
-}
 
 const APIKEY_INITIAL_VISIBLE = 20;
 
@@ -105,53 +45,6 @@ const catalogGroups = [
   { id: "free", section: "free-providers", label: "Free Tier Providers", testLabel: "Test all Free provider connections", entries: [...Object.entries(FREE_PROVIDERS), ...llmEntries(FREE_TIER_PROVIDERS)] },
   { id: "apikey", section: "api-key-providers", label: "API Key Providers", testLabel: "Test all API Key connections", entries: apiKeyEntries },
 ];
-
-const EMPTY_STATS = { total: 0, connected: 0, error: 0, restricted: 0, reauth: 0, unknown: 0, paused: 0, disabled: 0, canEnable: false, enabled: 0 };
-
-// Registry categories identify providers, not credential types. A legacy
-// api_key, cookie or dual-auth account appears on the same card as in detail.
-function librarySnapshot(connections, now) {
-  const stats = new Map();
-  let nextExpiry = Infinity;
-  for (const row of connections) {
-    let group = stats.get(row.provider);
-    if (!group) {
-      group = { ...EMPTY_STATS, allDisabled: true };
-      stats.set(row.provider, group);
-    }
-    group.total++;
-    const hold = getConnectionHoldStatus(row);
-    if (row.isActive !== false) group.allDisabled = false;
-    else if (!hold) group.canEnable = true;
-    if (hold === "needs_reauth") group.reauth++;
-    else if (hold) group.restricted++;
-    else if (row.isActive === false) group.disabled++;
-    else if (isConnectionPaused(row, now)) {
-      group.paused++;
-      nextExpiry = Math.min(nextExpiry, Date.parse(row.pausedUntil));
-    } else {
-      group.enabled++;
-      let status = row.testStatus;
-      if (status === "unavailable") {
-        const deadline = cooldownDeadline(row, now);
-        if (deadline === 0) status = "active";
-        else if (deadline) nextExpiry = Math.min(nextExpiry, deadline);
-      }
-      const variant = getStatusVariant(true, status);
-      if (variant === "success") group.connected++;
-      else if (variant === "error") {
-        group.error++;
-        const errorAt = Date.parse(row.lastErrorAt) || 0;
-        if (group.error === 1 || errorAt > group.errorAt) {
-          group.errorAt = errorAt;
-          group.errorCode = getConnectionErrorTag(row);
-          group.errorTime = errorAt ? getRelativeTime(row.lastErrorAt) : null;
-        }
-      } else group.unknown++;
-    }
-  }
-  return { stats, nextExpiry };
-}
 
 function resultStatus(row) {
   if (row.skipped) return "skipped";
@@ -172,10 +65,12 @@ function ProvidersPage() {
   const [statusFilter, setStatusFilter] = useState("all");
   const [category, setCategory] = useState("all");
   const [pendingProvider, setPendingProvider] = useState(null);
+  const [enableRequest, setEnableRequest] = useState(null);
+  const disabledHere = useRef(null);
   const [connectionsFailed, setConnectionsFailed] = useState(false);
   const [nodesFailed, setNodesFailed] = useState(false);
   const [updateError, setUpdateError] = useState("");
-  const [now, setNow] = useState(() => Date.now());
+  const { stats, setNow } = useProviderHealth(connections);
   const session = useRef(null);
   const statusRef = useRef(null);
   const restoreFocus = useRef(null);
@@ -210,15 +105,17 @@ function ProvidersPage() {
         // health. Only project it onto the same observed account, never a new key.
         const rows = denials?.size ? data.connections.map(row => {
           const observed = denials.get(row.id);
-          return observed && observed.provider === row.provider && observed.updatedAt === row.updatedAt
+          return observed && observed.provider === row.provider && observed.credentialEpoch === row.credentialEpoch
+            && observed.updatedAt === row.updatedAt
             ? { ...row, testStatus: "restricted" } : row;
         }) : data.connections;
+        disabledHere.current = new Map();
         setNow(Date.now());
         setConnections(rows);
         setConnectionsFailed(false);
       })
       .catch(() => { if (!signal.aborted) setConnectionsFailed(true); });
-  }, []);
+  }, [setNow]);
 
   const refresh = useCallback(signal => {
     const nodes = fetch("/api/provider-nodes", { cache: "no-store", signal })
@@ -241,28 +138,40 @@ function ProvidersPage() {
     return () => controller.abort();
   }, [refresh]);
 
-  const { stats, nextExpiry } = useMemo(() => librarySnapshot(connections, now), [connections, now]);
-  useEffect(() => {
-    if (!Number.isFinite(nextExpiry)) return;
-    const delay = Math.min(2147483647, Math.max(1, nextExpiry - Date.now()));
-    const timer = setTimeout(() => setNow(Date.now()), delay);
-    return () => clearTimeout(timer);
-  }, [nextExpiry, now]);
-
-  const handleToggleProvider = useCallback(async (providerId, isActive) => {
-    const targets = connections.filter(row => row.provider === providerId &&
-      (isActive ? row.isActive === false && !getConnectionHoldStatus(row) : row.isActive !== false));
-    if (!targets.length) return;
+  const updateProvider = useCallback(async (providerId, targets, isActive) => {
     const { signal } = session.current;
-    restoreFocus.current = document.activeElement;
+    setEnableRequest(null);
     setPendingProvider(providerId);
     setUpdateError("");
     const { updated, failed } = await setRowsActive("providers", targets, isActive, signal);
     if (signal.aborted) return;
-    if (updated.size) setConnections(prev => prev.map(row => updated.has(row.id) ? { ...row, isActive } : row));
+    if (updated.size) {
+      // Reversing a provider switch must not activate accounts which were
+      // already off. Track only acknowledged changes in this library snapshot.
+      if (isActive) disabledHere.current.delete(providerId);
+      else {
+        const disabled = disabledHere.current.get(providerId) || new Set();
+        for (const id of updated) disabled.add(id);
+        disabledHere.current.set(providerId, disabled);
+      }
+      setConnections(prev => prev.map(row => updated.has(row.id) ? { ...row, isActive } : row));
+    }
     if (failed.size) setUpdateError(translate("Connections updated: {updated}. Failed: {failed}.", { updated: updated.size, failed: failed.size }));
     setPendingProvider(null);
-  }, [connections]);
+  }, []);
+  const handleToggleProvider = useCallback((providerId, isActive, name) => {
+    const candidates = providerToggleTargets(connections, providerId, isActive);
+    if (!candidates.length) return;
+    const restore = isActive && disabledHere.current.get(providerId);
+    const prior = restore && candidates.filter(row => restore.has(row.id));
+    const targets = prior?.length ? prior : candidates;
+    restoreFocus.current = document.activeElement;
+    if (isActive && (targets.length > 1 || (restore && !prior.length))) {
+      setEnableRequest({ providerId, name, targets });
+      return;
+    }
+    void updateProvider(providerId, targets, isActive);
+  }, [connections, updateProvider]);
 
   const handleBatchTest = async mode => {
     if (busy || connectionsFailed) return;
@@ -273,7 +182,7 @@ function ProvidersPage() {
     try {
       const res = await fetch("/api/providers/test-batch", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode }), signal,
+        body: JSON.stringify({ mode: mode === "custom" ? "compatible" : mode }), signal,
       });
       const data = res.ok ? await res.json() : null;
       if (signal.aborted) return;
@@ -308,6 +217,9 @@ function ProvidersPage() {
     if (info.hidden || (search && ![info.name, key, info.alias].some(text => text?.toLowerCase().includes(search)))) return false;
     if (connectionsFailed) return true;
     const health = cardStats(key);
+    if (statusFilter === "healthy") return health.connected > 0;
+    if (statusFilter === "error") return health.error > 0 || health.reauth > 0 || health.restricted > 0;
+    if (statusFilter === "unknown") return health.unknown > 0;
     if (statusFilter === "paused") return health.paused > 0;
     if (statusFilter === "restricted") return health.restricted > 0 || health.reauth > 0;
     if (statusFilter === "active" && !info.noAuth && !health.enabled) return false;
@@ -322,7 +234,7 @@ function ProvidersPage() {
     }
   }
   const groups = [
-    { id: "custom", section: "custom-providers", label: "Custom endpoints", entries: custom },
+    { id: "custom", section: "custom-providers", label: "Custom endpoints", testLabel: "Test all custom connections (catalog only)", entries: custom },
     ...catalogGroups,
   ].map(group => ({ ...group, entries: group.entries.filter(match) }));
   const total = groups.reduce((count, group) => count + group.entries.length, 0);
@@ -367,6 +279,9 @@ function ProvidersPage() {
         </div>
         <select ref={statusRef} value={connectionsFailed ? "all" : statusFilter} disabled={connectionsFailed} onChange={event => setStatusFilter(event.target.value)} aria-label="Filter providers by connection status">
           {STATUS_FILTER_OPTIONS.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
+          <option value="healthy">Healthy</option>
+          <option value="error">Error</option>
+          <option value="unknown">Unverified</option>
           <option value="paused">Paused</option>
           <option value="restricted">Restricted or needs sign-in</option>
         </select>
@@ -418,6 +333,10 @@ function ProvidersPage() {
         );
       })}
 
+      <ConfirmModal isOpen={!!enableRequest} title="Enable provider" variant="primary" confirmText="Enable"
+        message={enableRequest && translate("Enable {count} connections for {provider}?", { count: enableRequest.targets.length, provider: enableRequest.name })}
+        onClose={() => setEnableRequest(null)}
+        onConfirm={() => updateProvider(enableRequest.providerId, enableRequest.targets, true)} />
       <AddCompatibleModal
         variant="openai"
         isOpen={showAddCompatibleModal}
@@ -477,7 +396,7 @@ const ProviderLibraryCard = memo(function ProviderLibraryCard({ providerId, prov
         </Link>
         {!provider.noAuth && !unavailable && stats.total > 0 && <div className="provider-card-toggle">
           <Toggle size="sm" checked={!allDisabled} disabled={disabled || (allDisabled && !stats.canEnable)}
-            onChange={active => onToggle(providerId, active)} aria-label={`${allDisabled ? "Enable provider" : "Disable provider"}: ${provider.name}`} />
+            onChange={active => onToggle(providerId, active, provider.name)} aria-label={`${allDisabled ? "Enable provider" : "Disable provider"}: ${provider.name}`} />
         </div>}
       </div>
     </Card>
@@ -517,6 +436,7 @@ function ProviderTestResultsView({ results }) {
       free: "Free",
       apikey: "API Key",
       provider: "Provider",
+      custom: "Custom endpoints",
       all: "All",
     }[mode] || mode;
 
@@ -537,6 +457,9 @@ function ProviderTestResultsView({ results }) {
             </div>
           )}
         </div>
+      )}
+      {mode === "custom" && items.length > 0 && (
+        <p className="text-xs text-text-muted">Catalog access only. No model requests were sent.</p>
       )}
       {items.slice(start, end).map(r => {
         const status = resultStatus(r);

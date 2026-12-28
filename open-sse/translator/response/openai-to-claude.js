@@ -1,160 +1,231 @@
 import { register } from "../index.js";
 import { FORMATS } from "../formats.js";
-import { ROLE, CLAUDE_BLOCK, MODEL_FALLBACK, OPENAI_FINISH } from "../schema/index.js";
-import { fromOpenAIFinish } from "../concerns/finishReason.js";
+import { ROLE, CLAUDE_BLOCK, CLAUDE_STOP, MODEL_FALLBACK, OPENAI_FINISH, RESPONSES_TOOL } from "../schema/index.js";
+import { fromOpenAIFinish, malformedFunctionCallFailure } from "../concerns/finishReason.js";
 import { extractReasoningText } from "../concerns/reasoning.js";
 import { chatTextFields } from "../concerns/responsesText.js";
 import { chatUsageToClaude, getCacheCreationUsage, toOpenAIUsage } from "../concerns/usage.js";
 import { mergeUsageSnapshot } from "../../utils/usageTracking.js";
 import { isCompleteToolName } from "../../utils/toolCompressor.js";
-import { parseChatToolInput } from "../../utils/chatToolCalls.js";
+import { blocksChatToolFinish, chatToolSnapshot, createChatToolCollector, isCompleteChatTool, parseChatToolInput } from "../../utils/chatToolCalls.js";
+import { messagesToolSlot } from "../../utils/chatDelta.js";
+import { SSE_LIMITS } from "../../utils/sse.js";
 
-// Sanitize tool call arguments to fix bad params from non-Anthropic models
-function sanitizeToolArgs(argsJson, final) {
-  try {
-    const args = JSON.parse(argsJson);
-    const before = JSON.stringify(args);
-    sanitizeReadArgs(args);
-    const after = JSON.stringify(args);
-    return before === after ? argsJson : after;
-  } catch {
-    // At the actual boundary preserve malformed bytes for the client to
-    // reject. Before then, even a closing brace may belong to a nested value.
-    return final ? argsJson : null;
+export function invalidClaudeTool() {
+  const { error } = malformedFunctionCallFailure();
+  throw Object.assign(new Error(error.message), { code: error.code });
+}
+
+// The Chat custom-tool payload is literal text, not serialized function JSON.
+// In particular a real empty string is different from missing input.
+export function messagesToolInput(call, ids, interrupted) {
+  // A complete object can precede a length limit (including a signed
+  // Gemini invocation). There is no such evidence for freeform text.
+  if (interrupted === OPENAI_FINISH.CONTENT_FILTER || (interrupted && call?.custom)) return null;
+  const input = call?.custom ? { input: call.custom.input } : parseChatToolInput(call?.function?.arguments);
+  if (!isCompleteChatTool(call, input) || ids.has(call.id)) {
+    if (interrupted) return null;
+    invalidClaudeTool();
   }
+  ids.add(call.id);
+  return input;
 }
 
-function sanitizeReadArgs(args) {
-  if (typeof args.limit === "string" && /^\d+$/.test(args.limit)) args.limit = Number(args.limit);
-  if (typeof args.offset === "string" && /^-?\d+$/.test(args.offset)) args.offset = Number(args.offset);
+export function interruptedChatFinish(choice, refusal) {
+  const native = typeof choice.native_finish_reason === "string" ? choice.native_finish_reason.toLowerCase() : null;
+  if (choice.finish_reason === OPENAI_FINISH.CONTENT_FILTER || native === OPENAI_FINISH.CONTENT_FILTER ||
+      native === CLAUDE_STOP.REFUSAL || refusal) return OPENAI_FINISH.CONTENT_FILTER;
+  if (choice.finish_reason === OPENAI_FINISH.LENGTH || native === OPENAI_FINISH.LENGTH ||
+      native === CLAUDE_STOP.MAX_TOKENS || native === CLAUDE_STOP.CONTEXT_LIMIT) return OPENAI_FINISH.LENGTH;
+  return null;
+}
 
-  if (typeof args.limit === "number") {
-    if (args.limit > 2000) args.limit = 2000;
-    if (args.limit < 1) delete args.limit;
+// Only the Read compatibility adapter edits input. Preserve the provider's
+// original serialization when none of those fields needs a correction.
+export function normalizeReadInput(args) {
+  let { limit, offset, pages } = args;
+  if (typeof limit === "string" && /^\d+$/.test(limit)) limit = Number(limit);
+  if (typeof offset === "string" && /^-?\d+$/.test(offset) && Number.isSafeInteger(Number(offset))) offset = Number(offset);
+  if (typeof limit === "number") limit = limit < 1 ? undefined : Math.min(limit, 2000);
+  if (typeof offset === "number" && offset < 0) offset = 0;
+  if (pages !== undefined && !(typeof args.file_path === "string" && args.file_path.toLowerCase().endsWith(".pdf") &&
+      typeof pages === "string" && /^\d+(?:-\d+)?$/.test(pages))) pages = undefined;
+  if (limit === args.limit && offset === args.offset && pages === args.pages) return args;
+  const normalized = { ...args };
+  if (limit === undefined) delete normalized.limit;
+  else normalized.limit = limit;
+  if (offset !== undefined) normalized.offset = offset;
+  if (pages === undefined) delete normalized.pages;
+  if (!Object.keys(normalized).length) invalidClaudeTool();
+  return normalized;
+}
+
+function stopText(state, results) {
+  if (!state.claudeTextType) return;
+  results.push({ type: "content_block_stop", index: state.nextBlockIndex - 1 });
+  state.claudeTextType = null;
+}
+
+function retainText(state, parts, text) {
+  state.claudePendingChars = (state.claudePendingChars || 0) + text.length;
+  state.claudePendingParts = (state.claudePendingParts || 0) + 1;
+  if (state.claudePendingChars > SSE_LIMITS.eventChars || state.claudePendingParts > SSE_LIMITS.outputItems) {
+    throw new RangeError("Pending Messages content exceeds limit");
   }
-  if (typeof args.offset === "number" && args.offset < 0) args.offset = 0;
+  parts.push(text);
+}
 
-  if ("pages" in args && !isValidPdfPagesArg(args.file_path, args.pages)) {
-    delete args.pages;
+function emitText(state, type, text, results) {
+  if (!text) return;
+  const thinking = type === CLAUDE_BLOCK.THINKING;
+  // Claude accepts whitespace inside real reasoning, not a blank thinking
+  // block. Keep an undecided prefix only until the next block transition.
+  if (thinking && state.claudeTextType !== type && !/\S/.test(text)) {
+    retainText(state, state.claudeThinkingPrefix ??= [], text);
+    return;
   }
-}
-
-function isValidPdfPagesArg(filePath, pages) {
-  return typeof filePath === "string" &&
-    filePath.toLowerCase().endsWith(".pdf") &&
-    typeof pages === "string" &&
-    /^\d+(?:-\d+)?$/.test(pages);
-}
-
-// Helper: stop thinking block if started
-function stopThinkingBlock(state, results) {
-  if (!state.thinkingBlockStarted) return;
-  results.push({
-    type: "content_block_stop",
-    index: state.thinkingBlockIndex
-  });
-  state.thinkingBlockStarted = false;
-}
-
-// Helper: stop text block if started
-function stopTextBlock(state, results) {
-  if (!state.textBlockStarted || state.textBlockClosed) return;
-  state.textBlockClosed = true;
-  results.push({
-    type: "content_block_stop",
-    index: state.textBlockIndex
-  });
-  state.textBlockStarted = false;
-}
-
-function flushToolArguments(state, index, tool, results) {
-  const parts = state.toolArgBuffers?.get(index);
-  if (tool.name === "Read" || !parts?.length) return;
-  const partial_json = parts.join("");
-  // Keep references only through the first finish. Ordinary deltas still
-  // stream immediately; a partial object must not close its owning block.
-  if (!state.claudeFinishPending && (!state.targetFormat || state.targetFormat === FORMATS.OPENAI)) {
-    (tool.sentParts ??= []).push(partial_json);
+  if (state.claudeThinkingPrefix) {
+    if (thinking) text = state.claudeThinkingPrefix.join("") + text;
+    state.claudeThinkingPrefix = null;
   }
-  results.push({ type: "content_block_delta", index: tool.blockIndex,
-    delta: { type: "input_json_delta", partial_json } });
-  state.toolArgBuffers.delete(index);
-}
-
-function startPendingTools(state, results, finishing = false) {
-  // Started tools are immutable. Retain only the unresolved opener frontier so
-  // fragmented arguments do not rescan every earlier parallel tool.
-  for (const [index, tool] of state.pendingClaudeToolStarts || []) {
-    if (!tool.ids.length || !tool.name || (!finishing && !tool.ready)) break;
-    tool.started = true;
-    tool.id = tool.ids.join("");
-    tool.ids = null;
-    tool.name = state.toolNameMap?.get(tool.name) || tool.name;
-    state.pendingClaudeToolStarts.delete(index);
-    results.push({ type: "content_block_start", index: tool.blockIndex,
-      content_block: { type: CLAUDE_BLOCK.TOOL_USE, id: tool.id, name: tool.name, input: {} } });
-    flushToolArguments(state, index, tool, results);
+  if (state.claudeTextType !== type) {
+    stopText(state, results);
+    state.claudeTextType = type;
+    results.push({ type: "content_block_start", index: state.nextBlockIndex++,
+      content_block: thinking ? { type, thinking: "" } : { type, text: "" } });
   }
+  results.push({ type: "content_block_delta", index: state.nextBlockIndex - 1,
+    delta: thinking ? { type: "thinking_delta", thinking: text } : { type: "text_delta", text } });
 }
 
-function closeClaudeBlocks(state, results, final) {
-  stopThinkingBlock(state, results);
-  stopTextBlock(state, results);
-  startPendingTools(state, results, true);
-  for (const [index, tool] of state.toolCalls) {
-    if (!tool.started || tool.closed) continue;
-    if (tool.name === "Read") {
-      const parts = state.toolArgBuffers?.get(index);
-      if (parts?.length) {
-        const partial_json = sanitizeToolArgs(parts.join(""), final);
-        if (partial_json === null) continue;
-        results.push({ type: "content_block_delta", index: tool.blockIndex,
-          delta: { type: "input_json_delta", partial_json } });
-        state.toolArgBuffers.delete(index);
-      } else if (!final) continue;
-    } else if (!final && (!state.targetFormat || state.targetFormat === FORMATS.OPENAI)) {
-      const input = tool.sentParts?.join("");
-      tool.sentParts = null;
-      if (!parseChatToolInput(input)) continue;
+function appendText(state, type, text, results) {
+  if (!text) return;
+  const pending = state.claudeBlocks;
+  if (!pending) return emitText(state, type, text, results);
+  let run = pending.at(-1);
+  if (run.type !== type) pending.push(run = { type, parts: [] });
+  retainText(state, run.parts, text);
+}
+
+function startTool(state, tool, id, name, results) {
+  tool.blockIndex = state.nextBlockIndex++;
+  results.push({ type: "content_block_start", index: tool.blockIndex,
+    content_block: { type: CLAUDE_BLOCK.TOOL_USE, id, name, input: {} } });
+}
+
+function emitArguments(results, index, partial_json) {
+  results.push({ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json } });
+}
+
+// Messages permits one active block. Stream the first ordinary tool's input
+// immediately, but keep interleaved text and parallel calls in first-seen
+// order until the owning block can really close. All fragments stay bounded.
+function captureTools(state, calls, results) {
+  if (!Array.isArray(calls)) invalidClaudeTool();
+  state.collectClaudeTool ??= createChatToolCollector();
+  for (const raw of calls) {
+    if (!raw) continue;
+    const call = raw.index == null || state.claudeSlots
+      ? messagesToolSlot(state.claudeSlots ??= {}, raw, index => state.toolCalls.has(index)) : raw;
+    if (!call) continue;
+    const tool = state.collectClaudeTool(state.toolCalls, call);
+    if (!tool.type) {
+      state.claudeThinkingPrefix = null;
+      stopText(state, results);
+      tool.type = CLAUDE_BLOCK.TOOL_USE;
+      (state.claudeBlocks ??= []).push(tool);
     }
-    tool.closed = true;
-    results.push({ type: "content_block_stop", index: tool.blockIndex });
+    if (tool !== state.claudeBlocks[0] || tool.invalid || tool.kind === RESPONSES_TOOL.CUSTOM) continue;
+    const args = call.function?.arguments;
+    if (tool.blockIndex !== undefined) {
+      // The immutable opener already belongs to this ID and name.
+      if (call.id || call.function?.name) tool.invalid = true;
+      else if (args) emitArguments(results, tool.blockIndex, args);
+      continue;
+    }
+    if (tool.hasObjectStart == null && args && /\S/.test(args)) tool.hasObjectStart = args.trimStart()[0] === "{";
+    if (!tool.hasObjectStart || !tool.ids.length || !tool.names.length || tool.waitForBoundary || state.claudeInterrupted) continue;
+    if (tool.waitingForName && !call.function?.name) continue;
+    const name = tool.names.join("");
+    tool.waitingForName = !name.trim() || !isCompleteToolName(state, name, true);
+    if (tool.waitingForName) continue;
+    const id = tool.ids.join("");
+    if (!id.trim()) continue;
+    const restored = state.toolNameMap?.get(name) || name;
+    if (restored === "Read") { tool.waitForBoundary = true; continue; }
+    startTool(state, tool, id, restored, results);
+    for (const part of tool.arguments) emitArguments(results, tool.blockIndex, part);
   }
+}
+
+function finishBlocks(state, results, interrupted) {
+  stopText(state, results);
+  if (!state.claudeBlocks) return;
+  const ids = new Set();
+  for (const block of state.claudeBlocks) {
+    if (block.type !== CLAUDE_BLOCK.TOOL_USE) {
+      emitText(state, block.type, block.parts.join(""), results);
+      stopText(state, results);
+      continue;
+    }
+    state.claudeThinkingPrefix = null;
+    if (block.invalid && !interrupted) invalidClaudeTool();
+    const call = chatToolSnapshot(block);
+    const input = !block.invalid && messagesToolInput(call, ids, interrupted);
+    if (input && block.blockIndex === undefined) {
+      const name = call.custom?.name ?? call.function.name;
+      if (!isCompleteToolName(state, name, true) && !state.declaredToolNames?.has(name) &&
+          !state.toolNameMap?.has(name) && !state.customToolNames?.has(name)) {
+        if (interrupted) continue;
+        invalidClaudeTool();
+      }
+      const restored = state.toolNameMap?.get(name) || name;
+      startTool(state, block, call.id, restored, results);
+      if (call.custom) emitArguments(results, block.blockIndex, JSON.stringify(input));
+      else if (restored === "Read") {
+        const normalized = normalizeReadInput(input);
+        emitArguments(results, block.blockIndex, normalized === input ? call.function.arguments : JSON.stringify(normalized));
+      } else for (const part of block.arguments) emitArguments(results, block.blockIndex, part);
+    }
+    if (block.blockIndex !== undefined) results.push({ type: "content_block_stop", index: block.blockIndex });
+  }
+  state.claudeBlocks = null;
+  state.toolCalls.clear();
 }
 
 function emitClaudeTerminal(state) {
   if (!state.claudeFinishPending || state.claudeTerminalEmitted) return null;
   state.claudeTerminalEmitted = true;
-  const finishReason = state.claudeFinishPending;
-  state.claudeFinishPending = null;
+  let finish = state.claudeInterrupted || state.claudeFinishPending;
+  if (state.claudeSlots?.invalid || (!state.claudeInterrupted && finish === OPENAI_FINISH.TOOL_CALLS && !state.claudeBlocks)) invalidClaudeTool();
+  if (state.claudeBlocks && !state.claudeRepairBlocked && [OPENAI_FINISH.STOP, "other"].includes(finish)) {
+    finish = OPENAI_FINISH.TOOL_CALLS;
+  }
   const results = [];
-  closeClaudeBlocks(state, results, true);
-  state.toolArgBuffers?.clear();
+  finishBlocks(state, results, state.claudeInterrupted);
+  state.finishReason = finish;
   results.push(
-    { type: "message_delta", delta: { stop_reason: convertFinishReason(finishReason) }, usage: state.claudeUsage || {} },
+    { type: "message_delta", delta: { stop_reason: fromOpenAIFinish(finish, FORMATS.CLAUDE) }, usage: state.claudeUsage || {} },
     { type: "message_stop" },
   );
   return results;
 }
 
-// Convert OpenAI stream chunk to Claude format
 export function openaiToClaudeResponse(chunk, state) {
   if (!chunk) return emitClaudeTerminal(state);
-
+  if (state.claudeTerminalEmitted) return null;
   const results = [];
 
   // Split usage-only frames can arrive before or after the finish. Merge on
   // the inclusive side, then subtract cache reads/creation exactly once. Keep
   // OpenAI-only write lifetimes in accounting, never in the Messages buckets.
-  const report = chunk.usage || chunk.x_groq?.usage;
-  if (report) {
+  if (chunk.usage || chunk.x_groq?.usage) {
     const usage = mergeUsageSnapshot(state.claudeChatUsage, chunk);
     if (usage && usage !== state.claudeChatUsage) {
       state.claudeChatUsage = usage;
       state.usage = toOpenAIUsage(usage, "openai");
       state.claudeUsage = chatUsageToClaude(state.usage);
-      // A Messages consumer merges deltas into the opening usage. Omission
-      // would leave that consumer holding a superseded positive cache bucket.
+      // Omission would leave a Messages consumer holding a superseded bucket.
       if (state.claudeStartUsage?.cache_read_input_tokens && usage.cached_tokens === 0) {
         state.claudeUsage.cache_read_input_tokens = 0;
       }
@@ -163,22 +234,14 @@ export function openaiToClaudeResponse(chunk, state) {
       }
     }
   }
-  const completeUsage = (report?.prompt_tokens !== undefined || report?.input_tokens !== undefined) &&
-    (report?.completion_tokens !== undefined || report?.output_tokens !== undefined);
-  // Messages carries one answer. Never splice a multiplexed sibling's tool
-  // deltas or terminal into choice zero when a provider changes frame order.
   const choice = chunk.choices?.find(item => (item.index ?? 0) === 0);
-  if (!choice) return completeUsage ? emitClaudeTerminal(state) : null;
+  if (!choice) return null;
   const delta = choice.delta || {};
-  if (state.claudeTerminalEmitted) return null;
-  // First chunk - ALWAYS send message_start first
   if (!state.messageStartSent) {
     state.messageStartSent = true;
     state.messageId = chunk.id?.replace("chatcmpl-", "") || `msg_${Date.now()}`;
     if (!state.messageId || state.messageId === "chat" || state.messageId.length < 8) {
-      state.messageId = chunk.extend_fields?.requestId ||
-        chunk.extend_fields?.traceId ||
-        `msg_${Date.now()}`;
+      state.messageId = chunk.extend_fields?.requestId || chunk.extend_fields?.traceId || `msg_${Date.now()}`;
     }
     state.model = state.responseModel || state.model || chunk.model || MODEL_FALLBACK;
     state.nextBlockIndex = 0;
@@ -187,13 +250,8 @@ export function openaiToClaudeResponse(chunk, state) {
     results.push({
       type: "message_start",
       message: {
-        id: state.messageId,
-        type: "message",
-        role: ROLE.ASSISTANT,
-        model: state.model,
-        content: [],
-        stop_reason: null,
-        stop_sequence: null,
+        id: state.messageId, type: "message", role: ROLE.ASSISTANT, model: state.model,
+        content: [], stop_reason: null, stop_sequence: null,
         usage: { input_tokens: initialUsage?.input_tokens ?? 0, output_tokens: 0,
           ...(initialUsage?.cache_read_input_tokens ? { cache_read_input_tokens: initialUsage.cache_read_input_tokens } : {}),
           ...(initialUsage?.cache_creation_input_tokens ? { cache_creation_input_tokens: initialUsage.cache_creation_input_tokens } : {}),
@@ -204,106 +262,20 @@ export function openaiToClaudeResponse(chunk, state) {
     });
   }
 
-  // Handle reasoning (thinking) across vendor shapes - GLM/DeepSeek/Qwen/MiniMax/etc.
-  const reasoningContent = extractReasoningText(delta);
-  if (reasoningContent) {
-    stopTextBlock(state, results);
-
-    if (!state.thinkingBlockStarted) {
-      state.thinkingBlockIndex = state.nextBlockIndex++;
-      state.thinkingBlockStarted = true;
-      results.push({
-        type: "content_block_start",
-        index: state.thinkingBlockIndex,
-        content_block: { type: CLAUDE_BLOCK.THINKING, thinking: "" }
-      });
-    }
-
-    results.push({
-      type: "content_block_delta",
-      index: state.thinkingBlockIndex,
-      delta: { type: "thinking_delta", thinking: reasoningContent }
-    });
-  }
-
-  // Messages has text blocks and a refusal stop reason, not a refusal text block.
   const { content, refusal } = chatTextFields(delta);
-  const textContent = (typeof content === "string" ? content : "") + (typeof refusal === "string" ? refusal : "");
-  if (textContent) {
-    stopThinkingBlock(state, results);
+  appendText(state, CLAUDE_BLOCK.THINKING, extractReasoningText(delta), results);
+  if (typeof content === "string") appendText(state, CLAUDE_BLOCK.TEXT, content, results);
+  if (typeof refusal === "string") appendText(state, CLAUDE_BLOCK.TEXT, refusal, results);
 
-    if (!state.textBlockStarted) {
-      state.textBlockIndex = state.nextBlockIndex++;
-      state.textBlockStarted = true;
-      state.textBlockClosed = false;
-      results.push({
-        type: "content_block_start",
-        index: state.textBlockIndex,
-        content_block: { type: CLAUDE_BLOCK.TEXT, text: "" }
-      });
-    }
-
-    results.push({
-      type: "content_block_delta",
-      index: state.textBlockIndex,
-      delta: { type: "text_delta", text: textContent }
-    });
-  }
-
-  // Chat names can be fragmented independently of ids/arguments. Reserve block
-  // order on first sight, but publish each immutable native start only once its
-  // name is complete (the first argument, an exact declaration, or terminal).
-  if (delta?.tool_calls) {
-    const activeTools = new Map();
-    for (const tc of delta.tool_calls) {
-      const idx = tc.index ?? 0;
-      let tool = state.toolCalls.get(idx);
-      if (tool?.closed) continue;
-      if (!tool) {
-        stopThinkingBlock(state, results);
-        stopTextBlock(state, results);
-        tool = { ids: [], name: "", blockIndex: state.nextBlockIndex++, started: false, ready: false };
-        state.toolCalls.set(idx, tool);
-        (state.pendingClaudeToolStarts ??= new Map()).set(idx, tool);
-      }
-      if (!tool.started) {
-        if (tc.id) tool.ids.push(tc.id);
-        if (tc.function?.name) tool.name += tc.function.name;
-        tool.ready = isCompleteToolName(state, tool.name, !!tc.function?.arguments || state.toolArgBuffers?.has(idx));
-      }
-      if (typeof tc.function?.arguments === "string" && tc.function.arguments) {
-        state.toolArgBuffers ??= new Map();
-        let parts = state.toolArgBuffers.get(idx);
-        if (!parts) { parts = []; state.toolArgBuffers.set(idx, parts); }
-        parts.push(tc.function.arguments);
-        if (tool.started && tool.name !== "Read") activeTools.set(idx, tool);
-      }
-    }
-    // Preserve native block order even when a single Chat delta lists active
-    // tools in reverse order; untouched tools need no work.
-    const ordered = activeTools.size > 1
-      ? [...activeTools].sort((left, right) => left[1].blockIndex - right[1].blockIndex) : activeTools;
-    for (const [index, tool] of ordered) flushToolArguments(state, index, tool, results);
-    startPendingTools(state, results);
-  }
-
-  // Preserve the usual block-stop timing for complete inputs. Only partial
-  // tool calls wait for the real usage trailer or stream boundary.
-  if (choice.finish_reason && !state.claudeFinishPending) {
-    closeClaudeBlocks(state, results, false);
-    state.finishReason = choice.finish_reason;
-    state.claudeFinishPending = choice.finish_reason;
-  } else if (choice.finish_reason === OPENAI_FINISH.CONTENT_FILTER ||
-      (choice.finish_reason === OPENAI_FINISH.LENGTH && state.claudeFinishPending !== OPENAI_FINISH.CONTENT_FILTER)) {
-    // A later explicit refusal/truncation overrides a premature tool finish.
-    state.finishReason = state.claudeFinishPending = choice.finish_reason;
-  }
-  if (state.claudeFinishPending && completeUsage && !state.toolCalls.size) results.push(...emitClaudeTerminal(state));
-
+  const interrupted = interruptedChatFinish(choice, refusal);
+  if (interrupted && state.claudeInterrupted !== OPENAI_FINISH.CONTENT_FILTER) state.claudeInterrupted = interrupted;
+  state.claudeRepairBlocked ||= blocksChatToolFinish(choice);
+  if (delta.tool_calls != null) captureTools(state, delta.tool_calls, results);
+  // Chat providers can repeat a preliminary finish, deliver more arguments,
+  // correct cumulative usage or send a real error. The transport owns the
+  // bounded trailer grace and calls us with null at the actual boundary.
+  if (choice.finish_reason) state.claudeFinishPending ||= choice.finish_reason;
   return results.length > 0 ? results : null;
 }
 
-const convertFinishReason = (reason) => fromOpenAIFinish(reason, "claude");
-
-// Register
 register(FORMATS.OPENAI, FORMATS.CLAUDE, null, openaiToClaudeResponse);

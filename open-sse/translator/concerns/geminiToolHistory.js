@@ -92,10 +92,12 @@ export function normalizeGeminiToolHistory(contents, path) {
     if (!record(turn) || (turn.parts != null && !Array.isArray(turn.parts))) invalidHistory(path);
     let next;
     let hasResponse = false;
+    let serverTool = false;
     for (let position = 0; position < (turn.parts?.length || 0); position++) {
       const source = turn.parts[position];
       // Normalize carriers before the Chat pivot can discard Part metadata.
-      let part = normalizeThoughtSignaturePart(source, `${path}[${index}].parts[${position}]`);
+      let part = normalizeThoughtSignaturePart(source, `${path}[${index}].parts[${position}]`, !next);
+      if (part.toolCall || part.toolResponse) serverTool = true;
       const { functionCall: call, functionResponse: response } = part;
       if (call !== undefined) (next ??= []).push({ part, index, position });
       if (response !== undefined) {
@@ -109,7 +111,7 @@ export function normalizeGeminiToolHistory(contents, path) {
       }
       if (source !== part) replace(index, position, part);
     }
-    const canonicalRole = googleHistoryRole(turn, !!next, hasResponse, `${path}[${index}].role`);
+    const canonicalRole = googleHistoryRole(turn, !!next, hasResponse, `${path}[${index}].role`, serverTool);
     if (turn.role !== canonicalRole) own(index).role = canonicalRole;
     if (next && calls && !replies && previousRole === GEMINI_ROLE.MODEL) {
       // Some clients send one model content per parallel call.
@@ -157,10 +159,30 @@ export function geminiToolHistory(contents) {
     for (const part of content.parts || []) if (part.functionCall?.id) reserved.add(part.functionCall.id);
   }
   let index = 0;
+  let newBatch = false;
   for (const content of contents || []) {
-    for (const part of content.parts || []) {
+    if (!content.parts?.length) continue;
+    // A hybrid Content may include replies to the previous step and calls
+    // for the next. Match the former before registering any new occurrences.
+    for (const part of content.parts) {
+      const response = part.functionResponse;
+      if (!response) continue;
+      const responseId = response.id;
+      const match = responseId ? takePending(pendingById, responseId) : takePending(pendingByName, response.name);
+      ids.set(part, match ? match.id : responseId || `call_${response.name}`);
+      newBatch = true;
+    }
+    if (content.role === GEMINI_ROLE.USER) newBatch = true;
+    for (const part of content.parts) {
       const call = part.functionCall;
       if (call) {
+        // Never pair a reused ID with an unanswered, signed call from a
+        // previous step. Adjacent model turns can still form one batch.
+        if (newBatch) {
+          pendingById.clear();
+          pendingByName.clear();
+          newBatch = false;
+        }
         const base = call.id || `call_${call.name}`;
         let rawId = base;
         let suffix = nextSuffixByBase.get(base) || 2;
@@ -173,12 +195,6 @@ export function geminiToolHistory(contents) {
         const pending = { id, matched: false };
         appendPending(pendingById, call.id, pending);
         appendPending(pendingByName, call.name, pending);
-      }
-      const response = part.functionResponse;
-      if (response) {
-        const responseId = response.id;
-        const match = responseId ? takePending(pendingById, responseId) : takePending(pendingByName, response.name);
-        ids.set(part, match ? match.id : responseId || `call_${response.name}`);
       }
     }
   }

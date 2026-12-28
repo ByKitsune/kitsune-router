@@ -75,6 +75,22 @@ for (const provider of ["antigravity", "gemini-cli"]) {
       expect(io.execute).not.toHaveBeenCalled();
     });
 
+    it.each([
+      [{ scope: "openid email" }, 403],
+      [{ expiresAt: "2000-01-01T00:00:00Z" }, 401],
+    ])("does not let diagnostic JSON override the selected grant %#", async (grant, status) => {
+      io.read.mockResolvedValue([{ ...account, ...grant }]);
+      const response = await send(provider, {
+        scope: "https://www.googleapis.com/auth/cloud-platform", expiresAt: "2090-01-01T00:00:00Z",
+        googleAccount: { scope: "https://www.googleapis.com/auth/cloud-platform" }, request: {},
+      });
+      expect(response.status).toBe(status);
+      expect(io.fetch).not.toHaveBeenCalled();
+      expect(io.execute).not.toHaveBeenCalled();
+      expect(io.refresh).not.toHaveBeenCalled();
+      expect(io.save).not.toHaveBeenCalled();
+    });
+
     it("rejects edits and stale project bindings", async () => {
       expect((await send(provider, { model: "other" })).status).toBe(400);
       expect((await send(provider, { project: "other" })).status).toBe(400);

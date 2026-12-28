@@ -10,6 +10,7 @@
  * filters by service kind; a picker hint alone is not an account denial.
  */
 
+import { isDeepStrictEqual } from "node:util";
 import { proxyAwareFetch } from "../utils/proxyFetch.js";
 import { GITHUB_COPILOT } from "../config/appConstants.js";
 import { refreshCopilotToken } from "./tokenRefresh.js";
@@ -20,11 +21,12 @@ import { refreshPolicy, validToken } from "./tokenRefresh/grant.js";
 import { safeRefreshErrorType } from "../utils/oauthDiagnostics.js";
 import {
   MODEL_CATALOG_CACHE_TTL_MS,
-  MODEL_CATALOG_MAX_BYTES,
   MODEL_CATALOG_MAX_CACHE_BYTES,
   MODEL_CATALOG_MAX_CACHE_ENTRIES,
 } from "../config/modelCatalog.js";
-import { readModelCatalogResponse } from "../utils/modelCatalog.js";
+import { catalogModelFields, readCatalogPage, shareCatalogRead } from "../utils/modelCatalog.js";
+import { retryVetoed } from "../config/accountTransport.js";
+import { unmarkedManagedRelayDenials } from "../config/managedRelay.js";
 import { getDbImportGeneration } from "../../src/lib/db/helpers/importGeneration.js";
 
 const MODELS_URL = "https://api.githubcopilot.com/models";
@@ -44,8 +46,12 @@ function sweepExpired() {
   for (const [key, entry] of catalogCache) if (entry.expiresAt <= now) removeCached(key);
 }
 
-function remember(key, result, routes) {
-  const bytes = Buffer.byteLength(JSON.stringify(result));
+function remember(scope, allowRefresh, result, { routes, hiddenBytes }) {
+  const key = `${scope}:${allowRefresh}`;
+  // A newer complete authorized listing supersedes older evidence for this
+  // same grant, even if the previous lookup had different renewal rights.
+  removeCached(`${scope}:${!allowRefresh}`);
+  const bytes = Buffer.byteLength(JSON.stringify(result)) + hiddenBytes;
   sweepExpired();
   removeCached(key);
   if (bytes > MODEL_CATALOG_MAX_CACHE_BYTES) return;
@@ -68,13 +74,9 @@ function buildHeaders(token) {
   };
 }
 
-async function fetchCatalogRaw(token, signal, proxyOptions = null) {
-  signal?.throwIfAborted();
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-  const requestSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-  try {
-    requestSignal.throwIfAborted();
+function fetchCatalogRaw(scope, token, signal, proxyOptions) {
+  const key = `copilot:${copilotCatalog.generation}:${copilotCatalog.imported}:${scope}`;
+  return shareCatalogRead(key, signal, FETCH_TIMEOUT_MS, async requestSignal => {
     const response = await proxyAwareFetch(MODELS_URL, {
       method: "GET",
       redirect: "error",
@@ -82,25 +84,17 @@ async function fetchCatalogRaw(token, signal, proxyOptions = null) {
       cache: "no-store",
       signal: requestSignal,
     }, proxyOptions);
-    if (requestSignal.aborted || !response.ok || response.status === 206 || response.headers.has("content-range")) {
+    if (requestSignal.aborted || !response.ok || response.redirected) {
       void response.body?.cancel().catch(() => {});
       requestSignal.throwIfAborted();
-      const err = new Error(`Copilot /models returned ${response.status}`);
+      const err = new Error("Copilot model catalog unavailable");
       err.status = response.status;
+      err.allowRefresh = !response.redirected && !unmarkedManagedRelayDenials.has(response) && !retryVetoed(response);
       throw err;
     }
-    const budget = { remaining: MODEL_CATALOG_MAX_BYTES };
-    const data = await readModelCatalogResponse(response, requestSignal, budget);
-    const length = response.headers.get("content-length");
-    const encoding = response.headers.get("content-encoding");
-    if (length !== null && (!encoding || encoding.toLowerCase() === "identity") &&
-      (!/^\d+$/.test(length) || Number(length) !== MODEL_CATALOG_MAX_BYTES - budget.remaining)) return null;
-    if (!Array.isArray(data?.data) || data.error || data.has_more === true || data.nextPageToken || data.next_page_token
-      || data.partial === true || data.complete === false) return null;
-    return data.data;
-  } finally {
-    clearTimeout(timeoutId);
-  }
+    const data = await readCatalogPage(response, requestSignal);
+    return Array.isArray(data?.data) ? expandCatalog(data.data) : null;
+  });
 }
 
 function tokenLimit(value) {
@@ -113,35 +107,39 @@ function tokenLimit(value) {
 function expandCatalog(raw) {
   const models = [];
   const routes = new Map();
-  const seen = new Set();
-  let complete = true;
+  const seen = new Map();
+  let hiddenBytes = 0;
   for (const row of raw) {
     const id = row?.id;
     const type = row?.capabilities?.type;
     if (typeof id !== "string" || !id || /\s/.test(id) || typeof type !== "string" || !type ||
       (row.policy != null && typeof row.policy.state !== "string")) {
-      complete = false;
+      return null;
+    }
+    const policy = row.policy?.state ?? "enabled";
+    const prior = seen.get(id);
+    if (prior && (prior.type !== type || prior.policy !== policy)) return null;
+    if (!prior) seen.set(id, { type, policy });
+    if (policy !== "enabled") {
+      if (!prior && type === "chat" && policy === "disabled") {
+        routes.set(id, { disabled: true });
+        hiddenBytes += Buffer.byteLength(id) + 32;
+      }
       continue;
     }
-    if (seen.has(id) || (row.policy && row.policy.state !== "enabled")) continue;
     const name = typeof row.name === "string" && row.name ? row.name : id;
     if (type === "embeddings") {
-      seen.add(id);
-      models.push({ id, name, kind: "embedding" });
+      if (!prior) models.push({ id, name, kind: "embedding", ...catalogModelFields(row) });
       continue;
     }
     if (type !== "chat") continue;
     let formats;
     if (row.supported_endpoints !== undefined) {
       if (!Array.isArray(row.supported_endpoints) || !row.supported_endpoints.every(value => typeof value === "string")) {
-        complete = false;
-        continue;
+        return null;
       }
       formats = copilotFormats(id, row.supported_endpoints);
-      if (!formats.length) continue; // WebSocket-only routes are not HTTP Responses.
     }
-    seen.add(id);
-
     const { limits, supports } = row.capabilities;
     const contextLength = tokenLimit(limits?.max_context_window_tokens);
     const maxInputTokens = tokenLimit(limits?.max_prompt_tokens);
@@ -168,19 +166,33 @@ function expandCatalog(raw) {
       }
     }
 
-    routes.set(id, {
+    const route = {
       formats, capabilities: Object.freeze(caps),
       streaming: typeof supports?.streaming === "boolean" ? supports.streaming : undefined,
-    });
+    };
+    // Never let row order decide whether an inference POST is permitted.
+    // Ignore unrelated presentation and billing metadata when comparing rows.
+    if (prior) {
+      if (!isDeepStrictEqual(routes.get(id), route)) return null;
+      continue;
+    }
+    routes.set(id, route);
+    if (formats?.length === 0) {
+      // A named, WebSocket-only listing is not an absent model. Keep the
+      // negative HTTP evidence private and charge it to the same cache.
+      hiddenBytes += Buffer.byteLength(id) + Buffer.byteLength(JSON.stringify(route));
+      continue;
+    }
     models.push({
       id, name,
+      ...catalogModelFields(row),
       ...(Object.keys(caps).length > 0 ? { capabilities: caps } : {}),
       ...(contextLength ? { contextLength } : {}),
       ...(maxInputTokens ? { maxInputTokens } : {}),
       ...(maxOutputTokens ? { maxOutputTokens } : {}),
     });
   }
-  return { models, routes, complete };
+  return { models, routes, hiddenBytes };
 }
 
 /**
@@ -198,7 +210,9 @@ function expandCatalog(raw) {
  * @returns {Promise<{ models: object[] } | null>}
  */
 export async function resolveCopilotModels(credentials, options = {}) {
-  if (options.signal?.aborted) return null;
+  const available = () => !options.signal?.aborted && credentials?.isActive !== false && !credentials?.providerAccessFailure
+    && credentials?.testStatus !== "restricted" && credentials?.testStatus !== "needs_reauth";
+  if (!available()) return null;
   const token = copilotToken(credentials) || credentials?.accessToken;
   if (!validToken(token)) {
     options.log?.debug?.("COPILOT_MODELS", "No copilotToken/accessToken; skipping live fetch");
@@ -211,28 +225,31 @@ export async function resolveCopilotModels(credentials, options = {}) {
   const imported = copilotCatalog.imported;
   const scope = copilotScope(credentials, options.proxyOptions);
   const allowRefresh = options.allowRefresh !== false;
-  let key = `${scope}:${allowRefresh}`;
+  let targetScope = scope;
   const selectedPolicy = refreshPolicy(credentials, options.proxyOptions);
   const proxyOptions = selectedPolicy ? { ...selectedPolicy } : null;
   const accessToken = credentials.accessToken;
-  const unchanged = () => !options.signal?.aborted && epoch === copilotCatalog.generation
+  const unchanged = () => available() && epoch === copilotCatalog.generation
     && imported === getDbImportGeneration() && scope === copilotScope(credentials, options.proxyOptions);
   sweepExpired();
   if (!options.forceRefresh) {
-    const cached = catalogCache.get(key);
+    const cached = catalogCache.get(`${scope}:${allowRefresh}`) ?? catalogCache.get(`${scope}:${!allowRefresh}`);
     if (cached) return structuredClone({ models: cached.models, complete: cached.complete });
   }
 
-  let raw;
+  let catalog;
   try {
-    raw = await fetchCatalogRaw(token, options.signal, proxyOptions);
+    catalog = await fetchCatalogRaw(scope, token, options.signal, proxyOptions);
   } catch (err) {
     if (err?.message?.includes("strictProxy=true")) throw err;
     if (!unchanged()) return null;
-    if (err?.status === 401 || err?.status === 403) removeCached(key);
+    if (err?.status === 401 || err?.status === 403) {
+      removeCached(`${scope}:true`);
+      removeCached(`${scope}:false`);
+    }
     // A policy denial is not an expired service token. Public discovery
     // cannot acquire a token, including on unauthorized responses.
-    if (allowRefresh && err?.status === 401 && accessToken) {
+    if (allowRefresh && err?.status === 401 && err.allowRefresh && accessToken) {
       options.log?.info?.("COPILOT_MODELS", `Got ${err.status}; refreshing Copilot token`);
       let refreshed;
       try {
@@ -258,9 +275,9 @@ export async function resolveCopilotModels(credentials, options = {}) {
         }
         if (!unchanged()) return null;
         try {
-          raw = await fetchCatalogRaw(refreshed.token, options.signal, proxyOptions);
           // An old service token must not inherit the replacement's evidence.
-          key = `${copilotScope({ ...credentials, copilotToken: refreshed.token }, proxyOptions)}:${allowRefresh}`;
+          targetScope = copilotScope(credentials, proxyOptions, refreshed.token);
+          catalog = await fetchCatalogRaw(targetScope, refreshed.token, options.signal, proxyOptions);
         } catch (err2) {
           if (err2?.message?.includes("strictProxy=true")) throw err2;
           options.log?.warn?.("COPILOT_MODELS", `Retry after refresh failed: ${safeRefreshErrorType(err2)}`);
@@ -276,13 +293,12 @@ export async function resolveCopilotModels(credentials, options = {}) {
     }
   }
 
-  if (!unchanged() || !raw) return null;
+  if (!unchanged() || !catalog) return null;
 
-  const { models, routes, complete } = expandCatalog(raw);
-  if (!models.length && !complete) return null;
-
-  const result = { models, complete };
-  remember(key, result, routes);
+  const result = { models: catalog.models, complete: true };
+  if (catalogCache.get(`${targetScope}:${allowRefresh}`)?.routes !== catalog.routes) {
+    remember(targetScope, allowRefresh, result, catalog);
+  }
   return structuredClone(result);
 }
 

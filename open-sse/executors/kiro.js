@@ -1,10 +1,12 @@
 import { BaseExecutor } from "./base.js";
 import { PROVIDERS } from "../config/providers.js";
 import {
-  KIRO_CODEWHISPERER_TARGET,
-  KIRO_ENDPOINT_FALLBACK_STATUSES,
-  KIRO_UNSUPPORTED_THINKING_FIELDS,
-  resolveKiroModel,
+    KIRO_CODEWHISPERER_TARGET,
+    KIRO_ENDPOINT_FALLBACK_STATUSES,
+    KIRO_REPAIR_BUFFER_MAX_BYTES,
+    KIRO_RESPONSE_POLICY,
+    KIRO_UNSUPPORTED_THINKING_FIELDS,
+    resolveKiroModelIntent,
 } from "../config/kiroConstants.js";
 import { v4 as uuidv4 } from "uuid";
 import { ManagedRelayConfigurationError } from "../config/managedRelay.js";
@@ -12,12 +14,15 @@ import { retryVetoed } from "../config/accountTransport.js";
 import { refreshKiroToken } from "../services/tokenRefresh.js";
 import { SSE_DONE, SSE_HEADERS } from "../utils/sseConstants.js";
 import { getCapabilitiesForModel } from "../providers/capabilities.js";
-import { STREAM_FIRST_CHUNK_TIMEOUT_MS } from "../config/runtimeConfig.js";
-import { assertValidAwsRegion } from "../config/awsRegions.js";
-import { captureKiroUsage, createKiroTextFilter, finishKiroUsage } from "../translator/concerns/kiroEvents.js";
+import { HTTP_STATUS, STREAM_FIRST_CHUNK_TIMEOUT_MS, STREAM_STALL_TIMEOUT_MS } from "../config/runtimeConfig.js";
+import { KIRO_DEFAULT_REGION, kiroServiceRegion } from "../config/kiroRegions.js";
+import { hasIncurredUsage } from "../utils/incurredUsage.js";
+import {
+    appendKiroToolInput, captureKiroUsage, createKiroTextFilter, finishKiroToolInput, finishKiroUsage,
+} from "../translator/concerns/kiroEvents.js";
 import { ROLE, OPENAI_BLOCK } from "../translator/schema/index.js";
 
-const KIRO_REPAIR_BUFFER_MAX_BYTES = 8 * 1024 * 1024;
+const NON_WIRE_FIELDS = [...KIRO_UNSUPPORTED_THINKING_FIELDS, "model", "systemPrompt", "_toolNameMap"];
 const KIRO_REPAIR_HEARTBEAT_MS = 10_000;
 const KIRO_SHORT_FINAL_MAX_CHARS = 800;
 const EVENTSTREAM_MAX_MESSAGE_BYTES = 24 * 1024 * 1024;
@@ -36,7 +41,7 @@ const KIRO_EVENT_TYPES = new Set([
   "usageEvent"
 ]);
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
+const decoder = new TextDecoder("utf-8", { fatal: true });
 const CRC32_TABLE = Uint32Array.from({ length: 256 }, (_, index) => {
   let value = index;
   for (let bit = 0; bit < 8; bit++) {
@@ -130,8 +135,10 @@ async function readResponsePrefix(response, signal, maxBytes, timeoutMs) {
     }
   } finally {
     void reader.cancel("bounded Kiro retry error body").catch(() => {});
+    reader.releaseLock();
   }
-  return decoder.decode(concatChunks(chunks, totalBytes));
+  // The diagnostic prefix may deliberately end mid-codepoint.
+  return new TextDecoder().decode(concatChunks(chunks, totalBytes));
 }
 
 // The instruction goes into the current user turn, never into a top-level
@@ -150,7 +157,10 @@ function appendRepairInstruction(body, kind) {
 }
 
 function normalizeStopReason(value) {
-  const reason = String(value || "").trim().replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase().replace(/[\s-]+/g, "_");
+  if (value == null || value === "") return null;
+  if (typeof value !== "string" || value.length > 96) return "unknown";
+  const reason = value.trim().replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase().replace(/[\s-]+/g, "_");
+  if (!/^[a-z][a-z_0-9]*$/.test(reason)) return "unknown";
   if (["endturn", "end_turn", "stop", "stop_sequence"].includes(reason)) return "end_turn";
   if (["tooluse", "tool_use", "tool_calls"].includes(reason)) return "tool_use";
   if (["maxtokens", "max_tokens", "max_output_tokens", "length"].includes(reason)) return "max_tokens";
@@ -207,7 +217,7 @@ function isShortFutureAction(value) {
 
 function encodeSSEError(code, message, details, usage) {
   return encoder.encode(`data: ${JSON.stringify({
-    error: { message, type: "upstream_error", code, ...(details ? { details } : {}) },
+    error: { message, type: "upstream_error", code, noReplay: true, ...(details ? { details } : {}) },
     ...(usage ? { usage } : {}),
   })}\n\ndata: [DONE]\n\n`);
 }
@@ -257,52 +267,24 @@ export class KiroExecutor extends BaseExecutor {
     return headers;
   }
 
-  /**
-   * Auth-aware endpoint ordering.
-   *
-   * API-key Kiro connections use the Amazon Q surface. The legacy
-   * codewhisperer.* GenerateAssistantResponse endpoint can authenticate the key
-   * but rejects the same valid payload with REQUEST_BODY_INVALID. Since a 400
-   * is terminal in BaseExecutor, putting CodeWhisperer first prevents the working
-   * q.* endpoint from ever being tried. Keep q.* first only for api_key accounts.
-   *
-   * The Kiro IDE gateway (runtime.*.kiro.dev) expects Kiro OIDC/social tokens
-   * and rejects TokenType=API_KEY. External IdP enterprise tokens instead
-   * use the CodeWhisperer surface, with the `TokenType: EXTERNAL_IDP` header.
-   * Other OAuth methods keep the default order (kiro.dev first) since their
-   * tokens are what that gateway accepts.
-   */
+  // The IDE runtime is not an API-key/enterprise fallback. Use the Q region
+  // of the issued profile, without redirecting OIDC grants or probing regions.
   getOrderedBaseUrls(credentials) {
-    const baseUrls = this.getBaseUrls();
-    const authMethod = credentials?.providerSpecificData?.authMethod;
-    // IAM Identity Center (idc) tokens are AWS SSO access tokens — the same
-    // family as external_idp/api_key. The kiro.dev gateway rejects them with
-    // 403 "bearer token invalid", so they must hit the CodeWhisperer
-    // *.amazonaws.com surface, and in the region the token was minted in
-    // (the baseUrls are hardcoded us-east-1).
-    const isCodeWhispererSurface =
-      authMethod === "api_key" || authMethod === "external_idp" || authMethod === "idc";
-    if (!isCodeWhispererSurface) return baseUrls;
-
-    const configuredRegion = credentials?.providerSpecificData?.region;
-    const region = assertValidAwsRegion(typeof configuredRegion === "string"
-      ? configuredRegion.trim() || "us-east-1" : configuredRegion ?? "us-east-1");
-    const regionalize = (u) =>
-      region && region !== "us-east-1" && u.includes("amazonaws.com")
-        ? u.replace(/([a-z]+)\.[a-z0-9-]+\.amazonaws\.com/, `$1.${region}.amazonaws.com`)
-        : u;
-
-    const amazon = baseUrls.filter((u) => u.includes("amazonaws.com")).map(regionalize);
-    const others = baseUrls.filter((u) => !u.includes("amazonaws.com"));
-    if (authMethod === "api_key") {
-      const q = amazon.filter((u) => u.includes("://q."));
-      const remaining = amazon.filter((u) => !u.includes("://q."));
-      return q.length > 0
-        ? [...q, ...remaining, ...others]
-        : [...amazon, ...others];
+    const urls = this.getBaseUrls();
+    const binding = credentials?.providerSpecificData;
+    const method = binding?.authMethod;
+    if (method !== "api_key" && method !== "external_idp" && method !== "idc") return urls;
+    const region = kiroServiceRegion(binding);
+    if (method === "api_key" || region !== KIRO_DEFAULT_REGION) {
+      const q = urls.find(url => url.includes("://q."));
+      if (!q) throw new Error("Kiro Amazon Q endpoint is not configured");
+      return [q.replace(`q.${KIRO_DEFAULT_REGION}.amazonaws.com`, `q.${region}.amazonaws.com`)];
     }
+    return urls.filter(url => url.includes(".amazonaws.com/"));
+  }
 
-    return amazon.length > 0 ? [...amazon, ...others] : baseUrls;
+  getFallbackCount(credentials) {
+    return this.getOrderedBaseUrls(credentials).length;
   }
 
   buildUrl(model, stream, urlIndex = 0, credentials = null) {
@@ -313,9 +295,8 @@ export class KiroExecutor extends BaseExecutor {
   // Retry only endpoint/auth-surface failures. Payload-invalid HTTP 400 must be
   // terminal: sending the same malformed body to every surface cannot repair it.
   shouldRetry(status, urlIndex) {
-    const hasFallback = urlIndex + 1 < this.getFallbackCount();
-    return super.shouldRetry(status, urlIndex)
-      || (hasFallback && KIRO_ENDPOINT_FALLBACK_STATUSES.has(status));
+    // These are alternate hosts for one account, not independent quota pools.
+    return KIRO_ENDPOINT_FALLBACK_STATUSES.has(status) && urlIndex + 1 < this.getFallbackCount();
   }
 
   transformRequest(model, body, stream, credentials) {
@@ -325,7 +306,7 @@ export class KiroExecutor extends BaseExecutor {
     // Nested additionalModelRequestFields.output_config is preserved.
     if (!body || typeof body !== "object") return body;
     let wire = body;
-    for (const field of KIRO_UNSUPPORTED_THINKING_FIELDS) {
+    for (const field of NON_WIRE_FIELDS) {
       if (!Object.hasOwn(body, field)) continue;
       if (wire === body) wire = { ...body };
       delete wire[field];
@@ -333,34 +314,32 @@ export class KiroExecutor extends BaseExecutor {
     return wire;
   }
 
+  incompleteSuccessResponse() {
+    return Response.json({ error: {
+      type: "upstream_error", code: "kiro_missing_terminal", message: "Kiro did not return a complete EventStream",
+    } }, { status: HTTP_STATUS.BAD_GATEWAY, headers: { "x-should-retry": "false" } });
+  }
+
   /**
    * Kiro execute — delegate to BaseExecutor for endpoint fallback + retry, then
    * transform the binary AWS EventStream into OpenAI-shaped SSE on success.
    *
-   * BaseExecutor.execute() walks config.baseUrls (runtime.us-east-1.kiro.dev →
-   * codewhisperer → q) advancing to the next host on 429 (shouldRetry) and on
-   * network/5xx errors, while tryRetry handles in-place retries per `retry: {429: 2}`.
-   * Note: api-key connections reorder these so the *.amazonaws.com hosts come
-   * first — see getOrderedBaseUrls/buildUrl above.
-   * Note: the baseUrls are alternate surfaces of one regional service, so rotation
-   * is edge-level failover — it does not grant fresh 429 quota. Per-account 429
-   * spreading is handled upstream by account rotation in sse/handlers/chat.js.
-   *
+   * BaseExecutor only walks the surfaces supported by this credential.
    * Errors are returned untransformed so the upstream handler can read the body,
    * classify the status, and trigger account fallback/cooldown.
    */
   async execute(args) {
     const result = await super.execute(args);
-    if (result?.response?.ok) this.attachIntegrityGate(result, args);
+    if (result.response.ok) this.attachIntegrityGate(result, args);
     return result;
   }
 
   attachIntegrityGate(result, args) {
     const abortController = new AbortController();
     const maxBytes = envPositiveInt("KIRO_TOOL_CALL_REPAIR_BUFFER_MAX_BYTES", KIRO_REPAIR_BUFFER_MAX_BYTES);
-    const legacyTimeout = envPositiveInt("KIRO_TOOL_CALL_REPAIR_TIMEOUT_MS", STREAM_FIRST_CHUNK_TIMEOUT_MS);
-    const ttftTimeoutMs = envPositiveInt("KIRO_TOOL_CALL_REPAIR_TTFT_TIMEOUT_MS", legacyTimeout);
-    const stallTimeoutMs = envPositiveInt("KIRO_TOOL_CALL_REPAIR_STALL_TIMEOUT_MS", legacyTimeout);
+    const legacyTimeout = envPositiveInt("KIRO_TOOL_CALL_REPAIR_TIMEOUT_MS", null);
+    const ttftTimeoutMs = envPositiveInt("KIRO_TOOL_CALL_REPAIR_TTFT_TIMEOUT_MS", legacyTimeout ?? STREAM_FIRST_CHUNK_TIMEOUT_MS);
+    const stallTimeoutMs = envPositiveInt("KIRO_TOOL_CALL_REPAIR_STALL_TIMEOUT_MS", legacyTimeout ?? STREAM_STALL_TIMEOUT_MS);
     const vetoReplay = retryVetoed(result.response);
     const repairEnabled = !vetoReplay && args.credentials?.providerSpecificData?.kiroToolCallRepair !== false &&
       process.env.KIRO_TOOL_CALL_REPAIR !== "false";
@@ -391,7 +370,9 @@ export class KiroExecutor extends BaseExecutor {
             maxBytes,
             ttftTimeoutMs,
             stallTimeoutMs,
-            repairEnabled
+            repairEnabled,
+            toolNameMap: args.body?._toolNameMap instanceof Map ? args.body._toolNameMap : undefined,
+            ...args.body?.[KIRO_RESPONSE_POLICY],
           });
           if (abortController.signal.aborted) throw makeAbortError(abortController.signal.reason);
           // A late refusal, corrupt frame or repair must stay private. After
@@ -450,7 +431,10 @@ export class KiroExecutor extends BaseExecutor {
     if (first.kind === "terminal_stop" || first.kind === "upstream_error") {
       return this.integrityFailureSSE(first);
     }
-    if (!options.repairEnabled) {
+    // A paid or malformed receipt cannot disappear into a second generation.
+    // The caller's retry budget applies to integrity recovery too.
+    if (!options.repairEnabled || hasIncurredUsage(first.usage) || first.usage?.kiro_credits > 0 ||
+        (args.attemptBudget && !args.attemptBudget.canRetry(HTTP_STATUS.BAD_GATEWAY))) {
       const code = first.kind === "invalid_tool" ? "invalid_kiro_tool_call" : "kiro_missing_terminal";
       return encodeSSEError(code, first.message || "Kiro response was incomplete", first.diagnostics, first.usage);
     }
@@ -556,8 +540,13 @@ export class KiroExecutor extends BaseExecutor {
     const reasoning = [];
     let contentLength = 0;
     let reasoningLength = 0;
+    let snapshot;
     const transformed = this.transformEventStreamToSSE(rawResponse, model, {
       maxToolBytes: Math.max(1, Math.floor(options.maxBytes / 2)),
+      hideReasoning: options.hideReasoning,
+      toolsEnabled: options.toolsEnabled,
+      toolNameMap: options.toolNameMap,
+      onSnapshot(read) { snapshot = read; },
       onDelta(delta) {
         // Repair heuristics only inspect short answers and exact ellipses.
         // Do not keep a second copy of a long completion beside its SSE.
@@ -592,6 +581,7 @@ export class KiroExecutor extends BaseExecutor {
           return {
             kind: "terminal_stop",
             message: `Kiro integrity buffer exceeded ${options.maxBytes} bytes`,
+            usage: snapshot?.().usage,
             diagnostics: { terminal_provenance: "integrity_buffer_exceeded" }
           };
         }
@@ -600,7 +590,17 @@ export class KiroExecutor extends BaseExecutor {
       }
     } catch (error) {
       void reader.cancel(error.message).catch(() => {});
+      if (options.signal.aborted) throw makeAbortError(options.signal.reason);
+      const latest = snapshot?.();
+      if (latest?.stopReason || hasIncurredUsage(latest?.usage) || latest?.usage?.kiro_credits > 0) {
+        return {
+          kind: "upstream_error", message: "Kiro stream interrupted after a terminal or metering event",
+          usage: latest.usage, diagnostics: { attempt, terminal_provenance: "transport_read_error" },
+        };
+      }
       throw error;
+    } finally {
+      reader.releaseLock();
     }
 
     const safeDiagnostics = {
@@ -626,12 +626,13 @@ export class KiroExecutor extends BaseExecutor {
         ? "upstream_error"
         : safeDiagnostics.terminal_provenance === "integrity_buffer_exceeded"
           ? "terminal_stop"
-        : ["metadata_stop_reason", "message_stop_event", "private_reasoning_only"].includes(safeDiagnostics.terminal_provenance)
+        : safeDiagnostics.stop_reason || ["metadata_stop_reason", "message_stop_event", "private_reasoning_only"].includes(safeDiagnostics.terminal_provenance)
           ? "terminal_stop"
           : "missing_terminal";
       return { kind, message: failure?.message, usage: failure?.usage, diagnostics: safeDiagnostics };
     }
-    if (contentLength <= KIRO_SHORT_FINAL_MAX_CHARS && safeDiagnostics.response_state !== "valid_tool" && safeDiagnostics.stop_disposition !== "length") {
+    if (contentLength <= KIRO_SHORT_FINAL_MAX_CHARS && safeDiagnostics.response_state !== "valid_tool" &&
+        safeDiagnostics.stop_disposition !== "length" && !hasIncurredUsage(failure?.usage) && !(failure?.usage?.kiro_credits > 0)) {
       const text = content.join("");
       if (isEllipsisOnly(text) || (!text.trim() && reasoningLength <= KIRO_SHORT_FINAL_MAX_CHARS && isEllipsisOnly(reasoning.join("")))) {
         return { kind: "ellipsis", diagnostics: safeDiagnostics };
@@ -646,7 +647,7 @@ export class KiroExecutor extends BaseExecutor {
   transformEventStreamToSSE(response, model, options = {}) {
     const responseId = `chatcmpl-${uuidv4()}`;
     const created = Math.floor(Date.now() / 1000);
-    const capabilityModel = resolveKiroModel(model).upstream;
+    const capabilityModel = resolveKiroModelIntent(model).upstream;
     const contextWindow = getCapabilitiesForModel("kiro", capabilityModel).contextWindow;
     const filterText = createKiroTextFilter();
     const eventCounts = {};
@@ -674,6 +675,9 @@ export class KiroExecutor extends BaseExecutor {
       finished: false
     };
 
+    // A stalled read may cancel the decoder without a terminal callback.
+    // Expose a lazy accounting snapshot, not the private frame/tool buffers.
+    options.onSnapshot?.(() => ({ usage: finishKiroUsage(state, contextWindow), stopReason: state.stopReason }));
     const diagnostics = (overrides = {}) => ({
       terminal_provenance: state.terminalProvenance || "clean_eventstream_eof",
       transport_state: state.transportState,
@@ -708,9 +712,10 @@ export class KiroExecutor extends BaseExecutor {
       state.finished = true;
       state.terminalProvenance = provenance;
       state.transportState = extra.transport_state || "corrupt_frame";
+      const disposition = stopDisposition(state.stopReason, state.sawToolUse);
       const detail = diagnostics({
-        stop_disposition: extra.stop_disposition || "terminal_incomplete",
-        ...extra
+        ...extra,
+        stop_disposition: disposition === "terminal_refusal" ? disposition : extra.stop_disposition || "terminal_incomplete",
       });
       const usage = finishKiroUsage(state, contextWindow);
       options.onTerminalState?.(detail, { message, usage });
@@ -724,10 +729,14 @@ export class KiroExecutor extends BaseExecutor {
     };
     const emitText = (controller, content, reasoning = false) => {
       if (!content) return;
+      state.totalContentLength += content.length;
+      if (reasoning && options.hideReasoning) {
+        state.sawAssistantContent = true;
+        return;
+      }
       const delta = reasoning ? { reasoning_content: content } : { content };
       if (reasoning) state.hasReasoning = true;
       else state.hasText = true;
-      state.totalContentLength += content.length;
       if (!state.tools.size) return emitDelta(controller, delta);
       // Tools are validated only at EOF. Later text must not overtake a
       // tool opener, nor may it evade the bounded private buffer.
@@ -735,39 +744,8 @@ export class KiroExecutor extends BaseExecutor {
       assertToolBufferBound();
       state.deferred.push({ delta });
     };
-    const appendToolInput = (tool, input) => {
-      if (input === undefined) return;
-      if (typeof input === "string") {
-        if (tool.inputKind && tool.inputKind !== "string") throw new Error("Kiro tool input changed fragment type");
-        tool.inputKind = "string";
-        tool.inputChunks ||= [];
-        if (input) tool.inputChunks.push(input);
-        state.bufferedToolBytes += Buffer.byteLength(input);
-      } else if (input && typeof input === "object" && !Array.isArray(input)) {
-        if (tool.inputKind && tool.inputKind !== "object") throw new Error("Kiro tool input changed fragment type");
-        tool.inputKind = "object";
-        state.bufferedToolBytes -= tool.inputBytes || 0;
-        tool.inputObject = input;
-        tool.inputBytes = Buffer.byteLength(JSON.stringify(input));
-        state.bufferedToolBytes += tool.inputBytes;
-      } else {
-        throw new Error("Kiro tool input must be a JSON object");
-      }
-      assertToolBufferBound();
-    };
-    const parsedToolInput = (tool) => {
-      if (!tool.inputKind) throw new Error("Kiro tool call is missing input");
-      if (tool.inputKind === "object") return tool.inputObject;
-      try {
-        const input = JSON.parse(tool.inputChunks.join(""));
-        if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("not an object");
-        return input;
-      } catch (error) {
-        throw new Error(`Kiro tool input must be valid object JSON (${error.message})`);
-      }
-    };
     const collectTool = value => {
-      const id = value?.toolUseId ?? `call_${uuidv4()}`;
+      const id = value?.toolUseId;
       if (typeof id !== "string" || !id.trim()) throw new Error("Kiro toolUseEvent has an invalid toolUseId");
       let tool = state.tools.get(id);
       const name = value?.name == null && tool ? tool.name
@@ -782,31 +760,25 @@ export class KiroExecutor extends BaseExecutor {
       } else if (tool.name !== name) {
         throw new Error("Kiro tool name changed between fragments");
       }
-      if (!tool.invalid) appendToolInput(tool, value.input);
+      if (!tool.invalid) {
+        state.bufferedToolBytes += appendKiroToolInput(tool, value.input);
+        assertToolBufferBound();
+      }
     };
-    const emitDeferred = (controller) => {
+    const emitDeferred = (controller, allowTools) => {
       for (const { tool, delta } of state.deferred) {
         if (delta) {
           emitDelta(controller, delta);
           continue;
         }
-        if (tool.invalid) continue;
+        if (!allowTools || tool.invalid) continue;
         // Validate per tool, not per turn: one unusable fragment used to throw out
         // of validation and take every other complete tool call in the same turn
         // with it, which the client saw as a turn that answered nothing.
-        let input;
+        let serializedInput;
         try {
-          input = parsedToolInput(tool);
-          if (tool.name === "tool_call") {
-            if (typeof input.name !== "string" || !input.name.trim()) {
-              throw new Error("Invalid Kiro tool_call payload: missing nested MCP tool name");
-            }
-            if (!Object.prototype.hasOwnProperty.call(input, "arguments")) {
-              throw new Error("Invalid Kiro tool_call payload: missing nested MCP tool arguments");
-            }
-          }
+          serializedInput = finishKiroToolInput(tool);
         } catch (error) {
-          state.droppedTools = (state.droppedTools || 0) + 1;
           state.toolValidationError ||= error.message;
           console.error(`[Kiro] dropping unusable tool call ${tool.id} (${tool.name}): ${error.message}`);
           continue;
@@ -817,10 +789,9 @@ export class KiroExecutor extends BaseExecutor {
             index,
             id: tool.id,
             type: OPENAI_BLOCK.FUNCTION,
-            function: { name: tool.name, arguments: "" }
+            function: { name: options.toolNameMap?.get(tool.name) ?? tool.name, arguments: "" }
           }]
         });
-        const serializedInput = JSON.stringify(input);
         emitDelta(controller, {
           tool_calls: [{ index, function: { arguments: serializedInput } }]
         });
@@ -873,6 +844,7 @@ export class KiroExecutor extends BaseExecutor {
         if (typeof content === "string") emitText(controller, content, true);
       } else if (eventType === "toolUseEvent") {
         state.sawToolUse = true;
+        if (options.toolsEnabled === false) return true;
         const values = Array.isArray(payload) ? payload : [payload];
         if (!values.length) state.toolValidationError ||= "Kiro toolUseEvent is empty";
         for (const value of values) {
@@ -888,23 +860,21 @@ export class KiroExecutor extends BaseExecutor {
             console.error(`[Kiro] tool fragment rejected, keeping ${state.tools.size} buffered tool(s): ${error.message}`);
           }
         }
-      } else if (eventType === "messageStopEvent") {
-        state.explicitStop = true;
-        const reason = normalizeStopReason(
-          payload?.stopReason ?? payload?.stop_reason
-        ) || (state.sawToolUse ? "tool_use" : "end_turn");
-        const merged = mergeStopReason(state.stopReason, reason);
-        if (merged !== state.stopReason) state.terminalProvenance = "message_stop_event";
-        state.stopReason = merged;
-      } else if (eventType === "metadataEvent" || eventType === "MetadataEvent") {
-        const metadata = payload?.metadataEvent || payload?.metadata || payload;
-        if (metadata?.usage) captureKiroUsage(state, "usageEvent", metadata.usage);
-        if (metadata?.metrics) captureKiroUsage(state, "metricsEvent", metadata.metrics);
-        const reason = normalizeStopReason(metadata?.stopReason ?? metadata?.stop_reason);
-        if (reason) {
+      } else if (eventType === "messageStopEvent" || eventType === "metadataEvent" || eventType === "MetadataEvent") {
+        captureKiroUsage(state, eventType, payload);
+        const stop = eventType === "messageStopEvent";
+        let reason;
+        // A metrics wrapper can sit beside the authoritative stop reason.
+        // A successful alias never cancels a refusal, in either order.
+        for (const part of [payload, payload?.metadataEvent, payload?.metadata]) {
+          if (!part) continue;
+          reason = mergeStopReason(reason, normalizeStopReason(part.stopReason));
+          reason = mergeStopReason(reason, normalizeStopReason(part.stop_reason));
+        }
+        if (stop || reason) {
           state.explicitStop = true;
-          const merged = mergeStopReason(state.stopReason, reason);
-          if (merged !== state.stopReason) state.terminalProvenance = "metadata_stop_reason";
+          const merged = mergeStopReason(state.stopReason, reason || (state.sawToolUse ? "tool_use" : "end_turn"));
+          if (merged !== state.stopReason) state.terminalProvenance = stop ? "message_stop_event" : "metadata_stop_reason";
           state.stopReason = merged;
         }
       } else if (eventType === "contextUsageEvent" || eventType === "meteringEvent" ||
@@ -1028,8 +998,15 @@ export class KiroExecutor extends BaseExecutor {
         );
         return;
       }
+      if (state.sawToolUse && options.toolsEnabled === false) {
+        fail(controller, "upstream_eventstream_error", "kiro_upstream_eventstream_error",
+          "Kiro returned a tool call when tools were disabled", { transport_state: state.transportState });
+        return;
+      }
       try {
-        emitDeferred(controller);
+        // Length-limited output may contain useful prose but never authorizes
+        // execution of a tool from the incomplete generation.
+        emitDeferred(controller, !declaredTruncatedAfterOutput);
       } catch (error) {
         fail(
           controller,
@@ -1058,7 +1035,7 @@ export class KiroExecutor extends BaseExecutor {
       }
 
       const hasOutput = state.hasText || state.hasReasoning || state.hasCode || state.hasToolCalls;
-      if (!hasOutput && !state.explicitStop) {
+      if (!hasOutput && (!state.explicitStop || state.sawAssistantContent)) {
         fail(
           controller,
           state.sawAssistantContent ? "private_reasoning_only" : "empty_response_eof",
@@ -1101,7 +1078,8 @@ export class KiroExecutor extends BaseExecutor {
           : disposition === "length"
             ? "length"
             : "stop";
-      controller.enqueue(sseChunk({}, finishReason, finishKiroUsage(state, contextWindow)));
+      const usage = finishKiroUsage(state, contextWindow);
+      controller.enqueue(sseChunk({}, finishReason, usage));
       controller.enqueue(encoder.encode(SSE_DONE));
       state.finished = true;
       options.onTerminalState?.(diagnostics({
@@ -1112,7 +1090,7 @@ export class KiroExecutor extends BaseExecutor {
         // reporting "terminal_incomplete" for a turn we deliberately kept made
         // it discard the very bytes we just released to the client.
         stop_disposition: truncatedAfterOutput ? "length" : disposition
-      }));
+      }), { usage });
     };
 
     if (!response.body) {
@@ -1145,6 +1123,7 @@ export class KiroExecutor extends BaseExecutor {
             const { done, value } = await reader.read();
             if (state.finished) return; // Cancelled while awaiting the upstream read.
             if (done) {
+              reader.releaseLock();
               finish(controller);
               controller.close();
               return;
@@ -1163,11 +1142,14 @@ export class KiroExecutor extends BaseExecutor {
           );
         }
         controller.close();
-        await reader.cancel("invalid Kiro EventStream").catch(() => {});
+        void reader.cancel("invalid Kiro EventStream").catch(() => {});
+        reader.releaseLock();
       },
       cancel(reason) {
         state.finished = true;
-        return reader.cancel(reason);
+        const cancelled = reader.cancel(reason);
+        reader.releaseLock();
+        return cancelled;
       }
     });
     return new Response(stream, {
@@ -1243,7 +1225,7 @@ function parseEventFrame(data) {
     requireBytes(nameLength + 1);
     const name = decoder.decode(data.subarray(offset, offset + nameLength));
     offset += nameLength;
-    if (names.has(name)) throw new Error(`AWS EventStream contains duplicate header: ${name}`);
+    if (names.has(name)) throw new Error("AWS EventStream contains a duplicate header");
     names.add(name);
     const type = data[offset++];
 
@@ -1276,7 +1258,7 @@ function parseEventFrame(data) {
       requireBytes(16);
       offset += 16;
     } else {
-      throw new Error(`AWS EventStream header ${name} has unknown type ${type}`);
+      throw new Error(`AWS EventStream header has unknown type ${type}`);
     }
   }
 
@@ -1286,8 +1268,8 @@ function parseEventFrame(data) {
   if (!payloadText.trim()) return { headers, payload: null };
   try {
     return { headers, payload: JSON.parse(payloadText) };
-  } catch (error) {
-    throw new Error(`AWS EventStream payload is not valid JSON (${error.message})`);
+  } catch {
+    throw new Error("AWS EventStream payload is not valid JSON");
   }
 }
 

@@ -7,7 +7,8 @@ import {
 import { hasValidCliToken, isAuthenticated } from "@/dashboardGuard";
 import { timedOut } from "@/lib/network/probeResponse.js";
 import { testSingleConnection } from "../[id]/test/testUtils.js";
-import { runProbeBatch } from "../[id]/test/probeBatch.js";
+import { probeSummary, runProbeBatch } from "../[id]/test/probeBatch.js";
+import { readRequestJson, RequestBodyError } from "@/shared/utils/requestJson.js";
 
 const MODES = new Set(["provider", "oauth", "free", "apikey", "compatible", "all"]);
 
@@ -33,7 +34,7 @@ function row(connection, result) {
     diagnosis: result.diagnosis || null,
     statusCode: result.statusCode ?? null,
     ...(result.code && { code: result.code }),
-    ...(result.inconclusive && { inconclusive: true }),
+    ...((result.inconclusive || (result.valid && (result.error || result.code))) && { inconclusive: true }),
     ...(result.skipped && { skipped: true }),
     testedAt: result.testedAt || new Date().toISOString(),
   };
@@ -45,12 +46,12 @@ export async function POST(request) {
   }
   const { signal } = request;
   if (signal?.aborted) return new Response(null, { status: 499 });
-  const { mode, providerId } = await request.json().catch(() => null) || {};
-  if (signal?.aborted) return new Response(null, { status: 499 });
-  if (!MODES.has(mode) || (mode === "provider" && (typeof providerId !== "string" || !providerId.trim()))) {
-    return NextResponse.json({ error: "Use provider with a providerId, oauth, free, apikey, compatible or all." }, { status: 400 });
-  }
   try {
+    const { mode, providerId } = await readRequestJson(request, 64 * 1024) || {};
+    if (signal?.aborted) return new Response(null, { status: 499 });
+    if (!MODES.has(mode) || (mode === "provider" && (typeof providerId !== "string" || !providerId.trim()))) {
+      return NextResponse.json({ error: "Use provider with a providerId, oauth, free, apikey, compatible or all." }, { status: 400 });
+    }
     const selection = {};
     const connections = await getProviderConnections({ isActive: true }, selection);
     const selected = connections.filter(connection => connection.isActive !== false &&
@@ -64,14 +65,14 @@ export async function POST(request) {
       return row(connection, { valid: false, error: message, statusCode, inconclusive: true,
         diagnosis: { type: "network_error", source: "local", code: statusCode, message } });
     });
-    const passed = results.reduce((count, result) => count + Number(result.valid), 0);
     return NextResponse.json({
       mode, providerId: mode === "provider" ? providerId : null,
       results, testedAt: new Date().toISOString(),
-      summary: { total: results.length, passed, failed: results.length - passed },
-    }, { status: signal?.aborted ? 499 : 200 });
-  } catch {
+      summary: probeSummary(results),
+    }, { status: signal?.aborted ? 499 : 200, headers: { "Cache-Control": "no-store" } });
+  } catch (error) {
     if (signal?.aborted) return new Response(null, { status: 499 });
+    if (error instanceof RequestBodyError) return NextResponse.json({ error: error.message }, { status: error.status });
     return NextResponse.json({ error: "Batch test failed" }, { status: 500 });
   }
 }

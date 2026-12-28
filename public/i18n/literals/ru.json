@@ -1,4 +1,12 @@
 {
+  "Add all active models": "Добавить все активные модели",
+  "Add by ID": "Добавить по ID",
+  "All pages": "Все страницы",
+  "Average": "Среднее",
+  "Provider default": "По умолчанию у провайдера",
+  "Release notes": "Примечания к выпуску",
+  "Upstream API": "API провайдера",
+  "Weekly": "За неделю",
   "Cancel": "Отменить",
   "Delete": "Удалить",
   "Edit": "Редактировать",

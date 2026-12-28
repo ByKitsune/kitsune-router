@@ -4,7 +4,11 @@ import withRuntimeI18nPage from "@/i18n/withRuntimeI18nPage";
 
 import { useParams, notFound, useRouter } from "next/navigation";
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { translate } from "@/i18n/runtime";
+import { setRowsActive } from "@/shared/hooks/useVisibleSelection";
+import { getRetiredService } from "open-sse/providers/modelLifecycle.js";
+import { EMPTY_STATS, getStatusDisplay, providerToggleTargets, useProviderHealth } from "../../providers/components/ProviderHealth";
 import { Card, Badge, Button, Toggle, AddCustomEmbeddingModal } from "@/shared/components";
 import ProviderIcon from "@/shared/components/ProviderIcon";
 import { ProviderPageHeader, ProviderLoadingState } from "../../providers/components/ProviderWorkspace";
@@ -17,36 +21,10 @@ import { MEDIA_PROVIDER_KINDS, AI_PROVIDERS, getProvidersByKind } from "@/shared
 const COMBO_KINDS = new Set(["embedding", "image", "imageToText", "tts", "stt", "video", "music"]);
 const COMBO_BASE_NAMES = { image: "image-combo", tts: "tts-combo" };
 
-function getEffectiveStatus(conn) {
-  const isCooldown = Object.entries(conn).some(
-    ([k, v]) => k.startsWith("modelLock_") && v && new Date(v).getTime() > Date.now()
-  );
-  return conn.testStatus === "unavailable" && !isCooldown ? "active" : conn.testStatus;
-}
-
-function MediaProviderCard({ provider, kind, connections, isCustom, onToggle }) {
-  const providerInfo = AI_PROVIDERS[provider.id];
-  const isNoAuth = !!providerInfo?.noAuth;
-
-  const providerConns = connections.filter((c) => c.provider === provider.id);
-  const connected = providerConns.filter((c) => { const s = getEffectiveStatus(c); return s === "active" || s === "success"; }).length;
-  const error = providerConns.filter((c) => { const s = getEffectiveStatus(c); return s === "error" || s === "expired" || s === "unavailable"; }).length;
-  const total = providerConns.length;
-  const allDisabled = total > 0 && providerConns.every((c) => c.isActive === false);
-
-
-  const renderStatus = () => {
-    if (isNoAuth) return <Badge variant="success" size="sm">Ready</Badge>;
-    if (allDisabled) return <Badge variant="default" size="sm">Disabled</Badge>;
-    if (total === 0) return <span className="text-xs text-text-muted">No connections</span>;
-    return (
-      <>
-        {connected > 0 && <Badge variant="success" size="sm" dot>{connected} Connected</Badge>}
-        {error > 0 && <Badge variant="error" size="sm" dot>{error} Error</Badge>}
-        {connected === 0 && error === 0 && <Badge variant="default" size="sm">{total} Added</Badge>}
-      </>
-    );
-  };
+function MediaProviderCard({ provider, kind, health, isCustom, onToggle, busy }) {
+  const isNoAuth = !!AI_PROVIDERS[provider.id]?.noAuth;
+  const retired = !isCustom && getRetiredService(provider.id, kind);
+  const { allDisabled } = health;
 
   return (
     <div className="provider-library-card group border border-border-subtle bg-surface">
@@ -72,15 +50,17 @@ function MediaProviderCard({ provider, kind, connections, isCustom, onToggle }) 
               <h3 className="provider-card-name">{provider.name}</h3>
               <div className="provider-card-status">
                 {isCustom && <Badge variant="default" size="sm">Custom</Badge>}
-                {renderStatus()}
+                {retired ? <Badge variant="default" size="sm">Retired by the provider</Badge> :
+                  isNoAuth ? <Badge variant="success" size="sm">Ready</Badge> : getStatusDisplay(health)}
               </div>
             </div>
           </div>
         </div>
       </div>
       </Link>
-      {total > 0 && <div className="provider-card-toggle">
-        <Toggle size="sm" checked={!allDisabled} onChange={() => onToggle?.(provider.id, allDisabled)} aria-label={`${allDisabled ? "Enable provider" : "Disable provider"}: ${provider.name}`} />
+      {!retired && !isNoAuth && health.total > 0 && <div className="provider-card-toggle">
+        <Toggle size="sm" checked={!allDisabled} disabled={busy || (allDisabled && !health.canEnable)}
+          onChange={() => onToggle(provider.id, allDisabled)} aria-label={`${allDisabled ? "Enable provider" : "Disable provider"}: ${provider.name}`} />
       </div>}
       </div>
     </div>
@@ -130,8 +110,25 @@ function ComboList({ combos }) {
 
 function MediaProviderKindPage() {
   const { kind } = useParams();
+  return <MediaLibrary key={kind} kind={kind} />;
+}
+
+async function readRows(url, property, signal) {
+  const response = await fetch(url, { cache: "no-store", signal });
+  const data = response.ok ? await response.json() : null;
+  if (!Array.isArray(data?.[property])) throw new Error("Invalid library response");
+  return data[property];
+}
+
+function MediaLibrary({ kind }) {
   const router = useRouter();
+  const session = useRef(null);
+  const [reload, setReload] = useState(0);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [pending, setPending] = useState(false);
+  const [updateError, setUpdateError] = useState("");
   const [connections, setConnections] = useState([]);
+  const { stats, setNow } = useProviderHealth(connections);
   const [loading, setLoading] = useState(true);
   const [customNodes, setCustomNodes] = useState([]);
   const [combos, setCombos] = useState([]);
@@ -149,25 +146,30 @@ function MediaProviderKindPage() {
   const supportsCombo = COMBO_KINDS.has(kind);
 
   useEffect(() => {
-    if (!kindConfig) return;
-    fetch("/api/providers", { cache: "no-store" })
-      .then((r) => r.json())
-      .then((d) => setConnections(d.connections || []))
-      .catch(() => {})
-      .finally(() => setLoading(false));
-    if (isEmbedding) {
-      fetch("/api/provider-nodes", { cache: "no-store" })
-        .then((r) => r.json())
-        .then((d) => setCustomNodes((d.nodes || []).filter((n) => n.type === "custom-embedding")))
-        .catch(() => {});
-    }
-    if (supportsCombo) {
-      fetch("/api/combos", { cache: "no-store" })
-        .then((r) => r.json())
-        .then((d) => setCombos(d.combos || []))
-        .catch(() => {});
-    }
-  }, [isEmbedding, supportsCombo, kindConfig]);
+    if (!kindConfig || kind === "webSearch" || kind === "webFetch") return;
+    const controller = new AbortController();
+    session.current = controller;
+    const { signal } = controller;
+    Promise.all([
+      readRows("/api/providers", "connections", signal),
+      isEmbedding ? readRows("/api/provider-nodes", "nodes", signal) : [],
+      supportsCombo ? readRows("/api/combos", "combos", signal) : [],
+    ]).then(([rows, nodes, savedCombos]) => {
+      if (signal.aborted) return;
+      setNow(Date.now());
+      setConnections(rows);
+      setCustomNodes(nodes.filter(node => node.type === "custom-embedding"));
+      setCombos(savedCombos);
+      setLoadFailed(false);
+      setLoading(false);
+    }, () => {
+      if (signal.aborted) return;
+      controller.abort();
+      setLoadFailed(true);
+      setLoading(false);
+    });
+    return () => controller.abort();
+  }, [isEmbedding, supportsCombo, kindConfig, kind, reload, setNow]);
 
   if (!kindConfig) return notFound();
 
@@ -184,43 +186,51 @@ function MediaProviderKindPage() {
 
   const allProviders = [...providers, ...customProviders];
 
-  const handleToggleProvider = async (providerId, newActive) => {
-    const providerConns = connections.filter((c) => c.provider === providerId);
-    setConnections((prev) =>
-      prev.map((c) => (c.provider === providerId ? { ...c, isActive: newActive } : c))
-    );
-    await Promise.allSettled(
-      providerConns.map((c) =>
-        fetch(`/api/providers/${c.id}`, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ isActive: newActive }),
-        })
-      )
-    );
+  const handleToggleProvider = async (providerId, isActive) => {
+    const { signal } = session.current;
+    const targets = providerToggleTargets(connections, providerId, isActive);
+    if (!targets.length || pending || signal.aborted) return;
+    setPending(true);
+    setUpdateError("");
+    const { updated, failed } = await setRowsActive("providers", targets, isActive, signal);
+    if (signal.aborted) return;
+    if (updated.size) setConnections(rows => rows.map(row => updated.has(row.id) ? { ...row, isActive } : row));
+    if (failed.size) setUpdateError(translate("Connections updated: {updated}. Failed: {failed}.", { updated: updated.size, failed: failed.size }));
+    setPending(false);
   };
 
   const handleCreateCombo = async () => {
+    const { signal } = session.current;
+    if (pending || signal.aborted) return;
+    setPending(true);
+    setUpdateError("");
     const base = COMBO_BASE_NAMES[kind] || `${kind}-combo`;
     let name = base;
     let i = 1;
-    const existing = new Set(combos.map((c) => c.name));
-    while (existing.has(name)) { name = `${base}-${i++}`; }
-    const res = await fetch("/api/combos", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name, models: [], kind }),
-    });
-    if (res.ok) {
-      const created = await res.json();
-      router.push(`/dashboard/media-providers/combo/${created.id}`);
-    } else {
-      const err = await res.json();
-      alert(err.error || "Failed to create combo");
+    const existing = new Set(combos.map(combo => combo.name));
+    while (existing.has(name)) name = `${base}-${i++}`;
+    try {
+      const response = await fetch("/api/combos", {
+        method: "POST", headers: { "Content-Type": "application/json" }, signal,
+        body: JSON.stringify({ name, models: [], kind }),
+      });
+      const created = response.ok ? await response.json() : null;
+      if (typeof created?.id !== "string" || !created.id) throw new Error("Invalid combo receipt");
+      if (!signal.aborted) router.push(`/dashboard/media-providers/combo/${encodeURIComponent(created.id)}`);
+    } catch {
+      if (!signal.aborted) setUpdateError(translate("Failed to create combo"));
+    } finally {
+      if (!signal.aborted) setPending(false);
     }
   };
 
   if (loading) return <ProviderLoadingState />;
+  if (loadFailed) return (
+    <div role="alert" className="provider-empty-state">
+      <p>Could not load providers.</p>
+      <Button size="sm" variant="secondary" onClick={() => { setLoading(true); setReload(value => value + 1); }}>Retry</Button>
+    </div>
+  );
 
   return (
     <div className="provider-workspace">
@@ -230,7 +240,7 @@ function MediaProviderKindPage() {
 
         <div className="flex items-center justify-end gap-2">
           {supportsCombo && (
-            <Button size="sm" icon="add" onClick={handleCreateCombo}>Create Combo</Button>
+            <Button size="sm" icon="add" disabled={pending} onClick={handleCreateCombo}>Create Combo</Button>
           )}
           {isEmbedding && (
             <Button size="sm" icon="add" onClick={() => setShowAddCustomEmbedding(true)}>
@@ -239,6 +249,8 @@ function MediaProviderKindPage() {
           )}
         </div>
       )} />
+
+      {updateError && <p role="alert" className="text-sm text-red-500">{updateError}</p>}
 
       {supportsCombo && kindCombos.length > 0 && (
         <ComboList combos={kindCombos} />
@@ -250,24 +262,10 @@ function MediaProviderKindPage() {
         </div>
       ) : (
         <div className="provider-card-grid">
-          {providers.map((provider) => (
-            <MediaProviderCard
-              key={provider.id}
-              provider={provider}
-              kind={kind}
-              connections={connections}
-              onToggle={handleToggleProvider}
-            />
-          ))}
-          {customProviders.map((provider) => (
-            <MediaProviderCard
-              key={provider.id}
-              provider={provider}
-              kind={kind}
-              connections={connections}
-              isCustom
-              onToggle={handleToggleProvider}
-            />
+          {allProviders.map(provider => (
+            <MediaProviderCard key={provider.id} provider={provider} kind={kind}
+              health={stats.get(provider.id) || EMPTY_STATS} isCustom={!AI_PROVIDERS[provider.id]}
+              busy={pending} onToggle={handleToggleProvider} />
           ))}
         </div>
       )}

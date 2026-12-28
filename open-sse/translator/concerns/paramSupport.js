@@ -8,9 +8,10 @@ import { FORMATS } from "../formats.js";
 import { rejectClaudeAudio, visitRequestMedia } from "./requestMedia.js";
 import { antigravityOutputConfig } from "./structuredOutput.js";
 import { normalizeChatReasoningAliases } from "./reasoningAliases.js";
+import { googleSamplingParams } from "./googleThinking.js";
 import { stripThinkingSuffix, validateThinkingParams } from "./thinkingUnified.js";
 import { readOutputTokenCap, requiresMaxCompletionTokens } from "../formats/maxTokens.js";
-import { OPENAI_BLOCK, RESPONSES_ITEM } from "../schema/index.js";
+import { OPENAI_BLOCK, RESPONSES_ITEM, ROLE } from "../schema/index.js";
 
 // Model-specific request controls. Legacy strip rules retain their behavior;
 // verified unsupported intent can be rejected explicitly before translation.
@@ -26,19 +27,25 @@ const CHAT_EXTENSION_PARAMS = [
 ];
 
 const NATIVE_GOOGLE_FORMATS = new Set([FORMATS.GEMINI, FORMATS.GEMINI_CLI, FORMATS.VERTEX, FORMATS.ANTIGRAVITY]);
-const GEMINI4_SAMPLING_PATHS = [
-  ["temperature"], ["top_p"], ["top_k"],
-  ["generationConfig", "temperature"], ["generationConfig", "topP"], ["generationConfig", "topK"],
-  ["request", "temperature"], ["request", "top_p"], ["request", "top_k"],
-  ["request", "generationConfig", "temperature"], ["request", "generationConfig", "topP"], ["request", "generationConfig", "topK"],
-];
+const CHAT_SAMPLING_FIELDS = ["temperature", "top_p", "top_k"];
+const GROK_CACHE_FIELDS = ["prompt_cache_retention", "prompt_cache_options"];
+
+function gemini4SamplingParam(body) {
+  for (const key of CHAT_SAMPLING_FIELDS) if (body[key] != null) return key;
+  const params = googleSamplingParams(body);
+  if (params) return params.temperature ?? params.topP ?? params.topK;
+  for (const key of CHAT_SAMPLING_FIELDS) if (body.request?.[key] != null) return `request.${key}`;
+}
 
 // Each rule matches a provider/model and declares stripping or rejection.
 // Rejection treats null/undefined as unset; legacy stripping is unchanged.
 const STRIP_RULES = [
+  // The subscription endpoint supports a cache key, not a verified custom
+  // lifetime. Check before the Chat → Responses converter can drop the TTL.
+  { provider: "grok-cli", reject: body => GROK_CACHE_FIELDS.find(key => body[key] != null) },
   // https://ai.google.dev/gemini-api/docs/latest-model: Gemini 4 ignores these
   // controls. Return an error rather than silently discard supplied intent.
-  { match: isGemini4Model, checkProvider: provider => NATIVE_GOOGLE_FORMATS.has(provider), checkFormat: format => NATIVE_GOOGLE_FORMATS.has(format), reject: GEMINI4_SAMPLING_PATHS },
+  { match: isGemini4Model, checkProvider: provider => NATIVE_GOOGLE_FORMATS.has(provider), checkFormat: format => NATIVE_GOOGLE_FORMATS.has(format), reject: gemini4SamplingParam },
   // Legacy Claude models accept sampling controls; newer generations reject
   // them. Keep the restriction on those models rather than all Claude wires.
   { match: /claude-(?:(?:opus|sonnet|haiku)-(?:4[.-][7-9]|[5-9])|(?:fable|mythos)-)/i, drop: ["temperature", "top_p", "top_k"] },
@@ -55,8 +62,11 @@ const STRIP_RULES = [
   { provider: "github", match: /^gpt-(?:5\.(?:[4-9]|[1-9]\d+)|6\.\d+)(?:-|$)/i, drop: ["temperature"] },
   // GitHub Copilot Claude (opus/sonnet 4.6, 4.7, 4.8, 5, 5.5): allow thinking + reasoning_effort; drop on older. #713
   { provider: "github", match: (m) => /claude/i.test(m) && !/claude.*(opus|sonnet).*(4\.[6-9]|5)/i.test(m), drop: ["thinking", "reasoning_effort"] },
-  // Mistral rejects native thinking and replayed reasoning message fields (#4143).
-  { provider: "mistral", drop: ["thinking"], dropMessageFields: ["reasoning_content", "reasoning"] },
+  // These strict Chat endpoints do not accept vendor reasoning history
+  // extensions. This is independent of the new turn's reasoning effort.
+  { provider: "mistral", drop: ["thinking"] },
+  { checkProvider: provider => provider === "mistral" || provider === "groq" || provider === "cerebras",
+    dropMessageFields: ["reasoning_content", "reasoning", "reasoning_details"] },
   // Non-Anthropic stateless endpoints reject Claude's context_management;
   // native Responses has its own supported field of the same name.
   { match: () => true, checkProvider: (p) => p !== "claude", checkBody: body => !Object.hasOwn(body, "input"), drop: ["context_management"] },
@@ -123,7 +133,7 @@ export function validateSupportedParams(provider, model, body, targetFormat = nu
       throw Object.assign(new Error("GPT-6.3 Astra does not support Pro reasoning mode."),
         { code: "unsupported_parameter", param: "reasoning.mode" });
     }
-    if (isGpt63AstraModel(modelId) && options.sourceFormat === FORMATS.OPENAI) {
+    if (isGpt63AstraModel(modelId) && options.sourceFormat === FORMATS.OPENAI && format !== FORMATS.OPENAI_RESPONSES) {
       visitRequestMedia(body, (part, path) => {
         if (part.type === OPENAI_BLOCK.INPUT_AUDIO || part.type === OPENAI_BLOCK.AUDIO_URL) {
           throw Object.assign(new Error("Send GPT-6.3 Astra audio to /v1/responses using input_audio."),
@@ -171,16 +181,12 @@ export function validateSupportedParams(provider, model, body, targetFormat = nu
     if (rule.checkProvider && !rule.checkProvider(nativeProvider)) continue;
     if (rule.checkFormat && !rule.checkFormat(format)) continue;
     if (!matches(rule, model)) continue;
-    for (const path of rule.reject) {
-      let value = body;
-      for (const key of path) value = value?.[key];
-      if (value == null) continue;
-      const param = path.join(".");
-      const error = new Error(`This destination does not support ${param}; omit it or select a destination with a verified native mapping.`);
-      error.code = "unsupported_parameter";
-      error.param = param;
-      throw error;
-    }
+    const param = rule.reject(body);
+    if (!param) continue;
+    const error = new Error(`This destination does not support ${param}; omit it or select a destination with a verified native mapping.`);
+    error.code = "unsupported_parameter";
+    error.param = param;
+    throw error;
   }
 }
 
@@ -195,6 +201,12 @@ function clampNumber(body, key, ceiling) {
 export function stripUnsupportedChatExtensions(provider, body) {
   if (!body || typeof body !== "object") return body;
   try {
+    // A compaction request can explicitly clear the declaration list while
+    // retaining automatic selection. Strict Chat servers reject that combination.
+    if (!body.tools?.length && body.tool_choice === "auto") {
+      delete body.tool_choice;
+      delete body.parallel_tool_calls;
+    }
     const quirks = PROVIDERS[provider]?.quirks;
     for (const { key, preserveQuirk } of CHAT_EXTENSION_PARAMS) {
       if (quirks?.[preserveQuirk]) continue;
@@ -234,7 +246,7 @@ export function stripUnsupportedParams(provider, model, body) {
     }
     if (rule.dropMessageFields && Array.isArray(body.messages)) {
       for (const message of body.messages) {
-        if (!message || typeof message !== "object") continue;
+        if (message?.role !== ROLE.ASSISTANT) continue;
         for (const key of rule.dropMessageFields) delete message[key];
       }
     }

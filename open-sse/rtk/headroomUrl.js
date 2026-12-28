@@ -1,5 +1,12 @@
 import { assertNotCloudMetadata } from "@/shared/utils/ssrfGuard.js";
 
+// Accept a configured base URL or the complete compression endpoint. Keep
+// reverse-proxy prefixes intact; health checks must never inherit query data.
+export function headroomApiPath(endpoint, suffix) {
+  const path = endpoint.pathname.replace(/\/+$/, "").replace(/\/v1\/compress$/, "");
+  return path + suffix;
+}
+
 // Settings and runtime validation share the same syntax. This check is NOT a
 // DNS policy: the actual socket must still use one of the pinned transports.
 export function parseHeadroomUrl(value) {

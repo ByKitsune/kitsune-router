@@ -250,6 +250,10 @@ describe("account routing controls", () => {
         expect(await save({ session: 50 })).toBe(400);
         continue;
       }
+      for (const invalid of [false, "true", 1, null]) expect(await save({ requireExtraUsageOff: invalid })).toBe(400);
+      const guard = { weekly: 44, requireExtraUsageOff: true };
+      expect(await save(guard)).toBe(provider === "claude" ? 200 : 400);
+      expect((await db.getProviderConnectionById(id)).quotaCaps).toEqual(provider === "claude" ? guard : { weekly: 45 });
       for (const caps of [{ session: 50 }, { weekly: 50.5, session: 30 }, null]) {
         expect(await save(caps)).toBe(200);
         const result = await (await api.GET(request({}), context)).json();

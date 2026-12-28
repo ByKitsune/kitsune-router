@@ -5,6 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NextRequest } from "next/server";
 
+// Keep the per-request options (including the quota probe's signal) intact
+// while routing the provider transport through this fixture's loopback server.
+vi.mock("open-sse/utils/proxyFetch.js", () => ({
+  proxyAwareFetch: (url, options) => global.fetch(url, options),
+}));
+
 const shutdownEvents = ["beforeExit", "exit", "SIGINT", "SIGTERM"];
 const globalKeys = [
   // The catalog survives module reloads. Reset it with its import counter so
@@ -44,8 +50,12 @@ let importDiagnostics;
 let expectedWarnings;
 let expectedImportDiagnostics;
 
-const codexExhausted = "[12:00:00] ⚠️  [AUTH] codex | all accounts blocked by quota-aware filter (reset after 1h)";
-const antigravityExhausted = "[12:00:00] ⚠️  [AUTH] antigravity | accounts locked for claude-sonnet-4-6 (reset after 1h)";
+const blockedWarning = (provider, model, delay = "1h") =>
+  `[12:00:00] ⚠️  [AUTH] ${provider} | accounts blocked for ${model} (reset after ${delay})`;
+const exhaustedQuota = { allRateLimited: true, lastErrorCode: 429, retryAfter: "2026-10-19T13:00:00.000Z" };
+// One Antigravity observation reads the project, model quotas and quota summary.
+const oldAntigravityReads = Array(3).fill("Bearer quota-old");
+const newAntigravityReads = Array(3).fill("Bearer quota-new");
 const rollbackDiagnostic = () => ["Error importing database:", expect.objectContaining({
   code: "SQLITE_CONSTRAINT_NOTNULL", message: "NOT NULL constraint failed: combos.name",
 })];
@@ -217,7 +227,6 @@ beforeEach(async () => {
   projects = await import("open-sse/services/projectId.js");
   ({ GET: modelsGet } = await import("@/app/api/v1/models/route.js"));
   ({ POST: databasePost } = await import("@/app/api/settings/database/route.js"));
-  global.fetch = loopbackFetch;
   await db.importDb(payload("old"));
   await replica.syncToJson();
 });
@@ -454,16 +463,36 @@ describe("public database import consistency", () => {
 
 describe("imported same-ID quota credentials", () => {
   it("selects the imported Codex credential immediately despite a warmed exhausted snapshot", async () => {
-    expectedWarnings = [[codexExhausted]];
+    expectedWarnings = [[blockedWarning("codex", "quota-model")]];
     const { getProviderCredentials } = await import("@/sse/services/auth.js");
     const requests = serveQuotas();
     await db.importDb(quotaPayload("codex", "old"));
-    expect(await getProviderCredentials("codex", null, "quota-model")).toMatchObject({ allRateLimited: true });
+    expect(await getProviderCredentials("codex", null, "quota-model")).toMatchObject(exhaustedQuota);
 
     expect((await postImport(quotaPayload("codex", "new"))).status).toBe(200);
 
     expect(await getProviderCredentials("codex", null, "quota-model")).toMatchObject({ accessToken: "quota-new" });
     expect(requests).toEqual(["Bearer quota-old", "Bearer quota-new"]);
+  });
+
+  it("keeps a healthy Codex sibling eligible and rereads each credential once after import", async () => {
+    const { getProviderCredentials } = await import("@/sse/services/auth.js");
+    const requests = serveQuotas();
+    const withSibling = stage => {
+      const next = quotaPayload("codex", stage);
+      next.providerConnections.push({ ...next.providerConnections[0], id: "sibling", accessToken: "quota-sibling" });
+      return next;
+    };
+    const select = preferredConnectionId => getProviderCredentials("codex", null, "quota-model", { preferredConnectionId });
+    await db.importDb(withSibling("old"));
+    expect(await select("import-connection")).toMatchObject({ connectionId: "sibling", accessToken: "quota-sibling" });
+    expect(requests.toSorted()).toEqual(["Bearer quota-old", "Bearer quota-sibling"]);
+
+    expect((await postImport(withSibling("new"))).status).toBe(200);
+
+    expect(await select("import-connection")).toMatchObject({ connectionId: "import-connection", accessToken: "quota-new" });
+    expect(await select("sibling")).toMatchObject({ connectionId: "sibling", accessToken: "quota-sibling" });
+    expect(requests.slice(2).sort()).toEqual(["Bearer quota-new", "Bearer quota-sibling"]);
   });
 
   it("does not republish a delayed exhausted Codex snapshot after import", async () => {
@@ -483,32 +512,33 @@ describe("imported same-ID quota credentials", () => {
   });
 
   it.each(["codex", "antigravity"])("preserves the %s exhausted quota on transaction rollback", async provider => {
-    const exhausted = provider === "codex" ? codexExhausted : antigravityExhausted;
+    const exhausted = blockedWarning(provider, "claude-sonnet-4-6");
     expectedWarnings = [[exhausted], [exhausted]];
     expectedImportDiagnostics = [rollbackDiagnostic()];
     const { getProviderCredentials } = await import("@/sse/services/auth.js");
     const ag = await import("@/sse/services/antigravityQuota.js");
-    serveQuotas();
+    const requests = serveQuotas();
     await db.importDb(quotaPayload(provider, "old"));
     if (provider === "antigravity") await ag.refreshAntigravityQuota("import-connection", "quota-old");
-    expect(await getProviderCredentials(provider, null, "claude-sonnet-4-6")).toMatchObject({ allRateLimited: true });
+    expect(await getProviderCredentials(provider, null, "claude-sonnet-4-6")).toMatchObject(exhaustedQuota);
+    expect(requests).toEqual(provider === "codex" ? ["Bearer quota-old"] : oldAntigravityReads);
     const newRequests = serveQuotas(1);
 
     expect((await postImport({ ...quotaPayload(provider, "new"), combos: [{ id: "bad", name: null }] })).status).toBe(400);
 
     expect(await db.getProviderConnectionById("import-connection")).toMatchObject({ accessToken: "quota-old" });
-    expect(await getProviderCredentials(provider, null, "claude-sonnet-4-6")).toMatchObject({ allRateLimited: true });
+    expect(await getProviderCredentials(provider, null, "claude-sonnet-4-6")).toMatchObject(exhaustedQuota);
     expect(newRequests).toEqual([]);
   });
 
   it("clears Antigravity exhaustion and its refresh throttle for imported credentials", async () => {
-    expectedWarnings = [[antigravityExhausted]];
+    expectedWarnings = [[blockedWarning("antigravity", "claude-sonnet-4-6")]];
     const { getProviderCredentials } = await import("@/sse/services/auth.js");
     const ag = await import("@/sse/services/antigravityQuota.js");
-    serveQuotas();
+    const requests = serveQuotas();
     await db.importDb(quotaPayload("antigravity", "old"));
     await ag.refreshAntigravityQuota("import-connection", "quota-old");
-    expect(await getProviderCredentials("antigravity", null, "claude-sonnet-4-6")).toMatchObject({ allRateLimited: true });
+    expect(await getProviderCredentials("antigravity", null, "claude-sonnet-4-6")).toMatchObject(exhaustedQuota);
 
     expect((await postImport(quotaPayload("antigravity", "new"))).status).toBe(200);
 
@@ -516,6 +546,7 @@ describe("imported same-ID quota credentials", () => {
     expect(await ag.refreshAntigravityQuota("import-connection", "quota-new")).toMatchObject({
       "claude-sonnet-4-6": { remainingPercentage: 100 },
     });
+    expect(requests).toEqual([...oldAntigravityReads, ...newAntigravityReads]);
   });
 
   it("keeps the new Antigravity refresh pending when an older refresh finishes", async () => {
@@ -545,15 +576,17 @@ describe("imported same-ID quota credentials", () => {
   it("clears Antigravity strike blocks on import without carrying them into the new quota", async () => {
     expectedWarnings = [
       ["[12:00:00] ⚠️  [AG_QUOTA] import-c | STRIKE_429 claude-sonnet-4-6 — 3x 429 (quota 100%, resetAt 2026-10-19T13:00:00.000Z) within 0s; CACHE_BLOCK 15m until 2026-10-19T12:15:00.000Z (strike window 60s, block 15m)"],
-      ["[12:00:00] ⚠️  [AUTH] antigravity | accounts locked for claude-sonnet-4-6 (reset after 15m)"],
+      [blockedWarning("antigravity", "claude-sonnet-4-6", "15m")],
     ];
     const { getProviderCredentials } = await import("@/sse/services/auth.js");
     const ag = await import("@/sse/services/antigravityQuota.js");
-    serveQuotas(1);
+    const requests = serveQuotas(1);
     await db.importDb(quotaPayload("antigravity", "old"));
     for (let i = 0; i < 3; i++) await ag.handleAntigravityQuotaError("import-connection", 429, "claude-sonnet-4-6", "quota-old");
     expect(ag.getAntigravityStrikeInfo().blocks.size).toBe(1);
-    expect(await getProviderCredentials("antigravity", null, "claude-sonnet-4-6")).toMatchObject({ allRateLimited: true });
+    expect(await getProviderCredentials("antigravity", null, "claude-sonnet-4-6")).toMatchObject({
+      allRateLimited: true, lastErrorCode: 429, retryAfter: "2026-10-19T12:15:00.000Z",
+    });
 
     expect((await postImport(quotaPayload("antigravity", "new"))).status).toBe(200);
 
@@ -562,6 +595,7 @@ describe("imported same-ID quota credentials", () => {
       "claude-sonnet-4-6": { remainingPercentage: 100 },
     });
     expect(await getProviderCredentials("antigravity", null, "claude-sonnet-4-6")).toMatchObject({ accessToken: "quota-new" });
+    expect(requests).toEqual([...oldAntigravityReads, ...newAntigravityReads]);
   });
 
   it("does not count pre-import Antigravity errors as strikes against imported credentials", async () => {

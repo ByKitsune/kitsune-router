@@ -23,7 +23,7 @@ const cf = "cloudflare-ai";
 const url = n => `https://images.example/${n}`;
 const png = n => Buffer.from([137, 80, 78, 71, n]);
 const jpeg = Buffer.from([255, 216, 255, 224]);
-const output = png(9).toString("base64");
+const output = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQWQAAAAASUVORK5CYII=";
 const success = provider => provider === ag
   ? { candidates: [{ content: { parts: [{ inlineData: { data: output } }] } }] }
   : { result: { image: output } };
@@ -38,12 +38,14 @@ function generate(provider, body = {}, extra = {}) {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  // The mask-wire fixture predates the Workers AI inpainting shutdown.
+  vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-11-01T00:00:00Z"));
   net.lookup.mockResolvedValue([{ address: "93.184.216.34", family: 4 }]);
   net.access.mockResolvedValue({ eligible: true, projectId: "synthetic-project" });
   net.post.mockImplementation(async body => Response.json(success(body.contents ? ag : cf)));
   vi.stubGlobal("fetch", () => { throw new Error("Unexpected direct image egress"); });
 });
-afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 function gateDownloads(count) {
   const gates = Array.from({ length: count }, () => ({ started: Promise.withResolvers(), reply: Promise.withResolvers() }));
@@ -264,7 +266,7 @@ describe.each([ag, cf])("%s image lifecycle", provider => {
   });
 
   it.each([200, 429])("does not mistake cancellation of a stalled HTTP %s body for EOF", async status => {
-    vi.useFakeTimers();
+    vi.useFakeTimers({ now: new Date("2026-11-01T00:00:00Z") });
     const cancel = vi.fn(() => new Promise(() => {}));
     const prefix = status === 200 ? success(provider) : { error: { message: "rate limit" } };
     net.post.mockResolvedValueOnce(new Response(new ReadableStream({ start(stream) {

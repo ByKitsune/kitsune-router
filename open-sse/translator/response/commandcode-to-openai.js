@@ -3,7 +3,7 @@ import { register } from "../index.js";
 import { FORMATS } from "../formats.js";
 import { ROLE, OPENAI_BLOCK, OPENAI_FINISH } from "../schema/index.js";
 import { buildChunk } from "../concerns/chunk.js";
-import { hasInvalidUsageCounters, reportedUsageCost, toOpenAIUsage } from "../concerns/usage.js";
+import { hasInvalidUsageCounters, mergeOpenAIUsage, reportedUsageCost, toOpenAIUsage } from "../concerns/usage.js";
 import { reasoningDelta } from "../concerns/reasoning.js";
 import { toOpenAIFinish } from "../concerns/finishReason.js";
 import { classifyProviderAccess } from "../../services/providerAccess.js";
@@ -34,6 +34,7 @@ export function parseCommandCodeFrame(line) {
 
 const record = value => value && typeof value === "object" && !Array.isArray(value);
 const nonempty = value => typeof value === "string" && value.trim() !== "";
+const supportedFinishes = new Set(Object.values(OPENAI_FINISH));
 
 function measuredUsage(raw) {
   if (!record(raw)) return null;
@@ -70,35 +71,36 @@ function addStep(previous, current) {
   return sum;
 }
 
-function recordUsage(event, state) {
-  const step = event.type === "finish-step" && measuredUsage(event.usage);
-  if (step) state.usage = addStep(state.usage, step);
-  const rejection = event.type === "error" || event.type === "finish-step" || event.type === "finish" ? event.error : null;
-  const next = measuredUsage(event.totalUsage) || (!step && measuredUsage(event.usage)) ||
-    measuredUsage(rejection?.totalUsage) || measuredUsage(rejection?.usage);
-  // A cost-only envelope must not hide valid counters on its sibling.
-  const cost = reportedUsageCost(event.totalUsage) ?? (!step ? reportedUsageCost(event.usage) : undefined)
-    ?? reportedUsageCost(rejection?.totalUsage) ?? reportedUsageCost(rejection?.usage);
-  const before = state.usage;
+// `totalUsage` can be a sparse correction (including a cost-only receipt).
+// Keep matching details, but never assign the old split to a different total.
+function mergeReport(before, raw) {
+  const next = measuredUsage(raw);
   if (!next) {
-    if (cost !== undefined) state.usage = { ...before, cost };
-    return;
+    const cost = reportedUsageCost(raw);
+    return cost === undefined ? before : { ...before, cost };
   }
-  if (cost !== undefined) next.cost = cost;
-  if (before) {
-    // A matching total-only summary does not invalidate known components.
-    if (next.total_tokens === before.total_tokens && next.total_tokens !== undefined &&
-        (next.prompt_tokens == null || next.prompt_tokens === before.prompt_tokens) &&
-        (next.completion_tokens == null || next.completion_tokens === before.completion_tokens)) {
-      next.prompt_tokens ??= before.prompt_tokens;
-      next.completion_tokens ??= before.completion_tokens;
-      if (next.prompt_tokens != null && next.completion_tokens != null) delete next.token_counts_partial;
-    }
-    if (next.prompt_tokens === before.prompt_tokens && before.prompt_tokens_details) next.prompt_tokens_details ??= before.prompt_tokens_details;
-    if (next.completion_tokens === before.completion_tokens && before.completion_tokens_details) next.completion_tokens_details ??= before.completion_tokens_details;
+  if (!before) return next;
+  const merged = mergeOpenAIUsage(before, next);
+  if (next.total_tokens !== undefined && next.token_counts_partial &&
+      next.total_tokens !== merged.prompt_tokens + merged.completion_tokens) {
     if (next.cost === undefined && before.cost !== undefined) next.cost = before.cost;
+    return next;
   }
-  state.usage = next;
+  if (merged.prompt_tokens != null && merged.completion_tokens != null &&
+      merged.total_tokens === merged.prompt_tokens + merged.completion_tokens) delete merged.token_counts_partial;
+  return merged;
+}
+
+export function recordCommandCodeUsage(event, state) {
+  const step = event.type === "finish-step" && measuredUsage(event.usage);
+  const rejection = event.type === "error" || event.type === "finish-step" || event.type === "finish" ? event.error : null;
+  let usage = step ? addStep(state.usage, step) : state.usage;
+  if (rejection) {
+    usage = mergeReport(usage, rejection.usage);
+    usage = mergeReport(usage, rejection.totalUsage);
+  }
+  if (!step) usage = mergeReport(usage, event.usage);
+  state.usage = mergeReport(usage, event.totalUsage);
 }
 
 function wireError(event) {
@@ -144,7 +146,8 @@ function invalidCall(state) {
 function toolEvent(event, state, stream) {
   const id = event.toolCallId ?? event.id;
   if (!nonempty(id) || (event.toolCallId != null && event.id != null && event.toolCallId !== event.id) ||
-      event.invalid === true || event.providerExecuted === true || ++stream.toolFragments > SSE_LIMITS.outputItems) return invalidCall(state);
+      event.invalid === true || event.providerExecuted === true || stream.resolvedTools?.has(id) ||
+      ++stream.toolFragments > SSE_LIMITS.outputItems) return invalidCall(state);
   let tool = stream.tools.get(id);
   if (!tool) {
     stream.toolChars += id.length;
@@ -210,7 +213,11 @@ export function commandCodeToOpenAIResponse(chunk, state) {
   if (!record(event) || (!event.type && !event.error)) return interruptedCommandCodeResponse(state);
   const stream = commandState(state, event.model);
   if (!event.type) event = { ...event, type: "error" };
-  if (event.usage || event.totalUsage || event.error) recordUsage(event, stream);
+  if (event.usage || event.totalUsage || event.error) recordCommandCodeUsage(event, stream);
+  if (event.error && event.type !== "error" && event.type !== "finish-step" && event.type !== "finish") {
+    // A tool's error payload is not a provider account decision.
+    return interruptedCommandCodeResponse(state);
+  }
   switch (event.type) {
     case "text-delta":
     case "reasoning-delta": {
@@ -227,15 +234,30 @@ export function commandCodeToOpenAIResponse(chunk, state) {
     case "tool-input-end":
     case "tool-call": return toolEvent(event, state, stream);
     case "tool-input-error":
-    case "tool-error": return invalidCall(state);
+    case "tool-error":
+    case "tool-output-error":
+    case "tool-output-denied":
+    case "tool-execution-denied": return invalidCall(state);
+    case "tool-result":
+    case "tool-output-available": {
+      // A native result means this invocation is no longer a client handoff,
+      // even when a later snapshot repeats the tool call.
+      const id = event.toolCallId ?? event.id;
+      if (!nonempty(id) || stream.tools.has(id) || ++stream.toolFragments > SSE_LIMITS.outputItems) return invalidCall(state);
+      stream.toolChars += id.length;
+      if (stream.toolChars > SSE_LIMITS.eventChars) return invalidCall(state);
+      (stream.resolvedTools ??= new Set()).add(id);
+      return null;
+    }
     case "finish-step":
     case "finish": {
       if (event.error) return failure(state, wireError(event));
-      const reason = event.finishReason;
-      if (["abort", "aborted", "error", "interrupted"].includes(reason)) return interruptedCommandCodeResponse(state);
-      if (reason && stream.reason !== OPENAI_FINISH.CONTENT_FILTER &&
-          (stream.reason !== OPENAI_FINISH.LENGTH || reason === "content-filter")) {
-        stream.reason = toOpenAIFinish(reason, FORMATS.COMMANDCODE);
+      const reason = record(event.finishReason) ? event.finishReason.unified : event.finishReason;
+      if (event.finishReason != null) {
+        const mapped = toOpenAIFinish(reason, FORMATS.COMMANDCODE);
+        if (!reason || reason === "error" || !supportedFinishes.has(mapped)) return interruptedCommandCodeResponse(state);
+        if (stream.reason !== OPENAI_FINISH.CONTENT_FILTER &&
+            (stream.reason !== OPENAI_FINISH.LENGTH || mapped === OPENAI_FINISH.CONTENT_FILTER)) stream.reason = mapped;
       }
       if (event.type !== "finish") return null;
       const incomplete = stream.reason === OPENAI_FINISH.CONTENT_FILTER || stream.reason === OPENAI_FINISH.LENGTH;

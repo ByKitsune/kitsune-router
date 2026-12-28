@@ -1,12 +1,30 @@
 import { getUsageStats, statsEmitter, getActiveRequests, watchCommittedUsage } from "@/lib/usageDb";
 import { registerManagementStream } from "@/lib/shutdownLifecycle.js";
+import { hasConfiguredUsageKey } from "@/lib/db/repos/usageRepo.js";
+import { hasValidCliToken, isAuthenticated } from "@/dashboardGuard";
 
 export const dynamic = "force-dynamic";
 
 export async function GET(request) {
   // The dashboard fetches its chosen period separately. Do not scan, retain or
   // serialize all-time breakdowns for a subscriber that only needs activity.
-  const activityOnly = request?.url && new URL(request.url).searchParams.get("mode") === "activity";
+  const params = request?.url ? new URL(request.url).searchParams : new URLSearchParams();
+  const keyId = params.get("keyId");
+  const error = (message, status) => Response.json({ error: message }, { status, headers: { "Cache-Control": "private, no-store" } });
+  try {
+    if (keyId !== null && !(await hasValidCliToken(request) || await isAuthenticated(request))) return error("Unauthorized", 401);
+    for (const name of params.keys()) {
+      if ((name !== "mode" && name !== "keyId") || params.getAll(name).length !== 1) return error("Invalid usage filter", 400);
+    }
+    if (params.has("mode") && !["activity", "full"].includes(params.get("mode"))) return error("Invalid usage mode", 400);
+    if (keyId !== null) {
+      if (!keyId.trim()) return error("Invalid keyId", 400);
+      if (!await hasConfiguredUsageKey(keyId)) return error("Unknown keyId", 404);
+    }
+  } catch {
+    return error("Failed to open usage stream", 500);
+  }
+  const activityOnly = params.get("mode") === "activity";
   const encoder = new TextEncoder();
   const state = {
     closed: false, controller: null, keepalive: null, releaseWatch: null, releaseShutdown: null,
@@ -76,13 +94,14 @@ export async function GET(request) {
         try {
           do {
             state.dirty = false;
-            if (state.cachedStats) await state.sendPending();
+            if (state.cachedStats && keyId === null) await state.sendPending();
             if (state.closed) return;
             // Consecutive samples can share an object. Publication order,
             // not reference equality, decides whether the totals are stale.
             const priorActivity = state.activityVersion;
-            const stats = await getUsageStats();
+            const stats = await getUsageStats("all", keyId);
             if (state.closed) return;
+            if (stats === null) { cleanup(true); return; }
             state.cachedStats = stats;
             // A slower aggregate read must not revive a finished request.
             // An in-flight activity read will publish these new totals itself.
@@ -130,8 +149,9 @@ export async function GET(request) {
         try {
           do {
             state.activityDirty = false;
-            const activity = await getActiveRequests();
+            const activity = await getActiveRequests(keyId);
             if (state.closed) return;
+            if (activity === null) { cleanup(true); return; }
             if (state.activityDirty) continue;
             state.lastActivity = activity;
             state.activityVersion++;
@@ -149,7 +169,8 @@ export async function GET(request) {
       // Subscribe before the initial snapshot so a commit during that read is
       // not missed. Aborts and failed reads remove these listeners immediately.
       statsEmitter.on("update", state.send);
-      statsEmitter.on("pending", state.sendPending);
+      // Pending counters have no client-key attribution.
+      if (keyId === null) statsEmitter.on("pending", state.sendPending);
       try {
         const release = await watchCommittedUsage();
         if (state.closed) { release(); return; }

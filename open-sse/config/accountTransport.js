@@ -1,8 +1,20 @@
 // Account credentials and request bodies must not follow an upstream redirect
 // to an unapproved destination. Callers should configure the canonical API URL.
 export const ACCOUNT_REDIRECT_STATUSES = Object.freeze([301, 302, 303, 307, 308]);
+// TCP probes test the peer, not model output. Probe intervals and counts are
+// kernel/runtime dependent; this is not a deadline for a silent response body.
+export const UPSTREAM_TCP_KEEPALIVE_INITIAL_DELAY_MS = 15_000;
+
+const readOnlyMethods = new Set(["GET", "HEAD", "OPTIONS"]);
+export function isReadOnlyUpstreamMethod(method) {
+  return readOnlyMethods.has((method ?? "GET").toUpperCase());
+}
+
 export const UPSTREAM_DELIVERY_UNCONFIRMED = "UPSTREAM_DELIVERY_UNCONFIRMED";
-export const UPSTREAM_CAPACITY_ERRORS = new Set(["UPSTREAM_QUEUE_LIMIT", "UPSTREAM_POOL_LIMIT", "UPSTREAM_POOL_CLOSED"]);
+export const UPSTREAM_CAPACITY_ERRORS = new Set([
+  "UPSTREAM_QUEUE_LIMIT", "UPSTREAM_POOL_LIMIT", "UPSTREAM_POOL_CLOSED",
+  "TOKEN_REFRESH_CAPACITY_EXCEEDED", "CREDENTIAL_REFRESH_CAPACITY_EXCEEDED",
+]);
 export const MINIMAX_CODE_PROVIDERS = new Set(["minimax", "minimax-cn"]);
 export const RETRY_INSPECTION = Object.freeze({ timeoutMs: 1000, untypedTimeoutMs: 100, maxChunks: 1024 });
 

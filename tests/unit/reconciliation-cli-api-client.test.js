@@ -266,6 +266,29 @@ describe("CLI API response lifecycle on a real Bun socket (#4832)", () => {
     expect(writes).toEqual([{ method: "PATCH", url: "/api/provider-nodes/team", body: patch, length: Buffer.byteLength(JSON.stringify(patch)) }]);
   });
 
+  it("uses the reviewed provider version and requires an acknowledged deletion", async () => {
+    const paths = [];
+    const port = await listen(http.createServer((req, res) => {
+      paths.push(req.url);
+      res.writeHead(paths.length === 1 ? 409 : 200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(paths.length === 3 ? { success: true } : { note: PRIVATE }));
+    }));
+    const api = loadClient(port);
+    const version = "2026-12-28T10:30:00+05:30";
+    const stale = await api.deleteProviderNode("team", version);
+    expect(stale).toMatchObject({ success: false, statusCode: 409 });
+    expect(JSON.stringify(stale)).not.toContain(PRIVATE);
+    expect((await api.deleteProviderNode("team", version)).success).toBe(false);
+    expect((await api.deleteProviderNode("team", version)).success).toBe(true);
+    expect((await api.deleteProviderNode("bad/prefix", version)).success).toBe(false);
+    expect(paths).toHaveLength(3);
+    for (const path of paths) {
+      const url = new URL(path, "http://localhost");
+      expect(url.pathname).toBe("/api/provider-nodes/team");
+      expect(url.searchParams.getAll("updatedAt")).toEqual([version]);
+    }
+  });
+
   it("does not replay an ambiguous key creation or print a response fragment", async () => {
     let requests = 0;
     const port = await rawPeer(socket => {

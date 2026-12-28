@@ -3,6 +3,7 @@
 import { useState, useEffect, useId } from "react";
 import { Card } from "@/shared/components";
 import { isCustomEmbeddingProvider } from "@/shared/constants/providers";
+import { getEmbeddingProfile } from "open-sse/providers/metadata/mediaModels.js";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
 import { ExampleKeyRow, Row, useExampleModel } from "./exampleShared";
 import { jsonExampleCurl, useExampleRequest } from "../../../exampleRequest";
@@ -53,6 +54,7 @@ export function EmbeddingExampleCard({ providerId, catalog }) {
   // Build request body — include dimensions only if user provided a positive number
   const buildBody = () => {
     const body = { model: modelFull, input: input.trim() };
+    if (getEmbeddingProfile(providerId, selectedModel)?.inputTypeRequired) body.input_type = "query";
     const dim = Number(dimensions);
     if (dimensions && Number.isFinite(dim) && dim > 0) body.dimensions = dim;
     return body;

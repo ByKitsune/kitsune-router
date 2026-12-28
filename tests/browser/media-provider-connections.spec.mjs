@@ -140,6 +140,69 @@ test("the last partial page edits and tests the selected key, then returns to a 
   expect(errors).toEqual([]);
 });
 
+test("a retired image service retains its saved accounts without offering a new key or generation", async ({ page }) => {
+  const login = await page.request.post("/api/auth/login", { data: { password: UI_TEST_PASSWORD } });
+  expect(login.status()).toBe(200);
+  const calls = [];
+  await page.route("**/api/providers", route => route.fulfill({ json: { connections: [
+    { id: "saved-image", provider: "stability-ai", name: "Existing image key", isActive: true, testStatus: "active" },
+  ] } }));
+  await page.route("**/api/combos", route => route.fulfill({ json: { combos: [] } }));
+  await page.route("**/api/settings", route => route.fulfill({ json: {} }));
+  await page.route("**/api/proxy-pools?*", route => route.fulfill({ json: { proxyPools: [] } }));
+  await page.route("**/api/providers/saved-image/**", route => { calls.push(route.request().method()); return route.abort(); });
+  await page.goto("/dashboard/media-providers/image");
+  const card = page.locator('a[href="/dashboard/media-providers/image/stability-ai"]');
+  await expect(card).toContainText("Retired by the provider");
+  await expect(card).not.toContainText("Connected");
+  await card.click();
+  await expect(page.getByText("Existing image key", { exact: true })).toBeVisible();
+  await expect(page.getByText(/Stability AI retired its direct image API/)).toBeVisible();
+  await expect(page.getByRole("link", { name: "Release notes" })).toHaveAttribute("href", "https://docs.stability.ai/release-notes");
+  await expect(page.getByRole("link", { name: /Test Example|Get API Key/ })).toHaveCount(0);
+  const connections = page.locator("#provider-connections");
+  await expect(connections.getByRole("button", { name: /^(Add|Add Connection|Test|Enable Selected)$/ })).toHaveCount(0);
+  await expect(connections.getByRole("button", { name: /Delete/ }).first()).toBeVisible();
+  expect(calls).toEqual([]);
+});
+
+test("media library shows failed reads and only activates eligible accounts after verified writes", async ({ page }) => {
+  const login = await page.request.post("/api/auth/login", { data: { password: UI_TEST_PASSWORD } });
+  expect(login.status()).toBe(200);
+  const connections = [
+    { id: "held", provider: "openai", name: "Held", isActive: false, testStatus: "restricted" },
+    { id: "revoked", provider: "openai", name: "Revoked", isActive: false, testStatus: "needs_reauth" },
+    { id: "good", provider: "openai", name: "Available", isActive: false, testStatus: "active" },
+    { id: "wrong", provider: "openai", name: "Stale", isActive: false, testStatus: "active" },
+    { id: "another", provider: "stability-ai", name: "Other", isActive: false },
+  ];
+  let unavailable = true;
+  const writes = [];
+  await page.route("**/api/combos", route => route.fulfill({ json: { combos: [] } }));
+  await page.route("**/api/providers", route => unavailable
+    ? route.fulfill({ status: 503, json: { error: "private" } })
+    : route.fulfill({ json: { connections } }));
+  await page.route("**/api/providers/*", route => {
+    const request = route.request();
+    const id = new URL(request.url()).pathname.split("/").at(-1);
+    writes.push({ id, active: request.postDataJSON().isActive });
+    return route.fulfill({ json: { connection: { id: id === "good" ? id : "foreign", isActive: true } } });
+  });
+  await page.goto("/dashboard/media-providers/image");
+  const alert = page.getByRole("alert").filter({ hasText: "Could not load providers." });
+  await expect(alert).toBeVisible();
+  unavailable = false;
+  await alert.getByRole("button", { name: "Retry" }).click();
+  const card = page.locator(".provider-library-card").filter({ has: page.locator('a[href="/dashboard/media-providers/image/openai"]') });
+  await expect(card).toContainText("1 restricted");
+  await expect(card).toContainText("Sign-in required: 1");
+  await card.getByRole("switch").click();
+  await expect(page.getByText("Connections updated: 1. Failed: 1.")).toBeVisible();
+  await expect(card).toContainText("1 Connected");
+  await expect(card).toContainText("1 disabled");
+  expect(writes.sort((a, b) => a.id.localeCompare(b.id))).toEqual([{ id: "good", active: true }, { id: "wrong", active: true }]);
+});
+
 test("switching media providers opens the first page of the new pool", async ({ page }) => {
   const { card, button, row, accounts, operations } = await openPool(page, 41);
   await button("Next page").press("Enter");

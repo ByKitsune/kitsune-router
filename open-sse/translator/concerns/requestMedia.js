@@ -1,9 +1,11 @@
 import { ROLE, CLAUDE_BLOCK, OPENAI_BLOCK, RESPONSES_ITEM } from "../schema/index.js";
 import { normalizeMediaPart, isExplicitToolMediaPart, isGoogleInlineTextPart } from "./multimodal.js";
 import { FORMATS } from "../formats.js";
-import { parseDataUri } from "./image.js";
+import { encodeDataUri, parseDataUri } from "./image.js";
 import { isGpt63AstraModel } from "../../config/models.js";
 import { stripThinkingSuffix } from "./thinkingUnified.js";
+import { isOpenAICompatible, resolveOpenAICompatibleApiType } from "../../services/provider.js";
+import { normalizeProviderNodeBaseUrl } from "../../utils/providerNodeUrl.js";
 
 // Only protocol content containers are traversed. Tool arguments, JSON results,
 // annotations and strings are data, even when they look like media blocks.
@@ -83,22 +85,48 @@ export function rejectClaudeAudio(body) {
   });
 }
 
-export function isCodexAudioRoute(provider, model) {
-  return (provider === "codex" || provider === "cx") && isGpt63AstraModel(stripThinkingSuffix(model));
+// This is a wire-shape check, not a grant or a change of destination. For a
+// compatible node inspect the configured endpoint, never a field in the prompt.
+const publicAudioBase = /^https:\/\/(?:(?:us|eu|au|ca|in|jp|sg|kr|ae|gb)\.)?api\.openai\.com\/v1$/;
+
+export function isResponsesAudioRoute(provider, model, credentials) {
+  if (!isGpt63AstraModel(stripThinkingSuffix(model))) return false;
+  if (provider === "codex" || provider === "cx") return true;
+  if (provider !== "openai" && !isOpenAICompatible(provider)) return false;
+  const runtime = credentials?.runtimeTransport;
+  if (runtime?.baseUrl) {
+    return runtime.format === FORMATS.OPENAI_RESPONSES && !runtime.urlSuffix &&
+      runtime.baseUrl.endsWith("/responses") && publicAudioBase.test(runtime.baseUrl.slice(0, -"/responses".length));
+  }
+  const base = credentials?.providerSpecificData?.baseUrl;
+  if (provider === "openai" && base == null) return true;
+  if (provider !== "openai" && resolveOpenAICompatibleApiType(provider, credentials) !== "responses") return false;
+  return publicAudioBase.test(normalizeProviderNodeBaseUrl(base, "/responses"));
 }
 
-// Only this Chat shape has an evidenced Codex mapping. In particular a URL,
+function isBase64Data(data) {
+  return typeof data === "string" && data.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(data);
+}
+
+// A raw Responses attachment has no MIME header. Only recognize the PDF
+// signature itself, never a filename or arbitrary tool-result JSON.
+export function responsesFileData(part) {
+  const data = part?.file_data;
+  return part?.type === RESPONSES_ITEM.INPUT_FILE && typeof data === "string" &&
+    data.startsWith("JVBERi0") && isBase64Data(data) ? encodeDataUri("application/pdf", data) : data;
+}
+
+// Only this Chat shape has an evidenced Responses mapping. In particular a URL,
 // file ID or malformed payload must not be silently replaced by another field.
 export function isInlineChatWav(part) {
   const audio = part?.input_audio;
   return part?.type === OPENAI_BLOCK.INPUT_AUDIO && audio?.format === "wav"
-    && typeof audio.data === "string" && audio.data.length % 4 === 0
     && Object.keys(part).every(key => key === "type" || key === "input_audio")
     && Object.keys(audio).every(key => key === "data" || key === "format")
-    && /^[A-Za-z0-9+/]+={0,2}$/.test(audio.data);
+    && isBase64Data(audio.data);
 }
 
-export function rejectUnsupportedTranslationMedia(body, sourceFormat, targetFormat, provider, model, capabilities) {
+export function rejectUnsupportedTranslationMedia(body, sourceFormat, targetFormat, provider, model, capabilities, credentials) {
   const google = [FORMATS.GEMINI, FORMATS.GEMINI_CLI, FORMATS.VERTEX, FORMATS.ANTIGRAVITY];
   const responses = [FORMATS.OPENAI_RESPONSES, FORMATS.OPENAI_RESPONSE, FORMATS.CODEX];
   const codex = (provider === "codex" || provider === "cx") && responses.includes(targetFormat);
@@ -113,14 +141,18 @@ export function rejectUnsupportedTranslationMedia(body, sourceFormat, targetForm
     const video = [OPENAI_BLOCK.INPUT_VIDEO, OPENAI_BLOCK.VIDEO_URL].includes(part.type);
     if (nativeCodex && !video && !(audio && capabilities?.audioInput === false)) return;
     if ((audio || video) && (targetFormat === FORMATS.CLAUDE || responses.includes(targetFormat))) {
-      unsupported = !(codex && sourceFormat === FORMATS.OPENAI && !Object.hasOwn(body, "input")
+      unsupported = !(responses.includes(targetFormat) && sourceFormat === FORMATS.OPENAI && !Object.hasOwn(body, "input")
         && message?.role === ROLE.USER && capabilities?.audioInput !== false
-        && isCodexAudioRoute(provider, model) && isInlineChatWav(part));
+        && isResponsesAudioRoute(provider, model, credentials) && isInlineChatWav(part));
     }
     if ((audio || video) && toolResult) unsupported = true;
+    // Single typed results and handoffs don't pass through the array filter.
+    if (responses.includes(sourceFormat) && capabilities?.vision === false &&
+        normalizeMediaPart(part)?.type === OPENAI_BLOCK.IMAGE_URL) unsupported = true;
     if ((google.includes(targetFormat) || targetFormat === FORMATS.CLAUDE) && (part.file?.file_id || (part.type === RESPONSES_ITEM.INPUT_FILE && part.file_id))) unsupported = true;
     if (targetFormat === FORMATS.CLAUDE && [OPENAI_BLOCK.FILE, RESPONSES_ITEM.INPUT_FILE].includes(part.type)) {
-      const parsed = parseDataUri((part.file || part).file_data);
+      const file = part.file || part;
+      const parsed = parseDataUri(sourceFormat === FORMATS.OPENAI_RESPONSES ? responsesFileData(file) : file.file_data);
       if (!parsed || (parsed.mimeType !== "application/pdf" && !parsed.mimeType.toLowerCase().startsWith("image/"))) unsupported = true;
     }
     if (targetFormat === FORMATS.GEMINI && audio && part.type === OPENAI_BLOCK.AUDIO_URL && !parseDataUri(part.audio_url?.url)) unsupported = true;

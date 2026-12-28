@@ -5,7 +5,7 @@ import { createDisabledModelMatcher } from "./disabledModels.js";
 import { providerPrefixError } from "./providerNodePrefix.js";
 import { getProviderIdentityTokens } from "open-sse/providers/identity.js";
 import { getModelSupportedFormats } from "open-sse/config/providerModels.js";
-import { getTargetFormat } from "open-sse/services/provider.js";
+import { compatibleModelApi, getTargetFormat } from "open-sse/services/provider.js";
 import { FORMATS, isGoogleFormat } from "open-sse/translator/formats.js";
 import { isGpt63AstraModel } from "open-sse/config/models.js";
 import { getCapabilitiesForModel, withDeclaredCapabilities } from "open-sse/providers/capabilities.js";
@@ -40,8 +40,9 @@ export function canProbeModelKind(kind) {
 
 // The adapter forwards a Chat request, not an audio transcription job. A
 // declaration cannot create a supported audio block in a Messages transport.
-export function supportsChatAudio(providerId, id, apiType) {
+export function supportsChatAudio(providerId, id, apiType, upstreamApi) {
   if (providerId === "codex") return isGpt63AstraModel(id);
+  if (isOpenAICompatibleProvider(providerId)) apiType = compatibleModelApi(upstreamApi, FORMATS.OPENAI) ?? apiType;
   const alias = PROVIDER_ID_TO_ALIAS[providerId] || providerId;
   const formats = getModelSupportedFormats(alias, id);
   if (formats?.includes(FORMATS.OPENAI)) return true;
@@ -63,9 +64,10 @@ export function validModelKeyPart(value) {
 // expose known fields: an upstream catalog is not a trusted settings payload.
 export function declaredModelCaps(row) {
   const caps = {};
-  const inputs = row.architecture?.input_modalities || row.input_modalities;
-  if (Array.isArray(inputs)) {
+  const inputs = row.architecture?.input_modalities ?? row.input_modalities ?? row.inputModalities;
+  if (Array.isArray(inputs) && inputs.length && inputs.every(value => typeof value === "string")) {
     if (inputs.includes("image")) caps.vision = true;
+    else if (inputs.includes("text")) caps.vision = false;
     if (inputs.includes("audio")) caps.audioInput = true;
   }
   for (const key of Object.keys(CAPACITY_META)) {
@@ -76,9 +78,14 @@ export function declaredModelCaps(row) {
     let value = row.caps?.[key] ?? row.capabilities?.[key] ?? row[key];
     if (value == null) {
       for (const alias of aliases) {
-        if (row[alias] != null) { value = row[alias]; break; }
+        if (row.contextLengthEstimated === true && (alias === "contextLength" || alias === "context_length")) continue;
+        value = row.caps?.[alias] ?? row.capabilities?.[alias] ?? row[alias];
+        if (value != null) break;
       }
     }
+    // llama.cpp-compatible listings can report the loaded context, not an
+    // independent input or generation limit, under meta.n_ctx.
+    if (key === "contextWindow") value ??= row.meta?.n_ctx;
     if (Number.isSafeInteger(value) && value > 0) caps[key] = value;
   }
   return caps;
@@ -88,7 +95,7 @@ export function declaredModelCaps(row) {
 // unrelated field. Explicit null resets just that field inside the upsert.
 export function modelCapabilityPatch(initial, draft, providerId, id) {
   const patch = {};
-  for (const key of [...Object.keys(CAPACITY_META), "unlisted"]) {
+  for (const key of [...Object.keys(CAPACITY_META), "unlisted", "upstreamApi"]) {
     if (draft[key] !== initial[key]) patch[key] = draft[key] ?? null;
   }
   for (const { key } of MODEL_LIMIT_FIELDS) {
@@ -231,10 +238,10 @@ export function getProviderCustomModelRows({
   }
   if (!includeLegacyAliases || (type && type !== "llm")) return rows;
   for (const [alias, target] of Object.entries(modelAliases || {})) {
-    if (typeof target !== "string") continue;
-    const slash = target.indexOf("/");
-    if (slash < 1 || !owners.has(target.slice(0, slash))) continue;
-    const id = target.slice(slash + 1);
+    const slash = typeof target === "string" ? target.indexOf("/") : -1;
+    const owner = slash > 0 ? target.slice(0, slash) : target?.provider;
+    const id = slash > 0 ? target.slice(slash + 1) : target?.model;
+    if (!owners.has(owner) || typeof id !== "string") continue;
     const key = `llm|${id}`;
     if (!id || typedIds.has(id) || builtIn.has(key) || seen.has(key)) continue;
     seen.add(key);

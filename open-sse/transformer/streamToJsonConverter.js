@@ -1,13 +1,16 @@
 import { getResponseServiceTier } from "../providers/serviceTiers.js";
 import { consumeSSEStream, parseSSEEvent, streamEventPayload, SSE_COMPLETION_GRACE_MS } from "../utils/sse.js";
 import { createResponsesStreamState } from "../utils/responsesStreamHelpers.js";
+import { grokCliStreamFailure } from "../translator/response/grok-cli.js";
 import { extractResponseError } from "../translator/concerns/responseError.js";
 import { STREAM_STALL_TIMEOUT_MS } from "../config/runtimeConfig.js";
 import { OPENCODE_QUOTA_PROVIDERS } from "../config/errorConfig.js";
 
 export async function convertResponsesStreamToJson(stream, { signal, onAbort, onActivity, provider, stallTimeoutMs = STREAM_STALL_TIMEOUT_MS } = {}) {
   let response = { id: `resp_${Date.now()}`, object: "response", created_at: Math.floor(Date.now() / 1000), status: "in_progress" };
-  const state = createResponsesStreamState({ collectOutput: true });
+  const grokCli = provider === "grok-cli";
+  const state = createResponsesStreamState({ collectOutput: true, publicCodex: provider === "codex", grokCli });
+  let sawEvent = false;
   let serviceTier;
   let completionDeadline = null;
   let failure = null;
@@ -18,6 +21,7 @@ export async function convertResponsesStreamToJson(stream, { signal, onAbort, on
     const data = event.data.trim();
     if (!data) return;
     if (data === "[DONE]") return false;
+    if (grokCli) sawEvent = true;
     const parsed = state.observe(event.event, streamEventPayload(event, parseSSEEvent(event)), event.data.length, bufferedEvents);
     if (!parsed) {
       serviceTier = getResponseServiceTier(state.terminal) ?? serviceTier;
@@ -42,7 +46,7 @@ export async function convertResponsesStreamToJson(stream, { signal, onAbort, on
   else {
     try {
       await consumeSSEStream(stream, processEvent, { responses: true, signal, onActivity, deadline: () => completionDeadline, idleTimeoutMs: stallTimeoutMs });
-      if (!state.terminal && !failure) fail("Responses stream closed before a terminal event");
+      if (!state.terminal && !failure) fail("Responses stream closed before a terminal event", grokCli ? grokCliStreamFailure(!sawEvent) : null);
     } catch (error) {
       if (signal?.aborted) {
         await onAbort?.({ ...(state.usage ? { usage: state.usage } : {}), ...(serviceTier ? { service_tier: serviceTier } : {}) });

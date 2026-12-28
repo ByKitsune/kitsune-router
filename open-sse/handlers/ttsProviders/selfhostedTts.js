@@ -40,13 +40,13 @@ export default {
     let ttsModel = DEFAULT_MODEL;
     let voice = options.voice?.trim() || DEFAULT_VOICE;
     if (model) {
-      const parts = String(model).split("/").filter(Boolean);
-      if (parts.length >= 2) {
-        ttsModel = parts[0];
-        voice = parts.slice(1).join("/");
-      } else if (parts.length === 1) {
-        ttsModel = parts[0];
-      }
+      // An explicit voice disambiguates a namespaced server model from the
+      // legacy model/voice form, just as on the Ollama speech route.
+      const slash = model.indexOf("/");
+      if (options.voice === undefined && slash > 0) {
+        ttsModel = model.slice(0, slash);
+        voice = model.slice(slash + 1);
+      } else ttsModel = model;
     }
     if (options.audio) options.audio.model = ttsModel;
     const res = await fetch(`${base}/v1/audio/speech`, {

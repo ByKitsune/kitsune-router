@@ -1,10 +1,20 @@
 /* Chrome never scrolls with an anchor or keyboard focus. The main viewport,
    navigation lists and menus each reveal their own content. */
+.dashboard-shell {
+  --dashboard-height: 100dvh;
+  --dashboard-top: 0px;
+}
+.dashboard-shell, .dashboard-navigation-drawer {
+  top: var(--dashboard-top);
+  height: var(--dashboard-height);
+}
 .dashboard-stage > .dashboard-context-header { flex-shrink: 0; }
 .dashboard-main:focus-visible { outline: 2px solid var(--color-primary); outline-offset: -2px; }
 /* Chat normally scrolls its message list. In a short landscape window keep
    enough room for the picker and composer and let main reveal the rest. */
 .dashboard-chat { min-height: 22rem; }
+.dashboard-chat textarea { scroll-margin-bottom: 4.5rem; }
+.dashboard-sidebar .dashboard-nav-link { scroll-margin-block: 4px; }
 /* Reserve a visible destination row even when the footer has extra actions.
    On shorter screens split the available space between the two lists. */
 .dashboard-shell .dashboard-sidebar-footer {
@@ -13,17 +23,21 @@
   overscroll-behavior: contain;
 }
 .dashboard-header-actions [role="menu"] {
-  max-height: calc(100dvh - max(10px, env(safe-area-inset-top)) - 64px - var(--dashboard-dock-clearance, 0px));
+  max-height: calc(var(--dashboard-height) - max(10px, env(safe-area-inset-top)) - 64px - var(--dashboard-dock-clearance, 0px));
   overflow-y: auto;
   overscroll-behavior: contain;
 }
 @media (max-width: 1023px) {
   /* Dock: 62px target, top border + padding and the bottom safe area. */
   .dashboard-stage { --dashboard-dock-clearance: calc(68px + max(5px, env(safe-area-inset-bottom))); }
+  .dashboard-shell :is(.dashboard-context-search input, .dashboard-chat textarea) { font-size: 16px; }
 }
-@media (max-height: 400px) {
-  .dashboard-shell .navigation-search-results { min-height: 0; }
-}
+/* A visual-only keyboard does not affect height media queries. Keep the
+   result list scrollable instead of making the clipped dialog scroll. */
+.dashboard-shell[data-short-viewport] .navigation-search-footer { display: none; }
+.dashboard-shell[data-short-viewport] .navigation-search-summary { padding-block: 4px; }
+.dashboard-shell[data-short-viewport] .dashboard-sidebar-brand { min-height: 52px; padding-block: 4px; }
+.dashboard-shell[data-short-viewport] .dashboard-sidebar-search-slot { padding-bottom: 6px; }
 .dashboard-sidebar-rail { width: 264px; transition: width 180ms cubic-bezier(.22, 1, .36, 1); }
 .dashboard-sidebar-rail[data-collapsed="true"] { width: 80px; }
 .dashboard-navigation-drawer { width: min(360px, calc(100vw - 16px)); max-width: calc(100vw - 16px); }
@@ -42,24 +56,67 @@
 @keyframes dashboard-nav-pending-reveal { to { opacity: .65; } }
 @keyframes dashboard-nav-pending-spin { to { transform: rotate(360deg); } }
 .dashboard-update-dialog button { border-radius: 8px; }
-@media (prefers-reduced-transparency: reduce) {
-  .dashboard-stage { background: var(--color-bg); }
-  .dashboard-shell .dashboard-context-header,
-  .dashboard-shell .dashboard-sidebar { box-shadow: none; }
-  .dashboard-header-actions [role="menu"] {
-    background: var(--color-surface);
-    backdrop-filter: none;
-    box-shadow: none;
-  }
-  .dashboard-shell dialog::backdrop { backdrop-filter: none; }
-  /* Use zero-depth tokens rather than resetting all box-shadows: controls
-     still need their focus rings and some shadows are compound values. */
-  .dashboard-main {
+.dashboard-effects-toggle { text-align: left; }
+.dashboard-effects-indicator {
+  display: flex;
+  flex: 0 0 28px;
+  height: 16px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--color-text-subtle);
+}
+.dashboard-effects-indicator::after {
+  content: "";
+  width: 10px;
+  border-radius: 50%;
+  background: var(--color-surface);
+}
+.dashboard-effects-toggle[aria-checked="true"] { color: var(--color-primary); }
+.dashboard-sidebar[data-collapsed="true"] .dashboard-effects-toggle[aria-checked="true"]::after {
+  content: "";
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.dashboard-effects-toggle[aria-checked="true"] .dashboard-effects-indicator {
+  justify-content: flex-end;
+  background: var(--color-primary);
+}
+
+/* Suppress decorative depth, not the box shadows used for keyboard rings.
+   The local opt-in also removes route and rail motion; transparency alone
+   does not override the user's independent motion preference. */
+@media (prefers-reduced-transparency: reduce), (update: slow) {
+  .dashboard-shell {
     --shadow-soft: 0 0 transparent;
     --shadow-elev: 0 0 transparent;
     --shadow-elevated: 0 0 transparent;
     --shadow-warm: 0 0 transparent;
   }
+  .dashboard-shell :is(.dashboard-context-header, .dashboard-sidebar, .dashboard-header-actions [role="menu"]) { box-shadow: none; }
+  .dashboard-header-actions [role="menu"] { background: var(--color-surface); backdrop-filter: none; }
+  .dashboard-shell dialog::backdrop { backdrop-filter: none; }
+}
+.dashboard-shell[data-reduced-effects] {
+  --shadow-soft: 0 0 transparent;
+  --shadow-elev: 0 0 transparent;
+  --shadow-elevated: 0 0 transparent;
+  --shadow-warm: 0 0 transparent;
+}
+.dashboard-shell[data-reduced-effects] :is(.dashboard-context-header, .dashboard-sidebar, .dashboard-header-actions [role="menu"]) { box-shadow: none; }
+.dashboard-shell[data-reduced-effects] .dashboard-header-actions [role="menu"] { background: var(--color-surface); backdrop-filter: none; }
+.dashboard-shell[data-reduced-effects] dialog::backdrop { backdrop-filter: none; }
+.dashboard-shell[data-reduced-effects] .dashboard-route-content { animation: none; }
+.dashboard-shell[data-reduced-effects] .dashboard-sidebar-rail { transition: none; }
+.dashboard-shell[data-reduced-effects] .dashboard-nav-pending[data-navigation-pending="true"] { animation: none; opacity: .65; }
+@media (forced-colors: active) {
+  .dashboard-effects-indicator { border: 1px solid ButtonText; padding: 2px; }
+  .dashboard-effects-indicator::after { background: ButtonText; forced-color-adjust: none; }
+  .dashboard-shell :is(.navigation-search-result, .navigation-search-input-row input):focus-visible { outline: 2px solid Highlight; outline-offset: -2px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .dashboard-sidebar-rail { transition: none; }

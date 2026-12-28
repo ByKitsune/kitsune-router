@@ -170,6 +170,9 @@ async function advance(id, content, meta, format, signal) {
     throw new WorkbenchError("Use a JSON envelope with provider, model and body.");
   }
   const payload = { provider, model, body };
+  // Stage three receives a Chat pivot, not the original client shape. Carry
+  // its dialect only while the explicit route still matches that request.
+  if (id === 3 && meta?.provider === provider && meta.model === model) payload.sourceFormat = meta.sourceFormat;
   if (id === 4 && body.stream === undefined && envelope.stream !== undefined) {
     if (typeof envelope.stream !== "boolean") throw new WorkbenchError("Stream must be true or false.");
     payload.stream = envelope.stream;

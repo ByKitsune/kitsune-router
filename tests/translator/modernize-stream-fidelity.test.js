@@ -19,25 +19,30 @@ describe("stream responsiveness and usage composition", () => {
     expect(input(first)).toEqual(['{"key":']);
     expect(input(send(chat({ tool_calls: [{ index: 0, function: { arguments: '"value"}' } }] })))).toEqual(['"value"}']);
     expect(input(send(chat({}, "tool_calls")))).toEqual([]);
-    expect(send({ choices: [], usage: { prompt_tokens: 12, completion_tokens: 3 } }).map(event => event.type)).toEqual(["message_delta", "message_stop"]);
-    expect(send(null)).toEqual([]);
+    expect(send({ choices: [], usage: { prompt_tokens: 12, completion_tokens: 3 } })).toEqual([]);
+    expect(send(null)).toMatchObject([
+      { type: "content_block_stop", index: 0 },
+      { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { input_tokens: 12, output_tokens: 3 } },
+      { type: "message_stop" },
+    ]);
   });
 
-  it("retains Read sanitizer buffering while other interleaved calls stream literally", () => {
+  it("keeps interleaved deltas literal and ordered behind a buffered Read block", () => {
     const state = stateFor(FORMATS.CLAUDE, FORMATS.OPENAI);
     const send = chunk => translateResponse(FORMATS.OPENAI, FORMATS.CLAUDE, chunk, state);
     const first = send(chat({ tool_calls: [
       { index: 0, id: "read", function: { name: "Read", arguments: '{"file_path":"note.txt","pages":"",' } },
       { index: 1, id: "search", function: { name: "search", arguments: '{"q":' } },
     ] }));
-    expect(input(first)).toEqual(['{"q":']);
+    expect(input(first)).toEqual([]);
     expect(input(send(chat({ tool_calls: [
       { index: 0, function: { arguments: '"limit":"9000","offset":-1}' } },
       { index: 1, function: { arguments: '"a"}' } },
-    ] })))).toEqual(['"a"}']);
-    const last = send(chat({}, "tool_calls", { prompt_tokens: 1, completion_tokens: 2 }));
-    expect(input(last)).toEqual(['{"file_path":"note.txt","limit":2000,"offset":0}']);
-    expect(input(send(chat({}, "tool_calls", { prompt_tokens: 1, completion_tokens: 2 })))).toEqual([]);
+    ] })))).toEqual([]);
+    const last = [...send(chat({}, "tool_calls", { prompt_tokens: 1, completion_tokens: 2 })),
+      ...send(chat({}, "tool_calls", { prompt_tokens: 1, completion_tokens: 2 })), ...send(null)];
+    expect(input(last)).toEqual(['{"file_path":"note.txt","limit":2000,"offset":0}', '{"q":', '"a"}']);
+    expect(last.filter(event => event.index !== undefined).map(event => event.index)).toEqual([0, 0, 0, 1, 1, 1, 1]);
   });
 
   it.each([FORMATS.OPENAI, FORMATS.CLAUDE, FORMATS.OPENAI_RESPONSES])("retains a separate Gemini usage trailer for %s", source => {

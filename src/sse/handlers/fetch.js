@@ -11,6 +11,7 @@ import {
 import { getSettings, getCombos, isApiKeyRequired } from "@/lib/localDb";
 import { AI_PROVIDERS, resolveProviderId } from "@/shared/constants/providers.js";
 import { handleFetchCore, getFetchAccountTransportFailure } from "open-sse/handlers/fetch/index.js";
+import { webErrorResponse } from "open-sse/handlers/fetch/webContent.js";
 import { getWebFetchFormatError } from "open-sse/config/webFetchFormats.js";
 import { FETCH_TIMEOUT_MS } from "open-sse/config/mediaConfig.js";
 import { ACCESS_DECISION, providerAccessDetails } from "open-sse/services/providerAccess.js";
@@ -18,7 +19,7 @@ import { recordProviderAccessFailure } from "../services/providerAccessState.js"
 import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import * as log from "../utils/logger.js";
-import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
+import { checkAndRefreshToken } from "../services/tokenRefresh.js";
 import { handleComboChat, getComboModelsFromData } from "open-sse/services/combo.js";
 import { assertPublicUrlAsync } from "@/shared/utils/ssrfGuard.js";
 import { redactAccountName } from "@/shared/utils/accountRedaction.js";
@@ -90,8 +91,11 @@ export async function handleFetch(request) {
     if (!target || target.username || target.password || !["https:", "http:"].includes(target.protocol)) {
       return localFailureResponse(HTTP_STATUS.BAD_REQUEST, "A public HTTP(S) URL without credentials is required");
     }
-    if (body.max_characters !== undefined && !Number.isSafeInteger(body.max_characters)) {
-      return localFailureResponse(HTTP_STATUS.BAD_REQUEST, "max_characters must be an integer");
+    if (body.max_characters !== undefined && (!Number.isSafeInteger(body.max_characters) || body.max_characters < 0)) {
+      return localFailureResponse(HTTP_STATUS.BAD_REQUEST, "max_characters must be a nonnegative integer");
+    }
+    if (body.stream !== undefined && body.stream !== false) {
+      return localFailureResponse(HTTP_STATUS.BAD_REQUEST, "Web fetch supports JSON responses only", { param: "stream" });
     }
 
     // The DNS-only target check precedes account selection. Bound its wait
@@ -197,20 +201,17 @@ const handleSingleProviderFetch = withAccountLoad(async (accountLoad, body, prov
       log
     });
     if (request.signal.aborted) return cancelledResponse();
-    if (result.localFailure) return localFailureResponse(result.status || 502, result.error || "Fetch failed");
-
     if (result.success) {
       return new Response(JSON.stringify(result.data), {
         headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" }
       });
     }
-    return errorResponse(result.status || HTTP_STATUS.BAD_GATEWAY, result.error || "Fetch failed");
+    return webErrorResponse(result);
   }
 
   // Credential + fallback loop
   const excludeConnectionIds = new Set();
-  let lastError = null;
-  let lastStatus = null;
+  let lastFailure;
 
   // Keep web-fetch failures scoped to this capability. Providers such as
   // Ollama use the same connection for chat and fetch, so an upstream fetch
@@ -224,8 +225,8 @@ const handleSingleProviderFetch = withAccountLoad(async (accountLoad, body, prov
     if (request.signal.aborted) return cancelledResponse();
     if (!credentials || credentials.allRateLimited) {
       if (credentials?.allRateLimited) {
-        const errorMsg = lastError || credentials.lastError || "Unavailable";
-        const status = lastStatus || Number(credentials.lastErrorCode) || HTTP_STATUS.SERVICE_UNAVAILABLE;
+        const errorMsg = lastFailure?.error || credentials.lastError || "Unavailable";
+        const status = lastFailure?.status || Number(credentials.lastErrorCode) || HTTP_STATUS.SERVICE_UNAVAILABLE;
         log.warn("FETCH", `[${providerId}] ${errorMsg} (${credentials.retryAfterHuman})`);
         return unavailableResponse(status, `[${providerId}] ${errorMsg}`, credentials.retryAfter, credentials.retryAfterHuman);
       }
@@ -234,7 +235,7 @@ const handleSingleProviderFetch = withAccountLoad(async (accountLoad, body, prov
         return errorResponse(HTTP_STATUS.BAD_REQUEST, publicMessage("no_credentials"));
       }
       log.warn("FETCH", "No more accounts available", { provider: providerId });
-      return errorResponse(lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable");
+      return lastFailure ? webErrorResponse(lastFailure) : errorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, "All accounts unavailable");
     }
 
     log.info("AUTH", `\x1b[32mUsing ${providerId} account: ${redactAccountName(credentials.connectionName, credentials.connectionId)}\x1b[0m`);
@@ -269,15 +270,7 @@ const handleSingleProviderFetch = withAccountLoad(async (accountLoad, body, prov
       providerConfig,
       credentials: refreshedCredentials,
       signal: request.signal,
-      log,
-      onCredentialsRefreshed: async (newCreds) => {
-        await updateProviderCredentials(credentials.connectionId, {
-          accessToken: newCreds.accessToken,
-          refreshToken: newCreds.refreshToken,
-          providerSpecificData: newCreds.providerSpecificData,
-          existingProviderSpecificData: refreshedCredentials._writeFence?.connection?.providerSpecificData ?? credentials.providerSpecificData,
-        }, { expected: refreshedCredentials._writeFence });
-      }
+      log
     });
 
     if (request.signal.aborted) return cancelledResponse();
@@ -286,32 +279,36 @@ const handleSingleProviderFetch = withAccountLoad(async (accountLoad, body, prov
       await recordProviderAccessFailure(credentials.connectionId, restriction, { ...refreshedCredentials._writeFence, signal: request.signal });
       return localFailureResponse(result.status, result.diagnostics.message, { code: result.diagnostics.code });
     }
-    if (result.localFailure) return localFailureResponse(result.status || 502, result.error || "Fetch failed");
+    if (result.localFailure) return webErrorResponse(result);
 
     if (result.success) {
-      await clearAccountError(credentials.connectionId, credentials, fetchLockKey);
+      // A bookkeeping exception must not make a combo repeat a completed fetch.
+      try { await clearAccountError(credentials.connectionId, credentials, fetchLockKey); }
+      catch { log.warn("FETCH", "Could not clear account state after successful extraction"); }
+      if (request.signal.aborted) return cancelledResponse();
       return new Response(JSON.stringify(result.data), {
         headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" }
       });
     }
 
+    const reset = result.diagnostics?.resetsAtMs;
     const { shouldFallback } = await markAccountUnavailable(
       credentials.connectionId,
       result.status,
       result.error,
       providerId,
       fetchLockKey,
-      ...(credentials._healthWriteFence ? [null, null, credentials._healthWriteFence] : []),
+      ...(reset || credentials._healthWriteFence ? [reset ?? null, null, credentials._healthWriteFence] : []),
     );
 
+    if (request.signal.aborted) return cancelledResponse();
     if (shouldFallback) {
       log.warn("AUTH", `Account ${redactAccountName(credentials.connectionName, credentials.connectionId)} unavailable (${result.status}), trying fallback`);
       excludeConnectionIds.add(credentials.connectionId);
-      lastError = result.error;
-      lastStatus = result.status;
+      lastFailure = result;
       continue;
     }
 
-    return errorResponse(result.status || HTTP_STATUS.BAD_GATEWAY, result.error || "Fetch failed");
+    return webErrorResponse(result);
   }
 });

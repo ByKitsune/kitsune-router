@@ -93,6 +93,9 @@ function fixturePlugin(state) {
       if (id === "next/link") return virtual + "link";
       if (id === "next/dynamic") return virtual + "dynamic";
       if (id === "recharts" && importer !== virtual + "recharts") return virtual + "recharts";
+      // UsageKeyReport needs only BRAND. The config barrel also re-exports
+      // the full provider and model registries, bypassing this fixture's providers.
+      if (id === "@/shared/constants/config") return join(root, "branding/identity.mjs");
       if (id === "@/shared/constants/providers") return virtual + "providers";
       if (id === "next/image") return virtual + "image";
       if (id.startsWith("@/")) {
@@ -665,6 +668,7 @@ browserDescribe("usage dashboard in a synthetic browser fixture", { timeout: 15_
     state.counts.today = 1;
     emit("event: usage-updated\ndata: {}\n\n");
     await expect.poll(() => requests("stats", "today")).toBe(before + 1);
+    await expect.poll(() => requests("chart", "today")).toBe(before + 1);
     for (let i = 0; i < 8; i++) emit("event: usage-updated\ndata: {}\n\n");
     await page.waitForTimeout(600);
     expect(requests("stats", "today")).toBe(before + 1);
@@ -672,7 +676,9 @@ browserDescribe("usage dashboard in a synthetic browser fixture", { timeout: 15_
     state.counts.today = 2;
     state.hold = null;
     release();
+    // Statistics and chart refresh independently; wait for both follow-ups.
     await expect.poll(total).toBe("2");
+    await expect.poll(() => page.getByTestId("usage-chart").getAttribute("data-tokens")).toBe("300");
     expect(requests("stats", "today")).toBe(before + 2);
     expect(requests("chart", "today")).toBe(before + 2);
   }, 15000);

@@ -128,6 +128,30 @@ export function extractResponseError(chunk, provider = null) {
   return { error, status, response: data.response, usage: data.usage, flat };
 }
 
+export const FAILED_CHAT_REASONS = new Set(["network_error", "error", "server_error", "timeout"]);
+
+// Some Chat gateways put a terminal error on an individual choice, even
+// after text. The enclosing reply can contain metered work or sibling output.
+// Do not forward the rejected message, or use metadata from a different choice.
+export function chatChoiceFailure(data, provider) {
+  if (!Array.isArray(data?.choices)) return null;
+  for (const choice of data.choices) {
+    const error = choice?.error || choice?.delta?.error || choice?.message?.error;
+    if (error) {
+      const failure = extractResponseError({ error, usage: data.usage, choices: data.choices }, provider);
+      return { ...failure, ...(failure.status !== 429 && { requestScoped: true }), error: { ...failure.error, noReplay: true } };
+    }
+    if (!choice || typeof choice !== "object" || Array.isArray(choice) ||
+        FAILED_CHAT_REASONS.has(choice.finish_reason) || FAILED_CHAT_REASONS.has(choice.native_finish_reason) ||
+        (choice.finish_reason != null && choice.finish_reason !== "" &&
+          (typeof choice.finish_reason !== "string" || !choice.finish_reason.trim()))) {
+      return { status: 502, error: { ...ERROR_TYPES[502], code: "upstream_generation_failed",
+        message: "The upstream service failed to complete the answer.", noReplay: true } };
+    }
+  }
+  return null;
+}
+
 export function geminiResponseError(error, code, message) {
   const status = GOOGLE_RPC_HTTP.has(error.status) ? error.status
     : GEMINI_ERROR_BY_STATUS.get(code) || "UNKNOWN";

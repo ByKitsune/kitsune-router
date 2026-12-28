@@ -6,7 +6,9 @@ import { PUBLIC_API_ORIGINS } from "open-sse/config/clientVersions.js";
 import { translateNonStreamingResponse } from "open-sse/handlers/chatCore/nonStreamingHandler.js";
 import { PROVIDERS, isCustomCompatibleProvider } from "open-sse/providers/index.js";
 import { requiresOfficialAgent } from "open-sse/services/antigravityAccess.js";
-import { detectFormat, getTargetFormat } from "open-sse/services/provider.js";
+import { compatibleModelApi, detectFormat, getTargetFormat } from "open-sse/services/provider.js";
+import { getDeclaredModelCaps } from "open-sse/providers/declaredCaps.js";
+import { parseSuffix } from "open-sse/translator/concerns/thinkingUnified.js";
 import { unsupportedResponseMedia } from "open-sse/translator/concerns/responseMedia.js";
 import { detectFormatByEndpoint, FORMATS } from "open-sse/translator/formats.js";
 import { initState, translateRequest, translateResponse } from "open-sse/translator/index.js";
@@ -15,6 +17,7 @@ import { blocksChatToolFinish, chatToolSnapshot, createChatToolCollector, isComp
 import { identifier, DIAGNOSTIC_BYTES as MAX_BYTES } from "../contract.js";
 import { createSSEParser, isValidStreamIndex, parseSSEEvent } from "open-sse/utils/sse.js";
 import { formatSSE, hasChatDeltaText } from "open-sse/utils/streamHelpers.js";
+import { unwrapChatEnvelope } from "open-sse/utils/compatibleChat.js";
 
 
 const HEADERS = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
@@ -32,7 +35,7 @@ function validate(condition) {
   if (!condition) throw new TypeError("Invalid preview data");
 }
 
-async function targetFor(provider, model) {
+async function targetFor(provider, model, sourceFormat) {
   validate(identifier(provider) && identifier(model));
   if (isCustomCompatibleProvider(provider)) {
     // A node can change dialect without changing its ID. Only the enum is
@@ -40,8 +43,9 @@ async function targetFor(provider, model) {
     const node = (await getProviderNodes()).find(row => row.id === provider);
     validate(node && /^[a-z0-9_-]+$/i.test(provider));
     if (node.type === "openai-compatible") {
-      if (node.apiType === "responses") return FORMATS.OPENAI_RESPONSES;
-      if (node.apiType === "chat") return FORMATS.OPENAI;
+      const caps = await getDeclaredModelCaps(provider, parseSuffix(model).cleanModel);
+      const apiType = compatibleModelApi(caps?.upstreamApi, sourceFormat) ?? node.apiType;
+      return getTargetFormat(provider, { providerSpecificData: { apiType } });
     }
   } else {
     validate(Object.hasOwn(PROVIDERS, provider));
@@ -72,10 +76,10 @@ async function requestPreview(step, envelope, signal) {
   if (!target) validate(identifier(input.model));
   const { provider, model } = target ? envelope : await getModelInfo(input.model);
   signal?.throwIfAborted();
-  const targetFormat = await targetFor(provider, model);
-  signal?.throwIfAborted();
   const sourceFormat = target ? FORMATS.OPENAI :
     (typeof envelope.endpoint === "string" && detectFormatByEndpoint(envelope.endpoint, input)) || detectFormat(input);
+  const targetFormat = await targetFor(provider, model, target ? envelope.sourceFormat ?? sourceFormat : sourceFormat);
+  signal?.throwIfAborted();
   validateRequest(input, sourceFormat);
   const meta = { provider, model, sourceFormat, targetFormat };
   if (step === 1) return meta;
@@ -167,7 +171,8 @@ function claudeBlock(block) {
 }
 
 function responseJson(text, from, to) {
-  const value = JSON.parse(text);
+  const parsed = JSON.parse(text);
+  const value = from === FORMATS.OPENAI ? unwrapChatEnvelope(parsed) : parsed;
   validate(record(value) && !value.error && !unsupportedResponseMedia(from, to, value));
   if (from !== FORMATS.OPENAI) validate(!value.choices);
   if (from === FORMATS.CLAUDE) validate(value.type === "message" && CLAUDE_STOPS.has(value.stop_reason) &&
@@ -189,14 +194,16 @@ function responseStream(text, from, to, model) {
   const chat = chatValidation(to !== FORMATS.OPENAI);
   const output = [];
   const blocks = new Set();
-  let bytes = 0, done = false, terminal = false;
+  let bytes = 0, done = false, terminal = false, wrapped = false;
+  function writeFrame(frame, index = output.length) {
+    bytes += Buffer.byteLength(frame);
+    if (bytes > MAX_BYTES) throw new RequestBodyError(413, "The preview exceeds 4 MiB.", "preview_too_large");
+    output[index] = frame;
+  }
   function append(chunk) {
     validate(!state.responseErrorSent && !chunk.error);
     if (to === FORMATS.OPENAI) chat.accept(chunk, true);
-    const frame = formatSSE(chunk, to);
-    bytes += Buffer.byteLength(frame);
-    if (bytes > MAX_BYTES) throw new RequestBodyError(413, "The preview exceeds 4 MiB.", "preview_too_large");
-    output.push(frame);
+    writeFrame(formatSSE(chunk, to));
   }
   function accept(event) {
     validate(!done && event.event !== "error");
@@ -205,11 +212,17 @@ function responseStream(text, from, to, model) {
       return;
     }
     validate(!terminal);
-    const chunk = parseSSEEvent(event);
+    const parsed = parseSSEEvent(event);
+    const chunk = from === FORMATS.OPENAI ? unwrapChatEnvelope(parsed, event) : parsed;
     validate(!chunk.error && !chunk.done && (!chunk.type || !event.event || chunk.type === event.event));
     if (from === FORMATS.OPENAI) {
       chat.accept(chunk, true);
-      if (from === to) return;
+      if (from === to) {
+        if (chunk !== parsed) wrapped = true;
+        // Keep raw event data without reserializing every plain Chat frame.
+        output.push(chunk === parsed ? event.data : JSON.stringify(chunk));
+        return;
+      }
     } else if (from === FORMATS.CLAUDE) {
       chunk.type ??= event.event;
       if (chunk.type === "ping") return;
@@ -223,7 +236,8 @@ function responseStream(text, from, to, model) {
         else if (chunk.type === "content_block_stop") validate(blocks.delete(chunk.index));
         else if (chunk.type === "message_delta") validate(!blocks.size && CLAUDE_STOPS.has(chunk.delta?.stop_reason));
         else {
-          validate(chunk.type === "message_stop" && !blocks.size && state.finishReasonSent);
+          // message_delta supplies the reason; translating message_stop emits it.
+          validate(chunk.type === "message_stop" && !blocks.size && state.finishReason);
           terminal = true;
         }
       }
@@ -250,7 +264,12 @@ function responseStream(text, from, to, model) {
   else validate(terminal);
   if (from !== to) for (const part of translateResponse(from, to, null, state)) append(part);
   chat.finish(true);
-  if (from === to) return { text };
+  if (from === to) {
+    if (!wrapped) return { text };
+    for (let i = 0; i < output.length; i++) writeFrame(`data: ${output[i].replaceAll("\n", "\ndata: ")}\n\n`, i);
+    writeFrame(formatSSE({ done: true }, to));
+    return { text: output.join("") };
+  }
   validate(output.length);
   if (to === FORMATS.OPENAI || to === FORMATS.OPENAI_RESPONSES) output.push(formatSSE({ done: true }, to));
   return { text: output.join("") };

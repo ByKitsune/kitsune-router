@@ -1,21 +1,21 @@
 import { FORMATS, isGoogleFormat } from "../../translator/formats.js";
 import { needsTranslation } from "../../translator/index.js";
 import { createSSETransformStreamWithLogger, createPassthroughStreamWithLogger } from "../../utils/stream.js";
-import { isCodeBuddy } from "../../config/codebuddy.js";
-import { isCodeBuddyNDJSON, normalizeCodeBuddyFrame } from "../../utils/codebuddyStream.js";
+import { isCodeBuddyNDJSON } from "../../utils/codebuddyStream.js";
 import { pipeWithDisconnect } from "../../utils/streamHandler.js";
 import { PROVIDERS } from "../../config/providers.js";
-import { STREAM_STALL_TIMEOUT_MS, STREAM_FIRST_CHUNK_TIMEOUT_MS } from "../../config/runtimeConfig.js";
+import { STREAM_STALL_TIMEOUT_MS, STREAM_PREFLIGHT_MS, STREAM_DIAGNOSTICS } from "../../config/runtimeConfig.js";
+import { createStreamDiagnostics } from "../../utils/streamDiagnostics.js";
+import { inspectJsonStream, inspectStreamStart } from "./streamPreflight.js";
 import { OPENCODE_QUOTA_PROVIDERS } from "../../config/errorConfig.js";
 import { buildRequestDetail, extractUsageFromResponse, saveUsageRecord, formatDoneLine } from "./requestDetail.js";
 import { saveRequestDetail } from "@/lib/usageDb.js";
 import { SSE_HEADERS_CORS as SSE_HEADERS } from "../../utils/sseConstants.js";
 import { getServiceTierAccounting } from "../../providers/serviceTiers.js";
-import { completeErrorFraming, createClaudeAccessError, createErrorResult } from "../../utils/error.js";
-import { hasIncurredUsage } from "../../utils/incurredUsage.js";
+import { createClaudeAccessError, createErrorResult } from "../../utils/error.js";
+import { hasIncurredUsage, hasResponseWork } from "../../utils/incurredUsage.js";
+import { hasExplicitVeto, retryVetoed } from "../../config/accountTransport.js";
 import { canonicalizeUsage } from "../../utils/usageTracking.js";
-import { extractResponseError } from "../../translator/concerns/responseError.js";
-import { geminiGenerationFailure } from "../../translator/concerns/finishReason.js";
 import { sanitizeClientError } from "../../utils/clientErrors.js";
 
 // Codex returns Responses API SSE → which client format to translate INTO, by request sourceFormat.
@@ -65,13 +65,16 @@ export async function acceptUsageRecord(options) {
   }
 }
 
-function withAbortRecording(streamController, record) {
+// The abort waiter must capture the transform, not the async setup frame
+// (which holds both the caller's request and the provider's upload).
+function withAbortRecording(streamController, transformStream, onStreamAborted) {
   let recorded = false;
   let acceptance;
   const settleAbort = reason => {
     if (recorded) return acceptance;
     recorded = true;
-    acceptance = Promise.resolve().then(() => record(reason || "client_closed"));
+    acceptance = Promise.resolve().then(() =>
+      onStreamAborted(transformStream.getStreamSnapshot?.({ includeBufferedUsage: true }) || null, reason || "client_closed"));
     return acceptance;
   };
   return { ...streamController, settleAbort,
@@ -91,94 +94,8 @@ const UPSTREAM_STREAM_CONTENT_TYPES = {
 };
 
 function isStreamableUpstreamContentType(contentType, targetFormat) {
-  if (contentType.includes("text/event-stream") || contentType.includes("application/json")) return true;
+  if (contentType === "text/event-stream" || contentType === "application/json" || contentType === "application/problem+json") return true;
   return (UPSTREAM_STREAM_CONTENT_TYPES[targetFormat] || []).some(type => contentType.includes(type));
-}
-
-async function inspectJsonStream(response, signal, provider, targetFormat) {
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder("utf-8", { fatal: true });
-  const chunks = [];
-  let prefix = "";
-  let prefixBytes = 0;
-  let complete = false;
-  let policyJson = false;
-  let deadlineError;
-  let cancelled = false;
-  const googleInput = isGoogleFormat(targetFormat);
-  const policyParts = [];
-  const cancelReader = reason => {
-    if (cancelled) return;
-    cancelled = true;
-    // A cancelled read settles independently of the upstream's asynchronous
-    // cleanup acknowledgment. Neither the deadline nor client abort awaits it.
-    void reader.cancel(reason).catch(() => {});
-    reader.releaseLock();
-  };
-  const onAbort = () => cancelReader(signal.reason);
-  signal?.addEventListener("abort", onAbort, { once: true });
-  // Cancel the pending read directly. Racing each tiny fragment against one
-  // unresolved promise would retain a reaction per read until the deadline.
-  const timer = setTimeout(() => {
-    deadlineError = new Error("Upstream stream prefix timeout");
-    cancelReader(deadlineError);
-  }, STREAM_FIRST_CHUNK_TIMEOUT_MS);
-  try {
-    const maxPrefixBytes = 65536;
-    while (prefixBytes < maxPrefixBytes && !cancelled) {
-      signal?.throwIfAborted();
-      const { done, value } = await reader.read();
-      if (cancelled) break;
-      if (done) { complete = true; break; }
-      if (value.byteLength === 0) {
-        await new Promise(resolve => setImmediate(resolve));
-        continue;
-      }
-      const part = value.subarray(0, maxPrefixBytes - prefixBytes);
-      prefixBytes += part.byteLength;
-      const text = decoder.decode(part, { stream: true });
-      policyParts.push(text);
-      if (policyJson) continue;
-      chunks.push(value);
-      prefix = (prefix + text).trimStart();
-      if (/^(?:data:|event:|:)/.test(prefix)) {
-        let index = 0;
-        return { body: new ReadableStream({
-          async pull(controller) {
-            try {
-              if (index < chunks.length) { const chunk = chunks[index]; chunks[index++] = null; controller.enqueue(chunk); return; }
-              const result = await reader.read();
-              if (result.done) { reader.releaseLock(); controller.close(); }
-              else controller.enqueue(result.value);
-            } catch (error) { try { reader.releaseLock(); } catch {} controller.error(error); }
-          },
-          cancel: cancelReader,
-        }) };
-      }
-      if (prefix.startsWith("{") || (googleInput && prefix.startsWith("["))) {
-        policyJson = true;
-        chunks.length = 0;
-      } else if (prefix && !"data:".startsWith(prefix) && !"event:".startsWith(prefix)) break;
-    }
-    signal?.throwIfAborted();
-    if (deadlineError) throw deadlineError;
-    if (complete && policyJson && completeErrorFraming(response, prefixBytes)) {
-      policyParts.push(decoder.decode());
-      let payload;
-      try { payload = JSON.parse(policyParts.join("")); } catch { /* Invalid JSON is not policy evidence. */ }
-      if (targetFormat === FORMATS.OPENAI && isCodeBuddy(provider)) payload = normalizeCodeBuddyFrame(payload);
-      const failure = extractResponseError(payload, provider) || (googleInput && geminiGenerationFailure(payload, provider));
-      if (failure) {
-        reader.releaseLock();
-        return { failure, payload };
-      }
-    }
-    cancelReader();
-    return null;
-  } catch (error) {
-    cancelReader(error);
-    throw error;
-  } finally { clearTimeout(timer); signal?.removeEventListener("abort", onAbort); }
 }
 
 // The detail repository stores only whether each request body was present.
@@ -193,7 +110,7 @@ function streamRequestDetail(body, providerRequest) {
 /**
  * Handle streaming response — pipe provider SSE through transform stream to client.
  */
-export async function handleStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, body, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, onStreamAborted, streamDetailId, pxpipe }) {
+export async function handleStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, body, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, onStreamAborted, streamDetailId, pxpipe, log }) {
   const signal = streamController?.signal;
   if (signal?.aborted) {
     void providerResponse.body?.cancel(signal.reason).catch(() => {});
@@ -201,35 +118,49 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
   }
   if (!providerResponse.body) {
     streamController?.handleError?.(new Error("Missing upstream stream"));
-    return createErrorResult(502, "Missing upstream stream");
+    return createErrorResult(502, "Missing upstream stream", null, { code: "empty_stream", noReplay: true });
   }
-  const upstreamContentType = (providerResponse.headers.get("content-type") || "").toLowerCase();
+  const upstreamContentType = (providerResponse.headers.get("content-type") || "").split(";", 1)[0].trim().toLowerCase();
   const ndjson = isCodeBuddyNDJSON(provider, targetFormat, upstreamContentType);
   if (upstreamContentType && !ndjson && !isStreamableUpstreamContentType(upstreamContentType, targetFormat)) {
     void providerResponse.body?.cancel().catch(() => {});
     const status = providerResponse.status >= 400 ? providerResponse.status : 502;
     streamController?.handleError?.(new Error("Upstream returned a non-streaming response"));
-    return createErrorResult(status, "Upstream returned an unsupported streaming content type");
+    return createErrorResult(status, "Upstream returned an unsupported streaming content type", null, { noReplay: true });
   }
-  if (!ndjson && upstreamContentType.includes("application/json")) {
+  const jsonWire = upstreamContentType === "application/json" || upstreamContentType === "application/problem+json";
+  const preflight = STREAM_PREFLIGHT_MS && upstreamContentType === "text/event-stream" &&
+    (targetFormat === FORMATS.OPENAI || isGoogleFormat(targetFormat));
+  if (!ndjson && (jsonWire || preflight)) {
     let inspection;
-    try { inspection = await inspectJsonStream(providerResponse, signal, provider, targetFormat); }
+    try {
+      inspection = jsonWire ? await inspectJsonStream(providerResponse, signal, provider, targetFormat)
+        : await inspectStreamStart(providerResponse, targetFormat, provider, signal, STREAM_PREFLIGHT_MS);
+    }
     catch {
       if (signal?.aborted) return createErrorResult(499, "Client closed request");
       streamController?.handleError?.(new Error("Invalid upstream streaming response"));
       return createErrorResult(502, "Invalid upstream streaming response", null, { noReplay: true });
     }
-    if (signal?.aborted) {
-      void inspection?.body?.cancel(signal.reason).catch(() => {});
+    const measured = inspection?.measured || extractUsageFromResponse(inspection?.payload) || inspection?.failure?.usage;
+    if (signal?.aborted || inspection?.aborted) {
+      void inspection?.body?.cancel(signal?.reason).catch(() => {});
+      if (measured) {
+        try { await onStreamAborted?.({ usage: measured, actualServiceTier: inspection.tier }, "client_closed"); }
+        catch (error) {
+          if (error?.code === "usage_acceptance_failed") return createErrorResult(503, error.message, null, { code: error.code });
+          throw error;
+        }
+      }
       return createErrorResult(499, "Client closed request");
     }
     if (inspection?.failure) {
-      const { failure, payload } = inspection;
+      const { failure } = inspection;
       const { message } = sanitizeClientError(failure.error, { status: failure.status, providerIds: [provider] });
-      const measured = extractUsageFromResponse(payload) || failure.usage;
       try {
         await onStreamComplete?.(null, measured, Date.now(), {
           failed: true, preStream: true, status: failure.status, error: message, errorCode: failure.error.code,
+          ...(inspection.tier && { actualServiceTier: inspection.tier }),
         });
       } catch (error) {
         streamController?.handleError?.(error);
@@ -238,12 +169,16 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
       }
       streamController?.handleError?.(new Error(message));
       if (failure.claudeAccessFailure) return createClaudeAccessError(failure.claudeAccessFailure);
-      return createErrorResult(failure.status, message, failure.resetsAtMs,
-        hasIncurredUsage(measured) ? { ...failure.error, noReplay: true } : failure.error);
+      const noReplay = hasIncurredUsage(measured) || retryVetoed(providerResponse) ||
+        hasExplicitVeto(inspection.payload) || hasResponseWork(inspection.payload);
+      const result = createErrorResult(failure.status, message, failure.resetsAtMs,
+        noReplay ? { ...failure.error, noReplay: true } : failure.error);
+      if (preflight) result.skipAccountRetry = true;
+      return result;
     }
     if (!inspection?.body) {
       streamController?.handleError?.(new Error("Upstream returned JSON for a streaming request"));
-      return createErrorResult(502, "Upstream returned JSON instead of a streaming response", null, { noReplay: true });
+      return createErrorResult(502, "Invalid or incomplete upstream streaming response", null, { noReplay: true });
     }
     providerResponse = new Response(inspection.body, { status: providerResponse.status, headers: providerResponse.headers });
   }
@@ -253,10 +188,14 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
     : null;
   const transformStream = buildTransformStream({ provider, sourceFormat, targetFormat, ndjson, reqLogger, toolNameMap, wireToolNames, customToolNames, model, connectionId, body, wireBody, onStreamComplete, apiKey, responseModel: clientRawRequest?.body?.model });
 
+  if (STREAM_DIAGNOSTICS && log?.info) {
+    transformStream.diagnostics = createStreamDiagnostics(log, targetFormat, providerResponse.status, requestStartTime,
+      ndjson || targetFormat === FORMATS.OLLAMA);
+  }
   const onAbortTerminal = transformStream.abortTerminalBytes;
   const stallTimeoutMs = PROVIDERS[provider]?.stallTimeoutMs || STREAM_STALL_TIMEOUT_MS;
   const recordingController = onStreamAborted
-    ? withAbortRecording(streamController, (reason) => onStreamAborted(transformStream.getStreamSnapshot?.({ includeBufferedUsage: true }) || null, reason))
+    ? withAbortRecording(streamController, transformStream, onStreamAborted)
     : streamController;
 
   saveRequestDetail(buildRequestDetail({

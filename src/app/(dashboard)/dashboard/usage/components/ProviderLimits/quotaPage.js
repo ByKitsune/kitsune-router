@@ -1,8 +1,9 @@
 import { USAGE_APIKEY_PROVIDERS, USAGE_SUPPORTED_PROVIDERS } from "@/shared/constants/providers";
-import { claudeAccessDetails } from "open-sse/services/claudeAccountPolicy.js";
+import { CLAUDE_ACCESS, claudeAccessDetails } from "open-sse/services/claudeAccountPolicy.js";
 import { getConnectionHoldStatus } from "@/shared/utils/connectionStatus.js";
+import { claudeUsageCreditsOff } from "@/shared/utils/quotaCaps.js";
 import {
-  CLAUDE_REFRESH_INTERVAL_MS, REFRESH_INTERVAL_MS, getSafePagination, getSafeTotals, parseQuotaData,
+  CLAUDE_REFRESH_INTERVAL_MS, REFRESH_INTERVAL_MS, canEnableQuotaPing, getSafePagination, getSafeTotals, parseQuotaData,
 } from "./utils";
 
 const MAX_PARALLEL = 6;
@@ -36,6 +37,20 @@ function quotaNotice(message) {
   return unavailable;
 }
 
+// Malformed rows and conflicting duration aliases are omitted by the row
+// mapper. Missing by design (a single-window plan) is not the same thing.
+function missingAccountReading(provider, source, rows) {
+  if (!source || (provider !== "codex" && provider !== "claude")) return false;
+  const session = provider === "codex" ? "session" : "session (5h)";
+  const weekly = provider === "codex" ? "weekly" : "weekly (7d)";
+  let expected = Number(Object.hasOwn(source, session)) + Number(Object.hasOwn(source, weekly));
+  for (const row of rows) {
+    const key = row.quotaType ?? row.name;
+    if (key === session || key === weekly) expected--;
+  }
+  return expected !== 0;
+}
+
 export async function readQuota(connection, force, signal) {
   const hold = getConnectionHoldStatus(connection);
   if (hold) return { error: hold === "needs_reauth"
@@ -45,6 +60,7 @@ export async function readQuota(connection, force, signal) {
     (!["api_key", "apikey"].includes(authType) || !USAGE_APIKEY_PROVIDERS.includes(provider)))) {
     return { message: "Usage not available for this connection" };
   }
+  const startedAt = Date.now();
   const response = await fetch(`/api/usage/${encodeURIComponent(id)}${force ? "?force=1" : ""}`, {
     signal, redirect: "error", cache: "no-store",
   });
@@ -53,11 +69,18 @@ export async function readQuota(connection, force, signal) {
   if (response.status === 401 || response.status === 403) {
     const code = data?.code || data?.error?.code;
     if (code === "official_agent_required") return { error: "Check usage in the official agent." };
-    return { error: claudeAccessDetails(code)?.message || "Quota access denied. Check the account in Providers." };
+    const error = claudeAccessDetails(code)?.message || "Quota access denied. Check the account in Providers.";
+    if (response.status === 403 && ["upstream_account_restricted", CLAUDE_ACCESS.hold, CLAUDE_ACCESS.policy].includes(code)) {
+      return { error, hold: "restricted" };
+    }
+    if (response.status === 401 && ["upstream_reauthentication_required", CLAUDE_ACCESS.reauth].includes(code)) {
+      return { error, hold: "needs_reauth" };
+    }
+    return { error };
   }
   if (response.status === 404) return { error: "Connection not found. Refresh the account list." };
   if (response.status === 429) return { error: "Quota checks are rate limited. Try again later." };
-  if (response.status !== 200 || !data || typeof data !== "object" || Array.isArray(data) || data.error) {
+  if (response.status !== 200 || !data || typeof data !== "object" || Array.isArray(data) || data.error || data.success === false) {
     return { error: unavailable };
   }
   const quotas = parseQuotaData(provider, data);
@@ -65,16 +88,26 @@ export async function readQuota(connection, force, signal) {
   const activity = provider === "ollama" && data.activity?.range === "7d" ? data.activity : null;
   const plan = typeof data.plan === "string" && data.plan.length <= 100 && !/^\s*unknown\s*$|[\w-]{32,}/i.test(data.plan)
     ? data.plan.trim() : null;
+  const age = data.quotaAgeMs ?? 0;
   return {
-    quotas, plan, activity, observedAt: Date.now(),
+    quotas, plan, activity,
+    observedAt: Number.isSafeInteger(age) && age >= 0 && age <= startedAt ? startedAt - age : null,
+    incomplete: missingAccountReading(provider, data.quotas, quotas),
+    quotaRestricted: data.limitReached === true || data.quotaRestricted === true ||
+      (provider === "claude" && connection.quotaCaps?.requireExtraUsageOff === true && !claudeUsageCreditsOff(data)),
+    ...(provider === "claude" && { usageCreditsOff: claudeUsageCreditsOff(data) }),
+    organizationUsage: data.organizationUsage === true,
     message: data.message ? quotaNotice(data.message) : !quotas.length ? noReading : null,
     resetCreditCount: Number.isSafeInteger(creditCount) && creditCount >= 0 ? creditCount : null,
   };
 }
 
 function sameAccount(a, b) {
-  return a && a.provider === b.provider && a.authType === b.authType && a.createdAt === b.createdAt &&
+  return a && b && a.id === b.id && a.provider === b.provider && a.authType === b.authType && a.createdAt === b.createdAt &&
     a.email === b.email && a.providerSpecificData?.accountId === b.providerSpecificData?.accountId &&
+    a.providerSpecificData?.projectId === b.providerSpecificData?.projectId &&
+    a.providerSpecificData?.profileArn === b.providerSpecificData?.profileArn &&
+    a.providerSpecificData?.proxyPoolId === b.providerSpecificData?.proxyPoolId &&
     getConnectionHoldStatus(a) === getConnectionHoldStatus(b);
 }
 
@@ -109,6 +142,11 @@ export function createQuotaPage({ provider, accountStatus, page, pageSize, accep
     else pending.push(job);
   }
 
+  function withCreditList(quota, list) {
+    if (!list || !quota?.resetCreditCount) return quota;
+    return { ...quota, resetCreditCount: Math.min(quota.resetCreditCount, list.availableCount), creditExpiresAt: list.expiresAt };
+  }
+
   async function run(job) {
     const { connection, controller, force } = job;
     const { id } = connection;
@@ -124,7 +162,7 @@ export function createQuotaPage({ provider, accountStatus, page, pageSize, accep
     }
     if (jobs.get(id) === job) {
       jobs.delete(id);
-      update({ quotaData: { ...state.quotaData, [id]: result } });
+      update({ quotaData: { ...state.quotaData, [id]: withCreditList(result, job.creditList) } });
     }
     drain();
   }
@@ -146,9 +184,15 @@ export function createQuotaPage({ provider, accountStatus, page, pageSize, accep
     update({ quotaData });
   }
 
+  function owns(connection) {
+    const latest = accounts.get(connection.id);
+    return !closed && sameAccount(latest, connection) && latest.updatedAt === connection.updatedAt
+      && latest.isActive === connection.isActive && latest.pausedUntil === connection.pausedUntil;
+  }
+
   function load(connection, { reveal = false, supersede = false } = {}) {
     const { id } = connection;
-    if (closed || (!reveal && !sameAccount(accounts.get(id), connection))) return;
+    if (closed || (!reveal && !owns(connection))) return;
     if (jobs.has(id) && !supersede) return;
     if (reveal) accounts.set(id, connection);
     cancel(id);
@@ -184,15 +228,22 @@ export function createQuotaPage({ provider, accountStatus, page, pageSize, accep
       const visible = acceptPage(connections, data.totals?.eligibleConnections);
       const nextAccounts = new Map(visible.map(conn => [conn.id, conn]));
       for (const id of jobs.keys()) {
-        if (!nextAccounts.has(id) || !sameAccount(accounts.get(id), nextAccounts.get(id)) || id === editedId) cancel(id);
+        if (!nextAccounts.has(id) || !owns(nextAccounts.get(id)) || id === editedId) cancel(id);
       }
       const quotaData = {};
       const claudeEvery = Math.max(1, Math.round(CLAUDE_REFRESH_INTERVAL_MS / REFRESH_INTERVAL_MS));
       const pollClaude = mode !== "poll" || ++tick % claudeEvery === 0;
       for (const conn of visible) {
         const { id } = conn;
-        const prior = id !== editedId && sameAccount(accounts.get(id), conn) ? state.quotaData[id] : null;
-        if (prior && (jobs.has(id) || mode === "reconcile" || (conn.provider === "claude" && !pollClaude))) {
+        const previous = accounts.get(id);
+        // A completed observation survives a local enable switch. A pending
+        // read, unlike that observation, belongs to the old registration.
+        const reading = state.quotaData[id];
+        const toggled = mode === "reconcile" && previous?.isActive !== conn.isActive && sameAccount(previous, conn)
+          && !reading?.loading && !reading?.error && reading?.observedAt != null;
+        const prior = id !== editedId && (owns(conn) || toggled) ? reading : null;
+        const overdue = prior?.observedAt != null && Date.now() - prior.observedAt >= CLAUDE_REFRESH_INTERVAL_MS;
+        if (prior && (jobs.has(id) || mode === "reconcile" || (conn.provider === "claude" && !pollClaude && !overdue))) {
           quotaData[id] = prior;
           continue;
         }
@@ -223,7 +274,22 @@ export function createQuotaPage({ provider, accountStatus, page, pageSize, accep
   }
 
   return {
-    refresh, load, hide,
+    refresh, load, hide, owns,
+    observeCreditList(connection, availableCount, expiresAt) {
+      const id = connection.id;
+      // Credit inventory and the forced usage read after a 409 can settle
+      // in either order. The inventory can narrow a count, never grant one.
+      if (!owns(connection)) return;
+      const list = { availableCount, expiresAt };
+      const job = jobs.get(id);
+      if (job) job.creditList = list;
+      else if (state.quotaData[id]?.resetCreditCount) {
+        update({ quotaData: { ...state.quotaData, [id]: withCreditList(state.quotaData[id], list) } });
+      }
+    },
+    canEnablePing(connection) {
+      return owns(connection) && canEnableQuotaPing(accounts.get(connection.id), state.quotaData[connection.id]);
+    },
     close() {
       closed = true;
       listRequest?.abort();

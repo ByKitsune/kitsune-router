@@ -2,6 +2,9 @@
 // so a longer path through a shared sub-combo cannot poison a shorter one.
 const MAX_DEPTH = 24;
 const FIELDS = ["contextWindow", "maxInput", "maxOutput"];
+// Public flags describe the common fallback contract. A picker can separately
+// show which inputs are available on *some* seats, not necessarily the same one.
+const FEATURES = ["tools", "reasoning", "search", "vision", "pdf", "audioInput", "videoInput", "imageOutput", "audioOutput", "structuredOutput", "temperature"];
 
 export function memberId(value) {
   if (typeof value === "string") return value.trim();
@@ -20,7 +23,10 @@ function resolveMember(value, { combosByName, modelAliases }) {
     if (id.includes("/")) return id;
     const nested = combosByName.get(id);
     if (nested) return nested;
-    if (!id || !Object.hasOwn(modelAliases, id)) return null;
+    if (!id) return null;
+    // A bare passthrough may still dispatch, but the name alone cannot tell
+    // us which facts apply. It is not an explicitly excluded seat.
+    if (!Object.hasOwn(modelAliases, id)) return undefined;
     id = memberId(modelAliases[id]);
   }
   return undefined;
@@ -34,7 +40,8 @@ export function visitComboRoutes(combo, context, visit) {
     for (const member of current.models || []) {
       const target = resolveMember(member, context);
       if (typeof target === "string") visit(target);
-      else if (target && depth + 1 < MAX_DEPTH && !pending.has(target)) pending.set(target, depth + 1);
+      else if (target && (target.kind || "llm") === (combo.kind || "llm")
+        && depth + 1 < MAX_DEPTH && !pending.has(target)) pending.set(target, depth + 1);
     }
   }
 }
@@ -55,8 +62,34 @@ export function isComboFullyRetired(combo, context, levels = [], depth = 0) {
 }
 
 function declaredLimit(value) {
-  const number = typeof value === "string" ? Number(value) : value;
+  const number = typeof value === "string" && /^\d+$/.test(value.trim()) ? Number(value) : value;
   return Number.isSafeInteger(number) && number > 0 ? number : undefined;
+}
+
+// Effort enums and numeric budgets are different controls. Offer only the
+// portion supported by every eligible route, never the first seat's ladder.
+function intersectThinking(shared, caps, first) {
+  const levels = caps?.thinkingEfforts;
+  if (Array.isArray(levels) && (first || shared.thinkingEfforts)) {
+    const available = first ? levels : shared.thinkingEfforts;
+    shared.thinkingEfforts = first && !caps.fixedThinkingEffort && caps.thinkingCanDisable !== false
+      ? levels : available.filter(level =>
+        (first || levels.includes(level)) && (caps.thinkingCanDisable !== false || level !== "none")
+        && (!caps.fixedThinkingEffort || level === caps.fixedThinkingEffort));
+  } else delete shared.thinkingEfforts;
+
+  for (const key of ["thinkingCanDisable", "thinkingEffortSupported"]) {
+    if (typeof caps?.[key] !== "boolean") delete shared[key];
+    else if (first || shared[key] !== undefined) shared[key] = shared[key] !== false && caps[key];
+  }
+  const range = caps?.thinkingRange;
+  if (Number.isSafeInteger(range?.min) && range.min >= 0 && Number.isSafeInteger(range.max)
+    && range.max >= range.min && (first || shared.thinkingRange)) {
+    const min = first ? range.min : Math.max(range.min, shared.thinkingRange.min);
+    const max = first ? range.max : Math.min(range.max, shared.thinkingRange.max);
+    if (min <= max) shared.thinkingRange = { min, max };
+    else delete shared.thinkingRange;
+  } else delete shared.thinkingRange;
 }
 
 function summarize(combo, context, levels, depth) {
@@ -68,7 +101,7 @@ function summarize(combo, context, levels, depth) {
   let active = false;
   for (const member of combo.models || []) {
     const target = resolveMember(member, context);
-    if (target === null) continue;
+    if (target === null || (target?.kind && target.kind !== "llm")) continue;
     let limits;
     if (typeof target === "string") {
       limits = context.resolveModel(target);
@@ -81,14 +114,20 @@ function summarize(combo, context, levels, depth) {
         for (const field of child.missing) missing.add(field);
       }
     }
+    if (limits?.reasoning === true || (active && minimum.reasoning === true)) intersectThinking(minimum, limits, !active);
     active = true;
-    if (Number.isFinite(limits?.gatewayMaxOutput) && limits.gatewayMaxOutput > 0) {
+    if (Number.isSafeInteger(limits?.gatewayMaxOutput) && limits.gatewayMaxOutput > 0) {
       minimum.maxOutput = Math.min(minimum.maxOutput, limits.gatewayMaxOutput);
     }
     for (const field of FIELDS) {
       const value = limits?.[field];
-      if (Number.isFinite(value) && value > 0) minimum[field] = Math.min(minimum[field], value);
+      if (Number.isSafeInteger(value) && value > 0) minimum[field] = Math.min(minimum[field], value);
       else missing.add(field);
+    }
+    for (const feature of FEATURES) {
+      const value = limits?.[feature];
+      if (typeof value !== "boolean") missing.add(feature);
+      else minimum[feature] = minimum[feature] !== false && value;
     }
   }
   // An explicit cap can supply an unknown field or lower a known one, but
@@ -112,6 +151,17 @@ export function getComboTokenLimits(combo, context, levels = []) {
   const limits = {};
   for (const field of FIELDS) {
     if (!missing.has(field) && Number.isFinite(minimum[field])) limits[field] = minimum[field];
+  }
+  for (const feature of FEATURES) {
+    if (!missing.has(feature) && minimum[feature] !== undefined) limits[feature] = minimum[feature];
+  }
+  if (limits.reasoning) {
+    if (minimum.thinkingEfforts?.length) limits.thinkingEfforts = minimum.thinkingEfforts;
+    if (minimum.thinkingRange) limits.thinkingRange = minimum.thinkingRange;
+    if (minimum.thinkingCanDisable !== undefined) limits.thinkingCanDisable = minimum.thinkingCanDisable;
+    if (minimum.thinkingEffortSupported === false || (minimum.thinkingEffortSupported && limits.thinkingEfforts)) {
+      limits.thinkingEffortSupported = minimum.thinkingEffortSupported;
+    }
   }
   return limits;
 }

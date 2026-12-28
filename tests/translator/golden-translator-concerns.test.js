@@ -56,9 +56,15 @@ describe("GOLDEN response stream: Kiro → OpenAI (finish after tool)", () => {
       { assistantResponseEvent: { content: "Hi" }, _eventType: "assistantResponseEvent" },
       { toolUseEvent: { toolUseId: "tu_1", name: "search", input: { q: "x" } }, _eventType: "toolUseEvent" },
       { usageEvent: { inputTokens: 7, outputTokens: 3 }, _eventType: "usageEvent" },
-      { _eventType: "messageStopEvent" },
     ];
-    expect(runStream(FORMATS.KIRO, FORMATS.OPENAI, events)).toMatchSnapshot();
+    const state = initState(FORMATS.OPENAI);
+    const translate = event => translateResponse(FORMATS.KIRO, FORMATS.OPENAI, event, state);
+    const pending = events.flatMap(translate);
+    // An object snapshot can still grow. Only the stop event seals its arguments.
+    expect(pending.flatMap(chunk => chunk.choices[0].delta.tool_calls ?? []).map(call => call.function.arguments)).toEqual([""]);
+    const completed = translate({ _eventType: "messageStopEvent" });
+    expect(completed.map(chunk => chunk.choices[0].finish_reason)).toEqual([null, "tool_calls"]);
+    expect(stripVolatile([...pending, ...completed])).toMatchSnapshot();
   });
 });
 

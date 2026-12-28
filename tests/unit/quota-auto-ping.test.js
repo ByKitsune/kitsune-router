@@ -3,6 +3,14 @@ import { UPSTREAM_QUOTA_TIMEOUT_MS } from "open-sse/config/runtimeConfig.js";
 
 vi.mock("open-sse/index.js", () => ({}), { virtual: true });
 
+vi.mock("@/lib/db/index.js", () => ({ getDisabledByProvider: async () => [] }));
+vi.mock("@/lib/db/driver.js", () => ({ getAdapterSync: () => ({}) }));
+vi.mock("@/lib/db/helpers/codexResetLease.js", () => ({
+  acquireCodexResetLease: () => ({ isCurrent: () => true, release: vi.fn() }),
+}));
+vi.mock("open-sse/services/codexModels.js", () => ({
+  resolveCodexModels: async () => ({ complete: true, models: [{ id: "gpt-6-luna", kind: "llm", supported_in_api: true }] }),
+}));
 vi.mock("@/lib/localDb", () => ({
   getSettings: vi.fn(),
   getProviderConnectionById: vi.fn(),
@@ -122,7 +130,7 @@ describe("quota auto-ping", () => {
       if (token === "bad") throw new Error("quota unavailable");
       return claude.includes(token)
         ? claudeSession("2026-01-01T12:00:00.000Z")
-        : { quotas: { session: { used: 0, resetAt: "2026-01-01T17:01:00.000Z" } } };
+        : { quotas: { session: { used: 0, total: 100, resetAt: "2026-01-01T17:01:00.000Z" } } };
     };
     getClaudeUsage.mockImplementation(probe);
     getCodexUsage.mockImplementation(probe);
@@ -144,11 +152,10 @@ describe("quota auto-ping", () => {
       gates.get("fifth").resolve();
       await vi.advanceTimersByTimeAsync(0);
       expect(sent()).toHaveLength(1);
-      expect(visits).toHaveLength(5);
+      expect(visits.map(([id]) => id)).toEqual([...claude, "fifth", "fifth"]);
       commit.resolve();
       await vi.advanceTimersByTimeAsync(0);
-      expect(visits).toEqual(Array.from(gates.keys(), id =>
-        [id, `https://${id}.invalid`, true, codex.includes(id) ? id : undefined]));
+      expect(visits.map(([id]) => id)).toEqual([...claude, "fifth", "fifth", "sixth"]);
     } finally {
       commit.resolve();
       for (const gate of gates.values()) gate.resolve();
@@ -167,7 +174,8 @@ describe("quota auto-ping", () => {
     }
     deps.getSettings.mockResolvedValue({ claudeAutoPing: { connections: { bad: true } } });
     await runQuotaAutoPingTick(deps, state);
-    expect(visits).toHaveLength(6);
+    expect(visits).toEqual([...claude, "fifth", "fifth", "sixth", "sixth"].map(id =>
+      [id, `https://${id}.invalid`, true, codex.includes(id) ? id : undefined]));
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -278,7 +286,7 @@ describe("quota auto-ping", () => {
     await admitted.promise;
     if (edit === "opt-out") connections.one = false;
     else Object.assign(row, patch);
-    pending.resolve({ quotas: { session: { used: 1, resetAt: "2026-01-01T17:01:00.000Z" } } });
+    pending.resolve({ quotas: { session: { used: 0, total: 100, resetAt: "2026-01-01T17:01:00.000Z" } } });
     await tick;
     expect(deps.getExecutor).not.toHaveBeenCalled();
     expect(deps.updateProviderConnection).not.toHaveBeenCalled();
@@ -347,7 +355,7 @@ describe("quota auto-ping", () => {
     deps.getSettings.mockResolvedValue({ codexAutoPing: { connections: { "codex-1": true } } });
     codexAccount();
     getCodexUsage.mockResolvedValue({
-      quotas: { session: { used: 1, resetAt: "2026-01-01T13:00:00.000Z" } },
+      quotas: { session: { used: 1, total: 100, resetAt: "2026-01-01T13:00:00.000Z" } },
     });
 
     await runQuotaAutoPingTick(deps, state);
@@ -362,7 +370,7 @@ describe("quota auto-ping", () => {
     codexAccount();
     state.resetCache["codex:codex-1"] = "2026-01-01T17:00:00.000Z";
     getCodexUsage.mockResolvedValue({
-      quotas: { session: { used: 1, total: 100, remaining: 99, resetAt: "2026-01-01T17:01:00.000Z" } },
+      quotas: { session: { used: 0, total: 100, remaining: 100, resetAt: "2026-01-01T17:01:00.000Z" } },
     });
 
     await runQuotaAutoPingTick(deps, state);
@@ -394,7 +402,7 @@ describe("quota auto-ping", () => {
     codexAccount({ lastPingAt: "2026-01-01T11:55:00.000Z" });
     state.resetCache["codex:codex-1"] = "2026-01-01T17:00:00.000Z";
     getCodexUsage.mockResolvedValue({
-      quotas: { session: { used: 1, total: 100, remaining: 99, resetAt: "2026-01-01T17:01:00.000Z" } },
+      quotas: { session: { used: 0, total: 100, remaining: 100, resetAt: "2026-01-01T17:01:00.000Z" } },
     });
 
     await runQuotaAutoPingTick(deps, state);
@@ -407,7 +415,7 @@ describe("quota auto-ping", () => {
     deps.getSettings.mockResolvedValue({ codexAutoPing: { connections: { "codex-1": true } } });
     codexAccount();
     getCodexUsage.mockResolvedValue({
-      quotas: { session: { used: 0, resetAt: "2026-01-01T17:00:00.000Z" } },
+      quotas: { session: { used: 0, total: 100, resetAt: "2026-01-01T17:00:00.000Z" } },
     });
 
     await runQuotaAutoPingTick(deps, state);
@@ -470,7 +478,7 @@ describe("quota auto-ping", () => {
     codexAccount({ providerSpecificData: { workspaceId: "ws-1" } });
     state.resetCache["codex:codex-1"] = "2026-01-01T17:00:00.000Z";
     getCodexUsage.mockResolvedValue({
-      quotas: { session: { used: 1, total: 100, remaining: 99, resetAt: "2026-01-01T17:01:00.000Z" } },
+      quotas: { session: { used: 0, total: 100, remaining: 100, resetAt: "2026-01-01T17:01:00.000Z" } },
     });
 
     await runQuotaAutoPingTick(deps, state);
@@ -494,7 +502,8 @@ describe("quota auto-ping", () => {
           content: [{ type: "input_text", text: "hi" }],
         }],
         instructions: "Reply with OK.",
-        reasoning: { effort: "none", summary: "auto" },
+        max_output_tokens: 16,
+        reasoning: { effort: "none" },
         store: false,
         stream: true,
       },
@@ -516,8 +525,9 @@ describe("quota auto-ping", () => {
     setAccounts(row);
     deps.getSettings.mockResolvedValue({ codexAutoPing: { connections: { one: true } } });
     state.resetCache["codex:one"] = "2026-01-01T17:00:00.000Z";
-    getCodexUsage.mockResolvedValueOnce({ quotas: { session: { used: 1, resetAt: "2026-01-01T17:01:00.000Z" } } })
-      .mockResolvedValueOnce({ quotas: { session: { used: 1, resetAt: "2026-01-01T17:20:00.000Z" } } });
+    const first = { quotas: { session: { used: 0, total: 100, resetAt: "2026-01-01T17:01:00.000Z" } } };
+    getCodexUsage.mockResolvedValueOnce(first).mockResolvedValueOnce(first)
+      .mockResolvedValueOnce({ quotas: { session: { used: 0, total: 100, resetAt: "2026-01-01T17:20:00.000Z" } } });
     const execute = vi.fn(async () => ({ response: new Response(body) }));
     deps.getExecutor.mockReturnValue({ execute });
     await runQuotaAutoPingTick(deps, state);

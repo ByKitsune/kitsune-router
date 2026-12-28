@@ -2,6 +2,7 @@ const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const crypto = require("crypto");
+const { isIP } = require("node:net");
 
 const APP_NAME = "kitsune-router";
 const APP_LABEL = "com.bykitsune.router.autostart";
@@ -46,13 +47,25 @@ function startupName(platform, name = APP_NAME) {
   return `${name}.${platform === "win32" ? "vbs" : "desktop"}`;
 }
 
-function startupContent(platform, script, executable = process.execPath) {
-  if ([script, executable].some(value => /[\r\n\0]/.test(value))) throw new Error("Unsafe auto-start executable path");
+function startupContent(platform, script, executable = process.execPath, launch) {
+  // A tray opt-in must not turn a loopback-only listener into a wildcard
+  // listener or open a different database at the next login. Legacy migration
+  // has no captured launch context and retains its original default arguments.
+  const { host, port, dataDir } = launch || {};
+  if (launch && (!isIP(host) || host.includes("%") || !Number.isInteger(port) || port < 1 || port > 65535 ||
+      typeof dataDir !== "string" || !path.isAbsolute(dataDir))) throw new Error("Invalid auto-start launch context");
+  const paths = [script, executable, dataDir];
+  if (paths.some(value => /[\r\n\0]/.test(value))) throw new Error("Unsafe auto-start path");
+  const binding = launch ? ` --host ${host} --port ${port}${launch.smol ? " --smol" : ""}` : "";
   if (platform === "win32") {
-    if ([script, executable].some(value => /["%]/.test(value))) throw new Error("Auto-start path cannot contain quotes or environment expansion");
-    return `Set WshShell = CreateObject("WScript.Shell")\nWshShell.Run """${executable}"" ""${script}"" --tray --skip-update", 0, False\n`;
+    if (paths.some(value => /["%]/.test(value))) throw new Error("Auto-start path cannot contain quotes or environment expansion");
+    const setData = launch ? `Set processEnv = WshShell.Environment("PROCESS")\nprocessEnv("DATA_DIR") = "${dataDir}"\n` : "";
+    return `Set WshShell = CreateObject("WScript.Shell")\n${setData}WshShell.Run """${executable}"" ""${script}"" --tray --skip-update${binding}", 0, False\n`;
   }
-  if (platform === "linux") return `[Desktop Entry]\nType=Application\nName=Kitsune Router\nComment=Kitsune Router API Proxy\nExec=${desktopArgument(executable)} ${desktopArgument(script)} --tray --skip-update\nHidden=false\nNoDisplay=false\nX-GNOME-Autostart-enabled=true\n`;
+  if (platform === "linux") {
+    const setData = launch ? `/usr/bin/env ${desktopArgument(`DATA_DIR=${dataDir}`)} ` : "";
+    return `[Desktop Entry]\nType=Application\nName=Kitsune Router\nComment=Kitsune Router API Proxy\nExec=${setData}${desktopArgument(executable)} ${desktopArgument(script)} --tray --skip-update${binding}\nHidden=false\nNoDisplay=false\nX-GNOME-Autostart-enabled=true\n`;
+  }
   const launchPath = `${path.dirname(executable)}:/usr/local/bin:/usr/bin:/bin`;
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -65,12 +78,19 @@ function startupContent(platform, script, executable = process.execPath) {
         <string>${escapeXml(executable)}</string>
         <string>${escapeXml(script)}</string>
         <string>--tray</string>
-        <string>--skip-update</string>
+        <string>--skip-update</string>${launch ? `
+        <string>--host</string>
+        <string>${host}</string>
+        <string>--port</string>
+        <string>${port}</string>` : ""}${launch?.smol ? `
+        <string>--smol</string>` : ""}
     </array>
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
-        <string>${escapeXml(launchPath)}</string>
+        <string>${escapeXml(launchPath)}</string>${launch ? `
+        <key>DATA_DIR</key>
+        <string>${escapeXml(dataDir)}</string>` : ""}
     </dict>
     <key>RunAtLoad</key>
     <true/>
@@ -207,20 +227,20 @@ function getCliJsPath(cliPath) {
  * @param {string} cliPath - Optional path to cli.js (defaults to auto-detect)
  * @returns {boolean} success
  */
-function enableAutoStart(cliPath) {
+function enableAutoStart(cliPath, launch) {
   const platform = process.platform;
-
-  if (!["darwin", "win32", "linux"].includes(platform)) return false;
   if (platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) return false;
-
   try {
-    if (platform === "darwin") return enableMacOS(cliPath);
-    if (platform === "win32") return enableWindows(cliPath);
-    if (platform === "linux") return enableLinux(cliPath);
-  } catch (err) {
-    // Silent fail — autostart is optional
-  }
-  return false;
+    const directory = startupDirectory(platform, os.homedir(), process.env);
+    const script = getCliJsPath(cliPath);
+    if (!directory || !script || (platform === "win32" && !fs.existsSync(directory))) return false;
+    const file = path.join(directory, startupName(platform));
+    const content = startupContent(platform, script, process.execPath, launch);
+    if (platform !== "win32") fs.mkdirSync(directory, { recursive: true });
+    regularFile(file);
+    atomicWrite(file, content);
+    return true;
+  } catch { return false; }
 }
 
 // Auto-start is a next-login preference, not a request to launch another
@@ -241,49 +261,6 @@ function isAutoStartEnabled() {
     const directory = startupDirectory(process.platform, os.homedir(), process.env);
     return !!directory && regularFile(path.join(directory, startupName(process.platform)));
   } catch { return false; }
-}
-
-function enableMacOS(cliPath) {
-  const directory = startupDirectory("darwin", os.homedir(), process.env);
-  const plistPath = path.join(directory, startupName("darwin"));
-  const routerScript = getCliJsPath(cliPath);
-  if (!routerScript) return false;
-  fs.mkdirSync(directory, { recursive: true });
-  regularFile(plistPath);
-  atomicWrite(plistPath, startupContent("darwin", routerScript));
-  return true;
-}
-
-function enableWindows(cliPath) {
-  const startupDir = startupDirectory("win32", os.homedir(), process.env);
-  if (!startupDir) return false;
-  const vbsPath = path.join(startupDir, `${APP_NAME}.vbs`);
-
-  if (!fs.existsSync(startupDir)) return false;
-
-  const routerScript = getCliJsPath(cliPath);
-  if (!routerScript) return false;
-
-  if (fs.existsSync(vbsPath)) regularFile(vbsPath);
-  atomicWrite(vbsPath, startupContent("win32", routerScript));
-  return true;
-}
-
-function enableLinux(cliPath) {
-  const autostartDir = startupDirectory("linux", os.homedir(), process.env);
-  const desktopPath = path.join(autostartDir, `${APP_NAME}.desktop`);
-
-  if (!fs.existsSync(autostartDir)) {
-    try { fs.mkdirSync(autostartDir, { recursive: true }); }
-    catch (e) { return false; }
-  }
-
-  const routerScript = getCliJsPath(cliPath);
-  if (!routerScript) return false;
-
-  if (fs.existsSync(desktopPath)) regularFile(desktopPath);
-  atomicWrite(desktopPath, startupContent("linux", routerScript));
-  return true;
 }
 
 module.exports = {

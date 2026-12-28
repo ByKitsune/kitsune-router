@@ -2,7 +2,8 @@ import { requiresOfficialAgent } from "open-sse/services/antigravityAccess.js";
 import { getApiKeys, getProviderNodes } from "@/lib/localDb";
 import { discardProbe, probeSignal, readProbeJson, timedOut, waitForProbe } from "@/lib/network/probeResponse.js";
 import { isOpenAICompatibleProvider, isAnthropicCompatibleProvider, isCustomEmbeddingProvider } from "@/shared/constants/providerNodeTypes.js";
-import { providerPrefixError } from "@/shared/utils/providerNodePrefix.js";
+import { providerModelPrefix } from "@/shared/utils/providerCustomModels.js";
+import { checkReply } from "./output.js";
 import {
   DEFAULT_ERROR_MESSAGES, GOOGLE_RPC_HTTP, OPENCODE_FREE_COOLDOWN_MESSAGE, OPENCODE_OVERLOAD_CODE,
   OPENCODE_QUOTA_CODES, OPENCODE_QUOTA_PROVIDERS, UPSTREAM_REQUEST_BLOCKED,
@@ -13,6 +14,7 @@ import { UPDATER_CONFIG } from "@/shared/constants/config";
 import { getConsistentMachineId } from "@/shared/utils/machineId";
 import { parseModel } from "open-sse/services/model.js";
 import { getCapabilitiesForModel } from "open-sse/providers/capabilities.js";
+import { getEmbeddingProfile } from "open-sse/providers/metadata/mediaModels.js";
 import { stripThinkingSuffix } from "open-sse/translator/concerns/thinkingUnified.js";
 import { ANTIGRAVITY_MAX_OUTPUT_TOKENS } from "open-sse/config/antigravity.js";
 
@@ -114,9 +116,7 @@ async function publicModelName(model) {
   if (slash < 1 || !(isOpenAICompatibleProvider(id) || isAnthropicCompatibleProvider(id) || isCustomEmbeddingProvider(id))) return model;
   const nodes = await getProviderNodes();
   const prefix = nodes.find(node => node.id === id)?.prefix;
-  if (providerPrefixError(prefix) || prefix !== prefix.trim() ||
-    nodes.some(node => node.id !== id && (node.id === prefix || node.prefix === prefix))) return model;
-  return prefix + model.slice(slash);
+  return providerModelPrefix(id, prefix, nodes) + model.slice(slash);
 }
 
 async function scopedProbe(request, kind, requiredConnectionId) {
@@ -146,7 +146,11 @@ function payload(model, kind, controls) {
     form.append("model", model);
     return form;
   }
-  if (kind === "embedding") return JSON.stringify({ model, input: "test" });
+  if (kind === "embedding") {
+    const route = parseModel(model);
+    const query = getEmbeddingProfile(route.provider, route.model)?.inputTypeRequired;
+    return JSON.stringify({ model, input: "test", ...(query && { input_type: "query" }) });
+  }
   if (kind === "image") return JSON.stringify({ model, prompt: "test" });
   return JSON.stringify({
     model,
@@ -158,33 +162,6 @@ function payload(model, kind, controls) {
 }
 
 const text = value => typeof value === "string" && !!value.trim();
-
-function checkReply(body, kind) {
-  if (!body || body.error || body.success === false ||
-    (body.status != null && ![0, "0", 200, "200", "completed"].includes(body.status))) {
-    return { error: "Provider returned an error instead of model output." };
-  }
-  if (kind === "embedding") {
-    const vector = body.data?.[0]?.embedding;
-    return Array.isArray(body.data) && Array.isArray(vector) && vector.length && vector.every(Number.isFinite)
-      ? {} : { error: "Provider returned no embedding data" };
-  }
-  if (kind === "image") {
-    return Array.isArray(body.data) && body.data.some(item => text(item?.b64_json) || text(item?.url))
-      ? {} : { error: "Provider returned no image data for this model" };
-  }
-  if (kind === "stt") return text(body.text) ? {} : { error: "Provider returned no transcription text for this model" };
-  const choice = Array.isArray(body.choices) && body.choices[0];
-  if (!choice) return { error: "Provider returned no completion choices for this model" };
-  const message = choice.message;
-  if (!choice.error && !message?.error && !message?.refusal && !["error", "content_filter"].includes(choice.finish_reason)) {
-    if (text(message?.content) || (Array.isArray(message?.content) &&
-      message.content.some(part => (part?.type === "text" || part?.type === "output_text") && text(part.text)))) return {};
-    if (choice.finish_reason === "length" && [message?.reasoning, message?.reasoning_content,
-      message?.thinking, message?.thinking_content].some(text)) return { note: "reasoning-only response (length-limited)" };
-  }
-  return { error: "Provider returned no completion text for this model" };
-}
 
 export async function pingModelByKind(model, kind, baseUrl = `http://127.0.0.1:${process.env.PORT || UPDATER_CONFIG.appPort}`, controls = {}) {
   const start = Date.now();
@@ -203,8 +180,17 @@ export async function pingModelByKind(model, kind, baseUrl = `http://127.0.0.1:$
     if (Object.hasOwn(controls, "requiredConnectionId") && !text(requiredConnectionId)) return failed(400, "Invalid probe connection");
     if (!requiredConnectionId) model = await publicModelName(model);
     const keys = await getApiKeys();
-    const key = keys.find(row => row.isActive === true && text(row.key))?.key;
+    // Match the gateway validator's maximum key size and the header wire
+    // format. Malformed imported records cannot force an anonymous request.
+    const key = keys.find(row => row.isActive === true && typeof row.key === "string"
+      && row.key.length > 0 && row.key.length <= 4096 && !/[^\x21-\x7e]/.test(row.key))?.key;
     if (keys.length && !key) return failed(401, "No active gateway API key for this test.");
+    // Recheck after the key-store read, not before it: replacing the grant
+    // under the same connection ID must not move a queued diagnostic to it.
+    signal.throwIfAborted();
+    if (requiredConnectionId && controls.confirmSelection && !await controls.confirmSelection()) {
+      return { ...failed(409, "Connection or model selection changed during the model test."), skipped: true };
+    }
     const headers = {};
     if (kind !== "stt") headers["Content-Type"] = "application/json";
     if (openCode && provider === "opencode-go") {
@@ -240,7 +226,7 @@ export async function pingModelByKind(model, kind, baseUrl = `http://127.0.0.1:$
     const body = await readProbeJson(response, signal, kind === "image" ? MAX_IMAGE_REPLY_BYTES : MAX_MODEL_REPLY_BYTES);
     const { error, note } = checkReply(body, kind);
     if (error) {
-      const status = GOOGLE_RPC_HTTP.get(body?.error?.status) ?? body?.error?.code ?? body?.status;
+      const status = GOOGLE_RPC_HTTP.get(body?.error?.status) ?? Number(body?.error?.code ?? body?.status ?? body?.code);
       if (openCode && OPENCODE_PROBE_LIMITS.has(body?.error?.code)) {
         const failure = openCodeProbeFailure(provider, 429, body, response);
         return { ...failed(429, failure.error), ...failure };

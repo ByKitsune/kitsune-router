@@ -4,13 +4,16 @@ import { classifyProviderAccess } from "../providerAccess.js";
 import { PROVIDERS, PROVIDER_OAUTH } from "../../config/providers.js";
 import { OAUTH_ENDPOINTS, GITHUB_COPILOT, buildKimiHeaders } from "../../config/appConstants.js";
 import { ACCOUNT_REDIRECT_STATUSES, UpstreamHeadersTimeout, unconfirmedDelivery } from "../../config/accountTransport.js";
-import { MAX_RATE_LIMIT_COOLDOWN_MS, REVOKED_TOKEN_COOLDOWN_MS } from "../../config/errorConfig.js";
+import { MAX_RATE_LIMIT_COOLDOWN_MS, REVOKED_TOKEN_COOLDOWN_MS, TRANSIENT_COOLDOWN_MS } from "../../config/errorConfig.js";
 import { FETCH_CONNECT_TIMEOUT_MS } from "../../config/runtimeConfig.js";
 import { discardAccountResponse, isAccountRoutingFailure } from "../../utils/accountTransport.js";
 import { proxyAwareFetch } from "../../utils/proxyFetch.js";
 import { MAX_UPSTREAM_ERROR_BYTES } from "../../utils/error.js";
 import { extractResetsAtMs } from "../accountFallback.js";
-import { parseExpiresIn, parseTimeMs, permitsRefresh, refreshPolicy, validToken } from "./grant.js";
+import {
+  codexAccessExpiryMs, permitsRefresh, refreshedExpiry, refreshPolicy, refreshTokenDeadline, singleUseRefresh, validToken,
+} from "./grant.js";
+import { parseExpiresIn, parseOAuthTimeMs } from "./time.js";
 import { kiroGrantBinding } from "./kiroBinding.js";
 import { dedupRefresh, deferRefreshUntil } from "./dedup.js";
 import { KIRO_CLI_USER_AGENT, TRAE_USER_AGENT } from "../../config/clientVersions.js";
@@ -26,7 +29,7 @@ const GOOGLE_IDENTITY_SCOPES = new Set([
 const OAUTH_SCOPE = /^[\x21\x23-\x5b\x5d-\x7e]+(?: [\x21\x23-\x5b\x5d-\x7e]+)*$/;
 const REJECTED_PROOFS = new Set([
   "refresh_token_expired", "refresh_token_reused", "refresh_token_invalidated",
-  "invalid_refresh_token", "token_revoked", "invalid_grant",
+  "invalid_refresh_token", "token_revoked", "refresh_token_revoked", "invalid_grant",
 ]);
 
 function rethrowRefreshPolicyOrAbort(signal, error) {
@@ -38,22 +41,23 @@ function reauthentication(code) {
   return { error: "unrecoverable_refresh_error", code, providerAccessFailure: "credential_reauthentication" };
 }
 
-function classifyGrantError(parsed, status) {
+function classifyGrantError(parsed, status, provider) {
   // Only token-endpoint codes establish revocation. Neither prose, an
   // unexpected HTTP status nor conflicting error fields are sufficient.
   const raw = parsed?.error?.code ?? parsed?.error ?? parsed?.error_code;
   const code = typeof raw === "string" ? raw.trim().toLowerCase() : "";
-  const permanent = (status === 400 || status === 401) && REJECTED_PROOFS.has(code)
+  const rejectedCodexProof = provider === "codex" && (code === "token_invalidated" || (status === 401 && code === "token_expired"));
+  const permanent = (status === 400 || status === 401) && (REJECTED_PROOFS.has(code) || rejectedCodexProof)
     && (parsed.error_code == null || parsed.error_code === raw);
   return { status, code: permanent ? code : safeOAuthErrorCode(parsed), permanent };
 }
 
-export function classifyOAuthRefreshError(errorText = "", status = 0) {
+export function classifyOAuthRefreshError(errorText = "", status = 0, provider = null) {
   let parsed;
   if (typeof errorText === "string" && errorText.length <= MAX_UPSTREAM_ERROR_BYTES && Buffer.byteLength(errorText) <= MAX_UPSTREAM_ERROR_BYTES) {
     try { parsed = JSON.parse(errorText); } catch { /* The text is not policy evidence. */ }
   }
-  return classifyGrantError(parsed, status);
+  return classifyGrantError(parsed, status, provider);
 }
 
 async function grantFailure(provider, response, signal, log) {
@@ -61,7 +65,8 @@ async function grantFailure(provider, response, signal, log) {
   // A token endpoint's Retry-After applies to this proof and egress only.
   if (status === 429 || status >= 500) {
     const deadline = extractResetsAtMs(response);
-    if (deadline) deferRefreshUntil(signal, Math.min(deadline, Date.now() + MAX_RATE_LIMIT_COOLDOWN_MS));
+    deferRefreshUntil(signal, deadline ? Math.min(deadline, Date.now() + MAX_RATE_LIMIT_COOLDOWN_MS)
+      : Date.now() + TRANSIENT_COOLDOWN_MS);
   }
   let failure = null;
   let code;
@@ -71,13 +76,14 @@ async function grantFailure(provider, response, signal, log) {
     if (diagnostic?.claudeAccessFailure) failure = { claudeAccessFailure: diagnostic.claudeAccessFailure };
   } else {
     const body = await readOAuthGrantError(response, signal);
-    const diagnostic = classifyGrantError(body, status);
+    const diagnostic = classifyGrantError(body, status, provider);
     code = diagnostic.code;
     // Copilot exchanges an access token for a service token. This is not
     // evidence that the underlying GitHub OAuth refresh proof was revoked.
     if (body && provider !== "copilot") {
       if (diagnostic.permanent) {
-        failure = provider === "codex" ? { error: "unrecoverable_refresh_error", code } : reauthentication(code);
+        failure = provider === "codex" && REJECTED_PROOFS.has(code) && code !== "refresh_token_revoked"
+          ? { error: "unrecoverable_refresh_error", code } : reauthentication(code);
       } else if (provider !== "google") {
         // Only registered Code Assist clients can receive Code Assist policy.
         const denied = classifyProviderAccess(provider, status, body);
@@ -90,6 +96,7 @@ async function grantFailure(provider, response, signal, log) {
   }
   signal.throwIfAborted();
   if (failure) deferRefreshUntil(signal, Date.now() + REVOKED_TOKEN_COOLDOWN_MS);
+  else if (status === 400 || status === 401 || status === 403) deferRefreshUntil(signal, Date.now() + TRANSIENT_COOLDOWN_MS);
   log?.error?.("TOKEN_REFRESH", `Failed to refresh token for ${provider}`, provider === "kiro" ? { status } : {
     status, error: code, ...(failure?.claudeAccessFailure ? { reason: failure.claudeAccessFailure } : {}),
   });
@@ -123,6 +130,7 @@ async function grantHeaders(url, init, policy) {
 
 async function fetchGrant(provider, url, init, policy, log) {
   const { signal } = init;
+  let readingRotation = false;
   try {
     const response = await grantHeaders(url, init, policy);
     if (response.redirected || ACCOUNT_REDIRECT_STATUSES.includes(response.status)) {
@@ -137,11 +145,16 @@ async function fetchGrant(provider, url, init, policy, log) {
     // A completed rotation can win the race with cancellation. Only finish
     // reading this already-returned success; never start another exchange or
     // profile lookup. The body still has its own byte and wall-clock bounds.
+    readingRotation = init.method === "POST" && response.status === 200 && singleUseRefresh(provider);
     const data = await readOAuthGrantBody(response, signal.aborted ? null : signal);
     if (data.error != null || data.error_code != null || data.response?.error != null || data.success === false) return { failure: null };
     return { data };
   } catch (error) {
+    // A 200 can consume a single-use proof even if the caller leaves before
+    // the last body byte. Record that boundary before propagating cancellation.
+    if (readingRotation) deferRefreshUntil(signal, Infinity);
     rethrowRefreshPolicyOrAbort(signal, error);
+    if (!readingRotation) deferRefreshUntil(signal, Date.now() + TRANSIENT_COOLDOWN_MS);
     log?.error?.("TOKEN_REFRESH", `Error refreshing token for ${provider}`, { error: safeRefreshErrorType(error) });
     return { failure: null };
   }
@@ -157,11 +170,17 @@ function bearerGrant(tokens, refreshToken, clientSecret) {
     && (tokens.token_type === undefined || (typeof tokens.token_type === "string" && tokens.token_type.toLowerCase() === "bearer"));
 }
 
-function oauthCredentials(tokens, refreshToken) {
+function accessLifetime(relative, absolute, upperBoundMs = null) {
+  const issued = Date.now();
+  if (absolute == null && upperBoundMs === null) return { expiresIn: parseExpiresIn(relative, issued) };
+  return refreshedExpiry({ expiresAt: absolute, expiresIn: relative }, issued, upperBoundMs);
+}
+
+function oauthCredentials(tokens, refreshToken, upperBoundMs = null) {
   return {
     accessToken: tokens.access_token,
     refreshToken: tokens.refresh_token || refreshToken,
-    expiresIn: parseExpiresIn(tokens.expires_in),
+    ...accessLifetime(tokens.expires_in, tokens.expires_at, upperBoundMs),
   };
 }
 
@@ -238,7 +257,7 @@ export async function refreshAccessToken(provider, refreshToken, credentials, lo
   }
   if (provider === "codex") return refreshCodexToken(refreshToken, log, proxyOptions, signal);
   if (provider === "kiro") return refreshKiroToken(refreshToken, credentials?.providerSpecificData, log, proxyOptions, signal);
-  if (provider === "cline") return refreshClineToken(refreshToken, log, proxyOptions, signal);
+  if (provider === "cline" || provider === "clinepass") return refreshClineToken(refreshToken, log, proxyOptions, signal);
   if (provider === "xai" || provider === "grok-cli") return refreshXaiToken(refreshToken, log, proxyOptions, signal);
   if (provider === "codebuddy-cn" || provider === "codebuddy-intl") return refreshCodebuddy(provider, refreshToken, log, proxyOptions, signal);
   const profile = REFRESH_PROFILES[provider];
@@ -268,7 +287,12 @@ export async function refreshAccessToken(provider, refreshToken, credentials, lo
     log?.info?.("TOKEN_REFRESH", `Successfully refreshed token for ${provider}`, {
       hasNewRefreshToken: !!tokens.refresh_token, expiresIn: safeRefreshExpiry(tokens.expires_in),
     });
-    return oauthCredentials(tokens, refreshToken);
+    const grant = oauthCredentials(tokens, refreshToken);
+    if (provider === "claude") {
+      const refreshTokenExpiresAt = refreshTokenDeadline(tokens, Date.now());
+      if (refreshTokenExpiresAt) grant.providerSpecificData = { refreshTokenExpiresAt };
+    }
+    return grant;
   }, log, proxyOptions, signal);
 }
 
@@ -288,10 +312,10 @@ export async function refreshClineToken(refreshToken, log, proxyOptions = null, 
     if (!data) return failure;
     const tokens = data.data ?? data;
     if (tokens.error != null || !validGrant(tokens.accessToken, tokens.refreshToken, refreshToken)) return null;
-    const absolute = parseTimeMs(tokens.expiresAt);
-    const expiresIn = absolute === null ? parseExpiresIn(tokens.expiresIn ?? tokens.expires_in)
-      : parseExpiresIn((absolute - Date.now()) / 1000);
-    return { accessToken: tokens.accessToken, refreshToken: tokens.refreshToken || refreshToken, expiresIn };
+    return {
+      accessToken: tokens.accessToken, refreshToken: tokens.refreshToken || refreshToken,
+      ...accessLifetime(tokens.expiresIn ?? tokens.expires_in, tokens.expiresAt ?? tokens.expires_at),
+    };
   }, log, proxyOptions, signal);
 }
 
@@ -328,7 +352,7 @@ export async function refreshGoogleToken(refreshToken, clientId, clientSecret, l
       if (denied !== undefined) return denied;
     }
     log?.info?.("TOKEN_REFRESH", "Successfully refreshed Google token", { expiresIn });
-    return { accessToken: tokens.access_token, refreshToken: tokens.refresh_token || refreshToken, expiresIn };
+    return oauthCredentials(tokens, refreshToken);
   }, log, proxyOptions, signal);
 }
 
@@ -346,7 +370,10 @@ export async function refreshCodexToken(refreshToken, log, proxyOptions = null, 
     log?.info?.("TOKEN_REFRESH", "Successfully refreshed Codex token", {
       hasNewRefreshToken: !!tokens.refresh_token, hasIdToken: !!tokens.id_token, expiresIn: safeRefreshExpiry(tokens.expires_in),
     });
-    return { ...oauthCredentials(tokens, refreshToken), idToken: validToken(tokens.id_token) ? tokens.id_token : undefined };
+    return {
+      ...oauthCredentials(tokens, refreshToken, codexAccessExpiryMs(tokens.access_token)),
+      idToken: validToken(tokens.id_token) ? tokens.id_token : undefined,
+    };
   }, log, proxyOptions, signal);
 }
 
@@ -464,13 +491,11 @@ export async function refreshKiroToken(refreshToken, providerSpecificData, log, 
     // Optional profile discovery can outlive a short grant. Its latency must
     // not extend the bearer lifetime, including for late cache subscribers.
     const issued = Date.now();
-    const expiresIn = parseExpiresIn(tokens.expiresIn, issued);
     return {
       accessToken: tokens.accessToken,
       refreshToken: tokens.refreshToken || refreshToken,
-      expiresIn,
+      ...refreshedExpiry(tokens, issued),
       lastRefreshAt: new Date(issued).toISOString(),
-      expiresAt: expiresIn === null ? null : new Date(issued + Math.round(expiresIn * 1000)).toISOString(),
       ...(await resolveKiroProfileArnPatch(providerSpecificData, tokens.accessToken, tokens.profileArn, proxyOptions, refreshSignal)),
     };
   }, log, proxyOptions, signal);
@@ -500,7 +525,8 @@ export async function refreshCopilotToken(githubAccessToken, log, proxyOptions =
       },
     }, proxyOptions, log);
     if (!validToken(data?.token) || data.token === githubAccessToken) return null;
-    const expiry = parseTimeMs(data.expires_at);
+    const expiry = parseOAuthTimeMs(data.expires_at);
+    if (expiry !== null && expiry <= Date.now()) return null;
     return { token: data.token, expiresAt: expiry === null ? null : expiry / 1000 };
   }, log, proxyOptions, signal);
 }
@@ -530,7 +556,8 @@ async function refreshCodebuddy(provider, refreshToken, log, proxyOptions, signa
       return null;
     }
     return {
-      accessToken: tokens.accessToken, refreshToken: tokens.refreshToken || refreshToken, expiresIn: parseExpiresIn(tokens.expiresIn),
+      accessToken: tokens.accessToken, refreshToken: tokens.refreshToken || refreshToken,
+      ...accessLifetime(tokens.expiresIn, tokens.expiresAt),
     };
   }, log, proxyOptions, signal);
 }
@@ -569,10 +596,9 @@ export async function refreshTraeToken(refreshToken, credentials, log, proxyOpti
       log?.error?.("TOKEN_REFRESH", "Trae refresh returned no AccessToken", { status: 200, error: "missing_access_token" });
       return null;
     }
-    const parsedExpiryMs = parseTimeMs(result.ExpiresAt ?? result.expiresAt);
     return {
       accessToken, refreshToken: replacement || refreshToken,
-      expiresIn: parsedExpiryMs === null ? null : parseExpiresIn((parsedExpiryMs - Date.now()) / 1000),
+      ...accessLifetime(result.ExpiresIn ?? result.expiresIn, result.ExpiresAt ?? result.expiresAt),
     };
   }, log, proxyOptions, signal);
 }

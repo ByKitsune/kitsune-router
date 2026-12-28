@@ -47,8 +47,8 @@ export async function handleTts(request) {
     const url = new URL(request.url);
     const modelStr = body.model;
     const responseFormat = url.searchParams.get("response_format") ?? body.response_format;
-    const language = body.language || "";
-    const style = body.style || "";
+    const language = body.language ?? "";
+    const style = body.style ?? "";
     if (typeof modelStr !== "string" || !modelStr.trim()) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing model");
     if (typeof body.input !== "string" || !body.input.trim()) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing required field: input");
     if (responseFormat != null && typeof responseFormat !== "string") return errorResponse(400, "Expected a speech response format", { param: "response_format" });

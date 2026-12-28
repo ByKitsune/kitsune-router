@@ -19,15 +19,15 @@ describe("visible connection deadlines", () => {
     const unsubscribe = watchConnectionClock({ testStatus: "active", pausedUntil: afterSeconds(3600) }, long);
     try {
       expect(vi.getTimerCount()).toBe(1);
-      expect(publish).toHaveBeenLastCalledWith({ status: "unavailable", remaining: "1s", paused: false });
+      expect(publish).toHaveBeenLastCalledWith({ status: "unavailable", remaining: "1s", deadline: start + 1000, paused: false, pauseRemaining: "" });
       vi.advanceTimersByTime(1000);
-      expect(publish).toHaveBeenLastCalledWith({ status: "unavailable", remaining: "2s", paused: false });
+      expect(publish).toHaveBeenLastCalledWith({ status: "unavailable", remaining: "2s", deadline: start + 3000, paused: false, pauseRemaining: "" });
       vi.advanceTimersByTime(2000);
-      expect(publish).toHaveBeenLastCalledWith({ status: "unavailable", remaining: "2s", paused: false });
-      expect(long).toHaveBeenCalledExactlyOnceWith({ status: "active", remaining: "", paused: true });
+      expect(publish).toHaveBeenLastCalledWith({ status: "unavailable", remaining: "2s", deadline: start + 5000, paused: false, pauseRemaining: "" });
+      expect(long).toHaveBeenCalledExactlyOnceWith({ status: "active", remaining: "", deadline: null, paused: true, pauseRemaining: "1h 0m" });
       unsubscribe();
       vi.advanceTimersByTime(2000);
-      expect(publish).toHaveBeenLastCalledWith({ status: "active", remaining: "", paused: false });
+      expect(publish).toHaveBeenLastCalledWith({ status: "active", remaining: "", deadline: null, paused: false, pauseRemaining: "" });
       expect(vi.getTimerCount()).toBe(0);
     } finally { stop(); unsubscribe(); }
   });
@@ -37,9 +37,23 @@ describe("visible connection deadlines", () => {
     const publish = vi.fn();
     const stop = watchConnectionClock(row, publish);
     try {
-      expect(publish).toHaveBeenLastCalledWith({ status: "restricted", remaining: "", paused: true });
+      expect(publish).toHaveBeenLastCalledWith({ status: "restricted", remaining: "", deadline: null, paused: true, pauseRemaining: "1s" });
       vi.advanceTimersByTime(1000);
-      expect(publish).toHaveBeenLastCalledWith({ status: "restricted", remaining: "", paused: false });
+      expect(publish).toHaveBeenLastCalledWith({ status: "restricted", remaining: "", deadline: null, paused: false, pauseRemaining: "" });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { stop(); }
+  });
+
+  it("keeps the account unavailable after an overlapping manual pause ends, then releases the shared clock", () => {
+    const publish = vi.fn();
+    const row = Object.freeze({ testStatus: "active", pausedUntil: afterSeconds(2), rateLimitedUntil: afterSeconds(4) });
+    const stop = watchConnectionClock(row, publish);
+    try {
+      expect(publish).toHaveBeenLastCalledWith({ status: "unavailable", remaining: "4s", deadline: start + 4000, paused: true, pauseRemaining: "2s" });
+      vi.advanceTimersByTime(2000);
+      expect(publish).toHaveBeenLastCalledWith({ status: "unavailable", remaining: "2s", deadline: start + 4000, paused: false, pauseRemaining: "" });
+      vi.advanceTimersByTime(2000);
+      expect(publish).toHaveBeenLastCalledWith({ status: "active", remaining: "", deadline: null, paused: false, pauseRemaining: "" });
       expect(vi.getTimerCount()).toBe(0);
     } finally { stop(); }
   });
@@ -47,7 +61,7 @@ describe("visible connection deadlines", () => {
   it("does not turn a missing or malformed lock into a successful health check", () => {
     const publish = vi.fn();
     watchConnectionClock({ testStatus: "unavailable", modelLock_a: null, modelLock_b: "bad" }, publish);
-    expect(publish).toHaveBeenCalledExactlyOnceWith({ status: "unavailable", remaining: "", paused: false });
+    expect(publish).toHaveBeenCalledExactlyOnceWith({ status: "unavailable", remaining: "", deadline: null, paused: false, pauseRemaining: "" });
     expect(vi.getTimerCount()).toBe(0);
   });
 });

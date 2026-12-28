@@ -1,4 +1,3 @@
-import { isConnectionPaused } from "@/shared/utils/quotaCaps.js";
 
 // null means no valid deadline was recorded. Only an actual expired lock (0)
 // is evidence that an unavailable account has finished its cooldown.
@@ -16,6 +15,14 @@ export function cooldownDeadline(connection, now) {
   return next;
 }
 
+// A future account-wide limit overrides an old success. A model-specific
+// lock alone does not establish that every model is unavailable.
+export function connectionStatusAt(connection, now, deadline) {
+  if (connection.testStatus === "restricted" || connection.testStatus === "needs_reauth") return connection.testStatus;
+  if (connection.rateLimitedUntil && Date.parse(connection.rateLimitedUntil) > now) return "unavailable";
+  return connection.testStatus === "unavailable" && deadline === 0 ? "active" : connection.testStatus;
+}
+
 function remainingTime(milliseconds) {
   const seconds = Math.ceil(milliseconds / 1000);
   if (seconds < 60) return `${seconds}s`;
@@ -31,6 +38,7 @@ let interval;
 export function watchConnectionClock(connection, publish) {
   let until;
   let previous;
+  const pauseUntil = connection.pausedUntil && Date.parse(connection.pausedUntil);
   const stop = () => {
     if (subscribers.delete(tick) && !subscribers.size) clearInterval(interval);
   };
@@ -38,11 +46,16 @@ export function watchConnectionClock(connection, publish) {
     if (until === undefined || (until && until <= now)) {
       until = connection.isActive === false ? null : cooldownDeadline(connection, now);
     }
-    const paused = isConnectionPaused(connection, now);
+    const paused = pauseUntil > now;
+    // Long manual pauses update only on minute boundaries. The exact saved
+    // date and time remain visible independently of this rounded countdown.
+    const pauseMs = pauseUntil - now;
+    const pauseRemaining = paused ? remainingTime(pauseMs > 60000 ? Math.ceil(pauseMs / 60000) * 60000 : pauseMs) : "";
     const remaining = until ? remainingTime(until - now) : "";
-    const status = connection.testStatus === "unavailable" && until === 0 ? "active" : connection.testStatus;
-    if (!previous || paused !== previous.paused || remaining !== previous.remaining || status !== previous.status) {
-      previous = { paused, remaining, status };
+    const status = connectionStatusAt(connection, now, until);
+    if (!previous || pauseRemaining !== previous.pauseRemaining || remaining !== previous.remaining
+      || status !== previous.status || (until || null) !== previous.deadline) {
+      previous = { paused, pauseRemaining, remaining, deadline: until || null, status };
       publish(previous);
     }
     if (!paused && !until) stop();

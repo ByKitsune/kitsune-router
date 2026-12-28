@@ -1,3 +1,4 @@
+import { OPENAI_BLOCK } from "../translator/schema/blocks.js";
 import { forEachToolSubschema } from "./toolSchemaTraversal.js";
 
 function isValidRegex(pattern) {
@@ -56,8 +57,11 @@ export function normalizeToolSchemasForProvider(provider, tools, log) {
   for (let i = 0; i < tools.length; i++) {
     const tool = tools[i];
     const schema = tool?.function?.parameters;
+    // A strict schema is an explicit validation contract. Never make an
+    // invalid strict schema appear accepted by quietly relaxing it.
     if (!schema || typeof schema !== "object" || Array.isArray(schema) ||
-        (tool.type != null && tool.type !== "function")) continue;
+        tool.function.strict === true || tool.strict === true ||
+        (tool.type != null && tool.type !== OPENAI_BLOCK.FUNCTION)) continue;
     const parameters = stripPatterns(schema, stats);
     if (schema === parameters) continue;
     if (normalized === tools) normalized = tools.slice();

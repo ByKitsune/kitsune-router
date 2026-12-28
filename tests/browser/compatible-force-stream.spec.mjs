@@ -10,6 +10,41 @@ test("an expired session does not masquerade as a deleted compatible provider", 
   await expect(page.getByText("Provider not found")).toHaveCount(0);
 });
 
+for (const type of ["openai-compatible", "custom-embedding"]) {
+  test(type + " deletion uses the version reviewed before confirmation", async ({ page }) => {
+    const login = await page.request.post("/api/auth/login", { data: { password: UI_TEST_PASSWORD } });
+    expect(login.status()).toBe(200);
+    const prefix = "fenced-" + crypto.randomUUID();
+    const created = await page.request.post("/api/provider-nodes", { data: {
+      type, prefix, name: "Original selector", baseUrl: "http://127.0.0.1:9/v1", ...(type === "openai-compatible" && { apiType: "chat" }),
+    } });
+    expect(created.status()).toBe(201);
+    const { node } = await created.json();
+    const path = "/api/provider-nodes/" + node.id;
+    const url = (type === "openai-compatible" ? "/dashboard/providers/" : "/dashboard/media-providers/embedding/") + node.id;
+    try {
+      await page.goto(url);
+      const open = page.getByRole("button", { name: "Delete", exact: true });
+      await open.click();
+      const dialog = page.getByRole("dialog", { name: "Delete provider node" });
+      await expect(dialog).toContainText("Original selector");
+      expect((await page.request.patch(path, { data: { name: "Newer edit" } })).status()).toBe(200);
+      const stale = page.waitForResponse(r => new URL(r.url()).pathname === path && r.request().method() === "DELETE");
+      await dialog.getByRole("button", { name: "Delete", exact: true }).click();
+      expect((await stale).status()).toBe(409);
+      await expect(page.getByRole("alert").filter({ hasText: "Reload before deleting" })).toBeVisible();
+      await page.reload();
+      await open.click();
+      await expect(dialog).toContainText("Newer edit");
+      await dialog.getByRole("button", { name: "Delete", exact: true }).click();
+      await expect(page).toHaveURL(type === "openai-compatible" ? /\/dashboard\/providers$/ : /\/dashboard\/media-providers\/embedding$/);
+      expect((await (await page.request.get("/api/provider-nodes")).json()).nodes.some(row => row.id === node.id)).toBe(false);
+    } finally {
+      await page.request.delete(path);
+    }
+  });
+}
+
 test("compatible checks stay on the typed endpoint and a stale editor cannot replace newer routing", async ({ page }) => {
   const login = await page.request.post("/api/auth/login", { data: { password: UI_TEST_PASSWORD } });
   expect(login.status()).toBe(200);

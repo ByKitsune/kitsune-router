@@ -1,11 +1,15 @@
 import { DEFAULT_MAX_TOKENS } from "../../config/runtimeConfig.js";
+import { FORMATS } from "../formats.js";
+
+const CHAT_CAPS = ["max_completion_tokens", "max_tokens", "max_output_tokens"];
+const RESPONSES_CAPS = ["max_output_tokens", "max_completion_tokens", "max_tokens"];
 
 /** Select the first supplied output cap; modern OpenAI caps take precedence. */
-export function readOutputTokenCap(body, fields = ["max_completion_tokens", "max_tokens"], { allowZero = false, sourceFormat = "openai" } = {}) {
+export function readOutputTokenCap(body, fields = CHAT_CAPS, { allowZero = false, sourceFormat = "openai" } = {}) {
   for (const field of fields) {
     const value = body?.[field];
     if (value === undefined || (value === null && sourceFormat === "openai" &&
-      ["max_completion_tokens", "max_tokens", "max_output_tokens"].includes(field))) continue;
+      CHAT_CAPS.includes(field))) continue;
     if (!Number.isSafeInteger(value) || value < (allowZero ? 0 : 1)) {
       const error = new Error(`${field} must be a ${allowZero ? "non-negative" : "positive"} integer`);
       error.code = "invalid_output_budget";
@@ -38,5 +42,21 @@ export function adjustMaxTokens(body, ceiling = null, options = {}) {
  * @returns {boolean} true when the request must carry max_completion_tokens
  */
 export function requiresMaxCompletionTokens(model) {
-  return /gpt-[56]|o[134](?:-|$)/i.test(model);
+  return /(?:^|[^a-z0-9])(?:gpt-[56](?=[.-]|\(|$)|o[134](?=-|\(|$))/i.test(model);
+}
+
+// Same-format requests bypass the Chat/Responses converters. Emit exactly one
+// wire field without inventing an allowance when every alias was omitted.
+export function normalizeOpenAIOutputCap(targetFormat, model, body) {
+  const responses = targetFormat === FORMATS.OPENAI_RESPONSES || targetFormat === FORMATS.OPENAI_RESPONSE;
+  if (!responses && targetFormat !== FORMATS.OPENAI) return;
+  if (body.max_output_tokens === undefined && body.max_completion_tokens === undefined && body.max_tokens === undefined) return;
+  const fields = responses ? RESPONSES_CAPS : CHAT_CAPS;
+  const cap = readOutputTokenCap(body, fields);
+  const name = responses ? "max_output_tokens"
+    : body.max_completion_tokens != null || requiresMaxCompletionTokens(model) ? "max_completion_tokens" : "max_tokens";
+  for (const field of fields) {
+    if (field === name && cap !== undefined) body[field] = cap;
+    else delete body[field];
+  }
 }

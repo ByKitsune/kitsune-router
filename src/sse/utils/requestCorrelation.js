@@ -2,11 +2,27 @@ import { publicRequestId, redactClientDiagnostic, sanitizeClientError } from "op
 import { FORMATS } from "open-sse/translator/formats.js";
 import { responseErrorToClient } from "open-sse/translator/concerns/responseError.js";
 import { UPSTREAM_ERROR_BODY_TIMEOUT_MS } from "open-sse/config/errorConfig.js";
+import { retryVetoed } from "open-sse/config/accountTransport.js";
+import { CODEX_USAGE_LIMIT_CODE } from "open-sse/utils/codexQuota.js";
 import { mediaBodyChunks } from "open-sse/utils/mediaBody.js";
 import { filteredHeaders } from "@/shared/utils/forwardedHeaders.js";
 
 const SAFE_UPSTREAM_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 const ROUTER_TERMINAL_CODES = new Set(["model_retired", "usage_acceptance_failed", "usage_accounting_uncertain"]);
+
+// Only the account selector can attest a pool deadline. A provider's raw
+// fields, an inbound limiter or another combo member cannot set this marker.
+const poolDeadlines = new WeakMap();
+const TERMINAL_USAGE_AFTER_SECONDS = 5 * 60;
+
+export function withPoolDeadline(response, until, usageLimit) {
+  const seconds = Math.ceil((until - Date.now()) / 1000);
+  if (response.status === 429 && Number.isSafeInteger(until) && until <= 8.64e15 && seconds > 0 && !retryVetoed(response)) {
+    response.headers.set("retry-after", String(seconds));
+    poolDeadlines.set(response, { until, seconds, usageLimit });
+  }
+  return response;
+}
 
 function clientHeaders(response, requestId, rewritten) {
   const headers = filteredHeaders(response.headers, { rewritten });
@@ -59,6 +75,28 @@ export async function sanitizeErrorResponse(response, serverRequestId = crypto.r
     if (gemini) clientError.request_id = serverRequestId;
   }
   headers.set("content-type", "application/json");
+  const deadline = poolDeadlines.get(response);
+  if (deadline && !retryVetoed(response) && headers.get("retry-after") === String(deadline.seconds) && deadline.until > Date.now()) {
+    const openAI = sourceFormat === FORMATS.OPENAI || sourceFormat === FORMATS.OPENAI_RESPONSES;
+    const remaining = Math.ceil((deadline.until - Date.now()) / 1000);
+    const terminal = deadline.usageLimit && remaining > TERMINAL_USAGE_AFTER_SECONDS;
+    if (deadline.usageLimit && (openAI || (terminal && sourceFormat === FORMATS.CLAUDE))) {
+      if (openAI) clientError.type = CODEX_USAGE_LIMIT_CODE;
+      clientError.resets_at = Math.ceil(deadline.until / 1000);
+      clientError.resets_in_seconds = remaining;
+      if (terminal) {
+        // Stop SDK reconnect loops only at the final client boundary. A
+        // combo may still have an eligible, independent destination.
+        headers.delete("retry-after");
+        headers.delete("retry-after-ms");
+        headers.set("x-should-retry", "false");
+        clientError.retryable = false;
+        clientError.message = "The usage limit has been reached.";
+      }
+    } else if (sourceFormat === FORMATS.CLAUDE && !/\b(?:retry|reset) after \d/i.test(clientError.message)) {
+      clientError.message += ` (retry after ${deadline.seconds}s)`;
+    }
+  }
   const envelope = source?.type === "error" && !gemini ? { type: "error", error: clientError } : { error: clientError };
   return new Response(JSON.stringify(envelope), responseOptions(response, headers));
 }

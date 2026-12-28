@@ -132,11 +132,14 @@ describe("actual proxyAwareFetch binding and route policy", () => {
     trap.server.on("connect", (_req, socket) => { trapHits++; socket.destroy(); });
     vi.stubEnv("HTTP_PROXY", trap.url);
     const hits = [];
-    const target = await serve((req, res) => { hits.push(req.url); res.end("selected"); });
+    const target = await serve((req, res) => {
+      hits.push({ url: req.url, originKey: req.headers.authorization, proxyKey: req.headers["proxy-authorization"] });
+      res.end("selected");
+    });
     const connects = [];
     const proxy = await serve((_req, res) => res.writeHead(405).end());
     proxy.server.on("connect", (req, socket, head) => {
-      connects.push(req.url);
+      connects.push({ authority: req.url, proxyKey: req.headers["proxy-authorization"] });
       if (req.url !== "selected.fixture.invalid:80") { socket.destroy(); return; }
       const upstream = track(createConnection(target.server.address().port, "127.0.0.1"));
       upstream.once("connect", () => {
@@ -148,12 +151,18 @@ describe("actual proxyAwareFetch binding and route policy", () => {
       socket.once("close", () => upstream.destroy());
       upstream.once("close", () => socket.destroy());
     });
-    for (let i = 0; i < 3; i++) {
-      const response = await transport.proxyAwareFetch("http://selected.fixture.invalid/chat", {}, { enabled: true, url: proxy.url });
+    const route = { enabled: true, url: proxy.url.replace("http://", "http://selected:synthetic@") };
+    const headers = { Authorization: "Bearer fixture", "Proxy-Authorization": "Basic untrusted" };
+    for (const supplied of [headers, new Headers(headers), Object.entries(headers)]) {
+      const response = await transport.proxyAwareFetch("http://selected.fixture.invalid/chat", { headers: supplied }, route);
       expect(await response.text()).toBe("selected");
     }
-    expect(connects).toEqual(["selected.fixture.invalid:80"]);
-    expect(hits).toEqual(["/chat", "/chat", "/chat"]);
+    expect(connects).toEqual([{
+      authority: "selected.fixture.invalid:80",
+      proxyKey: `Basic ${Buffer.from("selected:synthetic").toString("base64")}`,
+    }]);
+    expect(hits).toEqual(Array(3).fill({ url: "/chat", originKey: "Bearer fixture", proxyKey: undefined }));
+    expect(headers["Proxy-Authorization"]).toBe("Basic untrusted");
     expect(trapHits).toBe(0);
   });
 
@@ -197,6 +206,85 @@ describe("actual proxyAwareFetch binding and route policy", () => {
     expect(shim).toHaveBeenCalledTimes(1);
     expect(trapHits).toBe(0);
   });
+
+  it("does not let an explicit account route follow a redirect inherited from a Request", async () => {
+    const visits = [];
+    const destination = await serve((req, res) => { visits.push(req.url); res.end("unexpected"); });
+    const target = await serve((req, res) => {
+      visits.push(req.url);
+      res.writeHead(307, { Location: `${destination.url}/elsewhere` }).end();
+    });
+    const original = new Request(`${target.url}/catalog`, { headers: { "x-key": "synthetic" }, redirect: "follow" });
+    await expect(transport.proxyAwareFetch(original, {}, { enabled: false })).rejects.toThrow();
+    expect(visits).toEqual(["/catalog"]);
+  });
+
+  it.each(["ftp://synthetic:private@127.0.0.1:8080", "socks5://127.0.0.1:0", "http://127.0.0.1:99999", "https:/127.0.0.1"])(
+    "refuses invalid proxy settings before handing credentials to a transport (%s)", async url => {
+      const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected dispatch"));
+      const before = transport.getUpstreamPoolStats().proxyRoutes;
+      const failure = await transport.proxyAwareFetch("https://account.fixture.invalid/chat", {
+        method: "POST", body: "synthetic body",
+      }, { enabled: true, url }).catch(error => error);
+      expect(failure.code).toBe("UPSTREAM_INVALID_PROXY");
+      expect(failure.message).toContain("direct egress is disabled");
+      expect(failure.message).not.toMatch(/private|synthetic|127\.0\.0\.1/);
+      expect(failure.cause).toBeUndefined();
+      expect(fetch).not.toHaveBeenCalled();
+      expect(transport.getUpstreamPoolStats().proxyRoutes).toBe(before);
+    },
+  );
+
+  it("reports a sanitized connection-stage deadline on a stalled selected proxy without another dial", async () => {
+    let tunnels = 0;
+    const proxy = await serve((_req, res) => res.writeHead(405).end());
+    proxy.server.on("connect", (_request, socket) => {
+      tunnels++;
+      socket.on("end", () => socket.end());
+      socket.resume();
+    });
+    const settings = transport.getUpstreamPoolStats().settings;
+    transport.configureUpstreamPools({ connectTimeoutMs: 125 });
+    try {
+      const failure = await transport.proxyAwareFetch("https://account.fixture.invalid/chat", {
+        method: "POST", body: "payload", signal: AbortSignal.timeout(2000),
+      }, { enabled: true, strictProxy: true, url: proxy.url.replace("http://", "http://synthetic:private@") }).catch(error => error);
+      expect(failure.code).toBe("UND_ERR_CONNECT_TIMEOUT");
+      expect(failure.message).toContain("connection timed out");
+      expect(failure.message).not.toMatch(/private|synthetic|127\.0\.0\.1/);
+      expect(failure.cause).toBeUndefined();
+      expect(tunnels).toBe(1);
+    } finally { transport.configureUpstreamPools(settings); }
+  });
+
+  it("does not lock an inherited upload when the caller supplies a replacement", async () => {
+    const target = await serve(async (req, res) => {
+      const body = [];
+      for await (const bytes of req) body.push(bytes);
+      res.end(Buffer.concat(body));
+    });
+    const request = new Request(target.url, { method: "POST", body: "original" });
+    const response = await transport.proxyAwareFetch(request, { body: "replacement" });
+    expect(await response.text()).toBe("replacement");
+    expect(await request.text()).toBe("original");
+  });
+
+  it.each([["POST", undefined], ["PATCH", undefined], ["POST", "payload"]])(
+    "refuses Fetch's implicit second submission after a 421 for %s %s", async (method, body) => {
+      const received = [];
+      const target = await serve(async (req, res) => {
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        received.push({ method: req.method, body: Buffer.concat(chunks).toString(), id: req.headers["idempotency-key"] });
+        if (received.length === 1) res.writeHead(421, { "x-should-retry": "false" }).end("misdirected");
+        else res.end("duplicate");
+      });
+      await expect(transport.proxyAwareFetch(target.url, {
+        method, body, headers: { "Idempotency-Key": "synthetic-once" }, signal: AbortSignal.timeout(2000),
+      })).rejects.toMatchObject({ code: "UPSTREAM_DELIVERY_UNCONFIRMED" });
+      expect(received).toEqual([{ method, body: body ?? "", id: "synthetic-once" }]);
+    },
+  );
 
   it("does not replace a caller-owned pinned dispatcher with the generic default", async () => {
     const target = await serve((_req, res) => res.end("pinned"));

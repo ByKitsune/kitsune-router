@@ -3,19 +3,21 @@
 import { memo, useState, useEffect, useRef, useId } from "react";
 import PropTypes from "prop-types";
 import { Badge, Button, Toggle, Tooltip } from "@/shared/components";
-import { getConnectionHoldStatus, getStatusLabel, getStatusVariant } from "@/shared/utils/connectionStatus";
+import { getStatusLabel, getStatusVariant } from "@/shared/utils/connectionStatus";
 import { adminErrorMessage } from "@/shared/utils/adminError.js";
-import { UPSTREAM_ACCOUNT_POLICY_DENIED } from "open-sse/config/errorConfig.js";
+import { connectionDiagnostic, connectionHold, connectionName, connectionPlan, recordedErrorCode } from "../connectionView.js";
 import { watchConnectionClock } from "./CooldownTimer";
 
+const timeFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "medium" });
+
 function ConnectionStatus({ connection, hold }) {
-  const [clock, setClock] = useState(null);
+  const [snapshot, setSnapshot] = useState(null);
   useEffect(() => watchConnectionClock(connection, next => {
-    setClock(next.paused || next.remaining || next.status !== connection.testStatus ? next : null);
+    setSnapshot(next.paused || next.remaining || next.status !== connection.testStatus ? { connection, ...next } : null);
   }), [connection]);
+  const clock = snapshot?.connection === connection ? snapshot : null;
   const disabled = connection.isActive === false;
   const status = hold ?? clock?.status ?? connection.testStatus;
-  const error = connection.lastError && !disabled && !hold ? adminErrorMessage(connection.lastError) : null;
   const paused = clock?.paused && connection.pausedUntil;
   const policyReason = typeof connection.providerAccessFailure === "string" && connection.providerAccessFailure;
   return (
@@ -27,10 +29,16 @@ function ConnectionStatus({ connection, hold }) {
       )}
       {paused && (
         <Badge variant="warning" size="sm" className="flex-wrap">
-          Paused until <time dateTime={connection.pausedUntil}>{new Date(connection.pausedUntil).toLocaleString()}</time>
+          Paused until <time dateTime={connection.pausedUntil}>{timeFormat.format(Date.parse(connection.pausedUntil))}</time>
+          <span aria-hidden="true" className="font-mono tabular-nums">{clock.pauseRemaining}</span>
         </Badge>
       )}
-      {!disabled && clock?.remaining && <span className="font-mono text-xs tabular-nums text-amber-700 dark:text-amber-400">{clock.remaining}</span>}
+      {!disabled && !hold && clock?.remaining && (
+        <span className="text-xs tabular-nums text-amber-700 dark:text-amber-400">
+          Cooldown <time dateTime={new Date(clock.deadline).toISOString()}>{timeFormat.format(clock.deadline)}</time>
+          <span aria-hidden="true" className="ml-1 font-mono">{clock.remaining}</span>
+        </span>
+      )}
       {hold && (
         <span className="max-w-full text-xs text-red-700 dark:text-red-300">
           {policyReason === "VALIDATION_REQUIRED" ? "Complete verification with the provider before reconnecting."
@@ -40,14 +48,17 @@ function ConnectionStatus({ connection, hold }) {
                   : "Access restricted. Check account access with the provider."}
         </span>
       )}
-      {error && <span className="max-w-full truncate text-xs text-red-600 dark:text-red-400 sm:max-w-[300px]" title={error}>{error}</span>}
     </>
   );
 }
 
 ConnectionStatus.propTypes = { connection: PropTypes.object.isRequired, hold: PropTypes.string };
 
-function ConnectionRow({ connection, proxyPools, isOAuth, isFirst, isLast, index, onMoveUp, onMoveDown, onToggleActive, onUpdateProxy, onEdit, onDelete, oneByOneStatus = null, autoPingOn = null, onAutoPingToggle = null }) {
+function ConnectionRow({
+  connection, proxyPools, isOAuth, isFirst, isLast, index, onMoveUp, onMoveDown, onToggleActive,
+  onUpdateProxy, onEdit, onDelete, oneByOneStatus = null, autoPingOn = null, onAutoPingToggle = null,
+  serviceRetired = false, blockActivation = false, blockAutoPing = false,
+}) {
   const [showProxyDropdown, setShowProxyDropdown] = useState(false);
   const [pending, setPending] = useState(null);
   const nameId = useId();
@@ -61,7 +72,10 @@ function ConnectionRow({ connection, proxyPools, isOAuth, isFirst, isLast, index
       (trigger.matches(":disabled") ? trigger.closest('[role="group"]') : trigger)?.focus();
     }
   }, [pending]);
-  const hold = oneByOneStatus?.code === UPSTREAM_ACCOUNT_POLICY_DENIED ? "restricted" : getConnectionHoldStatus(connection);
+  const hold = connectionHold(connection, oneByOneStatus);
+  const diagnostic = connectionDiagnostic(connection, hold);
+  const errorCode = recordedErrorCode(connection);
+  const plan = connectionPlan(connection);
   const boundProxyPoolId = connection.providerSpecificData?.proxyPoolId || null;
   const boundProxyPool = boundProxyPoolId ? proxyPools?.find(pool => pool.id === boundProxyPoolId) : null;
   const hasLegacyProxy = connection.providerSpecificData?.connectionProxyEnabled === true && !!connection.providerSpecificData?.connectionProxyUrl;
@@ -110,10 +124,9 @@ function ConnectionRow({ connection, proxyPools, isOAuth, isFirst, isLast, index
   const isCookieConnection = rowAuthType === "cookie";
   const authIcon = isCookieConnection ? "cookie" : isOAuthConnection ? "lock" : "key";
   const authLabel = isOAuthConnection ? "OAuth" : isCookieConnection ? "Cookie" : "API Key";
-  const displayName = connection.name?.trim()
-    || connection.email?.trim()
-    || connection.displayName?.trim()
+  const displayName = connectionName(connection)
     || (isOAuthConnection ? "OAuth Account" : isCookieConnection ? "Cookie Account" : "API Key");
+  const lastRefresh = isOAuthConnection && typeof connection.lastRefreshAt === "string" && Date.parse(connection.lastRefreshAt);
   const secondaryDisplayName = connection.name?.trim() && connection.email?.trim() && connection.name.trim() !== connection.email.trim()
     ? connection.email.trim()
     : connection.name?.trim() && connection.displayName?.trim() && connection.name.trim() !== connection.displayName.trim()
@@ -126,10 +139,10 @@ function ConnectionRow({ connection, proxyPools, isOAuth, isFirst, isLast, index
   return (
     <div role="group" tabIndex={-1} aria-labelledby={nameId} aria-busy={busy} className={`group flex min-w-0 flex-col gap-3 rounded-lg border border-transparent px-2 py-3 transition-colors hover:bg-black/[0.02] dark:hover:bg-white/[0.02] sm:flex-row sm:items-center sm:justify-between sm:px-3 ${connection.isActive === false ? "opacity-70" : ""}`}>
       <div className="flex min-w-0 flex-1 items-start gap-2 sm:items-center sm:gap-3">
-        <div className="flex shrink-0 flex-col">
+        {!serviceRetired && <div className="flex shrink-0 flex-col">
           <Button type="button" variant="ghost" size="sm" icon="keyboard_arrow_up" onClick={() => onMoveUp(index)} disabled={isFirst || busy} aria-label="Move up" className="w-11 sm:w-8" />
           <Button type="button" variant="ghost" size="sm" icon="keyboard_arrow_down" onClick={() => onMoveDown(index)} disabled={isLast || busy} aria-label="Move down" className="w-11 sm:w-8" />
-        </div>
+        </div>}
         <span aria-hidden="true" className="material-symbols-outlined hidden shrink-0 text-base text-text-muted sm:block">{authIcon}</span>
         <div className="flex-1 min-w-0">
           <p id={nameId} data-i18n-skip className="text-sm font-medium truncate" title={displayName}>{displayName}</p>
@@ -137,10 +150,12 @@ function ConnectionRow({ connection, proxyPools, isOAuth, isFirst, isLast, index
             <p data-i18n-skip className="text-xs text-text-muted truncate" title={secondaryDisplayName}>{secondaryDisplayName}</p>
           )}
           <div className="mt-1 flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
-            <ConnectionStatus connection={connection} hold={hold} />
+            {serviceRetired ? <Badge variant="default" size="sm">Retired by the provider</Badge>
+              : <ConnectionStatus connection={connection} hold={hold} />}
             <Badge variant="default" size="sm">{authLabel}</Badge>
+            {plan && <Badge variant="default" size="sm"><span data-i18n-skip>{plan}</span></Badge>}
             {hasAnyProxy && <Badge variant={proxyBadgeVariant} size="sm">Proxy</Badge>}
-            <span className="text-xs text-text-muted">#{connection.priority}</span>
+            {connection.priority != null && <span className="text-xs text-text-muted">#{connection.priority}</span>}
             {connection.globalPriority != null && <span className="text-xs text-text-muted">Auto: {connection.globalPriority}</span>}
             {testState && (
               <Badge variant={({ success: "success", failed: "error", testing: "primary", warning: "warning" })[testState] || "default"} size="sm">
@@ -152,6 +167,16 @@ function ConnectionRow({ connection, proxyPools, isOAuth, isFirst, isLast, index
               </Badge>
             )}
           </div>
+          {!serviceRetired && (diagnostic || errorCode) && (
+            <p className="mt-1 text-xs text-text-muted [overflow-wrap:anywhere]">
+              Last error: <span data-i18n-skip>{errorCode}{errorCode && diagnostic ? " · " : ""}{diagnostic}</span>
+            </p>
+          )}
+          {Number.isFinite(lastRefresh) && (
+            <p className="mt-1 text-xs text-text-muted">
+              Last refresh: <time dateTime={new Date(lastRefresh).toISOString()}>{timeFormat.format(lastRefresh)}</time>
+            </p>
+          )}
           {hasAnyProxy && (
             <div className="mt-1 flex min-w-0 flex-wrap items-center gap-2 text-[11px] text-text-muted">
               <span className="max-w-full truncate" title={proxyDisplayText}>{proxyDisplayText}</span>
@@ -163,7 +188,7 @@ function ConnectionRow({ connection, proxyPools, isOAuth, isFirst, isLast, index
       </div>
       <div className="flex w-full flex-wrap items-center justify-between gap-2 sm:w-auto sm:justify-end">
         <div className="flex flex-wrap gap-1">
-          {onUpdateProxy && (proxyPools?.length > 0 || boundProxyPoolId) && (
+          {!serviceRetired && onUpdateProxy && (proxyPools?.length > 0 || boundProxyPoolId) && (
             <div className="relative" onBlur={event => {
               if (!event.currentTarget.contains(event.relatedTarget)) setShowProxyDropdown(false);
             }} onKeyDown={event => {
@@ -202,11 +227,11 @@ function ConnectionRow({ connection, proxyPools, isOAuth, isFirst, isLast, index
               )}
             </div>
           )}
-          {autoPingOn !== null && (
+          {!serviceRetired && autoPingOn !== null && (
             <Tooltip text={autoPingTooltip}>
               <button
                 aria-pressed={autoPingOn}
-                disabled={busy || !onAutoPingToggle || (!autoPingOn && (!!hold || connection.isActive === false))}
+                disabled={busy || !onAutoPingToggle || (!autoPingOn && (blockAutoPing || !!hold || connection.isActive === false))}
                 onClick={() => onAutoPingToggle(connection.id, !autoPingOn)}
                 className={`flex min-h-11 flex-col items-center justify-center rounded px-2 py-1 transition-colors hover:bg-surface-2 ${autoPingOn ? "text-primary" : "text-text-muted hover:text-primary"}`}
               >
@@ -215,17 +240,17 @@ function ConnectionRow({ connection, proxyPools, isOAuth, isFirst, isLast, index
               </button>
             </Tooltip>
           )}
-          <button disabled={busy} onClick={() => onEdit(connection)} className="flex min-h-11 min-w-11 flex-col items-center justify-center rounded-lg px-2 py-1 text-text-muted hover:bg-surface-2 hover:text-primary">
+          {!serviceRetired && <button disabled={busy} onClick={() => onEdit(connection)} className="flex min-h-11 min-w-11 flex-col items-center justify-center rounded-lg px-2 py-1 text-text-muted hover:bg-surface-2 hover:text-primary">
             <span aria-hidden="true" className="material-symbols-outlined text-[18px]">edit</span>
             <span className="text-[10px] leading-tight">Edit</span>
-          </button>
-          <button disabled={busy} onClick={() => onDelete(connection.id)} className="flex min-h-11 min-w-11 flex-col items-center justify-center rounded-lg px-2 py-1 text-red-500 hover:bg-red-500/10">
+          </button>}
+          <button disabled={busy} onClick={() => onDelete(connection)} className="flex min-h-11 min-w-11 flex-col items-center justify-center rounded-lg px-2 py-1 text-red-500 hover:bg-red-500/10">
             <span aria-hidden="true" className="material-symbols-outlined text-[18px]">delete</span>
             <span className="text-[10px] leading-tight">Delete</span>
           </button>
         </div>
-        <Toggle size="sm" checked={connection.isActive ?? true} onChange={handleToggle} aria-labelledby={nameId}
-          disabled={busy || (!!hold && connection.isActive === false)} />
+        {!serviceRetired && <Toggle size="sm" checked={connection.isActive ?? true} onChange={handleToggle} aria-labelledby={nameId}
+          disabled={busy || ((blockActivation || !!hold) && connection.isActive === false)} />}
       </div>
     </div>
   );
@@ -269,6 +294,9 @@ ConnectionRow.propTypes = {
   }),
   index: PropTypes.number,
   autoPingOn: PropTypes.bool,
+  serviceRetired: PropTypes.bool,
+  blockActivation: PropTypes.bool,
+  blockAutoPing: PropTypes.bool,
   onAutoPingToggle: PropTypes.func,
 };
 

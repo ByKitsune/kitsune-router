@@ -42,7 +42,8 @@ afterEach(async () => {
 describe("malformed real usage remains unknown through SQLite persistence", () => {
   it.each([
     ["negative reasoning", { reasoning_tokens: -1 }, { inputCost: 0.0002, cachedCost: 0 }],
-    ["overflowing input string", { prompt_tokens: "1e999" }, { outputCost: 0.0001, cachedCost: 0 }],
+    ["overflowing input string", { prompt_tokens: "1e999" }, { inputCost: null, outputCost: 0.0001, cachedCost: 0 }],
+    ["unsafe output", { completion_tokens: Number.MAX_SAFE_INTEGER + 1 }, { inputCost: 0.0002, outputCost: null, cachedCost: 0 }],
     ["overflowing cache string", { cached_tokens: "1e999" }, { outputCost: 0.0001 }],
     ["negative legacy creation", { cache_creation_input_tokens: -1 }, { outputCost: 0.0001, cachedCost: 0 }],
   ])("does not record a complete price for %s after extraction and canonicalization", async (_name, counter, known) => {
@@ -58,6 +59,26 @@ describe("malformed real usage remains unknown through SQLite persistence", () =
     expect(day.costCoverage.totalCost).toEqual({ knownCost: 0, unknownRequests: 1 });
   });
 
+  it("does not choose a context tier from a malformed input or fall through to a stale alias", async () => {
+    const pricing = await import("../../src/lib/db/repos/pricingRepo.js");
+    await pricing.updatePricing({ [provider]: { [model]: {
+      input: 2, output: 10, cached: 0.1, tier: { threshold: 50, output: 20 },
+    } } });
+    const tokens = { prompt_tokens: null, input_tokens: 100, cached_tokens: 10, completion_tokens: 10 };
+    await usage.saveRequestUsage({ provider, model, tokens });
+    const [row] = await usage.getUsageHistory();
+    expect(row).toMatchObject({ tokens, cost: null, inputCost: null, outputCost: null, cachedCost: 0.000001 });
+  });
+
+  it("retains tier-independent output including thinking when only input rates vary", async () => {
+    const pricing = await import("../../src/lib/db/repos/pricingRepo.js");
+    await pricing.updatePricing({ [provider]: { [model]: { input: 2, output: 10, tier: { threshold: 50, input: 4 } } } });
+    const tokens = { input_tokens: "1e999", output_tokens: 10, output_tokens_details: { reasoning_tokens: 2 } };
+    await usage.saveRequestUsage({ provider, model, tokens });
+    const [row] = await usage.getUsageHistory();
+    expect(row).toMatchObject({ tokens, cost: null, inputCost: null, outputCost: expect.closeTo(0.0001, 12) });
+  });
+
   it("persists marker-only real usage as unknown rather than silently skipping or fabricating a free charge", async () => {
     const tokens = tracking.canonicalizeUsage(tracking.extractUsage({ usage: { prompt_tokens: "1e999", completion_tokens: 0 } }));
     saveUsageStats({ provider, model, tokens, silent: true });
@@ -67,13 +88,17 @@ describe("malformed real usage remains unknown through SQLite persistence", () =
     expect(JSON.parse(row.tokens)).toMatchObject({ usage_invalid: true, completion_tokens: 0 });
   });
 
-  it("does not fabricate billable token usage when actual usage is zero or absent", async () => {
-    saveUsageStats({ provider, model, tokens: null, silent: true });
-    saveUsageStats({ provider, model, tokens: tracking.canonicalizeUsage(tracking.extractUsage({ usage: {
+  it("counts a successful measured zero but not a placeholder, missing report or aborted opener", async () => {
+    for (const tokens of [null, {}, { token_counts_missing: true }, { cached_tokens: 0 }, { total_tokens: 0, estimated: true }]) {
+      await saveUsageStats({ provider, model, tokens, silent: true });
+    }
+    const tokens = tracking.canonicalizeUsage(tracking.extractUsage({ usage: {
       prompt_tokens: 0, input_tokens: 100, completion_tokens: 0, output_tokens: 10,
-    } })), silent: true });
-    await usage.saveRequestUsage({ provider, model: "flush-boundary", tokens: { prompt_tokens: 1, completion_tokens: 0 } });
-    expect(db.all("SELECT model FROM usageHistory")).toEqual([{ model: "flush-boundary" }]);
+    } }));
+    for (const status of ["error", "aborted", "ok"]) await saveUsageStats({ provider, model, tokens, status, silent: true });
+    expect(db.all("SELECT model, promptTokens, completionTokens, cost, status FROM usageHistory"))
+      .toEqual([{ model, promptTokens: 0, completionTokens: 0, cost: 0, status: "ok" }]);
+    expect(await usage.getUsageStats("all")).toMatchObject({ totalRequests: 1, totalPromptTokens: 0, totalCompletionTokens: 0 });
   });
 });
 

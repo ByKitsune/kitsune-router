@@ -26,16 +26,21 @@ import { v4 as uuidv4 } from "uuid";
 import { createHash } from "crypto";
 
 import { BaseExecutor } from "./base.js";
-import { retryVetoResponses, UpstreamHeadersTimeout } from "../config/accountTransport.js";
+import { hasExplicitVeto, RETRY_INSPECTION, retryVetoResponses, UpstreamHeadersTimeout } from "../config/accountTransport.js";
+import { unmarkedManagedRelayDenials } from "../config/managedRelay.js";
+import { PROVIDER_ID_TO_ALIAS } from "../config/providerModels.js";
 import { classifyProviderAccess } from "../services/providerAccess.js";
 import { PROVIDERS } from "../config/providers.js";
-import { fetchWithAccountPolicy, getAccountRoutingPolicy, isAccountRoutingFailure } from "../utils/accountTransport.js";
+import { discardAccountResponse, fetchWithAccountPolicy, getAccountRoutingPolicy, isAccountRoutingFailure } from "../utils/accountTransport.js";
+import { completeErrorFraming, MAX_UPSTREAM_ERROR_BYTES } from "../utils/error.js";
 import { checkAttemptWindow } from "../services/attemptBudget.js";
 import { readOutputTokenCap } from "../translator/formats/maxTokens.js";
 import { parseSuffix } from "../translator/concerns/thinkingUnified.js";
 import { translateOpenAIToolChoice } from "../translator/concerns/openAIToolChoice.js";
 import { FORMATS } from "../translator/formats.js";
-import { ROLE, RESPONSES_TOOL } from "../translator/schema/index.js";
+import { ROLE, RESPONSES_TOOL, OPENAI_BLOCK, CLAUDE_BLOCK, RESPONSES_ITEM } from "../translator/schema/index.js";
+import { normalizeMediaPart } from "../translator/concerns/multimodal.js";
+import { mergeOpenAIUsage } from "../translator/concerns/usage.js";
 import { readMediaBody } from "../utils/mediaBody.js";
 import { hasResponseWork } from "../utils/incurredUsage.js";
 import { safeClientMessage } from "../utils/clientErrors.js";
@@ -56,9 +61,7 @@ import {
   QODER_CHAT_BASE_ALT,
   QODER_CHAT_SIG_PATH,
 } from "../shared/qoder/constants.js";
-import { getQoderModelConfig, resolveQoderModels, isQoderPat, resolveQoderCredentials } from "../services/qoderModels.js";
-import { OPENAI_BLOCK, CLAUDE_BLOCK } from "../translator/schema/blocks.js";
-import { encodeDataUri } from "../translator/concerns/image.js";
+import { getQoderModelConfig, resolveQoderModels, isQoderPat, resolveQoderCredentials, invalidateQoderJobToken } from "../services/qoderModels.js";
 
 /**
  * Hoist role:"system" messages out of the messages array (Qoder rejects
@@ -97,28 +100,17 @@ function normalizeContent(content) {
   const textParts = [];
   let hasImage = false;
   for (const item of content) {
-    if (!item || typeof item !== "object") continue;
-    if (item.type === OPENAI_BLOCK.IMAGE_URL) {
-      const url = typeof item.image_url === "string" ? item.image_url : item.image_url?.url;
-      if (typeof url === "string" && url) {
-        blocks.push({ type: OPENAI_BLOCK.IMAGE_URL, image_url: { url } });
-        hasImage = true;
-      }
-    } else if (item.type === CLAUDE_BLOCK.IMAGE && item.source) {
-      const src = item.source;
-      const url = src.type === "base64" && src.data
-        ? encodeDataUri(src.media_type || "image/png", src.data)
-        : typeof src.url === "string" && src.url ? src.url : null;
-      if (url) {
-        blocks.push({ type: OPENAI_BLOCK.IMAGE_URL, image_url: { url } });
-        hasImage = true;
-      }
-    } else if (typeof item.text === "string" && item.text) {
-      if (hasImage || blocks.length) {
-        blocks.push({ type: OPENAI_BLOCK.TEXT, text: item.text });
-      } else {
-        textParts.push(item.text);
-      }
+    const image = normalizeMediaPart(item);
+    if (image?.type === OPENAI_BLOCK.IMAGE_URL) {
+      blocks.push(image);
+      hasImage = true;
+    } else if (item?.type === OPENAI_BLOCK.IMAGE_URL || item?.type === CLAUDE_BLOCK.IMAGE || item?.type === RESPONSES_ITEM.INPUT_IMAGE) {
+      throw Object.assign(new Error("The image is missing a usable URL or inline data."), { code: "unsupported_parameter", param: "messages" });
+    } else {
+      const text = typeof item === "string" ? item : item?.text;
+      if (typeof text !== "string" || !text) continue;
+      if (hasImage) blocks.push({ type: OPENAI_BLOCK.TEXT, text });
+      else textParts.push(text);
     }
   }
 
@@ -133,13 +125,8 @@ function extractText(content) {
   if (Array.isArray(content)) {
     const parts = [];
     for (const item of content) {
-      if (item && typeof item === "object") {
-        if (item.type === "text" && typeof item.text === "string") {
-          parts.push(item.text);
-        } else if (typeof item.text === "string") {
-          parts.push(item.text);
-        }
-      }
+      const text = typeof item === "string" ? item : item?.text;
+      if (typeof text === "string") parts.push(text);
     }
     return parts.join("\n");
   }
@@ -194,7 +181,9 @@ function truncate(s, n) {
  * Map the OpenAI-style request body into the exact shape Qoder expects.
  */
 async function buildQoderRequestBody({ model, body, credentials, log, proxyOptions, signal, attemptBudget }) {
-  const requestedModel = String(model || "").replace(/^qoder\//, "");
+  const route = String(model || "");
+  const requestedModel = route.startsWith("qoder/") || route.startsWith(`${PROVIDER_ID_TO_ALIAS.qoder}/`)
+    ? route.slice(route.indexOf("/") + 1) : route;
   const { cleanModel, override } = parseSuffix(requestedModel);
   const qoderKey = override ? cleanModel : requestedModel;
   
@@ -206,16 +195,26 @@ async function buildQoderRequestBody({ model, body, credentials, log, proxyOptio
     // Try a forced refresh once before giving up — the cache may simply
     // not be populated yet on first ever call for this credential.
     const refreshed = await resolveQoderModels(credentials, { forceRefresh: true, log, proxyOptions, signal });
-    const retried = refreshed?.rawConfigs.get(qoderKey);
-    if (!retried) {
-      throw new Error(
-        `qoder: model_config for "${qoderKey}" not yet known (run a model list fetch or check upstream connectivity)`,
-      );
+    if (!refreshed) throw Object.assign(new Error("The Qoder account catalog is currently unavailable."), { code: "catalog_unavailable" });
+    modelConfig = refreshed.rawConfigs.get(qoderKey);
+    if (!modelConfig) {
+      // A display name is not a stable routing identity. Suggest only a
+      // unique key returned on this account; never substitute another model.
+      const matches = refreshed.models.filter(row => row.name.toLowerCase() === qoderKey.toLowerCase());
+      const hint = matches.length === 1 && /^[\w.-]{1,100}$/.test(matches[0].id) ? ` Use the listed model key "${matches[0].id}".` : "";
+      throw Object.assign(new Error(`The requested model is not available in the account catalog.${hint}`), { code: "model_not_supported" });
     }
-    modelConfig = { ...retried, key: qoderKey };
   }
 
   const { messages, systemText } = normalizeMessages(body.messages || []);
+  // The vision path needs the same model source as X-Model-Source. Do not
+  // drop or replace a provider-selected source, including for text traffic.
+  if (messages.some(message => Array.isArray(message.content))) {
+    if (modelConfig.is_vl === false) {
+      throw Object.assign(new Error("The selected Qoder model does not support image input."), { code: "unsupported_parameter", param: "messages" });
+    }
+    if (!modelConfig.source) modelConfig = { ...modelConfig, source: "system" };
+  }
   let tools = Array.isArray(body.tools) ? body.tools : [];
   const choice = translateOpenAIToolChoice(body.tool_choice, tools, FORMATS.OPENAI);
   if (choice === "none") tools = [];
@@ -223,13 +222,14 @@ async function buildQoderRequestBody({ model, body, credentials, log, proxyOptio
     const names = new Set((choice.allowed_tools?.tools || [choice]).map(tool => tool.function.name));
     tools = tools.filter(tool => names.has(tool?.function?.name ?? tool?.name));
   }
-  const isReasoning = !!modelConfig.is_reasoning;
-  const maxOutputTokens = Number(modelConfig.max_output_tokens);
+  const isReasoning = modelConfig.is_reasoning === true;
+  const maxOutputTokens = typeof modelConfig.max_output_tokens === "string" ? Number(modelConfig.max_output_tokens) : modelConfig.max_output_tokens;
   const requested = readOutputTokenCap(body);
   const maxTokens = Number.isSafeInteger(maxOutputTokens) && maxOutputTokens > 0
     ? Math.min(maxOutputTokens, requested ?? maxOutputTokens) : requested ?? 32_768;
   const parameters = { max_tokens: maxTokens };
-  const effort = override?.mode === "auto" ? null : override?.level ?? body.reasoning_effort ?? body.reasoning?.effort;
+  const effort = override?.mode === "auto" ? null : override?.mode === "none" ? "none"
+    : override?.level ?? body.reasoning_effort ?? body.reasoning?.effort;
   if (typeof effort === "string" && effort && effort !== "auto") parameters.reasoning_effort = effort;
 
   const lastUser = lastUserText(messages);
@@ -296,21 +296,45 @@ const LOGIN_EXPIRED = {
   code: "login_expired", type: "authentication_error", message: "Login expired. Reconnect the account to continue.",
 };
 
+function qoderUsage(envelope, body) {
+  const inner = mergeOpenAIUsage(body?.error?.usage, body?.usage);
+  return normalizeUsage(envelope === body ? inner : mergeOpenAIUsage(envelope?.usage, inner));
+}
+
 /** Queue saturation is retryable, whereas quota/payment blocks keep the 403 policy. */
 function classifyQoderError(envelope, body, event) {
   const detail = body?.error && typeof body.error === "object" ? body.error : body;
   const code = detail?.code;
-  const status = Number(envelope?.statusCodeValue);
+  const nativeStatus = envelope?.statusCodeValue;
+  let status = typeof nativeStatus === "string" && /^\d{3}$/.test(nativeStatus) ? Number(nativeStatus) : nativeStatus;
+  if ((status == null || status === 200) && (body?.error || event === "error" || body?.type === "error")) {
+    const hint = detail?.statusCode ?? detail?.status_code ?? detail?.status;
+    if ((typeof hint === "string" || typeof hint === "number") && /^[45]\d\d$/.test(hint)) status = Number(hint);
+  }
   const rejected = Number.isInteger(status) && status >= 400 && status <= 599;
-  // A success envelope can contain a bare typed rejection. Only classify
-  // complete frames; raw HTTP errors go through the shared bounded parser.
-  const expired = (!rejected || status === 401 || status === 403) && code != null
-    && classifyProviderAccess("qoder", rejected ? status : 200, { error: detail })?.providerAccessFailure === "credential_reauthentication";
-  const billing = String(code) === "110" || String(code) === "112" || !!detail?.pricingUrl;
-  const queue = !expired && !billing && (String(code) === "10605" || detail?.isQueued === true);
-  if (!expired && !queue && !billing && !rejected && !body?.error && event !== "error" && body?.type !== "error") return null;
+  const malformed = nativeStatus != null && status !== 200 && !rejected;
+  // A success envelope can contain a bare typed rejection. An application
+  // queue hint must not override a credential or access denial.
+  const typedError = rejected || body?.error || body?.type === "error" || event === "error";
+  const bareLoginError = !body?.choices && (code === 105 || code === "105" || code === LOGIN_EXPIRED.code);
+  const access = !malformed && code != null && (typedError || bareLoginError)
+    && classifyProviderAccess("qoder", rejected ? status : 200, { error: detail });
+  const expired = access?.providerAccessFailure === "credential_reauthentication";
+  const billing = !access && (code === 110 || code === "110" || code === 112 || code === "112" || !!detail?.pricingUrl);
+  const queue = !access && !billing && (code === 10605 || code === "10605" || detail?.isQueued === true);
+  const tooLong = code === "80411" || code === 80411;
+  const duplicate = code === 103 || code === "103";
+  if (!access && !queue && !billing && !tooLong && !duplicate && !malformed && !rejected && !body?.error && event !== "error" && body?.type !== "error") return null;
+  const usage = qoderUsage(envelope, body);
+  if (malformed || tooLong || duplicate) {
+    const error = tooLong && !malformed
+      ? { code: "context_length_exceeded", type: "invalid_request_error", message: "The input is too long for the selected Qoder model." }
+      : { code: duplicate ? "duplicate_request" : "invalid_upstream_response", message: duplicate
+        ? "The provider has already received this request." : "The provider returned an invalid response status." };
+    return { status: tooLong && !malformed ? 400 : 502, payload: { error, ...(usage && { usage }) }, noRetry: true };
+  }
   const message = typeof detail?.message === "string" ? detail.message : typeof body?.error === "string" ? body.error : body;
-  const error = expired ? { ...LOGIN_EXPIRED } : { message: safeClientMessage(message, {
+  const error = expired ? { ...LOGIN_EXPIRED } : { message: access?.message ?? safeClientMessage(message, {
     fallback: queue ? "Upstream queue is full." : "Upstream request failed.",
   }) };
   if (!expired) {
@@ -323,16 +347,15 @@ function classifyQoderError(envelope, body, event) {
   const retryAfterSeconds = (queue || status === 429 || status === 503) && Number.isSafeInteger(seconds) && retryAfterDateMs(String(seconds))
     ? seconds : null;
   if (retryAfterSeconds) error.retryAfterSeconds = delay;
-  const usage = normalizeUsage(body?.usage ?? envelope?.usage ?? detail?.usage);
   return {
-    status: expired ? (rejected ? status : HTTP_STATUS.FORBIDDEN) : queue ? HTTP_STATUS.RATE_LIMITED
+    status: access ? (rejected ? status : HTTP_STATUS.FORBIDDEN) : queue ? HTTP_STATUS.RATE_LIMITED
       : billing ? HTTP_STATUS.FORBIDDEN : rejected ? status : HTTP_STATUS.BAD_GATEWAY,
-    payload: usage ? { error, usage } : { error }, retryAfterSeconds,
-    noRetry: hasResponseWork(body) || hasResponseWork(envelope),
+    payload: usage ? { error, usage } : { error }, retryAfterSeconds, expired,
+    noRetry: !!access || hasExplicitVeto(body) || hasExplicitVeto(envelope) || hasResponseWork(body) || hasResponseWork(envelope),
   };
 }
 
-function decodeQoderFrame({ data, event }) {
+function decodeQoderFrame({ data, event }, state) {
   if (event !== "error") {
     if (!data) return null;
     if (data.trim() === "[DONE]") return { done: true };
@@ -341,27 +364,49 @@ function decodeQoderFrame({ data, event }) {
   const wrapped = envelope != null && Object.hasOwn(envelope, "body");
   const body = wrapped ? parseQoderBody(envelope.body) : envelope;
   const failure = classifyQoderError(envelope, body, event);
-  if (failure) return { failure };
+  if (failure) {
+    if (state.veto) failure.noRetry = true;
+    if (failure.expired) state.onExpired?.();
+    return { failure };
+  }
   if (body === "[DONE]") {
     const usage = normalizeUsage(envelope.usage);
     return usage ? { done: true, body: { choices: [], usage } } : { done: true };
   }
   if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("Malformed Qoder SSE event");
-  const usage = wrapped && !body.usage && normalizeUsage(envelope.usage);
-  if (usage) body.usage = usage;
-  return { body, metadata: !body.choices && !body.usage };
+  if (wrapped && envelope.usage) {
+    const usage = qoderUsage(envelope, body);
+    if (usage) body.usage = usage;
+  }
+  if (Array.isArray(body.choices)) {
+    for (const choice of body.choices) {
+      if (choice?.delta?.role === "") delete choice.delta.role;
+      if (choice?.message?.role === "") choice.message.role = ROLE.ASSISTANT;
+    }
+  }
+  if (body.usage) state.usage = normalizeUsage(mergeOpenAIUsage(state.usage, body.usage));
+  const metadata = !body.choices?.length && !body.usage;
+  if (metadata) state.veto ||= hasExplicitVeto(body) || hasExplicitVeto(envelope) || hasResponseWork(body) || hasResponseWork(envelope);
+  return { body, metadata };
 }
 
 const QODER_PEEK = { ...COMMANDCODE_PEEK_LIMITS, timeoutMs: QODER_SSE_PEEK_TIMEOUT_MS, bytes: QODER_SSE_PEEK_MAX_BYTES };
 
-async function wrapQoderSSE(response, _model, signal, stream = false) {
+async function wrapQoderSSE(response, _model, signal, stream = false, onExpired) {
   if (!response.ok) return response;
+  if (response.status === 206 || response.headers.has("content-range")) {
+    discardAccountResponse(response);
+    return chatJsonResponse(null, stream);
+  }
+  const state = { onExpired, veto: false };
   const contentType = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
   if (contentType === "application/json") {
     let frame;
     try {
       const bytes = await readMediaBody(response, { signal, maxBytes: SSE_LIMITS.eventChars, timeoutMs: STREAM_FIRST_CHUNK_TIMEOUT_MS });
-      frame = decodeQoderFrame({ data: new TextDecoder("utf-8", { fatal: true }).decode(bytes) });
+      if (completeErrorFraming(response, bytes.byteLength)) {
+        frame = decodeQoderFrame({ data: new TextDecoder("utf-8", { fatal: true }).decode(bytes) }, state);
+      }
     } catch { signal?.throwIfAborted(); }
     signal?.throwIfAborted();
     if (frame?.failure) return envelopeErrorResponse(frame.failure, response);
@@ -372,7 +417,33 @@ async function wrapQoderSSE(response, _model, signal, stream = false) {
     retryVetoResponses.add(response);
     return response;
   }
-  return wrapChatEnvelopeStream(response, signal, { mode: ndjson ? "ndjson" : "sse", decode: decodeQoderFrame, limits: QODER_PEEK });
+  return wrapChatEnvelopeStream(response, signal, {
+    mode: ndjson ? "ndjson" : "sse", decode: frame => decodeQoderFrame(frame, state),
+    usage: () => state.usage, limits: QODER_PEEK,
+  });
+}
+
+// A rejected PAT-derived job must not remain warm until its advertised expiry.
+// Inspect only complete, trusted denials and leave the original response with
+// Core for its own access decision and accounting. Never repeat this POST.
+async function inspectQoderRejection(response, signal, onExpired) {
+  if (unmarkedManagedRelayDenials.has(response) || ![400, 401, 403].includes(response.status)) return response;
+  let body;
+  try {
+    const bytes = await readMediaBody(response.clone(), { signal, maxBytes: MAX_UPSTREAM_ERROR_BYTES, timeoutMs: RETRY_INSPECTION.timeoutMs });
+    if (!completeErrorFraming(response, bytes.byteLength)) return response;
+    body = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  } catch {
+    if (signal?.aborted) discardAccountResponse(response);
+    signal?.throwIfAborted();
+    return response;
+  }
+  const failure = classifyQoderError({ statusCodeValue: response.status }, body);
+  if (failure.expired) onExpired?.();
+  if (response.status === 401 || (failure.status !== 429 && failure.payload.error.code !== "context_length_exceeded" &&
+      failure.payload.error.code !== "duplicate_request")) return response;
+  discardAccountResponse(response);
+  return envelopeErrorResponse(failure, response);
 }
 
 export class QoderExecutor extends BaseExecutor {
@@ -395,16 +466,18 @@ export class QoderExecutor extends BaseExecutor {
   //   - body encoded with QoderEncodeBody before signing
   //   - COSY headers built from the *encoded* body bytes
   //   - response stream re-wrapped from {statusCodeValue, body} to OpenAI SSE
-  async execute({ model, body, stream, credentials, signal, log, proxyOptions = null, attemptBudget }) {
+  async execute({ model, body, stream, credentials, signal, log, proxyOptions = null, attemptBudget, checkAdmission }) {
     checkAttemptWindow(attemptBudget, signal);
     proxyOptions ??= getAccountRoutingPolicy(credentials);
     // PAT (pt-...) → exchange for short-lived job token + resolve userId so
     // downstream COSY signing + catalog fetch work. Device tokens (dt-...) and
     // job tokens (jt-...) skip this and are used directly.
     const rawToken = credentials?.apiKey || credentials?.accessToken;
+    let onExpired;
     if (isQoderPat(rawToken)) {
       try {
         credentials = await resolveQoderCredentials(credentials, proxyOptions, signal);
+        onExpired = () => invalidateQoderJobToken(credentials);
       } catch (err) {
         signal?.throwIfAborted();
         if (isAccountRoutingFailure(err)) throw err;
@@ -445,12 +518,11 @@ export class QoderExecutor extends BaseExecutor {
       ({ qoderKey, payload } = await buildQoderRequestBody({ model, body, credentials, log, proxyOptions, signal, attemptBudget }));
     } catch (err) {
       checkAttemptWindow(attemptBudget, signal);
-      if (isAccountRoutingFailure(err) || err.code === "unsupported_parameter" || err.code === "invalid_output_budget") throw err;
-      const fakeResp = new Response(
-        JSON.stringify({ error: { message: "The requested model is not available in the account catalog." } }),
-        { status: 400, headers: { "Content-Type": "application/json" } },
-      );
-      return { response: fakeResp, url, headers: {}, transformedBody: body };
+      if (err.code !== "catalog_unavailable" && err.code !== "model_not_supported") throw err;
+      const unavailable = err.code === "catalog_unavailable";
+      const response = Response.json({ error: { code: err.code, message: err.message,
+        type: unavailable ? "server_error" : "invalid_request_error" } }, { status: unavailable ? 503 : 400 });
+      return { response, url, headers: {}, transformedBody: body };
     }
 
     checkAttemptWindow(attemptBudget, signal);
@@ -471,11 +543,9 @@ export class QoderExecutor extends BaseExecutor {
           machineId: psd.machineId || "",
         },
       );
-    } catch (err) {
-      // cosy.js throws synchronously on missing userId/authToken — surface
-      // as 401 so chatCore prompts re-auth instead of returning a 500.
+    } catch {
       const fakeResp = new Response(
-        JSON.stringify({ error: { message: `qoder cosy signing failed: ${err.message}` } }),
+        JSON.stringify({ error: { message: "Qoder could not prepare the request. Check the account configuration." } }),
         { status: 401, headers: { "Content-Type": "application/json" } },
       );
       return { response: fakeResp, url, headers: {}, transformedBody: body };
@@ -493,7 +563,11 @@ export class QoderExecutor extends BaseExecutor {
       ...cosyHeaders,
     };
 
-    // Abort if upstream doesn't return response headers within connect timeout.
+    // The account can be paused or replaced while resolving a job or catalog.
+    if (checkAdmission && !await checkAdmission()) {
+      signal?.throwIfAborted();
+      throw Object.assign(new Error("The selected connection changed before dispatch"), { code: "STALE_CONNECTION_WRITE" });
+    }
     checkAttemptWindow(attemptBudget, signal);
     const timeoutMs = this.config?.timeoutMs || STREAM_HEADERS_TIMEOUT_MS;
     const connectCtrl = new AbortController();
@@ -512,11 +586,11 @@ export class QoderExecutor extends BaseExecutor {
     }
 
     if (!response.ok) {
-      // Pass error response through unchanged so chatCore can capture it.
-      return { response, url, headers, transformedBody: payload };
+      const rejection = await inspectQoderRejection(response, mergedSignal, onExpired);
+      return { response: rejection, url, headers, transformedBody: payload };
     }
 
-    const wrapped = await wrapQoderSSE(response, `qoder/${qoderKey}`, mergedSignal, stream);
+    const wrapped = await wrapQoderSSE(response, `qoder/${qoderKey}`, mergedSignal, stream, onExpired);
     return { response: wrapped, url, headers, transformedBody: payload };
   }
 

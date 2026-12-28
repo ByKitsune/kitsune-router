@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 import * as providers from "../../src/shared/constants/providers.js";
 import * as baseUrl from "../../src/shared/utils/connectionBaseUrl.js";
 import * as validation from "../../src/shared/utils/connectionValidation.js";
+import * as status from "../../src/shared/utils/connectionStatus.js";
 import * as bulkAdd from "../../src/shared/utils/bulkAdd.js";
 
 const require = createRequire(import.meta.url);
@@ -84,6 +85,7 @@ function fixture(kind = "edit", overrides = {}) {
       if (id === "@/shared/constants/providers") return providers;
       if (id === "@/shared/utils/connectionBaseUrl") return baseUrl;
       if (id === "@/shared/utils/connectionValidation") return validation;
+      if (id === "@/shared/utils/connectionStatus.js") return status;
       if (id === "@/shared/utils/bulkAdd") return bulkAdd;
       if (id === "@/shared/components") return Object.fromEntries(["Button", "Badge", "Input", "Modal", "Select"].map(name => [name, name]));
       if (id.startsWith("@/shared/components/")) return { __esModule: true, default: id.split("/").at(-1) };
@@ -206,7 +208,111 @@ describe("OpenCode metadata checks", () => {
   });
 });
 
+describe("connection editor chat tests (#5943)", () => {
+  const modelId = "vendor/nested/model";
+  const field = "Chat Model ID (optional)";
+  const success = { connectionId: "first", provider: "openai", results: [{ modelId, kind: "llm", ok: true, status: 200 }] };
+
+  it("runs only the saved connection and never stores the model ID or promotes health", async () => {
+    const ui = fixture();
+    try {
+      expect(ui.button("Test Model").props.disabled).toBe(true);
+      expect(ui.field(field).props.hint).toContain("may incur charges");
+      ui.change(field, ` ${modelId} `);
+      const run = ui.button("Test Model").props.onClick;
+      const pending = run();
+      await run();
+      ui.render();
+      expect(ui.fetch).toHaveBeenCalledOnce();
+      expect(ui.requests[0].url).toBe("/api/providers/first/test-models");
+      expect(ui.body(0)).toEqual({ modelId });
+      expect(ui.button("Save").props.disabled).toBe(true);
+      await ui.respond(0, success); await pending;
+      expect(text(ui.tree())).toContain("Chat output received");
+      expect(hasValidBadge(ui)).toBe(false);
+      ui.change(field, "second");
+      expect(text(ui.tree())).not.toContain("Chat output received");
+      await ui.button("Save").props.onClick();
+      expect(ui.onSave).toHaveBeenCalledExactlyOnceWith({ name: "Existing", priority: 1 });
+    } finally { ui.close(); }
+  });
+
+  it.each([
+    { connectionId: "sibling" }, { provider: "sibling" }, { results: [{ modelId, ok: true, status: 200, kind: "embedding" }] },
+    { results: [{ ...success.results[0], note: "private" }] }, { results: [{ ...success.results[0], error: "private" }] },
+    { results: [{ ...success.results[0], ok: false, error: "private" }] },
+  ])("never confirms an unrelated, empty or failed response (%j)", async fields => {
+    const ui = fixture();
+    try {
+      ui.change(field, modelId);
+      const pending = ui.button("Test Model").props.onClick();
+      await ui.respond(0, { ...success, ...fields }); await pending;
+      expect(text(ui.tree())).not.toMatch(/Chat output received|private/);
+      expect(ui.fetch).toHaveBeenCalledOnce();
+    } finally { ui.close(); }
+  });
+
+  it.each([{ isActive: false }, { pausedUntil: "2099-01-01T00:00:00Z" }, { testStatus: "restricted" },
+    { testStatus: "needs_reauth" }, { provider: "codex", quotaCaps: { weekly: 70 } }])("does not start a blocked probe (%j)", async fields => {
+    const ui = fixture("edit", { connection: { id: "first", provider: "openai", ...fields } });
+    try {
+      ui.change(field, modelId);
+      expect(ui.button("Test Model").props.disabled).toBe(true);
+      await ui.button("Test Model").props.onClick();
+      expect(ui.fetch).not.toHaveBeenCalled();
+    } finally { ui.close(); }
+  });
+
+  it.each(["credential", "connection", "close"])("rejects a late result after a %s change", async change => {
+    const ui = fixture();
+    try {
+      ui.change(field, modelId);
+      const pending = ui.button("Test Model").props.onClick(); ui.render();
+      if (change === "credential") {
+        ui.change("API Key", "synthetic");
+        ui.change("API Key", "");
+        expect(ui.button("Test Model").props.disabled).toBe(false);
+        expect(ui.button("Save").props.disabled).toBe(false);
+      }
+      else if (change === "connection") ui.render({ connection: { id: "second", provider: "openai", authType: "apikey" } });
+      else ui.render({ isOpen: false });
+      expect(ui.requests[0].options.signal.aborted).toBe(true);
+      await ui.respond(0, success); await pending;
+      expect(text(ui.tree())).not.toContain("Chat output received");
+      expect(ui.onSave).not.toHaveBeenCalled();
+    } finally { ui.close(); }
+  });
+});
+
 describe("provider credential checks match the saved connection draft", () => {
+  it.each([
+    [{ valid: false, inconclusive: true, statusCode: 504 }, "Connection test timed out"],
+    [{ valid: false, inconclusive: true, code: "probe_dns" }, "DNS lookup failed. Check the provider hostname."],
+    [{ valid: false, skipped: true, code: "probe_paused" }, "Connection paused"],
+    [{ valid: true, skipped: true }, "Skipped"],
+    [{ valid: false, statusCode: 403, inconclusive: true }, "Read access denied"],
+  ])("distinguishes bounded connection diagnostics from bad credentials (%j)", async (result, label) => {
+    const ui = fixture();
+    try {
+      const pending = ui.button("Test Connection").props.onClick();
+      await ui.respond(0, { ...result, error: "private" }); await pending;
+      expect(text(ui.tree())).toContain(label);
+      expect(hasValidBadge(ui)).toBe(false);
+      expect(text(ui.tree())).not.toContain("private");
+    } finally { ui.close(); }
+  });
+
+  it.each([["catalog", "Catalog accessible"], ["metadata", "Read access verified"]])(
+    "labels a %s check as read access, not inference", async (verification, label) => {
+      const ui = fixture();
+      try {
+        const pending = ui.button("Test Connection").props.onClick();
+        await ui.respond(0, { valid: true, verification }); await pending;
+        expect(text(ui.tree())).toContain(label);
+        expect(hasValidBadge(ui)).toBe(false);
+      } finally { ui.close(); }
+    });
+
   it("revalidates a replacement key instead of reusing the previous key's success", async () => {
     const ui = fixture();
     try {

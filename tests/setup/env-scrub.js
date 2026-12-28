@@ -19,3 +19,10 @@ if (process.versions.bun) {
     }
   }
 }
+
+// Unit fixtures replace fetch before importing an executor. A direct-IP
+// transport is not intercepted by that stub. Only a deliberate live or
+// transport-specific test may opt in to that separate network path.
+if (process.env.RUN_LIVE_TESTS !== "1" && process.env.RUN_REAL !== "1" && process.env.RUN_E2E !== "1") {
+  process.env.DISABLE_MITM_BYPASS = "1";
+}

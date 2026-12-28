@@ -63,6 +63,50 @@ export function googleDescriptorVisible(row) {
     && (row.enabled == null || row.enabled === true);
 }
 
+// Both catalog and quota readers consume fetchAvailableModels. Never let
+// duplicate list entries disagree about visibility or account exhaustion.
+export function googleModelRows(data) {
+  const models = data?.models;
+  if (!models || typeof models !== "object") return null;
+  const list = Array.isArray(models);
+  const rows = list ? models.map(info => [
+    info?.id ?? googleField(info, "modelId", "model_id") ?? info?.model ?? info?.name, info,
+  ]) : Object.entries(models);
+  const seen = list ? new Set() : null;
+  for (const [id, info] of rows) {
+    if (typeof id !== "string" || !id.trim() || !object(info) || seen?.has(id)) return null;
+    seen?.add(id);
+  }
+  return rows;
+}
+
+// Only the selected registration can supply a project. Null means unbound;
+// undefined means contradictory or malformed metadata, never a fallback.
+export function googleProjectBinding(connection, data = connection?.providerSpecificData) {
+  const direct = googleField(connection, "projectId", "project_id");
+  const nested = googleField(data, "projectId", "project_id");
+  if (direct == null && nested == null) return null;
+  const project = normalizeCloudCodeProjectId(direct ?? nested);
+  return project && (nested == null || normalizeCloudCodeProjectId(nested) === project) ? project : undefined;
+}
+
+// Only Cloud Code PA is supported here. Absence on a legacy registration is
+// not an entitlement; a live provider check is still required. AICode and
+// user-info scopes cannot substitute for Cloud Platform on this transport.
+export function googleScopeFailure(scope) {
+  if (scope == null) return null;
+  if (typeof scope !== "string" || !/^[\x21\x23-\x5b\x5d-\x7e]+(?: [\x21\x23-\x5b\x5d-\x7e]+)*$/.test(scope)) {
+    return "invalid_scope";
+  }
+  return scope.split(" ").includes("https://www.googleapis.com/auth/cloud-platform") ? null : "insufficient_scope";
+}
+
+export function incompleteGoogleMetadata(row) {
+  return (row?.partial != null && row.partial !== false) || (row?.complete != null && row.complete !== true)
+    || (row?.hasMore != null && row.hasMore !== false) || (row?.has_more != null && row.has_more !== false)
+    || !!(row?.nextPageToken || row?.next_page_token || row?.nextCursor || row?.next_cursor);
+}
+
 const acceptedTos = row => googleField(row, "hasAcceptedTos", "has_accepted_tos");
 const projectField = row => googleField(row, "cloudaicompanionProject", "cloudaicompanion_project");
 const ineligibleTiers = row => googleField(row, "ineligibleTiers", "ineligible_tiers");
@@ -129,6 +173,23 @@ export function googlePolicyDenial(provider, status, body) {
   return denial;
 }
 
+// Permission to use a service or project is not an account suspension. Keep
+// these actionable diagnostics separate from persistent policy decisions.
+export function googlePermissionReason(error) {
+  if (!object(error) || !Array.isArray(error.details) || (error.code != null && error.code !== 403 && error.code !== 7)
+    || (error.status != null && error.status !== "PERMISSION_DENIED")) return null;
+  for (const detail of error.details.slice(0, GOOGLE_QUOTA_RESET_HINTS.maxDetails)) {
+    if (detail?.["@type"] !== GOOGLE_QUOTA_RESET_HINTS.errorInfoType) continue;
+    if (detail.reason === "ACCESS_TOKEN_SCOPE_INSUFFICIENT"
+      && (detail.domain === "googleapis.com" || codeAssistDomains.has(detail.domain))) return "insufficient_scope";
+    if (detail.reason === "SUBSCRIPTION_REQUIRED"
+      && (detail.domain === "cloudaicompanion.googleapis.com" || codeAssistDomains.has(detail.domain))) return "subscription_required";
+    if (detail.reason === "CONSUMER_INVALID" && detail.domain === "googleapis.com"
+      && detail.metadata?.service === "cloudaicompanion.googleapis.com") return "project_access_denied";
+  }
+  return null;
+}
+
 function policyForError(status, error) {
   if (!object(error) || !Array.isArray(error.details)) return null;
   if (error.code != null && error.code !== 403 && error.code !== 7) return null;
@@ -163,6 +224,7 @@ export function assessGoogleEligibility({
 } = {}) {
   if (!providers.has(provider)) return result("unavailable", "unsupported_provider");
   const info = object(subscriptionInfo) ? subscriptionInfo : null;
+  if (incompleteGoogleMetadata(info)) return result("unavailable", "invalid_response");
   const policy = googlePolicyDenial(provider, status, error) || googlePolicyDenial(provider, status, subscriptionInfo);
   if (policy) return policy;
   if (suspended === true || info?.suspended === true) return restricted("account_suspended");
@@ -183,6 +245,7 @@ export function assessGoogleEligibility({
       return result("unavailable", "invalid_response");
     }
     const id = tier(offered);
+    if (tierId && !id) return result("unavailable", "invalid_response");
     if (tierId && id !== tierId && (!required || id !== required)) continue;
     if (reason === "VALIDATION_REQUIRED") return restricted(reason, tierId);
     if (!denial || denial === "ineligible_tier") denial = knownReasons.has(reason) ? reason : "ineligible_tier";
@@ -219,7 +282,8 @@ export function assessGoogleEligibility({
 }
 
 function usableLoad(provider, data) {
-  if (!providers.has(provider) || !object(data) || data.error != null || data.response?.error != null
+  if (!providers.has(provider) || !object(data) || incompleteGoogleMetadata(data)
+      || data.error != null || data.response?.error != null || data.response?.data?.error != null
       || (data.suspended != null && data.suspended !== false)
       || (acceptedTos(data) != null && acceptedTos(data) !== true)
       || googleRpcError(data) || googlePolicyDenial(provider, 200, data)) return false;

@@ -1,14 +1,13 @@
 import { OPENAI_COMPATIBLE_PREFIX, ANTHROPIC_COMPATIBLE_PREFIX, CUSTOM_EMBEDDING_PREFIX } from "@/shared/constants/providerNodeTypes.js";
-import { ANTHROPIC_COMPAT_BASE, OPENAI_COMPAT_BASE } from "open-sse/providers/shared.js";
 import { resolveOpenAICompatibleApiType } from "open-sse/services/provider.js";
 import { generateId } from "@/shared/utils";
 import { providerPrefixError } from "@/shared/utils/providerNodePrefix";
 import { normalizeProviderNodeBaseUrl, PROVIDER_NODE_URL_ERROR } from "open-sse/utils/providerNodeUrl.js";
 
 const NODE_TYPES = {
-  "openai-compatible": { idPrefix: OPENAI_COMPATIBLE_PREFIX, base: OPENAI_COMPAT_BASE },
-  "anthropic-compatible": { idPrefix: ANTHROPIC_COMPATIBLE_PREFIX, base: ANTHROPIC_COMPAT_BASE, suffix: "/messages" },
-  "custom-embedding": { idPrefix: CUSTOM_EMBEDDING_PREFIX, base: OPENAI_COMPAT_BASE, suffix: "/embeddings" },
+  "openai-compatible": { idPrefix: OPENAI_COMPATIBLE_PREFIX },
+  "anthropic-compatible": { idPrefix: ANTHROPIC_COMPATIBLE_PREFIX, suffix: "/messages" },
+  "custom-embedding": { idPrefix: CUSTOM_EMBEDDING_PREFIX, suffix: "/embeddings" },
 };
 
 export function nodeEndpoint(type, apiType) {
@@ -55,7 +54,8 @@ export async function readNodeInput(request, node = null, partial = false) {
     return { error: "Unsupported provider node field" };
   }
   const { type = node ? node.type : "openai-compatible" } = body;
-  if (node && (type !== node.type || (Object.hasOwn(body, "id") && body.id !== node.id))) {
+  if (node && (type !== node.type || (Object.hasOwn(body, "id") && body.id !== node.id)
+    || (Object.hasOwn(body, "createdAt") && body.createdAt !== node.createdAt))) {
     return { error: "Provider node identity cannot be changed" };
   }
   if (Object.hasOwn(body, "updatedAt") && (typeof body.updatedAt !== "string" || !body.updatedAt.trim())) {
@@ -85,9 +85,14 @@ export async function readNodeInput(request, node = null, partial = false) {
     if (typeof body.forceStream !== "boolean") return { error: "forceStream must be a boolean" };
     fields.forceStream = body.forceStream;
   }
+  if (partial && !Object.keys(fields).length && !Object.hasOwn(body, "baseUrl")) {
+    return { error: "No provider node changes requested" };
+  }
+  // Store the effective legacy protocol along with its normalized root. Do
+  // not leave an account's older API type in charge after a sparse edit.
+  if (openAI && partial && apiType !== node.apiType) fields.apiType = apiType;
   if (!partial || Object.hasOwn(body, "baseUrl")) {
-    const base = !node && !Object.hasOwn(body, "baseUrl") ? defaults.base : body.baseUrl;
-    fields.baseUrl = normalizeProviderNodeBaseUrl(base, endpoint);
+    fields.baseUrl = normalizeProviderNodeBaseUrl(body.baseUrl, endpoint);
     if (!fields.baseUrl) return { error: PROVIDER_NODE_URL_ERROR };
   } else {
     // Never propagate a malformed legacy destination to the account pool
@@ -100,6 +105,5 @@ export async function readNodeInput(request, node = null, partial = false) {
     fields.id = defaults.idPrefix + (openAI ? `${fields.apiType}-` : "") + generateId();
     fields.type = type;
   }
-  if (partial && !Object.keys(fields).length) return { error: "No provider node changes requested" };
   return { fields, updatedAt: body.updatedAt };
 }

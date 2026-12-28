@@ -37,7 +37,7 @@ beforeEach(async () => {
   vi.resetAllMocks();
   vi.useFakeTimers({ toFake: ["Date"] }).setSystemTime(now);
   io.db = await createBunSqliteAdapter(":memory:");
-  for (const table of ["_meta", "providerConnections", "connectionRuntime"]) {
+  for (const table of ["_meta", "providerConnections", "connectionRuntime", "kv"]) {
     io.db.exec(buildCreateTableSql(table, TABLES[table]));
   }
   ({ id } = await createProviderConnection({
@@ -122,6 +122,20 @@ describe("auto-ping credential and reset commits", () => {
     await runQuotaAutoPingTick(undefined, { running: false, resetCache: {}, failureCache: {} });
     expect(io.usage).toHaveBeenCalledOnce();
     expect(io.send).not.toHaveBeenCalled();
+  });
+
+  it("records a confirmed live-catalog hold on the selected Codex grant without claiming a POST", async () => {
+    const account = await createProviderConnection({ provider: "codex", authType: "oauth", accessToken: "synthetic" });
+    io.settings.mockResolvedValue({ codexAutoPing: { connections: { [account.id]: true } } });
+    io.needsRefresh.mockReturnValue(false);
+    state.resetCache[`codex:${account.id}`] = resetAt;
+    io.usage.mockResolvedValue({ quotas: { session: { used: 0, total: 100, resetAt: new Date(now + 18_000_000).toISOString() } } });
+    io.send.mockResolvedValue(Response.json({ error: { code: "account_suspended" } }, { status: 403 }));
+    await runQuotaAutoPingTick(undefined, state);
+    const denied = await getProviderConnectionById(account.id);
+    expect(denied).toMatchObject({ isActive: false, testStatus: "restricted", providerAccessFailure: "account_suspended" });
+    expect(denied.quotaPingAttempt).toBeUndefined();
+    expect(io.send.mock.calls.map(([, options]) => options.method)).toEqual(["GET"]);
   });
 
   it("refuses a ping when the proxy pool changed independently of the connection", async () => {

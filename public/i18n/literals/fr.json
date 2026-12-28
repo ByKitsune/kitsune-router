@@ -1,4 +1,12 @@
 {
+  "Add all active models": "Ajouter tous les modèles actifs",
+  "Add by ID": "Ajouter par identifiant",
+  "All pages": "Toutes les pages",
+  "Average": "Moyenne",
+  "Provider default": "Par défaut du fournisseur",
+  "Release notes": "Notes de version",
+  "Upstream API": "API du fournisseur",
+  "Weekly": "Hebdomadaire",
   "Cancel": "Annuler",
   "Delete": "Supprimer",
   "Edit": "Modifier",

@@ -1,47 +1,52 @@
 import { BaseExecutor } from "./base.js";
 import { PROVIDERS } from "../config/providers.js";
-import { VERTEX_CONFIG } from "../config/vertexConfig.js";
-import { VERTEX_GEMINI_4 } from "../config/vertexGemini4.js";
+import { VERTEX_CONFIG, vertexDefaultLocation, vertexModelTransport } from "../config/vertexConfig.js";
 import { FETCH_CONNECT_TIMEOUT_MS, STREAM_HEADERS_TIMEOUT_MS } from "../config/runtimeConfig.js";
 import { UpstreamHeadersTimeout } from "../config/accountTransport.js";
 import { checkAttemptWindow } from "../services/attemptBudget.js";
 import { parseVertexSaJson, refreshVertexToken } from "../services/tokenRefresh.js";
-import { refreshPolicy } from "../services/tokenRefresh/grant.js";
 import { readVertexCredentials, validVertexBearer } from "../services/vertexCredentials.js";
-import { acquireVertexBearer, resolveVertexProject, vertexEndpoint } from "../services/vertexProject.js";
-import { fetchWithAccountPolicy, getAccountRoutingPolicy, isAccountRoutingFailure } from "../utils/accountTransport.js";
-import { validateGoogleThoughtSignatures } from "../translator/concerns/thoughtSignature.js";
+import { acquireVertexBearer, resolveVertexProject, vertexEndpoint, vertexPolicy } from "../services/vertexProject.js";
+import { fetchWithAccountPolicy, isAccountRoutingFailure } from "../utils/accountTransport.js";
+import { googleCallSignature, splitToolCallId, validateGoogleThoughtSignatures } from "../translator/concerns/thoughtSignature.js";
 import { parseSuffix } from "../translator/concerns/thinkingUnified.js";
 import { FORMATS } from "../translator/formats.js";
-import { GEMINI_ROLE } from "../translator/schema/index.js";
-import { normalizeGoogleRequestAliases, orderFunctionResponsesLast } from "../translator/formats/gemini.js";
+import { GEMINI_ROLE, ROLE } from "../translator/schema/index.js";
+import { convertOpenAIContentToParts, normalizeGoogleRequestAliases, orderFunctionResponsesLast } from "../translator/formats/gemini.js";
+import { readOutputTokenCap } from "../translator/formats/maxTokens.js";
 
-function vertexModel(model, partner) {
+function invalid(param, message) {
+  throw Object.assign(new Error(message), { code: "unsupported_parameter", param });
+}
+
+function vertexModel(model, provider) {
   // Translation owns the effort. Strip only a recognized router suffix; an
   // arbitrary parenthesized string must not turn an invalid path into a model.
   if (typeof model === "string" && model.length <= 512 && !/\s/.test(model)) {
     const { cleanModel, override } = parseSuffix(model);
     const id = override ? cleanModel : model;
-    if (VERTEX_CONFIG.modelPattern.test(id)) return id;
-    if (partner) {
+    const transport = vertexModelTransport(id);
+    const format = transport?.format ?? (provider === "vertex-partner" ? FORMATS.OPENAI : FORMATS.VERTEX);
+    if (format === FORMATS.CLAUDE) return { id: id.slice(id.lastIndexOf("/") + 1), format, transport };
+    if (VERTEX_CONFIG.modelPattern.test(id)) return { id, format, transport };
+    if (format === FORMATS.OPENAI) {
       const parts = id.split("/");
-      if (parts.length === 2 && parts.every(part => VERTEX_CONFIG.modelPattern.test(part))) return id;
+      if (parts.length === 2 && parts.every(part => VERTEX_CONFIG.modelPattern.test(part))) return { id, format, transport };
     }
   }
-  throw Object.assign(new Error("Vertex: invalid model identifier. Supply a model ID, not a URL or resource path."), {
-    code: "unsupported_parameter", param: "model",
-  });
+  invalid("model", "Vertex: invalid model identifier. Supply a model ID, not a URL or resource path.");
 }
 
-function vertexUrl(model, stream, partner, { apiKey, projectId, location }) {
-  if (partner && !projectId) throw new Error("Vertex partner models require a project_id.");
-  // The reviewed Gemini 4 and Custom Tools cards do not support the legacy
-  // OAuth regional default. Explicit account locations always take precedence.
-  const global = partner || apiKey || Object.hasOwn(VERTEX_GEMINI_4, model) || model === "gemini-3.1-pro-preview-customtools";
-  const endpoint = vertexEndpoint(projectId, location ?? (global ? VERTEX_CONFIG.defaultLocation : VERTEX_CONFIG.oauthDefaultLocation));
-  if (partner) return `${endpoint}/${VERTEX_CONFIG.partnerPath}`;
-  const action = stream ? `${VERTEX_CONFIG.streamAction}?alt=sse` : VERTEX_CONFIG.generateAction;
-  return `${endpoint}/${VERTEX_CONFIG.publisherPath}/${encodeURIComponent(model)}:${action}`;
+function vertexUrl({ id, format, transport }, stream, { apiKey, projectId, location }) {
+  if (format === FORMATS.CLAUDE && apiKey) invalid("model", "Vertex Claude requires a Google Cloud OAuth or service-account credential.");
+  if (format !== FORMATS.VERTEX && !projectId) throw new Error("Vertex partner models require a project_id.");
+  const region = location ?? transport?.defaultLocation ?? vertexDefaultLocation(id, apiKey, format);
+  const endpoint = vertexEndpoint(projectId, region, transport?.apiVersion);
+  if (format === FORMATS.OPENAI) return `${endpoint}/${VERTEX_CONFIG.partnerPath}`;
+  const rpc = transport ?? VERTEX_CONFIG;
+  const action = stream ? rpc.streamAction : rpc.generateAction;
+  const query = stream && format === FORMATS.VERTEX ? "?alt=sse" : "";
+  return `${endpoint}/${rpc.publisherPath}/${encodeURIComponent(id)}:${action}${query}`;
 }
 
 function vertexHeaders(apiKey, accessToken, stream) {
@@ -53,14 +58,14 @@ function vertexHeaders(apiKey, accessToken, stream) {
   return headers;
 }
 
-function vertexPolicy(credentials, proxyOptions) {
-  const policy = refreshPolicy(credentials, proxyOptions);
-  return policy && !Object.isFrozen(policy) ? getAccountRoutingPolicy(null, policy) : policy;
-}
-
 // Only strip gateway/credential carriers at the request root. Identically
 // named fields under labels, schemas, tool arguments and results are data.
-const credentialFields = ["providerSpecificData", "apiKey", "api_key", "key", "accessToken", "access_token", "refreshToken", "refresh_token", "_toolNameMap"];
+const credentialFields = [
+  "providerSpecificData", "provider_specific_data", "apiKey", "api_key", "key", "accessToken", "access_token", "refreshToken",
+  "refresh_token", "private_key", "client_secret", "credentials", "headers", "proxyOptions", "connectionProxyUrl", "vercelRelayUrl",
+  "proxyPoolId", "connectionProxyPoolId", "connectionProxyEnabled", "connectionNoProxy", "strictProxy", "baseUrl", "base_url",
+  "project", "projectId", "project_id", "location", "region", "_toolNameMap",
+];
 const generateContentFields = [...credentialFields, "model", "stream", "stream_options", "sessionId"];
 
 function omitRequestFields(body, fields) {
@@ -73,19 +78,89 @@ function omitRequestFields(body, fields) {
   return result;
 }
 
-function partnerRequest(model, stream, body) {
-  const result = omitRequestFields(body, credentialFields);
-  if (result.model === model && result.stream === stream) return result;
-  if (result === body) return { ...body, model, stream };
-  result.model = model;
-  result.stream = stream;
+// The Chat pivot carries an opaque signature in the call ID. Vertex's
+// OpenAPI Gemini surface instead expects the original ID and the signature
+// on the exact tool call. Never apply this convention to other publishers.
+// https://docs.cloud.google.com/gemini/platform/models/migrate/openai#extra_content_features
+function googleChatMessages(model, messages) {
+  if (!messages.some(msg => msg?.tool_calls?.length)) return messages;
+  let result = messages;
+  let signedIds;
+  const history = [];
+  for (const [index, msg] of messages.entries()) {
+    let next = msg;
+    if (msg?.role === ROLE.USER) {
+      signedIds = null;
+      // Only a genuine *later* user prompt can retire a missing signature.
+      if (history.length) history.push({ role: GEMINI_ROLE.USER, parts: convertOpenAIContentToParts(msg.content) });
+    } else if (msg?.role === ROLE.ASSISTANT && msg.tool_calls?.length) {
+      if (!Array.isArray(msg.tool_calls)) invalid(`messages.${index}.tool_calls`, "Supply an array of Vertex tool calls.");
+      const parts = [];
+      const ids = new Set();
+      signedIds = null;
+      for (const [i, call] of msg.tool_calls.entries()) {
+        const param = `messages.${index}.tool_calls.${i}`;
+        if (!call || typeof call.id !== "string" || !call.id.trim()) invalid(`${param}.id`, "Supply a Vertex tool call ID.");
+        const { rawId, thoughtSignature } = splitToolCallId(call.id, null, { strict: true, param: `${param}.id` });
+        const signature = googleCallSignature(call, thoughtSignature, param);
+        if (ids.has(rawId)) invalid(`${param}.id`, "Vertex tool calls require distinct original IDs.");
+        ids.add(rawId);
+        parts.push({ functionCall: { name: call.function?.name }, thoughtSignature: signature });
+        if (!signature) continue;
+        if (thoughtSignature) (signedIds ??= new Map()).set(call.id, rawId);
+        if (!thoughtSignature && call.extra_content?.google?.thought_signature === signature) continue;
+        if (next === msg) next = { ...msg, tool_calls: msg.tool_calls.slice() };
+        const extra = call.extra_content;
+        next.tool_calls[i] = { ...call, id: rawId, extra_content: { ...extra, google: { ...extra?.google, thought_signature: signature } } };
+      }
+      history.push({ role: GEMINI_ROLE.MODEL, parts });
+    } else if (msg?.role === ROLE.TOOL && signedIds?.has(msg.tool_call_id)) {
+      next = { ...msg, tool_call_id: signedIds.get(msg.tool_call_id) };
+      signedIds.delete(msg.tool_call_id);
+    }
+    if (next === msg) continue;
+    if (result === messages) result = messages.slice();
+    result[index] = next;
+  }
+  // Includes first-call requirements, incompatible issuers and parallel
+  // signature placement. The check never decodes or changes the arguments.
+  validateGoogleThoughtSignatures(history, model, "messages", FORMATS.VERTEX);
   return result;
 }
 
-function vertexRequest(model, body) {
+function partnerRequest({ id, format, transport }, stream, body) {
+  if (!Array.isArray(body?.messages)) invalid("messages", "Vertex partner models require a message array.");
+  if (format === FORMATS.CLAUDE) {
+    const result = omitRequestFields(body, generateContentFields);
+    if (result === body) return { ...body, anthropic_version: transport.anthropicVersion, stream };
+    result.anthropic_version = transport.anthropicVersion;
+    result.stream = stream;
+    return result;
+  }
+  const result = omitRequestFields(body, credentialFields);
+  const messages = transport?.gemini ? googleChatMessages(id, body.messages) : body.messages;
+  if (result.model === id && result.stream === stream && result.messages === messages) return result;
+  if (result === body) return { ...body, model: id, stream, messages };
+  result.model = id;
+  result.stream = stream;
+  result.messages = messages;
+  return result;
+}
+
+function vertexRequest(model, body, stream, sourceFormat) {
   const normalized = normalizeGoogleRequestAliases(body, FORMATS.VERTEX);
   const request = normalized.request ?? normalized;
-  let contents = validateGoogleThoughtSignatures(request.contents, model, normalized.request ? "request.contents" : "contents");
+  const config = request.generationConfig;
+  if (config) {
+    readOutputTokenCap(config, ["maxOutputTokens"], { sourceFormat: FORMATS.VERTEX });
+    if (config.candidateCount > 1 && (stream || sourceFormat === FORMATS.OPENAI_RESPONSES || sourceFormat === FORMATS.CLAUDE)) {
+      invalid("generationConfig.candidateCount", "Multiple Vertex candidates require non-streaming Chat or GenerateContent.");
+    }
+    if (config.stopSequences?.length > VERTEX_CONFIG.maxStopSequences) {
+      invalid("generationConfig.stopSequences", "Vertex accepts at most five stop sequences.");
+    }
+  }
+  let contents = validateGoogleThoughtSignatures(request.contents, model, normalized.request ? "request.contents" : "contents", FORMATS.VERTEX);
   // Older Vertex models also require same-turn follow-ups before tool replies.
   for (let i = 0; i < (contents?.length || 0); i++) {
     const turn = contents[i];
@@ -104,15 +179,14 @@ function vertexRequest(model, body) {
   return result;
 }
 
-/** Native GenerateContent and OpenAI-compatible Model Garden/MaaS use distinct wires. */
+/** GenerateContent, Model Garden Chat and Claude publisher RPCs use distinct wires. */
 export class VertexExecutor extends BaseExecutor {
   constructor(providerId = "vertex") {
     super(providerId, PROVIDERS[providerId] || {});
   }
 
   buildUrl(model, stream, urlIndex = 0, credentials = null) {
-    const partner = this.provider === "vertex-partner";
-    return vertexUrl(vertexModel(model, partner), stream, partner, readVertexCredentials(credentials));
+    return vertexUrl(vertexModel(model, this.provider), stream, readVertexCredentials(credentials));
   }
 
   buildHeaders(credentials, stream = true) {
@@ -133,14 +207,16 @@ export class VertexExecutor extends BaseExecutor {
     return result;
   }
 
-  async execute({ model, body, stream, credentials, signal, log, proxyOptions = null, attemptBudget }) {
+  async execute({ model, body, stream = false, sourceFormat, targetFormat, credentials, signal, log, proxyOptions = null, attemptBudget, checkAdmission }) {
     checkAttemptWindow(attemptBudget, signal);
-    const partner = this.provider === "vertex-partner";
-    const modelId = vertexModel(model, partner);
-    const transformedBody = partner ? partnerRequest(modelId, stream, body) : vertexRequest(modelId, body);
+    if (typeof stream !== "boolean") invalid("stream", "Vertex streaming mode must be a boolean.");
+    const route = vertexModel(model, this.provider);
+    if (targetFormat && targetFormat !== route.format) invalid("model", "The selected Vertex model requires a different request format.");
     const account = readVertexCredentials(credentials);
+    const transformedBody = route.format === FORMATS.VERTEX
+      ? vertexRequest(route.id, body, stream, sourceFormat) : partnerRequest(route, stream, body);
     const policy = vertexPolicy(credentials, proxyOptions);
-    if (partner && !account.projectId) {
+    if (route.format === FORMATS.OPENAI && !account.projectId) {
       // Discovery is confined to the express-mode endpoint. An inferred
       // project is local to this attempt, never persisted on the connection.
       checkAttemptWindow(attemptBudget, signal);
@@ -148,14 +224,21 @@ export class VertexExecutor extends BaseExecutor {
       signal?.throwIfAborted();
       if (!account.projectId) throw new Error("Vertex: could not resolve project_id from API key. Add it in provider settings.");
     }
-    const url = vertexUrl(modelId, stream, partner, account);
+    const url = vertexUrl(route, stream, account);
     if (account.document) {
       checkAttemptWindow(attemptBudget, signal);
       account.accessToken = await acquireVertexBearer(account.document, log, policy, signal);
     }
     const headers = vertexHeaders(account.apiKey, account.accessToken, stream);
     const payload = JSON.stringify(transformedBody);
+    // An OAuth exchange or discovery can outlive a pause, import or grant
+    // replacement. Recheck the same account immediately before generation.
     checkAttemptWindow(attemptBudget, signal);
+    if (checkAdmission) {
+      const admitted = await checkAdmission();
+      checkAttemptWindow(attemptBudget, signal);
+      if (!admitted) throw Object.assign(new Error("The selected connection changed before dispatch"), { code: "STALE_CONNECTION_WRITE" });
+    }
     const timeoutMs = stream ? STREAM_HEADERS_TIMEOUT_MS : FETCH_CONNECT_TIMEOUT_MS;
     const deadline = new AbortController();
     const timer = setTimeout(() => deadline.abort(new UpstreamHeadersTimeout(timeoutMs)), timeoutMs);

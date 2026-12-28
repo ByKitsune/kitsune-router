@@ -1,4 +1,12 @@
 {
+  "Add all active models": "เพิ่มโมเดลที่ใช้งานอยู่ทั้งหมด",
+  "Add by ID": "เพิ่มด้วย ID",
+  "All pages": "ทุกหน้า",
+  "Average": "ค่าเฉลี่ย",
+  "Provider default": "ค่าเริ่มต้นของผู้ให้บริการ",
+  "Release notes": "บันทึกประจำรุ่น",
+  "Upstream API": "API ของผู้ให้บริการ",
+  "Weekly": "รายสัปดาห์",
   "($/1M tokens). Example: An input rate of 2.50 means $2.50 per 1,000,000 input tokens.": "(฿/1M tokens) ตัวอย่าง: อัตราขาเข้า 2.50 หมายถึง $2.50 ต่อ 1,000,000 input tokens",
   "($/1M tokens). Example: Input rate of 2.50 means $2.50 per 1,000,000 input tokens.": "(฿/1M tokens) ตัวอย่าง: อัตราขาเข้า 2.50 หมายถึง $2.50 ต่อ 1,000,000 input tokens",
   "(Caveman)": "(Caveman)",

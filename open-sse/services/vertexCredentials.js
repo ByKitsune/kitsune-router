@@ -35,7 +35,12 @@ export function parseVertexCredentialJson(apiKey) {
   if (!boundedString(apiKey) || !apiKey.trimStart().startsWith("{")) return null;
   let parsed;
   try { parsed = JSON.parse(apiKey); } catch { return null; }
-  if (parsed.type === "service_account" && validVertexServiceAccount(parsed)) return parsed;
+  if (parsed.type === "service_account" && validVertexServiceAccount(parsed)) {
+    // A second JSON/environment escaping layer may leave *literal* PEM
+    // separators. Normalize those only, never filter/rebuild the key bytes.
+    parsed.private_key = parsed.private_key.replace(/\\r(?:\\n)?|\\n|\r\n?/g, "\n");
+    return parsed;
+  }
   if (parsed.type === "authorized_user" && validToken(parsed.client_id) && validToken(parsed.client_secret)
     && validToken(parsed.refresh_token) && (parsed.quota_project_id == null || parsed.quota_project_id === "" || validProject(parsed.quota_project_id))) {
     return parsed;
@@ -46,7 +51,11 @@ export function parseVertexCredentialJson(apiKey) {
 export function readVertexCredentials(credentials) {
   const { apiKey, accessToken, providerSpecificData: data } = credentials ?? {};
   if (data != null && (typeof data !== "object" || Array.isArray(data))) throw new Error("Vertex: invalid account metadata.");
-  const location = data?.location == null || data.location === "" ? null : data.location;
+  const region = data?.region == null || data.region === "" ? null : data.region;
+  const location = data?.location == null || data.location === "" ? region : data.location;
+  if (region !== null && region !== location) {
+    throw new Error("Vertex: conflicting location and region. Supply a single Google Cloud location.");
+  }
   if (location !== null && (typeof location !== "string" || location.length > 63 || !Object.hasOwn(VERTEX_ORIGINS, location))) {
     throw new Error("Vertex: invalid location. Select a supported Google Cloud location.");
   }
@@ -59,7 +68,10 @@ export function readVertexCredentials(credentials) {
       throw new Error("Vertex: invalid Google Cloud endpoint. Configure a location, not a custom URL.");
     }
   }
-  const configuredProject = optionalProject(data?.projectId) ?? optionalProject(credentials?.projectId);
+  const project = optionalProject(data?.projectId);
+  const alias = optionalProject(data?.project_id);
+  if (project && alias && project !== alias) throw new Error("Vertex: conflicting account project IDs.");
+  const configuredProject = project ?? alias ?? optionalProject(credentials?.projectId);
   if (accessToken != null && accessToken !== "" && !validVertexBearer(accessToken)) {
     throw new Error("Vertex: invalid Google Cloud access token.");
   }

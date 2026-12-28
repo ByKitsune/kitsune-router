@@ -19,9 +19,11 @@ import { allowsClaudeManualInterleaving, getThinkingContext, setThinkingContext,
 import { setBounded, CACHE_LIMITS } from "../utils/boundedCache.js";
 import { prepareServiceTierRequest } from "../providers/serviceTiers.js";
 import { FORMATS } from "../translator/formats.js";
+import { OPENAI_BLOCK } from "../translator/schema/blocks.js";
 import { normalizeSessionId } from "../utils/sessionManager.js";
 import { validateGoogleThoughtSignatures } from "../translator/concerns/thoughtSignature.js";
 import { prepareOpenCodeResponses } from "../translator/concerns/opencodeResponses.js";
+import { normalizeResponsesCallHistory } from "../translator/concerns/responsesCallId.js";
 
 // Per-connection set of `anthropic-beta` flags the upstream rejected for that
 // account. Process-local by design: getProviderCredentials() rebuilds
@@ -127,6 +129,11 @@ export class DefaultExecutor extends BaseExecutor {
     let transformed = this.applyJsonSchemaFallback(requestBody);
 
     if (transformed && typeof transformed === "object") {
+      if (this.provider === "openai" && credentials?.runtimeTransport?.format === FORMATS.OPENAI_RESPONSES
+          && Array.isArray(transformed.input)) {
+        const input = normalizeResponsesCallHistory(transformed.input);
+        if (input !== transformed.input) transformed = { ...transformed, input };
+      }
       if ((this.provider === "opencode-go" || this.provider === "opencode-zen")
           && credentials?.runtimeTransport?.format === FORMATS.OPENAI_RESPONSES) {
         transformed = { ...transformed };
@@ -145,6 +152,13 @@ export class DefaultExecutor extends BaseExecutor {
           && (template == null || (typeof template === "object" && !Array.isArray(template)))
           && template?.force_nonempty_content === undefined) {
         transformed = { ...transformed, chat_template_kwargs: { ...template, force_nonempty_content: true } };
+      }
+      // Some compatible Responses endpoints require text.format even when
+      // the caller only set verbosity. Never overwrite an explicit schema.
+      if (transformed.text && typeof transformed.text === "object" && !Array.isArray(transformed.text) &&
+          transformed.text.format === undefined && this.provider?.startsWith("openai-compatible-") &&
+          resolveOpenAICompatibleApiType(this.provider, credentials) === "responses") {
+        transformed = { ...transformed, text: { ...transformed.text, format: { type: OPENAI_BLOCK.TEXT } } };
       }
       // Native Chat and compatible nodes omit measured usage and cache hits
       // unless requested. Responses and other providers have distinct wires.
@@ -300,6 +314,9 @@ export class DefaultExecutor extends BaseExecutor {
         if (this.provider === "anthropic" && (value.startsWith("claude-code-") || value.startsWith("oauth-"))) continue;
         if (!(body?.thinking?.display === "summarized" && value === "redact-thinking-2026-02-12")) flags.add(value);
       }
+      // Server-side permission review is bound to the wire's tool IDs. Do
+      // not leave its body orphaned after an optional-beta rejection.
+      if (body?.safeguards != null) flags.add(CLAUDE_FEATURE_BETAS.safeguards);
       // Fast mode is public on the newer supported models. Anthropic's
       // Messages API still requires this opt-in for the Opus 5 preview.
       if (isAnthropicApiKey && model === "claude-opus-5" && body?.speed === "fast") {

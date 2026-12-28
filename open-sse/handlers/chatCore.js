@@ -1,29 +1,32 @@
 import { AttemptWindowExpired, checkAttemptWindow } from "../services/attemptBudget.js";
+import { compactionParameter, hasCompactionTrigger, prepareResponsesCompaction } from "../services/compact.js";
 import { OPENAI_BLOCK } from "../translator/schema/index.js";
-import { detectFormat, getTargetFormat, resolveTransport, isOpenAICompatible } from "../services/provider.js";
+import { compatibleModelApi, detectFormat, getTargetFormat, resolveTransport, isOpenAICompatible, isAnthropicCompatible } from "../services/provider.js";
 import { resolveCopilotWire, validateCopilotRequest } from "../services/copilotWire.js";
 import { goConversationId, readNativeOpenCodeHeaders } from "../utils/opencodeClientHeaders.js";
 import { OPENCODE_QUOTA, openCodeRetryAt } from "../utils/opencodeQuota.js";
 import { rejectGoKimiDeferredTools, translateRequest } from "../translator/index.js";
 import { claude56Family } from "../translator/concerns/claude56.js";
-import { applyThinking, extractThinking, parseSuffix, stripThinkingSuffix } from "../translator/concerns/thinkingUnified.js";
+import { applyThinking, extractThinking, needsClaudeThinkingNormalization, normalizeTurnEffort, parseSuffix, stripThinkingSuffix } from "../translator/concerns/thinkingUnified.js";
+import { normalizeOpenAIOutputCap } from "../translator/formats/maxTokens.js";
 import { FORMATS, isGoogleFormat } from "../translator/formats.js";
 import { bindRequestLogContext } from "../utils/requestLogContext.js";
 import { normalizeClaudePassthrough, anchorClaudeCache, clampClaudeOutputTokens, usesCallerClaudeCache } from "../translator/formats/claude.js";
 import { hasClaudeToolAllowlist } from "../translator/concerns/claudeToolAllowlist.js";
 import { createStreamController } from "../utils/streamHandler.js";
-import { discardAccountResponse, getAccountRoutingPolicy, isAccountRoutingFailure } from "../utils/accountTransport.js";
+import { createAccountTransport, discardAccountResponse, getAccountRoutingPolicy, isAccountRoutingFailure } from "../utils/accountTransport.js";
 import { retryVetoed, UPSTREAM_CAPACITY_ERRORS, UPSTREAM_DELIVERY_UNCONFIRMED, UpstreamHeadersTimeout } from "../config/accountTransport.js";
 import { ManagedRelayConfigurationError, unmarkedManagedRelayDenials } from "../config/managedRelay.js";
 import { safeRefreshErrorType } from "../utils/oauthDiagnostics.js";
 import { refreshWithRetry } from "../services/tokenRefresh.js";
+import { getGrantTime } from "../services/tokenRefresh/dedup.js";
 import { isPermanentAuthDenial, retryAfterDateMs } from "../services/accountFallback.js";
 import { codexQuotaCode, codexQuotaResetAtMs } from "../utils/codexQuota.js";
 import { createRequestLogger } from "../utils/requestLogger.js";
 import { getModelTargetFormat, getModelSupportedFormats, getModelStrip, getModelUpstreamId, getModelType, PROVIDER_ID_TO_ALIAS } from "../config/providerModels.js";
 import { PROVIDERS } from "../config/providers.js";
 import { createClaudeAccessError, createErrorResult, parseUpstreamError, formatProviderError, unreadErrorBodyShape } from "../utils/error.js";
-import { exhaustedAnthropicRateLimitReset, preserveAnthropicRateLimitHeaders } from "../utils/anthropicRateLimits.js";
+import { CLAUDE_SHARED_QUOTA, claudeSubscriptionQuota, exhaustedAnthropicRateLimitReset, preserveAnthropicRateLimitHeaders } from "../utils/anthropicRateLimits.js";
 import { HTTP_STATUS, TOKEN_SAVER_HEADER } from "../config/runtimeConfig.js";
 import { handleBypassRequest } from "../utils/bypassHandler.js";
 import { trackPendingRequest, appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
@@ -35,12 +38,13 @@ import { handleNonStreamingResponse } from "./chatCore/nonStreamingHandler.js";
 import { handleStreamingResponse, buildOnStreamComplete, acceptUsageRecord } from "./chatCore/streamingHandler.js";
 import { detectClientTool, isNativePassthrough } from "../utils/clientDetector.js";
 import { dedupeTools } from "../utils/toolDeduper.js";
+import { withNativeFunctionNamespaces } from "../utils/toolCompressor.js";
 import { injectCaveman } from "../rtk/caveman.js";
 import { injectPonytail } from "../rtk/ponytail.js";
 import { compressMessages, formatRtkLog } from "../rtk/index.js";
 import { compressWithHeadroom, formatHeadroomLog, formatHeadroomSizeLog, isHeadroomPhantomSavings } from "../rtk/headroom.js";
 import { compressWithPxpipe } from "../rtk/pxpipe.js";
-import { getCapabilitiesForModel, withDeclaredCapabilities } from "../providers/capabilities.js";
+import { getCapabilitiesForModel, isUnspecifiedReasoning, withDeclaredCapabilities } from "../providers/capabilities.js";
 import { getDeclaredModelCaps } from "../providers/declaredCaps.js";
 import { stripUnsupportedModalities } from "../translator/concerns/modality.js";
 import { prefetchRemoteImages } from "../translator/concerns/prefetch.js";
@@ -56,7 +60,7 @@ import { needsGoogleThinkingNormalization, normalizeGoogleThinkingAliases } from
 import { isGemini4Model, isGpt63AstraModel } from "../config/models.js";
 import { validateSupportedParams } from "../translator/concerns/paramSupport.js";
 import { getGeminiServiceTierSelection, getServiceTierAccounting, prepareServiceTierRequest } from "../providers/serviceTiers.js";
-import { rejectUnsupportedDocuments, rejectUnsupportedTranslationMedia } from "../translator/concerns/requestMedia.js";
+import { isResponsesAudioRoute, rejectUnsupportedDocuments, rejectUnsupportedTranslationMedia } from "../translator/concerns/requestMedia.js";
 import { hasIncurredUsage } from "../utils/incurredUsage.js";
 import { refreshAccessDecision } from "../services/providerAccess.js";
 import { getThinkingContext, setThinkingContext } from "../translator/concerns/thinking.js";
@@ -182,19 +186,72 @@ function permanentDenialEvidence(status, responseBody, diagnostics) {
   return isPermanentAuthDenial(status, unquoted);
 }
 
+// Keep the long-lived callbacks outside the dispatch scope. Otherwise a
+// closure over an attempt counter can retain the same lexical environment
+// as request preparation, including the original and translated histories.
+function createAttemptController(clientSignal, pendingAttempt, onDisconnect, log, provider, model, reqTag) {
+  let releaseLoad;
+  let abort;
+  const finish = () => {
+    pendingAttempt?.finish();
+    if (abort) clientSignal.removeEventListener("abort", abort);
+    releaseLoad?.();
+    releaseLoad = null;
+  };
+  const controller = createStreamController({
+    onDisconnect(reason) { finish(); onDisconnect?.(reason); }, log, provider, model, reqTag,
+  });
+  controller.onActivity = pendingAttempt?.touch;
+  const complete = controller.handleComplete;
+  const error = controller.handleError;
+  controller.handleComplete = () => { finish(); complete(); };
+  controller.handleError = reason => { finish(); error(reason); };
+  controller.trackLoad = open => { releaseLoad = open(); };
+  if (clientSignal) {
+    abort = () => controller.handleDisconnect("client_aborted");
+    if (clientSignal.aborted) abort();
+    else clientSignal.addEventListener("abort", abort, { once: true });
+  }
+  return controller;
+}
+
+function bindStreamReceipts(context, onStreamFailed, openCodeReset, pendingAttempt) {
+  const report = openCodeReset && onStreamFailed
+    ? failure => onStreamFailed(failure.status === 429 && openCodeReset > Date.now()
+      ? { ...failure, resetsAtMs: openCodeReset } : failure) : onStreamFailed;
+  const { onStreamComplete, onStreamAborted, streamDetailId } = buildOnStreamComplete({ ...context, onStreamFailed: report });
+  return {
+    streamDetailId,
+    onStreamAborted: bindRequestLogContext(onStreamAborted),
+    onStreamComplete: bindRequestLogContext((...args) => {
+      pendingAttempt?.finish();
+      return onStreamComplete(...args);
+    }),
+  };
+}
+
 export async function handleChatCore({
   attemptBudget, checkAdmission, body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess,
   onDisconnect, onStreamOpen, onStreamFailed, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming,
   rtkEnabled, headroomEnabled, headroomUrl, headroomTrustedLocal = false, headroomCompressUserMessages, headroomTimeoutMs,
   cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, pxpipeEnabled, pxpipeMinChars,
   pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, sourceBody, providerThinking,
-  providerServiceTier, clientSignal, proxyOptions: selectedProxyOptions = null,
+  providerServiceTier, clientSignal, proxyOptions: selectedProxyOptions = null, compactionParam,
 }) {
   const { provider, model } = modelInfo;
   // Runtime transports and raw client headers belong to this request. API-key
   // connection records can be reused across concurrent calls to different APIs.
   const openCode = OPENCODE_QUOTA_PROVIDERS.has(provider);
-  if (openCode) credentials = { ...credentials };
+  if (credentials) {
+    const selected = credentials;
+    credentials = { ...selected };
+    // These admission facts are private, non-enumerable on repository
+    // snapshots and still required when a grant is shared across requests.
+    for (const key of ["_writeFence", "_healthWriteFence", "_connection"]) {
+      if (selected[key] != null) Object.defineProperty(credentials, key, { value: selected[key], enumerable: false });
+    }
+    delete credentials._clientSessionId;
+  }
   const requestStartTime = Date.now();
   // Stable per-session color so all lines of one CLI conversation share a tag
   const sessionSeed = clientRawRequest?.serverRequestId || (() => {
@@ -207,6 +264,20 @@ export async function handleChatCore({
   const reqTag = log?.tagForSession ? log.tagForSession(sessionSeed) : (log?.nextTag ? log.nextTag() : "");
 
   const sourceFormat = sourceFormatOverride || detectFormat(body);
+  const dedicatedCompact = body._compact === true;
+  const compactOperation = dedicatedCompact || (sourceFormat === FORMATS.OPENAI_RESPONSES && hasCompactionTrigger(body));
+  if (compactionParam === undefined) compactionParam = compactionParameter(body, sourceFormat);
+  // Media lowering and CLI shortcuts inspect message envelopes before the
+  // translator validates individual calls and content. Tool data is opaque.
+  if ((sourceFormat === FORMATS.OPENAI || sourceFormat === FORMATS.CLAUDE) && body.messages != null) {
+    if (!Array.isArray(body.messages)) {
+      return requestParameterError({ code: "unsupported_parameter", param: "messages", message: "Supply an array of messages." });
+    }
+    const index = body.messages.findIndex(msg => !msg || typeof msg !== "object" || Array.isArray(msg));
+    if (index >= 0) {
+      return requestParameterError({ code: "unsupported_parameter", param: `messages.${index}`, message: "Supply a message object." });
+    }
+  }
   // Converters can drop extension fields; they cannot grant host filesystem scope.
   const originalBody = provider === "devin-cli" ? sourceBody ?? clientRawRequest?.body ?? body : undefined;
   const preparationDone = startRequestPhase("request_prepare");
@@ -218,7 +289,8 @@ export async function handleChatCore({
   let serviceTierParam;
   try {
     serviceTier = prepareServiceTierRequest(provider, model, body, providerServiceTier, credentials);
-    serviceTierParam = provider === "openai" ? serviceTier?.wireServiceTier ?? serviceTier?.selection : serviceTier?.selection;
+    serviceTierParam = provider === "openai" && !dedicatedCompact
+      ? serviceTier?.wireServiceTier ?? serviceTier?.selection : serviceTier?.selection;
     if (serviceTierParam !== undefined) body.service_tier = serviceTierParam;
   } catch (error) {
     const invalidRequest = requestParameterError(error);
@@ -234,6 +306,17 @@ export async function handleChatCore({
   }
 
   const alias = PROVIDER_ID_TO_ALIAS[provider] || provider;
+  const compatible = isOpenAICompatible(provider);
+  const capabilityModel = compatible ? parseSuffix(model).cleanModel : stripThinkingSuffix(model);
+  const declared = await getDeclaredModelCaps(provider, capabilityModel);
+  if (compatible && credentials) {
+    const apiType = compatibleModelApi(declared?.upstreamApi, sourceFormat);
+    // Use the same attempt-local setting for translation, media validation,
+    // executor URL selection, forced SSE and any credential retry.
+    if (apiType && apiType !== credentials.providerSpecificData?.apiType) {
+      credentials.providerSpecificData = { ...credentials.providerSpecificData, apiType };
+    }
+  }
   const modelTargetFormat = getModelTargetFormat(alias, model);
   // Multi-endpoint providers: pick transport matching sourceFormat → zero translation.
   // Per-model guard: only use the transport when the model declares support for that
@@ -246,11 +329,15 @@ export async function handleChatCore({
   // sourceFormat-matched transport if that format is declared (opencode-go models
   // differ — kimi/glm only do /chat/completions). Undeclared models keep the
   // upstream default (use the transport), preserving behavior for glm/deepseek/...
-  // Native Chat Completions is available for Astra text. The Responses wire
-  // supports function tools together with the model's reasoning controls.
-  const requiresResponsesForTools = provider === "openai" && sourceFormat === FORMATS.OPENAI
-    && isGpt63AstraModel(stripThinkingSuffix(model)) && Array.isArray(body.tools) && body.tools.length > 0;
-  const useTransport = serviceTier?.requiresResponses || requiresResponsesForTools ? resolveTransport(provider, FORMATS.OPENAI_RESPONSES, model)
+  // Native Chat remains available for ordinary Astra text. Its inline
+  // recordings and tool declarations require the public Responses wire.
+  const chatInput = sourceFormat === FORMATS.OPENAI;
+  const inlineAudio = chatInput && (provider === "openai" || provider === "codex" || isOpenAICompatible(provider)) &&
+    Array.isArray(body.messages) && body.messages.some(message => Array.isArray(message?.content)
+      && message.content.some(block => block?.type === OPENAI_BLOCK.INPUT_AUDIO));
+  const astraResponses = provider === "openai" && chatInput && isGpt63AstraModel(stripThinkingSuffix(model))
+    && (inlineAudio || (Array.isArray(body.tools) && body.tools.length > 0));
+  const useTransport = serviceTier?.requiresResponses || astraResponses ? resolveTransport(provider, FORMATS.OPENAI_RESPONSES, model)
     : (!modelSupportedFormats || modelSupportedFormats.includes(sourceFormat)) ? runtimeTransport : null;
   // A source-format-matched endpoint keeps the request lossless. Prefer it
   // over a model-level targetFormat, which is only the fallback for clients
@@ -264,15 +351,14 @@ export async function handleChatCore({
   const googleSource = isGoogleFormat(sourceFormat);
   // Admit native and translated requests through the same alias rules before
   // any default can mask an explicit false, zero, or alternate spelling.
-  if (googleSource || isGoogleFormat(targetFormat)) {
-    try {
-      normalizeGoogleThinkingAliases(body);
-      if (googleSource) body = normalizeGoogleRequestAliases(body, targetFormat);
-    } catch (error) {
-      const invalidRequest = requestParameterError(error);
-      if (invalidRequest) return invalidRequest;
-      throw error;
-    }
+  try {
+    normalizeTurnEffort(body, sourceFormat, targetFormat);
+    if (googleSource || isGoogleFormat(targetFormat)) normalizeGoogleThinkingAliases(body);
+    if (googleSource) body = normalizeGoogleRequestAliases(body, targetFormat);
+  } catch (error) {
+    const invalidRequest = requestParameterError(error);
+    if (invalidRequest) return invalidRequest;
+    throw error;
   }
   // A model-level translation target needs its matching endpoint as well.
   // Provider-default targets already use the executor's default transport.
@@ -283,11 +369,20 @@ export async function handleChatCore({
     if (targetTransport) credentials.runtimeTransport = targetTransport;
     else delete credentials.runtimeTransport; // Reused credentials must not retain a prior request's endpoint.
   }
+  try {
+    prepareResponsesCompaction(body, sourceFormat, targetFormat, provider, credentials, compactionParam);
+  } catch (error) {
+    if (isAccountRoutingFailure(error)) return createChatRoutingFailure(error);
+    const invalidRequest = requestParameterError(error);
+    if (!invalidRequest) throw error;
+    invalidRequest.diagnostics.requestScoped = true;
+    return invalidRequest;
+  }
   const stripList = getModelStrip(alias, model);
 
   // Inject provider-level thinking config override (only if client hasn't set)
   // on/off → extended type (body.thinking), none/low/medium/high → effort type (body.reasoning_effort)
-  const useProviderThinking = providerThinking?.mode && providerThinking.mode !== "auto" && !extractThinking(body);
+  const useProviderThinking = !dedicatedCompact && providerThinking?.mode && providerThinking.mode !== "auto" && !extractThinking(body);
   if (useProviderThinking) {
     const sourceContext = getThinkingContext(body);
     const mode = providerThinking.mode;
@@ -307,11 +402,10 @@ export async function handleChatCore({
 
   const clientWantsStream = clientRequestedStreaming(body, sourceFormat);
   const transportConfig = PROVIDERS[provider];
-  const compatibleNode = isOpenAICompatible(provider)
-    && (targetFormat === FORMATS.OPENAI || targetFormat === FORMATS.OPENAI_RESPONSES);
+  const compatibleNode = compatible && (targetFormat === FORMATS.OPENAI || targetFormat === FORMATS.OPENAI_RESPONSES);
   const forceNodeStream = compatibleNode && credentials?.providerSpecificData?.forceStream === true;
-  const providerRequiresStreaming = forceNodeStream || (transportConfig?.forceStream === true
-    && !transportConfig.honorClientStreamFor?.includes(upstreamModel));
+  const providerRequiresStreaming = !dedicatedCompact && (forceNodeStream || (transportConfig?.forceStream === true
+    && !transportConfig.honorClientStreamFor?.includes(upstreamModel)));
   // OpenAI Chat Completions defines an omitted `stream` field as false.
   // Providers that only expose SSE still stream upstream and are aggregated
   // back to JSON below when the client did not explicitly request streaming.
@@ -348,7 +442,8 @@ export async function handleChatCore({
   const responsesWire = (sourceFormat === FORMATS.OPENAI_RESPONSES || sourceFormat === FORMATS.CODEX) &&
     (targetFormat === FORMATS.OPENAI_RESPONSES || targetFormat === FORMATS.CODEX);
   const googleWire = googleSource && isGoogleFormat(targetFormat);
-  const passthrough = isNativePassthrough(clientTool, provider) && (sourceFormat === targetFormat || responsesWire || googleWire);
+  const passthrough = (responsesWire && !!compactionParam) ||
+    (isNativePassthrough(clientTool, provider) && (sourceFormat === targetFormat || responsesWire || googleWire));
 
   // Expose raw client headers to translators/executors for session-id resolution
   if (credentials) credentials.rawHeaders = clientRawRequest?.headers || {};
@@ -366,20 +461,16 @@ export async function handleChatCore({
 
   // Documents must never disappear into an omitted-file placeholder, including
   // native passthrough. Reject unsupported routes before any billable dispatch.
-  const capabilityModel = stripThinkingSuffix(model);
-  const declared = await getDeclaredModelCaps(provider, capabilityModel);
   const baseline = getCapabilitiesForModel(provider, capabilityModel);
   let capabilities = withDeclaredCapabilities(copilot?.capabilities ? { ...baseline, ...copilot.capabilities } : baseline,
     declared, provider, capabilityModel);
   // An unlisted compatible Chat model can accept native audio even when
   // there is no catalog entry (#6244). Preserve its input instead of silently
   // turning the request into text. An explicit operator denial is terminal.
-  const codexResponses = provider === "codex" && (targetFormat === FORMATS.CODEX || targetFormat === FORMATS.OPENAI_RESPONSES);
-  const directAudio = sourceFormat === FORMATS.OPENAI &&
-    (codexResponses || (targetFormat === FORMATS.OPENAI && isOpenAICompatible(provider))) &&
-    Array.isArray(body.messages) && body.messages.some(message => Array.isArray(message?.content)
-      && message.content.some(block => block?.type === OPENAI_BLOCK.INPUT_AUDIO));
-  if (directAudio && !codexResponses) {
+  const responsesTarget = targetFormat === FORMATS.CODEX || targetFormat === FORMATS.OPENAI_RESPONSES;
+  const codexResponses = provider === "codex" && responsesTarget;
+  const directAudio = inlineAudio && (responsesTarget || (compatibleNode && targetFormat === FORMATS.OPENAI));
+  if (directAudio && compatibleNode && (!responsesTarget || isResponsesAudioRoute(provider, upstreamModel, credentials))) {
     if (declared?.audioInput === false) {
       return requestParameterError({ code: "unsupported_parameter", param: "messages",
         message: "Audio input is disabled for this custom model. Review its capabilities before sending audio." });
@@ -392,8 +483,8 @@ export async function handleChatCore({
     hasDocuments = rejectUnsupportedDocuments(body, capabilities);
     // Validate the unstripped source. A lossy modality downgrade must not
     // convert an unsupported Codex attachment into a text-only paid request.
-    if (codexResponses && (sourceFormat === FORMATS.OPENAI || responsesWire)) {
-      rejectUnsupportedTranslationMedia(body, sourceFormat, targetFormat, provider, upstreamModel, capabilities);
+    if ((codexResponses && responsesWire) || (responsesTarget && chatInput)) {
+      rejectUnsupportedTranslationMedia(body, sourceFormat, targetFormat, provider, upstreamModel, capabilities, credentials);
     }
   } catch (error) {
     const invalidRequest = requestParameterError(error);
@@ -414,7 +505,7 @@ export async function handleChatCore({
   // CLI warmup/title bypasses are text optimizations, not permission to return
   // synthetic success after silently ignoring unsupported attachments.
   const preserveToolPolicy = hasClaudeToolAllowlist(sourceFormat, targetFormat, body);
-  const bypassResponse = hasDocuments || directAudio || preserveToolPolicy ? null : handleBypassRequest(body, model, userAgent, ccFilterNaming);
+  const bypassResponse = hasDocuments || directAudio || preserveToolPolicy || compactionParam ? null : handleBypassRequest(body, model, userAgent, ccFilterNaming);
   if (bypassResponse) return bypassResponse;
   // Other legacy media downgrade policies remain translation-only.
   if (!passthrough) {
@@ -457,13 +548,15 @@ export async function handleChatCore({
     if (thinkingContext) setThinkingContext(translatedBody, thinkingContext);
     // Gateway defaults, suffixes and compatibility controls still need the
     // destination's native schema when the caller uses Messages passthrough.
-    const claudeReasoningAlias = targetFormat === FORMATS.CLAUDE && (provider === "claude" || provider === "anthropic") &&
-      (body.reasoning_effort !== undefined || body.reasoning !== undefined || body.thinking?.type === "auto");
+    const claudeReasoningAlias = targetFormat === FORMATS.CLAUDE && needsClaudeThinkingNormalization(body, capabilities);
+    const deniedReasoning = (compatibleNode || isAnthropicCompatible(provider)) && capabilities.reasoning === false &&
+      !isUnspecifiedReasoning(capabilities);
     try {
-      if (parseSuffix(upstreamModel).override || useProviderThinking || claudeReasoningAlias ||
+      if (parseSuffix(upstreamModel).override || useProviderThinking || claudeReasoningAlias || deniedReasoning ||
         (googleWire && needsGoogleThinkingNormalization(body))) {
-        applyThinking(targetFormat, upstreamModel, translatedBody, provider);
+        applyThinking(targetFormat, upstreamModel, translatedBody, provider, undefined, capabilities);
       }
+      normalizeOpenAIOutputCap(targetFormat, upstreamModel, translatedBody);
       if (claudeReasoningAlias) {
         // Native manual/disabled modes can retain independent output_config.
         // The legacy OpenAI aliases are never valid on the Messages wire.
@@ -471,7 +564,7 @@ export async function handleChatCore({
         delete translatedBody.reasoning;
       }
       if (clientTool === "claude") {
-        normalizeClaudePassthrough(translatedBody, translatedBody.model, clientRawRequest?.headers || null, provider);
+        normalizeClaudePassthrough(translatedBody, translatedBody.model, clientRawRequest?.headers || null, provider, upstreamModel);
       }
     } catch (error) {
       const invalidRequest = requestParameterError(error);
@@ -480,7 +573,10 @@ export async function handleChatCore({
     }
   } else {
     try {
-      translatedBody = translateRequest(sourceFormat, targetFormat, upstreamModel, body, stream, credentials, provider, reqLogger, stripList, connectionId, clientTool, capabilities, { ownership: "owned", preserveCallerCache, googleNormalized: true });
+      // The Kiro builder resolves the upstream ID after interpreting the
+      // requested reasoning/agent variant; both may share one registry ID.
+      const translationModel = targetFormat === FORMATS.KIRO ? model : upstreamModel;
+      translatedBody = translateRequest(sourceFormat, targetFormat, translationModel, body, stream, credentials, provider, reqLogger, stripList, connectionId, clientTool, capabilities, { ownership: "owned", preserveCallerCache, googleNormalized: true });
     } catch (error) {
       const invalidRequest = requestParameterError(error);
       if (invalidRequest) return invalidRequest;
@@ -506,6 +602,12 @@ export async function handleChatCore({
     delete translatedBody.forceStream;
     delete translatedBody.providerSpecificData;
   }
+  if (dedicatedCompact) {
+    // Only the Codex executor consumes the private marker for URL selection.
+    // Other native transports already hold the request-local compact endpoint.
+    delete translatedBody.stream;
+    if (provider !== "codex") delete translatedBody._compact;
+  }
 
   // Speed is orthogonal to the source format. Claude and other translators
   // need not know OpenAI-only extension fields; retain the selected intent here.
@@ -524,7 +626,7 @@ export async function handleChatCore({
   // dedup for DeepSeek models (upstream rejects duplicate tool names on all endpoints).
   if (Array.isArray(translatedBody.tools)) {
     const { tools: deduped, stripped } = dedupeTools(translatedBody.tools, {
-      clientTool, model, messages: translatedBody.messages, toolChoice: translatedBody.tool_choice,
+      clientTool, model, messages: translatedBody.messages, input: translatedBody.input, toolChoice: translatedBody.tool_choice,
     });
     if (stripped.length > 0) {
       translatedBody.tools = deduped;
@@ -578,7 +680,7 @@ export async function handleChatCore({
   }
 
   // Per-request opt-out: client can bypass all token savers via header
-  const tokenSaverEnabled = clientRawRequest?.headers?.[TOKEN_SAVER_HEADER]?.toLowerCase() !== "off";
+  const tokenSaverEnabled = !compactOperation && clientRawRequest?.headers?.[TOKEN_SAVER_HEADER]?.toLowerCase() !== "off";
 
   // RTK: compress tool_result content
   const rtkLine = tokenSaverEnabled && rtkEnabled ? formatRtkLog(compressMessages(translatedBody, true)) : null;
@@ -666,32 +768,7 @@ export async function handleChatCore({
   const msgCount = translatedBody.messages?.length || translatedBody.input?.length || translatedBody.contents?.length || translatedBody.request?.contents?.length || 0;
   log?.debug?.("REQUEST", `${provider.toUpperCase()} | ${model} | ${msgCount} msgs`);
 
-  let closeAccountStream;
-  let removeClientAbort = () => {};
-  const finishAttempt = () => {
-    pendingAttempt?.finish();
-    removeClientAbort();
-    closeAccountStream?.();
-  };
-  const streamController = createStreamController({
-    onDisconnect: (reason) => {
-      finishAttempt();
-      if (onDisconnect) onDisconnect(reason);
-    },
-    log, provider, model, reqTag
-  });
-  streamController.onActivity = pendingAttempt?.touch;
-  const complete = streamController.handleComplete;
-  streamController.handleComplete = () => { finishAttempt(); complete(); };
-  const handleError = streamController.handleError;
-  streamController.handleError = error => { finishAttempt(); handleError(error); };
-
-  if (clientSignal) {
-    const abort = () => streamController.handleDisconnect("client_aborted");
-    removeClientAbort = () => clientSignal.removeEventListener("abort", abort);
-    if (clientSignal.aborted) abort();
-    else clientSignal.addEventListener("abort", abort, { once: true });
-  }
+  const streamController = createAttemptController(clientSignal, pendingAttempt, onDisconnect, log, provider, model, reqTag);
 
   const proxyOptions = selectedProxyOptions && Object.isFrozen(selectedProxyOptions)
     ? selectedProxyOptions : getAccountRoutingPolicy(credentials, selectedProxyOptions);
@@ -707,12 +784,13 @@ export async function handleChatCore({
   }
 
   // Execute request
-  let providerResponse, providerUrl, providerHeaders, finalBody;
+  let providerResponse, providerUrl, providerHeaders, finalBody, grokToolNames, copilotNamespaces;
   let skipAccountRetry = false;
   // Some adapters must read native events before they can return a Response.
   // If they lose the handoff, no normal body consumer can see the receipt.
   let preflightUsage;
-  const onUsageObserved = provider === "trae" || provider === "windsurf" || provider === "devin-cli"
+  const onUsageObserved = provider === "trae" || provider === "windsurf" || provider === "devin-cli" ||
+      provider === "zed" || provider === "cursor"
     ? usage => { preflightUsage = usage; } : undefined;
   const failedPreflight = async aborted => {
     pendingAttempt?.finish(true);
@@ -729,20 +807,38 @@ export async function handleChatCore({
   // Most executors return their registry format. Cursor AgentService is an
   // exception: it is decoded by the executor into OpenAI-compatible output.
   let providerResponseFormat = targetFormat;
-  const upstreamHeadersDone = startRequestPhase("upstream_headers");
-  try {
-    checkAttemptWindow(attemptBudget, streamController.signal);
-    const result = await executor.execute({ attemptBudget, checkAdmission, model, body: translatedBody, stream, sourceFormat, targetFormat, clientWantsStream, copilot, originalBody, onUsageObserved,
-      credentials, signal: streamController.signal, log, proxyOptions });
-    providerResponse = result.response;
-    skipAccountRetry = result.skipAccountRetry === true;
-    providerUrl = result.url;
-    providerHeaders = result.headers;
-    finalBody = result.transformedBody;
-    providerResponseFormat = result.responseFormat || targetFormat;
-    upstreamHeadersDone();
-    reqLogger.logTargetRequest(providerUrl, providerHeaders, finalBody);
-  } catch (error) {
+  // A failed second dispatch is not the first dispatch's 401. Preserve the
+  // actual delivery decision and receipt, including after credential renewal.
+  const executeAttempt = async (afterRefresh = false) => {
+    const upstreamHeadersDone = startRequestPhase("upstream_headers");
+    try {
+      checkAttemptWindow(attemptBudget, streamController.signal);
+      // Compaction replaces the caller's history. A transport failure is
+      // not permission to produce a second replacement on this or another route.
+      const result = await executor.execute({ attemptBudget, checkAdmission, model, body: translatedBody, stream, sourceFormat, targetFormat, clientWantsStream, copilot, originalBody, onUsageObserved,
+        ...(compactOperation && { transport: createAccountTransport(credentials, { signal: streamController.signal, proxyOptions }) }),
+        credentials, signal: streamController.signal, log, proxyOptions });
+      providerResponse = result.response;
+      skipAccountRetry = result.skipAccountRetry === true;
+      providerUrl = result.url;
+      providerHeaders = result.headers;
+      finalBody = result.transformedBody;
+      if (provider === "grok-cli") grokToolNames = result.grokToolNames;
+      if (provider === "github") copilotNamespaces = result.copilotNamespaces;
+      providerResponseFormat = result.responseFormat || targetFormat;
+      upstreamHeadersDone();
+      // A diagnostic failure after dispatch is never a reason to retry.
+      try {
+        reqLogger.logTargetRequest(providerUrl, providerHeaders, finalBody, providerResponse.status, providerResponse.headers, requestStartTime);
+        if (provider === "codex" && finalBody) {
+          log?.codexDispatch?.(finalBody.service_tier, finalBody.reasoning?.effort, providerResponse.status);
+        }
+      } catch { /* Best-effort metadata only. */ }
+    } catch (error) {
+      return dispatchFailed(error, afterRefresh);
+    } finally { upstreamHeadersDone(); }
+  };
+  const dispatchFailed = (error, afterRefresh) => {
     const invalidRequest = requestParameterError(error);
     const cancelled = clientSignal?.aborted || streamController.signal?.aborted || error.name === "AbortError";
     if (preflightUsage) return failedPreflight(cancelled);
@@ -787,10 +883,21 @@ export async function handleChatCore({
       log.errorLine(reqTag, "✗", `ERROR ${status} · ${provider}/${model} · ${Date.now() - requestStartTime}ms · ${headerTimeout ? "header timeout" : safeRefreshErrorType(error)}`);
     }
     if (headerTimeout) return createErrorResult(status, "Timed out waiting for upstream response headers", undefined, {
-      code: "upstream_headers_timeout", type: "timeout_error",
+      code: "upstream_headers_timeout", type: "timeout_error", noReplay: true,
+    });
+    if (compactOperation) return createErrorResult(status, "Compaction could not be confirmed. Keep the original conversation.", null, {
+      code: "upstream_delivery_unconfirmed", noReplay: true,
+    });
+    if (afterRefresh) return createErrorResult(status, "Provider request interrupted after credential renewal", undefined, {
+      code: "upstream_delivery_unconfirmed", noReplay: true,
     });
     return createErrorResult(status, formatProviderError(error, provider, model, status));
-  } finally { upstreamHeadersDone(); }
+  };
+  const dispatchError = await executeAttempt();
+  if (dispatchError) {
+    if (compactOperation) dispatchError.response?.headers.set("x-should-retry", "false");
+    return dispatchError;
+  }
 
   // Only an eligible credential can renew on an authentication error.
   // A confirmed policy restriction stops the request before sibling selection.
@@ -816,7 +923,7 @@ export async function handleChatCore({
   }, { signal: streamController.signal });
   // A terminal upstream response (including a gateway behind a compatible
   // endpoint) must not be replayed by refresh, account or combo fallback.
-  const upstreamNoRetry = () => retryVetoed(providerResponse) || hasIncurredUsage(preflightUsage);
+  const upstreamNoRetry = () => compactOperation || retryVetoed(providerResponse) || hasIncurredUsage(preflightUsage);
   if (!executor.noAuth && (providerResponse.status === HTTP_STATUS.UNAUTHORIZED || providerResponse.status === HTTP_STATUS.FORBIDDEN) && !upstreamNoRetry()) {
     providerErrorDiagnostics = await readProviderError();
     // A Google authorization denial is not a request to try another identity.
@@ -852,11 +959,16 @@ export async function handleChatCore({
         }
         checkAttemptWindow(attemptBudget, streamController.signal);
         const result = await executor.refreshCredentials(credentials, log, proxyOptions, streamController.signal);
-        if (result?.refreshToken && result.refreshToken !== credentials.refreshToken) {
+        const rotated = result?.refreshToken && result.refreshToken !== credentials.refreshToken;
+        const acquired = result?.accessToken && (rotated || result.accessToken !== credentials.accessToken)
+          && !result.lastRefreshAt ? getGrantTime(result, null) : null;
+        if (rotated) {
           if (result.accessToken) credentials.accessToken = result.accessToken;
           credentials.refreshToken = result.refreshToken;
         }
-        return result;
+        // The acquisition timestamp is attached by object identity. Transfer
+        // it before the persistence callback spreads a shared grant.
+        return acquired == null ? result : { ...result, lastRefreshAt: new Date(acquired).toISOString() };
       }, provider === "claude" ? 1 : 3, log, streamController.signal, attemptBudget);
       const grantFailure = refreshAccessDecision(provider, newCredentials);
       if (provider === "claude" && newCredentials?.claudeAccessFailure) {
@@ -874,33 +986,24 @@ export async function handleChatCore({
             if (committed === false) throw Object.assign(new Error("Selected credentials changed during refresh"), { code: "STALE_CONNECTION_WRITE" });
           } catch (e) {
             if (e?.code === "STALE_CONNECTION_WRITE" || isAccountRoutingFailure(e) || e?.code === "ACCOUNT_REDIRECT_REFUSED") throw e;
+            if (clientSignal?.aborted || streamController.signal?.aborted || e?.name === "AbortError") throw e;
             log?.warn?.("TOKEN", `onCredentialsRefreshed failed: ${safeRefreshErrorType(e)}`);
+            discardAccountResponse(providerResponse);
+            streamController.handleComplete();
+            return createErrorResult(503, "Could not save renewed credentials", null,
+              { code: "credential_commit_failed", noReplay: true });
           }
         }
-        try {
-          preflightUsage = null;
-          usageEventId = crypto.randomUUID();
-          usageTimestamp = new Date().toISOString();
-          checkAttemptWindow(attemptBudget, streamController.signal);
-          const retryResult = await executor.execute({ attemptBudget, checkAdmission, model, body: translatedBody, stream, sourceFormat, targetFormat, clientWantsStream, copilot, originalBody, onUsageObserved,
-            credentials, signal: streamController.signal, log, proxyOptions });
-          providerResponse = retryResult.response;
-          skipAccountRetry = retryResult.skipAccountRetry === true;
-          providerErrorDiagnostics = null;
-          incurredUsage = null;
-          errorServiceTier = serviceTier;
-          permanentDenial = false;
-          accountingUncertain = false;
-          providerUrl = retryResult.url;
-          finalBody = retryResult.transformedBody ?? finalBody;
-          providerResponseFormat = retryResult.responseFormat || targetFormat;
-        } catch (error) {
-          if (preflightUsage) return failedPreflight(clientSignal?.aborted || streamController.signal?.aborted || error?.name === "AbortError");
-          if (clientSignal?.aborted || streamController.signal?.aborted || error?.name === "AbortError"
-            || error instanceof AttemptWindowExpired || isAccountRoutingFailure(error) || error?.code === "ACCOUNT_REDIRECT_REFUSED"
-            || error?.code === "STALE_CONNECTION_WRITE") throw error;
-          log?.warn?.("TOKEN", `${provider.toUpperCase()} | retry after refresh failed`);
-        }
+        preflightUsage = null;
+        usageEventId = crypto.randomUUID();
+        usageTimestamp = new Date().toISOString();
+        const retryError = await executeAttempt(true);
+        if (retryError) return retryError;
+        providerErrorDiagnostics = null;
+        incurredUsage = null;
+        errorServiceTier = serviceTier;
+        permanentDenial = false;
+        accountingUncertain = false;
       } else {
         log?.warn?.("TOKEN", `${provider.toUpperCase()} | refresh failed`);
       }
@@ -915,7 +1018,7 @@ export async function handleChatCore({
         streamController.handleComplete();
         return attemptWindowFailure();
       }
-      if (isAccountRoutingFailure(e) || e?.code === "ACCOUNT_REDIRECT_REFUSED") {
+      if (isAccountRoutingFailure(e)) {
         discardAccountResponse(providerResponse);
         streamController.handleComplete();
         log?.warn?.("PROXY", routingFailureMessage(e));
@@ -924,7 +1027,8 @@ export async function handleChatCore({
       if (e?.code === "STALE_CONNECTION_WRITE") {
         discardAccountResponse(providerResponse);
         streamController.handleComplete();
-        return { ...createErrorResult(HTTP_STATUS.SERVICE_UNAVAILABLE, "Routing configuration changed; retry the request"), credentialsSuperseded: true };
+        return { ...createErrorResult(HTTP_STATUS.SERVICE_UNAVAILABLE, "Routing configuration changed; retry the request",
+          null, { noReplay: true }), credentialsSuperseded: true };
       }
       log?.warn?.("TOKEN", `${provider.toUpperCase()} | refresh threw: ${safeRefreshErrorType(e)}`);
     }
@@ -967,9 +1071,15 @@ export async function handleChatCore({
       return result;
     }
     const { statusCode, message } = diagnostics;
-    const anthropicResetAtMs = (provider === "anthropic" || provider === "claude") && !proxyOptions.vercelRelayUrl
-      ? exhaustedAnthropicRateLimitReset(providerResponse, providerUrl)
+    const directLimit = statusCode === HTTP_STATUS.RATE_LIMITED && !proxyOptions.vercelRelayUrl &&
+      providerResponseFormat === FORMATS.CLAUDE && !diagnostics.requestScoped;
+    const subscription = directLimit && provider === "claude" && credentials?.accessToken && !credentials?.apiKey &&
+      !hasIncurredUsage(incurredUsage) && diagnostics.type === "rate_limit_error"
+      ? claudeSubscriptionQuota(providerResponse, providerUrl, retryAfterDateMs(providerResponse.headers.get("retry-after")))
       : null;
+    const counterReset = directLimit && (provider === "anthropic" || provider === "claude")
+      ? exhaustedAnthropicRateLimitReset(providerResponse, providerUrl) : null;
+    const anthropicResetAtMs = subscription ? Math.max(subscription.deadline, counterReset ?? 0) : counterReset;
     const resetsAtMs = anthropicResetAtMs === null ? diagnostics.resetsAtMs
       : Math.max(anthropicResetAtMs, Number.isFinite(diagnostics.resetsAtMs) ? diagnostics.resetsAtMs : 0);
     appendRequestLog({ model, provider, connectionId, status: `FAILED ${statusCode}` }).catch(() => { });
@@ -999,6 +1109,7 @@ export async function handleChatCore({
     streamController.handleComplete();
     const result = createErrorResult(statusCode, errMsg, resetsAtMs, anthropicResetAtMs === null
       ? diagnostics : { ...diagnostics, anthropicResetAtMs });
+    if (subscription?.shared) result.diagnostics[CLAUDE_SHARED_QUOTA] = subscription.deadline;
     if (skipAccountRetry) result.skipAccountRetry = true;
     if (upstreamNoRetry() || hasIncurredUsage(incurredUsage)) result.response.headers.set("x-should-retry", "false");
     if (["antigravity", "gemini-cli", "gemini"].includes(provider) &&
@@ -1016,10 +1127,20 @@ export async function handleChatCore({
     return result;
   }
 
+  // Only the final dispatch can authorize restoration of a wire alias.
+  if (copilotNamespaces) toolNameMap = withNativeFunctionNamespaces(toolNameMap, copilotNamespaces);
+  if (grokToolNames) {
+    toolNameMap ??= new Map();
+    for (const [wire, name] of grokToolNames) if (!toolNameMap.has(wire)) toolNameMap.set(wire, name);
+  }
   // HTTP 200 can still carry a quota error inside JSON or SSE. Anchor a
   // relative header to receipt, not to the end of a long stream.
   const openCodeReset = openCode && openCodeRetryAt(providerResponse);
   const withQuotaHeader = result => {
+    if (result.success && provider === "anthropic" && credentials?.apiKey && !proxyOptions.vercelRelayUrl &&
+        sourceFormat === FORMATS.CLAUDE && providerResponseFormat === FORMATS.CLAUDE) {
+      preserveAnthropicRateLimitHeaders(result.response, providerResponse, providerUrl);
+    }
     if (openCodeReset && result.status === 429 && result.diagnostics?.[OPENCODE_QUOTA]) {
       const seconds = Math.ceil((openCodeReset - Date.now()) / 1000);
       if (seconds > 0) {
@@ -1030,12 +1151,13 @@ export async function handleChatCore({
     }
     return result;
   };
-  const sharedCtx = { onActivity: pendingAttempt?.touch, provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, serviceTier: responseServiceTier(), usageEventId, usageTimestamp, pxpipe: pxpipeSummary, reqTag, log };
+  const sharedCtx = { onActivity: pendingAttempt?.touch, provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest,
+    onRequestSuccess: compactOperation ? null : onRequestSuccess, serviceTier: responseServiceTier(), usageEventId, usageTimestamp, pxpipe: pxpipeSummary, reqTag, log };
   const appendLog = (extra) => appendRequestLog({ model, provider, connectionId, ...extra }).catch(() => { });
   const finishBufferedResult = result => {
     if (result.success !== false) {
       result.contextWindow = capabilities.contextWindow;
-      return result;
+      return withQuotaHeader(result);
     }
     if (provider !== "codex") {
       // A failed conversion after HTTP success may already have incurred
@@ -1086,21 +1208,14 @@ export async function handleChatCore({
   }
 
   // Streaming response
-  const reportStreamFailure = openCodeReset && onStreamFailed
-    ? failure => onStreamFailed(failure.status === 429 && openCodeReset > Date.now()
-      ? { ...failure, resetsAtMs: openCodeReset } : failure) : onStreamFailed;
-  const { onStreamComplete: recordCompletion, onStreamAborted: recordAbort, streamDetailId } = buildOnStreamComplete({ ...sharedCtx, onStreamFailed: reportStreamFailure });
-  const onStreamAborted = bindRequestLogContext(recordAbort);
-  const onStreamComplete = bindRequestLogContext((...args) => {
-    pendingAttempt?.finish();
-    return recordCompletion(...args);
-  });
-  const result = await handleStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, userAgent, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, onStreamAborted, streamDetailId });
+  const receipts = bindStreamReceipts(sharedCtx, onStreamFailed, openCodeReset, pendingAttempt);
+  const result = await handleStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat,
+    userAgent, reqLogger, toolNameMap, customToolNames, streamController, ...receipts });
   if (((forceNodeStream || openCode) && !result.success) || upstreamNoRetry()) result.response.headers.set("x-should-retry", "false");
   // Transfer ownership only for a live body. Setup errors and a stream
   // which already ended are released by the caller's normal finally path.
   if (result.success) result.contextWindow = capabilities.contextWindow;
-  if (result.success && onStreamOpen && streamController.isConnected()) closeAccountStream = onStreamOpen();
+  if (result.success && onStreamOpen && streamController.isConnected()) streamController.trackLoad(onStreamOpen);
   return withQuotaHeader(result);
 }
 

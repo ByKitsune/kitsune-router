@@ -4,7 +4,8 @@ import { getModelUpstreamId } from "../../open-sse/config/providerModels.js";
 
 // Only mock persisted settings; the real registry, capability resolver and
 // dashboard serializer run, with no database or authenticated provider traffic.
-const storage = vi.hoisted(() => ({ getModelAliases: vi.fn(), getCustomModels: vi.fn(), getDisabledModels: vi.fn() }));
+const storage = vi.hoisted(() => ({ getModelAliases: vi.fn(), getCustomModels: vi.fn(), getDisabledModels: vi.fn(),
+  getProviderConnections: async () => [], getProviderNodes: async () => [] }));
 vi.mock("@/models", () => storage);
 vi.mock("@/lib/disabledModelsDb", () => storage);
 const { GET } = await import("@/app/api/models/route.js");

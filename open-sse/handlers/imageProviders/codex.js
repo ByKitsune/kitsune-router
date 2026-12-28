@@ -1,6 +1,7 @@
 // Native Codex Images requests. Legacy Responses SSE decoding remains accepted.
 import { randomUUID } from "node:crypto";
-import { decodeImageBase64, imageProviderDenial, nowSec, reportedImageUsage } from "./_base.js";
+import { imageProviderDenial, nowSec, reportedImageUsage } from "./_base.js";
+import { failedImageState, imageResultMime, missingImage, validateImageResult } from "./results.js";
 import { IMAGE_RESPONSE_BODY_TIMEOUT_MS, MAX_IMAGE_RESPONSE_BYTES } from "../../config/mediaConfig.js";
 import { imageFailureStatus } from "./lifecycle.js";
 import { CODEX_USER_AGENT, CODEX_CLI_VERSION } from "../../config/clientVersions.js";
@@ -30,9 +31,9 @@ function normalizeResponsesUsage(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.estimated === true) return null;
   const input = raw.input_tokens ?? raw.prompt_tokens;
   const output = raw.output_tokens ?? raw.completion_tokens;
-  if (input === undefined && output === undefined) return reportedImageUsage({ usage: raw });
+  if (input === undefined || output === undefined) return reportedImageUsage({ usage: raw });
   if (!Number.isSafeInteger(input) || input < 0 || !Number.isSafeInteger(output) || output < 0 ||
-      !Number.isSafeInteger(input + output) || input + output <= 0 ||
+      !Number.isSafeInteger(input + output) || (input + output === 0 && raw.total_tokens !== 0) ||
       (raw.total_tokens !== undefined && raw.total_tokens !== input + output)) return null;
   const usage = { prompt_tokens: input, completion_tokens: output, total_tokens: input + output };
   const cached = raw.input_tokens_details?.cached_tokens ?? raw.prompt_tokens_details?.cached_tokens;
@@ -49,16 +50,17 @@ function normalizeResponsesUsage(raw) {
   return usage;
 }
 
-function imageResult({ imageB64, usage }) {
+function imageResult({ images, usage }) {
   return {
     created: nowSec(),
-    data: [{ b64_json: imageB64 }],
+    data: images,
     ...(usage && { usage: {
       input_tokens: usage.prompt_tokens,
       output_tokens: usage.completion_tokens,
       total_tokens: usage.total_tokens,
       ...(usage.cached_tokens !== undefined && { input_tokens_details: { cached_tokens: usage.cached_tokens } }),
       ...(usage.reasoning_tokens !== undefined && { output_tokens_details: { reasoning_tokens: usage.reasoning_tokens } }),
+      ...(usage.cost !== undefined && { cost: usage.cost }),
     } }),
   };
 }
@@ -80,7 +82,7 @@ function createImageReader(response, { log, clientSignal, onUsage, onAccessDenie
   let pending = null;
   let eof = false;
   let terminal = false;
-  let imageB64 = null;
+  let images = [];
   let usage = null;
   let failed = false;
   let failure = null;
@@ -102,26 +104,43 @@ function createImageReader(response, { log, clientSignal, onUsage, onAccessDenie
     if (next && typeof tier === "string" && /^[a-z_0-9-]{1,40}$/i.test(tier)) next.actualServiceTier = tier;
     if (next && (!usage || !next.token_counts_partial || usage.token_counts_partial)) usage = next;
     const responseState = data?.response?.status;
-    if (["response.failed", "response.incomplete", "response.cancelled", "error"].includes(eventName) ||
-        ["response.failed", "response.incomplete", "response.cancelled", "error"].includes(data.type) ||
-        ["failed", "incomplete", "cancelled"].includes(responseState) || data.error || data?.response?.error) {
+    if (["response.failed", "response.incomplete", "response.cancelled", "response.canceled", "error"].includes(eventName) ||
+        ["response.failed", "response.incomplete", "response.cancelled", "response.canceled", "error"].includes(data.type) ||
+        ["failed", "incomplete", "cancelled", "canceled"].includes(responseState) || data.error || data?.response?.error ||
+        data.success === false || data.response?.success === false) {
       failed = true;
       const raw = data?.response?.error || data.error || data?.response?.incomplete_details || data;
       // A finish reason can signal a content filter, never a credential hold.
       const denial = raw === data?.response?.incomplete_details
         ? requestRefusalDetails({ code: raw.reason }, "codex")
-        : imageProviderDenial("codex", { type: "error", error: raw });
+        : imageProviderDenial("codex", { type: "error", error: raw }, response.headers);
       const diagnostic = denial || parseUpstreamErrorBody(response, JSON.stringify({ error: raw }));
-      const message = denial?.message || `Codex did not return a completed image.${diagnostic.message ? ` ${diagnostic.message}` : ""}`;
+      const message = denial && denial.status !== 502 ? denial.message
+        : `Codex did not return a completed image.${diagnostic.message ? ` ${diagnostic.message}` : ""}`;
       failure ||= Object.assign(new Error(message), { ...diagnostic, message });
       terminal = true;
     } else {
-      const acceptImage = item => {
-        if (item?.type === "image_generation_call" && decodeImageBase64(item.result)) imageB64 = item.result;
+      const collect = (items, target) => {
+        for (const item of items) {
+          if (item?.type !== "image_generation_call") continue;
+          if (failedImageState(item)) {
+            failed = true;
+            failure ||= missingImage();
+          }
+          target.push({ b64_json: item.result, ...(item.generation_id != null && { generation_id: item.generation_id }) });
+        }
       };
-      if (eventName === "response.output_item.done") acceptImage(data.item);
+      if (eventName === "response.output_item.done") collect([data.item], images);
       if (["response.completed", "response.done"].includes(eventName) || ["response.completed", "response.done"].includes(data.type)) {
-        for (const item of data?.response?.output || data?.output || []) acceptImage(item);
+        // A terminal snapshot repeats completed items; do not append it as
+        // another generation or overwrite several outputs with the last one.
+        const snapshot = [];
+        collect(data?.response?.output ?? data?.output ?? [], snapshot);
+        if (snapshot.length) images = snapshot;
+        if (failedImageState(data.response)) {
+          failed = true;
+          failure ||= missingImage();
+        }
         terminal = true;
       }
     }
@@ -138,7 +157,7 @@ function createImageReader(response, { log, clientSignal, onUsage, onAccessDenie
       lastProgress = Date.now();
       frames.push(["progress", { stage, bytesReceived }]);
     }
-    if (!failed && eventName === "response.image_generation_call.partial_image" && typeof data.partial_image_b64 === "string" && data.partial_image_b64) {
+    if (!failed && eventName === "response.image_generation_call.partial_image" && imageResultMime(data.partial_image_b64)) {
       frames.push(["partial_image", { b64_json: data.partial_image_b64, index: data.partial_image_index }]);
     }
     return frames;
@@ -161,6 +180,10 @@ function createImageReader(response, { log, clientSignal, onUsage, onAccessDenie
       }
       if (!terminal) for (const event of parser.end()) { processEvent(event); if (terminal) break; }
     } catch (error) { failed = true; failure ||= imageStreamError(response, error); }
+    if (!failed && status === "success") {
+      try { validateImageResult({ data: images }); }
+      catch (error) { failed = true; failure = error; }
+    }
     pending?.return?.();
     pending = null;
     parser.reset();
@@ -171,10 +194,14 @@ function createImageReader(response, { log, clientSignal, onUsage, onAccessDenie
     // Keep the durable accounting acknowledgment, without coupling it to a
     // potentially unbounded source-cancellation acknowledgment.
     void Promise.resolve().then(async () => {
-      if (failure?.[ACCESS_DECISION] && status !== "aborted" && !clientSignal?.aborted) await onAccessDenied?.(failure[ACCESS_DECISION]);
-      if (usage && onUsage) {
-        const finalStatus = clientSignal?.aborted ? imageFailureStatus(clientSignal)
-          : status === "aborted" ? "aborted" : failed || !imageB64 ? "error" : status;
+      const finalStatus = clientSignal?.aborted ? imageFailureStatus(clientSignal)
+        : status === "aborted" ? "aborted" : failed || !images.length ? "error" : status;
+      if (failure?.[ACCESS_DECISION] && status !== "aborted" && !clientSignal?.aborted) {
+        await Promise.all([
+          usage && onUsage?.(structuredClone(usage), { status: finalStatus }),
+          onAccessDenied?.(failure[ACCESS_DECISION]),
+        ]);
+      } else if (usage && onUsage) {
         if (finalStatus === "success") await onUsage(structuredClone(usage));
         else await onUsage(structuredClone(usage), { status: finalStatus });
       }
@@ -194,7 +221,7 @@ function createImageReader(response, { log, clientSignal, onUsage, onAccessDenie
     await completion;
     if (abortReason) throw abortReason;
     clientSignal?.throwIfAborted();
-    return { done: true, imageB64, usage, failed, error: failure };
+    return { done: true, images, usage, failed, error: failure };
   };
   clientSignal?.addEventListener("abort", onAbort, { once: true });
   if (clientSignal?.aborted) onAbort();
@@ -204,7 +231,7 @@ function createImageReader(response, { log, clientSignal, onUsage, onAccessDenie
       try {
         while (true) {
           if (terminal || (eof && !pending)) {
-            await finish(imageB64 && !failed ? "success" : "error", undefined, !eof);
+            await finish(images.length && !failed ? "success" : "error", undefined, !eof);
             return done();
           }
           if (pending) {
@@ -246,7 +273,7 @@ function buildSseResponse(providerResponse, options) {
           for (const [event, data] of chunk.frames) controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
           return;
         }
-        if (chunk.imageB64 && !chunk.failed) {
+        if (chunk.images.length && !chunk.failed) {
           if (options.onRequestSuccess) await options.onRequestSuccess();
           options.clientSignal?.throwIfAborted();
           controller.enqueue(encoder.encode(`event: done\ndata: ${JSON.stringify(imageResult(chunk))}\n\n`));
@@ -274,6 +301,7 @@ function buildSseResponse(providerResponse, options) {
 
 export default {
   stream: true,
+  responseFormat: "b64_json",
   buildUrl: (_model, _credentials, body) => codexImagesUrl(body),
   buildHeaders: (creds) => {
     const accountId = creds?.providerSpecificData?.workspaceId || creds?.providerSpecificData?.chatgptAccountId || creds?.providerSpecificData?.accountId || decodeAccountId(creds?.idToken);
@@ -294,11 +322,18 @@ export default {
   async parseResponse(response, options = {}) {
     if (!response.headers.get("content-type")?.includes("text/event-stream")) return parseNativeCodexImage(response, options);
     if (options.streamToClient) return { sseResponse: buildSseResponse(response, options) };
-    const session = createImageReader(response, { ...options, onAccessDenied: undefined });
+    const session = createImageReader(response, { ...options, onAccessDenied: undefined,
+      // A buffered binary request can still fail after the final upstream
+      // frame (e.g. multiple images). Let the core decide terminal success.
+      onUsage: options.deferUsage ? (usage, terminal) => {
+        if (terminal) return options.onUsage?.(usage, terminal);
+        options.observeUsage?.({ usage, service_tier: usage.actualServiceTier });
+      } : options.onUsage,
+    });
     while (true) {
       const result = await session.next();
       if (!result.done) continue;
-      if (!result.imageB64 || result.failed) throw result.error || Object.assign(new Error("Codex did not return a completed image."), { code: "image_not_returned" });
+      if (!result.images.length || result.failed) throw result.error || missingImage();
       return imageResult(result);
     }
   },

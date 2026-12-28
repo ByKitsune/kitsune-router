@@ -7,7 +7,7 @@ import Image from "next/image";
 import { usePathname } from "next/navigation";
 import { LayoutGroup, motion, useReducedMotion } from "motion/react";
 import * as Tooltip from "@radix-ui/react-tooltip";
-import { ArrowUpCircle, ArrowUpRight, ChevronDown, PanelLeftClose, PanelLeftOpen, Search, X } from "lucide-react";
+import { ArrowUpCircle, ArrowUpRight, ChevronDown, Contrast, PanelLeftClose, PanelLeftOpen, Search, X } from "lucide-react";
 import { cn } from "@/shared/utils/cn";
 import { APP_CONFIG, BRAND, UPDATER_CONFIG } from "@/shared/constants/config";
 import { useGatewayShutdown } from "@/shared/hooks/useGatewayShutdown.js";
@@ -16,9 +16,9 @@ import NavigationIcon from "./navigation/NavigationIcon";
 import { findNavigationRoute, getNavigationGroups, isNavigationRoute } from "./navigation/dashboardNavigation";
 import "./navigation/sidebar.css";
 
-export default function Sidebar({ onClose, collapsed = false, onToggleCollapsed, onOpenSearch, enableTranslator = false }) {
+export default function Sidebar({ onClose, collapsed = false, onToggleCollapsed, onOpenSearch, enableTranslator = false, reduceEffects = false, onToggleEffects }) {
   const pathname = usePathname();
-  const reduceMotion = useReducedMotion();
+  const reduceMotion = useReducedMotion() || reduceEffects;
   const navigationId = useId();
   const compact = collapsed && !onClose;
   const groups = getNavigationGroups({ enableTranslator });
@@ -38,7 +38,9 @@ export default function Sidebar({ onClose, collapsed = false, onToggleCollapsed,
   const mediaDialogId = useId();
   const mediaTitleId = useId();
   const mediaDialog = useRef(null);
-  const navigationScroll = useRef(null);
+  const navigation = useRef(null);
+  const collapseControl = useRef(null);
+  const returnToToggle = useRef(false);
   const updateTitleId = useId();
   const updateDialog = useRef(null);
   const shutdownTimer = useRef(null);
@@ -51,32 +53,31 @@ export default function Sidebar({ onClose, collapsed = false, onToggleCollapsed,
     clearInterval(shutdownTimer.current);
   }, []);
 
+  const toggleCollapsed = () => {
+    returnToToggle.current = true;
+    onToggleCollapsed();
+  };
+
   useEffect(() => {
-    let frame;
-    const revealCurrentDestination = () => {
-      cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(() => {
-        const viewport = navigationScroll.current;
-        if (!viewport?.getClientRects().length) return;
-        const active = Array.from(viewport.querySelectorAll(".dashboard-nav-link.is-active"))
-          .find(element => element.getClientRects().length);
-        if (!active) return;
-        const bounds = viewport.getBoundingClientRect();
-        const item = active.getBoundingClientRect();
-        const delta = item.top < bounds.top ? item.top - bounds.top - 8
-          : item.bottom > bounds.bottom ? item.bottom - bounds.bottom + 8 : 0;
-        if (delta) viewport.scrollBy({ top: delta, behavior: "instant" });
-      });
-    };
-    // The drawer is opened by its parent's effect; the next frame sees its
-    // actual scroll viewport. Only the menu scrolls, without taking focus.
-    revealCurrentDestination();
-    window.addEventListener("resize", revealCurrentDestination);
-    return () => {
-      cancelAnimationFrame(frame);
-      window.removeEventListener("resize", revealCurrentDestination);
-    };
-  }, [pathname, compact, enableTranslator]);
+    if (returnToToggle.current) {
+      returnToToggle.current = false;
+      collapseControl.current?.focus({ preventScroll: true });
+    }
+    const nav = navigation.current;
+    // A late update notice, drawer opening or translated footer can resize the
+    // lists without a window resize. Keep keyboard focus ahead of route state.
+    const observer = new ResizeObserver(entries => {
+      if (!nav.getClientRects().length) return;
+      const current = nav.querySelector('[aria-current="page"]');
+      const destination = current?.closest("[hidden]") ? nav.querySelector(".dashboard-media-trigger") : current;
+      for (const { target: list } of entries) {
+        const target = list.contains(document.activeElement) ? document.activeElement : destination;
+        if (list.contains(target)) target.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+      }
+    });
+    for (const list of nav.children) observer.observe(list);
+    return () => observer.disconnect();
+  }, [pathname, compact, enableTranslator, mediaOpen]);
 
   useEffect(() => {
     const dialog = updateDialog.current;
@@ -94,13 +95,16 @@ export default function Sidebar({ onClose, collapsed = false, onToggleCollapsed,
     return () => window.removeEventListener("resize", closeMedia);
   }, []);
 
-  // Lazy check for new npm version on mount
+  // The installed launcher can change independently of the running bundle.
   useEffect(() => {
-    fetch("/api/version")
-      .then(res => res.json())
-      .then(data => { if (data.hasUpdate) setUpdateInfo(data); })
+    const controller = new AbortController();
+    fetch("/api/version", { cache: "no-store", signal: controller.signal })
+      .then(res => res.ok ? res.json() : null)
+      .then(data => { if (!controller.signal.aborted && data) setUpdateInfo(data); })
       .catch(() => {});
+    return () => controller.abort();
   }, []);
+  const installedVersion = updateInfo?.currentVersion || APP_CONFIG.version;
 
   // Open manual update panel (no countdown yet — user must click Copy to trigger shutdown)
   const handleUpdate = () => {
@@ -161,7 +165,9 @@ export default function Sidebar({ onClose, collapsed = false, onToggleCollapsed,
     return (
       <NavigationHint key={item.id} text={item.label} enabled={iconOnly}>
         <Link href={item.href} onNavigate={() => { mediaDialog.current?.close(); onClose?.(); }} aria-label={iconOnly ? item.label : undefined} aria-current={active ? "page" : undefined} className={cn("dashboard-nav-link", isNested && "dashboard-nav-link-nested", active && "is-active")}>
-          {active && !inMediaDialog && <motion.span aria-hidden="true" layoutId="navigation-active" className="dashboard-nav-active-surface" transition={{ duration: reduceMotion ? 0 : 0.16, ease: "easeOut" }} />}
+          {active && !inMediaDialog && (reduceMotion
+            ? <span aria-hidden="true" className="dashboard-nav-active-surface" />
+            : <motion.span aria-hidden="true" layoutId="navigation-active" className="dashboard-nav-active-surface" transition={{ duration: 0.16, ease: "easeOut" }} />)}
           <NavigationIcon name={item.icon} size={isNested ? 17 : 19} strokeWidth={active ? 2 : 1.7} className="shrink-0" />
           <span className="dashboard-nav-label">{item.label}</span>
           <NavigationPending />
@@ -198,13 +204,13 @@ export default function Sidebar({ onClose, collapsed = false, onToggleCollapsed,
               <span className="mt-0.5 block text-[10px] font-medium text-text-muted">Your models. Your routes.</span>
             </span>
           </Link>
-          {onClose ? <button type="button" onClick={onClose} aria-label="Close navigation" className="dashboard-sidebar-icon-button"><X size={19} aria-hidden="true" /></button> : !compact && onToggleCollapsed && <button type="button" onClick={onToggleCollapsed} aria-label="Collapse navigation" title="Collapse navigation" className="dashboard-sidebar-icon-button"><PanelLeftClose size={18} aria-hidden="true" /></button>}
+          {onClose ? <button type="button" onClick={onClose} aria-label="Close navigation" className="dashboard-sidebar-icon-button"><X size={19} aria-hidden="true" /></button> : !compact && onToggleCollapsed && <button ref={collapseControl} type="button" onClick={toggleCollapsed} aria-label="Collapse navigation" title="Collapse navigation" className="dashboard-sidebar-icon-button"><PanelLeftClose size={18} aria-hidden="true" /></button>}
         </div>
         {onOpenSearch && <div className="dashboard-sidebar-search-slot"><NavigationHint enabled={compact} text="Find a page"><button type="button" onClick={onOpenSearch} aria-label="Find a page" aria-haspopup="dialog" aria-keyshortcuts="Control+k Meta+k" className="dashboard-sidebar-search"><Search size={17} aria-hidden="true" /><span className="dashboard-nav-label">Find a page</span><kbd aria-hidden="true">K</kbd></button></NavigationHint></div>}
 
         <LayoutGroup id={navigationId}>
-          <nav aria-label="Dashboard navigation" className="flex min-h-0 flex-1 flex-col">
-          <div ref={navigationScroll} className="dashboard-sidebar-nav min-h-0 flex-1 overflow-y-auto overscroll-contain custom-scrollbar">
+          <nav ref={navigation} aria-label="Dashboard navigation" className="flex min-h-0 flex-1 flex-col">
+          <div className="dashboard-sidebar-nav min-h-0 flex-1 overflow-y-auto overscroll-contain custom-scrollbar">
             {groups.filter(group => group.id !== "preferences").map(group => (
               <section key={group.id} aria-labelledby={`${navigationId}-${group.id}`} className="dashboard-nav-group" data-active-group={activeItem?.groupId === group.id ? "true" : undefined}>
                 <p id={`${navigationId}-${group.id}`} className="dashboard-nav-group-label">{group.label}</p>
@@ -220,11 +226,25 @@ export default function Sidebar({ onClose, collapsed = false, onToggleCollapsed,
             ))}
           </div>
           <div className="dashboard-sidebar-footer shrink-0">
-            {updateInfo && <div className="dashboard-sidebar-update"><NavigationHint enabled={compact} text="Update options"><button type="button" aria-label="Update options" onClick={() => setShowUpdateModal(true)} className="dashboard-nav-link w-full text-left"><ArrowUpCircle size={19} aria-hidden="true" /><span className="dashboard-nav-label">Update available <span className="block text-[10px] font-normal">v{updateInfo.latestVersion}</span></span><span aria-hidden="true" className="dashboard-update-dot" /></button></NavigationHint>{!compact && <><button type="button" onClick={copyCommand} className="dashboard-sidebar-copy-command">Copy command</button>{!isUpdating && copyFeedback && <p className="px-3 pb-2 text-xs leading-5 text-text-muted" role="status">{copyFeedback}</p>}</>}</div>}
+            {updateInfo?.hasUpdate && <div className="dashboard-sidebar-update"><NavigationHint enabled={compact} text="Update options"><button type="button" aria-label="Update options" onClick={() => setShowUpdateModal(true)} className="dashboard-nav-link w-full text-left"><ArrowUpCircle size={19} aria-hidden="true" /><span className="dashboard-nav-label">Update available <span className="block text-[10px] font-normal">v{updateInfo.latestVersion}</span></span><span aria-hidden="true" className="dashboard-update-dot" /></button></NavigationHint>{!compact && <><button type="button" onClick={copyCommand} className="dashboard-sidebar-copy-command">Copy command</button>{!isUpdating && copyFeedback && <p className="px-3 pb-2 text-xs leading-5 text-text-muted" role="status">{copyFeedback}</p>}</>}</div>}
             {groups.find(group => group.id === "preferences").items.map(item => renderNavLink(item))}
             <NavigationHint enabled={compact} text="Documentation"><a href={BRAND.docsUrl} aria-label={compact ? "Documentation" : undefined} className="dashboard-nav-link"><NavigationIcon name="book" size={19} strokeWidth={1.7} /><span className="dashboard-nav-label">Documentation</span><ArrowUpRight size={14} aria-hidden="true" className="dashboard-nav-external shrink-0 text-text-subtle" /></a></NavigationHint>
-            {compact && onToggleCollapsed && <NavigationHint enabled text="Expand navigation"><button type="button" onClick={onToggleCollapsed} aria-label="Expand navigation" className="dashboard-nav-link dashboard-sidebar-expand"><PanelLeftOpen size={19} aria-hidden="true" /></button></NavigationHint>}
-            <div className="dashboard-sidebar-meta"><a href={BRAND.sponsorUrl} className="dashboard-sidebar-sponsor rounded underline-offset-4 hover:text-primary hover:underline">By {BRAND.organization}</a><span className="font-mono">v{APP_CONFIG.version}</span></div>
+            {onToggleEffects && <NavigationHint enabled={compact} text="Reduce visual effects">
+              <button type="button" role="switch" aria-label="Reduce visual effects" aria-checked={reduceEffects} onClick={onToggleEffects} className="dashboard-nav-link dashboard-effects-toggle">
+                <Contrast size={19} aria-hidden="true" />
+                <span className="dashboard-nav-label">Reduce visual effects</span>
+                {!compact && <span className="dashboard-effects-indicator" aria-hidden="true" />}
+              </button>
+            </NavigationHint>}
+            {compact && onToggleCollapsed && <NavigationHint enabled text="Expand navigation"><button ref={collapseControl} type="button" onClick={toggleCollapsed} aria-label="Expand navigation" className="dashboard-nav-link dashboard-sidebar-expand"><PanelLeftOpen size={19} aria-hidden="true" /></button></NavigationHint>}
+            <div className="dashboard-sidebar-meta">
+              <a href={BRAND.sponsorUrl} className="dashboard-sidebar-sponsor rounded underline-offset-4 hover:text-primary hover:underline">By {BRAND.organization}</a>
+              <span className="font-mono text-right">
+                {installedVersion === APP_CONFIG.version ? `v${installedVersion}` : (
+                  <>Installed v{installedVersion}<br />Running v{APP_CONFIG.version}</>
+                )}
+              </span>
+            </div>
           </div>
           </nav>
         </LayoutGroup>
@@ -239,7 +259,7 @@ export default function Sidebar({ onClose, collapsed = false, onToggleCollapsed,
         <nav aria-label="Media provider navigation">{media.children.map(child => renderNavLink(child, false, true))}</nav>
       </dialog>
 
-      <dialog
+      {updateInfo?.hasUpdate && <dialog
         ref={updateDialog}
         aria-labelledby={updateTitleId}
         className="dashboard-update-dialog m-auto rounded-2xl border border-border-subtle shadow-elevated max-h-[calc(100dvh-32px)] w-[calc(100vw-32px)] max-w-lg overflow-y-auto overscroll-contain bg-surface p-6 text-text-main backdrop:bg-black/50 backdrop:overflow-hidden backdrop:overscroll-contain sm:p-8"
@@ -271,7 +291,7 @@ export default function Sidebar({ onClose, collapsed = false, onToggleCollapsed,
             shutdown={shutdown}
           />
         )}
-      </dialog>
+      </dialog>}
     </Tooltip.Provider>
   );
 }
@@ -282,6 +302,8 @@ Sidebar.propTypes = {
   onToggleCollapsed: PropTypes.func,
   onOpenSearch: PropTypes.func,
   enableTranslator: PropTypes.bool,
+  reduceEffects: PropTypes.bool,
+  onToggleEffects: PropTypes.func,
 };
 
 function NavigationHint({ text, enabled, children }) {

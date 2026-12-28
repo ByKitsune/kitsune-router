@@ -2,6 +2,7 @@ import { KILOCODE_CONFIG, KIMCHI_CONFIG } from "@/lib/oauth/constants/oauth";
 import { OLLAMA_USAGE_CONFIG } from "open-sse/config/ollamaUsageConfig.js";
 import { buildClineHeaders } from "@/shared/utils/clineAuth";
 import { discardProbe } from "@/lib/network/probeResponse.js";
+import { AI_PROVIDERS } from "@/shared/constants/providers.js";
 import { PROVIDERS, PROVIDER_OAUTH, resolveOllamaLocalHost, resolveXiaomiTokenplanBaseUrl } from "open-sse/config/providers.js";
 import { assertValidAwsRegion } from "open-sse/config/awsRegions.js";
 import { KITSUNE_API_USER_AGENT, KIMCHI_USER_AGENT, QODER_CLI_USER_AGENT, PUBLIC_API_ORIGINS } from "open-sse/config/clientVersions.js";
@@ -154,10 +155,18 @@ function accountProbe(connection, oauth) {
         "Cosy-Version": QODER_IDE_VERSION, "Cosy-ClientType": QODER_CLIENT_TYPE },
         body: JSON.stringify({ personal_token: token.startsWith("pt-") ? token : `pt-${token}` }),
         accepts: body => validToken(body?.token) };
-    case "perplexity-web": return { url: "https://www.perplexity.ai/api/auth/session",
-      auth: { Cookie: `__Secure-next-auth.session-token=${token.replace(/^__Secure-next-auth\.session-token=/, "")}` },
-      accepts: body => hasIdentity(body?.user) };
-    case "openrouter": return { url: "https://openrouter.ai/api/v1/auth/key", accepts: body => typeof body?.data?.label === "string" };
+    case "perplexity-web": {
+      const value = token.replace(/^__Secure-next-auth\.session-token=/, "");
+      if (!value || /[;\s]/.test(value)) return null;
+      return { url: "https://www.perplexity.ai/api/auth/session", auth: { Cookie: `__Secure-next-auth.session-token=${value}` },
+        accepts: body => hasIdentity(body?.user) };
+    }
+    // Both Perplexity products use the versioned model list. Sonar's legacy
+    // unversioned route returns 404, which says nothing about the key.
+    case "perplexity": return { url: "https://api.perplexity.ai/v1/models", catalog: true };
+    case "openrouter": return { url: "https://openrouter.ai/api/v1/auth/key", accepts: body => typeof body?.data?.label === "string" && !!body.data.label.trim() };
+    case "xquik": return { url: AI_PROVIDERS.xquik.searchConfig.validateUrl, auth: { "x-api-key": token },
+      accepts: body => decimal(body.credits) || decimal(body.balance) };
     case "cloudflare-ai":
       if (!/^[a-z0-9_-]{1,128}$/i.test(data.accountId || "")) return { invalidUrl: true };
       return { url: `https://api.cloudflare.com/client/v4/accounts/${data.accountId}/ai/models/search`,
@@ -177,6 +186,21 @@ function accountProbe(connection, oauth) {
       const base = normalizeProviderNodeBaseUrl(resolveOllamaLocalHost(connection));
       if (!base) return { invalidUrl: true };
       return { url: `${base}/api/tags`, custom: true, catalog: true, auth: token ? bearer(token) : {} };
+    }
+    case "selfhosted-embedding":
+    case "selfhosted-tts":
+    case "selfhosted-stt": {
+      const entry = AI_PROVIDERS[provider];
+      // Only standard OpenAI audio paths imply a sibling model catalog.
+      // Never send a transcription/synthesis request just to test a key.
+      const stt = provider === "selfhosted-stt";
+      const tts = provider === "selfhosted-tts";
+      const base = normalizeProviderNodeBaseUrl(data.baseUrl || entry.sttConfig?.baseUrl || entry.ttsConfig?.baseUrl,
+        tts ? "/audio/speech" : stt ? "" : "/embeddings");
+      if (!base) return { invalidUrl: true };
+      if (stt && !base.endsWith("/audio/transcriptions")) return null;
+      const root = stt ? base.slice(0, -"/audio/transcriptions".length) : tts && !base.endsWith("/v1") ? `${base}/v1` : base;
+      return { url: `${root}/models`, catalog: true, custom: true };
     }
     case "xiaomi-tokenplan": return { url: `${resolveXiaomiTokenplanBaseUrl(connection)}/models`, catalog: true };
     // A public catalog cannot verify a saved key.
@@ -202,16 +226,16 @@ export async function checkAccount(connection, context, oauth) {
     if (oauth) return inconclusive("OpenCode verification requires an API key.", 400);
     const result = await validateOpenCodeKey(provider, apiKey,
       (url, init) => fetchProbe(url, init, { ...context, signal: init.signal }), { signal: context.signal });
-    // Read access alone cannot release inference backoff or establish availability.
-    // testSingleConnection omits skipped from the report and skips the health write.
-    if (result.valid && (result.code || connection.backoffLevel > 0)) return { ...result, skipped: true };
+    // The read actually ran, but cannot release inference backoff or establish
+    // availability. Keep this write veto separate from a skipped check.
+    if (result.valid && (result.code || connection.backoffLevel > 0)) return { ...result, skipHealth: true };
     return result;
   }
   if (oauth && (provider === "gemini-cli" || provider === "antigravity")) {
     return probeCloudCodeAssistAccess(connection, context);
   }
   const spec = accountProbe(connection, oauth);
-  if (!spec) return inconclusive("Read-only credential verification is not supported for this provider.", 400);
+  if (!spec) return { ...inconclusive("Read-only credential verification is not supported for this provider.", 400), code: "probe_unsupported" };
   if (spec.invalidUrl) return inconclusive(PROVIDER_NODE_URL_ERROR, 400);
   const headers = { Accept: "application/json", ...spec.headers, ...(spec.auth ?? bearer(oauth ? accessToken : apiKey)) };
   const response = await fetchProbe(spec.url, { headers, ...(spec.body && { method: "POST", body: spec.body }) }, context, spec.custom);
@@ -234,6 +258,7 @@ export async function checkAccount(connection, context, oauth) {
     return status === 200 ? invalidData() : httpFailure(status, oauth);
   }
   if (status !== 200) return httpFailure(status, oauth);
-  if (!body || body.error || body.success === false) return invalidData();
-  return (spec.catalog ? catalogRows(body) : spec.accepts(body)) ? success() : invalidData();
+  if (!body || body.error || body.type === "error" || body.success === false || Number(body.code) >= 400 || Number(body.status) >= 400) return invalidData();
+  if (spec.catalog) return catalogRows(body) ? { ...success(), verification: "catalog" } : invalidData();
+  return spec.accepts(body) ? success() : invalidData();
 }

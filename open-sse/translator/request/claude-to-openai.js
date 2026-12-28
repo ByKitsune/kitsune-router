@@ -1,13 +1,14 @@
 import { register } from "../index.js";
-import { FORMATS } from "../formats.js";
+import { FORMATS, isGoogleFormat } from "../formats.js";
 import { adjustMaxTokens, requiresMaxCompletionTokens } from "../formats/maxTokens.js";
-import { visibleResponseContent } from "../formats/responsesApi.js";
+import { isHostedWebSearchTool, visibleResponseContent } from "../formats/responsesApi.js";
 import { encodeDataUri } from "../concerns/image.js";
-import { ROLE, OPENAI_BLOCK, CLAUDE_BLOCK, RESPONSES_ITEM, TOOL_ERROR_PREFIX } from "../schema/index.js";
+import { ROLE, OPENAI_BLOCK, CLAUDE_BLOCK, RESPONSES_ITEM, RESPONSES_TOOL, TOOL_ERROR_PREFIX } from "../schema/index.js";
 import { collapseTextParts } from "../concerns/message.js";
 import { splitToolResultContent } from "../concerns/multimodal.js";
 import { cleanClaudeBlocks, claudeToolInput } from "../concerns/claudeContent.js";
 import { bridgeToolResult, claudeToolBatch } from "../concerns/toolCall.js";
+import { retainGoogleCallMetadata } from "../concerns/thoughtSignature.js";
 import { claudeToolChoice, normalizeClaudeToolSchema } from "../concerns/claudeToolSchema.js";
 import { getCapabilitiesForModel } from "../../providers/capabilities.js";
 import { PROVIDERS } from "../../providers/index.js";
@@ -16,24 +17,23 @@ function unsupported(param, message) {
   throw Object.assign(new Error(message), { code: "unsupported_parameter", param });
 }
 
-function stripAnthropicBillingHeader(text) {
-  if (typeof text !== "string") return "";
-  return text.replace(/^x-anthropic-billing-header:[^\n]*(?:\r?\n)?/i, "");
-}
-
 function collapseClaudeTextParts(parts, preserveCacheControl) {
   return preserveCacheControl && parts.some(part => Object.hasOwn(part, "cache_control"))
     ? parts : collapseTextParts(parts);
 }
 
-function instructionContent(content, preserveCache) {
-  if (typeof content === "string") return stripAnthropicBillingHeader(content);
+function instructionContent(content, preserveCache, param) {
+  if (typeof content === "string") return content;
   const parts = [];
-  for (const block of Array.isArray(content) ? content : [content]) {
-    if (block?.type !== CLAUDE_BLOCK.TEXT) continue;
-    const text = stripAnthropicBillingHeader(block.text);
-    if (!text) continue;
-    parts.push({ type: OPENAI_BLOCK.TEXT, text,
+  for (const block of cleanClaudeBlocks(Array.isArray(content) ? content : [content], param)) {
+    if (block.type === CLAUDE_BLOCK.TOOL_ADDITION) {
+      unsupported(param, "Use native Messages to preserve the activation point of a tool addition.");
+    }
+    if (block.type === CLAUDE_BLOCK.TOOL_REMOVAL) {
+      unsupported(param, "Use native Messages to preserve the deactivation point of a tool removal.");
+    }
+    if (block.type !== CLAUDE_BLOCK.TEXT) continue;
+    parts.push({ type: OPENAI_BLOCK.TEXT, text: block.text,
       ...(preserveCache && Object.hasOwn(block, "cache_control") ? { cache_control: block.cache_control } : {}),
     });
   }
@@ -42,6 +42,9 @@ function instructionContent(content, preserveCache) {
 
 // Convert Claude request to OpenAI format
 export function claudeToOpenAIRequest(model, body, stream, _credentials = null, provider = null, capabilities = null) {
+  if (body.thread?.previous_message_id != null || body.thread?.type === "continue") {
+    unsupported("thread.previous_message_id", "This route cannot resume a Claude thread. Resend the full conversation or use native Messages.");
+  }
   const preserveCacheControl = PROVIDERS[provider]?.quirks?.preserveCacheControl === true;
   const result = {
     model: model,
@@ -57,7 +60,7 @@ export function claudeToOpenAIRequest(model, body, stream, _credentials = null, 
   }
 
   // Temperature
-  if (body.temperature !== undefined) {
+  if (body.temperature != null) {
     result.temperature = body.temperature;
   }
 
@@ -67,10 +70,10 @@ export function claudeToOpenAIRequest(model, body, stream, _credentials = null, 
   // for deterministic truncation silently received untruncated output when the
   // request was served through an OpenAI-format upstream. `top_p` and
   // `metadata.user_id` were dropped the same way.
-  if (body.top_p !== undefined) {
+  if (body.top_p != null) {
     result.top_p = body.top_p;
   }
-  if (body.top_k !== undefined) result.top_k = body.top_k;
+  if (body.top_k != null) result.top_k = body.top_k;
   if (body.output_config?.format?.type === "json_schema") {
     result.response_format = { type: "json_schema", json_schema: { name: "response", strict: true, schema: body.output_config.format.schema } };
   }
@@ -89,7 +92,7 @@ export function claudeToOpenAIRequest(model, body, stream, _credentials = null, 
   }
 
   if (body.system) {
-    const content = instructionContent(body.system, preserveCacheControl);
+    const content = instructionContent(body.system, preserveCacheControl, "system");
     if (content.length) result.messages.push({ role: ROLE.SYSTEM, content });
   }
 
@@ -115,25 +118,43 @@ export function claudeToOpenAIRequest(model, body, stream, _credentials = null, 
     batch.finish();
   }
 
+  if (body.tools != null && !Array.isArray(body.tools)) unsupported("tools", "Supply an array of tool declarations.");
   if (Array.isArray(body.tools)) {
-    result.tools = body.tools.map((raw, index) => {
+    const tools = [];
+    for (const [index, raw] of body.tools.entries()) {
       const tool = normalizeClaudeToolSchema(raw, index);
-      return {
+      if (tool.type && tool.type !== RESPONSES_TOOL.CUSTOM) {
+        // A provider-hosted capability is not a declaration that the client
+        // implements a local function of that name. Only pass a hosted search
+        // through a pivot with an actual native destination mapping.
+        const choice = body.tool_choice?.type ?? body.tool_choice ?? body.function_call;
+        if (choice === "none") continue;
+        if ((choice == null || choice === "auto") && isHostedWebSearchTool(tool) &&
+            (isGoogleFormat(provider) || isGoogleFormat(PROVIDERS[provider]?.format))) {
+          tools.push(tool);
+          continue;
+        }
+        unsupported(`tools.${index}.type`, "This route cannot delegate the selected Claude built-in to a client function. Use native Messages.");
+      }
+      tools.push({
         type: OPENAI_BLOCK.FUNCTION,
         function: {
           name: tool.name, description: String(tool.description || ""),
           parameters: tool.input_schema ?? { type: "object", properties: {} },
           ...(typeof tool.strict === "boolean" ? { strict: tool.strict } : {}),
         },
-      };
-    });
+      });
+    }
+    if (tools.length) result.tools = tools;
   }
 
-  if (body.tool_choice != null || body.parallel_tool_calls != null) {
-    const choice = claudeToolChoice(body.tool_choice, body.parallel_tool_calls, result);
-    result.tool_choice = choice.type === "tool" ? { type: OPENAI_BLOCK.FUNCTION, function: { name: choice.name } }
-      : choice.type === "any" ? "required" : choice.type;
-    if (choice.disable_parallel_tool_use !== undefined) result.parallel_tool_calls = !choice.disable_parallel_tool_use;
+  if (body.tool_choice != null || body.parallel_tool_calls != null || body.function_call != null) {
+    const choice = claudeToolChoice(body.tool_choice, body.parallel_tool_calls, result, body.function_call);
+    if (choice.type !== "auto" || result.tools?.length) {
+      result.tool_choice = choice.type === "tool" ? { type: OPENAI_BLOCK.FUNCTION, function: { name: choice.name } }
+        : choice.type === "any" ? "required" : choice.type;
+      if (choice.disable_parallel_tool_use !== undefined) result.parallel_tool_calls = !choice.disable_parallel_tool_use;
+    }
   }
 
   if (body.reasoning_effort !== undefined) {
@@ -185,7 +206,7 @@ function convertClaudeMessage(msg, preserveCacheControl, messageIndex) {
     if (msg.clear_at != null && msg.clear_at !== "never") {
       unsupported(`${path}.clear_at`, "This route cannot preserve turn-scoped system instructions. Use native Messages.");
     }
-    const content = instructionContent(msg.content, preserveCacheControl);
+    const content = instructionContent(msg.content, preserveCacheControl, `${path}.content`);
     return content.length ? { role, content } : null;
   }
   if (role === ROLE.TOOL) return toolReply(msg, msg.tool_call_id, path);
@@ -211,7 +232,7 @@ function convertClaudeMessage(msg, preserveCacheControl, messageIndex) {
     let history;
 
     const param = `messages.${messageIndex}.content`;
-    for (const [index, block] of cleanClaudeBlocks(msg.content, param).entries()) {
+    for (const [index, block] of cleanClaudeBlocks(msg.content, param, role === ROLE.ASSISTANT ? role : null).entries()) {
       switch (block.type) {
         case CLAUDE_BLOCK.TEXT:
           parts.push({ type: OPENAI_BLOCK.TEXT, text: block.text,
@@ -255,14 +276,14 @@ function convertClaudeMessage(msg, preserveCacheControl, messageIndex) {
             unsupported(`${param}.${index}`, "A Claude tool call requires an identifier and name.");
           }
           if (block.type === CLAUDE_BLOCK.SERVER_TOOL_USE) (serverCalls ??= new Set()).add(block.id);
-          toolCalls.push({
+          toolCalls.push(retainGoogleCallMetadata({
             id: block.id,
             type: OPENAI_BLOCK.FUNCTION,
             function: {
               name: block.name,
               arguments: JSON.stringify(claudeToolInput(block.input, `${param}.${index}.input`))
             }
-          });
+          }, block.type === CLAUDE_BLOCK.TOOL_USE ? block : null));
           break;
 
         case CLAUDE_BLOCK.WEB_SEARCH_TOOL_RESULT:

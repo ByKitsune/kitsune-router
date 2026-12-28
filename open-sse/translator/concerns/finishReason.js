@@ -8,6 +8,7 @@ import { UPSTREAM_REQUEST_BLOCKED } from "../../config/errorConfig.js";
 // A private pivot field: neither untrusted Chat extensions nor caller-supplied
 // response bodies can inject a diagnostic into a translated terminal.
 export const CLAUDE_REFUSAL_ERROR = Symbol("claudeRefusalError");
+export const GOOGLE_TOOL_CONFLICT = Symbol("googleToolConflict");
 
 export function refusalDiagnostic(category, explanation) {
   const code = typeof category === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(category) &&
@@ -28,7 +29,13 @@ export function claudeRefusalError(message) {
 
 export function responsesIncompleteReason(reason) {
   if (reason === OPENAI_FINISH.LENGTH || reason === CLAUDE_STOP.MAX_TOKENS) return "max_output_tokens";
-  return reason === OPENAI_FINISH.CONTENT_FILTER ? reason : null;
+  return reason === OPENAI_FINISH.CONTENT_FILTER || reason === CLAUDE_STOP.PAUSE_TURN ? reason : null;
+}
+
+// A paused Claude server tool is not a token limit or a refusal. Responses
+// has no matching reason, and this bridge does not own a replayable search.
+export function responsesIncompleteDetails(reason) {
+  return reason === CLAUDE_STOP.PAUSE_TURN ? null : { reason };
 }
 
 export function responsesMessagePhase(phase, finishReason) {
@@ -48,11 +55,30 @@ export function geminiFinishReason(candidate) {
   return terminalGeminiReason(candidate?.finishReason) ?? terminalGeminiReason(candidate?.finish_reason);
 }
 
-export function malformedGeminiCallFailure() {
+export function malformedFunctionCallFailure() {
   return {
     status: 502,
+    noReplay: true,
     error: { type: "server_error", code: "malformed_function_call", message: "The provider returned a malformed function call." },
   };
+}
+
+function assignedReason(value) {
+  if (Number.isSafeInteger(value) && value > 0) return value;
+  if (typeof value !== "string") return null;
+  const reason = value.trim().toUpperCase();
+  return reason && reason !== "0" && reason !== "BLOCK_REASON_UNSPECIFIED" ? reason : null;
+}
+
+function feedbackReason(feedback) {
+  return feedback && (assignedReason(feedback.blockReason) ?? assignedReason(feedback.block_reason));
+}
+
+// A protobuf default in one spelling cannot erase an assigned enum in another.
+export function geminiPromptBlock(chunk) {
+  const inner = chunk?.response;
+  return feedbackReason(inner?.promptFeedback) ?? feedbackReason(inner?.prompt_feedback)
+    ?? feedbackReason(chunk?.promptFeedback) ?? feedbackReason(chunk?.prompt_feedback);
 }
 
 // Call only on Google transports, after checking the outer error envelope.
@@ -69,9 +95,7 @@ export function geminiGenerationFailure(chunk, provider) {
     };
   }
   if (!Array.isArray(candidates) || !candidates.length) {
-    const feedback = chunk?.response?.promptFeedback ?? chunk?.response?.prompt_feedback ?? chunk?.promptFeedback ?? chunk?.prompt_feedback;
-    const reason = feedback?.blockReason ?? feedback?.block_reason;
-    if (typeof reason !== "string" || !reason.trim() || reason === "BLOCK_REASON_UNSPECIFIED" || reason === "0") return null;
+    if (!geminiPromptBlock(chunk)) return null;
     return {
       status: 400, requestScoped: true,
       error: { type: "invalid_request_error", code: UPSTREAM_REQUEST_BLOCKED, message: "The provider blocked this prompt under its content policy." },
@@ -82,13 +106,18 @@ export function geminiGenerationFailure(chunk, provider) {
       case GEMINI_FINISH.MALFORMED_FUNCTION_CALL:
       case GEMINI_FINISH.UNEXPECTED_TOOL_CALL:
       case GEMINI_FINISH.TOO_MANY_TOOL_CALLS:
-        return malformedGeminiCallFailure();
+        return malformedFunctionCallFailure();
       case GEMINI_FINISH.MALFORMED_RESPONSE:
         return {
           status: 502,
           error: { type: "server_error", code: "malformed_response", message: "The provider returned a malformed response." },
         };
     }
+  }
+  // Check after typed provider failures and after the transport has observed
+  // usage. A conflict is local validation, never evidence of a provider ban.
+  for (const candidate of candidates) {
+    if (candidate?.content?.parts?.some(part => part?.[GOOGLE_TOOL_CONFLICT])) return malformedFunctionCallFailure();
   }
   return null;
 }

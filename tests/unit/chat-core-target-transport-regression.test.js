@@ -84,6 +84,30 @@ describe("chatCore target-format transport dispatch", () => {
     expect(result.success).toBe(true);
   });
 
+  it("keeps concurrent transport overrides local to each attempt even when the selected credential is frozen", async () => {
+    const credentials = Object.freeze({ apiKey: "offline-fixture" });
+    const ready = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    proxyAwareFetch.mockImplementation(async url => Response.json(url.endsWith("/responses") ? responsesReply : chatReply));
+    const call = (model, client, checkAdmission) => handleChatCore({
+      modelInfo: { provider: "openai", model }, credentials, sourceFormatOverride: "openai",
+      body: { model, stream: false, messages: [{ role: "user", content: client }] },
+      clientRawRequest: { headers: { "x-session-id": client } }, checkAdmission,
+    });
+    const a = call("gpt-6.1-sol", "first", async () => { ready.resolve(); await release.promise; return true; });
+    await Promise.race([ready.promise, a]);
+    const b = await call("gpt-5.5", "second");
+    release.resolve();
+    expect((await a).success).toBe(true);
+    expect(b.success).toBe(true);
+    expect(proxyAwareFetch.mock.calls.map(([url]) => url)).toEqual([
+      "https://api.openai.com/v1/chat/completions", "https://api.openai.com/v1/responses",
+    ]);
+    const payloads = proxyAwareFetch.mock.calls.map(([, init]) => JSON.parse(init.body));
+    expect(payloads[0].messages).toEqual([{ role: "user", content: "second" }]);
+    expect(JSON.stringify(payloads[1].input)).toContain("first");
+  });
+
   it("clears a prior Responses transport when reused credentials switch to a default Chat model", async () => {
     const credentials = { apiKey: "offline-fixture" };
     const first = await dispatch("openai-responses", { credentials });

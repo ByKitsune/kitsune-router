@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { constants, zstdCompressSync } from "node:zlib";
+import { constants, gzipSync, zstdCompressSync } from "node:zlib";
 import { Buffer } from "node:buffer";
 
 const fixture = vi.hoisted(() => ({ limits: { maxWireBytes: 4096, maxDecodedBytes: 8192, timeoutMs: 1000 } }));
@@ -34,12 +34,36 @@ describe("G07 bounded request JSON reader", () => {
     await expect(readRequestJson(request(fragmented(bytes)))).rejects.toMatchObject({ status: 400, code: "bad_request" });
   });
 
-  it.each(["identity", "zstd"])("applies a smaller route limit to %s data after decoding", async encoding => {
+  it.each(["identity", "zstd", "gzip", "x-gzip"])("applies a smaller route limit to %s data after decoding", async encoding => {
     const decoded = Buffer.from(JSON.stringify({ text: "a".repeat(1024) }));
-    const bytes = encoding === "identity" ? decoded : zstdCompressSync(decoded);
+    const bytes = encoding === "identity" ? decoded : encoding === "zstd" ? zstdCompressSync(decoded) : gzipSync(decoded);
     const read = max => readRequestJson(request(fragmented(bytes, 27), encoding), max);
     expect(await read(decoded.length)).toEqual({ text: "a".repeat(1024) });
     await expect(read(decoded.length - 1)).rejects.toMatchObject({ status: 413 });
+  });
+
+  it.each(["gzip", "X-GZip"])("joins fragmented %s members without accepting truncated or corrupt suffixes", async encoding => {
+    const first = gzipSync('{"text":"jalur ');
+    const last = gzipSync('baru"}');
+    const valid = Buffer.concat([first, last]);
+    expect(await readRequestJson(request(fragmented(valid), encoding))).toEqual({ text: "jalur baru" });
+    for (const corrupt of [valid.subarray(0, -1), Buffer.concat([gzipSync("{}"), last.subarray(0, 4)]),
+      Buffer.from("not compressed"), Buffer.from("{}")]) {
+      await expect(readRequestJson(request(fragmented(corrupt, 3), encoding)))
+        .rejects.toMatchObject({ status: 400, code: "invalid_compressed_body" });
+    }
+    valid[valid.length - 8] ^= 1;
+    await expect(readRequestJson(request(valid, encoding))).rejects.toMatchObject({ status: 400, code: "invalid_compressed_body" });
+  });
+
+  it("counts actual gzip wire bytes with a short declaration and distinguishes UTF-8 from transport errors", async () => {
+    const packed = gzipSync('{"text":"界"}');
+    fixture.limits.maxWireBytes = packed.length - 1;
+    await expect(readRequestJson(request(fragmented(packed), "gzip", { "content-length": "2" })))
+      .rejects.toMatchObject({ status: 413, code: "request_body_too_large" });
+    fixture.limits.maxWireBytes = 4096;
+    await expect(readRequestJson(request(gzipSync(Buffer.from([0x22, 0xc0, 0x22])), "gzip")))
+      .rejects.toMatchObject({ status: 400, code: "bad_request" });
   });
 
   it("retains UTF-8 split across tiny identity chunks and releases the reader", async () => {
@@ -158,9 +182,9 @@ describe("G07 bounded request JSON reader", () => {
     await expect(readRequestJson(request(fragmented(bytes, 10), "zstd"))).rejects.toMatchObject({ status: 413, code: "request_body_too_large" });
   });
 
-  it.each([undefined, "zstd"])("cancels a slow %s stream at the total deadline, not an idle timeout", async encoding => {
+  it.each([undefined, "zstd", "gzip"])("cancels a slow %s stream at the total deadline, not an idle timeout", async encoding => {
     fixture.limits.timeoutMs = 50;
-    const bytes = encoding ? zstdCompressSync('{"cap":37}') : Buffer.from('{"cap":37}');
+    const bytes = encoding === "gzip" ? gzipSync('{"cap":37}') : encoding ? zstdCompressSync('{"cap":37}') : Buffer.from('{"cap":37}');
     let pulls = 0, cancellations = 0;
     const timers = new Set();
     const stream = new ReadableStream({

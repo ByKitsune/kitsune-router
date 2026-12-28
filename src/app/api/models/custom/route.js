@@ -8,7 +8,7 @@ import { invalidateDeclaredModelCaps } from "open-sse/providers/declaredCaps.js"
 
 export const dynamic = "force-dynamic";
 
-const RESETTABLE = [...Object.keys(CAPACITY_META), ...MODEL_LIMIT_FIELDS.map(field => field.key), "unlisted"];
+const RESETTABLE = [...Object.keys(CAPACITY_META), ...MODEL_LIMIT_FIELDS.map(field => field.key), "unlisted", "upstreamApi"];
 const invalid = () => NextResponse.json({ error: "Invalid custom model declaration" }, { status: 400 });
 const conflict = () => NextResponse.json({ error: "Provider configuration changed. Reload before saving." }, { status: 409 });
 
@@ -60,6 +60,13 @@ export async function POST(request) {
     }
     const row = modelFields(metadata);
     if (!row) return invalid();
+    // Operator-only control. Never inherit a transport choice from a live
+    // provider catalog, a batch import or an arbitrary inference body.
+    if (caps?.upstreamApi !== undefined) {
+      if (!isOpenAICompatibleProvider(providerAlias) || row.type !== "llm" ||
+          ![null, "match", "chat", "responses"].includes(caps.upstreamApi)) return invalid();
+      if (caps.upstreamApi !== null) (row.caps ??= {}).upstreamApi = caps.upstreamApi;
+    }
     // Omitted keys preserve the prior declaration. Clearing a field in the
     // editor is an explicit reset, not a request to re-save a catalog estimate.
     const resetCaps = RESETTABLE.filter(key => caps?.[key] === null || (key === "unlisted" && caps?.[key] === false));

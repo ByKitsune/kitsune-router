@@ -27,9 +27,10 @@ describe("Claude Code auto-mode safeguards passthrough (#4173)", () => {
       delta: { stop_reason: "end_turn", safeguard_results: safeguardResults },
     };
 
-    const translated = translateResponse(FORMATS.CLAUDE, FORMATS.OPENAI, chunk, state);
-    expect(translated).not.toBeNull();
-    const finalChunk = Array.isArray(translated) ? translated[0] : translated;
+    const translated = [chunk, { type: "message_stop" }].flatMap(frame =>
+      translateResponse(FORMATS.CLAUDE, FORMATS.OPENAI, frame, state));
+    expect(translated).toHaveLength(1);
+    const [finalChunk] = translated;
     expect(finalChunk.safeguard_results).toEqual(safeguardResults);
   });
 });

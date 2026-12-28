@@ -10,6 +10,9 @@ import {
   OPENAI_GPT_62_ULTRAFAST_LIST_RATE_FROM, OPENAI_TERRA_TOKEN_PRICING_SOURCE, OPENAI_TOKEN_PRICING_SOURCE,
 } from "./processingSpeedPricing.js";
 import { parsePricingTimestamp } from "./timeOfUsePricing.js";
+import { stripModelContextMarker } from "../utils/modelMarkers.js";
+import { CODEX_IMAGE_DEFAULT_MODEL } from "./codexImage.js";
+import { isMediaPricingUnavailable } from "./pricingConfig.js";
 import {
   CODEX_CREDIT_SOURCE, CODEX_ENTERPRISE_SOURCE, CODEX_RATE_CARD_VERIFIED_AT as VERIFIED_AT, CODEX_TOKEN_RATES as rates,
 } from "./codexRateCard.js";
@@ -33,9 +36,12 @@ function resolve(provider, model, timestamp) {
   const at = parsePricingTimestamp(timestamp === undefined ? Date.now() : timestamp);
   if (!at) return null;
   const raw = model.replace(/^(?:cx|codex)\//, "");
-  const { cleanModel, override } = parseSuffix(raw);
-  if (!override && cleanModel !== raw) return null;
-  const id = cleanModel.replace(/\[(?:1m|\d+k)\]$/i, "");
+  // Historical clients can place the context marker on either side of the
+  // effort suffix. Accept just one marker and a recognized effort.
+  const outer = stripModelContextMarker(raw);
+  const { cleanModel, override } = parseSuffix(outer.model);
+  if (!override && cleanModel !== outer.model) return null;
+  const id = outer.contextMarker ? cleanModel : cleanModel.replace(/\[(?:1m|\d+k)\]$/i, "");
   const base = getDeclaredUpstreamModelId("codex", id);
   if (!Object.hasOwn(rates, base) && !legacy.has(base)) return null;
   const source = firstApiSource[base] || OPENAI_TOKEN_PRICING_SOURCE;
@@ -80,9 +86,9 @@ function scaled([input, cached, output], factor = 1) {
 function subscription(provider, model, { timestamp, plan }, enterprise) {
   const row = resolve(provider, model, timestamp);
   if (!row || !Object.hasOwn(rates, row.model) || plan === "enterprise_legacy") return null;
-  // This is today's card. Do not project its expired GPT-5.6 Sol promotion
-  // into history. Historical USD API references use their own dated sources.
-  if (row.model === "gpt-5.6-sol" && row.at.getTime() < Date.parse(VERIFIED_AT)) return null;
+  // A prior API price is not evidence for earlier purchased-credit or
+  // Enterprise rates. Historical API equivalents have their own dated card.
+  if (row.at.getTime() < Date.parse(VERIFIED_AT)) return null;
   const values = rates[row.model][enterprise ? "usd" : "credits"];
   const service_tiers = {};
   const businessPromo = plan === "business" && row.at.getTime() < Date.parse("2027-01-01T00:00:00Z");
@@ -102,7 +108,28 @@ function subscription(provider, model, { timestamp, plan }, enterprise) {
   return { ...scaled(values), service_tiers, provenance };
 }
 
+// https://learn.chatgpt.com/docs/pricing.md#token-rates — purchased credits
+// only. Image and text have distinct meters, including for cached inputs.
+const imageCardObservedAt = "2026-12-28T15:30:09Z";
 export function getCodexCreditPricing(provider, model, options = {}) {
+  if (canonicalizeProviderId(provider) === "codex" && typeof model === "string") {
+    const routeModel = model.replace(/^(?:cx|codex)\//, "");
+    if (getDeclaredUpstreamModelId("codex", routeModel) === CODEX_IMAGE_DEFAULT_MODEL) {
+      const at = parsePricingTimestamp(options.timestamp === undefined ? Date.now() : options.timestamp);
+      if (options.plan === "enterprise_legacy" || !at || at < Date.parse(imageCardObservedAt)) return null;
+      return { provenance: {
+        kind: "codex-purchased-credits", currency: "credits", unit: "1M tokens by modality",
+        provider: "codex", product: "codex", model: CODEX_IMAGE_DEFAULT_MODEL, routeModel,
+        url: CODEX_CREDIT_SOURCE, sources: [CODEX_CREDIT_SOURCE],
+        verifiedAtUtc: imageCardObservedAt, effectiveFrom: imageCardObservedAt,
+        meters: {
+          input: { text_tokens: 125, image_tokens: 200 },
+          cached: { text_tokens: 31.25, image_tokens: 50 },
+          output: { text_tokens: 250, image_tokens: 750 },
+        },
+      } };
+    }
+  }
   return subscription(provider, model, options, false);
 }
 
@@ -112,7 +139,7 @@ export function getCodexEnterprisePricing(provider, model, options = {}) {
 
 /** Estimate purchased credits, never included allowance or an account balance. */
 export function calculateCodexCreditEstimate(provider, model, tokens, options = {}) {
-  if (!tokens || tokens.usage_invalid || tokens.cache_write_invalid || tokens.token_counts_partial || tokens.token_counts_missing) return null;
+  if (!tokens || isMediaPricingUnavailable(tokens) || tokens.usage_invalid || tokens.cache_write_invalid || tokens.token_counts_partial || tokens.token_counts_missing) return null;
   if (![tokens.prompt_tokens ?? tokens.input_tokens, tokens.completion_tokens ?? tokens.output_tokens]
     .every(value => Number.isSafeInteger(value) && value >= 0)) return null;
   const price = getCodexCreditPricing(provider, model, options);

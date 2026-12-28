@@ -2,14 +2,16 @@ import { setTimeout as delay, setImmediate as yieldToIO } from "node:timers/prom
 import { BaseExecutor } from "./base.js";
 import { PROVIDERS } from "../config/providers.js";
 import { buildCommandCodeHeaders, COMMAND_CODE_WORKING_DIR, createCommandCodeSessionId } from "../shared/commandCodeHeaders.js";
-import { commandCodeToOpenAIResponse, interruptedCommandCodeResponse, parseCommandCodeFrame } from "../translator/response/commandcode-to-openai.js";
+import { commandCodeToOpenAIResponse, interruptedCommandCodeResponse, parseCommandCodeFrame, recordCommandCodeUsage } from "../translator/response/commandcode-to-openai.js";
+import { commandCodeOutputCap } from "../translator/request/openai-to-commandcode.js";
 import { hasExplicitVeto, retryVetoed, retryVetoResponses } from "../config/accountTransport.js";
-import { discardAccountResponse } from "../utils/accountTransport.js";
+import { discardAccountResponse, getAccountRoutingPolicy } from "../utils/accountTransport.js";
+import { completeErrorFraming } from "../utils/error.js";
 import { hasResponseWork } from "../utils/incurredUsage.js";
 import { FORMATS } from "../translator/formats.js";
 import { createSSEParser } from "../utils/sse.js";
 import { SSE_DONE } from "../utils/sseConstants.js";
-import { COMMANDCODE_MAX_OUTPUT_TOKENS, COMMANDCODE_PEEK_LIMITS } from "../config/runtimeConfig.js";
+import { COMMANDCODE_PEEK_LIMITS } from "../config/runtimeConfig.js";
 
 /**
  * CommandCodeExecutor — talks to https://api.commandcode.ai/alpha/generate
@@ -29,10 +31,11 @@ export class CommandCodeExecutor extends BaseExecutor {
 
   transformRequest(model, body, stream, credentials) {
     body.stream = true;
-    // Defensive clamp: bodies that skip the translator (already in CommandCode
-    // shape) must also respect the upstream 200k schema limit (#4691).
-    if (body?.params && typeof body.params.max_tokens === "number" && body.params.max_tokens > COMMANDCODE_MAX_OUTPUT_TOKENS) {
-      body.params.max_tokens = COMMANDCODE_MAX_OUTPUT_TOKENS;
+    if (body.params) {
+      body.params.stream = true;
+      if (typeof body.params.max_tokens === "number") {
+        body.params.max_tokens = commandCodeOutputCap(body.params.model ?? model, body.params.max_tokens);
+      }
     }
     return body;
   }
@@ -73,7 +76,8 @@ export class CommandCodeExecutor extends BaseExecutor {
     // Restoration metadata belongs to the client-facing translator only.
     delete body._customToolNames;
     delete body._toolNameMap;
-    const request = { ...opts, body };
+    const proxyOptions = opts.proxyOptions ?? (opts.credentials?.providerSpecificData ? getAccountRoutingPolicy(opts.credentials) : null);
+    const request = { ...opts, body, proxyOptions };
     const maxRetries = 2;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       opts.signal?.throwIfAborted();
@@ -196,7 +200,19 @@ function translateFrame(event, state) {
   return [{ id: current.id, object: "chat.completion.chunk", created: current.created, model: current.model, choices: [], usage: current.usage }];
 }
 
-async function inspectPreamble(reader, cursor, signal) {
+function retryableServiceRejection(event) {
+  const error = event.error;
+  if (event.type !== "error" || !error || hasExplicitVeto(event) || hasResponseWork(event) ||
+      event.totalUsage || event.usage || error.usage || error.totalUsage ||
+      !(error.isRetryable === true || event.isRetryable === true || error.retryable === true)) return false;
+  if (error.code != null) return error.code === "service_unavailable" && (!error.type || error.type === "server_error" || error.type === "overloaded_error");
+  // The older wire supplied the specific service rejection without a code.
+  // An arbitrary retryable server_error (e.g. a lost connection) is ambiguous.
+  return error.type === "overloaded_error" || (error.type === "server_error" &&
+    error.message === "Service temporarily unavailable. Please try again shortly.");
+}
+
+async function inspectPreamble(reader, cursor, signal, response) {
   const { timeoutMs, bytes, chunks } = COMMANDCODE_PEEK_LIMITS;
   const until = performance.now() + timeoutMs;
   let timer;
@@ -233,17 +249,20 @@ async function inspectPreamble(reader, cursor, signal) {
         if (frame.done) { cursor.frames = null; break; }
         const event = parseCommandCodeFrame(frame.value.data);
         if (!event) continue;
+        if (cursor.failure) {
+          // A contradictory trailer is not evidence for a fresh submission.
+          // Preserve any accounting without emitting post-error content.
+          cursor.veto = true;
+          recordCommandCodeUsage(event, cursor.state.commandCode);
+          if (cursor.state.commandCode.usage) cursor.failure.usage = cursor.state.commandCode.usage;
+          continue;
+        }
         const chunks = translateFrame(event, cursor.state);
         if (cursor.state.responseErrorSent) {
-          // HTTP success alone is ambiguous. Only a native, affirmative,
-          // pre-generation rejection can authorize a second submission.
-          const rejection = event.error;
-          const mayRetry = event.type === "error" && chunks[0].error.statusCode === 503 &&
-            (rejection?.code === "service_unavailable" || (rejection?.code == null && rejection?.type === "overloaded_error")) &&
-            (rejection?.isRetryable === true || event.isRetryable === true || rejection?.retryable === true) &&
-            !cursor.veto && !hasExplicitVeto(event) && !hasResponseWork(event) &&
-            !event.totalUsage && !event.usage && !rejection?.usage && !rejection?.totalUsage;
-          return { failure: chunks[0], mayRetry };
+          cursor.failure = chunks[0];
+          if (cursor.veto || chunks[0].error.statusCode !== 503 || !retryableServiceRejection(event)) return false;
+          // Require the whole bounded rejection, not just a retryable prefix.
+          continue;
         }
         if (chunks) {
           cursor.first = chunks;
@@ -252,7 +271,8 @@ async function inspectPreamble(reader, cursor, signal) {
         if (hasExplicitVeto(event) || event.usage || event.totalUsage || hasResponseWork(event) ||
             !["start", "start-step", "provider-metadata", "message-metadata", "ping"].includes(event.type)) cursor.veto = true;
       }
-      if (cursor.eof || cursor.frames) return;
+      if (cursor.frames) return false;
+      if (cursor.eof) return !!cursor.failure && !cursor.veto && completeErrorFraming(response, bytes - remaining);
     }
   } finally {
     clearTimeout(timer);
@@ -269,19 +289,19 @@ export async function inspectAndWrapCommandCodeResponse(originalResponse, model,
   }
   const reader = originalResponse.body.getReader();
   const cursor = { state, parser: createSSEParser({ mode: "ndjson" }), frames: null, first: null, tail: null, pendingRead: null, eof: false };
-  let detectedError;
+  let mayRetry;
   try {
-    detectedError = await inspectPreamble(reader, cursor, signal);
+    mayRetry = await inspectPreamble(reader, cursor, signal, originalResponse);
     signal?.throwIfAborted();
   } catch (error) {
     cancelReader(reader, signal?.reason ?? error);
     signal?.throwIfAborted();
-    return failureResponse(interruptedCommandCodeResponse(state)[0], originalResponse);
+    return failureResponse(cursor.failure ?? interruptedCommandCodeResponse(state)[0], originalResponse);
   }
 
-  if (detectedError || (cursor.eof && !cursor.first && !cursor.frames)) {
+  if (cursor.failure || (cursor.eof && !cursor.first && !cursor.frames)) {
     cancelReader(reader);
-    return failureResponse(detectedError?.failure ?? interruptedCommandCodeResponse(state)[0], originalResponse, detectedError?.mayRetry);
+    return failureResponse(cursor.failure ?? interruptedCommandCodeResponse(state)[0], originalResponse, mayRetry);
   }
 
   const headers = new Headers(originalResponse.headers);

@@ -4,6 +4,7 @@ import {
   KIRO_TOOL_NAME_MAX_LENGTH,
 } from "../../config/kiroConstants.js";
 import { cloneRequestBody as clone } from "../../utils/requestBody.js";
+import { parseChatToolInput } from "../../utils/chatToolCalls.js";
 
 const TOOL_ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
 
@@ -17,8 +18,9 @@ export const KIRO_TOOL_RESULTS_PLACEHOLDER = "Tool results provided.";
 export const KIRO_EMPTY_USER_PLACEHOLDER = "continue";
 
 /** Placeholder content for a user turn with no text of its own. */
-export function kiroEmptyUserContent(hasToolResults) {
-  return hasToolResults ? KIRO_TOOL_RESULTS_PLACEHOLDER : KIRO_EMPTY_USER_PLACEHOLDER;
+export function kiroEmptyUserContent(hasToolResults, hasImages = false) {
+  if (hasToolResults) return KIRO_TOOL_RESULTS_PLACEHOLDER;
+  return hasImages ? "Images provided." : KIRO_EMPTY_USER_PLACEHOLDER;
 }
 const TOOL_NAME_PATTERN = /[^a-zA-Z0-9_-]/g;
 
@@ -62,6 +64,7 @@ function uniqueName(rawName, usedNames) {
 const UNSUPPORTED_KIRO_KEYWORDS = new Set([
   "additionalProperties",
   "$schema",
+  "$id",
   "$defs",
   "definitions",
   "$ref",
@@ -75,12 +78,15 @@ const UNSUPPORTED_KIRO_KEYWORDS = new Set([
   "writeOnly",
   "unevaluatedProperties",
   "unevaluatedItems",
+  "if",
+  "then",
+  "else",
 ]);
 
 // Traverse only schema positions. Map keys (including "additionalProperties"
 // and "__proto__") and literal data in enums/extensions are not keywords.
 const SCHEMA_MAPS = new Set(["properties", "patternProperties", "dependentSchemas", "dependencies"]);
-const SUBSCHEMAS = new Set(["items", "prefixItems", "additionalItems", "contains", "propertyNames", "not", "if", "then", "else"]);
+const SUBSCHEMAS = new Set(["items", "prefixItems", "additionalItems", "contains", "propertyNames", "not"]);
 
 function cleanSchemaValue(schema) {
   if (Array.isArray(schema)) return schema.map(cleanSchemaValue);
@@ -112,9 +118,29 @@ function cleanSchemaValue(schema) {
   }
   for (const choices of [schema.anyOf, schema.oneOf]) {
     if (!Array.isArray(choices)) continue;
-    const selected = choices.find(item => item?.type && item.type !== "null")
-      ?? choices.find(item => item && item.type !== "null");
-    if (selected) result = { ...result, ...cleanSchemaValue(selected) };
+    const branches = choices.filter(item => item && typeof item === "object" && item.type !== "null");
+    if (!branches.length) continue;
+    // Flatten object alternatives without erasing sibling parameters or
+    // making a branch-specific field mandatory in every other alternative.
+    if (branches.every(item => item.type === "object" || item.properties)) {
+      let required;
+      const properties = Object.assign(Object.create(null), result.properties);
+      for (const branch of branches) {
+        const part = cleanSchemaValue(branch);
+        for (const [key, value] of Object.entries(part.properties || {})) {
+          if (!Object.hasOwn(properties, key)) properties[key] = value;
+        }
+        const names = new Set(Array.isArray(part.required) ? part.required : []);
+        required = required ? required.filter(name => names.has(name)) : [...names];
+        if (!result.description && part.description) result.description = part.description;
+      }
+      result.type ||= "object";
+      result.properties = properties;
+      if (required.length) result.required = [...new Set([...(result.required || []), ...required])];
+    } else {
+      const selected = branches.find(item => item.type) ?? branches[0];
+      result = { ...result, ...cleanSchemaValue(selected) };
+    }
   }
   return result;
 }
@@ -174,7 +200,7 @@ export function normalizeKiroToolSpecs(tools) {
 }
 
 function toolCallText(toolUse) {
-  return `[Tool call: ${toolUse?.name || "unknown"}(${text(toolUse?.input ?? {})})]`;
+  return `[Tool call: ${toolUse?.name || "unknown"}(${text(toolUse?.input)})]`;
 }
 
 function toolResultText(toolResult) {
@@ -239,7 +265,7 @@ function normalizeTurns(history, currentMessage, modelId) {
   for (const turn of turns) {
     if (turn.userInputMessage) {
       turn.userInputMessage.content = text(turn.userInputMessage.content).trim()
-        || kiroEmptyUserContent(turn.userInputMessage.userInputMessageContext?.toolResults?.length > 0);
+        || kiroEmptyUserContent(turn.userInputMessage.userInputMessageContext?.toolResults?.length > 0, turn.userInputMessage.images?.length > 0);
       turn.userInputMessage.modelId ||= modelId;
       if (turn.userInputMessage.userInputMessageContext?.tools) {
         delete turn.userInputMessage.userInputMessageContext.tools;
@@ -272,19 +298,6 @@ function reserveToolId(value, turnIndex, callIndex, name, usedIds) {
   usedIds.set(base, suffix);
   if (candidate !== base) usedIds.set(candidate, 2);
   return candidate;
-}
-
-function normalizeToolInput(input) {
-  if (input && typeof input === "object" && !Array.isArray(input)) return input;
-  if (typeof input === "string") {
-    try {
-      const parsed = JSON.parse(input);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
-    } catch {
-      return null;
-    }
-  }
-  return input == null ? {} : null;
 }
 
 function normalizeToolResult(result) {
@@ -335,7 +348,7 @@ function reconcileToolPair(assistant, user, turnIndex, nameMap, specNames, usedI
     const key = rawId(call?.toolUseId);
     // An undeclared historical name must not capture another tool's wire alias.
     const mappedName = nameMap.size ? nameMap.get(call?.name) : call?.name;
-    const input = normalizeToolInput(call?.input);
+    const input = parseChatToolInput(call?.input);
     const record = { call, callIndex, key, mappedName, input, result: null };
     if (key.trim()) {
       let queue = callQueues.get(key);

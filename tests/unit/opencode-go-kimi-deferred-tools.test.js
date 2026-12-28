@@ -526,13 +526,34 @@ describe("deferred tool guard scope and ownership", () => {
     expect(JSON.stringify(io.sent[0].body.messages)).toContain("[tool_addition block omitted: not supported on this route]");
   });
 
-  it("leaves native Kimi lowering and other providers' wire behavior unchanged", () => {
+  it("keeps Kimi's native lowering separate from Chat's rejection of inline definitions", () => {
     const body = base("fixture", [{ role: "system", content: [addition("new")] }, { role: "user", content: "Continue" }]);
     const before = structuredClone(body);
     const native = translateRequest(FORMATS.CLAUDE, FORMATS.CLAUDE, "k3", body, false, null, "kimi");
     expect(native.tools.map(tool => tool.name)).toEqual(["lookup", "new"]);
+    expect(() => translateRequest(FORMATS.CLAUDE, FORMATS.OPENAI, "kimi-k3.1-pro", body, false, null, "openai"))
+      .toThrow(expect.objectContaining({ code: "unsupported_parameter", param: "messages.0.content", message: expect.stringContaining("activation point") }));
+    expect(body).toEqual(before);
+  });
+
+  it("does not leave a removed tool callable on the Chat wire", () => {
+    const body = base("fixture", [
+      { role: "user", content: "Inspect" },
+      { role: "system", content: [{ type: "tool_removal", tool: { type: "tool_reference", name: "lookup" } }] },
+      { role: "user", content: "Continue" },
+    ]);
+    const before = structuredClone(body);
+    expect(() => translateRequest(FORMATS.CLAUDE, FORMATS.OPENAI, "kimi-k3.1-pro", body, false, null, "openai"))
+      .toThrow(expect.objectContaining({ code: "unsupported_parameter", param: "messages.1.content" }));
+    expect(body).toEqual(before);
+  });
+
+  it("does not promote a user block to a Chat tool declaration on another provider", () => {
+    const body = base("fixture", [{ role: "user", content: [text("Continue"), addition("new")] }]);
+    const before = structuredClone(body);
     const other = translateRequest(FORMATS.CLAUDE, FORMATS.OPENAI, "kimi-k3.1-pro", body, false, null, "openai");
     expect(other.tools.map(tool => tool.function.name)).toEqual(["lookup"]);
+    expect(JSON.stringify(other.messages)).toContain("[tool_addition block omitted: not supported on this route]");
     expect(body).toEqual(before);
   });
 });

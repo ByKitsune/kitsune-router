@@ -17,7 +17,7 @@ vi.mock("@/lib/db/driver.js", () => {
 vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledModels: async () => ({}) }));
 vi.mock("@/sse/services/model.js", () => ({ getModelInfo: async () => ({ provider: null }) }));
 
-import { buildModelsList } from "../../src/app/api/v1/models/route.js";
+import { buildModelsList, buildStaticModelsList } from "../../src/app/api/v1/models/route.js";
 import { GET as modelLookup } from "../../src/app/api/v1/models/[...model]/route.js";
 import { GET as modelInfo } from "../../src/app/api/v1/models/info/route.js";
 import { geminiModelsResponse } from "../../src/app/api/v1beta/models/catalog.js";
@@ -45,6 +45,97 @@ describe("scoped model lifecycle discovery", () => {
     expect(getModelLifecycleRevision(dateOnly)).toBe(getModelLifecycleRevision(dateOnly - 1) + 1);
     expect(getModelsCacheControl(dateOnly - 20_000)).toBe("public, max-age=20, stale-while-revalidate=0");
     expect(getModelsCacheControl(dateOnly - 60_000)).toBe("public, max-age=30, stale-while-revalidate=30");
+  });
+
+  it("retires only the direct Stability image endpoint, including custom names, at the published EST instant", () => {
+    const cutoff = Date.parse("2026-12-11T04:59:00Z");
+    for (const name of ["stable-image-ultra", "stable-image-core", "sd3.5-large", "sd3.5-large-turbo", "sd3.5-medium", "custom-configured-model"]) {
+      expect(isModelRetired("stability", name, cutoff - 1, "image")).toBe(false);
+      expect(getModelLifecycle("stability-ai", name, cutoff, "image")).toMatchObject({
+        model: name, status: "retired", source: "https://docs.stability.ai/release-notes", effectiveAtMs: cutoff,
+      });
+      expect(isModelRetired("stability-ai", name, cutoff, "music")).toBe(false);
+      expect(isModelRetired("openai-compatible-local", name, cutoff, "image")).toBe(false);
+    }
+    expect(isModelRetired("stability-ai", "stable-image-core", cutoff)).toBe(true);
+    expect(isModelRetired("stability-ai", "unknown", cutoff)).toBe(false);
+    expect(getModelLifecycleRevision(cutoff)).toBe(getModelLifecycleRevision(cutoff - 1) + 1);
+  });
+
+  it("matches confirmed Workers AI shutdowns through provider aliases, never by a similar leaf or another kind", () => {
+    const cutoff = Date.parse("2026-11-21T12:00:00Z");
+    for (const [kind, model] of [
+      ["llm", "@cf/moonshotai/kimi-k2.6"], ["llm", "@cf/deepseek-ai/deepseek-v4-pro-0813"],
+      ["llm", "@cf/meta/llama-3.1-8b-instruct-fp8"], ["llm", "@cf/zai-org/glm-5.3-flash"],
+      ["image", "@cf/runwayml/stable-diffusion-v1-5-inpainting"], ["image", "@cf/stabilityai/stable-diffusion-xl-base-1.0"],
+      ["image", "@cf/lykon/dreamshaper-8-lcm"], ["image", "@cf/bytedance/stable-diffusion-xl-lightning"],
+      ["embedding", "@cf/google/embeddinggemma-300m"],
+    ]) {
+      expect(isModelRetired("cf", model, cutoff - 1, kind)).toBe(false);
+      expect(getModelLifecycle("@cf", model, cutoff, kind)).toMatchObject({
+        model, status: "retired", kind, provider: "cloudflare-ai", effectiveAtMs: cutoff,
+      });
+      expect(isModelRetired("cloudflare-ai", model, cutoff, "tts")).toBe(false);
+      expect(isModelRetired("openai-compatible-fixture", model, cutoff, kind)).toBe(false);
+    }
+    expect(isModelRetired("cf", "@cf/moonshotai/kimi-k2.6(high)[1m]", cutoff, "imageToText")).toBe(true);
+    expect(isModelRetired("cf", "@cf/meta/llama-3.1-8b-instruct-fp8-fast", cutoff, "llm")).toBe(false);
+    expect(isModelRetired("cf", "@cf/zai-org/glm-5.3", cutoff, "llm")).toBe(false);
+    expect(isModelRetired("cf", "@cf/black-forest-labs/flux-2-klein-9b", cutoff, "image")).toBe(false);
+  });
+
+  it("keeps historical native routes retired even when saved explicitly", () => {
+    const now = Date.parse("2026-12-28T00:00:00Z");
+    for (const [provider, kind, id] of [
+      ["openai", "llm", "o1-mini"], ["openai", "image", "dall-e-2"], ["openai", "image", "dall-e-3"],
+      ["anthropic", "llm", "claude-sonnet-4-20250514"], ["anthropic", "llm", "claude-opus-4-20250514"],
+      ["anthropic", "llm", "claude-3-5-sonnet-20241022"], ["nvidia", "embedding", "nvidia/nv-embedqa-e5-v5"],
+    ]) {
+      expect(isModelRetired(provider, id, now, kind)).toBe(true);
+      expect(isModelRetired("openrouter", id, now, kind)).toBe(false);
+    }
+    expect(isModelRetired("nvidia", "nvidia/nemotron-3.5-embed-8b", now, "embedding")).toBe(false);
+  });
+
+  it("retires Kimi Code Highspeed but not the stable serving alias or a plan-dependent K3 ID", () => {
+    const cutoff = Date.parse("2027-01-12T12:00:00Z");
+    expect(isModelRetired("kmc", "kimi-for-coding-highspeed", cutoff - 1, "llm")).toBe(false);
+    expect(isModelRetired("kimi-coding", "kimi-for-coding-highspeed", cutoff, "llm")).toBe(true);
+    for (const id of ["kimi-for-coding", "k3", "k3-256k", "k3.2-flash", "k3.1-pro-highspeed"]) {
+      expect(isModelRetired("kimi", id, cutoff, "llm")).toBe(false);
+    }
+  });
+
+  it("discovers BGE as embeddings, not chat, without resurrecting the historical NIM or Workers AI routes", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-28T00:00:00Z"));
+    const rows = await buildStaticModelsList(["embedding"]);
+    for (const [id, width, input] of [["base-en-v1.5", 768, 512], ["large-en-v1.5", 1024, 512],
+      ["small-en-v1.5", 384, 512], ["m3", 1024, null]]) {
+      const model = rows.find(row => row.id === `cloudflare-ai/@cf/baai/bge-${id}`);
+      expect(model).toMatchObject({
+        capabilities: { maxInput: input, maxOutput: null, reasoning: false, tools: false },
+        metadata: { limits: { kind: "embedding", dimensions: { default: width, fixed: true } } },
+      });
+      expect(model).not.toHaveProperty("max_completion_tokens");
+    }
+    expect(rows.some(row => row.id === "nvidia/nvidia/nv-embedqa-e5-v5")).toBe(false);
+    expect(rows.find(row => row.id === "nvidia/nvidia/nemotron-3.5-embed-8b")).toMatchObject({
+      capabilities: { maxInput: 10240, contextWindow: null, maxOutput: null, reasoning: false, tools: false },
+      metadata: { limits: { inputTypeRequired: true, dimensions: { max: 4096 } } },
+    });
+    const chat = await buildStaticModelsList(["llm"]);
+    expect(chat.some(row => row.id.startsWith("cloudflare-ai/@cf/baai/bge-"))).toBe(false);
+    expect(chat.some(row => row.id === "cloudflare-ai/@cf/moonshotai/kimi-k2.6")).toBe(false);
+    expect(chat.some(row => row.id.startsWith("cloudflare-ai/@cf/cloudflare/clef"))).toBe(false);
+    expect(chat.some(row => row.id === "cloudflare-ai/@cf/cloudflare/clairic")).toBe(false);
+    expect(chat.find(row => row.id === "kimi/k3-256k")).toMatchObject({
+      context_length: 262144, capabilities: { vision: true, videoInput: false, maxOutput: null },
+    });
+    expect(chat.find(row => row.id === "cloudflare-ai/@cf/deepseek-ai/deepseek-v4.1-flash-1214"))
+      .toMatchObject({ context_length: 1048576, capabilities: { vision: true, maxOutput: null } });
+    expect(chat.find(row => row.id === "kimi/k3.2-flash")).toMatchObject({
+      context_length: 1048576, capabilities: { vision: true, videoInput: true, maxOutput: null },
+    });
   });
 
   it("preserves exact kind and provider boundaries and active aliases", () => {

@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
-import { getCombos, createCombo, getComboByName } from "@/lib/localDb";
-import { normalizeComboModelIds, validComboName } from "./modelIds.js";
+import { getCombos, createCombo, getComboByName } from "@/lib/db/index.js";
+import { COMBO_PRESET_HEADER, normalizeComboModelIds, validComboName } from "./modelIds.js";
 
 export const dynamic = "force-dynamic";
 
@@ -41,11 +41,15 @@ export async function POST(request) {
     if (!normalizedModels) {
       return NextResponse.json({ error: "Models must contain valid model IDs" }, { status: 400 });
     }
-    const combo = await createCombo({ name, models: normalizedModels, kind: kind || null });
+    // Check the alias and its routing policies in the insertion transaction.
+    const preset = request.headers?.get(COMBO_PRESET_HEADER) === "1";
+    const combo = await createCombo({ name, models: normalizedModels, kind: kind || null }, { preset });
 
     return NextResponse.json(combo, { status: 201 });
   } catch (error) {
-    if (error?.code === "COMBO_SETTINGS_CONFLICT") return NextResponse.json({ error: error.message, code: error.code }, { status: 409 });
+    if (error?.code === "COMBO_SETTINGS_CONFLICT" || error?.code === "COMBO_PRESET_CONFLICT") {
+      return NextResponse.json({ error: error.message, code: error.code }, { status: 409 });
+    }
     console.log("Error creating combo:", error);
     return NextResponse.json({ error: "Failed to create combo" }, { status: 500 });
   }

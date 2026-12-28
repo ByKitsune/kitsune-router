@@ -54,7 +54,10 @@ beforeEach(() => {
     ...state.connection, _writeFence: { connection: state.connection, importRevision: "1" },
   }));
   state.getProxyPoolById.mockImplementation(async () => state.pool);
-  state.updateProviderConnection.mockImplementation(async (_id, patch) => {
+  state.updateProviderConnection.mockImplementation(async (_id, patch, { expectedValues } = {}) => {
+    if (expectedValues && Object.entries(expectedValues).some(([key, value]) => value !== state.connection[key])) {
+      throw Object.assign(new Error("Connection changed before write"), { code: "STALE_CONNECTION_WRITE" });
+    }
     state.connection = { ...state.connection, ...patch };
     return state.connection;
   });
@@ -70,9 +73,10 @@ afterAll(() => {
   else process.env.DISABLE_MITM_BYPASS = state.originalBypass;
 });
 
-const account = (provider, providerSpecificData = {}) => ({
+const priorGrant = { expiresIn: 300, tokenExpiresAt: "2000-01-01T00:00:00Z", providerAccessFailure: null, claudeAccessFailure: null };
+const account = (provider, providerSpecificData = {}, refreshToken = "synthetic-refresh") => ({
   id: "catalog-account", provider, apiKey: "synthetic-key",
-  accessToken: "expired-access", refreshToken: "synthetic-refresh",
+  accessToken: "expired-access", refreshToken,
   expiresAt: "2000-01-01T00:00:00Z", providerSpecificData,
 });
 const catalog = () => GET({ nextUrl: new URL("http://localhost/api/providers/catalog-account/models?refresh=1") }, {
@@ -101,7 +105,8 @@ async function withRelay(handler, run) {
   }
 }
 
-const networkBranches = ["codex", "gemini-cli", "openai", "kiro", "cursor", "zed", "openai-compatible-catalog", "anthropic-compatible-catalog"];
+const networkBranches = ["codex", "gemini-cli", "openai", "kiro", "cursor", "zed", "cline", "clinepass", "kimchi",
+  "openai-compatible-catalog", "anthropic-compatible-catalog"];
 
 const catalogProxyFailure = ["log", "Error fetching provider models:", "Configured account proxy unavailable (strictProxy=true)"];
 const codexProxyFailure = ["error", expect.stringMatching(/^\[\d{2}:\d{2}:\d{2}\] ❌ \[TOKEN_REFRESH\] Network error refreshing Codex token \{"error":"Error"\}$/)];
@@ -110,6 +115,9 @@ const diagnosticExpectations = {
     `does not dispatch ${provider} credentials when the strict pool is missing`, [catalogProxyFailure],
   ])),
   "preserves strict policy from an inactive pool": [catalogProxyFailure],
+  "stops before the next catalog GET when a concurrent expiry change refuses the grant write": [
+    ["error", expect.stringMatching(/^\[\d{2}:\d{2}:\d{2}\] \S+ \[TOKEN_REFRESH\] Error updating credentials in localDb \{"connectionId":"catalog-account","error":"Error"\}$/)],
+  ],
   "does not directly refresh credentials through the shared wrapper without their strict proxy": [codexProxyFailure],
   "does not share a successful relay refresh with the same token under a missing strict proxy": [codexProxyFailure],
   "isolates cached project identity by credentialed lookup policy": [
@@ -178,6 +186,31 @@ describe("provider catalog account egress", () => {
     });
   });
 
+  it.each(["cline", "clinepass", "kimchi"])("keeps every %s catalog GET on the selected relay without authorizing the public feed", async provider => {
+    const feed = "/api/v1/ai/cline/recommended-models";
+    await withRelay(({ path }, response) => {
+      const data = path === feed ? { clinePass: [{ id: "cline-pass/relay" }], free: [{ id: "cline-free/relay" }] }
+        : provider === "kimchi" ? { models: [{ slug: "kimchi-relay" }] } : { data: [{ id: "regular" }] };
+      response.end(JSON.stringify(data));
+    }, async requests => {
+      state.connection = account(provider, { proxyPoolId: "strict-relay" });
+      const result = await catalog();
+      expect(result.status).toBe(200);
+      const ids = (await result.json()).models.map(row => row.id);
+      if (provider === "kimchi") {
+        expect(ids).toEqual(["kimchi-relay"]);
+        expect(requests).toMatchObject([{ target: "https://llm.kimchi.dev", path: "/v1/models/metadata?include_in_cli=true", authorization: "Bearer synthetic-key" }]);
+      } else {
+        expect(ids).toEqual(provider === "cline" ? ["regular", "cline-free/relay"] : ["cline-pass/relay"]);
+        const publicFeed = { target: "https://api.cline.bot", path: feed, authorization: undefined };
+        expect(requests).toMatchObject(provider === "cline" ? [
+          { target: "https://api.cline.bot", path: "/api/v1/models", authorization: "Bearer synthetic-key" }, publicFeed,
+        ] : [publicFeed]);
+      }
+      expect(state.directRequests).toEqual([]);
+    });
+  });
+
   it.each(["codex", "gemini-cli"])("refreshes %s after rejection and retries its catalog through the same relay", async (provider) => {
     let catalogCalls = 0;
     await withRelay((request, response) => {
@@ -190,7 +223,7 @@ describe("provider catalog account egress", () => {
         response.end(JSON.stringify({ models: [{ id: "relay-model", name: "Relay model" }] }));
       }
     }, async (requests) => {
-      state.connection = account(provider, { proxyPoolId: "strict-relay" });
+      const previous = state.connection = { ...account(provider, { proxyPoolId: "strict-relay" }), ...priorGrant };
       const response = await catalog();
       expect(response.status).toBe(200);
       expect((await response.json()).models).toContainEqual(expect.objectContaining({ id: "relay-model" }));
@@ -201,7 +234,31 @@ describe("provider catalog account egress", () => {
       const refreshBody = provider === "codex" ? JSON.parse(requests[1].body) : Object.fromEntries(new URLSearchParams(requests[1].body));
       expect(refreshBody.refresh_token).toBe("synthetic-refresh");
       expect(state.updateProviderConnection).toHaveBeenCalledWith("catalog-account", expect.objectContaining({ accessToken: "relay-fresh-access" }),
-        { expected: { importRevision: "1", connection: expect.objectContaining({ accessToken: "expired-access", refreshToken: "synthetic-refresh" }) } });
+        { expected: { importRevision: "1", connection: previous }, expectedValues: priorGrant });
+      if (provider === "codex") {
+        await expect(getAccessToken("codex", previous, { strictProxy: true })).rejects.toMatchObject({ code: "STALE_CONNECTION_WRITE" });
+        expect(requests).toHaveLength(3);
+      }
+      expect(state.directRequests).toEqual([]);
+    });
+  });
+
+  it("stops before the next catalog GET when a concurrent expiry change refuses the grant write", async () => {
+    await withRelay((request, response) => {
+      if (request.path === "/oauth/token") {
+        state.connection = { ...state.connection, expiresIn: 42 };
+        response.end(JSON.stringify({ access_token: "uncommitted", refresh_token: "rotated", expires_in: 3600 }));
+      } else {
+        response.statusCode = 401;
+        response.end("{}");
+      }
+    }, async requests => {
+      state.connection = { ...account("codex", { proxyPoolId: "strict-relay" }, "synthetic-refused-write"), ...priorGrant };
+      const response = await catalog();
+      expect(response.status).toBe(409);
+      expect(state.updateProviderConnection.mock.calls[0][2].expectedValues).toEqual(priorGrant);
+      expect(state.connection).toMatchObject({ accessToken: "expired-access", refreshToken: "synthetic-refused-write", expiresIn: 42 });
+      expect(requests.map(row => row.target)).toEqual(["https://chatgpt.com", "https://auth.openai.com"]);
       expect(state.directRequests).toEqual([]);
     });
   });
@@ -219,14 +276,14 @@ describe("provider catalog account egress", () => {
   });
 
   it("does not directly refresh credentials through the shared wrapper without their strict proxy", async () => {
-    const result = await getAccessToken("codex", account("codex", { strictProxy: true, proxyPoolId: "missing" }));
+    const result = await getAccessToken("codex", account("codex", { strictProxy: true, proxyPoolId: "missing" }, "synthetic-missing-pool"));
     expect(result).toBeNull();
     expect(state.directRequests).toEqual([]);
   });
 
   it("resolves credential metadata for shared access-token refresh wrappers", async () => {
     await withRelay((_request, response) => response.end(JSON.stringify({ access_token: "relay-fresh-access", expires_in: 3600 })), async (requests) => {
-      const credentials = account("codex", { proxyPoolId: "strict-relay" });
+      const credentials = account("codex", { proxyPoolId: "strict-relay" }, "synthetic-wrapper-refresh");
       const result = await getAccessToken("codex", credentials);
       expect(result.accessToken).toBe("relay-fresh-access");
       expect(requests.map(({ target, path }) => ({ target, path }))).toEqual([{ target: "https://auth.openai.com", path: "/oauth/token" }]);

@@ -1,5 +1,6 @@
 // Embeddings provider adapter registry
 import createOpenAIEmbeddingAdapter from "./openai.js";
+import cloudflareAi from "./cloudflareAi.js";
 import gemini from "./gemini.js";
 import github from "./github.js";
 import openaiCompatNode from "./openaiCompatNode.js";
@@ -16,6 +17,7 @@ const ADAPTERS = {
   ...Object.fromEntries(OPENAI_COMPAT_PROVIDERS.map((id) => [id, createOpenAIEmbeddingAdapter(id)])),
   gemini,
   google_ai_studio: gemini,
+  "cloudflare-ai": cloudflareAi,
   github,
   // The self-hosted adapter adds endpoint-specific configuration guidance.
   "selfhosted-embedding": selfhostedEmbedding,

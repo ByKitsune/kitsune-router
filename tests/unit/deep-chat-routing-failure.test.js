@@ -173,7 +173,7 @@ describe("public Chat routing failures are terminal across executor/account/comb
     io.policyTarget = true;
     io.connections[0].providerSpecificData = { vercelRelayUrl: `${io.origin}/primary-relay` };
     respond = (req) => { req.socket.destroy(); };
-    await terminal(await chatRoute(request()));
+    await terminal(await chatRoute(request()), "upstream_delivery_unconfirmed");
     expect(wire).toHaveLength(1);
     expect(io.calls).toHaveLength(1);
   });
@@ -205,6 +205,21 @@ describe("public Chat routing failures are terminal across executor/account/comb
     expect(io.calls).toHaveLength(1);
     expect(wire).toEqual([]);
   });
+  it("does not submit a third request when the relay disconnects after the renewed upload", async () => {
+    io.policyTarget = true;
+    io.connections[0].providerSpecificData = { vercelRelayUrl: `${io.origin}/primary-relay` };
+    respond = (_req, res) => {
+      if (wire.length === 1) {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end('{"error":{"message":"expired"}}');
+      } else if (wire.length === 2) res.destroy();
+      else res.end(JSON.stringify(success()));
+    };
+    await terminal(await chatRoute(request()), "upstream_delivery_unconfirmed");
+    expect(wire.map(call => call.auth)).toEqual(["Bearer old-first", "Bearer new-first"]);
+    expect(io.refresh).toHaveBeenCalledOnce();
+    expect(io.persist).toHaveBeenCalledOnce();
+  });
   it("returns the redirect failure after refreshed auth instead of replaying the original 401", async () => {
     respond = (req, res) => {
       if (req.headers.authorization === "Bearer old-first") { res.writeHead(401, { "content-type": "application/json" }); res.end('{"error":{"message":"expired"}}'); }
@@ -214,6 +229,22 @@ describe("public Chat routing failures are terminal across executor/account/comb
     expect(wire).toHaveLength(2); expect(io.refresh).toHaveBeenCalledOnce();
     expect(io.persist).toHaveBeenCalledWith("fixture-account-first", expect.objectContaining({ accessToken: "new-first", refreshToken: "rotated-first" }), expect.anything());
   });
+  it.each(["TOKEN_REFRESH_CAPACITY_EXCEEDED", "CREDENTIAL_REFRESH_CAPACITY_EXCEEDED"])(
+    "preserves local %s without consuming another grant, account or combo seat", async code => {
+      respond = (_req, res) => { res.writeHead(401, { "content-type": "application/json" }); res.end('{"error":{"message":"expired"}}'); };
+      io.refresh.mockRejectedValue(Object.assign(new Error(privateDetail), { code }));
+      const result = await chatRoute(request());
+      expect(result.status).toBe(503);
+      expect(result.headers.get("x-should-retry")).toBe("false");
+      const payload = await result.json();
+      expect(payload.error.code).toBe("upstream_capacity_unavailable");
+      expect(JSON.stringify(payload)).not.toContain(privateDetail);
+      expect(io.refresh).toHaveBeenCalledOnce();
+      expect(wire).toHaveLength(1);
+      expect(io.persist).not.toHaveBeenCalled();
+      noAccountFaults();
+    });
+
   it("does not retry a reactive local refresh policy failure or penalize the selected account", async () => {
     respond = (_req, res) => { res.writeHead(401, { "content-type": "application/json" }); res.end('{"error":{"message":"expired"}}'); };
     const caller = new AbortController();
@@ -452,14 +483,19 @@ describe("Chat refresh cleanup and diagnostics", () => {
     try { expect((await within(pending)).status).toBe(499); expect(cancel).toHaveBeenCalledOnce(); }
     finally { release?.(); await pending; }
   });
-  it("does not log an untrusted credential-persistence callback message", async () => {
+  it("stops before resending if credential persistence throws, without logging the callback message", async () => {
     respond = (req, res) => {
       res.setHeader("Content-Type", "application/json");
       if (req.headers.authorization === "Bearer old-first") { res.statusCode = 401; res.end('{"error":{"message":"expired"}}'); }
       else res.end(JSON.stringify(success()));
     };
     const result = await handleChatCore(coreOptions({ onCredentialsRefreshed: async () => { throw new Error(privateDetail); } }));
-    expect(result.success).toBe(true); await result.response.text();
+    expect(result.status).toBe(503);
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    const json = await result.response.json();
+    expect(json.error.code).toBe("credential_commit_failed");
+    expect(JSON.stringify(json)).not.toContain(privateDetail);
+    expect(wire).toHaveLength(1);
     expect(JSON.stringify(io.warn.mock.calls)).not.toContain(privateDetail);
     expect(io.warn).toHaveBeenCalledWith("TOKEN", "onCredentialsRefreshed failed: Error");
   });

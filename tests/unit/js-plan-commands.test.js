@@ -1,4 +1,4 @@
-import { beforeEach, afterEach, describe, expect, it } from "vitest";
+import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import { Database } from "bun:sqlite";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -159,6 +159,23 @@ describe("offline retry", () => {
     expect(result).toMatchObject({ action, reason });
     expect(JSON.stringify(result)).not.toContain(secret);
   });
+  it("admits only valid calculated cooldown ceilings and leaves billing, reset hints and aborts alone", async () => {
+    try {
+      const retry = args => run({ nowMs: 100, ...args }, "retry");
+      vi.stubEnv("KITSUNE_ROUTER_COMPUTED_COOLDOWN_MAX_MS", "1200");
+      expect((await retry({ status: 429, backoffLevel: 8 })).cooldownMs).toBe(1200);
+      expect((await retry({ status: 502, sameAccountRetried: true })).cooldownMs).toBe(1200);
+      expect((await retry({ status: 503, retryAfter: 60 })).cooldownMs).toBe(60000);
+      expect((await retry({ status: 402, code: "insufficient_credits" })).cooldownMs).toBeGreaterThan(1200);
+      vi.stubEnv("KITSUNE_ROUTER_COMPUTED_COOLDOWN_MAX_MS", "1");
+      expect((await retry({ status: 429 })).cooldownMs).toBe(1000);
+      for (const invalid of ["", "0", "-1", "55ms", "1.5", "9999999999999999"]) {
+        vi.stubEnv("KITSUNE_ROUTER_COMPUTED_COOLDOWN_MAX_MS", invalid);
+        expect((await retry({ status: 429 })).cooldownMs).toBe(2000);
+      }
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it("honors retry hints and account-wide limits", async () => {
     const result = await run({ nowMs: 100, status: 429, code: "subscription_sharing_usage_limit_exceeded", retryAfter: 3, resetsAtMs: 2200 }, "retry");
     expect(result).toMatchObject({ action: "nextAccount", lockScope: "account", retryAtMs: 3100, cooldownMs: 3000, backoffLevel: 0 });

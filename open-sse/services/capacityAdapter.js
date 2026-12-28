@@ -29,7 +29,8 @@ function normalizeCapEntry(entry) {
   }
   // An explicitly populated but disabled pool is NOT a request to route to
   // the default model. Keep the historical default for an empty toggle only.
-  const enabled = entry.enabled !== false && (!rows?.length || models.length > 0);
+  const enabled = entry.enabled !== false && (models.length > 0 ||
+    (Array.isArray(rows) ? rows.length === 0 : rows === undefined && entry.enabled === true));
   return { enabled, roundRobin: !!entry.roundRobin, models };
 }
 
@@ -76,11 +77,13 @@ export function getCapacityAdapterStrategy(cap, settings) {
 // Strategy from the request's required capabilities: picks the first capability
 // whose adapter pool is enabled and can satisfy a hard requirement.
 export function getActiveAdapterStrategy(requiredCapabilities, settings) {
-  const hard = [...(requiredCapabilities || [])].filter((c) => HARD_CAPS.has(c));
-  for (const cap of hard) {
-    const { enabled, models } = getCapacityAdapterConfig(cap, settings);
-    if (!enabled || models.length === 0) continue;
-    return getCapacityAdapterStrategy(cap, settings);
+  const required = new Set(requiredCapabilities);
+  // The same priority as getCapacityAdapterModels, independent of media
+  // order in the conversation or which tool result arrived first.
+  for (const cap of CAPABILITY_KEYS) {
+    if (!required.has(cap)) continue;
+    const { enabled, models, roundRobin } = getCapacityAdapterConfig(cap, settings);
+    if (enabled && models.length) return roundRobin ? "round-robin" : "fallback";
   }
   return "fallback";
 }
@@ -118,6 +121,7 @@ function exchanges(items) {
   const spans = new Array(items.length).fill(0);
   const calls = new Map();
   let lastCall = -1;
+  let geminiBatchStart = -1;
   const link = (start, end) => {
     if (start >= 0) spans[start] = Math.max(spans[start], end);
   };
@@ -130,6 +134,8 @@ function exchanges(items) {
     if (index && items[index - 1]?.type === RESPONSES_ITEM.REASONING) link(index - 1, index);
     if (item?.type === RESPONSES_ITEM.FUNCTION_CALL || item?.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL) call(item.call_id);
     if (item?.type === RESPONSES_ITEM.FUNCTION_CALL_OUTPUT || item?.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL_OUTPUT) reply(item.call_id);
+    if (item?.type === CLAUDE_BLOCK.TOOL_USE) call(item.id);
+    if (item?.type === CLAUDE_BLOCK.TOOL_RESULT) reply(item.tool_use_id);
     if (item?.role === ROLE.TOOL) reply(item.tool_call_id);
     if (item?.role === ROLE.ASSISTANT && item.function_call) call();
     if (item?.role === "function") reply();
@@ -138,11 +144,20 @@ function exchanges(items) {
       if (block?.type === CLAUDE_BLOCK.TOOL_USE) call(block.id);
       if (block?.type === CLAUDE_BLOCK.TOOL_RESULT) reply(block.tool_use_id);
     }
+    if (item?.role === GEMINI_ROLE.MODEL && items[index - 1]?.role !== GEMINI_ROLE.MODEL) geminiBatchStart = -1;
     for (const part of Array.isArray(item?.parts) ? item.parts : []) {
       const invocation = part?.functionCall || part?.function_call;
       const result = part?.functionResponse || part?.function_response;
-      if (invocation) call(invocation.id);
-      if (result) reply(result.id);
+      // Native Gemini may omit IDs, even for parallel calls. Group an
+      // outstanding batch by its first invocation rather than the last one.
+      if (invocation) {
+        if (geminiBatchStart < 0) geminiBatchStart = index;
+        call(invocation.id);
+      }
+      if (result) {
+        if (result.id) reply(result.id);
+        else link(geminiBatchStart, index);
+      }
     }
   }
   const ranges = [];

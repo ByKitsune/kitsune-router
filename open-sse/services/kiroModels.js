@@ -24,7 +24,7 @@ import { createHash } from "crypto";
 import { refreshKiroToken } from "./tokenRefresh.js";
 import { proxyAwareFetch } from "../utils/proxyFetch.js";
 import { getRefreshProxyKey } from "./tokenRefresh/dedup.js";
-import { assertValidAwsRegion } from "../config/awsRegions.js";
+import { kiroServiceRegion } from "../config/kiroRegions.js";
 import {
   MODEL_CATALOG_CACHE_TTL_MS,
   MODEL_CATALOG_MAX_CACHE_BYTES,
@@ -43,7 +43,6 @@ import {
 // deprecated 0.10.32 CLI line is no longer referenced).
 const KIRO_VERSION = KIRO_IDE_VERSION;
 
-const DEFAULT_REGION = "us-east-1";
 const FETCH_TIMEOUT_MS = 30_000;
 
 /** @type {Map<string, { expiresAt: number, models: any[] }>} */
@@ -85,17 +84,6 @@ function stripSyntheticSuffixes(id) {
   if (out.endsWith("-agentic")) out = out.slice(0, -"-agentic".length);
   if (out.endsWith("-thinking")) out = out.slice(0, -"-thinking".length);
   return out;
-}
-
-/**
- * Extract region from a profileArn like
- *   arn:aws:codewhisperer:us-east-1:123456789012:profile/ABC
- */
-function regionFromProfileArn(profileArn) {
-  if (!profileArn || typeof profileArn !== "string") return DEFAULT_REGION;
-  const parts = profileArn.split(":");
-  if (parts.length >= 4 && parts[3]) return assertValidAwsRegion(parts[3]);
-  return DEFAULT_REGION;
 }
 
 /**
@@ -207,9 +195,7 @@ async function fetchKiroCatalogRaw(credentials, signal, proxyOptions = null) {
   const binding = credentials.providerSpecificData;
   const isApiKey = binding.authMethod === "api_key";
   const profileArn = isApiKey ? "" : binding.profileArn;
-  const region = isApiKey
-    ? assertValidAwsRegion(binding.region ?? DEFAULT_REGION)
-    : regionFromProfileArn(profileArn);
+  const region = kiroServiceRegion(binding);
   const params = new URLSearchParams({ origin: "AI_EDITOR" });
   if (profileArn) params.set("profileArn", profileArn);
   const url = `https://q.${region}.amazonaws.com/ListAvailableModels?${params.toString()}`;
@@ -242,7 +228,8 @@ async function fetchKiroCatalogRaw(credentials, signal, proxyOptions = null) {
     // Keep the existing per-request deadline active through the bounded body,
     // not merely until headers. The reader cancels and unlocks on every path.
     const data = await readAccountCatalog("kiro", response, requestSignal);
-    return Array.isArray(data?.models) ? data.models : [];
+    if (!Array.isArray(data?.models)) throw new Error("Invalid Kiro model catalog");
+    return data.models;
   } finally {
     clearTimeout(timer);
   }
@@ -373,11 +360,20 @@ export async function resolveKiroModels(credentials, options = {}) {
   if (options.isCurrent && !await options.isCurrent(options.signal)) return null;
   if (!unchanged()) return null;
 
-  const expanded = [];
+  const canonical = new Map();
   for (const m of raw) {
     if (!m || typeof m !== "object" || Array.isArray(m)) continue;
     const upstreamId = m.modelId || m.id;
     if (typeof upstreamId !== "string" || !upstreamId.trim()) continue;
+    const base = stripSyntheticSuffixes(upstreamId);
+    if (!base.trim()) continue;
+    const previous = canonical.get(base);
+    if (!previous || (base === upstreamId && (previous.modelId || previous.id) !== base)) canonical.set(base, m);
+  }
+  if (raw.length && !canonical.size) return null;
+  const expanded = [];
+  for (const m of canonical.values()) {
+    const upstreamId = m.modelId || m.id;
     const name = typeof m.modelName === "string" && m.modelName.trim() ? m.modelName : upstreamId;
     const rateMultiplier = nativeNonnegativeNumber(m.rateMultiplier);
     const display = formatDisplayName(name, upstreamId, rateMultiplier);

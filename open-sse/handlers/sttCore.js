@@ -11,7 +11,10 @@ import { MediaBodyError, readMediaBody } from "../utils/mediaBody.js";
 import { AudioProviderError, audioRejection, audioTerminal, createAudioTransport, observeAudioDocument } from "./audioTransport.js";
 import { createAudioUsage } from "./audioUsage.js";
 import { transcriptionParameters } from "./sttCore/parameters.js";
-import { deepgramTranscript, invalidTranscript, plainTranscript, scribeTranscript, transcriptResponse } from "./sttCore/transcripts.js";
+import {
+  deepgramTranscript, geminiTranscript, huggingFaceTranscript, invalidTranscript, plainTranscript,
+  scribeTranscript, transcriptResponse, validDiarizedSegment, validTimedText,
+} from "./sttCore/transcripts.js";
 import { streamTranscript } from "./sttCore/stream.js";
 
 // Build auth headers from sttConfig + token
@@ -70,18 +73,20 @@ async function transcribeDeepgram(cfg, model, token, params, transport) {
   const { fields, file, format } = params;
   const url = new URL(cfg.baseUrl);
   url.searchParams.set("model", model);
-  url.searchParams.set("smart_format", "true");
-  url.searchParams.set("punctuate", "true");
+  url.searchParams.set("smart_format", fields.smart_format ?? "true");
+  url.searchParams.set("punctuate", fields.punctuate ?? "true");
   if (fields.language && fields.language !== "auto") url.searchParams.set("language", fields.language);
-  else url.searchParams.set("detect_language", "true");
+  else if (!fields.detect_language) url.searchParams.set("detect_language", "true");
+  for (const name of ["detect_language", "language_hint"]) {
+    for (const value of fields[name] ?? []) url.searchParams.append(name, value);
+  }
   // A version selector enables diarization by itself. Deepgram rejects both
   // parameters together and the legacy boolean selects v1, not latest.
   for (const name of ["diarize", "diarize_model", "multichannel"]) {
     if (fields[name] !== undefined) url.searchParams.set(name, fields[name]);
   }
-  if (fields.diarize_model || fields.diarize === "true" || format === "verbose_json" || fields.timestamp_granularities?.includes("segment")) {
-    url.searchParams.set("utterances", "true");
-  }
+  const needsSegments = fields.diarize_model || fields.diarize === "true" || format === "verbose_json" || fields.timestamp_granularities?.includes("segment");
+  if (fields.utterances || needsSegments) url.searchParams.set("utterances", fields.utterances ?? "true");
   const res = await transport.fetch(url, {
     method: "POST",
     headers: { ...buildAuthHeaders(cfg, token), "Content-Type": resolveAudioContentType(file) },
@@ -97,7 +102,9 @@ async function transcribeScribe(cfg, model, token, params, transport) {
   fd.append("file", file, file.name || "audio.wav");
   fd.append("model_id", model);
   if (fields.language && fields.language !== "auto") fd.append("language_code", fields.language);
-  for (const name of ["timestamps_granularity", "diarize", "num_speakers", "diarization_threshold", "tag_audio_events", "temperature", "seed"]) {
+  for (const code of fields.secondary_language_codes ?? []) fd.append("secondary_language_codes", code);
+  for (const name of ["timestamps_granularity", "diarize", "num_speakers", "diarization_threshold", "tag_audio_events",
+    "temperature", "seed", "numbers_format", "no_verbatim", "file_format"]) {
     if (fields[name]) fd.append(name, fields[name]);
   }
   const res = await transport.fetch(cfg.baseUrl, multipartOptions(cfg.baseUrl, fd, buildAuthHeaders(cfg, token)));
@@ -117,11 +124,12 @@ async function transcribeAssemblyAI(cfg, model, token, { file, fields, format },
   }
 
   const code = fields.language;
+  transport.audio.model = getDeclaredUpstreamModelId("assemblyai", model);
   const sub = await transport.fetch(cfg.baseUrl, {
     method: "POST",
     headers: { ...auth, "Content-Type": "application/json" },
     body: JSON.stringify({
-      audio_url: upload_url, speech_models: [getDeclaredUpstreamModelId("assemblyai", model)],
+      audio_url: upload_url, speech_models: [transport.audio.model],
       ...(code && code !== "auto" ? { language_code: code } : { language_detection: true }),
     }),
   });
@@ -154,51 +162,57 @@ async function transcribeAssemblyAI(cfg, model, token, { file, fields, format },
   }
 }
 
-// Gemini: generateContent with inline_data audio + transcription prompt
-async function transcribeGemini(cfg, model, token, { file, fields, format }, transport) {
-  const buf = await file.arrayBuffer();
-  transport.signal?.throwIfAborted();
-  const b64 = Buffer.from(buf).toString("base64");
-  const mime = resolveAudioContentType(file);
-  const lang = fields.language;
-  const userPrompt = fields.prompt;
-  let promptText = userPrompt && typeof userPrompt === "string" && userPrompt.trim()
-    ? userPrompt.trim()
-    : "Generate a transcript of the speech. Return only the transcribed text, no commentary.";
-  if (typeof lang === "string" && lang.trim()) promptText += ` Language: ${lang.trim()}.`;
+async function base64Audio(file, signal) {
+  const bytes = await file.arrayBuffer();
+  signal?.throwIfAborted();
+  return Buffer.from(bytes).toString("base64");
+}
 
+// https://aistudio.google.com/docs/transcribe.md?generate-content=true
+async function transcribeGemini(cfg, model, token, params, transport) {
+  const { file, fields, audioTranscriptionConfig } = params;
+  const parts = [];
+  let generationConfig;
+  if (audioTranscriptionConfig) {
+    if (Object.keys(audioTranscriptionConfig).length) generationConfig = { audioTranscriptionConfig };
+  } else {
+    let text = fields.prompt?.trim() || "Generate a transcript of the speech. Return only the transcribed text, no commentary.";
+    if (fields.language && fields.language !== "auto") text += ` Language: ${fields.language}.`;
+    parts.push({ text });
+    if (fields.temperature !== undefined) generationConfig = { temperature: Number(fields.temperature) };
+  }
+  parts.push({ inline_data: { mime_type: resolveAudioContentType(file), data: await base64Audio(file, transport.signal) } });
   const url = `${cfg.baseUrl}/${model}:generateContent`;
   const res = await transport.fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json", "User-Agent": KITSUNE_API_USER_AGENT, "x-goog-api-key": token },
-    body: JSON.stringify({
-      contents: [{ parts: [{ text: promptText }, { inline_data: { mime_type: mime, data: b64 } }] }],
-    }),
+    body: JSON.stringify({ contents: [{ parts }], generationConfig }),
   });
   if (!res.ok) return audioRejection(res, "Gemini", transport);
-  const data = await readTranscriptJson(res, transport);
-  const candidate = data.candidates?.[0];
-  const parts = candidate?.content?.parts;
-  if (!Array.isArray(parts) || (candidate.finishReason && candidate.finishReason !== "STOP")) throw invalidTranscript();
-  const visible = parts.filter(part => !part?.thought && typeof part?.text === "string");
-  if (!visible.length) throw invalidTranscript();
-  return plainTranscript(visible.map(part => part.text).join(""), format);
+  return geminiTranscript(await readTranscriptJson(res, transport), params);
 }
 
-// HuggingFace: POST raw binary to {baseUrl}/{model_id}
-async function transcribeHuggingFace(cfg, model, token, { file, format }, transport) {
-  if (!/^[\w-][\w.-]*(?:\/[\w-][\w.-]*)?$/.test(model)) {
-    return { ...createErrorResult(400, "Invalid model ID"), localFailure: true };
+// https://huggingface.co/docs/inference-providers/tasks/automatic-speech-recognition
+// Keep the raw upload unless HF needs a parameters object. A multipart model
+// field is a Hub repository ID, never an endpoint URL or provider selector.
+async function transcribeHuggingFace(cfg, model, token, { file, fields, format }, transport) {
+  const { temperature, return_timestamps } = fields;
+  const timed = return_timestamps === "true";
+  let body = file;
+  let contentType = resolveAudioContentType(file);
+  if (timed || temperature !== undefined) {
+    const parameters = {};
+    if (timed) parameters.return_timestamps = true;
+    if (temperature !== undefined) parameters.generation_parameters = { temperature: Number(temperature) };
+    body = JSON.stringify({ inputs: await base64Audio(file, transport.signal), parameters });
+    contentType = "application/json";
   }
   const url = `${cfg.baseUrl.replace(/\/+$/, "")}/${model}`;
   const res = await transport.fetch(url, {
-    method: "POST",
-    headers: { ...buildAuthHeaders(cfg, token), "Content-Type": resolveAudioContentType(file) },
-    body: file,
+    method: "POST", headers: { ...buildAuthHeaders(cfg, token), "Content-Type": contentType }, body,
   });
   if (!res.ok) return audioRejection(res, "Hugging Face", transport);
-  const data = await readTranscriptJson(res, transport);
-  return plainTranscript(data.text, format);
+  return huggingFaceTranscript(await readTranscriptJson(res, transport), format, timed);
 }
 
 // https://developers.openai.com/api/docs/guides/speech-to-text
@@ -214,6 +228,7 @@ async function transcribeOpenAICompatible(cfg, model, headers, { file, fields, f
   for (const name of ["timestamp_granularities", "keywords", "languages", "include", "known_speaker_names", "known_speaker_references"]) {
     for (const value of fields[name] || []) fd.append(`${name}[]`, value);
   }
+  if (fields.vad) for (const [name, value] of Object.entries(fields.vad)) fd.append(`chunking_strategy[${name}]`, value);
   const streaming = fields.stream === "true";
   if (streaming) fd.append("stream", "true");
   const res = await transport.fetch(cfg.baseUrl, multipartOptions(cfg.baseUrl, fd, headers));
@@ -227,7 +242,7 @@ async function transcribeOpenAICompatible(cfg, model, headers, { file, fields, f
       discardAccountResponse(res);
       throw invalidTranscript("Expected a transcription event stream");
     }
-    return streamTranscript(res, transport.signal, transport.audio);
+    return streamTranscript(res, transport.signal, transport.audio, format);
   }
   if (["text", "srt", "vtt"].includes(format)) {
     if (type === "text/event-stream" || type === "text/html") {
@@ -243,14 +258,14 @@ async function transcribeOpenAICompatible(cfg, model, headers, { file, fields, f
   if (cfg.format === "nvidia-asr") return plainTranscript(data.text ?? data.transcript, format);
   if (typeof data.text !== "string") throw invalidTranscript();
   if (format === "diarized_json" && (!Array.isArray(data.segments)
-    || (data.text && !data.segments.length) || data.segments.some(segment => typeof segment?.speaker !== "string"))) {
+    || (data.text && !data.segments.length) || !data.segments.every(validDiarizedSegment))) {
     throw invalidTranscript("Missing transcription speaker segments");
   }
   for (const field of ["word", "segment"]) {
     if (!fields.timestamp_granularities?.includes(field)) continue;
     const entries = data[`${field}s`];
     if (!Array.isArray(entries) || (data.text && !entries.length)
-      || entries.some(entry => !Number.isFinite(entry?.start) || !Number.isFinite(entry?.end))) {
+      || entries.some(entry => !validTimedText(entry, field === "word" ? "word" : "text"))) {
       throw invalidTranscript(`Provider omitted requested ${field} timings`);
     }
   }

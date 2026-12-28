@@ -24,7 +24,10 @@ import { createHash } from "crypto";
 import { proxyAwareFetch } from "../utils/proxyFetch.js";
 import { createRefreshOperation, getRefreshProxyKey, waitForRefresh } from "./tokenRefresh/dedup.js";
 import { MODEL_CATALOG_MAX_CACHE_BYTES, MODEL_CATALOG_MAX_CACHE_ENTRIES } from "../config/modelCatalog.js";
-import { readModelCatalogResponse } from "../utils/modelCatalog.js";
+import { catalogRouteOptions, readCatalogPage } from "../utils/modelCatalog.js";
+import { refreshPolicy, validToken } from "./tokenRefresh/grant.js";
+import { parseExpiresIn, parseOAuthTimeMs } from "./tokenRefresh/time.js";
+import { isAccountRoutingFailure } from "../utils/accountTransport.js";
 import { buildCosyHeaders } from "../shared/qoder/cosy.js";
 import { QODER_CLI_USER_AGENT } from "../config/clientVersions.js";
 import { getDbImportGeneration } from "../../src/lib/db/helpers/importGeneration.js";
@@ -53,6 +56,14 @@ export function isQoderPat(token) {
 
 /** @type {Map<string, { accessToken: string, userId: string, expiresAt: number, bytes: number }>} */
 const patJobCache = new Map();
+// A late rejection may invalidate just the job that was actually used, not
+// a newer exchange, another registration or a different network route.
+const issuedJobs = new WeakMap();
+
+export function invalidateQoderJobToken(credentials) {
+  const job = issuedJobs.get(credentials);
+  if (job && patJobCache.get(job.key) === job.entry) dropPat(job.key);
+}
 
 /** @type {Map<string, { expiresAt: number, value: object, bytes: number }>} */
 const catalogCache = new Map();
@@ -179,17 +190,18 @@ async function exchangeJobToken(pat, proxyOptions = null, signal = null) {
     cancelResponse(res);
     throw new Error(`qoder PAT exchange failed (${res.status})`);
   }
-  const data = await readModelCatalogResponse(res, signal || new AbortController().signal);
-  if (!data.token) throw new Error("qoder PAT exchange returned no job token");
+  const data = await readCatalogPage(res, signal);
+  if (!validToken(data?.token)) throw new Error("qoder PAT exchange returned no job token");
 
-  let expiresAt = Date.now() + PAT_DEFAULT_TTL_MS;
-  if (data.expires_at) {
-    const parsed = Date.parse(data.expires_at);
-    if (!Number.isNaN(parsed)) expiresAt = parsed;
-  } else if (typeof data.expires_in === "number" && data.expires_in > 0) {
-    expiresAt = Date.now() + data.expires_in;
+  const now = Date.now();
+  const absolute = parseOAuthTimeMs(data.expires_at);
+  const seconds = parseExpiresIn(data.expires_in, now);
+  if ((data.expires_at != null && absolute === null) || (data.expires_in != null && seconds === null)) {
+    throw new Error("qoder PAT exchange returned an invalid job lifetime");
   }
-  return { jobToken: data.token, jobRefreshToken: data.refresh_token || "", expiresAt };
+  const expiresAt = Math.min(absolute ?? Infinity, now + PAT_DEFAULT_TTL_MS, seconds === null ? Infinity : now + seconds * 1000);
+  if (expiresAt <= now) throw new Error("qoder PAT exchange returned an expired job token");
+  return { jobToken: data.token, expiresAt };
 }
 
 /**
@@ -213,9 +225,12 @@ async function fetchUserIdForJobToken(jobToken, proxyOptions = null, signal = nu
       proxyOptions,
     );
     if (!res.ok) { cancelResponse(res); return ""; }
-    const data = await readModelCatalogResponse(res, signal || new AbortController().signal);
-    return data.id || data.userId || data.user_id || "";
-  } catch {
+    const data = await readCatalogPage(res, signal);
+    const id = data?.id || data?.userId || data?.user_id;
+    return (typeof id === "string" && id.trim() || Number.isSafeInteger(id)) ? id : "";
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (isAccountRoutingFailure(error)) throw error;
     return "";
   }
 }
@@ -224,12 +239,11 @@ async function fetchUserIdForJobToken(jobToken, proxyOptions = null, signal = nu
  * Resolve a PAT to a job-token credential, cached per-PAT. Missing identity
  * is retried on the next request without discarding a still-valid job token.
  */
-async function resolvePatCredential(pat, proxyOptions = null, signal = null) {
-  signal?.throwIfAborted();
+async function resolvePatCredential(key, pat, proxyOptions, signal) {
+  signal.throwIfAborted();
   sweepCaches();
   const epoch = generation;
   const imported = getDbImportGeneration();
-  const key = createHash("sha256").update(JSON.stringify([pat, getRefreshProxyKey(proxyOptions)])).digest("hex");
   let resolved = patJobCache.get(key);
   if (resolved) { patJobCache.delete(key); patJobCache.set(key, resolved); }
   if (!resolved || resolved.expiresAt - Date.now() <= PAT_REFRESH_BUFFER_MS) {
@@ -241,13 +255,14 @@ async function resolvePatCredential(pat, proxyOptions = null, signal = null) {
   if (!resolved.userId) {
     const userId = await fetchUserIdForJobToken(resolved.accessToken, proxyOptions, signal);
     signal?.throwIfAborted();
-    if (userId) {
-      // A pending identity lookup may still hold the old cache object after an
-      // import. Return its selected result without mutating that shared entry.
-      if (epoch === generation && imported === getDbImportGeneration()) resolved.userId = userId;
-      else resolved = { ...resolved, userId };
+    // Do not resurrect a replaced or rejected job when a slow user lookup
+    // finishes. A concurrent success on this job still benefits every waiter.
+    if (userId && !resolved.userId) {
+      if (epoch === generation && imported === getDbImportGeneration() && patJobCache.get(key) === resolved) {
+        resolved.userId = userId;
+        rememberPat(key, resolved);
+      } else resolved = { ...resolved, userId };
     }
-    if (epoch === generation && imported === getDbImportGeneration()) rememberPat(key, resolved);
   }
   return resolved;
 }
@@ -265,23 +280,21 @@ export async function resolveQoderCredentials(credentials, proxyOptions = null, 
     // Standalone usage lookups have no enclosing catalog deadline. Keep an
     // explicit caller's exact signal; otherwise own one for the complete PAT
     // exchange and identity body, including transports that ignore cancellation.
+    proxyOptions = refreshPolicy(credentials, proxyOptions);
+    const key = JSON.stringify([cacheKey(credentials), getRefreshProxyKey(catalogRouteOptions(proxyOptions))]);
+    const issued = { ...credentials, apiKey: undefined, providerSpecificData: {
+      ...credentials.providerSpecificData, authMethod: "pat", machineId: credentials.providerSpecificData?.machineId || "",
+    } };
     const controller = signal ? null : new AbortController();
     const activeSignal = signal || controller.signal;
     const deadline = controller ? setTimeout(() => controller.abort(new DOMException("Qoder credential deadline exceeded", "TimeoutError")), FETCH_TIMEOUT_MS) : null;
     try {
-      const resolved = await waitForOperation(resolvePatCredential(raw, proxyOptions, activeSignal), activeSignal);
+      const resolved = await waitForOperation(resolvePatCredential(key, raw, proxyOptions, activeSignal), activeSignal);
       activeSignal.throwIfAborted();
-      return {
-        ...credentials,
-        accessToken: resolved.accessToken,
-        apiKey: undefined,
-        providerSpecificData: {
-          authMethod: "pat",
-          ...(credentials?.providerSpecificData || {}),
-          userId: resolved.userId || credentials?.providerSpecificData?.userId || "",
-          machineId: credentials?.providerSpecificData?.machineId || "",
-        },
-      };
+      issued.accessToken = resolved.accessToken;
+      issued.providerSpecificData.userId = resolved.userId || issued.providerSpecificData.userId || "";
+      issuedJobs.set(issued, { key, entry: resolved });
+      return issued;
     } finally {
       if (deadline !== null) clearTimeout(deadline);
     }
@@ -297,6 +310,7 @@ function cacheKey(credentials) {
   const psd = credentials?.providerSpecificData || {};
   return createHash("sha256").update(JSON.stringify([
     credentials?.id || credentials?.connectionId || null,
+    credentials?.credentialEpoch ?? null,
     credentials?.apiKey || null, credentials?.accessToken || null,
     psd.userId || null, psd.machineId || null,
     credentials?.displayName || null, credentials?.email || null,
@@ -357,7 +371,7 @@ async function fetchQoderCatalogRaw(credentials, signal, proxyOptions = null) {
     ), combined, cancelResponse);
     combined.throwIfAborted();
     if (!response.ok) { cancelResponse(response); return null; }
-    const body = await readModelCatalogResponse(response, combined);
+    const body = await readCatalogPage(response, combined);
     combined.throwIfAborted();
     if (!body || !Array.isArray(body.chat)) return null;
 
@@ -366,14 +380,17 @@ async function fetchQoderCatalogRaw(credentials, signal, proxyOptions = null) {
     for (const entry of body.chat) {
       if (!entry || typeof entry !== "object") continue;
       const key = entry.key;
-      if (!key) continue;
+      if (typeof key !== "string" || !key.trim() || /[\r\n]/.test(key)) continue;
+      // Two conflicting native configurations cannot establish one exact
+      // dispatch key. Never let the second silently override the first.
+      if (rawConfigs.has(key)) return null;
 
       // enable is an IDE visibility flag, not a model retirement or account
       // entitlement decision. Keep provider-returned entries and their exact
       // native configs together; execution remains subject to upstream auth.
       rawConfigs.set(key, entry);
 
-      const display = entry.display_name || key;
+      const display = typeof entry.display_name === "string" && entry.display_name.trim() ? entry.display_name : key;
       const maxInputTokens = positiveTokenLimit(entry.max_input_tokens);
       const maxOutputTokens = positiveTokenLimit(entry.max_output_tokens);
       models.push({
@@ -383,8 +400,8 @@ async function fetchQoderCatalogRaw(credentials, signal, proxyOptions = null) {
         // These are directional limits, not a verified total context window.
         ...(maxInputTokens === undefined ? {} : { maxInputTokens }),
         ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
-        isVL: !!entry.is_vl,
-        isReasoning: !!entry.is_reasoning,
+        isVL: entry.is_vl === true,
+        isReasoning: entry.is_reasoning === true,
         description: entry.description || "",
       });
     }
@@ -423,15 +440,16 @@ export async function resolveQoderModels(credentials, options = {}) {
   if (activeRequests.size >= MODEL_CATALOG_MAX_CACHE_ENTRIES) return null;
   const originalScope = cacheKey(credentials);
   const captured = { ...credentials, providerSpecificData: { ...credentials?.providerSpecificData } };
-  const proxyOptions = options.proxyOptions ? { ...options.proxyOptions } : null;
-  const proxyScope = getRefreshProxyKey(proxyOptions);
+  const selected = refreshPolicy(captured, options.proxyOptions);
+  const proxyOptions = selected ? { ...selected } : null;
+  const proxyScope = getRefreshProxyKey(catalogRouteOptions(proxyOptions));
   const epoch = generation;
   const request = { scope: originalScope, controller: new AbortController() };
   activeRequests.add(request);
   const signal = options.signal ? AbortSignal.any([options.signal, request.controller.signal]) : request.controller.signal;
   const deadline = setTimeout(() => request.controller.abort(new DOMException("Qoder catalog deadline exceeded", "TimeoutError")), FETCH_TIMEOUT_MS);
   const unchanged = () => epoch === generation && imported === getDbImportGeneration() && !request.controller.signal.aborted
-    && originalScope === cacheKey(credentials) && proxyScope === getRefreshProxyKey(options.proxyOptions);
+    && originalScope === cacheKey(credentials) && proxyScope === getRefreshProxyKey(catalogRouteOptions(refreshPolicy(credentials, options.proxyOptions)));
   try {
     const resolved = await waitForOperation(resolveQoderCredentials(captured, proxyOptions, signal), signal);
     signal.throwIfAborted();
@@ -466,7 +484,7 @@ export async function resolveQoderModels(credentials, options = {}) {
     if (options.signal?.aborted) throw options.signal.reason;
     if (epoch !== generation || imported !== getDbImportGeneration()
       || request.controller.signal.reason?.name === "AbortError") return null;
-    if (options.proxyOptions?.strictProxy === true || error?.message?.includes("strictProxy=true")) throw error;
+    if (proxyOptions?.strictProxy === true || isAccountRoutingFailure(error) || error?.message?.includes("strictProxy=true")) throw error;
     options.log?.warn?.("QODER", "Model catalog lookup failed");
     return null;
   } finally {

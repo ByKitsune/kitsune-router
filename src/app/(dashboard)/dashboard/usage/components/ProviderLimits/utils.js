@@ -1,6 +1,6 @@
 import { getModelsByProviderId } from "open-sse/config/providerModels.js";
 import { AI_PROVIDERS, USAGE_SUPPORTED_PROVIDERS } from "@/shared/constants/providers";
-import { isConnectionPaused } from "@/shared/utils/quotaCaps.js";
+import { isConnectionPaused, supportsQuotaCaps, validQuotaCaps } from "@/shared/utils/quotaCaps.js";
 import { getConnectionHoldStatus } from "@/shared/utils/connectionStatus.js";
 
 export const REFRESH_INTERVAL_MS = 300000;
@@ -127,21 +127,34 @@ function measuredRemaining(quota, now) {
   return getRemainingPercentage(quota);
 }
 
-export function getConnectionQuotaRemaining(connection, quotaData, now = Date.now()) {
-  const result = quotaData[connection.id];
-  if (!result || result.error) return null;
-  for (const quota of result.quotas || []) {
-    const remaining = measuredRemaining(quota, now);
-    if (remaining !== null) return remaining;
-  }
-  return null;
+// Review, Spark, Reserve and model-scoped Claude rows describe separate
+// products. Their balances cannot stand in for an account-wide window.
+function accountWindow(provider, row) {
+  if (row.recurring === false || row.isCreditBalance || row.isSpend || row.unlimited) return null;
+  if (provider === "codex") return row.quotaType === "session" || row.quotaType === "weekly" ? row.quotaType : null;
+  if (provider === "claude") return row.name === "session (5h)" ? "session" : row.name === "weekly (7d)" ? "weekly" : null;
+  return "resource";
 }
 
-function earliestReset(result, now) {
-  if (!result || result.error) return null;
+export function getConnectionQuotaRemaining(connection, quotaData, now = Date.now()) {
+  const result = quotaData[connection.id];
+  if (!currentReading(result, connection.provider, now)) return null;
+  let least = null;
+  let incomplete = result.incomplete || result.quotaRestricted;
+  for (const quota of result.quotas || []) {
+    if (!accountWindow(connection.provider, quota)) continue;
+    const remaining = measuredRemaining(quota, now);
+    if (remaining === null) incomplete = true;
+    else if (least === null || remaining < least) least = remaining;
+  }
+  return incomplete && least !== 0 ? null : least;
+}
+
+function earliestReset(result, provider, now) {
+  if (!currentReading(result, provider, now)) return null;
   let earliest = null;
   for (const quota of result.quotas || []) {
-    if (!quota.resetAt || getRemainingPercentage(quota) === null) continue;
+    if (!quota.resetAt || !accountWindow(provider, quota) || getRemainingPercentage(quota) === null) continue;
     const reset = Date.parse(quota.resetAt);
     if (reset > now && (earliest === null || reset < earliest)) earliest = reset;
   }
@@ -162,7 +175,7 @@ export function sortVisibleConnections(connections, quotaData, expiringFirst, pr
 
   const values = new Map();
   for (const conn of connections) {
-    values.set(conn.id, byRemaining ? getConnectionQuotaRemaining(conn, quotaData, now) : earliestReset(quotaData[conn.id], now));
+    values.set(conn.id, byRemaining ? getConnectionQuotaRemaining(conn, quotaData, now) : earliestReset(quotaData[conn.id], conn.provider, now));
   }
   const direction = byRemaining && quotaSortMode === "remaining-desc" ? -1 : 1;
   return [...connections].sort((a, b) => {
@@ -189,9 +202,31 @@ export function moveQuotaProvider(order, visible, index, direction) {
   return next;
 }
 
-function currentReading(result, provider, now) {
+function freshQuotaObservation(result, provider, now) {
   const interval = provider === "claude" ? CLAUDE_REFRESH_INTERVAL_MS : REFRESH_INTERVAL_MS;
-  return result && !result.loading && !result.error && !result.message && now - result.observedAt < interval;
+  return !!result && !result.loading && !result.error && Number.isFinite(result.observedAt)
+    && now >= result.observedAt && now - result.observedAt < interval;
+}
+
+function currentReading(result, provider, now) {
+  return freshQuotaObservation(result, provider, now) && !result.message && !result.organizationUsage;
+}
+
+export function canUseCodexCredit(connection, quota, now = Date.now()) {
+  return connection.provider === "codex" && connection.authType === "oauth"
+    && connection.isActive !== false && !isConnectionPaused(connection, now) && !getConnectionHoldStatus(connection)
+    && freshQuotaObservation(quota, connection.provider, now) && quota.resetCreditCount > 0
+    && (quota.creditExpiresAt == null || Date.parse(quota.creditExpiresAt) > now);
+}
+
+export function canEnableQuotaPing(connection, quota, now = Date.now()) {
+  if (!supportsQuotaCaps(connection.provider) || connection.authType !== "oauth" || connection.quotaCaps != null
+    || connection.isActive === false || isConnectionPaused(connection, now) || getConnectionHoldStatus(connection)
+    || !currentReading(quota, connection.provider, now) || quota.incomplete) return false;
+  // A subscription exposing only a weekly bucket has no session to warm.
+  const rows = quota?.quotas;
+  return !rows?.some(row => accountWindow(connection.provider, row) === "weekly")
+    || rows.some(row => accountWindow(connection.provider, row) === "session");
 }
 
 // Sum only complete matching Kiro resource counters, never independent
@@ -206,7 +241,7 @@ export function getQuotaOverview(connections, quotaData, now, visibility = {}) {
     const { provider } = conn;
     if (!groups.has(provider)) groups.set(provider, { provider, active: 0, paused: 0, off: 0, measured: 0, totals: [] });
     const group = groups.get(provider);
-    const hold = getConnectionHoldStatus(conn);
+    const hold = getConnectionHoldStatus(conn) || quotaData[conn.id]?.hold;
     if (hold) {
       group[hold] = (group[hold] || 0) + 1;
       continue;
@@ -217,9 +252,16 @@ export function getQuotaOverview(connections, quotaData, now, visibility = {}) {
     const result = quotaData[conn.id];
     if (!currentReading(result, provider, now)) continue;
     let measured = false;
+    let empty = false;
     for (const row of filterQuotasByVisibility(provider, result.quotas, visibility, conn.id)) {
-      if (row.recurring === false || measuredRemaining(row, now) === null) continue;
+      if (!accountWindow(provider, row)) continue;
+      const remaining = measuredRemaining(row, now);
+      if (remaining === null) continue;
       measured = true;
+      if (remaining === 0) empty = true;
+      if (row.resetAt && (!group.nextResetAt || Date.parse(row.resetAt) < Date.parse(group.nextResetAt))) {
+        group.nextResetAt = row.resetAt;
+      }
       if (provider !== "kiro" || !amount(row.used) || !amount(row.total) || !row.total) continue;
       if (!sums.has(row.name)) sums.set(row.name, { name: row.name, count: 0, remaining: 0, total: 0 });
       const sum = sums.get(row.name);
@@ -228,6 +270,7 @@ export function getQuotaOverview(connections, quotaData, now, visibility = {}) {
       sum.total += row.total;
     }
     if (measured) group.measured++;
+    if (empty) group.empty = (group.empty || 0) + 1;
     if (provider === "kiro") {
       const identity = conn.providerSpecificData?.profileArn || conn.email;
       if (identity && identities.has(identity)) duplicate = true;
@@ -250,18 +293,33 @@ export function getBulkQuotaTargets(connections, quotaData, now = Date.now()) {
     const result = quotaData[conn.id];
     if (!currentReading(result, conn.provider, now) || isConnectionPaused(conn, now) || getConnectionHoldStatus(conn)) continue;
     let least = null;
-    let incomplete = false;
+    const caps = supportsQuotaCaps(conn.provider) ? conn.quotaCaps : null;
+    let sessionVerified = caps?.session == null;
+    let weeklyVerified = caps?.weekly == null;
+    let incomplete = result.incomplete || result.quotaRestricted ||
+      (caps != null && !validQuotaCaps(caps, conn.provider)) || (caps?.requireExtraUsageOff && result.usageCreditsOff !== true);
     for (const quota of result.quotas || []) {
-      if (quota.recurring === false || quota.isCreditBalance || quota.unlimited || quota.isSpend) continue;
-      if (conn.provider === "codex" && !["session", "weekly"].includes(quota.quotaType)) continue;
-      if (conn.provider === "claude" && !["session (5h)", "weekly (7d)"].includes(quota.name)) continue;
+      const kind = accountWindow(conn.provider, quota);
+      if (!kind) continue;
       const remaining = measuredRemaining(quota, now);
-      if (remaining === null) incomplete = true;
-      else if (least === null || remaining < least) least = remaining;
+      if (remaining === null) { incomplete = true; continue; }
+      // A separate, unexpired trial can keep an account off the bulk disable
+      // list. It never authorizes activation or overrides other constraints.
+      if (conn.provider === "kiro" && conn.isActive !== false && quota.name === "credit"
+        && remaining <= DEPLETED_QUOTA_THRESHOLD && result.quotas.some(row =>
+          row.name === "credit_freetrial" && row.recurring === false && Date.parse(row.resetAt) > now
+          && amount(row.used) && amount(row.total) && row.used < row.total && getRemainingPercentage(row) > 0)) continue;
+      if (least === null || remaining < least) least = remaining;
+      const cap = caps?.[kind];
+      if (cap) {
+        if (!amount(quota.used) || !amount(quota.total) || quota.total <= 0 || quota.used * 100 >= cap * quota.total) incomplete = true;
+        else if (kind === "session") sessionVerified = true;
+        else if (kind === "weekly") weeklyVerified = true;
+      }
     }
     if (least === null) continue;
     if (conn.isActive !== false && least <= DEPLETED_QUOTA_THRESHOLD) disable.push(conn.id);
-    if (conn.isActive === false && least > DEPLETED_QUOTA_THRESHOLD && !incomplete) enable.push(conn.id);
+    if (conn.isActive === false && least > DEPLETED_QUOTA_THRESHOLD && !incomplete && sessionVerified && weeklyVerified) enable.push(conn.id);
   }
   return { enable, disable };
 }
@@ -364,6 +422,7 @@ export function getHiddenQuotaRows(provider, quotas = [], visibility = {}, id) {
 const codexWindows = {
   session: "5h", weekly: "Weekly", review_session: "Review (5h)", review_weekly: "Review (Weekly)",
   spark_session: "Spark (5h)", spark_weekly: "Spark (Weekly)",
+  reserve_session: "Luna Reserve (5h)", reserve_weekly: "Luna Reserve (Weekly)",
 };
 
 function balanceRow(name, balance, currency, resetAt) {
@@ -405,10 +464,20 @@ function normalizeQuota(provider, key, quota) {
   if (typeof quota.recurring === "boolean") row.recurring = quota.recurring;
   switch (provider) {
     case "codex":
-      row.name = Object.hasOwn(codexWindows, key) ? codexWindows[key] : key;
+      // Older dashboards can receive positional session/weekly keys from
+      // another server build. An explicit duration owns the visible bucket.
       row.quotaType = key;
+      if (key === "session" || key === "weekly") {
+        if (quota.windowSeconds === 604800) row.quotaType = "weekly";
+        else if (quota.windowSeconds === 18000) row.quotaType = "session";
+      }
+      row.name = Object.hasOwn(codexWindows, row.quotaType) ? codexWindows[row.quotaType] : key;
+      if (quota.windowSeconds != null) row.windowSeconds = quota.windowSeconds;
       // Other providers' `remaining` may be an absolute credit/token count.
       if (percentage(quota.remaining)) row.remaining = quota.remaining;
+      break;
+    case "claude":
+      if (typeof quota.isActive === "boolean") row.isActive = quota.isActive;
       break;
     case "qoder":
       if (key === "organization" && !row.total) return null;
@@ -436,7 +505,21 @@ export function parseQuotaData(provider, data) {
   const id = provider.toLowerCase();
   for (const [key, quota] of Object.entries(data.quotas)) {
     const row = normalizeQuota(id, key, quota);
-    if (row) rows.push(row);
+    if (!row) continue;
+    if (id === "codex" && (key === "session" || key === "weekly")) {
+      // A conflict cannot stand in for a measured single-window plan.
+      const conflict = rows.findIndex(other => other.quotaType === row.quotaType);
+      if (conflict !== -1) {
+        rows.splice(conflict, 1);
+        continue;
+      }
+    }
+    rows.push(row);
+  }
+  if (id === "codex" && amount(data.credits?.balance)) {
+    const credits = balanceRow("Credits", data.credits.balance, "credits");
+    if (data.credits.overageLimitReached === true) credits.unavailable = true;
+    rows.push(credits);
   }
   if (rows.length > 1 && (id === "antigravity" || id === "gemini-cli")) {
     const order = new Map(getModelsByProviderId(id).map((model, index) => [model.id, index]));

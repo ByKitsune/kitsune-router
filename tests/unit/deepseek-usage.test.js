@@ -76,18 +76,8 @@ describe("getUsageForProvider(deepseek)", () => {
       apiKey: "sk-ds-test",
     });
 
-    expect(usage.quotas["Balance (USD)"]).toMatchObject({
-      used: 0,
-      total: 12.5,
-      remainingPercentage: 100,
-    });
-    expect(usage.quotas["Balance (USD)"].remaining).toBeUndefined();
-    // Zero CNY still listed so user sees currency row
-    expect(usage.quotas["Balance (CNY)"]).toMatchObject({
-      used: 0,
-      total: 0,
-      remainingPercentage: 0,
-    });
+    expect(usage.quotas["Balance (USD)"]).toEqual({ balance: 12.5, unit: "USD", currency: "USD", isCreditBalance: true });
+    expect(usage.quotas["Balance (CNY)"]).toEqual({ balance: 0, unit: "CNY", currency: "CNY", isCreditBalance: true });
   });
 
   it("marks plan unavailable when is_available false", async () => {
@@ -111,7 +101,19 @@ describe("getUsageForProvider(deepseek)", () => {
     });
 
     expect(usage.plan).toMatch(/insufficient|unavailable/i);
-    expect(usage.quotas["Balance (USD)"].remainingPercentage).toBe(0);
+    expect(usage.quotas["Balance (USD)"].balance).toBe(0);
+  });
+
+  it("does not infer an unavailable account or exhausted balance from omitted or malformed amounts", async () => {
+    proxyAwareFetch.mockResolvedValueOnce(jsonResponse({ balance_infos: [
+      { currency: "CNY", total_balance: false }, { currency: "USD", granted_balance: "5" },
+      { currency: "private-diagnostic", total_balance: 20 }, { currency: "EUR", total_balance: "0.012" },
+    ] }));
+    const result = await getUsageForProvider({ provider: "deepseek", apiKey: "fixture" });
+    expect(result.plan).toBe("DeepSeek");
+    expect(parseQuotaData("deepseek", result)).toEqual([
+      { name: "Balance (EUR)", balance: 0.012, isCreditBalance: true, currency: "EUR", unit: "EUR" },
+    ]);
   });
 
   it("returns message on missing key / 401", async () => {

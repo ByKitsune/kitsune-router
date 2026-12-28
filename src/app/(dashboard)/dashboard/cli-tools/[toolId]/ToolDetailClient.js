@@ -1,16 +1,18 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useMemo } from "react";
 import Link from "next/link";
 import clientReleases from "open-sse/config/clientReleases.json";
 import { CardSkeleton } from "@/shared/components";
 import { CLI_TOOLS } from "@/shared/constants/cliTools";
 
 import { isLiteralKey } from "@/lib/cliTools/keySyntax.js";
-import { getModelsByProviderId, PROVIDER_ID_TO_ALIAS, filterAdvertisedModels } from "@/shared/constants/models";
+import { getModelsByProviderId, isAdvertisedModel } from "@/shared/constants/models";
+import { routableAccount } from "@/shared/utils/enabledModels";
+import { isConnectionPaused } from "@/shared/utils/quotaCaps";
 import {
   ClaudeToolCard, CodexToolCard, DroidToolCard, OpenClawToolCard,
-  HermesToolCard, DefaultToolCard, OpenCodeToolCard, CoworkToolCard,
+  HermesToolCard, PiToolCard, DefaultToolCard, OpenCodeToolCard, CoworkToolCard,
   CopilotToolCard, ClineToolCard, KiloToolCard, DeepSeekTuiToolCard,
   JcodeToolCard, GrokBuildToolCard,
 } from "../components";
@@ -33,91 +35,51 @@ export default function ToolDetailClient({ toolId, machineId }) {
   const [apiKeys, setApiKeys] = useState([]);
 
   useEffect(() => {
-    let mounted = true;
-    (async () => {
-      try {
-        const [provRes, settingsRes, tunnelRes, keysRes] = await Promise.all([
-          fetch("/api/providers"),
-          fetch("/api/settings"),
-          fetch("/api/tunnel/status"),
-          fetch("/api/keys"),
-        ]);
-        if (!mounted) return;
-        if (provRes.ok) {
-          const data = await provRes.json();
-          setConnections(data.connections || []);
-        }
-        if (settingsRes.ok) {
-          const data = await settingsRes.json();
-          setCloudEnabled(data.cloudEnabled || false);
-        }
-        if (tunnelRes.ok) {
-          const data = await tunnelRes.json();
-          setTunnelEnabled(!!(data.tunnel?.enabled || data.tunnel?.settingsEnabled));
-          setTunnelPublicUrl(data.tunnel?.publicUrl || "");
-          setTailscaleEnabled(!!(data.tailscale?.enabled || data.tailscale?.settingsEnabled));
-          setTailscaleUrl(data.tailscale?.tunnelUrl || "");
-        }
-        if (keysRes.ok) {
-          const data = await keysRes.json();
-          setApiKeys((data.keys || []).filter(item => item.isActive !== false && isLiteralKey(item.key)));
-        }
-      } catch (error) {
-        console.log("Error loading tool data:", error);
-      } finally {
-        if (mounted) setLoading(false);
-      }
-    })();
-    return () => { mounted = false; };
+    const controller = new AbortController();
+    const { signal } = controller;
+    const load = async (url, apply) => {
+      const response = await fetch(url, { signal, cache: "no-store" });
+      if (!response.ok) return;
+      const data = await response.json();
+      if (!signal.aborted) apply(data);
+    };
+    // Resolve and decode the four independent sources concurrently. A missing
+    // tunnel status must not discard a valid provider or gateway-key list.
+    void Promise.allSettled([
+      load("/api/providers", data => { if (Array.isArray(data?.connections)) setConnections(data.connections); }),
+      load("/api/settings", data => setCloudEnabled(data?.cloudEnabled === true)),
+      load("/api/tunnel/status", data => {
+        setTunnelEnabled(!!(data?.tunnel?.enabled || data?.tunnel?.settingsEnabled));
+        setTunnelPublicUrl(data?.tunnel?.publicUrl || "");
+        setTailscaleEnabled(!!(data?.tailscale?.enabled || data?.tailscale?.settingsEnabled));
+        setTailscaleUrl(data?.tailscale?.tunnelUrl || "");
+      }),
+      load("/api/keys", data => {
+        if (Array.isArray(data?.keys)) setApiKeys(data.keys.filter(item => item.isActive !== false && isLiteralKey(item.key)));
+      }),
+    ]).then(() => { if (!signal.aborted) setLoading(false); });
+    return () => controller.abort();
   }, []);
 
-  const getActiveProviders = () => connections.filter(c => c.isActive !== false);
-
-  const getAllAvailableModels = () => {
-    const activeProviders = getActiveProviders();
-    const models = [];
-    const seenModels = new Set();
-    activeProviders.forEach(conn => {
-      const alias = PROVIDER_ID_TO_ALIAS[conn.provider] || conn.provider;
-      const registeredModels = getModelsByProviderId(conn.provider);
-      const providerModels = filterAdvertisedModels(conn.provider, registeredModels);
-      providerModels.forEach(m => {
-        const modelValue = `${alias}/${m.id}`;
-        if (!seenModels.has(modelValue)) {
-          seenModels.add(modelValue);
-          models.push({ value: modelValue, label: `${alias}/${m.id}`, provider: conn.provider, alias, connectionName: conn.name, modelId: m.id });
-        }
-      });
-
-      // openai/anthropic-compatible providers are registered with a random UUID (e.g.
-      // "openai-compatible-chat-<uuid>") that has no entry in the static PROVIDER_MODELS
-      // catalog, so `getModelsByProviderId` returns []. Routing still works because the
-      // request path uses the connection's own model config, but `hasActiveProviders`
-      // below would flip to false and disable the Apply button. Fall back to the
-      // connection's own models so these providers are usable from CLI tool pages.
-      if (providerModels.length === 0) {
-        const prefix = conn.providerSpecificData?.prefix || alias;
-        const fallbackModels = [];
-        if (conn.defaultModel) fallbackModels.push({ id: conn.defaultModel, name: conn.defaultModel });
-        (conn.providerSpecificData?.customModels || []).forEach(m => {
-          if (m?.id && !fallbackModels.some(f => f.id === m.id)) fallbackModels.push({ id: m.id, name: m.name || m.id });
-        });
-        if (fallbackModels.length === 0 && registeredModels.length === 0 && conn.testStatus === "active") {
-          // Provider is confirmed reachable but exposes no model info anywhere;
-          // still let the user apply so they aren't stuck on a permanently disabled button.
-          fallbackModels.push({ id: "model-id", name: `${prefix}/model-id` });
-        }
-        filterAdvertisedModels(conn.provider, fallbackModels).forEach(m => {
-          const modelValue = `${prefix}/${m.id}`;
-          if (!seenModels.has(modelValue)) {
-            seenModels.add(modelValue);
-            models.push({ value: modelValue, label: `${prefix}/${m.id}`, provider: conn.provider, alias: prefix, connectionName: conn.name, modelId: m.id });
-          }
-        });
+  const activeProviders = useMemo(() => connections.filter(row => routableAccount(row) && !isConnectionPaused(row)), [connections]);
+  const hasActiveProviders = useMemo(() => {
+    // This flag gates legacy cards only. Don't build a complete model catalog
+    // for every account merely to find out whether one choice exists.
+    const seen = new Set();
+    for (const connection of activeProviders) {
+      const { provider, defaultModel, providerSpecificData } = connection;
+      if (!seen.has(provider)) {
+        const models = getModelsByProviderId(provider);
+        if (models.some(row => isAdvertisedModel(provider, row))) return true;
+        if (models.length) seen.add(provider);
       }
-    });
-    return models;
-  };
+      if (defaultModel && isAdvertisedModel(provider, { id: defaultModel })) return true;
+      const custom = providerSpecificData?.customModels;
+      if (Array.isArray(custom) && custom.some(row => row?.id && isAdvertisedModel(provider, row))) return true;
+      if (!seen.has(provider) && !defaultModel && !custom?.length && connection.testStatus === "active") return true;
+    }
+    return false;
+  }, [activeProviders]);
 
   const handleModelMappingChange = useCallback((tId, alias, target) => {
     setModelMappings(prev => {
@@ -134,8 +96,6 @@ export default function ToolDetailClient({ toolId, machineId }) {
   };
 
   const renderToolCard = () => {
-    const availableModels = getAllAvailableModels();
-    const hasActiveProviders = availableModels.length > 0;
     const commonProps = {
       tool,
       isExpanded: true,
@@ -150,33 +110,35 @@ export default function ToolDetailClient({ toolId, machineId }) {
 
     switch (toolId) {
       case "claude":
-        return <ClaudeToolCard {...commonProps} activeProviders={getActiveProviders()} modelMappings={modelMappings[toolId] || {}} onModelMappingChange={(a, t) => handleModelMappingChange(toolId, a, t)} hasActiveProviders={hasActiveProviders} cloudEnabled={cloudEnabled} />;
+        return <ClaudeToolCard {...commonProps} activeProviders={activeProviders} modelMappings={modelMappings[toolId] || {}} onModelMappingChange={(a, t) => handleModelMappingChange(toolId, a, t)} hasActiveProviders={hasActiveProviders} cloudEnabled={cloudEnabled} />;
       case "codex":
-        return <CodexToolCard {...commonProps} activeProviders={getActiveProviders()} cloudEnabled={cloudEnabled} />;
+        return <CodexToolCard {...commonProps} activeProviders={activeProviders} cloudEnabled={cloudEnabled} />;
       case "opencode":
-        return <OpenCodeToolCard {...commonProps} activeProviders={getActiveProviders()} cloudEnabled={cloudEnabled} />;
+        return <OpenCodeToolCard {...commonProps} activeProviders={activeProviders} cloudEnabled={cloudEnabled} />;
       case "cowork":
-        return <CoworkToolCard {...commonProps} activeProviders={getActiveProviders()} hasActiveProviders={hasActiveProviders} cloudEnabled={cloudEnabled} cloudUrl={CLOUD_URL} tunnelEnabled={tunnelEnabled} tunnelPublicUrl={tunnelPublicUrl} tailscaleEnabled={tailscaleEnabled} tailscaleUrl={tailscaleUrl} />;
+        return <CoworkToolCard {...commonProps} activeProviders={activeProviders} hasActiveProviders={hasActiveProviders} cloudEnabled={cloudEnabled} cloudUrl={CLOUD_URL} tunnelEnabled={tunnelEnabled} tunnelPublicUrl={tunnelPublicUrl} tailscaleEnabled={tailscaleEnabled} tailscaleUrl={tailscaleUrl} />;
       case "droid":
-        return <DroidToolCard {...commonProps} activeProviders={getActiveProviders()} hasActiveProviders={hasActiveProviders} cloudEnabled={cloudEnabled} />;
+        return <DroidToolCard {...commonProps} activeProviders={activeProviders} hasActiveProviders={hasActiveProviders} cloudEnabled={cloudEnabled} />;
       case "openclaw":
-        return <OpenClawToolCard {...commonProps} activeProviders={getActiveProviders()} hasActiveProviders={hasActiveProviders} cloudEnabled={cloudEnabled} />;
+        return <OpenClawToolCard {...commonProps} activeProviders={activeProviders} hasActiveProviders={hasActiveProviders} cloudEnabled={cloudEnabled} />;
       case "hermes":
-        return <HermesToolCard {...commonProps} activeProviders={getActiveProviders()} hasActiveProviders={hasActiveProviders} cloudEnabled={cloudEnabled} />;
+        return <HermesToolCard {...commonProps} activeProviders={connections} />;
+      case "pi":
+        return <PiToolCard {...commonProps} activeProviders={connections} />;
       case "copilot":
-        return <CopilotToolCard {...commonProps} activeProviders={getActiveProviders()} cloudEnabled={cloudEnabled} />;
+        return <CopilotToolCard {...commonProps} activeProviders={activeProviders} cloudEnabled={cloudEnabled} />;
       case "cline":
-        return <ClineToolCard {...commonProps} activeProviders={getActiveProviders()} cloudEnabled={cloudEnabled} />;
+        return <ClineToolCard {...commonProps} activeProviders={activeProviders} cloudEnabled={cloudEnabled} />;
       case "kilo":
-        return <KiloToolCard {...commonProps} activeProviders={getActiveProviders()} cloudEnabled={cloudEnabled} />;
+        return <KiloToolCard {...commonProps} activeProviders={activeProviders} cloudEnabled={cloudEnabled} />;
       case "deepseek-tui":
-        return <DeepSeekTuiToolCard {...commonProps} activeProviders={getActiveProviders()} hasActiveProviders={hasActiveProviders} cloudEnabled={cloudEnabled} />;
+        return <DeepSeekTuiToolCard {...commonProps} activeProviders={activeProviders} hasActiveProviders={hasActiveProviders} cloudEnabled={cloudEnabled} />;
       case "jcode":
-        return <JcodeToolCard {...commonProps} activeProviders={getActiveProviders()} hasActiveProviders={hasActiveProviders} cloudEnabled={cloudEnabled} />;
+        return <JcodeToolCard {...commonProps} activeProviders={activeProviders} hasActiveProviders={hasActiveProviders} cloudEnabled={cloudEnabled} />;
       case "grok-build":
-        return <GrokBuildToolCard {...commonProps} activeProviders={getActiveProviders()} hasActiveProviders={hasActiveProviders} cloudEnabled={cloudEnabled} />;
+        return <GrokBuildToolCard {...commonProps} activeProviders={activeProviders} hasActiveProviders={hasActiveProviders} cloudEnabled={cloudEnabled} />;
       default:
-        return <DefaultToolCard key={`${toolId}:${commonProps.baseUrl}`} toolId={toolId} {...commonProps} activeProviders={getActiveProviders()} cloudEnabled={cloudEnabled} tunnelEnabled={tunnelEnabled} />;
+        return <DefaultToolCard key={`${toolId}:${commonProps.baseUrl}`} toolId={toolId} {...commonProps} activeProviders={activeProviders} cloudEnabled={cloudEnabled} tunnelEnabled={tunnelEnabled} />;
     }
   };
 

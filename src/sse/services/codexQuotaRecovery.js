@@ -51,8 +51,23 @@ export async function markRecoverableCodexQuota(connectionId, model, status, evi
   const expectedValues = { [route.key]: connection[route.key], [route.evidenceKey]: connection[route.evidenceKey], testStatus: connection.testStatus };
   return { expected, expectedValues, patch: { [route.evidenceKey]: {
     nonce: randomUUID(), key: route.key, until: lockUpdate[route.key], recordedAt: Date.now(),
+    ...(Date.parse(lockUpdate[route.key]) === resetsAtMs && { usageLimit: true, credentialEpoch: connection.credentialEpoch }),
     identity: context.identity, revision: context.importRevision, accountId,
   } } };
+}
+
+// Other SQLite workers have no access to this worker's attempt history. A
+// persisted receipt can attest only its own exact, still-current lock; never
+// adopt an imported, rewritten, unregistered or duration-clipped deadline.
+export function hasCodexUsageLimit(connection, model, until, revision) {
+  if (connection.provider !== "codex" || !connection.accessToken || connection.testStatus !== "unavailable") return false;
+  const route = describeRoute(model);
+  if (!route || connection[route.key] !== until) return false;
+  const evidence = connection[route.evidenceKey];
+  return evidence?.usageLimit === true && !!evidence.nonce && evidence.key === route.key && evidence.until === until &&
+    evidence.revision === revision && evidence.credentialEpoch === connection.credentialEpoch &&
+    !!evidence.accountId && evidence.accountId === getAccountId(connection) &&
+    evidence.identity === codexCredentialIdentity(connection);
 }
 
 export function getCodexQuotaRecoveryTargets(connections, model, excludeSet, now = Date.now()) {

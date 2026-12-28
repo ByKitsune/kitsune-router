@@ -4,6 +4,7 @@ import registry from "../../open-sse/providers/registry/index.js";
 import { getModelInfoCore, resolveProviderAlias } from "../../open-sse/services/model.js";
 import { getCapabilitiesForModel } from "../../open-sse/providers/capabilities.js";
 import { isModelRetired } from "../../open-sse/providers/modelLifecycle.js";
+import { capComputedCooldown } from "../../open-sse/config/runtimeConfig.js";
 import { getModelUpstreamId } from "../../open-sse/config/providerModels.js";
 import { detectRequiredCapabilities } from "../../open-sse/services/combo.js";
 import { assessGoogleEligibility } from "../../open-sse/services/googleEligibility.js";
@@ -14,7 +15,14 @@ import {
   MAX_RATE_LIMIT_COOLDOWN_MS, TRANSIENT_COOLDOWN_MS, NON_RETRYABLE_ROUTER_CODES,
   OPENCODE_QUOTA_PROVIDERS, CODEX_SUBSCRIPTION_SHARING_QUOTA_CODE,
 } from "../../open-sse/config/errorConfig.js";
-import { isQuotaExhausted, normalizeQuotasToSnapshot, compareConnectionsByRemaining } from "../../src/sse/services/quotaAwareSelection.js";
+import { admissionModel, hasAccountModelAllowlist, isConnectionModelEnabled, routableAccount } from "../../src/shared/utils/enabledModels.js";
+import { supportsQuotaCaps } from "../../src/shared/utils/quotaCaps.js";
+import {
+  accountDeadline, accountTierError, evaluateQuotaCaps, isQuotaExhausted, normalizeQuotasToSnapshot,
+  compareConnectionsByRemaining, DEFAULT_QUOTA_CACHE_TTL_MS, DEFAULT_STALE_OK_MS,
+} from "../../src/sse/services/quotaAwareSelection.js";
+import { orderStickyAccounts } from "../../src/sse/services/accountLoad.js";
+import { resolveAffinityKey } from "../../open-sse/utils/sessionManager.js";
 
 const providers = new Map(registry.map(p => [p.id, p]));
 const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -85,14 +93,14 @@ function retryDecision(failure) {
     } else if (reason === "billing") cooldownMs = 900000;
     else {
       backoffLevel = Math.min(backoffLevel + 1, 15);
-      cooldownMs = getQuotaCooldown(backoffLevel);
+      cooldownMs = capComputedCooldown(getQuotaCooldown(backoffLevel));
     }
   } else if (status === 404 || ["model_not_found", "version_too_old"].includes(code) || /no such model|unknown model|model has been retired/i.test(message)) {
     reason = "model_not_found";
   } else if (status >= 500) {
     reason = "transient";
     if ([500, 502, 503, 504].includes(status) && !wait && !f.sameAccountRetried && !f.noAuthProxy && !paid) action = "sameAccount";
-    else cooldownMs = Math.min(MAX_RATE_LIMIT_COOLDOWN_MS, wait || TRANSIENT_COOLDOWN_MS);
+    else cooldownMs = wait ? Math.min(MAX_RATE_LIMIT_COOLDOWN_MS, wait) : capComputedCooldown(TRANSIENT_COOLDOWN_MS);
   } else return stop("validation");
 
   if (f.noAuthProxy) {
@@ -203,7 +211,7 @@ function eligibility(row, ctx, rule, provider, model, upstreamModel) {
   return null;
 }
 
-function offlineQuota(provider, model, upstreamModel, quotas, now) {
+function offlineQuota(provider, model, upstreamModel, quotas, now, caps, evidence) {
   // The Rust fixture format also accepts epoch milliseconds. The live
   // selector consumes ISO dates, so convert before normalizing the snapshot.
   if (["antigravity", "gemini-cli", "gemini", "vertex"].includes(provider)) {
@@ -220,23 +228,33 @@ function offlineQuota(provider, model, upstreamModel, quotas, now) {
     if (typeof q?.resetAt !== "number" || Math.abs(q.resetAt) > 8.64e15) return [key, q];
     return [key, { ...q, resetAt: new Date(q.resetAt).toISOString() }];
   }));
-  return normalizeQuotasToSnapshot(provider, { quotas: normalized }, model, now);
+  const usage = { quotas: normalized, extraUsage: evidence?.extraUsage, organizationUsage: evidence?.organizationUsage };
+  if (caps != null) {
+    const cap = evaluateQuotaCaps(provider, caps, usage, model, now);
+    if (cap.blocked) return { blockingExhausted: true, blockingResetAt: cap.resetAt, unknownCap: cap.unknown };
+  }
+  return normalizeQuotasToSnapshot(provider, usage, model, now);
 }
 
-function selectAccount(ctx, provider, model, upstreamModel, selected) {
+function selectAccount(ctx, provider, model, upstreamModel, selected, intent) {
   const { input, now, settings, exclude, state } = ctx;
   const rule = settings.providerStrategies?.[provider] || {};
   if (policyDenied(input.failure)) return denied;
   if (!input.configuredProfilesOnly && providers.get(provider)?.noAuth) return selectPublic(ctx, provider, rule, selected);
   if (input.connections == null && !input.configuredProfilesOnly) return { status: "unbound", httpStatus: 200, accountOrder: [] };
   const pins = [input.retryConnectionId, input.preferredConnectionId || input.headers?.["x-connection-id"]];
-  const lock = createModelLockReader(provider, model);
+  const target = admissionModel(provider, model, intent);
+  const lock = createModelLockReader(provider, target);
+  const tierRequest = provider === "codex" || provider === "openai"
+    ? { body: input.body || input, mode: settings.providerServiceTier?.[provider]?.mode } : null;
   const quota = settings.quotaAwareSelection !== false && (settings.quotaAwareProviders || ["claude", "codex", "glm", "glm-cn", "ollama"]).includes(provider);
   const pool = [];
   const seen = new Set();
   let rejection;
   let blocked = false;
   let quotaOnly = true;
+  let unknownCap = false;
+  let tierError;
   let retryAtMs = null;
   for (const row of list(input.connections)) {
     if (!active(row) || !text(row.id) || ctx.resolve(row.provider) !== provider || exclude.has(row.id)) continue;
@@ -244,24 +262,38 @@ function selectAccount(ctx, provider, model, upstreamModel, selected) {
         (list(row.models).length && !row.models.some(v => v === model || v?.id === model)))) continue;
     if (seen.has(row.id)) throw new Error("Duplicate provider connection ID");
     seen.add(row.id);
+    if (!routableAccount(row) || (hasAccountModelAllowlist(provider) && !isConnectionModelEnabled(row, provider, target))) continue;
     const issue = eligibility(row, ctx, rule, provider, model, upstreamModel);
     if (issue) {
       if (issue === denied || pins.includes(row.id)) return issue.mismatch ? denied : issue;
       if (!rejection || issue.mismatch) rejection = issue.mismatch ? denied : issue;
       continue;
     }
-    if (provider === "claude" && ["claude_account_on_hold", "claude_oauth_policy_denied", "claude_reauth_required"].includes(row.claudeAccessFailure)) continue;
+    const deniedTier = accountTierError(provider, model, tierRequest, row);
+    if (deniedTier) {
+      tierError ??= deniedTier;
+      continue;
+    }
     const snapshot = input.quotaSnapshots?.[row.id];
     const age = now - timestamp(snapshot?.fetchedAt);
-    const fresh = snapshot?.fetchedAt == null || (age >= 0 && age < Math.max(settings.quotaCacheTtlMs || 45000, 300000));
-    const quotas = snapshot?.usage?.quotas || snapshot?.quotas || row.quotas;
-    const checkQuota = quota || ["antigravity", "gemini-cli", "gemini", "vertex"].includes(provider);
-    const usage = checkQuota && fresh && quotas ? offlineQuota(provider, model, upstreamModel, quotas, now) : null;
-    const locked = lock(row, now);
-    if (locked || usage?.blockingExhausted) {
+    const strict = supportsQuotaCaps(provider) && row.quotaCaps != null;
+    // The offline command never asks a provider. Only an explicitly supplied
+    // observation at the simulated selection instant can stand in for a fresh
+    // cap check. A saved row or an earlier advisory value cannot authorize it.
+    const fresh = strict ? age === 0 && !snapshot.stale && !snapshot.unknown && snapshot.error == null
+      : snapshot?.fetchedAt == null || (age >= 0 && age < Math.max(settings.quotaCacheTtlMs || DEFAULT_QUOTA_CACHE_TTL_MS, DEFAULT_STALE_OK_MS));
+    const quotas = snapshot?.usage?.quotas || snapshot?.quotas || (!strict && row.quotas);
+    const checkQuota = strict || quota || ["antigravity", "gemini-cli", "gemini", "vertex"].includes(provider);
+    const usage = checkQuota && fresh && quotas ? offlineQuota(provider, target, upstreamModel, quotas, now,
+      strict ? row.quotaCaps : null, snapshot?.usage ?? snapshot) : null;
+    const locked = timestamp(lock(row, now)) || 0;
+    const gate = accountDeadline(row, now);
+    if (locked || gate || usage?.blockingExhausted || (strict && !usage)) {
       blocked = true;
-      if (locked && Number(row.errorCode) !== 429) quotaOnly = false;
-      const until = Math.max(timestamp(locked) || 0, timestamp(usage?.blockingResetAt) || 0);
+      const until = Math.max(locked, gate, timestamp(usage?.blockingResetAt) || 0);
+      if (strict && (!usage || usage.unknownCap) && !gate && !locked) unknownCap = true;
+      if ((locked && locked === until && classifyAvailabilityError(row.errorCode, row.lastError).kind !== "quota")
+        || (gate && timestamp(row.pausedUntil) === until)) quotaOnly = false;
       if (until > now && (!retryAtMs || until < retryAtMs)) retryAtMs = until;
       continue;
     }
@@ -272,16 +304,23 @@ function selectAccount(ctx, provider, model, upstreamModel, selected) {
       lastUsedAt: runtime.lastUsedAt, count: integer(runtime.consecutiveUseCount), backoffLevel: row.backoffLevel,
       busy: integer(input.inFlight?.[row.id]), _quotaSnapshot: usage });
   }
-  if (!pool.length) return rejection || (blocked ? { status: "blocked", httpStatus: quotaOnly ? 429 : 503, retryAtMs, accountOrder: [] } : unavailable);
-  pool.sort(quota ? compareConnectionsByRemaining : (a, b) => a.priority - b.priority);
+  if (!pool.length) {
+    if (rejection) return rejection;
+    if (unknownCap) return { status: "eligibilityUnavailable", httpStatus: 503, retryAtMs, accountOrder: [] };
+    if (blocked) return { status: "blocked", httpStatus: quotaOnly ? 429 : 503, retryAtMs, accountOrder: [] };
+    return tierError ? { status: tierError.code, httpStatus: 400, accountOrder: [] } : unavailable;
+  }
   const option = rule.fallbackStrategy || settings.fallbackStrategy;
   const strategy = ["auto", "least-loaded", "round-robin", "session-sticky", "fill-first"].includes(option) ? option : "auto";
-  let chosen = pins.map(id => pool.find(a => a.id === id)).find(Boolean);
+  const session = strategy === "session-sticky" && (text(input.sessionKey)
+    || resolveAffinityKey(input.headers, input.body || input, provider) || text(pins[1]));
+  const order = session ? orderStickyAccounts(pool, session)
+    : pool.sort(quota ? compareConnectionsByRemaining : (a, b) => a.priority - b.priority);
+  let chosen = pins.map(id => order.find(a => a.id === id)).find(Boolean);
   let count = 1;
   if (!chosen) {
     if (strategy === "session-sticky") {
-      const session = text(input.sessionKey || input.headers?.["x-session-id"] || input.body?.prompt_cache_key || input.body?.session_id || pins[1]);
-      chosen = pool[session ? hash(session) % pool.length : 0];
+      chosen = order[0];
       count = chosen.count;
     } else if (strategy === "fill-first") chosen = pool[0];
     else {
@@ -302,7 +341,7 @@ function selectAccount(ctx, provider, model, upstreamModel, selected) {
       state.accounts[chosen.id] = { lastUsedAt, consecutiveUseCount: count };
     }
   }
-  const accountOrder = [chosen.id, ...pool.filter(a => a !== chosen).map(a => a.id)];
+  const accountOrder = [chosen.id, ...order.filter(a => a !== chosen).map(a => a.id)];
   return { status: "ready", httpStatus: 200, connectionId: chosen.id, accountOrder, strategy };
 }
 
@@ -418,8 +457,10 @@ async function plan(input) {
     const body = input.body || input;
     const hints = [target.match(/\(([^()]+)\)$/)?.[1], body.reasoning_effort, body.reasoning?.effort,
       body.generationConfig?.thinkingConfig?.thinkingLevel].map(value => text(value).toLowerCase()).filter(Boolean);
-    const effort = hints[0];
-    const upstreamModel = getModelUpstreamId(provider, target, effort ? { mode: "level", level: effort } : null);
+    const presetMode = provider === "antigravity" ? text(settings.providerThinking?.[provider]?.mode).toLowerCase() : "";
+    const effort = hints[0] || (presetMode !== "auto" ? presetMode : "");
+    const intent = effort ? { mode: "level", level: effort } : null;
+    const upstreamModel = getModelUpstreamId(provider, target, intent);
     let conflict = false;
     if (provider === "antigravity" && effort) {
       const catalog = providers.get(provider).models;
@@ -433,7 +474,7 @@ async function plan(input) {
       list(ids).some(id => [target, upstreamModel, target.replace(/\([^()]+\)$/, "")].includes(id)));
     const result = disabled ? { status: "disabled", httpStatus: 403, accountOrder: [] }
       : isModelRetired(provider, target, now, text(input.kind) || "llm") ? { status: "retired", httpStatus: 410, accountOrder: [] }
-      : conflict ? denied : selectAccount(ctx, provider, target, upstreamModel, selected);
+      : conflict ? denied : selectAccount(ctx, provider, target, upstreamModel, selected, intent);
     const flags = entry.adapter ? { capacityAdapter: true } : {};
     const index = routes.push({ ...result, provider, route: name, model: target, upstreamModel, ...flags }) - 1;
     return { kind: "model", index, ...flags };

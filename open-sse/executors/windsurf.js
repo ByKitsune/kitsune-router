@@ -1,5 +1,5 @@
 import { BaseExecutor } from "./base.js";
-import { agentDocumentFailure, agentPolicy, agentUsage, checkAgentDispatch, fetchAgentRequest, readAgentDocument } from "./agentTransport.js";
+import { agentDocumentFailure, agentPolicy, agentUsage, checkAgentDispatch, fetchAgentRequest, readAgentDocument, textAgentMessages } from "./agentTransport.js";
 import { envelopeErrorResponse, wrapChatEnvelopeStream } from "./chatEnvelopeStream.js";
 import { checkAttemptWindow } from "../services/attemptBudget.js";
 import { discardAccountResponse } from "../utils/accountTransport.js";
@@ -8,7 +8,7 @@ import { GOOGLE_RPC_HTTP, GOOGLE_RPC_STATUSES, DEFAULT_ERROR_MESSAGES } from "..
 import { HTTP_STATUS, UPSTREAM_JSON_MAX_BYTES } from "../config/runtimeConfig.js";
 import { MAX_UPSTREAM_ACCOUNTING_BYTES } from "../utils/error.js";
 import { OPENAI_FINISH, ROLE } from "../translator/schema/index.js";
-import { SSE_LIMITS } from "../utils/sse.js";
+import { SSE_COMPLETION_GRACE_MS, SSE_LIMITS } from "../utils/sse.js";
 import { PROVIDERS } from "../config/providers.js";
 import { WINDSURF_IDE_VERSION, WINDSURF_EXTENSION_VERSION } from "../config/clientVersions.js";
 import { randomUUID } from "node:crypto";
@@ -129,7 +129,7 @@ const MODEL_ALIAS_MAP = {
 };
 
 export function resolveWsModelId(model) {
-  return MODEL_ALIAS_MAP[model] ?? model;
+  return Object.hasOwn(MODEL_ALIAS_MAP, model) ? MODEL_ALIAS_MAP[model] : model;
 }
 
 // ─── Minimal protobuf encoder ────────────────────────────────────────────────
@@ -257,8 +257,11 @@ function grpcWebParser() {
   const view = new DataView(header.buffer);
   let filled = 0, received = 0, length = 0, frames = 0, bytes = 0;
   let pending;
+  let terminal = false;
   return {
+    get completionGraceMs() { return terminal ? SSE_COMPLETION_GRACE_MS : undefined; },
     *feed(chunk) {
+      if (terminal) { yield { error: "Unexpected data after gRPC-web trailer." }; return; }
       let offset = 0;
       bytes += chunk.length;
       if (bytes > UPSTREAM_JSON_MAX_BYTES) { yield { error: "Upstream gRPC-web reply exceeds limit." }; return; }
@@ -287,11 +290,13 @@ function grpcWebParser() {
         pending = undefined;
         received = filled = 0;
         if (++frames > SSE_LIMITS.outputItems) { yield { error: "Too many gRPC-web frames." }; return; }
-        yield { payload, trailer: header[0] === 0x80, trailing: offset < chunk.length };
+        terminal = header[0] === 0x80;
+        yield { payload, trailer: terminal, trailing: offset < chunk.length };
       }
     },
     *end() {
-      yield { error: filled ? "Incomplete gRPC-web frame" : frames ? "Missing gRPC-web trailer" : "Upstream returned no gRPC-web frames" };
+      if (terminal) yield { complete: true };
+      else yield { error: filled ? "Incomplete gRPC-web frame" : frames ? "Missing gRPC-web trailer" : "Upstream returned no gRPC-web frames" };
     },
     reset() { pending = undefined; },
   };
@@ -308,27 +313,6 @@ function grpcStatus(value) {
 function grpcStatusFailure(code, usage) {
   const status = GOOGLE_RPC_HTTP.get(GOOGLE_RPC_STATUSES[code]) ?? HTTP_STATUS.BAD_GATEWAY;
   return rpcFailure(status, usage, DEFAULT_ERROR_MESSAGES[status] ?? "Upstream RPC failed.");
-}
-
-// ─── OpenAI messages → Windsurf wire ─────────────────────────────────────────
-
-function openAIMessagesToWs(messages) {
-  const out = [];
-  for (const m of messages) {
-    const role = String(m.role || "user");
-    let content = "";
-    if (typeof m.content === "string") {
-      content = m.content;
-    } else if (Array.isArray(m.content)) {
-      for (const part of m.content) {
-        if (part && typeof part === "object" && part.type === "text") {
-          content += String(part.text || "");
-        }
-      }
-    }
-    out.push({ role, content, toolCallId: m.tool_call_id });
-  }
-  return out;
 }
 
 // ─── WindsurfExecutor ────────────────────────────────────────────────────────
@@ -366,12 +350,7 @@ export class WindsurfExecutor extends BaseExecutor {
     const apiKey = credentials?.accessToken || credentials?.apiKey || "";
     const wsModel = resolveWsModelId(model);
 
-    const b = body ?? {};
-    const rawMessages = Array.isArray(b.messages) ? b.messages : [];
-    const wsMessages = openAIMessagesToWs(rawMessages);
-    if (wsMessages.length === 0) {
-      wsMessages.push({ role: "user", content: "" });
-    }
+    const wsMessages = textAgentMessages(body, true);
 
     const protoPayload = buildGetChatMessageRequest(apiKey, wsModel, wsMessages);
     const framedPayload = grpcWebFrame(protoPayload);
@@ -406,20 +385,26 @@ export class WindsurfExecutor extends BaseExecutor {
     }
     const identity = { id: `chatcmpl-ws-${Date.now()}`, object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000), model };
     let content = false;
+    let visible = false;
     let completed = false;
     let rejected = false;
     let usage;
     const invalid = message => ({ failure: rpcFailure(HTTP_STATUS.BAD_GATEWAY, usage, message) });
     function decode(frame) {
       if (frame.error) return invalid(frame.error);
+      if (frame.complete) {
+        return { done: true, body: { ...identity, choices: [{ index: 0, delta: {}, finish_reason: OPENAI_FINISH.STOP }] } };
+      }
       try {
         if (frame.trailer) {
           const fields = TEXT_DEC.decode(frame.payload).split(/\r?\n/).filter(line => /^grpc-status:/i.test(line));
           const code = fields.length === 1 ? grpcStatus(fields[0].slice("grpc-status:".length).trim()) : null;
           if (code !== 0) return { failure: grpcStatusFailure(code, usage) };
           if (rejected) return invalid("Upstream RPC rejected the request.");
-          if (frame.trailing || !content) return invalid("Invalid or empty gRPC-web completion.");
-          return { done: true, body: { ...identity, choices: [{ index: 0, delta: {}, finish_reason: OPENAI_FINISH.STOP }] } };
+          if (frame.trailing || !visible) return invalid("Invalid or empty gRPC-web completion.");
+          // Trailers must be last even if the next bytes arrive in a different
+          // network read. Commit the stop only at EOF within the grace budget.
+          return null;
         }
         const part = decodeCompletionChunk(frame.payload);
         // An ErrorChunk has no machine status. Retain the refusal, then
@@ -434,6 +419,7 @@ export class WindsurfExecutor extends BaseExecutor {
         }
         if (!part.text) return null;
         const delta = { ...(!content && { role: ROLE.ASSISTANT }), content: part.text };
+        visible ||= /\S/.test(part.text);
         content = true;
         return { body: { ...identity, choices: [{ index: 0, delta, finish_reason: null }] } };
       } catch {

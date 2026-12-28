@@ -17,6 +17,7 @@
 
 import { platform, arch, release } from "os";
 import { BRAND } from "../../branding/identity.mjs";
+import { CLAUDE_FEATURE_BETAS } from "./claudeBetaCapabilities.js";
 import appPackage from "../../package.json" with { type: "json" };
 
 // The product and version of the code making a direct public API request.
@@ -70,7 +71,7 @@ export const CLAUDE_BETA_FLAGS_BASE = [
   "fast-mode-2026-02-01",
   "redact-thinking-2026-02-12",
   "tool-search-tool-2025-10-19",
-  "dangerous-tool-use-2026-09-03",
+  CLAUDE_FEATURE_BETAS.safeguards,
   "inline-tools-2026-09-15",
 ];
 export const CLAUDE_BETA_FLAGS_HEAVY_AGENT = [

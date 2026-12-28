@@ -5,11 +5,13 @@ import { normalizeProviderNodeBaseUrl, normalizeV1BaseUrl, PROVIDER_NODE_URL_ERR
 import { CliConfigError, configError, hasCliBinary, isRecord, readConfigFile, readSettingsRequest, serializeConfig, writeConfigFiles } from "@/lib/cliTools/configFiles.js";
 import { editJsonConfig, parseJsonConfig } from "@/lib/cliTools/jsonConfig.js";
 import { defaultGatewayKey, selectedKey, usableKey } from "@/lib/cliTools/gatewayKey.js";
+import { profileModelDefaults } from "@/lib/cliTools/modelSettings.js";
 
 const settingsPath = () => path.join(os.homedir(), ".factory", "settings.json");
 const managed = entry => typeof entry.id === "string" && /^custom:Kitsune Router(?:-\d+)?$/.test(entry.id);
 const validModel = value => typeof value === "string" && value.trim() && !/[\p{Cc}\p{Zl}\p{Zp}]|\$\{/u.test(value);
-const portableFields = new Set(["model", "id", "index", "baseUrl", "apiKey", "displayName", "provider", "contextWindow", "maxOutputTokens", "noImageSupport"]);
+const portableFields = new Set(["model", "id", "index", "baseUrl", "apiKey", "displayName", "provider", "contextWindow", "maxContextLimit", "maxOutputTokens", "noImageSupport"]);
+const savedKey = value => usableKey(value) || (typeof value === "string" && /^\$\{[a-z_]\w*\}$/i.test(value));
 
 async function readSettings(file) {
   const snapshot = await readConfigFile(file);
@@ -47,7 +49,7 @@ export async function GET() {
       settings: document.config ? { customModels } : null,
       hasKitsuneRouter: models.size > 0,
       hasSavedCredential: Boolean(customModels[0]?.baseUrl) && customModels.every(entry =>
-        entry.baseUrl === customModels[0].baseUrl && usableKey(models.get(entry.model).apiKey)),
+        entry.baseUrl === customModels[0].baseUrl && savedKey(models.get(entry.model).apiKey)),
     }, { headers });
   } catch (error) {
     return configError(error, "Failed to check Droid settings.");
@@ -82,32 +84,39 @@ export async function POST(request) {
       const keys = new Map();
       const candidates = new Set();
       for (const entry of previous.values()) {
+        if (selected.has(entry.model) && entry.apiKeyHelper) {
+          throw new CliConfigError("A Droid model uses a custom key helper. Review its authentication in settings.json first.", 409);
+        }
         if (normalizeProviderNodeBaseUrl(entry.baseUrl) !== endpoint) {
           if (selected.has(entry.model) && Object.keys(entry).some(field => !portableFields.has(field))) {
             throw new CliConfigError("A Droid model has custom settings for another endpoint. Review them in settings.json before changing gateways.", 409);
           }
-        } else if (!explicit && usableKey(entry.apiKey)) {
+        } else if (!explicit && savedKey(entry.apiKey)) {
           keys.set(entry.model, entry.apiKey.trim());
-          candidates.add(entry.apiKey.trim());
+          // A reference belongs to this model, not to newly added models.
+          if (usableKey(entry.apiKey)) candidates.add(entry.apiKey.trim());
         }
       }
       if (preserveCredential === true && (!keys.size || keys.size !== previous.size)) {
         throw new CliConfigError("The saved Droid keys are no longer available for this gateway. Select a key and retry.", 409);
       }
-      if (!explicit && keys.size && requested.some(name => previous.has(name) && !keys.has(name) && usableKey(previous.get(name).apiKey))) {
+      if (!explicit && keys.size && requested.some(name => previous.has(name) && !keys.has(name) && savedKey(previous.get(name).apiKey))) {
         throw new CliConfigError("Droid models use different gateways. Select a key to change their endpoints.", 409);
       }
       let fallback = explicit;
       if (!explicit && requested.some(name => !keys.has(name))) {
-        if (candidates.size > 1) throw new CliConfigError("Droid has multiple keys for this endpoint. Select the key to use.", 409);
+        if (candidates.size > 1 || (keys.size && !candidates.size)) throw new CliConfigError("Select a key for the new Droid models.", 409);
         fallback = candidates.values().next().value || await defaultGatewayKey(endpoint);
       }
       let nextId = 0;
       const owned = requested.map((name, index) => {
         const saved = previous.get(name);
+        const { input, maxTokens } = profileModelDefaults(name);
         while (ids.has(`custom:Kitsune Router-${nextId}`)) nextId++;
         return {
-          displayName: name, maxOutputTokens: 131072, noImageSupport: false, provider: "openai",
+          displayName: name, provider: "generic-chat-completion-api",
+          ...(maxTokens && { maxOutputTokens: maxTokens }),
+          ...(input && { noImageSupport: !input.includes("image") }),
           ...saved, model: name, id: saved?.id || `custom:Kitsune Router-${nextId++}`,
           index: activeModel === "" ? other.length + index : index,
           baseUrl: endpoint, apiKey: keys.get(name) || fallback,

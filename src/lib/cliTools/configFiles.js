@@ -70,7 +70,7 @@ async function inspect(file) {
 
 // Refuse both symlinked profiles and symlinks higher in the path. In a fresh
 // install, check the nearest existing ancestor *before* creating descendants.
-async function checkDirectory(dir) {
+export async function checkDirectory(dir) {
   let current = dir;
   let stat = await inspect(current);
   while (!stat) {
@@ -196,7 +196,17 @@ export async function writeConfigFiles(entries) {
       committed.push(item);
     }
   } catch (error) {
-    for (const item of committed.reverse()) await rollback(item);
+    // An external edit to one published file must not strand credentials in
+    // the other files. Never overwrite that edit; restore every safe snapshot.
+    let incomplete = false;
+    for (const item of committed.reverse()) {
+      try {
+        await rollback(item);
+      } catch {
+        incomplete = true;
+      }
+    }
+    if (incomplete) throw new CliConfigError("The update failed and could not be fully rolled back. Review the affected client files before retrying.", 409);
     throw error;
   } finally {
     await Promise.all(staged.map(({ temp }) => fs.rm(temp, { force: true })));

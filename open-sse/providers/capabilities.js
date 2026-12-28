@@ -1,4 +1,5 @@
 import { canonicalizeProviderId } from "./identity.js";
+import { isAnthropicCompatibleProvider, isOpenAICompatibleProvider } from "../../src/shared/constants/providerNodeTypes.js";
 
 // Model capabilities — what each model can read/do beyond plain text.
 //
@@ -36,6 +37,7 @@ import { canonicalizeProviderId } from "./identity.js";
 import { matchPattern } from "./pricing.js";
 import { applyReviewedCapabilities, getReviewedModelMetadata } from "./metadata/reviewed.js";
 import { normalizeModelId } from "./models/schema.js";
+import { stripModelContextMarker } from "../utils/modelMarkers.js";
 import { looksLikeVisionModel } from "./visionPatterns.js";
 import { isDocumentUnsupportedRoute } from "../config/documentConfig.js";
 import { applyExactCatalogCapabilities } from "./metadata/modelsDevCapabilityResolution.js";
@@ -710,6 +712,14 @@ function getCatalogSource() {
   return globalThis.__kitsuneRouterCatalogSource ?? null;
 }
 
+// Discovery's conservative false is not a provider denial. This marker follows
+// request-local capability overlays via spread, but never appears in JSON.
+const UNSPECIFIED_REASONING = Symbol("unspecifiedReasoning");
+
+export function isUnspecifiedReasoning(caps) {
+  return caps?.[UNSPECIFIED_REASONING] === true;
+}
+
 // Fill missing exact facts; explicit table flags and ceilings remain authoritative.
 // Patterns are fallback guesses; route-scoped catalog facts take precedence.
 function refine(base, provider, model, exact = false) {
@@ -717,8 +727,12 @@ function refine(base, provider, model, exact = false) {
   const source = getCatalogSource();
 
   let visionDeclared = Object.hasOwn(base || {}, "vision");
+  const modalities = source?.getModalities(provider, model);
+  if (!result.reasoning && (isOpenAICompatibleProvider(provider) || isAnthropicCompatibleProvider(provider))
+      && base?.reasoning === undefined && typeof modalities?.reasoning !== "boolean") {
+    result[UNSPECIFIED_REASONING] = true;
+  }
   if (source) {
-    const modalities = source.getModalities(provider, model);
     if (modalities) {
       for (const key of CATALOG_CAPABILITY_KEYS) {
         if (typeof modalities[key] === "boolean" && (!exact || !Object.hasOwn(base || {}, key))) {
@@ -763,22 +777,29 @@ const NATIVE_GEMINI_LEVELS = {
 const GITHUB_ADAPTIVE_THINKING_MODELS = new Set(["claude-haiku-5.5"]);
 const GITHUB_NO_FORCED_TOOL_CHOICE_MODELS = new Set(["claude-opus-5.5"]);
 
+// Match dispatch's context marker and effort suffix before *every* lookup,
+// including provider-only restrictions and the transport ceiling. An explicit
+// variant record takes priority. Never drop a vendor namespace or tier suffix.
+function capabilityModel(provider, model) {
+  if (typeof model !== "string" || !/[)\]]\s*$/.test(model)) return model;
+  if (Object.hasOwn(MODEL_CAPABILITIES, model) || Object.hasOwn(PROVIDER_CAPABILITIES[provider] || {}, model)
+      || getReviewedModelMetadata(provider, model)) return model;
+  return stripModelContextMarker(model).model.replace(/\([^()]+\)\s*$/, "").trim();
+}
+
 export function getCapabilitiesForModel(provider, model) {
-  const baseline = resolveBaselineCapabilities(provider, model);
   const nativeProvider = canonicalizeProviderId(provider);
-  // Prefer an exact record, then retry the base id for a client thinking suffix.
-  // Otherwise a suffixed request can bypass a route's explicitly unknown limits.
-  const cleanModel = typeof model === "string" ? model.replace(/\([^()]+\)\s*$/, "").trim() : model;
-  const reviewedModel = getReviewedModelMetadata(provider, model) ? model : cleanModel;
-  const reviewedRecord = getReviewedModelMetadata(provider, reviewedModel);
+  model = capabilityModel(nativeProvider, model);
   const providerOverride = getProviderCapabilityOverride(nativeProvider, model);
+  const baseline = providerOverride ? refine(providerOverride, nativeProvider, model, true)
+    : resolveBaselineCapabilities(nativeProvider, model);
+  const record = getReviewedModelMetadata(nativeProvider, model);
   const reviewed = applyExactCatalogCapabilities(
-    applyReviewedCapabilities(baseline, provider, reviewedModel), provider, reviewedModel,
-    reviewedRecord, providerOverride,
+    applyReviewedCapabilities(baseline, nativeProvider, model, record), nativeProvider, model, record, providerOverride,
   );
   let caps = isDocumentUnsupportedRoute(nativeProvider, model) ? { ...reviewed, pdf: false } : reviewed;
-  caps = applyGatewayOutputCeiling(caps, nativeProvider, model);
-  const modelId = typeof model === "string" ? model.split("/").pop().replace(/\([^()]+\)\s*$/, "").trim().toLowerCase() : "";
+  caps = applyGatewayOutputCeiling(caps, nativeProvider, record);
+  const modelId = typeof model === "string" ? model.split("/").pop().toLowerCase() : "";
   if (nativeProvider === "github") {
     if (GITHUB_ADAPTIVE_THINKING_MODELS.has(modelId)) caps = { ...caps, thinkingFormat: "claude-adaptive" };
     if (GITHUB_NO_FORCED_TOOL_CHOICE_MODELS.has(modelId)) caps = { ...caps, forcedToolChoice: false };
@@ -790,28 +811,27 @@ export function getCapabilitiesForModel(provider, model) {
 }
 
 function getProviderCapabilityOverride(provider, model) {
-  if (!provider || typeof model !== "string") return null;
+  if (typeof model !== "string" || !Object.hasOwn(PROVIDER_CAPABILITIES, provider)) return null;
+  const table = PROVIDER_CAPABILITIES[provider];
+  if (!table) return null;
   const base = model.split("/").pop();
   const variant = stripVariantSuffix(base);
-  const table = PROVIDER_CAPABILITIES[provider];
   for (const id of [model, base, normalizeModelId(base), variant, variant ? normalizeModelId(variant) : null]) {
-    if (id && table?.[id]) return table[id];
+    if (id && Object.hasOwn(table, id)) return table[id];
   }
   return null;
 }
 
-function applyGatewayOutputCeiling(capabilities, provider, model) {
-  const reviewedCeiling = getReviewedModelMetadata(provider, model)?.limits?.gatewayMaxOutput;
-  const configuredCeiling = canonicalizeProviderId(provider) === "commandcode" ? COMMANDCODE_MAX_OUTPUT_TOKENS : null;
-  const ceilings = [reviewedCeiling, configuredCeiling].filter(value => Number.isFinite(value) && value > 0);
-  if (!ceilings.length || !Number.isFinite(capabilities?.maxOutput)) return capabilities;
-  const ceiling = Math.min(...ceilings);
+function applyGatewayOutputCeiling(capabilities, provider, record) {
+  if (!Number.isFinite(capabilities?.maxOutput)) return capabilities;
+  const reviewed = record?.limits?.gatewayMaxOutput;
+  const configured = provider === "commandcode" ? COMMANDCODE_MAX_OUTPUT_TOKENS : Infinity;
+  const ceiling = Number.isFinite(reviewed) && reviewed > 0 ? Math.min(reviewed, configured) : configured;
   return capabilities.maxOutput > ceiling ? { ...capabilities, maxOutput: ceiling } : capabilities;
 }
 
 function resolveBaselineCapabilities(provider, model) {
   if (!model) return { ...DEFAULT_CAPABILITIES };
-  provider = canonicalizeProviderId(provider);
 
   // Canonical exact lookup strips vendor prefix: "anthropic/claude-opus-4.7" -> "claude-opus-4.7".
   const baseModel = model.includes("/") ? model.split("/").pop() : model;
@@ -828,20 +848,13 @@ function resolveBaselineCapabilities(provider, model) {
   const variantBase = stripVariantSuffix(baseModel);
   const variantNormalized = variantBase ? normalizeModelId(variantBase) : null;
 
-  // 1. Provider-specific override
-  if (provider) {
-    const providerCaps = PROVIDER_CAPABILITIES[provider];
-    for (const id of [model, baseModel, normalizedModel, variantBase, variantNormalized]) {
-      if (id && providerCaps?.[id]) return refine(providerCaps[id], provider, model, true);
-    }
-  }
-
-  // 2. Canonical exact
+  // A leaf-only match is a family guess on a namespaced reseller route. Its
+  // own literal catalog row may explicitly exclude a vendor-supported feature.
   for (const id of [model, baseModel, normalizedModel, variantBase, variantNormalized]) {
-    if (id && MODEL_CAPABILITIES[id]) return refine(MODEL_CAPABILITIES[id], provider, model, true);
-    const lower = id ? id.toLowerCase() : null;
-    if (lower && lower !== id && MODEL_CAPABILITIES[lower]) {
-      return refine(MODEL_CAPABILITIES[lower], provider, model, true);
+    if (!id) continue;
+    const key = Object.hasOwn(MODEL_CAPABILITIES, id) ? id : id.toLowerCase();
+    if (Object.hasOwn(MODEL_CAPABILITIES, key)) {
+      return refine(MODEL_CAPABILITIES[key], provider, model, id === model || model === baseModel);
     }
   }
 
@@ -889,10 +902,15 @@ export function withDeclaredCapabilities(base, declared, provider, model) {
         overlay[key] = declared[key];
       }
     }
-    if (Object.keys(overlay).length) result = { ...DEFAULT_CAPABILITIES, ...(base ?? {}), ...overlay };
+    if (Object.keys(overlay).length) {
+      result = { ...DEFAULT_CAPABILITIES, ...(base ?? {}), ...overlay };
+      if (overlay.reasoning !== undefined) delete result[UNSPECIFIED_REASONING];
+    }
   }
-  if (isDocumentUnsupportedRoute(canonicalizeProviderId(provider), model) && result?.pdf !== false) {
+  const nativeProvider = canonicalizeProviderId(provider);
+  if (isDocumentUnsupportedRoute(nativeProvider, model) && result?.pdf !== false) {
     result = { ...result, pdf: false };
   }
-  return applyGatewayOutputCeiling(result, provider, model);
+  if (!Number.isFinite(result?.maxOutput)) return result;
+  return applyGatewayOutputCeiling(result, nativeProvider, getReviewedModelMetadata(nativeProvider, capabilityModel(nativeProvider, model)));
 }

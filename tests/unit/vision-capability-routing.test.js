@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const fixture = vi.hoisted(() => ({ rows: [], aliases: {}, nodes: [], combos: {}, settings: {}, sent: [], remoteImages: new Map() }));
 
 vi.mock("../../src/lib/db/repos/aliasRepo.js", () => ({ getCustomModels: async () => fixture.rows }));
+vi.mock("../../src/lib/db/driver.js", () => ({ getAdapter: async () => ({ all: () => [] }) }));
+vi.mock("../../src/lib/db/repos/nodesRepo.js", () => ({ getProviderNodes: async () => fixture.nodes }));
 vi.mock("@/lib/localDb", () => ({
   getModelAliases: async () => fixture.aliases,
   getComboByName: async (name) => fixture.combos[name] || null,
@@ -134,6 +136,18 @@ afterEach(() => {
 });
 
 describe("vision capability resolution at the serialized upstream boundary", () => {
+  it.each([
+    ["alims-intl", "qwen4-35b-a3b", "dashscope-intl.aliyuncs.com/compatible-mode"],
+    ["alitp-intl", "qwen4-35b-a3b", "token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode"],
+    ["nvidia", "moonshotai/kimi-k3.1-pro", "integrate.api.nvidia.com"],
+    ["nvidia", "stepfun-ai/step-5-preview", "integrate.api.nvidia.com"],
+  ])("keeps the full %s/%s identity and typed image at the documented host", async (provider, model, host) => {
+    const { url, body } = await dispatch(imageBody(), { modelStr: `${provider}/${model}` });
+    expect(url).toBe(`https://${host}/v1/chat/completions`);
+    expect(body.model).toBe(model);
+    expect(body.messages[0].content).toContainEqual(openAIImage());
+  });
+
   it("preserves native Chat audio unless the compatible route explicitly disables it (#6244, #6247)", async () => {
     const model = "vendor/fixture-opaque";
     const other = "openai-compatible-other-fixture";

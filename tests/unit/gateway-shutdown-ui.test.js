@@ -23,7 +23,7 @@ const hook = compile("shared/hooks/useGatewayShutdown");
 
 // Run the actual callbacks, timers, hook and rendered controls. This fixture
 // handles React scheduling; no POST can reach the test user's running gateway.
-async function mount(name) {
+async function mount(name, version = { hasUpdate: true, latestVersion: "2.0.0" }) {
   const shutdown = vi.fn();
   const writeText = vi.fn().mockResolvedValue(undefined);
   const slots = [];
@@ -47,7 +47,7 @@ async function mount(name) {
       module: mod, exports: mod.exports, setInterval, clearInterval, setTimeout, clearTimeout, AbortController,
       navigator: { clipboard: { writeText } }, window: { addEventListener() {}, location: { origin: "http://localhost" } },
       fetch(url, options) {
-        if (url === "/api/version") return Promise.resolve(Response.json({ hasUpdate: true, latestVersion: "2.0.0" }));
+        if (url === "/api/version") return Promise.resolve(Response.json(version));
         if (url === "/api/settings") return Promise.resolve(Response.json({}));
         if (url === "/api/version/shutdown") return shutdown(options);
         throw new Error("Unexpected request");
@@ -60,7 +60,7 @@ async function mount(name) {
         if (id === "@/shared/hooks/useTheme") return { useTheme: () => ({ theme: "light" }) };
         if (id === "@/shared/utils/dashboardAuthMode.js") return { resolveDashboardAuthMode: () => ({ authMode: "password" }) };
         if (id === "@/shared/utils/cn") return { cn: (...values) => values.join(" ") };
-        if (id === "@/shared/constants/config") return { APP_CONFIG: {}, BRAND: {}, UPDATER_CONFIG: { installCmdLatest: "fixture", shutdownCountdownSec: 3 } };
+        if (id === "@/shared/constants/config") return { APP_CONFIG: { version: "1.1.2" }, BRAND: {}, UPDATER_CONFIG: { installCmdLatest: "fixture", shutdownCountdownSec: 3 } };
         if (id === "@/shared/components/accountStrategies.js") return { ACCOUNT_STRATEGIES: [] };
         if (id === "./Modal" || id === "@/shared/components/Modal") return { ConfirmModal: "confirmation" };
         if (id === "motion/react") return { motion: {}, useReducedMotion: () => true };
@@ -93,7 +93,7 @@ async function mount(name) {
   await vi.advanceTimersByTimeAsync(0);
   const button = label => find(({ props }) => typeof props.onClick === "function" &&
     (props.children === label || props["aria-label"] === label || props.label === label));
-  return { button, shutdown, writeText, modal: () => find(node => node.type === "confirmation"), alert: node => find(item => item.props.role === "alert", node) };
+  return { button, shutdown, writeText, find, modal: () => find(node => node.type === "confirmation"), alert: node => find(item => item.props.role === "alert", node) };
 }
 
 afterEach(() => { vi.useRealTimers(); });
@@ -117,6 +117,15 @@ describe("dashboard shutdown acknowledgements", () => {
     ui.shutdown.mockResolvedValueOnce(Response.json({ success: true }, { status: 202 }));
     await ui.modal().onConfirm();
     expect(ui.modal().isOpen).toBe(false);
+  });
+
+  it("distinguishes an installed upgrade from the running build without offering another install", async () => {
+    vi.useFakeTimers();
+    const ui = await mount("sidebar", { currentVersion: "2.0.0", latestVersion: "2.0.0", hasUpdate: false });
+    const labels = ui.find(node => node.props.children?.includes?.("Installed v"));
+    expect(labels.children).toEqual(expect.arrayContaining(["2.0.0", "Running v", "1.1.2"]));
+    expect(ui.button("Update options")).toBeNull();
+    expect(ui.button("Copy & shut down")).toBeNull();
   });
 
   it("does not schedule shutdown if the copy prompt resolves after the update dialog was cancelled", async () => {

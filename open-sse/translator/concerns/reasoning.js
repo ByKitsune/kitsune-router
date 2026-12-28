@@ -1,5 +1,5 @@
 import { ROLE, REASONING_DETAIL, RESPONSES_ITEM } from "../schema/index.js";
-import { responsesItemParts } from "./responsesText.js";
+import { captureResponsePart, responsesItemParts } from "./responsesText.js";
 
 // Build OpenAI delta carrying reasoning_content (optional leading assistant role)
 export function reasoningDelta(text, withRole = false) {
@@ -68,17 +68,10 @@ function reasoningItemState(state, data, action) {
   return responsesItemParts(state.responsesReasoning ??= {}, data, action);
 }
 
-function captureReasoningPart(parts, lane, index, text, snapshot) {
-  if (typeof text !== "string" || !text) return "";
-  const key = `${lane}:${index ?? 0}`;
-  const length = parts.get(key) || 0;
-  if (snapshot) {
-    if (text.length <= length) return "";
-    parts.set(key, text.length);
-    return text.slice(length);
-  }
-  parts.set(key, length + text.length);
-  return text;
+// Explicitly opened summary paragraphs share one thinking block. Preserve
+// the historical concatenation of raw reasoning and unannounced snapshots.
+function captureSummaryPart(parts, index, text, snapshot, action) {
+  return captureResponsePart(parts, "summary", index, text, snapshot, action, "\n\n");
 }
 
 function captureReasoningItem(item, parts) {
@@ -93,14 +86,14 @@ function captureReasoningItem(item, parts) {
   if (!(sameText && contentSeen)) {
     for (const [index, part] of (Array.isArray(item?.summary) ? item.summary : []).entries()) {
       if (part?.type == null || part.type === RESPONSES_ITEM.SUMMARY_TEXT) {
-        result.push(captureReasoningPart(parts, "summary", index, part?.text, true));
+        result.push(captureSummaryPart(parts, index, part?.text, true));
       }
     }
   }
   if (!sameText || contentSeen) {
-    if (typeof item?.content === "string") result.push(captureReasoningPart(parts, "content", 0, item.content, true));
+    if (typeof item?.content === "string") result.push(captureResponsePart(parts, "content", 0, item.content, true));
     else for (const [index, part] of (Array.isArray(item?.content) ? item.content : []).entries()) {
-      if (part?.type === RESPONSES_ITEM.REASONING_TEXT) result.push(captureReasoningPart(parts, "content", index, part.text, true));
+      if (part?.type === RESPONSES_ITEM.REASONING_TEXT) result.push(captureResponsePart(parts, "content", index, part.text, true));
     }
   }
   return result.join("");
@@ -112,28 +105,25 @@ export function captureResponsesReasoning(chunk, state) {
   const data = chunk?.data || chunk;
   const type = data?.type || chunk?.event;
   if (type === "response.output_item.added" && data.item?.type === RESPONSES_ITEM.REASONING) {
-    reasoningItemState(state, data, "start");
-    return "";
+    return captureReasoningItem(data.item, reasoningItemState(state, data, "start"));
   }
-  if (type === "response.reasoning_summary_part.added" ||
-      (type === "response.content_part.added" && data.part?.type === RESPONSES_ITEM.REASONING_TEXT)) {
-    reasoningItemState(state, data);
-    return "";
+  if ((type === "response.reasoning_summary_part.added" || type === "response.reasoning_summary_part.done") &&
+      (data.part == null || data.part.type === RESPONSES_ITEM.SUMMARY_TEXT)) {
+    return captureSummaryPart(reasoningItemState(state, data), data.summary_index,
+      data.part?.text, true, type.endsWith(".added") ? "start" : "done");
   }
-  if (type === "response.content_part.done" && data.part?.type === RESPONSES_ITEM.REASONING_TEXT) {
-    return captureReasoningPart(reasoningItemState(state, data), "content", data.content_index, data.part.text, true);
+  if ((type === "response.content_part.added" || type === "response.content_part.done") &&
+      data.part?.type === RESPONSES_ITEM.REASONING_TEXT) {
+    return captureResponsePart(reasoningItemState(state, data), "content", data.content_index,
+      data.part.text, true, type.endsWith(".added") ? "start" : "done");
   }
   if (type === "response.reasoning_summary_text.delta" || type === "response.reasoning_summary_text.done") {
-    return captureReasoningPart(reasoningItemState(state, data), "summary", data.summary_index,
+    return captureSummaryPart(reasoningItemState(state, data), data.summary_index,
       type.endsWith(".delta") ? data.delta : data.text, type.endsWith(".done"));
   }
   if (type === "response.reasoning_text.delta" || type === "response.reasoning_text.done") {
-    return captureReasoningPart(reasoningItemState(state, data), "content", data.content_index,
+    return captureResponsePart(reasoningItemState(state, data), "content", data.content_index,
       type.endsWith(".delta") ? data.delta : data.text, type.endsWith(".done"));
-  }
-  if (type === "response.reasoning_summary_part.done") {
-    return data.part?.type === RESPONSES_ITEM.SUMMARY_TEXT
-      ? captureReasoningPart(reasoningItemState(state, data), "summary", data.summary_index, data.part.text, true) : "";
   }
   if (type === "response.output_item.done" && data.item?.type === RESPONSES_ITEM.REASONING) {
     return captureReasoningItem(data.item, reasoningItemState(state, data, "done"));

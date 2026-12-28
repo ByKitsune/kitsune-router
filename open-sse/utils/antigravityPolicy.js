@@ -24,7 +24,8 @@ export function readAntigravityPolicyDenial(body, provider = "antigravity", stat
   const requestOnly = error.details.slice(0, GOOGLE_QUOTA_RESET_HINTS.maxDetails).some(detail =>
     detail?.["@type"] === GOOGLE_QUOTA_RESET_HINTS.errorInfoType && ANTIGRAVITY_TOS_DENIAL.domains.has(detail.domain)
     && (detail.reason === "AI_POLICY_REQUIRED" || detail.reason === "UNSUPPORTED_CLIENT"
-      || detail.reason === "THIRD_PARTY_MODEL_ACCESS_RESTRICTED"));
+      || detail.reason === "THIRD_PARTY_MODEL_ACCESS_RESTRICTED"
+      || (detail.domain === "aicode.googleapis.com" && detail.metadata?.aicode_error_reason === "THIRD_PARTY_MODEL_ACCESS_RESTRICTED")));
   return requestOnly ? {
     message: "Request blocked: this client does not meet the service's access policy.",
     status: "PERMISSION_DENIED", type: ERROR_TYPES[403].type,

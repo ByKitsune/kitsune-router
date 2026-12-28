@@ -108,20 +108,12 @@ describe("verified client release migrations", () => {
     expect(await result.response.text()).toContain("[DONE]");
   });
 
-  it("propagates Command Code version and UA to the real key-validation consumer", async () => {
-    proxyAwareFetch.mockResolvedValue(json({}));
-    const response = await validateProvider(new Request("http://gateway.test/api/providers/validate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ provider: "commandcode", apiKey: "fixture-key" }) }));
-    expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ valid: true, error: null });
-    expect(proxyAwareFetch).toHaveBeenCalledTimes(1);
-    expect(lastHeaders(proxyAwareFetch).get("x-command-code-version")).toBe("1.96.1");
-    expect(lastHeaders(proxyAwareFetch).get("user-agent")).toBe("cli");
-    expect(lastHeaders(proxyAwareFetch).get("x-cli-environment")).toBe("production");
-    expect(lastHeaders(proxyAwareFetch).get("authorization")).toBe("Bearer fixture-key");
-    const body = JSON.parse(proxyAwareFetch.mock.calls[0][1].body);
-    expect(lastHeaders(proxyAwareFetch).get("x-session-id")).toBe(body.threadId);
-    expect(lastHeaders(proxyAwareFetch).get("x-cli-surface")).toBe("cli");
-    expect(lastHeaders(proxyAwareFetch).get("x-taste-learning")).toBe("false");
+  it("does not start a Command Code CLI generation to check a dashboard key", async () => {
+    const response = await validateProvider(new Request("http://gateway.test/api/providers/validate", { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ provider: "commandcode", apiKey: "fixture-key" }) }));
+    expect(await response.json()).toMatchObject({ valid: false, inconclusive: true, code: "probe_unsupported" });
+    expect(proxyAwareFetch).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it("keeps independently verified releases separate from retained SDK pins", () => {

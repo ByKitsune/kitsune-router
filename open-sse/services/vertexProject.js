@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { VERTEX_CONFIG, VERTEX_ORIGINS } from "../config/vertexConfig.js";
 import { HTTP_STATUS } from "../config/runtimeConfig.js";
 import { getEnvProxyUrl } from "../utils/proxyFetch.js";
-import { discardAccountResponse, fetchWithAccountPolicy, isAccountRoutingFailure } from "../utils/accountTransport.js";
+import { discardAccountResponse, fetchWithAccountPolicy, getAccountRoutingPolicy, isAccountRoutingFailure } from "../utils/accountTransport.js";
+import { refreshPolicy } from "./tokenRefresh/grant.js";
 import { setBounded } from "../utils/boundedCache.js";
 import { createRefreshOperation, getRefreshProxyKey, waitForRefresh } from "./tokenRefresh/dedup.js";
 import { refreshGoogleToken, refreshVertexToken } from "./tokenRefresh.js";
@@ -12,8 +13,27 @@ import { readVertexCredentials, readVertexMetadata, validVertexBearer } from "./
 const projects = new Map();
 const pending = new Map();
 
-export function vertexEndpoint(projectId, location) {
-  const base = `${VERTEX_ORIGINS[location]}/${VERTEX_CONFIG.apiVersion}`;
+// Keep validation, token acquisition, project discovery and inference on the
+// selected account route. An untyped enabled/strict switch must not become a
+// direct connection, even if another layer already projected it to false.
+export function vertexPolicy(credentials, proxyOptions) {
+  for (const source of [credentials?.providerSpecificData, proxyOptions]) {
+    if (source == null) continue;
+    const enabled = source.connectionProxyEnabled ?? source.enabled;
+    const pool = source.proxyPoolId ?? source.connectionProxyPoolId;
+    if (typeof source !== "object" || Array.isArray(source) || source.source === "error"
+      || (enabled != null && typeof enabled !== "boolean") || (source.strictProxy != null && typeof source.strictProxy !== "boolean")
+      || (pool != null && typeof pool !== "string") || (source.vercelRelayUrl != null && typeof source.vercelRelayUrl !== "string")) {
+      throw new Error("[ProxyFetch] Invalid Vertex proxy policy; direct egress is disabled");
+    }
+  }
+  const policy = refreshPolicy(credentials, proxyOptions);
+  if (!policy || (Object.isFrozen(policy) && policy.url === undefined && policy.noProxy === undefined && policy.enabled === undefined)) return policy;
+  return getAccountRoutingPolicy(null, policy);
+}
+
+export function vertexEndpoint(projectId, location, apiVersion = VERTEX_CONFIG.apiVersion) {
+  const base = `${VERTEX_ORIGINS[location]}/${apiVersion}`;
   if (projectId) return `${base}/projects/${encodeURIComponent(projectId)}/locations/${location}`;
   if (location !== VERTEX_CONFIG.defaultLocation) throw new Error("Vertex: a regional location requires a project_id.");
   return base;
@@ -107,13 +127,15 @@ export function resolveVertexProject(apiKey, proxyOptions, signal) {
 export async function validateVertexConnection(provider, apiKey, providerSpecificData, proxyOptions, signal) {
   try {
     signal.throwIfAborted();
-    const account = readVertexCredentials({ apiKey, providerSpecificData });
+    const credentials = { apiKey, providerSpecificData };
+    const account = readVertexCredentials(credentials);
+    const policy = vertexPolicy(credentials, proxyOptions);
     if (account.document) {
-      await acquireVertexBearer(account.document, null, proxyOptions, signal);
+      await acquireVertexBearer(account.document, null, policy, signal);
       return true;
     }
     const discover = provider === "vertex-partner" && !account.projectId;
-    const project = await probeProject(account.apiKey, proxyOptions, signal, account.projectId,
+    const project = await probeProject(account.apiKey, policy, signal, account.projectId,
       discover ? VERTEX_CONFIG.defaultLocation : account.location ?? VERTEX_CONFIG.defaultLocation);
     signal.throwIfAborted();
     return !!project;

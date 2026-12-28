@@ -6,7 +6,8 @@ import { decloakStreamChunk } from "../utils/claudeCloaking.js";
 import { compressToolNames, decloakOpenAIChunk } from "../utils/toolCompressor.js";
 import { filterToOpenAIFormat } from "./formats/openai.js";
 import { limitTranslatedOpenAIOutput, stripUnsupportedChatExtensions, validateSupportedParams } from "./concerns/paramSupport.js";
-import { applyThinking, captureThinking, parseSuffix, stripThinkingSuffix } from "./concerns/thinkingUnified.js";
+import { applyThinking, captureThinking, normalizeTurnEffort, parseSuffix, stripThinkingSuffix } from "./concerns/thinkingUnified.js";
+import { normalizeOpenAIOutputCap } from "./formats/maxTokens.js";
 import { getThinkingContext, setThinkingContext } from "./concerns/thinking.js";
 import { captureSessionId } from "../utils/sessionManager.js";
 import { PROVIDERS } from "../providers/index.js";
@@ -61,8 +62,8 @@ function stripContentTypes(body, stripList = []) {
     return false;
   };
   for (const msg of body.messages) {
-    if (!Array.isArray(msg.content)) continue;
-    msg.content = msg.content.filter(part => !shouldStrip(part.type));
+    if (!Array.isArray(msg?.content)) continue;
+    msg.content = msg.content.filter(part => !shouldStrip(part?.type));
     if (msg.content.length === 0) msg.content = "";
   }
 }
@@ -127,6 +128,7 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
   ensureInitialized();
   rejectGoKimiDeferredTools(sourceFormat, targetFormat, provider, model, body);
   body = ownRequestBody(body, requestContext);
+  normalizeTurnEffort(body, sourceFormat, targetFormat);
   const googleSource = isGoogleFormat(sourceFormat);
   if (!requestContext?.googleNormalized) {
     if (googleSource || isGoogleFormat(targetFormat)) normalizeGoogleThinkingAliases(body);
@@ -134,7 +136,7 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
   }
   const preserveCallerCache = requestContext?.preserveCallerCache ?? usesCallerClaudeCache(sourceFormat, targetFormat, provider, body);
   validateSupportedParams(provider, model, body, targetFormat, null, { sourceFormat });
-  rejectUnsupportedTranslationMedia(body, sourceFormat, targetFormat, provider, model, capabilities);
+  rejectUnsupportedTranslationMedia(body, sourceFormat, targetFormat, provider, model, capabilities, credentials);
   const responsesSource = sourceFormat === FORMATS.OPENAI_RESPONSES || sourceFormat === FORMATS.CODEX;
   const responsesTarget = targetFormat === FORMATS.OPENAI_RESPONSES || targetFormat === FORMATS.CODEX;
   if (responsesSource && !responsesTarget) {
@@ -182,9 +184,9 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
     ? captureGatewayReasoning(result) : null;
   const sourceThinkingContext = getThinkingContext(result);
 
-  // Compress tool names > 64 chars to prevent provider INVALID_ARGUMENT rejection (#3622)
+  // Keep wire aliases coupled to the destination's declaration rules.
   const { body: compressedBody, toolNameMap: compressedMap } = googleSource
-    ? compressGeminiToolNames(result) : compressToolNames(sourceFormat, result);
+    ? compressGeminiToolNames(result) : compressToolNames(sourceFormat, result, targetFormat);
   result = compressedBody;
   if (sourceFormat === FORMATS.OPENAI_RESPONSES && targetFormat === FORMATS.CLAUDE) {
     stageClaudeInlineTools(result, provider, credentials?.rawHeaders);
@@ -197,11 +199,12 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
   stripContentTypes(result, stripList);
 
   // Fill missing IDs without applying a foreign alphabet before source conversion.
-  ensureToolCallIds(result, { sanitizeIds: false });
+  ensureToolCallIds(result, { sanitizeIds: false, sourceFormat, targetFormat });
 
   // Let source-aware converters pair actual results, including interleaved
   // parallel replies. A placeholder inserted here can mask a real failure.
-  const claudeToolBridge = sourceFormat === FORMATS.CLAUDE && (targetFormat === FORMATS.OPENAI || responsesTarget)
+  const claudeToolBridge = sourceFormat === FORMATS.CLAUDE &&
+    (targetFormat === FORMATS.OPENAI || targetFormat === FORMATS.CLAUDE || responsesTarget)
     || sourceFormat === FORMATS.OPENAI && targetFormat === FORMATS.CLAUDE;
   if (!claudeToolBridge && targetFormat !== FORMATS.KIRO && targetFormat !== FORMATS.CURSOR) {
     fixMissingToolResponses(result, {
@@ -228,7 +231,7 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
       if (sourceFormat !== FORMATS.OPENAI) {
         const toOpenAI = requestRegistry.get(`${sourceFormat}:${FORMATS.OPENAI}`);
         if (toOpenAI) {
-          result = toOpenAI(model, result, stream, credentials, provider, capabilities);
+          result = toOpenAI(model, result, stream, credentials, provider, capabilities, preserveCallerCache);
           // Log OpenAI intermediate format
           reqLogger?.logOpenAIRequest?.(result);
         }
@@ -248,6 +251,9 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
             ...(thinkingIntent.display ? { display: thinkingIntent.display } : {}),
           };
         }
+      } else if (targetFormat === FORMATS.KIRO && sourceFormat !== FORMATS.OPENAI && thinkingIntent?.includeThoughts === false) {
+        // Hiding reasoning is not a request to enable adaptive reasoning.
+        result.thinking = { display: "omitted" };
       }
 
       // Step 2: openai -> target (if target is not openai)
@@ -284,6 +290,7 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
     }
   }
   limitTranslatedOpenAIOutput(provider, sourceFormat, model, result);
+  normalizeOpenAIOutputCap(targetFormat, model, result);
   const thinkingContext = getThinkingContext(result);
 
   // Always normalize to clean OpenAI format when target is OpenAI

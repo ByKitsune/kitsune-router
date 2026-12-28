@@ -1,234 +1,85 @@
-/**
- * MiniMax usage handler
- */
+import { validToken } from "../tokenRefresh/grant.js";
+import { quotaAmount, quotaSignal, readQuotaSnapshot } from "./observation.js";
+import { quotaResetTime } from "./quotaRead.js";
+import { U } from "./shared.js";
 
-import { proxyAwareFetch } from "../../utils/proxyFetch.js";
-import { U, parseResetTime } from "./shared.js";
-
-// MiniMax usage endpoints (try in order, fallback on transient errors)
-const MINIMAX_USAGE_URLS = {
-  minimax: U("minimax").urls,
-  "minimax-cn": U("minimax-cn").urls,
-};
-
-// ── MiniMax helpers ──────────────────────────────────────────────────────
-function getMiniMaxField(model, snakeKey, camelKey) {
-  if (!model || typeof model !== "object") return null;
-  return model[snakeKey] ?? model[camelKey] ?? null;
+function formatQuotaName(model, token) {
+  const name = model?.model_name ?? model?.modelName;
+  if (!name) return "MiniMax";
+  if (typeof name !== "string" || !/^[\w .+*-]{1,96}$/.test(name) || name.includes(token)) return null;
+  if (name === "MiniMax-M*" || name === "general") return "M-series";
+  return name.replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim()
+    .replace(/\b\w/g, ch => ch.toUpperCase()).replace(/\bTo\b/g, "to")
+    .replace(/\bTts\b/g, "TTS").replace(/\bHd\b/g, "HD");
 }
 
-function getMiniMaxModelName(model) {
-  return String(getMiniMaxField(model, "model_name", "modelName") || "").trim();
+function quotaWindow(model, weekly, countMeansRemaining, now) {
+  const total = quotaAmount(weekly ? model.current_weekly_total_count ?? model.currentWeeklyTotalCount
+    : model.current_interval_total_count ?? model.currentIntervalTotalCount);
+  const count = quotaAmount(weekly ? model.current_weekly_usage_count ?? model.currentWeeklyUsageCount
+    : model.current_interval_usage_count ?? model.currentIntervalUsageCount);
+  const percent = quotaAmount(weekly ? model.current_weekly_remaining_percent ?? model.currentWeeklyRemainingPercent
+    : model.current_interval_remaining_percent ?? model.currentIntervalRemainingPercent);
+  const measured = percent !== null && percent <= 100;
+  if (!(total > 0) && !measured) return null;
+
+  const end = weekly ? model.weekly_end_time ?? model.weeklyEndTime : model.end_time ?? model.endTime;
+  const remainsMs = quotaAmount(weekly ? model.weekly_remains_time ?? model.weeklyRemainsTime : model.remains_time ?? model.remainsTime);
+  let resetAt = quotaResetTime(end);
+  if (!resetAt && remainsMs > 0 && remainsMs <= 8.64e15 - now) resetAt = new Date(now + remainsMs).toISOString();
+  if (!resetAt && end != null && end !== 0 && end !== "0") return null;
+
+  // M-series percentage-only buckets use zero as a placeholder for count
+  // fields. Retain fractional observations, including a real remaining zero.
+  if (!(total > 0)) return { used: 100 - percent, total: 100, remaining: percent, remainingPercentage: percent, resetAt, unlimited: false };
+  // The two endpoints use opposite meanings for *_usage_count. Absence is
+  // neither an untouched token plan nor an exhausted coding plan.
+  const known = count !== null && (!countMeansRemaining || count <= total);
+  const used = known ? (countMeansRemaining ? total - count : count) : null;
+  const remaining = known ? (countMeansRemaining ? count : Math.max(0, total - count)) : null;
+  const remainingPercentage = measured ? percent : known ? remaining / total * 100 : null;
+  return { used, total, remaining, remainingPercentage, resetAt, unlimited: false };
 }
 
-function formatMiniMaxQuotaName(model) {
-  const rawName = getMiniMaxModelName(model);
-  if (!rawName) return "MiniMax";
-
-  // M3+ shared quota pool: MiniMax reports M-series as a single wildcard
-  // bucket ("MiniMax-M*"). Newer responses rename it to plain "general".
-  // Render both as a friendly series label rather than leaking the
-  // asterisk or the vague "general" word to the UI.
-  if (rawName === "MiniMax-M*" || rawName === "general") return "M-series";
-
-  return rawName
-    .replace(/[_-]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .replace(/\b\w/g, (ch) => ch.toUpperCase())
-    .replace(/\bTo\b/g, "to")
-    .replace(/\bTts\b/g, "TTS")
-    .replace(/\bHd\b/g, "HD");
-}
-
-function getMiniMaxProvidedPercent(model, snakeKey, camelKey) {
-  if (!model || typeof model !== "object") return null;
-  const raw = model[snakeKey] ?? model[camelKey];
-  if (raw === null || raw === undefined) return null;
-  const num = Number(raw);
-  if (!Number.isFinite(num)) return null;
-  return Math.max(0, Math.min(100, num));
-}
-
-function getMiniMaxSessionTotal(model) {
-  return Math.max(0, Number(getMiniMaxField(model, "current_interval_total_count", "currentIntervalTotalCount")) || 0);
-}
-
-function getMiniMaxWeeklyTotal(model) {
-  return Math.max(0, Number(getMiniMaxField(model, "current_weekly_total_count", "currentWeeklyTotalCount")) || 0);
-}
-
-function hasMiniMaxQuota(model) {
-  // Old format has real count totals; M3-era M-series buckets ship percent-only
-  // (count fields are 0) so accept those too.
-  if (getMiniMaxSessionTotal(model) > 0 || getMiniMaxWeeklyTotal(model) > 0) return true;
-  if (getMiniMaxProvidedPercent(model, "current_interval_remaining_percent", "currentIntervalRemainingPercent") !== null) return true;
-  if (getMiniMaxProvidedPercent(model, "current_weekly_remaining_percent", "currentWeeklyRemainingPercent") !== null) return true;
-  return false;
-}
-
-function getMiniMaxResetAt(model, capturedAtMs, remainsSnake, remainsCamel, endSnake, endCamel) {
-  const remainsMs = Number(getMiniMaxField(model, remainsSnake, remainsCamel)) || 0;
-  if (remainsMs > 0) return new Date(capturedAtMs + remainsMs).toISOString();
-  return parseResetTime(getMiniMaxField(model, endSnake, endCamel));
-}
-
-function buildMiniMaxQuota(total, count, resetAt, countMeansRemaining, providedPercent = null) {
-  const safeTotal = Math.max(0, total);
-  const used = countMeansRemaining ? Math.max(safeTotal - count, 0) : Math.min(Math.max(0, count), safeTotal);
-  const remaining = Math.max(safeTotal - used, 0);
-  // M-series buckets ship percent-only (count = 0). Prefer the upstream value
-  // when present, otherwise fall back to the computed percentage. When the
-  // quota is unbounded (no count) and no upstream percent is available, surface
-  // the percent anyway as long as it is defined.
-  const remainingPercentage = providedPercentage(providedPercent, remaining, safeTotal);
-  return {
-    used,
-    total: safeTotal,
-    remaining,
-    remainingPercentage,
-    resetAt,
-    unlimited: false,
-  };
-}
-
-function providedPercentage(provided, remaining, total) {
-  if (provided !== null && provided !== undefined && Number.isFinite(provided)) {
-    return Math.max(0, Math.min(100, provided));
-  }
-  return total > 0 ? Math.max(0, Math.min(100, (remaining / total) * 100)) : 0;
-}
-
-function addMiniMaxQuota(quotas, key, model, getTotal, countSnake, countCamel, percentSnake, percentCamel, resetArgs, countMeansRemaining) {
-  const total = getTotal(model);
-  const providedPercent = getMiniMaxProvidedPercent(model, percentSnake, percentCamel);
-  if (total <= 0 && providedPercent === null) return;
-
-  const count = Math.max(0, Number(getMiniMaxField(model, countSnake, countCamel)) || 0);
-  let effectiveTotal = total;
-  let effectiveCount = count;
-  if (total <= 0) {
-    // M-series bucket: API only ships *_remaining_percent (count = 0). Normalize
-    // to total=100. The downstream buildMiniMaxQuota treats the count as
-    // "used" or "remaining" depending on countMeansRemaining, so the synthetic
-    // count has to match that semantic — otherwise the UI flips the percentage.
-    effectiveTotal = 100;
-    const pct = providedPercent;
-    effectiveCount = countMeansRemaining
-      ? Math.round(effectiveTotal * (pct / 100))
-      : Math.round(effectiveTotal * (1 - pct / 100));
-  }
-  quotas[key] = buildMiniMaxQuota(
-    effectiveTotal,
-    effectiveCount,
-    getMiniMaxResetAt(model, ...resetArgs),
-    countMeansRemaining,
-    providedPercent
-  );
-}
-
-/**
- * MiniMax Token Plan / Coding Plan usage
- */
-export async function getMiniMaxUsage(apiKey, provider, proxyOptions = null) {
-  if (!apiKey) {
-    return { message: "MiniMax API key not available." };
-  }
-
-  const usageUrls = MINIMAX_USAGE_URLS[provider] || [];
-  let lastErrorMessage = "";
-
-  for (let index = 0; index < usageUrls.length; index += 1) {
-    const usageUrl = usageUrls[index];
-    const canFallback = index < usageUrls.length - 1;
-
-    try {
-      const response = await proxyAwareFetch(usageUrl, {
-        method: "GET",
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          Accept: "application/json",
-          "Content-Type": "application/json",
-        },
-      }, proxyOptions);
-
-      const rawText = await response.text();
-      let payload = {};
-      if (rawText) {
-        try { payload = JSON.parse(rawText); } catch { payload = {}; }
-      }
-
-      const baseResp = (payload?.base_resp ?? payload?.baseResp) || {};
-      const apiStatusCode = Number(baseResp.status_code ?? baseResp.statusCode) || 0;
-      const apiStatusMessage = String(baseResp.status_msg ?? baseResp.statusMsg ?? "").trim();
-      const combined = `${apiStatusMessage} ${rawText}`.trim();
-      const authLike = /token plan|coding plan|invalid api key|invalid key|unauthorized|inactive/i;
-
-      if (response.status === 401 || response.status === 403 || apiStatusCode === 1004 || authLike.test(combined)) {
+export async function getMiniMaxUsage(apiKey, provider, proxyOptions = null, { signal: callerSignal } = {}) {
+  if (!validToken(apiKey)) return { message: "MiniMax API key not available." };
+  const unavailable = { message: "Unable to fetch MiniMax usage." };
+  if (provider !== "minimax" && provider !== "minimax-cn") return unavailable;
+  const signal = quotaSignal(callerSignal);
+  try {
+    for (const url of U(provider).urls) {
+      const { status, data } = await readQuotaSnapshot(url, {
+        Authorization: `Bearer ${apiKey}`, Accept: "application/json", "Content-Type": "application/json",
+      }, proxyOptions, signal);
+      const base = data?.base_resp ?? data?.baseResp;
+      const code = base?.status_code ?? base?.statusCode;
+      if (status === 401 || code === 1004 || code === "1004") {
         return { message: "MiniMax API key invalid or inactive. Use an active Token/Coding Plan key." };
       }
-
-      if (!response.ok) {
-        lastErrorMessage = `MiniMax usage endpoint error (${response.status})`;
-        if ((response.status === 404 || response.status === 405 || response.status >= 500) && canFallback) continue;
-        return { message: `MiniMax connected. ${lastErrorMessage}` };
-      }
-
-      if (apiStatusCode !== 0) {
-        return { message: `MiniMax connected. ${apiStatusMessage || "Upstream quota API error"}` };
-      }
-
-      const modelRemains = payload?.model_remains ?? payload?.modelRemains;
-      const allModels = Array.isArray(modelRemains) ? modelRemains : [];
-      const quotaModels = allModels.filter(hasMiniMaxQuota);
-
-      if (quotaModels.length === 0) {
-        return { message: "MiniMax connected. No quota data was returned." };
-      }
-
-      const capturedAtMs = Date.now();
-      const countMeansRemaining = usageUrl.includes("/coding_plan/remains");
+      // Only documented regional alternatives, never following a redirect,
+      // trying another host after a denial, or matching arbitrary plan prose.
+      if (status === 404 || status === 405 || status >= 500) continue;
+      if (status !== 200) return { message: `MiniMax usage endpoint error (${status}).` };
+      if (!data || (base != null && code !== 0 && code !== "0")) return unavailable;
+      const models = data.model_remains ?? data.modelRemains;
+      if (!Array.isArray(models)) return unavailable;
+      const countMeansRemaining = url.includes("/coding_plan/remains");
+      const now = Date.now();
       const quotas = {};
-
-      for (const model of quotaModels) {
-        const displayName = formatMiniMaxQuotaName(model);
-        addMiniMaxQuota(
-          quotas,
-          `${displayName} (5h)`,
-          model,
-          getMiniMaxSessionTotal,
-          "current_interval_usage_count",
-          "currentIntervalUsageCount",
-          "current_interval_remaining_percent",
-          "currentIntervalRemainingPercent",
-          [capturedAtMs, "remains_time", "remainsTime", "end_time", "endTime"],
-          countMeansRemaining
-        );
-
-        addMiniMaxQuota(
-          quotas,
-          `${displayName} (7d)`,
-          model,
-          getMiniMaxWeeklyTotal,
-          "current_weekly_usage_count",
-          "currentWeeklyUsageCount",
-          "current_weekly_remaining_percent",
-          "currentWeeklyRemainingPercent",
-          [capturedAtMs, "weekly_remains_time", "weeklyRemainsTime", "weekly_end_time", "weeklyEndTime"],
-          countMeansRemaining
-        );
+      for (const model of models) {
+        if (!model || typeof model !== "object") continue;
+        const name = formatQuotaName(model, apiKey);
+        if (!name) continue;
+        const session = quotaWindow(model, false, countMeansRemaining, now);
+        const week = quotaWindow(model, true, countMeansRemaining, now);
+        if (session) quotas[`${name} (5h)`] = session;
+        if (week) quotas[`${name} (7d)`] = week;
       }
-
-      if (Object.keys(quotas).length === 0) {
-        return { message: "MiniMax connected. Unable to extract quota usage." };
-      }
-
-      return { quotas };
-    } catch (error) {
-      lastErrorMessage = error.message;
-      if (!canFallback) break;
+      return Object.keys(quotas).length ? { quotas } : { message: "MiniMax connected. No quota data was returned." };
     }
+    return unavailable;
+  } catch {
+    callerSignal?.throwIfAborted();
+    return unavailable;
   }
-
-  return { message: lastErrorMessage ? `MiniMax connected. Unable to fetch usage: ${lastErrorMessage}` : "MiniMax connected. Unable to fetch usage." };
 }

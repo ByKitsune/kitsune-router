@@ -412,19 +412,11 @@ describe("normalizeMessages", () => {
     });
   });
 
-  it("drops image blocks with no usable url but keeps the text", () => {
-    const result = normalizeMessages([
-      {
-        role: "user",
-        content: [
-          { type: "text", text: "hi" },
-          { type: "image_url", image_url: {} },
-          { type: "image", source: { type: "base64" } },
-        ],
-      },
-    ]);
-    expect(result.messages[0].content).toBe("hi");
-  });
+  it.each([{ type: "image_url", image_url: {} }, { type: "image", source: { type: "base64" } }])(
+    "rejects an unusable image rather than sending a text-only request: %j", image => {
+      expect(() => normalizeMessages([{ role: "user", content: [{ type: "text", text: "describe it" }, image] }]))
+        .toThrow(expect.objectContaining({ code: "unsupported_parameter", param: "messages" }));
+    });
 
   it("returns empty results for empty input", () => {
     const result = normalizeMessages([]);

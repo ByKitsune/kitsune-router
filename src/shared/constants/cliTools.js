@@ -168,6 +168,14 @@ export const CLI_TOOLS = {
     description: "Claude Desktop Cowork (third-party inference)",
     configType: "custom",
   },
+  pi: {
+    id: "pi",
+    name: "Pi Coding Agent",
+    icon: "terminal",
+    color: "#D97757",
+    description: "Choose the gateway models, input types and thinking levels Pi can use.",
+    configType: "custom",
+  },
   hermes: {
     id: "hermes",
     name: "Hermes Agent",

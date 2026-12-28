@@ -1,6 +1,8 @@
 import { v4 as uuidv4 } from "uuid";
 import { isDeepStrictEqual } from "node:util";
 import { PROVIDER_IDENTITIES } from "open-sse/providers/identity.js";
+import { enabledModelId } from "../../../shared/utils/enabledModels.js";
+import { providerPrefixError } from "../../../shared/utils/providerNodePrefix.js";
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { getScopedCache, readScopeRevision } from "../helpers/scopedCache.js";
@@ -54,27 +56,48 @@ export async function getProviderNodes(filter = {}) {
     db.all(`SELECT * FROM providerNodes${type ? " WHERE type = ?" : ""}`, type ? [type] : []).map(rowToNode));
 }
 
+// Synchronous, uncached read for the writer that owns the transaction.
+export function readProviderNode(db, id) {
+  return rowToNode(db.get("SELECT * FROM providerNodes WHERE id = ?", [id]));
+}
+
 export async function getProviderNodeById(id, snapshot) {
   const db = await getAdapter();
   const read = () => getScopedCache(db, "nodes").get(["providerNodes", "internal", "id", id], ["nodes"], () =>
-    rowToNode(db.get(`SELECT * FROM providerNodes WHERE id = ?`, [id])));
+    readProviderNode(db, id));
   if (!snapshot) return read();
   for (;;) {
     const revision = readScopeRevision(db, ["connectionImport"]);
+    const connectionRevision = readScopeRevision(db, [`connections:${id}`]);
     const node = await read();
     if (readScopeRevision(db, ["connectionImport"]) !== revision) continue;
     snapshot.importRevision = revision;
+    snapshot.connectionRevision = connectionRevision;
     return node;
   }
 }
 
-// Inactive nodes still reserve their public names. An account without a node
-// can also be published under its stored prefix. Never claim either identity.
+// Discovery falls back to account labels when an imported node has no
+// prefix. Reserve them even for inactive accounts, as for orphan accounts.
 function otherOwners(db, id) {
   return db.all(`SELECT id, json_extract(data, '$.prefix') AS prefix FROM providerNodes WHERE id <> ?
     UNION ALL
-    SELECT DISTINCT provider, json_extract(data, '$.providerSpecificData.prefix') FROM providerConnections
-    WHERE provider <> ? AND NOT EXISTS (SELECT 1 FROM providerNodes WHERE id = provider)`, [id, id]);
+    SELECT DISTINCT c.provider, json_extract(c.data, '$.providerSpecificData.prefix')
+    FROM providerConnections c LEFT JOIN providerNodes n ON n.id = c.provider
+    WHERE c.provider <> ? AND COALESCE(json_extract(n.data, '$.prefix'), '') = ''`, [id, id]);
+}
+
+// A legacy account label can own declarations only if the pool agrees on
+// one label and no other node, account or built-in can claim it.
+function modelOwners(db, node, others) {
+  let { prefix } = node;
+  if (!prefix) {
+    const labels = db.all(`SELECT DISTINCT json_extract(data, '$.providerSpecificData.prefix') AS label
+      FROM providerConnections WHERE provider = ? AND label IS NOT NULL AND label <> '' LIMIT 2`, [node.id]);
+    if (labels.length === 1) prefix = labels[0].label;
+  }
+  const owners = nodeModelOwners({ id: node.id, prefix }, others);
+  return { owners, ownedPrefix: prefix !== node.id && owners.has(prefix) ? prefix : null };
 }
 
 function prefixConflict() {
@@ -91,7 +114,7 @@ function ownerModels(db, owner) {
 }
 
 function assertPrefixAvailable(db, prefix, others) {
-  if (Object.hasOwn(PROVIDER_IDENTITIES, prefix)
+  if (providerPrefixError(prefix) || prefix !== prefix.trim()
     || others.some(row => row.id === prefix || row.prefix === prefix)
     || db.get("SELECT 1 FROM kv WHERE scope = 'disabledModels' AND key = ?", [prefix])
     || ownerModels(db, prefix).length) prefixConflict();
@@ -134,6 +157,43 @@ function migratePrefix(db, { id, prefix }, scopes) {
   return nativeIds;
 }
 
+// Re-qualify a choice only when the new prefix changes its meaning. A
+// native "team/model" must not become "model" when renamed to "team".
+function moveSelections(values, id, before, after, nativeIds) {
+  const registered = model => nativeIds.has(model);
+  return values.map(value => {
+    const model = enabledModelId(value, id, before, registered);
+    if (!model || model === enabledModelId(value, id, after, registered)) return value;
+    const stable = `${id}/${model}`;
+    if (!registered(stable)) return stable;
+    if (enabledModelId(model, id, after, registered) === model) return model;
+    throw Object.assign(new Error("Ambiguous model selection"), { code: "PROVIDER_MODEL_CONFLICT" });
+  });
+}
+
+function superseded(current, expected, data) {
+  if (current.id !== expected.id || current.type !== expected.type || current.createdAt !== expected.createdAt) return true;
+  if (!data) return current.updatedAt !== expected.updatedAt;
+  // The URL and API type are validated as one decision.
+  return Object.keys(data).some(key => current[key] !== expected[key])
+    || (Object.hasOwn(data, "apiType") && current.baseUrl !== expected.baseUrl)
+    || (Object.hasOwn(data, "baseUrl") && current.apiType !== expected.apiType);
+}
+
+function assertCurrent(db, current, { expected, importRevision, connectionRevision, updatedAt }, data) {
+  // A destination change or delete must not capture a replacement pool.
+  // Disjoint sparse edits still merge with the current row under this lock.
+  const changesDestination = !data || (Object.hasOwn(data, "baseUrl") && data.baseUrl !== current.baseUrl)
+    || (Object.hasOwn(data, "apiType") && data.apiType !== current.apiType);
+  if ((updatedAt !== undefined && current.updatedAt !== updatedAt)
+    || (importRevision !== undefined && readScopeRevision(db, ["connectionImport"]) !== importRevision)
+    || (changesDestination && connectionRevision !== undefined
+      && readScopeRevision(db, [`connections:${current.id}`]) !== connectionRevision)
+    || (expected && superseded(current, expected, data))) {
+    throw Object.assign(new Error("Provider node changed"), { code: "STALE_PROVIDER_NODE" });
+  }
+}
+
 function removeNodeSettings(db, id, scopes) {
   const row = db.get("SELECT data FROM settings WHERE id = 1");
   if (!row) return;
@@ -162,10 +222,8 @@ export async function createProviderNode(data, { checkPrefix = false } = {}) {
     ...(data.type === "openai-compatible" ? { forceStream: data.forceStream === true } : {}),
   };
   db.transaction(() => {
-    if (checkPrefix) {
-      if (db.get("SELECT 1 FROM providerNodes WHERE id = ?", [node.id])) prefixConflict();
-      assertPrefixAvailable(db, node.prefix, otherOwners(db, node.id));
-    }
+    if (db.get("SELECT 1 FROM providerNodes WHERE id = ?", [node.id])) prefixConflict();
+    if (checkPrefix) assertPrefixAvailable(db, node.prefix, otherOwners(db, node.id));
     upsert(db, node);
     bumpScopeRevisions(db, ["nodes"]);
   });
@@ -173,33 +231,23 @@ export async function createProviderNode(data, { checkPrefix = false } = {}) {
   return node;
 }
 
-export async function updateProviderNode(id, data, { expected, importRevision, updatedAt } = {}) {
+export async function updateProviderNode(id, data, snapshot = {}) {
   const db = await getAdapter();
   let result = null;
   let scopes;
   db.transaction(() => {
-    const row = db.get(`SELECT * FROM providerNodes WHERE id = ?`, [id]);
-    if (!row) return;
-    const current = rowToNode(row);
+    const current = readProviderNode(db, id);
+    if (!current) return;
     if (Object.hasOwn(PROVIDER_IDENTITIES, id)) prefixConflict();
-    // Disjoint sparse edits may merge. The URL and API type are one decision:
-    // either changing in flight invalidates validation of the other.
-    if ((updatedAt !== undefined && current.updatedAt !== updatedAt)
-      || (importRevision !== undefined && readScopeRevision(db, ["connectionImport"]) !== importRevision)
-      || (expected && (current.type !== expected.type || current.createdAt !== expected.createdAt
-        || Object.keys(data).some(key => current[key] !== expected[key])
-        || (Object.hasOwn(data, "apiType") && current.baseUrl !== expected.baseUrl)
-        || (Object.hasOwn(data, "baseUrl") && current.apiType !== expected.apiType)))) {
-      throw Object.assign(new Error("Provider node changed"), { code: "STALE_PROVIDER_NODE" });
-    }
+    assertCurrent(db, current, snapshot, data);
     scopes = ["nodes"];
-    let nativeIds;
-    if (data.prefix && data.prefix !== current.prefix) {
+    let nativeIds, previousPrefix;
+    if (Object.hasOwn(data, "prefix") && data.prefix !== current.prefix) {
       const others = otherOwners(db, id);
-      assertPrefixAvailable(db, data.prefix, others);
-      if (current.prefix !== id && nodeModelOwners(current, others).has(current.prefix)) {
-        nativeIds = migratePrefix(db, current, scopes);
-      }
+      previousPrefix = modelOwners(db, current, others).ownedPrefix;
+      if (!previousPrefix || data.prefix !== previousPrefix) assertPrefixAvailable(db, data.prefix, others);
+      if (previousPrefix) nativeIds = migratePrefix(db, { id, prefix: previousPrefix }, scopes);
+      else nativeIds = new Set(ownerModels(db, id).map(row => row.value.id));
     }
     const previous = Date.parse(current.updatedAt);
     const now = Date.now();
@@ -212,16 +260,12 @@ export async function updateProviderNode(id, data, { expected, importRevision, u
         const extra = JSON.parse(account.data);
         const providerSpecificData = { ...extra.providerSpecificData };
         if (nativeIds && Array.isArray(providerSpecificData.enabledModels)) {
-          const route = current.prefix + "/";
-          // A declared "team/model" is a native ID, not a prefix to strip.
-          providerSpecificData.enabledModels = providerSpecificData.enabledModels.map(value => {
-            const model = typeof value === "string" ? value.trim() : "";
-            return model.startsWith(route) && !nativeIds.has(model) ? id + model.slice(current.prefix.length) : value;
-          });
+          providerSpecificData.enabledModels = moveSelections(providerSpecificData.enabledModels, id,
+            providerSpecificData.prefix || previousPrefix || id, result.prefix, nativeIds);
         }
-        for (const [source, target] of [["name", "nodeName"], ["prefix", "prefix"], ["baseUrl", "baseUrl"]]) {
-          if (result[source] !== undefined) providerSpecificData[target] = result[source];
-        }
+        if (result.name !== undefined) providerSpecificData.nodeName = result.name;
+        if (result.baseUrl !== undefined) providerSpecificData.baseUrl = result.baseUrl;
+        if (result.prefix) providerSpecificData.prefix = result.prefix;
         if (result.type === "openai-compatible") {
           if (result.apiType !== undefined) providerSpecificData.apiType = result.apiType;
           providerSpecificData.forceStream = result.forceStream === true;
@@ -245,15 +289,15 @@ export async function updateProviderNode(id, data, { expected, importRevision, u
   return result;
 }
 
-export async function deleteProviderNode(id) {
+export async function deleteProviderNode(id, snapshot = {}) {
   const db = await getAdapter();
   let removed = null;
   let scopes;
   db.transaction(() => {
-    const row = db.get(`SELECT * FROM providerNodes WHERE id = ?`, [id]);
-    if (!row) return;
-    removed = rowToNode(row);
-    const owners = nodeModelOwners(removed, otherOwners(db, id));
+    removed = readProviderNode(db, id);
+    if (!removed) return;
+    assertCurrent(db, removed, snapshot);
+    const { owners } = modelOwners(db, removed, otherOwners(db, id));
     scopes = ["nodes"];
     if (owners.has(id)) {
       db.run(`DELETE FROM providerConnections WHERE provider = ?`, [id]);

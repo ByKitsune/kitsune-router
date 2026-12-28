@@ -9,7 +9,7 @@ const REWRITTEN_HEADERS = new Set(["content-length", "content-encoding", "conten
 // Do not retain validators or framing for a representation we replaced.
 export function filteredHeaders(source, { allow, rewritten = false } = {}) {
   const nominated = source.get("connection");
-  const excluded = nominated && new Set(nominated.toLowerCase().split(",").map(name => name.trim()));
+  const excluded = nominated ? new Set(nominated.toLowerCase().split(",").map(name => name.trim())) : null;
   const headers = new Headers();
   for (const [name, value] of source) {
     if ((allow && !allow.has(name)) || HOP_HEADERS.has(name) || excluded?.has(name) ||

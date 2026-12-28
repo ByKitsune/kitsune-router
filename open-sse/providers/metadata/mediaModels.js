@@ -1363,7 +1363,7 @@ const mediaModels = {
         "authenticatedRouteVerified": false,
         "route": "POST https://api.voyageai.com/v1/embeddings",
         "routeLimitations": [
-          "Kitsune Router sends dimensions, not Voyage output_dimension; configurable dimensions/input_type need adapter mapping.",
+          "Kitsune Router maps dimensions to output_dimension and supports query/document input_type and boolean truncation for dense float embeddings.",
           "Do not add voyage-context-4 or multimodal/rerank siblings through ordinary /embeddings without endpoint-specific support."
         ],
         "unverifiedCapabilityFields": [
@@ -2103,6 +2103,7 @@ function mediaFact(provider, id, kind, sources, billing, limits = {}, pricing = 
       audioInput: kind === "stt", videoInput: false,
       imageOutput: kind === "image", audioOutput: kind === "tts",
       ...(maxInput !== undefined ? { maxInput } : {}),
+      ...(limits.contextWindow !== undefined ? { contextWindow: limits.contextWindow } : {}),
     },
     pricing: { ...unknownTokenQuote, ...pricing },
     sources: [...new Set([...(previous?.sources || []), ...sources])],
@@ -2116,7 +2117,7 @@ function mediaFact(provider, id, kind, sources, billing, limits = {}, pricing = 
       ...previous?.limits,
       kind, scope: "documented-native-billing; gateway adapter restrictions apply",
       authenticatedRouteVerified: false,
-      unverifiedCapabilityFields: ["contextWindow", "maxOutput", ...(maxInput === undefined ? ["maxInput"] : [])],
+      unverifiedCapabilityFields: [...(limits.contextWindow === undefined ? ["contextWindow"] : []), "maxOutput", ...(maxInput === undefined ? ["maxInput"] : [])],
       ...limits,
     },
   };
@@ -2151,6 +2152,56 @@ mediaFact("gemini", "gemini-nano-banana-3", "image", [
   note: "Native Gemini Developer API rates. Image resolution changes output tokens. Batch, grounding and native editing features are outside the gateway's prompt-only image request and token meter.",
 });
 
+// Paid Standard, observed on the direct short-clip endpoint. The published
+// tokens-per-second examples are not a measurement of an individual clip.
+const omniObservedAt = "2026-12-28T16:53:58Z";
+mediaFact("gemini", "gemini-omni-1.2-flash", "video", [
+  "https://aistudio.google.com/docs/omni#rest-response-schema",
+  "https://aistudio.google.com/docs/pricing#gemini-omni-1.2-flash",
+], {
+  currency: "USD", unit: "million_tokens_by_modality", kind: "api", asOf: "2026-12-28",
+  rateObservedAt: omniObservedAt, effectiveFrom: omniObservedAt, tokenPricingSupported: true,
+  unverifiedPriceFields: unknownTokenRates.filter(field => field !== "input" && field !== "reasoning"),
+  rates: { standard: { text_image_video_input: 1.5, text_thinking_output: 9, video_output: 12 } },
+  note: "Paid Standard. Video and text output have separate meters. No single flat output, cache discount or duration-based invoice is inferred.",
+}, {
+  route: "POST https://generativelanguage.googleapis.com/v1beta/interactions",
+  routeLimitations: ["Text prompt to one synchronous inline MP4 only. No stored interaction, external files, polling or video editing."],
+}, { input: 1.5, reasoning: 9 });
+
+// Exact hosted embedding contracts. Vector width is not an output token cap,
+// and a batch context window does not establish a per-text input allowance.
+for (const [id, width, maxInput, contextWindow] of [
+  ["@cf/baai/bge-base-en-v1.5", 768, 512, 153600],
+  ["@cf/baai/bge-large-en-v1.5", 1024, 512],
+  ["@cf/baai/bge-small-en-v1.5", 384, 512],
+  ["@cf/baai/bge-m3", 1024, undefined, 60000],
+]) {
+  mediaFact("cloudflare-ai", id, "embedding", [
+    `https://developers.cloudflare.com/workers-ai/models/${id.split("/").at(-1)}/`,
+    "https://developers.cloudflare.com/workers-ai/configuration/open-ai-compatibility/",
+    "https://developers.cloudflare.com/ai-search/configuration/models/supported-models/",
+  ], { asOf: "2026-12-28" }, {
+    scope: "Workers AI OpenAI-compatible embeddings", dimensions: { default: width, fixed: true },
+    ...(maxInput !== undefined && { maxInput }), ...(contextWindow !== undefined && { contextWindow }),
+    routeLimitations: ["Text or text batches only. The AI Search chunk limit is not a per-input Workers AI guarantee."],
+  });
+}
+
+mediaFact("nvidia", "nvidia/nemotron-3.5-embed-8b", "embedding", [
+  "https://build.nvidia.com/nvidia/nemotron-3_5-embed-8b/apireference",
+], { asOf: "2026-12-28" }, {
+  scope: "NVIDIA hosted embeddings", maxInput: 10240, dimensions: { default: 4096, min: 1, max: 4096 },
+  inputTypeRequired: true, truncationModes: ["NONE", "END"], inputModalities: ["text", "image", "text_image"],
+  routeLimitations: ["Supply input_type query for text searches or passage for indexing. Image inputs require passage."],
+});
+
+// Never select wire controls by vendor leaf or spelling approximation.
+export function getEmbeddingProfile(provider, model) {
+  const limits = mediaModels[provider]?.[model]?.limits;
+  return limits?.kind === "embedding" ? limits : null;
+}
+
 const voyageSources = ["https://docs.voyageai.com/docs/pricing.md", "https://docs.voyageai.com/docs/embeddings.md"];
 for (const [id, input, maxInput, flexible] of [
   ["voyage-4-large", 0.12, 32000, true], ["voyage-4", 0.06, 32000, true], ["voyage-4-lite", 0.02, 32000, true],
@@ -2171,7 +2222,7 @@ for (const [id, input, maxInput, flexible] of [
   }, {
     maxInput, dimensions: flexible ? { default: 1024, choices: [256, 512, 1024, 2048] } : { default: 1024 },
     route: "POST https://api.voyageai.com/v1/embeddings",
-    routeLimitations: ["Text/string-array inputs only. Gateway dimensions is not mapped to Voyage output_dimension; input_type and truncation are not forwarded. Contextual, multimodal and rerank endpoints are separate adapters."],
+    routeLimitations: ["Text/string-array inputs and dense float vectors only. Gateway dimensions maps to output_dimension; query/document input_type and boolean truncation are supported. Contextual, multimodal and rerank endpoints are separate adapters."],
   }, { input });
 }
 
@@ -2456,10 +2507,17 @@ for (const [provider, billingKind, source, ids] of [
   });
 }
 for (const [id, kind] of [["black-forest-labs/FLUX.1-schnell", "image"], ["stabilityai/stable-diffusion-xl-base-1.0", "image"], ["openai/whisper-large-v3", "stt"], ["openai/whisper-small", "stt"]]) {
-  mediaFact("huggingface", id, kind, ["https://huggingface.co/docs/inference-providers/pricing"], {
+  mediaFact("huggingface", id, kind, [
+    "https://huggingface.co/docs/inference-providers/pricing",
+    ...(kind === "stt" ? ["https://huggingface.co/docs/inference-providers/tasks/automatic-speech-recognition"] : []),
+  ], {
     currency: "USD", unit: "hardware_second", kind: "compute-reference", rates: {},
     note: "hf-inference bills compute time multiplied by underlying hardware price after applicable account credits. The docs' example GPU price is not this model's tariff. Other HF providers pass through their own prices without markup; neither is a flat universal per-image/token quote.",
-  }, { routeLimitations: ["The static route uses hf-inference, not automatic provider selection. Current registry has no sttConfig for its STT IDs; binary normalization loses native compute billing data. Listed identity does not prove current backend availability."] });
+  }, { routeLimitations: [
+    "The static route uses hf-inference, not automatic provider selection. Listed identity does not prove current backend availability.",
+    kind === "stt" ? "Recorded audio: automatic language selection, temperature and native chunk timestamps only. No word-level alignment or forced language."
+      : "Binary normalization loses native compute billing data.",
+  ] });
 }
 for (const id of ["PlayDialog", "Play3.0-mini"]) mediaFact("playht", id, "tts", ["https://play.ht/", "https://docs.play.ht/reference/api-getting-started"], {
   kind: "unverified-pricing", note: "Legacy discontinued provider entry retained for existing operators. Current primary USD rate card could not be verified; no old subscription or token rate is fabricated.",

@@ -62,6 +62,23 @@ describe("dashboard routes use the gateway's discovery facts", () => {
     expect(describe("old").status).toBe("inactive");
   });
 
+  it("uses the owning node prefix, not an obsolete account prefix, and counts disabled occurrences on manual edits", () => {
+    const id = "openai-compatible-chat-local";
+    const catalog = comboCatalog({ combos: [], providers: [{ provider: id, providerSpecificData: { prefix: "previous" } }],
+      nodes: [{ id, prefix: "local" }], disabled: { local: ["blocked"] }, aliases: { unavailable: `${id}/blocked` },
+      data: [route("local/vendor/new", million), route("local/blocked", million)] });
+    expect(catalog.describe(`${id}/vendor/new`).caps.contextWindow).toBe(1000000);
+    expect(catalog.describe("unavailable").status).toBe("disabled");
+    expect(catalog.canSaveMembers(["local/blocked", "local/vendor/new"], ["local/blocked"])).toBe(true);
+    expect(catalog.canSaveMembers(["local/blocked", "local/blocked"], ["local/blocked"])).toBe(false);
+    expect(catalog.canSaveMembers(["local/blocked", "unavailable"], ["local/blocked"])).toBe(false);
+    expect(catalog.canSaveMembers(["local/unpublished", "local/unpublished"])).toBe(true);
+    expect(catalog.canSaveMembers(["legacy-bare"], ["legacy-bare"])).toBe(true);
+    for (const value of ["previous/vendor/new", "missing/model", "local/", "/missing", "local//missing", "unknown-bare"]) {
+      expect(catalog.canSaveMembers([value])).toBe(false);
+    }
+  });
+
   it("keeps existing malformed legacy positions repairable instead of erasing a row or rendering an object", () => {
     const [combo] = readCombos({ combos: [{ id: "old", name: "legacy", models: [{ name: "invalid" }, "saved", { id: "valid", provider: "cx" }] }] });
     expect(combo.models).toEqual(["", "saved", "cx/valid"]);

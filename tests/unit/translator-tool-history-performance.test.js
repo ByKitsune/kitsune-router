@@ -31,7 +31,7 @@ describe("parallel tool history preparation", () => {
     expect(work.splitIds).toBeLessThanOrEqual(ids.length * 3);
   });
 
-  it("consumes repeated raw IDs once in original call order across batches", () => {
+  it("reserves an exact signed receipt before matching a raw ID, independently in each batch", () => {
     const first = signed("shared");
     const second = `shared_TSIG_${Buffer.from("b3RoZXI=", "utf8").toString("base64url")}`;
     const body = { messages: [
@@ -43,8 +43,8 @@ describe("parallel tool history preparation", () => {
       { role: "user", content: "Continue second batch." },
     ] };
     fixMissingToolResponses(body);
-    expect(body.messages.filter(item => item.role === "tool" && item.content === "").map(item => item.tool_call_id)).toEqual(["unrelated", second]);
-    expect(body.messages.filter(item => item.role === "tool" && item.content !== "").map(item => item.tool_call_id)).toEqual([second, "done", "shared"]);
+    expect(body.messages.filter(item => item.role === "tool" && item.is_error).map(item => item.tool_call_id)).toEqual([first, "unrelated"]);
+    expect(body.messages.filter(item => item.role === "tool" && !item.is_error).map(item => item.tool_call_id)).toEqual([second, "done", "shared"]);
   });
 
   it("merges a long Claude result run in linear block work with stable media/text order", () => {

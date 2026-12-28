@@ -1,73 +1,120 @@
 import { NextResponse } from "next/server";
 import { applyReviewedCapabilities, getReviewedModelMetadata } from "open-sse/providers/metadata/reviewed.js";
-import { getModelAliases, setModelAlias, getCustomModels } from "@/models";
+import { getModelAliases, setModelAlias, getCustomModels, getProviderConnections, getProviderNodes } from "@/models";
 import { getDisabledModels } from "@/lib/disabledModelsDb";
 import { createDisabledModelMatcher, disabledModelIdsByProvider } from "@/shared/utils/disabledModels.js";
-import { AI_MODELS } from "@/shared/constants/config";
-import { getProviderAlias } from "@/shared/constants/providers";
-import { getModelKind, PROVIDER_MODELS, PROVIDER_ID_TO_ALIAS } from "@/shared/constants/models";
+import { getProviderAlias, isCustomEmbeddingProvider } from "@/shared/constants/providers";
+import { getModelKind, getModelsByProviderId, isAdvertisedModel, PROVIDER_MODELS } from "@/shared/constants/models";
+import { declaredModelCaps, providerModelKinds, providerModelPrefix, validModelKeyPart } from "@/shared/utils/providerCustomModels.js";
+import { hasAccountModelAllowlist } from "@/shared/utils/enabledModels.js";
+import { isConnectionPaused } from "@/shared/utils/quotaCaps.js";
+import { memberId } from "../v1/models/comboLimits.js";
+import { declarationForKind, indexDeclaration } from "../v1/models/modelDeclarations.js";
+import { activeProviderConnections, addEnabledModels } from "../v1/models/providerScope.js";
 import { canonicalizeProviderId } from "open-sse/providers/identity.js";
-import { getCapabilitiesForModel, withDeclaredCapabilities } from "open-sse/providers/capabilities.js";
+import { capabilitiesFromServiceKind, getCapabilitiesForModel, withDeclaredCapabilities } from "open-sse/providers/capabilities.js";
 import { getCapabilityVerification } from "open-sse/providers/metadata/modelsDevCapabilityResolution.js";
 
-// GET /api/models - Get models with aliases
+const chatKind = kind => kind === "llm" || kind === "imageToText";
+
+// The dashboard is a reference inventory, not a list of available credentials.
+// Include saved account selections without probing providers or suppressing
+// registry references for users who have not connected an account yet.
 export async function GET() {
   try {
-    const modelAliases = await getModelAliases();
-    const disabled = await getDisabledModels();
-
-    const canonicalKey = (provider, model) => `${canonicalizeProviderId(provider)}/${model}`;
-    const aliasesByModel = new Map(Object.entries(modelAliases).filter(([, target]) => typeof target === "string" && target.includes("/"))
-      .map(([alias, target]) => {
-        const slash = target.indexOf("/");
-        return [canonicalKey(target.slice(0, slash), target.slice(slash + 1)), alias];
-      }));
-    const customByModel = new Map((await getCustomModels())
-      .filter((m) => m?.id && getModelKind(m, "llm") === "llm")
-      .map((m) => [canonicalKey(m.providerAlias, m.id), m]));
-    const disabledMatchers = new Map();
-    const models = [];
-    const seen = new Set();
-    const rows = [...AI_MODELS, ...[...customByModel.values()].map((m) => ({ provider: m.providerAlias, model: m.id, name: m.name || m.id }))];
-    for (const m of rows) {
-      const key = canonicalKey(m.provider, m.model);
-      if (seen.has(key)) continue;
-      const providerId = canonicalizeProviderId(m.provider);
-      let isDisabled = disabledMatchers.get(providerId);
-      if (!isDisabled) {
-        isDisabled = createDisabledModelMatcher(providerId, disabledModelIdsByProvider(disabled, providerId));
-        disabledMatchers.set(providerId, isDisabled);
+    const [modelAliases, disabled, custom, nodes, connections] = await Promise.all([
+      getModelAliases(), getDisabledModels(), getCustomModels(), getProviderNodes(), getProviderConnections(),
+    ]);
+    const accounts = activeProviderConnections(connections.filter(row => !isConnectionPaused(row)));
+    const owners = new Map();
+    const scopes = new Map();
+    for (const node of nodes) {
+      const prefix = providerModelPrefix(node.id, node.prefix, nodes);
+      owners.set(prefix, node.id);
+      scopes.set(node.id, { providerId: node.id, outputAlias: prefix, apiType: node.apiType });
+    }
+    const owner = token => owners.get(token) || canonicalizeProviderId(token);
+    const scopeFor = providerId => {
+      let scope = scopes.get(providerId);
+      if (!scope) {
+        scope = { providerId, outputAlias: getProviderAlias(providerId) };
+        scopes.set(providerId, scope);
       }
-      if (isDisabled(m.model)) continue;
-      seen.add(key);
-      const providerAlias = getProviderAlias(providerId) || m.provider;
-      const staticAlias = PROVIDER_ID_TO_ALIAS[providerId] || providerId;
-      const declared = PROVIDER_MODELS[staticAlias]?.find((row) => row.id === m.model && getModelKind(row, "llm") === "llm");
-      const custom = customByModel.get(key);
-      const reviewedBase = applyReviewedCapabilities({
-        ...getCapabilitiesForModel(providerId, m.model),
-        ...(declared?.contextLength ? { contextWindow: declared.contextLength } : {}),
-        ...(declared?.maxOutputTokens ? { maxOutput: declared.maxOutputTokens } : {}),
-      }, providerId, m.model);
-      const c = withDeclaredCapabilities({
-        ...reviewedBase,
-        ...(custom?.contextWindow ? { contextWindow: custom.contextWindow } : {}),
-        ...(custom?.maxOutput ? { maxOutput: custom.maxOutput } : {}),
-      }, custom?.caps, providerId, m.model);
-      const metadata = getReviewedModelMetadata(providerId, m.model);
+      return scope;
+    };
+    const aliases = new Map();
+    for (const [alias, target] of Object.entries(modelAliases)) {
+      const route = memberId(target);
+      const slash = route.indexOf("/");
+      if (slash > 0) aliases.set(owner(route.slice(0, slash)) + route.slice(slash), alias);
+    }
+    for (const row of custom) {
+      if (!validModelKeyPart(row?.id) || !validModelKeyPart(row.providerAlias)) continue;
+      const scope = scopeFor(owner(row.providerAlias));
+      indexDeclaration(scope.custom ??= new Map(), row, scope);
+    }
+
+    const models = [];
+    const now = Date.now();
+    function add(scope, provider, id, registered, kind = "llm") {
+      const { providerId, outputAlias } = scope;
+      if (scope.seen?.has(id)) return;
+      const declaration = declarationForKind(scope.custom?.get(id), kind);
+      const candidate = declaration ? { id, isCustom: true } : registered || { id };
+      if (!isAdvertisedModel(providerId, candidate, now, kind)) return;
+      scope.disabled ??= createDisabledModelMatcher(providerId, disabledModelIdsByProvider(disabled, providerId, outputAlias));
+      if (scope.disabled(id)) return;
+      (scope.seen ??= new Set()).add(id);
+      const base = applyReviewedCapabilities({
+        ...getCapabilitiesForModel(providerId, id),
+        ...(registered && declaredModelCaps(registered)), ...registered?.capabilities, ...registered?.caps,
+        ...capabilitiesFromServiceKind(kind),
+      }, providerId, id);
+      const caps = withDeclaredCapabilities(base, declaration?.caps, providerId, id);
+      const metadata = getReviewedModelMetadata(providerId, id);
       models.push({
-        ...m,
-        fullModel: `${m.provider}/${m.model}`,
-        routedModel: `${providerAlias}/${m.model}`,
-        alias: aliasesByModel.get(key) || m.model,
-        caps: c,
+        provider, model: id, name: declaration?.name && declaration.name !== id ? declaration.name : registered?.name || id,
+        fullModel: `${provider}/${id}`, routedModel: `${outputAlias}/${id}`,
+        alias: aliases.get(`${providerId}/${id}`) || id, caps,
         metadata: {
           ...metadata,
-          capabilityVerification: getCapabilityVerification(providerId, m.model, c, metadata, custom?.caps),
+          capabilityVerification: getCapabilityVerification(providerId, id, caps, metadata, declaration?.caps),
         },
       });
     }
 
+    for (const [provider, rows] of Object.entries(PROVIDER_MODELS)) {
+      const scope = scopeFor(canonicalizeProviderId(provider));
+      for (const row of rows) {
+        const kind = getModelKind(row, "llm");
+        if (chatKind(kind)) add(scope, provider, row.id, row, kind);
+      }
+    }
+    for (const scope of scopes.values()) {
+      if (!scope.custom || isCustomEmbeddingProvider(scope.providerId)) continue;
+      for (const [id, kinds] of scope.custom) {
+        const row = kinds.get("llm") || kinds.get("imageToText");
+        if (row) add(scope, owners.get(scope.outputAlias) || row.providerAlias, id, null, row.kind);
+      }
+    }
+    for (const [providerId, group] of accounts) {
+      if (!group?.selections || !providerModelKinds(providerId).includes("llm")) continue;
+      const scope = scopeFor(providerId);
+      const ids = new Set();
+      const strict = hasAccountModelAllowlist(providerId);
+      // Even a hidden registry entry still owns its literal namespace.
+      let registered;
+      addEnabledModels(ids, group.selections, id => {
+        if (!strict && scope.custom?.has(id)) return true;
+        registered ??= new Set(getModelsByProviderId(providerId).map(row => row.id));
+        return registered.has(id);
+      }, scope);
+      for (const id of ids) {
+        if (scope.seen?.has(id) || scope.custom?.has(id) || !validModelKeyPart(id)) continue;
+        const kind = getModelKind({ providerAlias: providerId, id }, "llm");
+        if (chatKind(kind)) add(scope, providerId, id, null, kind);
+      }
+    }
     return NextResponse.json({ models });
   } catch (error) {
     console.log("Error fetching models:", error);

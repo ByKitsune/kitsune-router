@@ -56,13 +56,13 @@ describe("Headroom installation discovery", () => {
     writeFileSync(entry, "");
     const link = path.join(directory, "headroom");
     symlinkSync(entry, link);
-    const pip = vi.fn();
+    const metadata = vi.fn();
     execFile.mockImplementation((file, args, options, done) => {
       if (file === "which" || file === "where") return done(null, `${link}\n`);
       if (file !== python) return done(new Error("wrong interpreter"));
       if (args[0] === "--version") return done(null, "Python 3.14.0");
-      if (args.includes("list")) {
-        pip(file, args, options);
+      if (args.includes("-c")) {
+        metadata(file, args, options);
         return done(null, pipList(packages));
       }
       done(new Error("unexpected command"));
@@ -73,14 +73,39 @@ describe("Headroom installation discovery", () => {
     expect(interpreter).toBe(python);
     expect(status).toMatchObject({ path: link, python, installed: true, version: "0.45.0", extras: { code: true, ml: false } });
     expect(extras).toMatchObject({ installed: true, managedProfile: false, version: "0.45.0", extras: status.extras });
-    expect(pip).toHaveBeenCalledOnce();
-    const [, args, options] = pip.mock.calls[0];
-    expect(args).toContain("--no-index");
+    expect(metadata).toHaveBeenCalledOnce();
+    const [, args, options] = metadata.mock.calls[0];
+    expect(args).toContain("-P");
+    expect(args).not.toContain("pip");
     expect(options.env).not.toHaveProperty("JWT_SECRET");
     expect(options.env).not.toHaveProperty("HEADROOM_PROXY_TOKEN");
     expect(options.maxBuffer).toBeGreaterThan(0);
     expect(options.timeout).toBeGreaterThan(0);
   });
+
+  it.skipIf(process.platform === "win32").each(["mise", "headroom-venv", "VIRTUAL_ENV", "CONDA_PREFIX"])(
+    "discovers an existing %s CLI without interactive shell activation or pip", async manager => {
+      vi.stubEnv("HOME", directory);
+      vi.stubEnv("XDG_DATA_HOME", path.join(directory, ".local", "share"));
+      const base = manager === "mise" ? path.join(process.env.XDG_DATA_HOME, "mise", "installs", "python", "3.12.13")
+        : path.join(process.env.XDG_DATA_HOME, manager);
+      if (manager === "VIRTUAL_ENV" || manager === "CONDA_PREFIX") vi.stubEnv(manager, base);
+      const bin = path.join(base, "bin");
+      mkdirSync(bin, { recursive: true });
+      const python = path.join(bin, "python");
+      const entry = path.join(bin, "headroom");
+      writeFileSync(entry, "");
+      execFile.mockImplementation((file, args, options, done) => {
+        if (file === "which" && options.env.PATH.split(path.delimiter).includes(bin)) return done(null, entry);
+        if (file === python && args[0] === "--version") return done(null, "Python 3.12.13");
+        if (file === python && args.includes("-c")) return done(null, pipList(packages));
+        done(new Error("unavailable"));
+      });
+      expect(await getHeadroomStatus(null)).toMatchObject({
+        path: entry, python, version: "0.45.0", managedProfile: false, extras: { code: true, ml: false },
+      });
+    },
+  );
 
   it("requires Python 3.11 or newer for a managed profile", async () => {
     execFile.mockImplementation((_py, args, _options, done) => {
@@ -108,6 +133,22 @@ describe("Headroom status probes", () => {
     response.end('{"status":"healthy","ready":true}');
     await expect(remaining).resolves.toMatchObject({ installed: false, running: true, localUrl: true, canStart: false });
     expect(paths).toEqual(["/prefix/health"]);
+  });
+
+  it("accepts an explicit compression endpoint without duplicating its path or forwarding its query to health", async () => {
+    const paths = [];
+    const url = await serve((req, res) => {
+      paths.push(req.url);
+      if (req.method === "GET") return res.end("ok");
+      req.resume();
+      res.end('{"messages":[{"role":"assistant","content":"short"}]}');
+    });
+    const endpoint = `${url}/local/v1/compress/?tenant=fixture`;
+    expect(await probeProxyRunning(endpoint, { trustedLocal: true })).toBe(true);
+    const body = { messages: [{ role: "assistant", content: "long original text" }] };
+    await compressWithHeadroom(body, { enabled: true, url: endpoint, trustedLocal: true });
+    expect(paths).toEqual(["/local/health", "/local/v1/compress?tenant=fixture"]);
+    expect(body.messages[0].content).toBe("short");
   });
 
   it("does not accept redirects, stale readiness, unrelated HTML, or oversized health bodies", async () => {

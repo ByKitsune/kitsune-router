@@ -72,6 +72,7 @@ vi.mock("../../open-sse/rtk/headroom.js", () => ({
 }));
 
 vi.mock("../../open-sse/providers/capabilities.js", () => ({
+  isUnspecifiedReasoning: () => true,
   getCapabilitiesForModel: vi.fn(() => ({})),
   withDeclaredCapabilities: vi.fn((base) => base),
 }));

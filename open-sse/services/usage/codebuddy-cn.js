@@ -3,27 +3,20 @@ import { UPSTREAM_QUOTA_MAX_RESPONSE_BYTES, UPSTREAM_QUOTA_TIMEOUT_MS } from "..
 import { PROVIDERS } from "../../providers/index.js";
 import { discardAccountResponse, fetchWithAccountPolicy } from "../../utils/accountTransport.js";
 import { redactClientDiagnostic } from "../../utils/clientErrors.js";
-import { parseQuotaTimestamp } from "../../utils/error.js";
-import { U, readQuotaJson, toFiniteNumber } from "./shared.js";
+import { refreshPolicy, validToken } from "../tokenRefresh/grant.js";
+import { quotaAmount } from "./observation.js";
+import { quotaResetTime } from "./quotaRead.js";
+import { U, readQuotaJson } from "./shared.js";
 
 // Tencent returns epoch seconds, milliseconds or explicit-zone dates. Compare
 // cycle and resource deadlines in the same units, independent of host TZ.
 function instant(value) {
-  if (typeof value === "string") {
-    const text = value.trim();
-    if (!/^\d+$/.test(text)) return parseQuotaTimestamp(text);
-    value = Number(text);
-  }
-  if (!Number.isSafeInteger(value) || value <= 0) return null;
-  const ms = value < 1e12 ? value * 1000 : value;
-  return ms <= 8.64e15 ? ms : null;
+  const time = quotaResetTime(value);
+  return time ? Date.parse(time) : null;
 }
 
 function amount(precise, plain) {
-  const exact = toFiniteNumber(precise, null);
-  if (exact !== null && exact >= 0) return exact;
-  const fallback = toFiniteNumber(plain, null);
-  return fallback !== null && fallback >= 0 ? fallback : null;
+  return quotaAmount(precise) ?? quotaAmount(plain);
 }
 
 function cadence(start, end) {
@@ -50,12 +43,13 @@ function creditPackages(accounts, region, token) {
     if (!account || typeof account !== "object" || Array.isArray(account)) continue;
     const start = instant(account.CycleStartTime);
     const end = instant(account.CycleEndTime);
+    const validFrom = instant(account.DeductionStartTime);
     const expiry = instant(account.DeductionEndTime);
-    if ((account.CycleStartTime && start === null) || (account.CycleEndTime && end === null)
-        || (account.DeductionEndTime && expiry === null)) continue;
+    if ((account.CycleStartTime != null && start === null) || (account.CycleEndTime != null && end === null)
+        || (account.DeductionStartTime != null && validFrom === null) || (account.DeductionEndTime != null && expiry === null)) continue;
     // A past cycle does not describe the new allowance, even if the account
     // remains valid. A future cycle isn't spendable yet either.
-    if (start > now || (end !== null && end <= now) || (expiry !== null && expiry <= now)) continue;
+    if (start > now || validFrom > now || (end !== null && end <= now) || (expiry !== null && expiry <= now)) continue;
     // Refills use *cycle* counters. When the current cycle ends with the
     // resource, no refill is promised; display its actual final expiry.
     const recurring = end !== null && expiry !== null && end < expiry;
@@ -79,25 +73,25 @@ function creditPackages(accounts, region, token) {
   return { plan: packageLabel(packages[0].account, token) || region, quotas };
 }
 
-async function getCodeBuddyUsage(provider, accessToken, apiKey, proxyOptions, callerSignal) {
+async function getCodeBuddyUsage(provider, accessToken, apiKey, providerSpecificData, proxyOptions, { signal: callerSignal, authType }) {
   callerSignal?.throwIfAborted();
   const region = provider === CODEBUDDY_CN ? "CodeBuddy CN" : "CodeBuddy Intl";
-  if (apiKey || !accessToken) {
-    // API keys are verified via /v3/config, not the personal billing endpoint.
-    return { message: apiKey ? `${region} personal credit packages require an OAuth connection.`
-      : `${region} credential not available.` };
+  // API keys are verified via /v3/config, not the personal billing endpoint.
+  if (apiKey || authType === "api_key" || authType === "apikey" || (typeof accessToken === "string" && accessToken.startsWith("ck_"))) {
+    return { message: `${region} personal credit packages require an OAuth connection.` };
   }
+  if (!validToken(accessToken)) return { message: `${region} credential not available.` };
   const timeout = new AbortController();
   const timer = setTimeout(() => timeout.abort(), UPSTREAM_QUOTA_TIMEOUT_MS);
   const signal = callerSignal ? AbortSignal.any([callerSignal, timeout.signal]) : timeout.signal;
   const unavailable = { message: `Unable to load ${region} credit packages.` };
   try {
     const response = await fetchWithAccountPolicy(U(provider).url, {
-      method: "POST", body: "{}", signal,
+      method: "POST", body: "{}", signal, cache: "no-store",
       headers: { ...PROVIDERS[provider].headers, Authorization: `Bearer ${accessToken}`,
         "Content-Type": "application/json", Accept: "application/json" },
-    }, proxyOptions);
-    if (!response.ok) {
+    }, refreshPolicy({ providerSpecificData }, proxyOptions));
+    if (response.status !== 200 || response.redirected) {
       discardAccountResponse(response);
       if (response.status === 401) return { message: `${region} authorization expired.` };
       if (response.status === 403) return { message: `${region} credit package access was denied.` };
@@ -107,7 +101,7 @@ async function getCodeBuddyUsage(provider, accessToken, apiKey, proxyOptions, ca
     if (isCodeBuddyChannelDenial(json.code)) return { message: `${region} rejected channel verification (11128).` };
     const result = json.data?.Response;
     const accounts = result?.Data?.Accounts;
-    if (json.code !== 0 || result?.Error || !Array.isArray(accounts)) return unavailable;
+    if (json.code !== 0 || json.error || json.success === false || result?.Error || !Array.isArray(accounts)) return unavailable;
     if (!accounts.length) return { message: `${region} connected. No credit package found.` };
     return creditPackages(accounts, region, accessToken);
   } catch {
@@ -119,10 +113,10 @@ async function getCodeBuddyUsage(provider, accessToken, apiKey, proxyOptions, ca
   }
 }
 
-export function getCodeBuddyCnUsage(accessToken, apiKey, _providerSpecificData, proxyOptions = null, { signal } = {}) {
-  return getCodeBuddyUsage(CODEBUDDY_CN, accessToken, apiKey, proxyOptions, signal);
+export function getCodeBuddyCnUsage(accessToken, apiKey, providerSpecificData, proxyOptions = null, options = {}) {
+  return getCodeBuddyUsage(CODEBUDDY_CN, accessToken, apiKey, providerSpecificData, proxyOptions, options);
 }
 
-export function getCodeBuddyIntlUsage(accessToken, apiKey, _providerSpecificData, proxyOptions = null, { signal } = {}) {
-  return getCodeBuddyUsage(CODEBUDDY_INTL, accessToken, apiKey, proxyOptions, signal);
+export function getCodeBuddyIntlUsage(accessToken, apiKey, providerSpecificData, proxyOptions = null, options = {}) {
+  return getCodeBuddyUsage(CODEBUDDY_INTL, accessToken, apiKey, providerSpecificData, proxyOptions, options);
 }

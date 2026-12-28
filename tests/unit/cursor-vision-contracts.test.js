@@ -87,7 +87,8 @@ function readHistory(message) {
     if (entry.has(1)) return { role: "user", content: readContent(repeated(child(entry, 1), 1)) };
     if (entry.has(2)) return { role: "assistant", content: readContent(repeated(child(entry, 2), 1)) };
     const tool = child(entry, 3);
-    return { role: "tool", id: fieldText(tool, 1), name: fieldText(tool, 2), content: readContent(repeated(tool, 3)) };
+    return { role: "tool", id: fieldText(tool, 1), name: fieldText(tool, 2), content: readContent(repeated(tool, 3)),
+      ...(tool.get(4)?.[0] === 1 && { isError: true }) };
   });
 }
 
@@ -585,7 +586,10 @@ describe("Cursor vision at the actual upstream protobuf boundary", () => {
     expectNoImageProse(wire);
   });
 
-  it("keeps inline calls between their surrounding text blocks and resolves reused IDs in conversation order", async () => {
+  it.each([
+    ["plain text", "second", "second"],
+    ["JSON data", [{ text: "second", value: 2 }, false, null], '[{"text":"second","value":2},false,null]'],
+  ])("keeps inline calls between their surrounding text blocks and resolves reused IDs in conversation order (%s)", async (_, second, expected) => {
     const body = { messages: [
       { role: "user", content: "Compare two rounds." },
       { role: "assistant", content: [
@@ -598,7 +602,7 @@ describe("Cursor vision at the actual upstream protobuf boundary", () => {
         { type: "tool_result", tool_use_id: "same", content: [{ text: "first", value: 1 }] },
       ] },
       { role: "assistant", content: null, tool_calls: [{ id: "same", type: "function", function: { name: "second_tool", arguments: "{}" } }] },
-      { role: "tool", tool_call_id: "same", content: "second" },
+      { role: "tool", tool_call_id: "same", content: second },
     ] };
     const before = structuredClone(body);
     const wire = await dispatch(body, { integrated: true });
@@ -607,10 +611,76 @@ describe("Cursor vision at the actual upstream protobuf boundary", () => {
       { type: "tool_call", id: "same", name: "first_tool", arguments: '{"turn":1}' },
       { type: "text", text: "after" },
     ]);
-    expect(wire.history[2]).toEqual({ role: "tool", id: "same", name: "first_tool", content: [{ type: "text", text: '{"text":"first","value":1}' }] });
+    expect(wire.history[2]).toEqual({ role: "tool", id: "same", name: "first_tool", content: [{ type: "text", text: '[{"text":"first","value":1}]' }] });
     expect(wire.current.text).toBe("Now continue.");
-    expect(wire.trailing[1]).toMatchObject({ role: "tool", id: "same", name: "second_tool" });
+    expect(wire.trailing).toEqual([
+      { role: "assistant", content: [{ type: "tool_call", id: "same", name: "second_tool", arguments: "{}" }] },
+      { role: "tool", id: "same", name: "second_tool", content: [{ type: "text", text: expected }] },
+    ]);
     expect(body).toEqual(before);
+  });
+
+  it("keeps mixed records and native images on the right occurrence of a reused ID", async () => {
+    const gif = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+    const body = { messages: [
+      { role: "user", content: "Compare two rounds." },
+      { role: "assistant", content: [{ type: "tool_use", id: "same", name: "first_tool", input: {} }] },
+      { role: "user", content: [
+        { type: "text", text: "Now continue." },
+        { type: "tool_result", tool_use_id: "same", content: [
+          { text: "first", value: 1 }, { inlineData: { data: RED_PNG, mimeType: "image/png" } },
+        ] },
+        openaiImage(BLUE_PNG),
+      ] },
+      { role: "assistant", content: null, tool_calls: [{ id: "same", type: "function", function: { name: "second_tool", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "same", content: [{ inline_data: { data: gif, mime_type: "image/gif" } }] },
+    ] };
+    const before = structuredClone(body);
+    const wire = await dispatch(body, { integrated: true });
+    expect(wire.history[2]).toEqual({ role: "tool", id: "same", name: "first_tool", content: [
+      { type: "text", text: '{"text":"first","value":1}' }, { type: "image", data: RED_PNG, mimeType: "image/png" },
+    ] });
+    expect(wire.current.text).toBe("Now continue.");
+    expect(wire.current.images).toEqual([{ data: Buffer.from(BLUE_PNG, "base64"), mimeType: "image/png", id: expect.any(String) }]);
+    expect(wire.trailing[1]).toEqual({ role: "tool", id: "same", name: "second_tool", content: [
+      { type: "image", data: gif, mimeType: "image/gif" },
+    ] });
+    expectNoImageProse(wire);
+    expect(body).toEqual(before);
+  });
+
+  it("rejects unsupported tool media rather than converting its bytes to JSON prose", () => {
+    const body = { messages: [{ role: "tool", tool_call_id: "a", content: [{ inlineData: { mimeType: "audio/wav", data: "UklGRg==" } }] }] };
+    expect(() => openaiToCursorRequest(MODEL, body, false, credentials)).toThrow(expect.objectContaining({
+      code: "unsupported_parameter", param: "messages.0.content.0",
+    }));
+  });
+
+  it.each(["failed", "incomplete"])("retains a %s hybrid tool result alongside the previous assistant and current user", async status => {
+    const body = { messages: [
+      { role: "user", content: "First question" },
+      { role: "assistant", content: [{ type: "text", text: "Checking" },
+        { type: "tool_use", id: "a", name: "read", input: { file: "a" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "a", status, content: "unavailable" },
+        { type: "text", text: "Next question" }] },
+    ] };
+    const before = structuredClone(body);
+    const wire = await dispatch(body, { integrated: true });
+    expect(wire.history).toEqual([
+      { role: "user", content: [{ type: "text", text: "First question" }] },
+      { role: "assistant", content: [{ type: "text", text: "Checking" },
+        { type: "tool_call", id: "a", name: "read", arguments: '{"file":"a"}' }] },
+      { role: "tool", name: "read", id: "a", content: [{ type: "text", text: "unavailable" }], isError: true },
+    ]);
+    expect(wire.current.text).toBe("Next question");
+    expect(body).toEqual(before);
+  });
+
+  it("rejects an unfinished hybrid tool result rather than replaying a false success", () => {
+    const body = { messages: [{ role: "user", content: [{ type: "tool_result", tool_use_id: "a", status: "in_progress", content: "" }] }] };
+    expect(() => openaiToCursorRequest(MODEL, body, false, credentials)).toThrow(expect.objectContaining({
+      code: "unsupported_parameter", param: "messages.0.content.0.status",
+    }));
   });
 
   it("preserves user images in native typed history across later turns", async () => {

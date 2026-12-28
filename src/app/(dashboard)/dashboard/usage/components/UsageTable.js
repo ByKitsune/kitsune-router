@@ -180,6 +180,11 @@ function UsageTablePanel({
                           {group.groupLabel ?? group.groupKey}
                         </span>
                         {group.groupDescription && <span title={group.groupDescription} data-i18n-skip="true" className="mt-0.5 block w-max max-w-[14rem] break-all font-mono text-[10px] text-text-muted">{group.groupDescription}</span>}
+                        {group.summary.pending > 0 && (
+                          <span className="mt-1 block text-[11px] font-medium text-primary">
+                            <span>Active</span>: {fmt(group.summary.pending)}
+                          </span>
+                        )}
                       </span>
                     </button>
                   </td>

@@ -31,7 +31,7 @@ const expectedDiagnosticsByTest = {
   "Kiro terminal integrity recovery > keeps model-controlled parser detail out of the retry system prompt": {
     "error": [
       [
-        "[Kiro] dropping unusable tool call bad-json (tool_call): Kiro tool input must be valid object JSON (Expected ',' or '}' after property value in JSON at position 33 (line 1 column 34))"
+        "[Kiro] dropping unusable tool call bad-json (tool_call): Kiro tool input must be valid object JSON"
       ]
     ]
   },
@@ -76,11 +76,8 @@ beforeEach(() => {
 
 afterEach(() => {
   try {
-    // JSON.parse detail wording differs between Node and Bun.
-    const normalize = list => list.map(args => args.map(value => typeof value === "string"
-      ? value.replace(/\((?:Expected|JSON Parse error)[\s\S]*$/, "(<json-parse-error>)") : value));
-    expect(normalize(observedDiagnostics.warn)).toEqual(normalize(expectedDiagnostics.warn || []));
-    expect(normalize(observedDiagnostics.error)).toEqual(normalize(expectedDiagnostics.error || []));
+    expect(observedDiagnostics.warn).toEqual(expectedDiagnostics.warn || []);
+    expect(observedDiagnostics.error).toEqual(expectedDiagnostics.error || []);
   } finally {
     for (const spy of diagnosticSpies) spy.mockRestore();
   }

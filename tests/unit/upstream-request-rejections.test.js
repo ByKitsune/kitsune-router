@@ -10,7 +10,11 @@ vi.mock("@/lib/localDb", () => ({
   getSettings: async () => ({ requireApiKey: false, quotaAwareSelection: false, fallbackStrategy: "fill-first" }),
   isApiKeyRequired: () => false, validateApiKey: async () => false,
   getProviderConnections: async ({ provider } = {}) => io.accounts.filter(conn => !provider || conn.provider === provider),
-  getProviderConnectionById: async id => io.accounts.find(conn => conn.id === id), updateProviderConnection: io.write,
+  getProviderConnectionById: async id => {
+    const connection = io.accounts.find(conn => conn.id === id);
+    return connection && { ...connection, _writeFence: { connection: { ...connection }, importRevision: 7 } };
+  },
+  updateProviderConnection: io.write,
   getProxyPools: async () => [], getProviderNodes: async () => [], getModelAliases: async () => ({}), getComboByName: async () => null,
 }));
 vi.mock("@/lib/db/repos/aliasRepo.js", () => ({ getCustomModels: async () => [] }));
@@ -39,6 +43,7 @@ vi.mock("open-sse/executors/index.js", () => ({
 }));
 
 import { POST } from "@/app/api/v1/chat/completions/route.js";
+import { POST as messagesPost } from "@/app/api/v1/messages/route.js";
 import { parseUpstreamError, createErrorResult } from "open-sse/utils/error.js";
 import { checkFallbackError } from "open-sse/services/accountFallback.js";
 import { AntigravityExecutor } from "open-sse/executors/antigravity.js";
@@ -49,7 +54,7 @@ const ag = "antigravity/gemini-3.8-flash";
 const compatible = "openai/gpt-5.5";
 const generic429 = { code: 429, status: "RESOURCE_EXHAUSTED", message: "Resource has been exhausted (e.g. check quota)." };
 const routeMessage = "Your model id does not exist, recognized as other:example-route. Please set model id as `small`.";
-const request = async (model, status, body, headers = {}) => {
+const request = async (model, status, body, headers = {}, { messages = false, stream = false } = {}) => {
   const provider = model.split("/")[0];
   io.accounts = ["first", "second"].map(id => ({ id: `${provider}-${id}`, isActive: true, provider,
     apiKey: "fixture-key", authType: "apikey", providerSpecificData: {}, projectId: "fixture-project", accessToken: "fixture-access" }));
@@ -57,9 +62,11 @@ const request = async (model, status, body, headers = {}) => {
     response: typeof body === "string" ? new Response(body, { status, headers }) : Response.json(body, { status, headers }),
     url: "https://upstream.invalid/generate", headers: {}, transformedBody: null,
   }));
-  const response = await POST(new Request("http://localhost/v1/chat/completions", {
+  const post = messages ? messagesPost : POST;
+  const endpoint = messages ? "messages" : "chat/completions";
+  const response = await post(new Request(`http://localhost/v1/${endpoint}`, {
     method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ model, stream: false, messages: [{ role: "user", content: "fixture" }] }),
+    body: JSON.stringify({ model, stream, ...(messages && { max_tokens: 512 }), messages: [{ role: "user", content: "fixture" }] }),
   }));
   const { error } = await response.json();
   expect(error.request_id).toBe(response.headers.get("x-request-id"));
@@ -123,6 +130,90 @@ describe("request-only rejections through the public Chat API", () => {
     expect(healthWrites()).toEqual([]);
   });
 
+  it.each([
+    [compatible, 403, { error: { code: "account_suspended", message: "private" } }, { "cf-mitigated": "challenge" }],
+    [compatible, 403, "<html><title>Just a moment...</title><body>private</body></html>", {}],
+    [compatible, 403, { error: { code: "browser_signature_banned", message: "private" } }, {}],
+    [ag, 403, "Error 1010", {}],
+    [compatible, 503, "<!doctype html><script>window._cf_chl_opt = { private: 1 }</script>", { "content-type": "text/html" }],
+  ])("does not refresh, rotate or hold %s after an intermediary HTTP %i denial: %#", async (model, status, body, headers) => {
+    const result = await request(model, status, body, { ...headers, "retry-after": "300", "x-request-id": "edge-attempt" });
+    expect(result.response.status).toBe(status);
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    expect(result.response.headers.has("retry-after")).toBe(false);
+    expect(result.error).toMatchObject({ code: "upstream_request_blocked", upstream_request_id: "edge-attempt" });
+    expect(JSON.stringify([result.error, io.log.mock.calls])).not.toMatch(/private|_cf_chl_opt|account_suspended|browser_signature_banned/);
+    expect(io.execute).toHaveBeenCalledOnce();
+    expect(io.refresh).not.toHaveBeenCalled();
+    expect(io.block).not.toHaveBeenCalled();
+    expect(healthWrites()).toEqual([]);
+  });
+
+  it("keeps a complete provider suspension authoritative over browser-challenge wording", async () => {
+    const { error, response } = await request(compatible, 403, { error: { code: "account_suspended", message: "Error 1010" } });
+    expect(error.code).toBe("upstream_account_restricted");
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(io.execute).toHaveBeenCalledOnce();
+    expect(io.refresh).not.toHaveBeenCalled();
+    expect(healthWrites()).toHaveLength(1);
+    expect(healthWrites()[0][1]).toMatchObject({ isActive: false, testStatus: "restricted", providerAccessFailure: "account_suspended" });
+    expect(healthWrites()[0][2].expected).toMatchObject({ importRevision: 7, connection: { id: "openai-first" } });
+  });
+
+  it.each([
+    [401, "text/event-stream", 'event: message_start\ndata: {"type":"message_start","message":{"id":"one","role":"assistant","usage":{"input_tokens":5,"output_tokens":0}}}\n\nevent: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":3}}\n\ndata: {"error":{"code":"account_suspended","message":"private"}}\n\n'],
+    [503, "text/plain", 'id: 1\ndata: {"id":"one","usage":{"prompt_tokens":5,"completion_tokens":3}}\n\ndata: {"id":"two","usage":{"prompt_tokens":75,"completion_tokens":90}}\n\n'],
+    [403, "application/x-ndjson", '{"usage":{"prompt_tokens":5,"completion_tokens":3}}\n{"error":{"code":"account_suspended","message":"private"}}\n'],
+    [503, "application/json", { type: "message_start", message: { role: "assistant", usage: { input_tokens: 5, output_tokens: 3 } },
+      error: { code: "server_error", private: "private" } }],
+  ])("settles the first measured receipt from an HTTP %i %s failure before any replay", async (status, type, body) => {
+    const { response, error } = await request(compatible, status, body, { "content-type": type });
+    expect(response.status).toBe(status);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(JSON.stringify([error, io.log.mock.calls, io.usage.mock.calls])).not.toMatch(/private|account_suspended/);
+    expect(io.usage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      status: "error", tokens: expect.objectContaining({ prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 }),
+    }));
+    expect(io.execute).toHaveBeenCalledOnce();
+    expect(io.refresh).not.toHaveBeenCalled();
+    expect(healthWrites()).toEqual([]);
+  });
+
+  it.each([
+    { "retry-after": "invalid" }, { "retry-after-ms": "-4" }, { "x-ratelimit-reset": "12345" },
+    { "x-ratelimit-reset-after": "0" }, { "retry-after": "2027-02-30T00:00:00Z" },
+  ])("keeps a generic Antigravity throttle request-scoped with no valid reset: %j", async headers => {
+    const { response, error } = await request(ag, 429, { error: generic429 }, headers);
+    expect(response.status).toBe(429);
+    expect(error.code).toBe("request_rate_limited");
+    expect(response.headers.has("retry-after")).toBe(false);
+    expect(io.execute).toHaveBeenCalledOnce();
+    expect(io.probeQuota).not.toHaveBeenCalled();
+    expect(healthWrites()).toEqual([]);
+  });
+
+  it.each([
+    ["codex/gpt-5.5", false, { error: { code: "invalid_prompt", message: "Refused." } }],
+    [compatible, true, { type: "error", status: 400, code: "invalid_prompt", message: "Refused." }],
+    [compatible, false, { type: "error", status: 400, code: "invalid_prompt", message: "Refused." }],
+  ])("returns a real Messages HTTP error for a %s JSON rejection inside HTTP 200 (stream=%s)", async (model, stream, body) => {
+    const { response, error } = await request(model, 200, body, {}, { messages: true, stream });
+    expect(response.status).toBe(400);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(error.code).toBe("invalid_prompt");
+    expect(io.execute).toHaveBeenCalledOnce();
+    expect(io.refresh).not.toHaveBeenCalled();
+    expect(healthWrites()).toEqual([]);
+  });
+
+  it("never serializes a route result wrapper as a successful Messages response for a real Google HTTP refusal", async () => {
+    const { response, error } = await request(ag, 429, { error: generic429 }, {}, { messages: true, stream: true });
+    expect(response.status).toBe(429);
+    expect(error.code).toBe("request_rate_limited");
+    expect(io.execute).toHaveBeenCalledOnce();
+    expect(healthWrites()).toEqual([]);
+  });
+
   it("does not turn a partial Kimi diagnostic or an unrelated 403 into an exception to credential handling", async () => {
     for (const [status, body] of [
       [401, { type: "error", error: { type: "authentication_error", message: `Rejected value: '${routeMessage}'` } }],
@@ -149,6 +240,28 @@ describe("request-only rejections through the public Chat API", () => {
     const quota = await parseUpstreamError(Response.json({ error: generic429 }, { status: 429, headers: { "retry-after": "45" } }), new AntigravityExecutor());
     expect(quota.requestScoped).not.toBe(true);
     expect(quota.resetsAtMs).toBe(Date.now() + 45000);
+  });
+
+  it.each(["RequestInfo", "LocalizedMessage"])("keeps diagnostic-only %s metadata from triggering an Antigravity strike or retry", async name => {
+    const details = [{ "@type": "type.googleapis.com/google.rpc." + name, message: "No window information", requestId: "internal-id" }];
+    const { response, error } = await request(ag, 429, { response: { error: { ...generic429, details } } });
+    expect(response.status).toBe(429);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(error.code).toBe("request_rate_limited");
+    expect(io.execute).toHaveBeenCalledOnce();
+    expect(io.probeQuota).not.toHaveBeenCalled();
+    expect(healthWrites()).toEqual([]);
+  });
+
+  it("surfaces exhausted Antigravity billing without probing, changing accounts or manufacturing a suspension", async () => {
+    const details = [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", domain: "cloudcode-pa.googleapis.com", reason: "INSUFFICIENT_CREDITS" }];
+    const { response, error } = await request(ag, 429, { error: { ...generic429, details } });
+    expect(response.status).toBe(503);
+    expect(error.code).toBe("insufficient_credits");
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(io.execute).toHaveBeenCalledOnce();
+    expect(io.probeQuota).not.toHaveBeenCalled();
+    expect(healthWrites()).toEqual([]);
   });
 
   it("keeps a charged array failure terminal while accepting the actual cost and counters only once", async () => {

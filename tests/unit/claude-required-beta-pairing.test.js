@@ -35,6 +35,19 @@ describe("Claude OAuth beta/body capability pairing", () => {
     expect(JSON.parse(proxyAwareFetch.mock.calls[0][1].body).messages).toEqual(original.messages);
   });
 
+  it("never retries an opted-in server review without the paired safety beta or changes the request", async () => {
+    const flag = "dangerous-tool-use-2026-09-03";
+    const payload = rejection(flag);
+    proxyAwareFetch.mockResolvedValue(Response.json(payload, { status: 400 }));
+    const request = { ...body(), safeguards: [{ type: "dangerous_tool_use", classifier_context: "test-context" }] };
+    const credentials = { accessToken: "fixture-review", connectionId: "review-required" };
+    const result = await run(new DefaultExecutor("claude"), credentials, request);
+    expect(proxyAwareFetch).toHaveBeenCalledOnce();
+    expect(sent(0)).toContain(flag);
+    expect(JSON.parse(proxyAwareFetch.mock.calls[0][1].body).safeguards).toEqual(request.safeguards);
+    expect(await result.response.json()).toEqual(payload);
+  });
+
   it("heals an unrelated optional default while retaining the explicit capability/body pair", async () => {
     proxyAwareFetch.mockResolvedValueOnce(Response.json(rejection(optional), { status: 400 }))
       .mockResolvedValueOnce(Response.json({ type: "message", content: [] }));

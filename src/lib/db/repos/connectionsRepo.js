@@ -1,9 +1,15 @@
 import { v4 as uuidv4 } from "uuid";
+import { isDeepStrictEqual } from "node:util";
+import { readProviderNode } from "./nodesRepo.js";
+import { isProviderNodeId } from "../helpers/nodeOwnership.js";
 import { getAdapter, getAdapterSync } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { getScopedCache, readScopeRevision } from "../helpers/scopedCache.js";
 import { bumpScopeRevisions, connectionScopes } from "../helpers/cacheRevisions.js";
 import { isOpenAICompatibleProvider } from "../../../shared/constants/providerNodeTypes.js";
+import { getConnectionHoldStatus } from "../../../shared/utils/connectionStatus.js";
+import { mergeProviderSpecificData } from "../../../shared/utils/sanitizeProviderResponse.js";
+import { parseOAuthTimeMs } from "../../../../open-sse/services/tokenRefresh/time.js";
 import { claudeAccessDetails, savedClaudeAccessRestriction } from "../../../../open-sse/services/claudeAccountPolicy.js";
 import { providerAccessDetails } from "../../../../open-sse/services/providerAccess.js";
 
@@ -20,36 +26,82 @@ const OPTIONAL_FIELDS = [
 const MODEL_LOCK_PREFIX = "modelLock_";
 const CODEX_QUOTA_EVIDENCE_PREFIX = "codexQuotaLock_";
 const HEALTH_FIELDS = ["testStatus", "lastError", "lastErrorAt", "errorCode", "backoffLevel", "rateLimitedUntil"];
+const ROUTING_FIELDS = ["proxyPoolId", "connectionProxyPoolId", "connectionProxyEnabled", "connectionProxyUrl",
+  "connectionNoProxy", "strictProxy", "vercelRelayUrl"];
+const OPERATOR_METADATA = [...ROUTING_FIELDS, "enabledModels", "prefix", "serviceTierPermissions", "dataResidency", "note", "websockets"];
+const GRANT_FIELDS = ["accessToken", "refreshToken", "idToken", "apiKey", "tokenType", "scope", "projectId",
+  "expiresAt", "expiresIn", "tokenExpiresAt", "lastRefreshAt"];
+
+function staleWrite() {
+  return Object.assign(new Error("Provider connection changed before write"), { code: "STALE_CONNECTION_WRITE" });
+}
+
+// Keep the grant clock independent of account edits and last-use counters.
+// Legacy exports may carry it at the top level or inside provider metadata.
+function grantTime(data) {
+  const value = data.lastRefreshAt ?? data.lastRefresh ?? data.last_refresh
+    ?? data.providerSpecificData?.lastRefreshAt ?? data.providerSpecificData?.last_refresh;
+  if (value == null) return null;
+  const issued = parseOAuthTimeMs(value);
+  return issued !== null && issued <= Date.now() ? issued : NaN;
+}
+
+// A new login owns the entire grant, not the editor's routing choices. Copy
+// only explicitly operator-owned metadata; in particular, never graft an old
+// plan, catalog, refresh deadline or service token onto a new grant.
+function oauthLoginPatch(existing, data) {
+  const metadata = { ...data.providerSpecificData };
+  delete metadata.lastRefreshAt;
+  delete metadata.last_refresh;
+  const prior = existing.providerSpecificData;
+  for (const key of OPERATOR_METADATA) {
+    if (prior && Object.hasOwn(prior, key)) metadata[key] = prior[key];
+    else delete metadata[key];
+  }
+  const patch = { providerSpecificData: Object.keys(metadata).length ? metadata : undefined,
+    testStatus: data.testStatus, lastRefresh: undefined, last_refresh: undefined };
+  for (const key of GRANT_FIELDS) patch[key] = data[key];
+  if (data.displayName !== undefined) patch.displayName = data.displayName;
+  return patch;
+}
 
 function isNewProof(value, previous) {
   return typeof value === "string" && value.trim() !== "" && value.trim() !== String(previous ?? "").trim();
 }
 
 // Exported for unit tests (pure function, no DB access).
-export function resetHealthStateOnActivation(existing, patch, { replacingCredential = false } = {}) {
-  const decision = providerAccessDetails(existing?.providerAccessFailure, existing?.provider);
-  const restriction = savedClaudeAccessRestriction(existing);
-  // Some imported rows predate the structured access reason. A health write
-  // or manual toggle must not turn absence of that metadata into permission.
-  const legacyHold = existing?.testStatus === "restricted" || existing?.testStatus === "needs_reauth";
-  if (decision || restriction || legacyHold) {
-    // Replacing an expired credential and releasing a provider-imposed hold
-    // are different operations. A grant cannot clear an account restriction.
-    const claude = restriction && claudeAccessDetails(restriction);
-    const blocked = decision?.status === 403 ? decision : claude || decision || {
-      status: existing.testStatus === "restricted" ? 403 : 401,
-      message: existing.lastError,
-    };
-    if (!replacingCredential || blocked.status !== 401) {
-      return { ...patch, isActive: false,
-        ...(decision && { providerAccessFailure: decision.providerAccessFailure }),
-        ...(restriction && { claudeAccessFailure: restriction }),
-        testStatus: blocked.status === 401 ? "needs_reauth" : "restricted",
-        lastError: blocked.message, errorCode: blocked.status, lastErrorAt: existing.lastErrorAt };
+export function resetHealthStateOnActivation(existing, patch, { replacingCredential = false, preserveDeadlines = false } = {}) {
+  const hold = existing && getConnectionHoldStatus(existing);
+  if (hold) {
+    // A confirmed account restriction outranks a grant rejection, including
+    // mixed legacy rows where only the saved status records the restriction.
+    if (hold === "needs_reauth" && patch.testStatus === "restricted" && patch.isActive === false) {
+      return { providerAccessFailure: null, claudeAccessFailure: null, ...patch };
     }
-    patch = { ...patch, ...(decision && { providerAccessFailure: null }), ...(restriction && { claudeAccessFailure: null }),
-      ...(existing.authType === "oauth" && { isActive: patch.isActive !== false }),
-      testStatus: patch.testStatus === "active" ? "active" : "unknown", lastError: null, errorCode: null, lastErrorAt: null };
+    if (!replacingCredential || hold === "restricted") {
+      const status = hold === "restricted" ? 403 : 401;
+      const decision = providerAccessDetails(existing.providerAccessFailure, existing.provider);
+      const restriction = savedClaudeAccessRestriction(existing);
+      const claude = claudeAccessDetails(restriction);
+      const details = decision?.status === status ? decision : claude?.status === status ? claude : null;
+      return { ...patch, isActive: false,
+        ...(existing.providerAccessFailure && { providerAccessFailure: existing.providerAccessFailure }),
+        ...(restriction && { claudeAccessFailure: restriction }),
+        testStatus: hold, errorCode: status, lastError: details?.message ?? existing.lastError, lastErrorAt: existing.lastErrorAt };
+    }
+    const active = patch.testStatus === "active";
+    patch = { ...patch, ...(existing.providerAccessFailure && { providerAccessFailure: null }),
+      ...(savedClaudeAccessRestriction(existing) && { claudeAccessFailure: null }),
+      isActive: patch.isActive ?? (active && !existing.manuallyDisabled ? true : existing.isActive),
+      manuallyDisabled: undefined, testStatus: active ? "active" : "unknown", lastError: null, errorCode: null, lastErrorAt: null };
+  }
+  // An ordinary failed bearer, too, may have a model-specific 401 timer.
+  // Release only deadlines attributable to the proof that was replaced.
+  if (replacingCredential && existing.authCooldowns) {
+    patch = { ...patch, authCooldowns: undefined };
+    for (const [key, until] of Object.entries(existing.authCooldowns)) {
+      if (key.startsWith(MODEL_LOCK_PREFIX) && existing[key] === until) patch[key] = null;
+    }
   }
   if (patch?.testStatus !== "active") return patch;
 
@@ -58,10 +110,12 @@ export function resetHealthStateOnActivation(existing, patch, { replacingCredent
   // account-wide deadline) and their diagnostics.
   const scoped = Object.keys(patch).some(key => key.startsWith(MODEL_LOCK_PREFIX));
   const now = Date.now();
-  if (scoped && existing && (new Date(existing.rateLimitedUntil).getTime() > now
-    || existing.testStatus === "needs_reauth" || existing.testStatus === "restricted"
+  if ((scoped || preserveDeadlines) && existing && (new Date(existing.rateLimitedUntil).getTime() > now
     || Object.keys(existing).some(key => key.startsWith(MODEL_LOCK_PREFIX)
       && new Date(Object.hasOwn(patch, key) ? patch[key] : existing[key]).getTime() > now))) {
+    if (hold || (replacingCredential && Number(existing.errorCode) === 401)) {
+      return { ...patch, testStatus: "unavailable", errorCode: null, lastError: null, lastErrorAt: null };
+    }
     return Object.fromEntries(Object.entries(patch).filter(([field]) => !HEALTH_FIELDS.includes(field)));
   }
 
@@ -96,6 +150,10 @@ export function resetHealthStateOnActivation(existing, patch, { replacingCredent
 function rowToConn(row) {
   if (!row) return null;
   const extra = parseJson(row.data, {});
+  if (row.authType === "oauth" && extra && extra.lastRefreshAt == null) {
+    const issued = grantTime(extra);
+    if (Number.isFinite(issued)) extra.lastRefreshAt = new Date(issued).toISOString();
+  }
   return {
     ...extra,
     id: row.id,
@@ -126,16 +184,38 @@ function connToRow(c) {
   };
 }
 
-function upsert(db, c, previous = null) {
-  // Node policy is not an account override. Resolve it under the write lock,
-  // including when an editor echoes metadata fetched before a node edit.
-  if (isOpenAICompatibleProvider(c.provider) &&
-      (previous?.provider !== c.provider || previous.providerSpecificData !== c.providerSpecificData)) {
-    const row = db.get("SELECT data FROM providerNodes WHERE id = ? AND type = 'openai-compatible'", [c.provider]);
-    const forceStream = parseJson(row?.data)?.forceStream === true;
-    if (c.providerSpecificData?.forceStream !== forceStream) {
-      c.providerSpecificData = { ...c.providerSpecificData, forceStream };
+function upsert(db, c, previous = null, nodeFence) {
+  if (nodeFence || (isProviderNodeId(c.provider) &&
+      (previous?.provider !== c.provider || previous.providerSpecificData !== c.providerSpecificData))) {
+    const node = readProviderNode(db, c.provider);
+    // An operator supplied this key for the exact route the POST read. Do
+    // not silently move it to a changed endpoint, a replacement or an orphan.
+    if (nodeFence && (!node || !isDeepStrictEqual(node, nodeFence.expected)
+      || nodeFence.importRevision !== readScopeRevision(db, ["connectionImport"]))) throw staleWrite();
+
+    let metadata = c.providerSpecificData;
+    const retain = (key, value) => {
+      if (metadata?.[key] === value) return;
+      if (metadata === c.providerSpecificData) metadata = { ...metadata };
+      if (value === undefined) delete metadata[key];
+      else metadata[key] = value;
+    };
+    if (!nodeFence && node && previous?.provider === c.provider) {
+      // An account edit may echo a pre-rename dashboard view. Routing fields
+      // belong to the node writer, not to this otherwise editable profile.
+      // Keep detached accounts and imported per-account extensions intact.
+      const previousData = previous.providerSpecificData;
+      if (metadata?.prefix && metadata.prefix !== previousData?.prefix && metadata.enabledModels !== undefined
+        && !isDeepStrictEqual(metadata.enabledModels, previousData?.enabledModels)) throw staleWrite();
+      for (const key of ["prefix", "baseUrl", "apiType", "nodeName"]) retain(key, previousData?.[key]);
     }
+    if (isOpenAICompatibleProvider(c.provider)) {
+      retain("forceStream", node?.type === "openai-compatible" && node.forceStream === true);
+    } else if (node) {
+      retain("forceStream", undefined);
+      if (nodeFence) retain("apiType", undefined);
+    }
+    if (metadata !== c.providerSpecificData) c.providerSpecificData = metadata;
   }
   const r = connToRow(c);
   db.run(
@@ -330,12 +410,16 @@ export async function moveProviderConnection(id, { provider, direction, neighbor
   return result;
 }
 
-export async function createProviderConnection(data) {
+export async function createProviderConnection(data, { expectedId, nodeFence, signal } = {}) {
   const db = await getAdapter();
-  const now = new Date().toISOString();
+  const issued = data.authType === "oauth" ? grantTime(data) : null;
+  if (Number.isNaN(issued)) throw new TypeError("Invalid OAuth grant time");
+  if (issued !== null) data = { ...data, lastRefreshAt: new Date(issued).toISOString() };
   let result;
 
-  db.transaction(() => {
+  const changed = db.transaction(() => {
+    signal?.throwIfAborted();
+    const now = new Date().toISOString();
     // apikey connections are deduped by name and need only the current max
     // priority, so query for those directly instead of loading the whole pool
     // (O(pool) per key — the other half of the import cost in #4311). The oauth
@@ -386,9 +470,12 @@ export async function createProviderConnection(data) {
         if (incomingUsername || existingUsername) return false;
         return true;
       });
-    } else if (data.authType === "apikey" && data.name) {
-      existing = all.find(c => c.authType === "apikey" && c.name === data.name);
+    } else if (isApikey) {
+      existing = expectedId === undefined ? all[0] : all.find(c => c.id === expectedId);
     }
+    // A supplied ID authorizes only this exact named account, not another
+    // row with the same label or a new insert after deletion.
+    if (expectedId !== undefined && existing?.id !== expectedId) throw staleWrite();
     // access_token: never dedup — user manages duplicates manually
 
     if (existing) {
@@ -397,7 +484,8 @@ export async function createProviderConnection(data) {
       // destroyed existing pool entries with no 409 and no warning. Callers that
       // genuinely mean "update this one" pass allowOverwrite; everyone else gets
       // a typed error naming the row that would have been replaced. #4311
-      if (data.allowOverwrite === false) {
+      if (data.allowOverwrite === false || (isApikey && all.length > 1 && expectedId === undefined)
+        || (!isApikey && existing.refreshToken && !data.refreshToken)) {
         const err = new Error(
           `A connection named "${existing.name}" already exists for provider "${data.provider}". ` +
           `Pass allowOverwrite: true to replace it.`
@@ -407,17 +495,43 @@ export async function createProviderConnection(data) {
         err.existingName = existing.name;
         throw err;
       }
-      const replacingCredential = data.authType === "apikey"
-        ? isNewProof(data.apiKey, existing.apiKey)
-        : isNewProof(data.accessToken, existing.accessToken) && isNewProof(data.refreshToken, existing.refreshToken);
-      const normalized = resetHealthStateOnActivation(existing, data, { replacingCredential });
-      if (data.authType === "oauth" && data.testStatus === "active" && (normalized.testStatus === "restricted" || normalized.testStatus === "needs_reauth")) {
-        // Do not replace the old proof or report a successful login on a
-        // blocked account or when the issuer repeated the rejected grant.
+      const replacingCredential = isApikey ? isNewProof(data.apiKey, existing.apiKey)
+        : data.testStatus === "active" && isNewProof(data.accessToken, existing.accessToken)
+          && isNewProof(data.refreshToken, existing.refreshToken) && data.accessToken !== data.refreshToken
+          && data.accessToken !== existing.refreshToken && data.refreshToken !== existing.accessToken;
+      const hold = getConnectionHoldStatus(existing);
+      if (hold && (hold === "restricted" || !replacingCredential ||
+          (!isApikey && data.expiresAt != null && !(parseOAuthTimeMs(data.expiresAt) > Date.now())))) {
         throw Object.assign(new Error("Provider access remains restricted"), { code: "PROVIDER_ACCESS_RESTRICTED" });
       }
-      const merged = { ...readConnection(db, existing.id), ...normalized, updatedAt: now, credentialEpoch: uuidv4() };
-      upsert(db, merged);
+
+      let patch;
+      if (isApikey) {
+        patch = {};
+        if (replacingCredential) {
+          patch.apiKey = data.apiKey;
+          patch.testStatus = data.testStatus ?? "unknown";
+        }
+        for (const key of ["priority", "globalPriority", "defaultModel", "isActive"]) {
+          if (data[key] !== undefined) patch[key] = data[key];
+        }
+        if (data.providerSpecificData) {
+          patch.providerSpecificData = mergeProviderSpecificData(existing.providerSpecificData || {}, data.providerSpecificData);
+        }
+      } else {
+        const previous = grantTime(existing);
+        if (issued !== null && previous !== null && issued < previous) throw staleWrite();
+        if (data.accessToken === existing.accessToken && (data.refreshToken ?? null) === (existing.refreshToken ?? null)
+          && (data.apiKey ?? null) === (existing.apiKey ?? null)) {
+          result = readConnection(db, existing.id);
+          return false;
+        }
+        patch = oauthLoginPatch(existing, data);
+      }
+      const normalized = resetHealthStateOnActivation(existing, patch, { replacingCredential, preserveDeadlines: true });
+      const merged = { ...readConnection(db, existing.id), ...normalized, updatedAt: now };
+      if (!isApikey || replacingCredential || changedRegistration(existing, merged)) merged.credentialEpoch = uuidv4();
+      upsert(db, merged, existing, nodeFence);
       result = merged;
       return;
     }
@@ -453,7 +567,7 @@ export async function createProviderConnection(data) {
     }
     if (data.email !== undefined) conn.email = data.email;
 
-    upsert(db, conn);
+    upsert(db, conn, null, nodeFence);
     // No reorderInTx here. `conn.priority` is already MAX(priority)+1, so the
     // row sorts last and the resulting order is what reorderInTx would have
     // produced anyway. The rewrite cost ~2N statements per insert — O(pool) —
@@ -462,11 +576,17 @@ export async function createProviderConnection(data) {
     result = conn;
   });
 
-  invalidateProviders(db, [result.provider]);
+  if (changed !== false) invalidateProviders(db, [result.provider]);
   return result;
 }
 
-export async function updateProviderConnection(id, data, { expected, expectedValues, expectedModelLocks, resolveHealth } = {}) {
+function changedRegistration(existing, merged) {
+  return existing.isActive !== merged.isActive || existing.manuallyDisabled !== merged.manuallyDisabled
+    || (existing.providerSpecificData !== merged.providerSpecificData &&
+      ROUTING_FIELDS.some(field => existing.providerSpecificData?.[field] !== merged.providerSpecificData?.[field]));
+}
+
+export async function updateProviderConnection(id, data, { expected, expectedValues, expectedModelLocks, resolveHealth, importRevision } = {}) {
   const db = await getAdapter();
   const runtimeOnly = Object.keys(data).length > 0 && Object.keys(data).every(key => RUNTIME_FIELDS.has(key));
   let result = null;
@@ -474,18 +594,17 @@ export async function updateProviderConnection(id, data, { expected, expectedVal
   db.transaction(() => {
     const existing = readConnection(db, id);
     if (!existing) return;
+    if (importRevision !== undefined && readScopeRevision(db, ["connectionImport"]) !== importRevision) throw staleWrite();
     if (expected) {
-      const fields = ["provider", "authType", "isActive", "credentialEpoch", "apiKey", "accessToken", "refreshToken", "idToken", "expiresAt", "lastRefreshAt", "projectId", "providerSpecificData"];
+      const fields = ["id", "provider", "authType", "isActive", "credentialEpoch", "apiKey", "accessToken", "refreshToken", "idToken", "expiresAt", "lastRefreshAt", "projectId", "providerSpecificData"];
       // A legacy writer may have recorded only the status, without changing
       // activation or the credential epoch. Reject a late renewal at commit.
-      const blockedGrant = (existing.testStatus === "restricted" || existing.testStatus === "needs_reauth") &&
+      const blockedGrant = getConnectionHoldStatus(existing) &&
         (Object.hasOwn(data, "accessToken") || Object.hasOwn(data, "refreshToken") || Object.hasOwn(data, "idToken")
           || Object.hasOwn(data, "apiKey") || data.providerSpecificData?.copilotToken != null);
       if (blockedGrant || expected.importRevision !== readScopeRevision(db, ["connectionImport"])
         || fields.some(field => JSON.stringify(expected.connection?.[field]) !== JSON.stringify(existing[field]))) {
-        const error = new Error("Provider credentials changed while refresh was in flight");
-        error.code = "STALE_CONNECTION_WRITE";
-        throw error;
+        throw staleWrite();
       }
     }
     const modelLocks = expectedModelLocks && Object.entries(existing).filter(([field]) => field.startsWith(MODEL_LOCK_PREFIX));
@@ -493,9 +612,7 @@ export async function updateProviderConnection(id, data, { expected, expectedVal
       JSON.stringify(value) !== JSON.stringify(existing[field])))
       || (modelLocks && (modelLocks.length !== Object.keys(expectedModelLocks).length
         || modelLocks.some(([field, value]) => value !== expectedModelLocks[field])))) {
-      const error = new Error("Provider connection state changed before write");
-      error.code = "STALE_CONNECTION_WRITE";
-      throw error;
+      throw staleWrite();
     }
     // Scope a delayed outcome under the same writer lock as the merge. A
     // conflicting model can keep its own lock without taking over the row's
@@ -505,17 +622,30 @@ export async function updateProviderConnection(id, data, { expected, expectedVal
     if (typeof patch.then === "function") throw new TypeError("Health updates must be synchronous");
     const replacingCredential = !expected && !resolveHealth && existing.authType === "apikey"
       && isNewProof(patch.apiKey, existing.apiKey);
-    const normalized = resetHealthStateOnActivation(existing, patch, { replacingCredential });
+    const normalized = resetHealthStateOnActivation(existing, patch, { replacingCredential, preserveDeadlines: true });
     const merged = { ...existing, ...normalized, id, updatedAt: new Date().toISOString() };
-    // A disable/enable cycle or operator replacement may restore identical
-    // values. Fence that ABA case even across workers; routine fenced OAuth
-    // rotation is still the same registration.
-    if (existing.isActive !== merged.isActive || (!expected && !resolveHealth && (
-      data.testStatus === "active" || ["apiKey", "accessToken", "refreshToken", "idToken"]
-        .some(field => Object.hasOwn(data, field) && data[field] !== existing[field])))) {
+    // A manual disable/enable cycle, replacement or proxy change fences even
+    // A -> B -> A. An automatic 401 still belongs to the same registration:
+    // a concurrent definitive policy denial must be able to supersede it.
+    const automaticReauth = expected && resolveHealth && patch.testStatus === "needs_reauth" && patch.isActive === false;
+    if (!automaticReauth && (changedRegistration(existing, merged) || (!expected && !resolveHealth &&
+        ["apiKey", "accessToken", "refreshToken", "idToken"].some(field => Object.hasOwn(data, field) && data[field] !== existing[field])))) {
       merged.credentialEpoch = uuidv4();
     }
     if (Object.keys(normalized).some(key => key.startsWith(MODEL_LOCK_PREFIX))) {
+      // An operator or another failure can replace even an identical timer.
+      // Track only lock keys written with a real routed auth diagnostic.
+      const authFailure = resolveHealth && Number(patch.errorCode) === 401 && !getConnectionHoldStatus(existing);
+      if (merged.authCooldowns || authFailure) {
+        const owned = { ...merged.authCooldowns };
+        for (const [key, until] of Object.entries(normalized)) {
+          if (!key.startsWith(MODEL_LOCK_PREFIX)) continue;
+          if (authFailure && until) owned[key] = until;
+          else delete owned[key];
+        }
+        if (Object.keys(owned).length) merged.authCooldowns = owned;
+        else delete merged.authCooldowns;
+      }
       for (const [key, evidence] of Object.entries(existing)) {
         if (key.startsWith(CODEX_QUOTA_EVIDENCE_PREFIX) && evidence?.key
           && Object.hasOwn(normalized, evidence.key) && !Object.hasOwn(normalized, key)) merged[key] = null;
@@ -529,7 +659,7 @@ export async function updateProviderConnection(id, data, { expected, expectedVal
       bumpScopeRevisions(db, connectionScopes(providers, true));
     } else {
       upsert(db, merged, existing);
-      if (data.priority !== undefined) reorderInTx(db, existing.provider);
+      if (data.priority !== undefined && data.priority !== existing.priority) reorderInTx(db, existing.provider);
       if (merged.provider !== existing.provider) bumpScopeRevisions(db, connectionScopes([existing.provider]));
     }
     result = merged;

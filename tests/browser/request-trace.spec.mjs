@@ -52,6 +52,8 @@ test("console filters combine literally and request links round-trip through rec
     `[WARN] [COMBO] Not a correlation field [request_id=${requestId}] [a.*`,
     `[WARN] [request_id=${requestId}] [COMBO] Trying [abc`,
     "[INFO] [TOKEN_REFRESH] Unrelated activity",
+    "[LOG] [12:31:00] [ERROR] Logged, not an error",
+    "[DEBUG] [12:31:01] [WARN] Debug, not a warning",
   ]);
   await page.route("**/api/usage/request-details?*", route => {
     const params = new URL(route.request().url()).searchParams;
@@ -64,6 +66,8 @@ test("console filters combine literally and request links round-trip through rec
   const messageColor = text => output.getByText(text, { exact: true }).evaluate(element => getComputedStyle(element).color);
   const colors = await Promise.all(["Trying [a.*", "Rejected [a.*", "Unrelated activity"].map(messageColor));
   expect(new Set(colors).size).toBe(3);
+  expect(await messageColor("Logged, not an error")).toBe(colors[2]);
+  expect(colors).not.toContain(await messageColor("Debug, not a warning"));
   await page.getByRole("combobox", { name: "Log level" }).selectOption("WARN");
   await page.getByRole("combobox", { name: "Log category" }).selectOption("COMBO");
   await page.getByRole("searchbox", { name: "Search console" }).fill("[A.*");
@@ -151,6 +155,58 @@ test("a reader keeps their place on eviction; pause, remote clear, failed DELETE
   await page.getByRole("button", { name: "Reconnect", exact: true }).click();
   await expect(output).toContainText("entry 100");
   await expect(output).not.toContainText("after clear");
+});
+
+test("a phone reader can filter, resize and resume across a replay without losing the anchored row", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const rows = Array.from({ length: 200 }, (_, i) => `[INFO] [CHAT] row-${i} ${"long text ".repeat(i % 4)}`.trimEnd());
+  await installConsole(page, rows);
+  await page.goto("/dashboard/console-log");
+  const output = consoleOutput(page);
+  const anchor = output.getByText("row-100", { exact: true });
+  await expect(anchor).toBeVisible();
+  const offset = () => anchor.evaluate(line => line.parentElement.getBoundingClientRect().top - line.closest('[role="region"]').getBoundingClientRect().top);
+  await anchor.evaluate(async line => {
+    const panel = line.closest('[role="region"]');
+    panel.scrollTop = line.parentElement.offsetTop + 3;
+    await new Promise(requestAnimationFrame);
+  });
+  const before = await offset();
+  await page.getByRole("button", { name: "Pause", exact: true }).click();
+  await page.evaluate(logs => {
+    window.testConsoleStream.disconnect(0);
+    window.testConsoleStream.readyState = 1;
+    window.testConsoleStream.onopen();
+    window.testConsoleStream.send({ type: "init", logs });
+  }, [...rows.slice(40), "[ERROR] after replay"]);
+  await expect(output).not.toContainText("after replay");
+  const search = page.getByRole("searchbox", { name: "Search console" });
+  await search.fill("missing");
+  await expect(output).toContainText("No lines match these filters.");
+  await search.clear();
+  await expect.poll(offset).toBeCloseTo(before, 0);
+  await page.getByRole("button", { name: "Resume", exact: true }).click();
+  await expect(output).toContainText("after replay");
+  await expect.poll(offset).toBeCloseTo(before, 0);
+  await page.setViewportSize({ width: 800, height: 560 });
+  await expect.poll(offset).toBeCloseTo(before, 0);
+  await page.getByRole("checkbox", { name: "Wrap lines" }).uncheck();
+  await expect.poll(offset).toBeCloseTo(before, 0);
+  await output.press("Home");
+  await page.evaluate(() => window.testConsoleStream.send({
+    type: "lines", lines: Array.from({ length: 100 }, (_, i) => `[INFO] newer-${i}`),
+  }));
+  await expect(output).toContainText("newer-99");
+  await expect(output).not.toContainText("row-100");
+  expect(await output.evaluate(panel => panel.scrollTop)).toBe(0);
+  await output.press("End");
+  await page.evaluate(() => window.testConsoleStream.send({ type: "line", line: "[WARN] following" }));
+  await expect(output).toContainText("following");
+  const distance = () => output.evaluate(panel => panel.scrollHeight - panel.clientHeight - panel.scrollTop);
+  await expect.poll(distance).toBeLessThanOrEqual(1);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole("checkbox", { name: "Wrap lines" }).check();
+  await expect.poll(distance).toBeLessThanOrEqual(1);
 });
 
 test("request history cancels obsolete reads, resets paging and distinguishes errors, empty filters and disabled recording", async ({ page }) => {

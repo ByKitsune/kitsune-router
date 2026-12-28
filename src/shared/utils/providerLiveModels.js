@@ -13,8 +13,12 @@ import { publisherModelKind, publisherRetirementDate } from "open-sse/providers/
 import { inferModelKind, modelKind, MODEL_DEFAULTS } from "open-sse/providers/models/schema.js";
 import { EFFORT_LEVELS } from "open-sse/translator/concerns/thinking.js";
 import { proxyAwareFetch } from "open-sse/utils/proxyFetch.js";
-import { getRefreshProxyKey, waitForRefresh } from "open-sse/services/tokenRefresh/dedup.js";
+import { getRefreshProxyKey } from "open-sse/services/tokenRefresh/dedup.js";
+import { catalogModelFields, catalogRouteOptions, waitForCatalogRead } from "open-sse/utils/modelCatalog.js";
+import { hasExplicitVeto, retryVetoed } from "open-sse/config/accountTransport.js";
+import { setTimeout as delay } from "node:timers/promises";
 import { googleOAuthProfile } from "open-sse/config/googleOAuth.js";
+import { isClinePassModel } from "open-sse/services/clinepassModels.js";
 import {
   catalogAllowed, catalogDenial, catalogIdentity, catalogProvider, inspectCatalogPage, inspectCatalogResponse,
 } from "open-sse/services/catalogAccess.js";
@@ -78,6 +82,9 @@ export function normalizeLiveModel(providerId, model, native = model) {
 }
 
 const KNOWN_URL_SUFFIXES = ["/chat/completions", "/completions", "/messages"];
+const MAX_READS_PER_IDENTITY = 4;
+const DIAL_RETRY_MS = 100;
+const RETRYABLE_DIAL_ERRORS = new Set(["ECONNRESET", "EPIPE", "EAI_AGAIN", "ECONNREFUSED", "ETIMEDOUT", "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT"]);
 
 // Dashboard refresh and public discovery can be in different Next server bundles.
 const state = globalThis[Symbol.for("kitsunerouter.providerLiveModels.v1")] ||= {
@@ -93,17 +100,7 @@ function credentialScope(providerId, apiKey) {
 // Mirror proxyFetch's aliases, including relay credentials, strictness and
 // exclusions. A missing pool must never hit a direct or working-pool snapshot.
 function routeScope(options) {
-  const enabled = options?.enabled === true || options?.connectionProxyEnabled === true;
-  const proxyPoolId = String(options?.proxyPoolId ?? options?.connectionProxyPoolId ?? "").trim();
-  const vercelRelayUrl = String(options?.vercelRelayUrl ?? "").trim();
-  const explicit = enabled || vercelRelayUrl || (proxyPoolId && proxyPoolId !== "__none__");
-  const url = explicit ? options.url ?? options.connectionProxyUrl
-    : process.env.HTTPS_PROXY || process.env.https_proxy || process.env.ALL_PROXY || process.env.all_proxy;
-  if (!explicit && !url && !options?.strictProxy) return "";
-  const noProxy = explicit ? options.noProxy ?? options.connectionNoProxy : process.env.NO_PROXY || process.env.no_proxy;
-  return getRefreshProxyKey({
-    enabled, proxyPoolId, vercelRelayUrl, strictProxy: options?.strictProxy, url: String(url ?? ""), noProxy: String(noProxy ?? ""),
-  });
+  return getRefreshProxyKey(catalogRouteOptions(options));
 }
 
 function invalidatePending(key) {
@@ -133,7 +130,7 @@ function cacheModels(key, models, retryAt = null) {
   removeCachedCatalog(key);
   if (bytes > MAX_CACHE_BYTES) return;
   const now = Date.now();
-  for (const [id, previous] of cache) if (previous.expiresAt <= now) removeCachedCatalog(id);
+  for (const [id, previous] of cache) if (previous.expiresAt <= now && previous.retryAt <= now) removeCachedCatalog(id);
   while (cache.size && (cache.size >= MAX_CACHE_ENTRIES || state.cacheBytes + bytes > MAX_CACHE_BYTES)) {
     removeCachedCatalog(cache.keys().next().value);
   }
@@ -142,7 +139,7 @@ function cacheModels(key, models, retryAt = null) {
   const expiresAt = models === null
     ? Math.min(now + CACHE_TTL_MS, Math.max(now + ERROR_COOLDOWN_MS, retryAt || 0))
     : now + CACHE_TTL_MS;
-  cache.set(key, { models, bytes, expiresAt });
+  cache.set(key, { models, bytes, expiresAt, retryAt: 0 });
   state.cacheBytes += bytes;
 }
 
@@ -176,7 +173,7 @@ function tokenLimit(value) {
 
 function googleApiKind(model, id, registered) {
   const methods = model.supportedGenerationMethods ?? model.supported_generation_methods;
-  if (!Array.isArray(methods)) return null;
+  if (!stringList(methods)) throw new Error("Invalid catalog generation methods");
   if (methods.includes("generateContent")) {
     return registered ? modelKind(registered) : inferModelKind({ ...model, id }) || "llm";
   }
@@ -271,10 +268,11 @@ function modelCapabilities(providerId, type, row, registered) {
 }
 
 function parseModel(providerId, type, row) {
-  const nativeId = row?.id || row?.name;
+  const nativeId = row?.id ?? row?.name;
   if (!record(row) || typeof nativeId !== "string") throw new Error("Invalid catalog model record");
   const id = type === "gemini" ? nativeId.replace(/^models\//, "") : nativeId;
   if (!id.trim()) throw new Error("Invalid catalog model record");
+  if (providerId === "cline" && isClinePassModel(id)) return null;
   const registered = registeredModel(providerId, id);
   let kind = row.kind;
   if (type === "gemini") {
@@ -288,18 +286,13 @@ function parseModel(providerId, type, row) {
 
   const caps = modelCapabilities(providerId, type, row, registered);
   const name = row.display_name || row.displayName || row.model_spec?.name || row.name;
-  const inputs = row.input_modalities ?? row.inputModalities;
-  const outputs = row.output_modalities ?? row.outputModalities;
-  const parameters = row.supported_parameters ?? row.supportedParameters;
   return normalizeLiveModel(providerId, {
     id, name: typeof name === "string" && name.trim() ? name : id,
     ...(typeof kind === "string" && kind ? { kind } : {}),
     ...(row.deprecated === true ? { deprecated: true } : {}),
     ...(typeof row.type === "string" && row.type ? { type: row.type } : {}),
     ...(record(row.architecture) ? { architecture: row.architecture } : {}),
-    ...(stringList(inputs) ? { input_modalities: inputs } : {}),
-    ...(stringList(outputs) ? { output_modalities: outputs } : {}),
-    ...(stringList(parameters) ? { supported_parameters: parameters } : {}),
+    ...catalogModelFields(row),
     ...(Object.keys(caps).length ? { capabilities: caps } : {}),
     ...(caps.contextWindow ? { context_length: caps.contextWindow } : {}),
     ...(caps.maxInput ? { max_input_tokens: caps.maxInput } : {}),
@@ -345,12 +338,17 @@ export function deriveModelsUrl(providerId) {
   return null;
 }
 
-function transientFailure(error) {
-  return error?.status === 429 || error?.status >= 500 || error?.name === "AbortError"
-    || error?.name === "TimeoutError" || error?.name === "TypeError";
+function retryableDial(error) {
+  return !Number.isInteger(error?.status) && !hasExplicitVeto(error) && !hasExplicitVeto(error?.cause)
+    && RETRYABLE_DIAL_ERRORS.has(error?.code ?? error?.cause?.code);
 }
 
-function startCatalog(key, lane, providerId, apiKey, url, { proxyOptions, authProfile, routeId, current, isCurrent }) {
+function transientFailure(error) {
+  return error?.status === 408 || error?.status === 429 || error?.status >= 500 || retryableDial(error)
+    || error?.name === "AbortError" || error?.name === "TimeoutError" || error?.name === "TypeError";
+}
+
+function startCatalog(key, lane, providerId, apiKey, url, { proxyOptions, authProfile, routeId, current, isCurrent, allowRecovery }) {
   let group = pending.get(key);
   if (!group) {
     group = { running: new Set(), started: 0, published: 0 };
@@ -359,7 +357,7 @@ function startCatalog(key, lane, providerId, apiKey, url, { proxyOptions, authPr
   // Start the GET immediately. As with OAuth refresh, subscribers own their
   // waits; only the last departing subscriber cancels the transport.
   const operation = {
-    controller: new AbortController(), waiters: 0, subscriptions: 0, settled: false, order: ++group.started,
+    controller: new AbortController(), order: ++group.started,
   };
   if (lane) group[lane] = operation;
   group.running.add(operation);
@@ -368,8 +366,15 @@ function startCatalog(key, lane, providerId, apiKey, url, { proxyOptions, authPr
   const signal = operation.controller.signal;
   const coolDown = retryAt => {
     if (lane !== "ordinary" || operation.order <= group.published || imported !== getDbImportGeneration()) return;
-    const current = cache.get(key);
-    if (!current?.models || current.expiresAt <= Date.now()) cacheModels(key, null, retryAt);
+    if (!current() || routeId !== routeScope(proxyOptions)) return;
+    const previous = cache.get(key);
+    const now = Date.now();
+    if (previous?.models && previous.expiresAt > now) {
+      if (allowRecovery && previous.models.length && previous.expiresAt - now <= ERROR_COOLDOWN_MS) {
+        previous.retryAt = Math.min(now + CACHE_TTL_MS, Math.max(now + ERROR_COOLDOWN_MS, retryAt || 0));
+        operation.lastGood = previous;
+      }
+    } else cacheModels(key, null, retryAt);
   };
   const onTimeout = () => {
     if (signal.aborted) return;
@@ -400,10 +405,10 @@ function startCatalog(key, lane, providerId, apiKey, url, { proxyOptions, authPr
           other.controller.abort();
         }
       }
-      if (transientFailure(error)) coolDown(error.retryAt);
+      if (operation.order > group.published && (error?.status === 401 || error?.status === 403)) removeCachedCatalog(key);
+      if (transientFailure(error) && !hasExplicitVeto(error)) coolDown(error.retryAt);
       throw error;
     }).finally(() => {
-      operation.settled = true;
       state.inFlight--;
       group.running.delete(operation);
       if (lane && group[lane] === operation) group[lane] = null;
@@ -440,16 +445,27 @@ export async function fetchProviderLiveModels(providerId, apiKey, {
   // Manual refreshes always dispatch separately. Interactive reads can share
   // with one another without inheriting discovery's transient-failure policy.
   const lane = useCache ? (callerSignal || throwHttpErrors ? "interactive" : "ordinary") : null;
+  const allowRecovery = lane === "ordinary" && !!connection && !!isCurrent && !strict;
+  // Renew an active, fenced listing one cooldown before expiry. A transient
+  // failure may reuse the remaining lifetime, never extend it: an expired list
+  // would be mistaken for authoritative evidence against a newly released ID.
+  const available = cached => {
+    const now = Date.now();
+    if (lane === "ordinary" && cached.retryAt > now) return true;
+    return cached.expiresAt > now && (cached.models ? !allowRecovery || !cached.models.length
+      || cached.expiresAt - now > ERROR_COOLDOWN_MS : lane === "ordinary");
+  };
   let operation;
   if (lane) {
     const cached = cache.get(key);
-    if (cached && Date.now() < cached.expiresAt && (cached.models || lane === "ordinary")) {
+    if (cached && available(cached)) {
       if (isCurrent && !await isCurrent(callerSignal)) return null;
       callerSignal?.throwIfAborted();
-      if (cache.get(key) !== cached || importGeneration !== getDbImportGeneration() || !current()) return null;
+      if (cache.get(key) !== cached || importGeneration !== getDbImportGeneration()
+        || routeId !== routeScope(proxyOptions) || !current()) return null;
       cache.delete(key);
       cache.set(key, cached);
-      if (!cached.models || (!cached.models.length && !allowEmptyCatalog)) return null;
+      if (cached.expiresAt <= Date.now() || !cached.models || (!cached.models.length && !allowEmptyCatalog)) return null;
       return structuredClone(cached.models);
     }
     const group = pending.get(key);
@@ -459,31 +475,33 @@ export async function fetchProviderLiveModels(providerId, apiKey, {
 
   // Count real transports, including forced, proxied and invalidated reads,
   // until settlement. Never evict an active identity to start untracked I/O.
-  if (operation ? operation.subscriptions >= MAX_CACHE_ENTRIES : state.inFlight >= MAX_CACHE_ENTRIES) {
+  if (!operation && (state.inFlight >= MAX_CACHE_ENTRIES || pending.get(key)?.running.size >= MAX_READS_PER_IDENTITY)) {
     if (throwHttpErrors || strict) {
       throw Object.assign(new Error("Model catalog request capacity exceeded"), { status: 503 });
     }
     return null;
   }
-  operation ||= startCatalog(key, lane, providerId, apiKey, url, { proxyOptions, authProfile, routeId, current, isCurrent });
-  // Cancelled waits leave promise reactions until settlement, so bound total
-  // subscriptions, not only the live waiter count. The deadline releases each
-  // caller even if transport setup has not yet observed the abort.
-  operation.subscriptions++;
+  operation ||= startCatalog(key, lane, providerId, apiKey, url, { proxyOptions, authProfile, routeId, current, isCurrent, allowRecovery });
   const transportSignal = operation.controller.signal;
-  const waitSignal = callerSignal ? AbortSignal.any([callerSignal, transportSignal]) : transportSignal;
   try {
-    const models = await waitForRefresh(operation, waitSignal);
+    const models = await waitForCatalogRead(operation, callerSignal);
     if (isCurrent && !await isCurrent(callerSignal)) return null;
     callerSignal?.throwIfAborted();
     if (generation !== state.generation || importGeneration !== getDbImportGeneration() || transportSignal.aborted || !current()) return null;
-    if (isCurrent && operation.retained && cache.get(key)?.models !== models) return null;
+    if (isCurrent && operation.retained) {
+      const installed = cache.get(key);
+      if (installed?.models !== models || installed.expiresAt <= Date.now()) return null;
+    }
     if (!models || (!models.length && !allowEmptyCatalog)) return null;
     return structuredClone(models);
   } catch (error) {
     callerSignal?.throwIfAborted();
     if (operation.invalidated || generation !== state.generation || importGeneration !== getDbImportGeneration() || !current()) return null;
     if (connection && catalogDenial(error)) throw error;
+    const previous = operation.lastGood;
+    if (allowRecovery && previous && await isCurrent(callerSignal) && current()
+      && routeId === routeScope(proxyOptions) && importGeneration === getDbImportGeneration()
+      && cache.get(key) === previous && previous.expiresAt > Date.now()) return structuredClone(previous.models);
     const httpError = Number.isInteger(error?.status);
     if ((httpError && throwHttpErrors) || (!httpError && strict)) throw error;
     return null;
@@ -513,17 +531,28 @@ async function requestCatalog(providerId, apiKey, url, { proxyOptions, authProfi
     const cursors = new Set();
     const budget = { remaining: MAX_CATALOG_BYTES };
     const publisher = providerId === "claude" && authProfile !== "oauth" ? "anthropic" : providerId;
-    for (let page = 0; ; page++) {
+    let retried = false;
+    for (;;) {
       if (isCurrent && !await isCurrent(signal)) return null;
       signal.throwIfAborted();
       if (!current() || imported !== getDbImportGeneration() || routeId !== routeScope(route)) return null;
-      if (page >= MAX_CATALOG_PAGES) throw new Error("Catalog pagination exceeds page limit");
-      const res = await proxyAwareFetch(pageUrl.toString(), {
-        headers, cache: "no-store", signal,
-        // Native x-api-key headers are not automatically stripped by fetch on
-        // every redirect. A fixed catalog contract must not redirect its proof.
-        redirect: "error",
-      }, route);
+      if (cursors.size >= MAX_CATALOG_PAGES) throw new Error("Catalog pagination exceeds page limit");
+      let res;
+      try {
+        res = await proxyAwareFetch(pageUrl.toString(), {
+          headers, cache: "no-store", signal,
+          // Native x-api-key headers are not automatically stripped by fetch on
+          // every redirect. A fixed catalog contract must not redirect its proof.
+          redirect: "error",
+        }, route);
+      } catch (error) {
+        // One transient dial retry across the entire read. Re-enter the same
+        // page through its grant, route, cancellation and deadline checks.
+        if (retried || signal.aborted || !retryableDial(error)) throw error;
+        retried = true;
+        await delay(DIAL_RETRY_MS, undefined, { signal });
+        continue;
+      }
       if (imported !== getDbImportGeneration() || !current()) {
         void res.body?.cancel().catch(() => {});
         return null;
@@ -532,6 +561,7 @@ async function requestCatalog(providerId, apiKey, url, { proxyOptions, authProfi
       if (!res.ok) {
         const error = new Error(`Model catalog request failed (${res.status})`);
         error.status = res.status;
+        if (retryVetoed(res)) error.retryable = false;
         if (error.status === 429 || error.status === 503) error.retryAt = retryAfterDateMs(res.headers.get("retry-after"));
         throw error;
       }
@@ -547,10 +577,12 @@ async function requestCatalog(providerId, apiKey, url, { proxyOptions, authProfi
         if (model) addModel(models, model);
       }
       const hasMore = data.has_more ?? data.hasMore;
+      if (fetcher.pagination === "anthropic" && cursors.size && hasMore == null) throw new Error("Missing catalog termination flag");
       const next = data.nextPageToken ?? data.next_page_token;
       if (!hasMore && (next == null || next === "")) break;
       const cursor = hasMore ? data.last_id ?? data.lastId : next;
-      if (typeof cursor !== "string" || !cursor.trim() || cursors.has(cursor)) throw new Error("Incomplete catalog pagination");
+      if (typeof cursor !== "string" || !cursor.trim() || cursors.has(cursor)
+        || (hasMore && cursor !== rows.at(-1)?.id)) throw new Error("Incomplete catalog pagination");
       cursors.add(cursor);
       // Only advance a cursor on the registry-owned origin; never follow an
       // upstream-supplied next URL with this connection's credentials.

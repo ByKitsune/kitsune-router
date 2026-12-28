@@ -8,7 +8,9 @@ import { isGemini4Model } from "../../config/models.js";
 import { FORMATS } from "../formats.js";
 import { readOutputTokenCap } from "./maxTokens.js";
 import { getThinkingContext, setThinkingContext } from "../concerns/thinking.js";
+import { googleSamplingParams } from "../concerns/googleThinking.js";
 import { normalizeGeminiToolHistory } from "../concerns/geminiToolHistory.js";
+import { cloudCodeOutputSchema } from "../concerns/structuredOutput.js";
 import { googleExtensionSignature } from "../concerns/thoughtSignature.js";
 import { forEachToolSubschema, localToolSchemaTarget } from "../../utils/toolSchemaTraversal.js";
 
@@ -221,7 +223,7 @@ function protoType(type) {
   return typeof type === "string" ? type.toLowerCase() : type;
 }
 
-export function googleSchemaFields(schema, param) {
+export function googleSchemaFields(schema, param, preserveType = false) {
   // Explicit null bounds remain invalid, as distinct from an unset alias
   // alongside the actual value. Only process fields supplied by this node.
   let result = schema;
@@ -232,47 +234,202 @@ export function googleSchemaFields(schema, param) {
     result[key] = schema[key] ?? schema[alias];
     delete result[alias];
   }
-  const type = protoType(result.type);
-  if (type !== result.type) result = { ...result, type };
+  if (!preserveType) {
+    const type = protoType(result.type);
+    if (type !== result.type) result = { ...result, type };
+  }
   return result;
+}
+
+const COUNT_BOUNDS = [["minItems", "maxItems"], ["minLength", "maxLength"], ["minProperties", "maxProperties"]];
+const SCHEMA_MAPS = new Set(["properties", "$defs", "definitions", "patternProperties", "dependentSchemas", "dependencies"]);
+const SCHEMA_LISTS = new Set(["anyOf", "oneOf", "allOf", "prefixItems", "items"]);
+const SCHEMA_SLOTS = new Set(["items", "additionalItems", "additionalProperties", "unevaluatedProperties",
+  "unevaluatedItems", "contains", "not", "if", "then", "else", "propertyNames", "contentSchema"]);
+const PROTO_SCHEMA_KEYS = new Set([
+  "type", "format", "title", "description", "nullable", "default", "items", "enum", "properties", "required",
+  "minimum", "maximum", "pattern", "example", "ref", "defs", ...SCHEMA_ALIASES.flat(),
+]);
+const JSON_ONLY_KEYS = new Set([
+  ...SCHEMA_MAPS, ...SCHEMA_LISTS, ...SCHEMA_SLOTS, "$id", "$schema", "$ref", "$dynamicRef", "$recursiveRef",
+  "id", "const", "examples", "multipleOf", "exclusiveMinimum", "exclusiveMaximum", "minContains", "maxContains",
+  "uniqueItems", "dependentRequired", "contentEncoding", "contentMediaType",
+]);
+const RESERVED_SCHEMA_KEYS = new Set([...PROTO_SCHEMA_KEYS, ...JSON_ONLY_KEYS, ...UNSUPPORTED_SCHEMA_CONSTRAINTS]);
+
+// Google clients sometimes put protobuf Type values in an explicit JSON
+// Schema. Repair those tokens only, never case-fold keys, names or data.
+function jsonSchemaType(type, param) {
+  if (!Array.isArray(type)) {
+    const name = protoType(type);
+    if (!name || !PROTO_TYPES.includes(name)) throw invalidSchemaBound("Invalid Google schema type.", param);
+    return name;
+  }
+  if (!type.length || type.length >= PROTO_TYPES.length) throw invalidSchemaBound("Invalid Google schema type list.", param);
+  let result = type;
+  const seen = new Set();
+  for (let i = 0; i < type.length; i++) {
+    const name = protoType(type[i]);
+    if (!name || !PROTO_TYPES.includes(name) || seen.has(name)) throw invalidSchemaBound("Invalid Google schema type list.", param);
+    seen.add(name);
+    if (name !== type[i]) {
+      if (result === type) result = type.slice();
+      result[i] = name;
+    }
+  }
+  return result;
+}
+
+// Only descend through schema positions. In particular, default, examples,
+// enum, const and extension data can contain arbitrary schema-looking records.
+// Copy a changed map once even if every member needs normalization.
+function normalizeGoogleSchema(schema, param, dialect, preserveOrdering = false) {
+  const json = dialect === "json";
+  const convert = dialect === "toJSON";
+  const nativeTool = dialect === "nativeTool";
+  let requiresJSON = false;
+  let nodes = 0;
+  let bytes = 0;
+  const charge = value => {
+    bytes += typeof value === "string" ? Buffer.byteLength(value, "utf8") + 4 : 8;
+    if (bytes > MAX_TOOL_SCHEMA_BYTES) throw invalidSchemaBound("Google schema is too large.", param);
+  };
+  const walk = (source, depth, slot) => {
+    if (++nodes > MAX_TOOL_SCHEMA_NODES || depth > MAX_TOOL_SCHEMA_DEPTH) {
+      throw invalidSchemaBound("Google schema is too large or deeply nested.", param);
+    }
+    if (nativeTool && typeof source === "boolean" && slot !== "additionalProperties") requiresJSON = true;
+    if (typeof source === "string" && param === "tools") {
+      charge(source);
+      return { type: jsonSchemaType(source, param) };
+    }
+    if (!isSchemaObject(source)) return source;
+    const toolProperty = !json && param === "tools" && slot === "properties";
+    if (toolProperty && bareToolProperties(source)) source = { type: "object", properties: source };
+    if (source.type !== undefined) {
+      charge(source.type);
+      if (Array.isArray(source.type)) {
+        if (source.type.length >= PROTO_TYPES.length) throw invalidSchemaBound("Invalid Google schema type list.", param);
+        for (const value of source.type) charge(value);
+      }
+    }
+    let node = json ? source : googleSchemaFields(source, param, nativeTool);
+    const own = () => node === source ? (node = { ...source }) : node;
+    if (toolProperty && typeof node.required === "boolean") delete own().required;
+    if (node.type !== undefined) {
+      const name = jsonSchemaType(node.type, param);
+      if (nativeTool) requiresJSON ||= Array.isArray(name);
+      else if (name !== node.type) own().type = name;
+    }
+    if (json && source.type !== node.type) node = googleSchemaFields(node, param);
+    if (!json || source.type !== node.type) {
+      for (const pair of COUNT_BOUNDS) {
+        for (const key of pair) {
+          if (!Object.hasOwn(node, key)) continue;
+          charge(node[key]);
+          const bound = protobufSchemaBound(node[key]);
+          if (bound === null) throw invalidSchemaBound(`Schema ${key} must be a safe nonnegative integer.`, param);
+          if (!nativeTool && bound !== node[key]) own()[key] = bound;
+        }
+        if (node[pair[0]] !== undefined && node[pair[1]] !== undefined && Number(node[pair[0]]) > Number(node[pair[1]])) {
+          throw invalidSchemaBound(`Schema ${pair[0]} must not exceed ${pair[1]}.`, param);
+        }
+      }
+    }
+    if (convert) {
+      if (node.defs !== undefined) {
+        if (node.$defs !== undefined || !isSchemaObject(node.defs)) throw invalidSchemaBound("Supply one Google schema definitions map.", param);
+        own().$defs = node.defs;
+        delete node.defs;
+      }
+      if (node.ref !== undefined) {
+        if (node.$ref !== undefined || typeof node.ref !== "string" || !node.ref.startsWith("#")) {
+          throw invalidSchemaBound("Supply one local Google schema reference.", param);
+        }
+        own().$ref = node.ref;
+        delete node.ref;
+      }
+      if (typeof node.$ref === "string" && node.$ref.startsWith("#/defs/")) {
+        own().$ref = `#/$defs/${node.$ref.slice(7)}`;
+      }
+    }
+    for (const key in node) {
+      if (!Object.hasOwn(node, key)) continue;
+      charge(key);
+      const value = node[key];
+      if (nativeTool && !PROTO_SCHEMA_KEYS.has(key)) {
+        // The native Schema message rejects unknown fields. Keep actual JSON
+        // Schema constraints via the public JSON carrier, not a lossy filter.
+        if (JSON_ONLY_KEYS.has(key) || key.startsWith("$")) requiresJSON = true;
+        else {
+          delete own()[key];
+          continue;
+        }
+      }
+      if (nativeTool && ((key === "items" && Array.isArray(value)) || (key === "enum" && Array.isArray(value) &&
+          value.some(entry => typeof entry !== "string")))) requiresJSON = true;
+      if (isSchemaObject(value) && (SCHEMA_MAPS.has(key) || (nativeTool && key === "defs"))) {
+        let children = value;
+        let required;
+        for (const name in value) {
+          if (!Object.hasOwn(value, name) || (key === "dependencies" && Array.isArray(value[name]))) continue;
+          charge(name);
+          if (!json && param === "tools" && key === "properties" && value[name]?.required === true) {
+            if (node.required != null && !Array.isArray(node.required)) throw invalidSchemaBound("Expected a required property list.", param);
+            (required ??= new Set(node.required)).add(name);
+          }
+          const child = walk(value[name], depth + 1, key);
+          if (child === value[name]) continue;
+          if (children === value) children = { ...value };
+          children[name] = child;
+        }
+        if (children !== value) own()[key] = children;
+        if (required) own().required = [...required];
+      } else if (Array.isArray(value) && SCHEMA_LISTS.has(key)) {
+        if (value.length > MAX_TOOL_SCHEMA_NODES - nodes) throw invalidSchemaBound("Google schema is too large.", param);
+        let children = value;
+        for (let i = 0; i < value.length; i++) {
+          const child = walk(value[i], depth + 1, key);
+          if (child === value[i]) continue;
+          if (children === value) children = value.slice();
+          children[i] = child;
+        }
+        if (children !== value) own()[key] = children;
+      } else if (SCHEMA_SLOTS.has(key)) {
+        const child = walk(value, depth + 1, key);
+        if (child !== value) own()[key] = child;
+      }
+    }
+    if (convert) {
+      const nullable = node.nullable;
+      if (nullable !== undefined) delete own().nullable;
+      if (node.enumDescriptions !== undefined) delete own().enumDescriptions;
+      if (!preserveOrdering && node.propertyOrdering !== undefined) delete own().propertyOrdering;
+      if (nullable === true) {
+        if (!node.type || node.enum || node.anyOf || node.oneOf || node.allOf || node.$ref || node.const !== undefined) {
+          const wrapper = { anyOf: [node, { type: "null" }] };
+          // Keep root-local references resolvable after introducing the union.
+          for (const key of ["$defs", "definitions", "$id", "$schema"]) {
+            if (!Object.hasOwn(node, key)) continue;
+            wrapper[key] = node[key];
+            delete node[key];
+          }
+          return wrapper;
+        }
+        if (node.type !== "null" && !(Array.isArray(node.type) && node.type.includes("null"))) {
+          own().type = Array.isArray(node.type) ? [...node.type, "null"] : [node.type, "null"];
+        }
+      }
+    }
+    return node;
+  };
+  const result = walk(schema, 0);
+  return nativeTool ? { schema: result, requiresJSON } : result;
 }
 
 // Gemini's legacy Schema is an OpenAPI/protobuf dialect, not JSON Schema.
 export function geminiSchemaToJSONSchema(schema, preservePropertyOrdering = false, param = "tools") {
-  if (!schema || typeof schema !== "object" || Array.isArray(schema)) return schema;
-  const { nullable, enumDescriptions, propertyOrdering, ...result } = googleSchemaFields(schema, param);
-  if (preservePropertyOrdering && propertyOrdering !== undefined) result.propertyOrdering = structuredClone(propertyOrdering);
-  for (const key of ["minItems", "maxItems", "minLength", "maxLength", "minProperties", "maxProperties"]) {
-    if (!Object.hasOwn(result, key)) continue;
-    const bound = protobufSchemaBound(result[key]);
-    if (bound === null) throw invalidSchemaBound(`Schema ${key} must be a safe nonnegative integer.`, param);
-    result[key] = bound;
-  }
-  for (const [min, max] of [["minItems", "maxItems"], ["minLength", "maxLength"], ["minProperties", "maxProperties"]]) {
-    if (result[min] > result[max]) throw invalidSchemaBound(`Schema ${min} must not exceed ${max}.`, param);
-  }
-  const convert = child => geminiSchemaToJSONSchema(child, preservePropertyOrdering, param);
-  // Schema maps have arbitrary property names, which must never be interpreted
-  // as keywords. Dependency arrays are property names, not subschemas.
-  for (const key of ["properties", "$defs", "definitions", "patternProperties", "dependentSchemas", "dependencies"]) {
-    if (result[key] && typeof result[key] === "object" && !Array.isArray(result[key])) {
-      result[key] = Object.fromEntries(Object.entries(result[key]).map(([name, child]) => [name, convert(child)]));
-    }
-  }
-  for (const key of ["items", "additionalItems", "additionalProperties", "unevaluatedProperties", "unevaluatedItems", "contains", "not", "if", "then", "else", "propertyNames", "contentSchema"]) {
-    if (key === "items" && Array.isArray(result[key])) result[key] = result[key].map(convert);
-    else if (result[key] && typeof result[key] === "object" && !Array.isArray(result[key])) result[key] = convert(result[key]);
-  }
-  for (const key of ["anyOf", "oneOf", "allOf", "prefixItems"]) {
-    if (Array.isArray(result[key])) result[key] = result[key].map(convert);
-  }
-  if (nullable === true) {
-    if (!result.type || result.enum || result.anyOf || result.oneOf || result.allOf) {
-      return { anyOf: [result, { type: "null" }] };
-    }
-    result.type = [...new Set([...(Array.isArray(result.type) ? result.type : [result.type]), "null"])];
-  }
-  return result;
+  return normalizeGoogleSchema(schema, param, "toJSON", preservePropertyOrdering);
 }
 
 // Keep native search settings on Google-to-Google pivots only. They must not
@@ -294,6 +451,7 @@ export function copyGeminiRequestControls(result, request) {
   }
   if (config.topK !== undefined) result.top_k = config.topK;
   if (config.seed !== undefined) result.seed = config.seed;
+  if (config.candidateCount !== undefined) result.n = config.candidateCount;
   if (Array.isArray(config.stopSequences)) result.stop = [...config.stopSequences];
   const hasSchema = config.responseJsonSchema != null || config.responseSchema != null;
   if (hasSchema && config.responseMimeType != null && config.responseMimeType !== "application/json") {
@@ -322,9 +480,9 @@ export function copyGeminiRequestControls(result, request) {
 // record with an inlineData property, nested examples and JSON strings are data.
 function normalizeResultMedia(part) {
   const media = normalizeMediaPart(part);
-  const signature = part?.thoughtSignature ?? part?.thought_signature;
-  return media && typeof signature === "string"
-    ? { ...media, extra_content: { google: { thought_signature: signature } } } : media;
+  if (!media) return media;
+  const signature = googleExtensionSignature(part, "functionResponse.response");
+  return signature === undefined ? media : { ...media, extra_content: { google: { thought_signature: signature } } };
 }
 
 function splitGeminiResponseMedia(response, convertMedia) {
@@ -383,10 +541,10 @@ export function normalizeGeminiToolResultMedia(body) {
 
 // Tool JSON remains a Struct; recognized content blocks put media beside it.
 export function convertToolResultToGemini(content, isError = false) {
-  let value = content ?? "";
+  let value = content === undefined ? "" : content;
   let media = [];
-  if (Array.isArray(value) && value.some(part => part != null && typeof part === "object" &&
-      part.type !== OPENAI_BLOCK.TEXT && !isExplicitToolMediaPart(part))) {
+  if (Array.isArray(value) && value.some(part => typeof part !== "string" &&
+      !(part?.type === OPENAI_BLOCK.TEXT && typeof part.text === "string") && !isExplicitToolMediaPart(part))) {
     // Preserve data records alongside typed images, including records which
     // happen to carry text or inlineData fields of their own.
     const split = splitGeminiResponseMedia({ result: value }, part => [part]);
@@ -479,6 +637,21 @@ function sameSchema(left, right, depth = 0) {
 
 const expandType = value => typeof value === "string" ? { type: value } : value;
 
+// A few MCP declarations omit the properties wrapper on a nested parameter.
+// Only a map made entirely of typed children qualifies; a literal in a schema
+// annotation or an ordinary metadata-only node is not a new input field.
+function bareToolProperties(node) {
+  if (node.type !== undefined || node.properties !== undefined) return false;
+  let found = false;
+  for (const key in node) {
+    if (!Object.hasOwn(node, key)) continue;
+    if (RESERVED_SCHEMA_KEYS.has(key) || key.startsWith("$") || key.startsWith("x-") ||
+        !isSchemaObject(node[key]) || !LEGACY_SCHEMA_TYPES.has(protoType(node[key].type))) return false;
+    found = true;
+  }
+  return found;
+}
+
 function validateTupleItems(node, depth, state) {
   if (depth > MAX_TOOL_SCHEMA_DEPTH || ++state.visited > MAX_TOOL_SCHEMA_NODES) schemaLimit();
   for (const keyword of ["prefixItems", "items"]) {
@@ -491,7 +664,11 @@ function validateTupleItems(node, depth, state) {
       unsupportedToolSchema("Tool schema contains heterogeneous tuple items or incompatible tuple tails; use a uniform array schema.");
     }
   }
-  forEachToolSubschema(node, child => validateTupleItems(child, depth + 1, state), true);
+  forEachToolSubschema(node, (child, key) => {
+    if (key === "properties" && bareToolProperties(child)) {
+      for (const name of Object.keys(child)) validateTupleItems(child[name], depth + 2, state);
+    } else validateTupleItems(child, depth + 1, state);
+  }, true);
 }
 
 function enumType(values) {
@@ -594,7 +771,6 @@ function mergeAlternatives(branches, parentFields) {
     const required = branches.map(branch => new Set(branch.required));
     for (const branch of branches) {
       for (const [name, schema] of Object.entries(branch.properties || {})) {
-        if (parentFields && Object.hasOwn(parentFields, name)) continue;
         const variants = fields.get(name);
         if (variants) variants.push(schema);
         else fields.set(name, [schema]);
@@ -602,6 +778,16 @@ function mergeAlternatives(branches, parentFields) {
     }
     const properties = Object.create(null);
     for (const [name, variants] of fields) {
+      const parent = parentFields?.[name];
+      if (parent) {
+        // An open scalar stays open. A shared object, however, can declare
+        // extra nested fields in individual branches. Merge those fields too,
+        // without turning a branch-only requirement into a mandatory input.
+        if (legacyType(parent) !== "object" || !variants.every(item => legacyType(item) === "object")) continue;
+        if (variants.length !== branches.length) variants.push({ type: "object" });
+        properties[name] = mergeAlternatives(variants, parent.properties);
+        continue;
+      }
       const field = mergeAlternatives(variants);
       if (variants.some(variant => variant.nullable)) field.nullable = true;
       properties[name] = field;
@@ -634,18 +820,16 @@ function mergeAlternatives(branches, parentFields) {
 // Read only schema fields that participate in projection. Never clone a whole
 // referenced subtree before charging it, and do not visit unused definitions,
 // defaults, examples or extension data while expanding references.
-function projectToolSchema(document) {
-  let nodes = 0;
-  let remaining = MAX_TOOL_SCHEMA_BYTES;
+function projectToolSchema(document, state) {
   const active = new Set();
   const normalized = new WeakMap();
   const charge = value => {
-    remaining -= typeof value === "string" ? Buffer.byteLength(value, "utf8") + 4 : 16;
-    if (remaining < 0) schemaLimit();
+    state.bytes += typeof value === "string" ? Buffer.byteLength(value, "utf8") + 4 : 16;
+    if (state.bytes > MAX_TOOL_SCHEMA_BYTES) schemaLimit();
   };
 
-  function project(source, depth, root, alternative = false) {
-    if (depth > MAX_TOOL_SCHEMA_DEPTH || ++nodes > MAX_TOOL_SCHEMA_NODES) schemaLimit();
+  function project(source, depth, root, alternative = false, property = false) {
+    if (depth > MAX_TOOL_SCHEMA_DEPTH || ++state.nodes > MAX_TOOL_SCHEMA_NODES) schemaLimit();
     if (source === false) {
       if (alternative) return false;
       unsupportedToolSchema("This endpoint cannot represent a false tool schema.");
@@ -723,16 +907,19 @@ function projectToolSchema(document) {
         result.type = "null";
       }
     }
-    if (isSchemaObject(node.properties)) {
+    const fields = isSchemaObject(node.properties) ? node.properties : property && bareToolProperties(node) ? node : null;
+    if (fields) {
       const properties = result.properties = Object.create(null);
-      for (const name of Object.keys(node.properties)) {
+      for (const name of Object.keys(fields)) {
         charge(name);
-        properties[name] = child(node.properties[name]);
+        const field = fields[name];
+        if (field?.required === true) (result.required ??= []).push(name);
+        properties[name] = project(field, depth + 1, root, false, true);
       }
     }
     for (const key of ["required", "propertyOrdering"]) {
       if (!Array.isArray(node[key])) continue;
-      const names = result[key] = [];
+      const names = result[key] ??= [];
       for (const name of node[key]) {
         charge(name);
         if (typeof name === "string") names.push(name);
@@ -789,7 +976,7 @@ const REQUEST_FIELDS = [
   ["toolConfig", "tool_config"], ["safetySettings", "safety_settings"],
 ];
 const GENERATION_FIELDS = [
-  ["topP", "top_p"], ["topK", "top_k"], ["stopSequences", "stop_sequences"],
+  ["topP", "top_p"], ["topK", "top_k"], ["stopSequences", "stop_sequences"], ["candidateCount", "candidate_count"],
   ["maxOutputTokens", "max_output_tokens"], ["responseMimeType", "response_mime_type"],
   ["responseSchema", "response_schema"], ["responseJsonSchema", "response_json_schema"],
 ];
@@ -798,12 +985,21 @@ const TOOL_FIELDS = [
   ["googleSearchRetrieval", "google_search_retrieval"],
 ];
 const DECLARATION_FIELDS = [["parametersJsonSchema", "parameters_json_schema"], ["responseJsonSchema", "response_json_schema"]];
-const CALL_CONFIG_FIELDS = [["functionCallingConfig", "function_calling_config"]];
-const CALL_SELECTION_FIELDS = [["allowedFunctionNames", "allowed_function_names"]];
+const DECLARATION_SCHEMAS = [["parameters", ...DECLARATION_FIELDS[0]], ["response", ...DECLARATION_FIELDS[1]]];
+const CALL_CONFIG_FIELDS = [
+  ["functionCallingConfig", "function_calling_config"],
+  ["includeServerSideToolInvocations", "include_server_side_tool_invocations"],
+];
+const CALL_SELECTION_FIELDS = [
+  ["allowedFunctionNames", "allowed_function_names"], ["streamFunctionCallArguments", "stream_function_call_arguments"],
+];
 const CALL_MODES = ["MODE_UNSPECIFIED", "AUTO", "ANY", "NONE", "VALIDATED"];
 
-function normalizeGoogleTools(tools, preserveSpelling) {
+function normalizeGoogleTools(tools, targetFormat) {
   if (!Array.isArray(tools)) throw invalidSchemaBound("Google tools must be an array.", "tools");
+  const preserveSpelling = targetFormat === FORMATS.GEMINI;
+  const declared = new Map();
+  let project;
   let result = tools;
   for (let i = 0; i < tools.length; i++) {
     let group = protoFields(tools[i], TOOL_FIELDS, "tools", preserveSpelling);
@@ -817,24 +1013,63 @@ function normalizeGoogleTools(tools, preserveSpelling) {
     for (let j = 0; j < (declarations?.length || 0); j++) {
       let fn = protoFields(declarations[j], DECLARATION_FIELDS, "tools", preserveSpelling);
       if (typeof fn.name !== "string" || !fn.name.trim()) throw invalidSchemaBound("Function name is required.", "tools");
-      const schema = fn.parametersJsonSchema ?? fn.parameters_json_schema ?? fn.parameters;
-      if (schema != null && !isSchemaObject(schema)) {
-        throw invalidSchemaBound("Supply an object schema for the function parameters.", "tools");
-      }
-      if (fn.parameters === null) {
+      if (fn.strict != null && fn.strict !== false) throw invalidSchemaBound("Google function declarations cannot enforce strict mode.", "tools");
+      if (fn.description != null && typeof fn.description !== "string") throw invalidSchemaBound("Google function descriptions must be text.", "tools");
+      if (fn.strict !== undefined || fn.description === null) {
         fn = { ...fn };
-        delete fn.parameters;
+        delete fn.strict;
+        if (fn.description === null) delete fn.description;
       }
-      if (fn === declarations[j]) continue;
-      if (normalized === declarations) normalized = declarations.slice();
-      normalized[j] = fn;
+      // Compare before the lossy projection: two different input contracts
+      // may project to the same legacy Schema, but are not interchangeable.
+      const previous = declared.get(fn.name);
+      if (previous) {
+        if (!sameSchema(previous, fn)) throw invalidSchemaBound("Ambiguous Google function declarations", "tools");
+        if (normalized === declarations) normalized = declarations.slice(0, j);
+        continue;
+      }
+      declared.set(fn.name, fn);
+      for (const [legacy, camel, snake] of DECLARATION_SCHEMAS) {
+        const json = fn[snake] != null ? snake : camel;
+        const key = fn[json] != null ? json : legacy;
+        const schema = fn[key];
+        if (schema != null && !isSchemaObject(schema)) {
+          throw invalidSchemaBound(`Supply an object schema for the function ${legacy}.`, "tools");
+        }
+        if (fn[legacy] === null || (key === json && fn[legacy] !== undefined)) {
+          fn = { ...fn };
+          delete fn[legacy];
+        }
+        if (schema == null) continue;
+        if (legacy === "parameters" && targetFormat === FORMATS.GEMINI_CLI) {
+          const parameters = (project ??= createCloudCodeToolProjector())(schema);
+          fn = { ...fn, parameters };
+          delete fn[json];
+        } else if (key === json) {
+          const canonical = normalizeGoogleSchema(schema, "tools", "json");
+          if (canonical !== schema) fn = { ...fn, [key]: canonical };
+        } else if (targetFormat === FORMATS.GEMINI || targetFormat === FORMATS.VERTEX || legacy === "response") {
+          const canonical = normalizeGoogleSchema(schema, "tools", "nativeTool");
+          if (canonical.requiresJSON) {
+            const carrier = field === "function_declarations" ? snake : camel;
+            fn = { ...fn, [carrier]: geminiSchemaToJSONSchema(canonical.schema, true) };
+            delete fn[legacy];
+          } else if (canonical.schema !== schema) fn = { ...fn, [key]: canonical.schema };
+        }
+      }
+      if (fn === declarations[j] && normalized === declarations) continue;
+      if (normalized === declarations) normalized = declarations.slice(0, j);
+      normalized.push(fn);
     }
-    if (normalized !== declarations) group = { ...group, [field]: normalized };
-    if (group === tools[i]) continue;
-    if (result === tools) result = tools.slice();
-    result[i] = group;
+    if (normalized !== declarations) {
+      group = { ...group, [field]: normalized };
+      if (!normalized.length) delete group[field];
+    }
+    if (group === tools[i] && result === tools) continue;
+    if (result === tools) result = tools.slice(0, i);
+    if (Object.keys(group).length) result.push(group);
   }
-  return result;
+  return { tools: result, declared };
 }
 
 // VALIDATED needs real input properties. Never manufacture a required tool
@@ -850,17 +1085,26 @@ export function cloudCodeToolConfig(tools, explicit) {
 
 function normalizeGoogleToolConfig(config, param) {
   const result = protoFields(config, CALL_CONFIG_FIELDS, param);
+  if (result.includeServerSideToolInvocations !== undefined && typeof result.includeServerSideToolInvocations !== "boolean") {
+    throw invalidSchemaBound("Google server-side tool visibility must be a boolean.", `${param}.includeServerSideToolInvocations`);
+  }
   const original = result.functionCallingConfig;
   if (!original) {
     if (original != null) throw invalidSchemaBound("Invalid Google function calling configuration.", param);
     return result;
   }
   let choice = protoFields(original, CALL_SELECTION_FIELDS, param);
+  if (choice.streamFunctionCallArguments !== undefined && typeof choice.streamFunctionCallArguments !== "boolean") {
+    throw invalidSchemaBound("Google function call streaming must be a boolean.", `${param}.functionCallingConfig.streamFunctionCallArguments`);
+  }
   const names = choice.allowedFunctionNames;
   if (names != null && (!Array.isArray(names) || names.some(name => typeof name !== "string" || !name.trim()) ||
       new Set(names).size !== names.length)) throw invalidSchemaBound("Supply a list of distinct Google function names.", param);
   const value = choice.mode;
-  if (value != null) {
+  if (value === null) {
+    choice = { ...choice };
+    delete choice.mode;
+  } else if (value !== undefined) {
     const token = typeof value === "string" ? value.trim().toUpperCase() : value;
     const mode = (typeof token === "number" || typeof token === "string") && /^[0-4]$/.test(token) ? CALL_MODES[token] : token;
     if (!CALL_MODES.includes(mode)) throw invalidSchemaBound("Invalid Google function calling mode.", param);
@@ -870,6 +1114,85 @@ function normalizeGoogleToolConfig(config, param) {
     throw invalidSchemaBound("The function name selection needs an explicit compatible mode.", param);
   }
   return choice === original ? result : { ...result, functionCallingConfig: choice };
+}
+
+function normalizeInstruction(instruction, param) {
+  if (typeof instruction === "string") return /\S/.test(instruction) ? { parts: [{ text: instruction }] } : undefined;
+  if (!isSchemaObject(instruction)) throw invalidSchemaBound("Expected a Google system instruction.", param);
+  const { parts } = instruction;
+  if (parts == null) {
+    if (Object.keys(instruction).some(key => key !== "role" && key !== "parts")) {
+      throw invalidSchemaBound("System instructions require text parts.", `${param}.parts`);
+    }
+    return undefined;
+  }
+  if (!Array.isArray(parts)) throw invalidSchemaBound("System instruction parts must be an array.", `${param}.parts`);
+  let kept;
+  let hasText = false;
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (!isSchemaObject(part)) throw invalidSchemaBound("System instruction parts must be objects.", `${param}.parts`);
+    if (part.text == null || part.text === "") {
+      if (!Object.keys(part).some(key => key !== "text")) {
+        kept ??= parts.slice(0, i);
+        continue;
+      }
+    }
+    if (typeof part.text !== "string") throw invalidSchemaBound("Expected a text system instruction.", `${param}.parts`);
+    hasText ||= /\S/.test(part.text) || Object.keys(part).length > 1;
+    if (kept) kept.push(part);
+  }
+  if (!hasText) return undefined;
+  return kept ? { ...instruction, parts: kept } : instruction;
+}
+
+function normalizeGeneration(config, param, targetFormat, samplingParams) {
+  let result = protoFields(config, GENERATION_FIELDS, param);
+  // Unlike optional sampling controls, an explicit null cap must not turn
+  // into an unbounded request.
+  if (result.maxOutputTokens === undefined && (config.maxOutputTokens === null || config.max_output_tokens === null)) {
+    readOutputTokenCap(config, ["maxOutputTokens", "max_output_tokens"], { sourceFormat: FORMATS.GEMINI });
+  }
+  for (const key of ["temperature", "seed"]) {
+    if (result[key] !== null) continue;
+    if (result === config) result = { ...config };
+    delete result[key];
+  }
+  for (const key of ["temperature", "topP", "topK", "seed", "candidateCount"]) {
+    const value = result[key];
+    if (value === undefined) continue;
+    if (!Number.isFinite(value) || (key === "seed" && !Number.isSafeInteger(value)) ||
+        (key === "candidateCount" && (!Number.isSafeInteger(value) || value < 1))) {
+      throw invalidSchemaBound(`Invalid Google generation control ${key}.`, samplingParams?.[key] ?? `${param}.${key}`);
+    }
+  }
+  if (result.stopSequences !== undefined && (!Array.isArray(result.stopSequences) || result.stopSequences.some(s => typeof s !== "string"))) {
+    throw invalidSchemaBound("Google stop sequences must be an array of strings.", `${param}.stopSequences`);
+  }
+
+  const cloud = targetFormat === FORMATS.ANTIGRAVITY || targetFormat === FORMATS.GEMINI_CLI;
+  const json = result.responseJsonSchema != null;
+  const schema = json ? result.responseJsonSchema : result.responseSchema;
+  if (schema == null) return result;
+  if (!isSchemaObject(schema)) throw invalidSchemaBound("Supply an object for structured output.", param);
+  const key = json ? "responseJsonSchema" : "responseSchema";
+  const path = `${param}.${key}`;
+  if (json && result.responseSchema != null && (cloud || targetFormat === FORMATS.GEMINI || targetFormat === FORMATS.VERTEX)) {
+    throw invalidSchemaBound("Supply only one Google output schema.", path);
+  }
+  if (cloud) {
+    if (result.responseMimeType !== "application/json") throw invalidSchemaBound("Google structured output requires application/json.", path);
+    const normalized = normalizeGoogleSchema(schema, path, json ? "json" : "proto");
+    const responseSchema = cloudCodeOutputSchema(normalized, path, !json);
+    if (json || responseSchema !== schema) {
+      result = { ...result, responseSchema };
+      delete result.responseJsonSchema;
+    }
+  } else if (json) {
+    const responseJsonSchema = normalizeGoogleSchema(schema, path, "json");
+    if (responseJsonSchema !== schema) result = { ...result, responseJsonSchema };
+  }
+  return result;
 }
 
 // Called before media admission and tool-name compression, including native
@@ -885,43 +1208,75 @@ export function normalizeGoogleRequestAliases(body, targetFormat) {
     throw invalidSchemaBound("Supply contents in only one request location.", "contents");
   }
   let result = body;
-  if (wrapped && (body.toolConfig !== undefined || body.tool_config !== undefined)) {
-    const outer = protoFields(body, [["toolConfig", "tool_config"]], "toolConfig");
-    if (outer.toolConfig != null && request.toolConfig != null) {
-      throw invalidSchemaBound("Supply toolConfig in only one request location.", "toolConfig");
+  if (wrapped) {
+    for (const [key, alias] of REQUEST_FIELDS) {
+      if (body[key] === undefined && body[alias] === undefined) continue;
+      const outer = protoFields(body, [[key, alias]], key)[key];
+      if (result === body) result = { ...body };
+      delete result[key];
+      delete result[alias];
+      if (outer == null) continue;
+      if (request[key] != null) {
+        if (key !== "generationConfig") throw invalidSchemaBound(`Supply ${key} in only one request location.`, key);
+        const inner = protoFields(request[key], GENERATION_FIELDS, `${prefix}${key}`);
+        const extra = protoFields(outer, GENERATION_FIELDS, key);
+        if (inner.maxOutputTokens === undefined && extra.maxOutputTokens === undefined) {
+          for (const config of [request[key], outer]) {
+            if (config.maxOutputTokens === null || config.max_output_tokens === null) {
+              readOutputTokenCap(config, ["maxOutputTokens", "max_output_tokens"], { sourceFormat: FORMATS.GEMINI });
+            }
+          }
+        }
+        if (Object.keys(extra).some(name => Object.hasOwn(inner, name))) {
+          throw invalidSchemaBound("Supply each generation control in only one request location.", key);
+        }
+        request = { ...request, [key]: { ...extra, ...inner } };
+      } else request = { ...request, [key]: outer };
     }
-    if (outer.toolConfig != null) request = { ...request, toolConfig: outer.toolConfig };
-    result = { ...outer };
-    delete result.toolConfig;
+    if (body.tools !== undefined) {
+      if (body.tools != null && request.tools != null) throw invalidSchemaBound("Supply tools in only one request location.", "tools");
+      if (body.tools != null) request = { ...request, tools: body.tools };
+      if (result === body) result = { ...body };
+      delete result.tools;
+    }
   }
-  if (request.generationConfig != null) {
-    const param = `${prefix}generationConfig`;
-    const original = request.generationConfig;
-    const config = protoFields(original, GENERATION_FIELDS, param);
-    // A live alias can replace an unset carrier, but a lone null Google
-    // output cap is invalid, unlike a nullable Chat completion cap.
-    if (config.maxOutputTokens === undefined && (original.maxOutputTokens === null || original.max_output_tokens === null)) {
-      readOutputTokenCap(original, ["maxOutputTokens", "max_output_tokens"], { sourceFormat: FORMATS.GEMINI });
+  if (request.systemInstruction != null) {
+    const instruction = normalizeInstruction(request.systemInstruction, `${prefix}systemInstruction`);
+    if (instruction !== request.systemInstruction) {
+      request = { ...request };
+      if (instruction) request.systemInstruction = instruction;
+      else delete request.systemInstruction;
     }
-    const schema = config.responseJsonSchema ?? config.responseSchema;
-    if (schema != null && !isSchemaObject(schema)) throw invalidSchemaBound("Supply an object for structured output.", param);
-    if (config !== request.generationConfig) request = { ...request, generationConfig: config };
+  }
+  let context = getThinkingContext(body);
+  if (request.generationConfig != null) {
+    const generation = request.generationConfig;
+    if (!context?.googleSamplingParams && (generation !== source.generationConfig || generation.top_p != null || generation.top_k != null)) {
+      const params = googleSamplingParams(body);
+      if (params) context = { ...context, googleSamplingParams: params };
+    }
+    const config = normalizeGeneration(generation, `${prefix}generationConfig`, targetFormat, context?.googleSamplingParams);
+    if (config !== generation) request = { ...request, generationConfig: config };
   }
   if (request.toolConfig != null) {
     const toolConfig = normalizeGoogleToolConfig(request.toolConfig, `${prefix}toolConfig`);
     if (toolConfig !== request.toolConfig) request = { ...request, toolConfig };
   }
+  const choice = request.toolConfig?.functionCallingConfig;
+  const names = choice?.allowedFunctionNames;
+  const needsFunctions = choice?.mode === "ANY" || choice?.mode === "VALIDATED";
   if (request.tools != null) {
-    const tools = normalizeGoogleTools(request.tools, targetFormat === FORMATS.GEMINI);
-    const names = request.toolConfig?.functionCallingConfig?.allowedFunctionNames;
-    if (names?.length) {
-      const declared = new Set();
-      for (const tool of tools) {
-        for (const fn of tool.functionDeclarations ?? tool.function_declarations ?? []) declared.add(fn.name);
-      }
-      if (names.some(name => !declared.has(name))) throw invalidSchemaBound("Select declared Google functions only.", `${prefix}toolConfig`);
+    const { tools, declared } = normalizeGoogleTools(request.tools, targetFormat);
+    if ((needsFunctions && !declared.size) || names?.some(name => !declared.has(name))) {
+      throw invalidSchemaBound("Select declared Google functions only.", `${prefix}toolConfig`);
     }
     if (tools !== request.tools) request = { ...request, tools };
+  } else if ((names?.length || needsFunctions) &&
+      !((targetFormat === FORMATS.GEMINI || targetFormat === FORMATS.VERTEX) && (request.cachedContent || request.cached_content))) {
+    throw invalidSchemaBound("A function selection requires declared Google functions.", `${prefix}toolConfig`);
+  } else if (request.tools === null) {
+    request = { ...request };
+    delete request.tools;
   }
   if (outerHistory || request.contents != null) {
     const contents = outerHistory
@@ -939,7 +1294,7 @@ export function normalizeGoogleRequestAliases(body, targetFormat) {
     delete result.contents;
   }
   if (request !== source) result = wrapped ? { ...result, request } : request;
-  if (result !== body && getThinkingContext(body)) setThinkingContext(result, getThinkingContext(body));
+  if (result !== body && context) setThinkingContext(result, context);
   return result;
 }
 
@@ -1014,13 +1369,22 @@ function finalizeLegacySchema(schema, root = false, item = false) {
   }
 }
 
-// Production callers supply a private working copy. Keep the direct sanitizer's
-// in-place contract, but do not modify the document while resolving pointers.
+// One budget per outgoing catalog. Do not clone an entire source schema
+// (including opaque literals and unused definitions) before checking limits.
+export function createCloudCodeToolProjector() {
+  const state = { visited: 0, nodes: 0, bytes: 0 };
+  return schema => {
+    validateTupleItems(schema, 0, state);
+    const projected = projectToolSchema(schema, state);
+    finalizeLegacySchema(projected, true);
+    return projected;
+  };
+}
+
+// Keep the direct sanitizer's in-place contract for its private working copy.
 export function cleanJSONSchemaForAntigravity(schema) {
   if (!isSchemaObject(schema)) return schema;
-  validateTupleItems(schema, 0, { visited: 0 });
-  const projected = projectToolSchema(schema);
-  finalizeLegacySchema(projected, true);
+  const projected = createCloudCodeToolProjector()(schema);
   for (const key of Object.keys(schema)) delete schema[key];
   return Object.assign(schema, projected);
 }

@@ -26,32 +26,20 @@ function appendText(target, key, prompt) {
   else if (typeof current === "string" && !hasPrompt(current, prompt)) target[key] = `${current}${SEP}${prompt}`;
 }
 
-function injectMessage(body, prompt, responses) {
-  const key = responses ? "input" : "messages";
-  const items = body[key];
-  const type = responses ? RESPONSES_ITEM.INPUT_TEXT : OPENAI_BLOCK.TEXT;
+function injectMessage(body, prompt) {
   let target;
-  for (const item of items) {
+  for (const item of body.messages) {
     if (!item || (item.role !== ROLE.SYSTEM && item.role !== ROLE.DEVELOPER)) continue;
-    // Responses additional_tools and other continuity items can have a
-    // developer role without being messages. They cannot carry content.
-    if (responses && item.type !== undefined && item.type !== RESPONSES_ITEM.MESSAGE) continue;
+    if (item.type !== undefined && item.type !== RESPONSES_ITEM.MESSAGE) continue;
     const content = item.content;
     if (Array.isArray(content)) {
-      if (content.some(part => part?.type === type && hasPrompt(part.text, prompt))) return;
+      if (content.some(part => part?.type === OPENAI_BLOCK.TEXT && hasPrompt(part.text, prompt))) return;
     } else if (hasPrompt(content, prompt)) return;
     target ??= item;
   }
-  if (!target) {
-    const message = responses
-      ? { type: RESPONSES_ITEM.MESSAGE, role: ROLE.SYSTEM, content: [{ type, text: prompt }] }
-      : { role: ROLE.SYSTEM, content: prompt };
-    body[key] = [message, ...items];
-  } else if (Array.isArray(target.content)) {
-    target.content.push({ type, text: prompt });
-  } else if (target.content == null && responses) {
-    target.content = [{ type, text: prompt }];
-  } else appendText(target, "content", prompt);
+  if (!target) body.messages = [{ role: ROLE.SYSTEM, content: prompt }, ...body.messages];
+  else if (Array.isArray(target.content)) target.content.push({ type: OPENAI_BLOCK.TEXT, text: prompt });
+  else appendText(target, "content", prompt);
 }
 
 function injectClaude(body, prompt) {
@@ -100,13 +88,16 @@ export function injectSystemPrompt(body, format, prompt) {
     if (format === FORMATS.COMMANDCODE && body.params) return appendText(body.params, "system", prompt);
     if (format === FORMATS.KIRO || body.conversationState) return injectKiro(body.conversationState, prompt);
     if (isGoogleFormat(format)) return injectGemini(body, prompt);
-    if (typeof body.instructions === "string") return appendText(body, "instructions", prompt);
-    if (Array.isArray(body.input) && (format === FORMATS.CODEX || format === FORMATS.OPENAI_RESPONSES
-      || !Array.isArray(body.messages))) return injectMessage(body, prompt, true);
-    if (Array.isArray(body.messages)) return injectMessage(body, prompt, false);
-    if (typeof body.input === "string" && (format === FORMATS.OPENAI_RESPONSES || format === FORMATS.CODEX)) {
-      appendText(body, "instructions", prompt);
+    // Never insert items into Responses history: the first item may be an
+    // opaque bootstrap, and the final item can be a compaction trigger.
+    if (format === FORMATS.CODEX || format === FORMATS.OPENAI_RESPONSES || format === FORMATS.OPENAI_RESPONSE
+      || (!format && !Array.isArray(body.messages) && body.input != null)) {
+      if (typeof body.input === "string" || Array.isArray(body.input) || typeof body.instructions === "string") {
+        appendText(body, "instructions", prompt);
+      }
+      return;
     }
+    if (Array.isArray(body.messages)) return injectMessage(body, prompt);
   } catch {
     // A malformed or read-only destination must not fail provider dispatch.
   }

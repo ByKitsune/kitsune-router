@@ -96,8 +96,14 @@ describe("Antigravity structured output intent", () => {
       .toThrow(expect.objectContaining({ code: "unsupported_parameter", param: "request.generationConfig.responseSchema" }));
   });
 
-  it("does not claim responseJsonSchema support on the private Cloud Code wire", () => {
-    expect(() => translate({ request: { contents: [], generationConfig: { responseMimeType: "application/json", responseJsonSchema: schema } } }, FORMATS.ANTIGRAVITY))
+  it("lowers representable JSON Schema without sending responseJsonSchema on the private Cloud Code wire", () => {
+    const request = { contents: [{ parts: [{ text: "Respond." }] }], generationConfig: { responseMimeType: "application/json", responseJsonSchema: schema } };
+    const out = translate({ request }, FORMATS.ANTIGRAVITY);
+    expect(out.request.generationConfig.responseSchema).toEqual(lower);
+    expect(out.request.generationConfig).not.toHaveProperty("responseJsonSchema");
+    expect(request.generationConfig.responseJsonSchema).toEqual(schema);
+    expect(() => translate({ request: { ...request, generationConfig: { ...request.generationConfig,
+      responseJsonSchema: { ...schema, additionalProperties: false } } } }, FORMATS.ANTIGRAVITY))
       .toThrow(expect.objectContaining({ code: "unsupported_parameter", param: "request.generationConfig.responseJsonSchema" }));
   });
 

@@ -112,7 +112,7 @@ function assertJsonOutcome(json, client, reasoning = "First.Second.") {
       { type: "text", text: "Answer" },
       { type: "tool_use", id: tool.id, name: "lookup", input: { key: "value" } },
     ]);
-    expect(json.usage).toEqual({ input_tokens: 12, output_tokens: 9 });
+    expect(json.usage).toEqual({ input_tokens: 12, output_tokens: 9, reasoning_tokens: 6 });
     expect(json).not.toHaveProperty("choices");
   } else {
     expect(json).toMatchObject({ object: "response", status: "completed", error: null });
@@ -670,6 +670,24 @@ describe("Claude initial tool input fallback", () => {
       expect(calls.filter((call) => call.id !== undefined).map((call) => call.id)).toEqual([tool.id]);
       expect(result.events.filter((event) => event.choices?.[0]?.finish_reason)).toHaveLength(1);
     }
+  });
+
+  it.each([
+    ["omitted input", undefined, ""],
+    ["interrupted arguments", { key: "snapshot" }, '{"key":'],
+    ["malformed arguments", { key: "snapshot" }, null],
+  ])("never fills in %s at EOF", async (_case, input, partial_json) => {
+    const events = [
+      claudeEvents[0],
+      { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: tool.id, name: "lookup", input } },
+      { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json } },
+    ];
+    const result = await consumeStream(events.map(eventFrame).join(""), FORMATS.CLAUDE, FORMATS.OPENAI);
+    const choices = result.events.flatMap(event => event.choices || []);
+    const calls = choices.flatMap(choice => choice.delta.tool_calls || []);
+    expect(calls.filter(call => call.id).map(call => call.id)).toEqual([tool.id]);
+    expect(calls.map(call => call.function.arguments).join("")).toBe(partial_json ?? "");
+    expect(choices.filter(choice => choice.finish_reason).map(choice => choice.finish_reason)).toEqual(["network_error"]);
   });
 
   it.each(["terminal", "EOF"])("flushes a nonempty snapshot once at %s when block-stop is absent", async (boundary) => {

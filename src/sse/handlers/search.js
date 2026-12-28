@@ -15,6 +15,7 @@ import { hasIncurredUsage } from "open-sse/utils/incurredUsage.js";
 import { isLocalRequest } from "@/dashboardGuard";
 import { AI_PROVIDERS, resolveProviderId } from "@/shared/constants/providers.js";
 import { handleSearchCore, getSearchAccountTransportFailure } from "open-sse/handlers/search/index.js";
+import { searchOptionError } from "open-sse/handlers/search/options.js";
 import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import * as log from "../utils/logger.js";
@@ -173,6 +174,10 @@ const handleSingleProviderSearch = withAccountLoad(async (accountLoad, body, pro
   }
 
   if (request.signal.aborted) return cancelledResponse();
+  // Reject unsupported controls before selecting credentials, refreshing
+  // tokens or making the separate Google project/model eligibility probes.
+  const optionError = searchOptionError(providerId, providerConfig, body);
+  if (optionError) return localFailureResponse(400, optionError);
   if (!providerConfig && resolvedProvider.searchViaChat) {
     const retirement = getRetiredModelResponse(providerId, requestedModel || resolvedProvider.searchViaChat.defaultModel, "llm");
     if (retirement) return retirement;
@@ -224,8 +229,7 @@ const handleSingleProviderSearch = withAccountLoad(async (accountLoad, body, pro
 
   // Credential + fallback loop
   const excludeConnectionIds = new Set();
-  let lastError = null;
-  let lastStatus = null;
+  let lastFailure;
 
   // Credential fallback: some search providers reuse the API key of a related
   // chat provider (e.g. ollama-search reuses the `ollama` chat key, zai-search
@@ -263,8 +267,8 @@ const handleSingleProviderSearch = withAccountLoad(async (accountLoad, body, pro
     if (request.signal.aborted) return cancelledResponse();
     if (!credentials || credentials.allRateLimited) {
       if (credentials?.allRateLimited) {
-        const errorMsg = lastError || credentials.lastError || "Unavailable";
-        const status = lastStatus || Number(credentials.lastErrorCode) || HTTP_STATUS.SERVICE_UNAVAILABLE;
+        const errorMsg = lastFailure?.error || credentials.lastError || "Unavailable";
+        const status = lastFailure?.status || Number(credentials.lastErrorCode) || HTTP_STATUS.SERVICE_UNAVAILABLE;
         log.warn("SEARCH", `[${providerId}] ${errorMsg} (${credentials.retryAfterHuman})`);
         return unavailableResponse(status, `[${providerId}] ${errorMsg}`, credentials.retryAfter, credentials.retryAfterHuman);
       }
@@ -273,12 +277,13 @@ const handleSingleProviderSearch = withAccountLoad(async (accountLoad, body, pro
         return errorResponse(HTTP_STATUS.BAD_REQUEST, publicMessage("no_credentials"));
       }
       log.warn("SEARCH", "No more accounts available", { provider: providerId });
-      return errorResponse(lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable");
+      return lastFailure?.response ?? errorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, "All accounts unavailable");
     }
 
     log.info("AUTH", `\x1b[32mUsing ${providerId} account: ${redactAccountName(credentials.connectionName, credentials.connectionId)}\x1b[0m`);
 
-    const routingFailure = getSearchAccountTransportFailure(credentials, providerConfig);
+    const routingFailure = getSearchAccountTransportFailure(credentials, providerConfig, null,
+      coreBody.provider_options?.baseUrl ? undefined : providerId);
     if (routingFailure) {
       log.error("SEARCH", routingFailure.error);
       return routingFailure.response;
@@ -303,6 +308,7 @@ const handleSingleProviderSearch = withAccountLoad(async (accountLoad, body, pro
       proxyOptions = getAccountRoutingPolicy(refreshedCredentials);
       try {
         access = await verifyGoogleAccess({
+          googleAccount: refreshedCredentials._writeFence?.connection ?? refreshedCredentials,
           connectionId: credentials.connectionId, accessToken: refreshedCredentials.accessToken,
           projectId: refreshedCredentials.projectId, provider: providerId, model,
           wireModel: stripThinkingSuffix(getModelUpstreamId("ag", model)),
@@ -381,20 +387,23 @@ const handleSingleProviderSearch = withAccountLoad(async (accountLoad, body, pro
 
     if (result.success) {
       if (access) clearGoogleModelBackoff(access);
-      await clearAccountError(credentials.connectionId, credentials, searchLockKey);
-      return result.response;
+      // A failed health write must never turn a paid result into a retry.
+      try { await clearAccountError(credentials.connectionId, credentials, searchLockKey); }
+      catch { log.warn("SEARCH", "Could not clear account state after successful search"); }
+      return request.signal.aborted ? cancelledResponse() : result.response;
     }
 
     if (result.errorScope === "request") return result.response;
 
+    const reset = diagnostics?.resetsAtMs;
     const { shouldFallback } = await markAccountUnavailable(credentials.connectionId, result.status, result.error, credentialProviderId, searchLockKey,
-      ...(credentials._healthWriteFence ? [null, null, credentials._healthWriteFence] : []));
+      ...(reset || credentials._healthWriteFence ? [reset ?? null, null, credentials._healthWriteFence] : []));
 
+    if (request.signal.aborted) return cancelledResponse();
     if (shouldFallback) {
       log.warn("AUTH", `Account ${redactAccountName(credentials.connectionName, credentials.connectionId)} unavailable (${result.status}), trying fallback`);
       excludeConnectionIds.add(credentials.connectionId);
-      lastError = result.error;
-      lastStatus = result.status;
+      lastFailure = result;
       continue;
     }
 

@@ -195,12 +195,34 @@ exports[`GOLDEN response stream: Kiro → OpenAI > text + reasoning + toolUse + 
           "tool_calls": [
             {
               "function": {
-                "arguments": "{"city":"NYC"}",
+                "arguments": "",
                 "name": "get_weather",
               },
               "id": "tu_1",
               "index": 0,
               "type": "function",
+            },
+          ],
+        },
+        "finish_reason": null,
+        "index": 0,
+      },
+    ],
+    "created": 0,
+    "id": "chatcmpl-<TS>",
+    "model": "kiro",
+    "object": "chat.completion.chunk",
+  },
+  {
+    "choices": [
+      {
+        "delta": {
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{"city":"NYC"}",
+              },
+              "index": 0,
             },
           ],
         },

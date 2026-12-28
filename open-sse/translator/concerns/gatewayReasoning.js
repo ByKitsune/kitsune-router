@@ -1,5 +1,6 @@
 import { cloneRequestBody } from "../../utils/requestBody.js";
 import { captureThinking, parseSuffix } from "./thinkingUnified.js";
+import { normalizeGoogleThinkingAliases } from "./googleThinking.js";
 
 const CONTROL_FIELDS = ["reasoning_effort", "reasoning", "thinking", "thinkingConfig",
   "enable_thinking", "thinking_budget", "budget_tokens", "output_config"];
@@ -18,11 +19,24 @@ export function captureGatewayReasoning(body) {
 }
 
 export function restoreGatewayReasoning(body, snapshot, model) {
+  const { override } = parseSuffix(model);
+  if (override) {
+    // A Chat relay can carry both Google SDK spellings, including nested
+    // controls. Eliminate stale copies before applying the route override.
+    normalizeGoogleThinkingAliases(body);
+    if (body.request && typeof body.request === "object") {
+      for (const key of CONTROL_FIELDS) delete body.request[key];
+    }
+  }
   for (const key of CONTROL_FIELDS) delete body[key];
   if (body.generationConfig) delete body.generationConfig.thinkingConfig;
   if (body.request?.generationConfig) delete body.request.generationConfig.thinkingConfig;
+  if (override) {
+    if (body.generationConfig && !Object.keys(body.generationConfig).length) delete body.generationConfig;
+    if (body.request?.generationConfig && !Object.keys(body.request.generationConfig).length) delete body.request.generationConfig;
+    if (body.request && !Object.keys(body.request).length) delete body.request;
+  }
   const controls = cloneRequestBody(snapshot.controls);
-  const { override } = parseSuffix(model);
   if (override) {
     // Suffixes are explicit caller overrides. Forward their intent without
     // clamping it against a guessed underlying model; the final route admits it.

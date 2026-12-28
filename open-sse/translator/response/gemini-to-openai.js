@@ -13,12 +13,15 @@ import { collectGeminiGrounding, geminiAnnotations } from "../concerns/googleGro
 import { assembleGeminiCalls } from "../concerns/googleFunctionCalls.js";
 import { SSE_LIMITS } from "../../utils/sse.js";
 
-function functionCallDelta(call, part, state, choice, reservedIds) {
+function functionCallDelta(call, part, state, choice, reservedIds, stream, fragment) {
+  if (stream?.index != null) return { tool_calls: [{ index: stream.index, function: { arguments: fragment } }] };
   const name = state.toolNameMap?.get(call.name) || call.name;
   const index = choice.toolCount++;
+  if (index >= SSE_LIMITS.outputItems) throw new RangeError("Upstream Gemini calls exceed limit");
+  if (stream) stream.index = index;
   const id = claimGeminiToolCallId(name, index, part.thoughtSignature, call.id, choice.ids ??= new Set(), reservedIds);
   return { tool_calls: [{ id, index, type: OPENAI_BLOCK.FUNCTION,
-    function: { name, arguments: JSON.stringify(call.args ?? {}) } }] };
+    function: { name, arguments: fragment ?? JSON.stringify(call.args ?? {}) } }] };
 }
 
 // Native Google formats can exchange generation frames without a lossy Chat
@@ -63,19 +66,14 @@ function translateGoogle(chunk, state) {
     const choices = state.geminiChoices ??= new Map();
     let choice = choices.get(index);
     if (!choice) {
-      choice = { toolCount: 0, imageCount: 0 };
+      choice = { toolCount: 0, imageCount: 0, deferWholeCalls: Boolean(state.sourceFormat) };
       choices.set(index, choice);
     }
     if (choice.finished) continue;
-    const candidate = assembleGeminiCalls(incoming, choice);
-    if (state.collectNativeResponse && candidate !== incoming) {
-      nativeCandidates ??= candidates.slice();
-      nativeCandidates[position] = candidate;
-    }
-    const finish = geminiFinishReason(candidate);
-    const parts = candidate.content?.parts;
-    const citations = !state.collectNativeResponse && state.sourceFormat !== FORMATS.CLAUDE;
-    if (citations && candidate.groundingMetadata) collectGeminiGrounding(choice.grounding ??= {}, candidate.groundingMetadata);
+    const finish = geminiFinishReason(incoming);
+    const parts = incoming.content?.parts;
+    const citations = !state.collectNativeResponse && client !== FORMATS.CLAUDE;
+    if (citations && incoming.groundingMetadata) collectGeminiGrounding(choice.grounding ??= {}, incoming.groundingMetadata);
     if (!finish && !parts?.length) continue;
     const meta = state.geminiMeta ??= {
       id: `chatcmpl-${state.geminiId || crypto.randomUUID()}`,
@@ -88,14 +86,21 @@ function translateGoogle(chunk, state) {
       return result;
     };
     const start = results.length;
-    if (Array.isArray(parts) && !state.collectNativeResponse) {
-      const reservedIds = reserveGeminiToolCallIds(parts);
-      for (const part of parts) {
+    let reservedIds;
+    let closesText = false;
+    const emitPart = (part, stream, fragment) => {
+      const call = geminiFunctionCall(part);
+      if (stream?.index == null) {
         const text = typeof part.text === "string" ? part.text : "";
         if (citations) {
           const visible = choice.visible ??= [];
           if (visible.length >= SSE_LIMITS.outputItems) throw new RangeError("Upstream Gemini parts exceed limit");
           visible.push(part.thought === true ? "" : text);
+          if (text && part.thought !== true) choice.hasOpenText = true;
+          if ((part.thought && text || call) && choice.hasOpenText) {
+            closesText = true;
+            choice.hasOpenText = false;
+          }
         }
         if (text) emit(part.thought === true ? reasoningDelta(text) : { content: text });
         if (part.inlineData?.data) {
@@ -105,21 +110,38 @@ function translateGoogle(chunk, state) {
           if (part.thoughtSignature) image.extra_content = { google: { thought_signature: part.thoughtSignature } };
           emit({ images: [image] });
         }
-        const call = geminiFunctionCall(part);
-        if (call) emit(functionCallDelta(call, part, state, choice, reservedIds));
+      }
+      if (call) emit(functionCallDelta(call, part, state, choice, reservedIds, stream, fragment));
+    };
+    if (state.collectNativeResponse || state.clientFormat) {
+      const candidate = assembleGeminiCalls(incoming, choice);
+      if (state.collectNativeResponse) {
+        if (candidate !== incoming) {
+          nativeCandidates ??= candidates.slice();
+          nativeCandidates[position] = candidate;
+        }
+      } else {
+        const complete = candidate.content?.parts;
+        reservedIds = reserveGeminiToolCallIds(complete);
+        for (const part of complete || []) emitPart(part);
+      }
+    } else {
+      reservedIds = reserveGeminiToolCallIds(parts);
+      assembleGeminiCalls(incoming, choice, emitPart);
+    }
+    if (finish || (closesText && state.sourceFormat === FORMATS.OPENAI_RESPONSES)) {
+      const annotations = geminiAnnotations(choice.grounding?.metadata, choice.visible);
+      if (annotations.length) {
+        // Responses closes the previous message on a reasoning/tool opener.
+        // Send any already-backed citations before that irrevocable boundary.
+        if (state.sourceFormat === FORMATS.OPENAI_RESPONSES && results[start]) results[start].choices[0].delta.annotations = annotations;
+        else emit({ annotations });
       }
     }
     if (finish) {
       let reason = toOpenAIFinish(finish, FORMATS.GEMINI);
       if (reason === OPENAI_FINISH.STOP && choice.toolCount) reason = OPENAI_FINISH.TOOL_CALLS;
-      const annotations = geminiAnnotations(choice.grounding?.metadata, choice.visible);
       terminal = emit({}, reason);
-      if (annotations.length) {
-        // The Responses pivot closes a text item when a tool starts. Expose
-        // this frame's citations before that close, not after the done event.
-        const annotated = state.sourceFormat === FORMATS.OPENAI_RESPONSES ? results[start] : terminal;
-        annotated.choices[0].delta.annotations = annotations;
-      }
       if (single && pending) state.geminiPendingTerminal = results.pop();
       choice.finished = true;
       choice.visible = null;

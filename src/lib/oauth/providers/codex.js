@@ -1,5 +1,5 @@
 import { CODEX_CONFIG } from "../constants/oauth.js";
-import { extractCodexAccountInfo, extractEmailFromAccessToken } from "../providerHelpers.js";
+import { decodeJwtPayload, extractCodexAccountInfo } from "../providerHelpers.js";
 import { FETCH_CONNECT_TIMEOUT_MS } from "open-sse/config/runtimeConfig.js";
 import { readModelCatalogResponse } from "open-sse/utils/modelCatalog.js";
 
@@ -55,10 +55,11 @@ const codex = {
       signal.throwIfAborted();
       throw new Error("Token exchange returned invalid JSON");
     });
-    if (!proof(tokens?.access_token) || tokens.error || (tokens.refresh_token != null && !proof(tokens.refresh_token))
+    if (!proof(tokens?.access_token) || tokens.error != null || (tokens.refresh_token != null && (!proof(tokens.refresh_token) || tokens.refresh_token === tokens.access_token))
         || (tokens.id_token != null && !proof(tokens.id_token))
         || (tokens.token_type != null && !(typeof tokens.token_type === "string" && tokens.token_type.toLowerCase() === "bearer"))
-        || (tokens.expires_in != null && (!Number.isFinite(tokens.expires_in) || tokens.expires_in <= 0))) {
+        || (tokens.expires_in != null && (!Number.isFinite(tokens.expires_in) || tokens.expires_in <= 0
+          || Date.now() + tokens.expires_in * 1000 > 8.64e15))) {
       throw new Error("Token exchange returned an invalid grant");
     }
     return tokens;
@@ -66,7 +67,11 @@ const codex = {
   mapTokens: (tokens) => {
     const info = extractCodexAccountInfo(tokens.id_token);
     const access = extractCodexAccountInfo(tokens.access_token);
-    if (info.chatgptAccountId && access.chatgptAccountId && info.chatgptAccountId !== access.chatgptAccountId) {
+    const claims = decodeJwtPayload(tokens.access_token);
+    const profileEmail = claims?.["https://api.openai.com/profile"]?.email;
+    const email = info.email ?? access.email ?? profileEmail;
+    if ((info.chatgptAccountId && access.chatgptAccountId && info.chatgptAccountId !== access.chatgptAccountId)
+        || [info.email, access.email, profileEmail].some(value => value != null && (value !== email || typeof value !== "string" || !value.trim()))) {
       throw new Error("Codex returned inconsistent accounts");
     }
     const chatgptAccountId = info.chatgptAccountId || access.chatgptAccountId;
@@ -74,15 +79,22 @@ const codex = {
     if ((chatgptAccountId != null && !proof(chatgptAccountId)) || (chatgptPlanType != null && !proof(chatgptPlanType))) {
       throw new Error("Codex returned invalid account metadata");
     }
+    const issued = Date.now();
+    // An access JWT may shorten, never extend, the endpoint lifetime. Its
+    // deadline is independent of the ID token or a subscription end date.
+    const end = claims?.exp;
+    if (end !== undefined && (!Number.isFinite(end) || end * 1000 <= issued || end * 1000 > 8.64e15)) {
+      throw new Error("Codex returned an invalid access deadline");
+    }
     const mapped = {
       accessToken: tokens.access_token,
       refreshToken: tokens.refresh_token,
       idToken: tokens.id_token,
-      expiresIn: tokens.expires_in,
-      lastRefreshAt: new Date().toISOString(),
+      expiresIn: end == null ? tokens.expires_in : Math.min(tokens.expires_in ?? Infinity, (end * 1000 - issued) / 1000),
+      lastRefreshAt: new Date(issued).toISOString(),
     };
-    const email = info.email || extractEmailFromAccessToken(tokens.access_token);
-    if (email) mapped.email = email;
+    const label = email || claims?.preferred_username || claims?.sub;
+    if (label) mapped.email = label;
     if (chatgptAccountId || chatgptPlanType) {
       mapped.providerSpecificData = { chatgptAccountId, chatgptPlanType };
     }

@@ -6,6 +6,7 @@ import {
   createAccountTransport, getAccountRoutingPolicy, hasAccountProxyPolicy, isAccountRoutingFailure,
 } from "../../open-sse/utils/accountTransport.js";
 import { closeUpstreamPools } from "../../open-sse/utils/proxyFetch.js";
+import { UpstreamHeadersTimeout } from "../../open-sse/config/accountTransport.js";
 
 const servers = new Set();
 const directAttempts = [];
@@ -219,6 +220,35 @@ describe("account transport cancellation and native body compatibility", () => {
     (selected === "caller" ? caller : deadline).abort(reason);
     await expect(pending).rejects.toBe(reason);
     expect((selected === "caller" ? deadline : caller).signal.aborted).toBe(false);
+  });
+
+  it.each(["caller", "header deadline", "relay deadline"])("stops waiting for a non-cooperative transport on %s and releases a late body", async kind => {
+    let answer;
+    let submitted;
+    const sent = new Promise(resolve => { submitted = resolve; });
+    globalThis.fetch = () => new Promise(resolve => { answer = resolve; submitted(); });
+    const caller = new AbortController();
+    const request = new Request("http://127.0.0.1/jobs", { method: "PATCH", signal: caller.signal });
+    const proxyOptions = kind === "relay deadline" ? { vercelRelayUrl: "http://127.0.0.1:9090/" } : null;
+    const pending = createAccountTransport(null, { proxyOptions }).fetch(request);
+    const reason = kind === "caller" ? new Error("client left") : new UpstreamHeadersTimeout(50);
+    const cancel = vi.fn();
+    let timer;
+    try {
+      await sent;
+      caller.abort(reason);
+      const failure = await Promise.race([
+        pending.catch(error => error),
+        new Promise(resolve => { timer = setTimeout(() => resolve("still waiting for transport"), 500); }),
+      ]);
+      if (kind === "caller") expect(failure).toBe(reason);
+      else expect(failure).toMatchObject({ code: "UPSTREAM_DELIVERY_UNCONFIRMED" });
+    } finally {
+      clearTimeout(timer);
+      answer({ status: 200, body: { cancel } });
+    }
+    await Promise.resolve();
+    expect(cancel).toHaveBeenCalledOnce();
   });
 
   it("cancels polling sleep promptly without waiting for another provider request", async () => {

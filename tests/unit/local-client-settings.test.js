@@ -55,7 +55,8 @@ beforeEach(async () => {
   vi.stubEnv("HOME", home);
   vi.stubEnv("XDG_CONFIG_HOME", location(".config"));
   vi.stubEnv("PORT", "20128");
-  for (const variable of ["BASE_URL", "NEXT_PUBLIC_BASE_URL", "PATH"]) vi.stubEnv(variable, "");
+  for (const variable of ["BASE_URL", "NEXT_PUBLIC_BASE_URL", "PATH", "OPENCLAW_HOME", "OPENCLAW_PROFILE",
+    "OPENCLAW_STATE_DIR", "OPENCLAW_CONFIG_PATH", "OPENCLAW_CONFIG_READONLY"]) vi.stubEnv(variable, "");
   getApiKeys.mockReset().mockResolvedValue([]);
 });
 
@@ -162,6 +163,34 @@ describe.each(tools)("%s scoped gateway credentials", (_label, route, file, prov
 });
 
 describe("Droid model ownership", () => {
+  it("uses Chat for new compatible models with verified limits, preserving references, hand tuning and comments", async () => {
+    const manual = `{
+  "customModels": [
+    // my original slot
+    {"model":"custom/one", "id":"custom:Kitsune Router-0", "apiKey":"\${DROID_KEY}", "baseUrl":"${local}",
+     "provider":"openai", "maxOutputTokens":45678, "metadata":9007199254740993}
+  ]
+}`;
+    await put(droidFile, manual);
+    expect((await apply(droid, { model: "custom/one", models: ["custom/one"] })).status).toBe(200);
+    expect((await json(droidFile)).customModels[0]).toMatchObject({ apiKey: "${DROID_KEY}", provider: "openai", maxOutputTokens: 45678 });
+    expect(getApiKeys).not.toHaveBeenCalled();
+    expect(await read(droidFile)).toContain("// my original slot");
+    expect(await read(droidFile)).toContain("9007199254740993");
+    expect((await apply(droid, { models: ["custom/one", "openai/gpt-4o"] })).status).toBe(409);
+    const body = { models: ["openai/gpt-4o", "ds/deepseek-v4-pro", "team/unknown", "custom/one"], apiKey: "private-selected" };
+    expect((await apply(droid, body)).status).toBe(200);
+    const { customModels } = await json(droidFile);
+    expect(customModels[0]).toMatchObject({ provider: "generic-chat-completion-api", noImageSupport: false });
+    expect(customModels[0].maxOutputTokens).toBeGreaterThan(0);
+    expect(customModels[1].noImageSupport).toBe(true);
+    expect(customModels[2]).not.toHaveProperty("maxOutputTokens");
+    expect(customModels[2]).not.toHaveProperty("noImageSupport");
+    expect(customModels[3]).toMatchObject({ provider: "openai", maxOutputTokens: 45678 });
+    expect(await read(droidFile)).toContain("// my original slot");
+    expect(await read(droidFile)).toContain("9007199254740993");
+  });
+
   it("orders the requested default, preserves each model's own key and tuning, and resets only exact managed IDs", async () => {
     const external = { id: "custom:Kitsune Router-extra", model: "foreign", apiKey: "private-external", baseUrl: "https://private-host.example", extra: ",}" };
     const entries = [external, ...["one", "two"].map((name, i) => ({
@@ -203,6 +232,63 @@ describe("OpenClaw agent files", () => {
   const agent = { id: "alpha", agentDir: "~/.openclaw/agents/alpha/agent" };
   const credentials = key => ({ baseUrl: remote, apiKey: key, models: [{ id: "team/one", contextWindow: 345678 }] });
   const external = { other: { apiKey: "private-other" } };
+
+  it("selects only the configured profile and state tree, preserving scoped key references without resolving them", async () => {
+    const main = "custom/state/agents/main/agent/models.json";
+    const alternate = "custom/config/agents/main/agent/models.json";
+    const selected = "custom/config/claw.json";
+    await put(clawFile, { models: { providers: { kitsunerouter: credentials("private-default") } } });
+    await put(alternate, { providers: { kitsunerouter: credentials("private-other") } });
+    await put(main, { providers: { kitsunerouter: credentials("${AGENT_KEY}") } });
+    await put(selected, { models: { providers: { kitsunerouter: credentials("${MAIN_KEY}") } } });
+    vi.stubEnv("OPENCLAW_CONFIG_PATH", location(selected));
+    vi.stubEnv("OPENCLAW_STATE_DIR", location("custom/state"));
+    const options = { baseUrl: remote, preserveCredential: true, model: "team/two" };
+    expect((await apply(openclaw, options)).status).toBe(200);
+    expect((await status(openclaw)).hasSavedCredential).toBe(true);
+    expect((await json(selected)).models.providers.kitsunerouter.apiKey).toBe("${MAIN_KEY}");
+    expect((await json(main)).providers.kitsunerouter.apiKey).toBe("${AGENT_KEY}");
+    expect((await json(main)).providers.kitsunerouter.models[0].id).toBe("team/two");
+    expect(getApiKeys).not.toHaveBeenCalled();
+    vi.stubEnv("OPENCLAW_CONFIG_READONLY", "1");
+    expect((await apply(openclaw, { apiKey: "private-not-written" })).status).toBe(409);
+    expect((await reset(openclaw)).status).toBe(409);
+    expect((await json(selected)).models.providers.kitsunerouter.apiKey).toBe("${MAIN_KEY}");
+    vi.stubEnv("OPENCLAW_CONFIG_READONLY", "");
+    expect((await reset(openclaw)).status).toBe(200);
+    expect(await json(main)).toEqual({});
+    expect((await json(alternate)).providers.kitsunerouter.apiKey).toBe("private-other");
+    expect((await json(clawFile)).models.providers.kitsunerouter.apiKey).toBe("private-default");
+  });
+
+  it("detects a partial named profile without defaulting its agent config to the user's regular home", async () => {
+    vi.stubEnv("OPENCLAW_HOME", location("worker"));
+    vi.stubEnv("OPENCLAW_PROFILE", "work");
+    const main = "worker/.openclaw-work/agents/main/agent/models.json";
+    await put(main, { providers: { kitsunerouter: credentials("private-agent") } });
+    expect(await status(openclaw)).toMatchObject({ installed: true, hasKitsuneRouter: true });
+    expect((await apply(openclaw, { baseUrl: remote, apiKey: "private-selected" })).status).toBe(200);
+    expect((await json(main)).providers.kitsunerouter.apiKey).toBe("private-selected");
+    expect((await json("worker/.openclaw-work/openclaw.json")).models.providers.kitsunerouter.apiKey).toBe("private-selected");
+    expect(await fs.readdir(home)).toEqual(["worker"]);
+    vi.stubEnv("OPENCLAW_PROFILE", "../other");
+    expect((await reset(openclaw)).status).toBe(409);
+  });
+
+  it("publishes verified vision input on both catalogs while retaining hand-written limits, inline comments and opt-outs", async () => {
+    await put(clawFile, { agents: { list: [agent] } });
+    await put(alphaFile, `{"providers":{"kitsunerouter":{"baseUrl":"${local}","models":[
+      // my agent model
+      {"id":"openai/gpt-4o","input":["text"],"contextWindow":45678}
+    ]}}}`);
+    expect((await apply(openclaw, { apiKey: "chosen", model: "openai/gpt-4o" })).status).toBe(200);
+    const [main] = (await json(clawFile)).models.providers.kitsunerouter.models;
+    const [alpha] = (await json(alphaFile)).providers.kitsunerouter.models;
+    expect(main.input).toEqual(["text", "image"]);
+    expect(main.maxTokens).toBeGreaterThan(0);
+    expect(alpha).toMatchObject({ input: ["text"], contextWindow: 45678, maxTokens: main.maxTokens });
+    expect(await read(alphaFile)).toContain("// my agent model");
+  });
 
   it("retains separate agent keys, model details, unrelated providers and fallback settings; no host paths, credentials or agent metadata escape", async () => {
     const defaults = {

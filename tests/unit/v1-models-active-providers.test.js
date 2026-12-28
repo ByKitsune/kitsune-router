@@ -202,6 +202,8 @@ describe("account-scoped public discovery (#6172, #5997)", () => {
     expect(await nativeNames()).toEqual(names);
     await db.updateProviderConnection(all.id, { isActive: true });
     expect(await selected()).toContain("gemini/gemini-2.5-flash-lite");
+    expect(await nativeNames()).not.toContain("models/gemini-3.8-flash-tts");
+    await db.updateProviderConnection(all.id, { apiKey: "synthetic-unrestricted" });
     expect(await nativeNames()).toContain("models/gemini-3.8-flash-tts");
     await db.addCustomModel({ providerAlias: "gemini", id: "gemini-3.8-flash", caps: { maxInput: 12345, maxOutput: 4096 } });
     expect(await (await native("gemini-3.8-flash")).json()).toMatchObject({ inputTokenLimit: 12345, outputTokenLimit: 4096 });
@@ -210,6 +212,37 @@ describe("account-scoped public discovery (#6172, #5997)", () => {
     expect(await selected()).toEqual([paid]);
     expect((await native("gemini-4-neon")).status).toBe(404);
     expect((await model("gemini/gemini-4-neon")).status).toBe(404);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it("accepts full list resource names in detail without crossing owners, stale prefixes, or OAuth-only speech", async () => {
+    const speech = "gemini-3.8-flash-tts";
+    const model = "gemma-4-26b-a4b-it";
+    const ids = [speech, model, "gemini-embedding-2", "gemini-3.8-flash-lite-tts",
+      "gemini-4-carbon", "gemini-4-hydrogen", "gemini-nano-banana-3"];
+    const grant = await db.createProviderConnection({ provider: "gemini", authType: "oauth", name: "grant", accessToken: "synthetic-oauth",
+      providerSpecificData: { enabledModels: ids } });
+    for (const name of [speech, `gemini/${speech}`, `models/${speech}`, "gemini-embedding-2"]) {
+      expect((await native(name)).status).toBe(404);
+    }
+    await db.updateProviderConnection(grant.id, { isActive: false });
+    await db.createProviderConnection({ provider: "gemini", authType: "apikey", name: "unavailable-prefix", apiKey: "synthetic-primary",
+      providerSpecificData: { prefix: "primary-key", enabledModels: ids } });
+    await db.disableModels("primary-key", ["*"]);
+    const current = await db.createProviderConnection({ provider: "gemini", authType: "apikey", name: "allowed", apiKey: "synthetic-secondary",
+      providerSpecificData: { prefix: "second-key", enabledModels: ids } });
+    const { models } = await (await nativeList(request("/v1beta/models"))).json();
+    for (const id of ids) {
+      const row = models.find(model => model.name === `models/${id}`);
+      expect(row.supportedGenerationMethods).toContain("countTokens");
+      expect(await (await native(row.name)).json()).toEqual(row);
+      expect(await (await native(`MODELS/gemini/${id}`)).json()).toMatchObject({ ...row, name: `models/gemini/${id}` });
+      expect((await native(`models/models/${id}`)).status).toBe(404);
+    }
+    await db.updateProviderConnection(current.id, { isActive: false });
+    expect((await native(`models/${model}`)).status).toBe(404);
+    expect((await native(`models/${speech}`)).status).toBe(404);
+    expect((await native("models/gemini-embedding-2")).status).toBe(404);
     expect(upstream).not.toHaveBeenCalled();
   });
 

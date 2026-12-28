@@ -11,7 +11,7 @@ import selfhostedTts from "./selfhostedTts.js";
 import ollamaLocal from "./ollamaLocal.js";
 import { FORMAT_HANDLERS } from "./genericFormats.js";
 import { getTtsTransport, parseModelVoice } from "./_base.js";
-import { invalidSpeech } from "./parameters.js";
+import { deepgramSpeechOptions, invalidSpeech } from "./parameters.js";
 import { getProviderModels } from "../../config/providerModels.js";
 import { PROVIDER_MEDIA } from "../../providers/index.js";
 
@@ -48,10 +48,9 @@ export async function synthesizeViaConfig(provider, text, model, credentials, op
   // Deepgram's voice IS its model query parameter. The voices API can return
   // many more selectors than the examples in the static registry.
   if (cfg.format === "deepgram") {
-    if (!/^aura-[a-z0-9-]+$/i.test(model) || (defaultVoice && defaultVoice !== model)) {
-      return invalidSpeech("Select an Aura voice as the Deepgram model", "model");
-    }
-    return handler({ baseUrl: cfg.baseUrl, apiKey, text, modelId: model, ...getTtsTransport(credentials, options), responseFormat: options.responseFormat });
+    const deepgram = options.deepgram ?? deepgramSpeechOptions(model, options);
+    if (deepgram.success === false) return deepgram;
+    return handler({ baseUrl: cfg.baseUrl, apiKey, text, modelId: model, ...getTtsTransport(credentials, options), deepgram, responseFormat: options.responseFormat });
   }
   const { modelId, voiceId } = parseModelVoice(model, defaultModel, defaultVoice, ttsModels);
   if (options.audio) options.audio.model = modelId;
@@ -65,7 +64,8 @@ export async function synthesizeViaConfig(provider, text, model, credentials, op
       return invalidSpeech("Invalid Fish Audio reference ID", "voice");
     }
   }
-  return handler({ baseUrl: cfg.baseUrl, apiKey, text, modelId, voiceId, ...getTtsTransport(credentials, options), responseFormat: options.responseFormat });
+  return handler({ baseUrl: cfg.baseUrl, apiKey, text, modelId, voiceId, ...getTtsTransport(credentials, options),
+    responseFormat: options.responseFormat, speed: options.speed, fish: options.fish });
 }
 
 // Voice fetchers (used by /api/media-providers/tts/voices route)

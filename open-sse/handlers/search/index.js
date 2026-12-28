@@ -12,11 +12,12 @@ import { normalizeSearchResponse } from "./normalizers.js";
 import { handleChatSearch } from "./chatSearch.js";
 import { fetchPublic, fetchTrustedLocal } from "../../../src/shared/utils/ssrfGuard.js";
 import { getAccountRoutingPolicy, hasAccountProxyPolicy } from "../../utils/accountTransport.js";
-import { errorResponse, parseUpstreamError } from "../../utils/error.js";
+import { resolveConnectionProxyUrl } from "../../utils/proxyFetch.js";
+import { PROVIDER_MEDIA } from "../../providers/index.js";
 import { classifyProviderAccess } from "../../services/providerAccess.js";
-import { readWebBody } from "../fetch/webContent.js";
+import { classifyAvailabilityError } from "../../services/accountFallback.js";
+import { readWebBody, readWebError, webErrorResponse } from "../fetch/webContent.js";
 import { searchOptionError } from "./options.js";
-import { retryVetoed } from "../../config/accountTransport.js";
 
 const GLOBAL_TIMEOUT_MS = 15000;
 
@@ -57,17 +58,31 @@ function errorResult(status, error, errorScope, localFailure = false, diagnostic
     ...(errorScope ? { errorScope } : {}),
     ...(localFailure ? { localFailure: true } : {}),
     ...(diagnostics ? { diagnostics } : {}),
-    response: errorResponse(status, error)
   };
-  if (localFailure) result.response.headers.set("x-should-retry", "false");
+  result.response = webErrorResponse(result);
   return result;
 }
 
-export function getSearchAccountTransportFailure(credentials, providerConfig, proxyOptions = null) {
+// Only an explicit, non-strict account exclusion for the fixed public API
+// host authorizes direct pinned transport. Never infer an exclusion from a
+// missing pool URL, a relay or an endpoint supplied by the client/account.
+function excludedStaticEndpoint(credentials, policy, config, providerId) {
+  const endpoint = PROVIDER_MEDIA[providerId]?.searchConfig?.baseUrl;
+  if (!endpoint || endpoint !== config.baseUrl || config.authType !== "apikey" ||
+      credentials?.providerSpecificData?.baseUrl || !(credentials?.apiKey || credentials?.accessToken) ||
+      policy.strictProxy || policy.vercelRelayUrl || typeof policy.connectionNoProxy !== "string" ||
+      !policy.connectionNoProxy.trim() || resolveConnectionProxyUrl(endpoint, policy)) return false;
+  // An unresolved/invalid pool must not be mistaken for a host exclusion.
+  const proxy = URL.parse(resolveConnectionProxyUrl(endpoint, { ...policy, connectionNoProxy: "" }));
+  return !!proxy?.hostname && ["http:", "https:", "socks5:", "socks5h:"].includes(proxy.protocol);
+}
+
+export function getSearchAccountTransportFailure(credentials, providerConfig, proxyOptions = null, providerId) {
   if (!providerConfig) return null;
-  if (!hasAccountProxyPolicy(getAccountRoutingPolicy(credentials)) &&
-      !(proxyOptions && hasAccountProxyPolicy(getAccountRoutingPolicy(null, proxyOptions)))) return null;
-  return errorResult(502, "[ProxyFetch] Configured account proxy cannot preserve guarded search URL safety; this search transport is unavailable for that account.", "request", true);
+  const policy = getAccountRoutingPolicy(credentials);
+  if (!(proxyOptions && hasAccountProxyPolicy(getAccountRoutingPolicy(null, proxyOptions))) &&
+      (!hasAccountProxyPolicy(policy) || excludedStaticEndpoint(credentials, policy, providerConfig, providerId))) return null;
+  return errorResult(502, "[ProxyFetch] Guarded search requires pinned DNS. The configured proxy or relay cannot provide it; no request was sent.", "request", true);
 }
 
 /** Wrap a success payload. */
@@ -104,7 +119,9 @@ async function tryDedicatedProvider({ provider, providerConfig, body, credential
 
   let url, init;
   try {
-    ({ url, init } = buildSearchRequest({ id: provider.id, ...providerConfig }, params));
+    const request = buildSearchRequest({ ...providerConfig, id: provider.id }, params);
+    ({ url, init } = request);
+    if (request.rpcId) params.rpcId = request.rpcId;
   } catch (err) {
     return { success: false, status: 400, localFailure: true, error: err?.message || "Invalid search request" };
   }
@@ -127,13 +144,18 @@ async function tryDedicatedProvider({ provider, providerConfig, body, credential
     const resp = await guardedFetch(url, { ...init, headers: sanitizeHeaders(init.headers), signal: requestSignal },
       { maxRedirects: 0, sameOriginRedirects: true });
     if (!resp.ok) {
-      const diagnostics = await parseUpstreamError(resp, { provider: provider.id }, null, { signal: requestSignal });
-      const status = resp.status >= 400 ? diagnostics.statusCode : 502;
+      const failure = await readWebError(resp, provider.id, requestSignal);
       log?.error?.("SEARCH", `${provider.id} returned ${resp.status}`);
-      return { success: false, status, error: `Search returned HTTP ${status}`, diagnostics,
-        localFailure: retryVetoed(resp) || diagnostics.noReplay || diagnostics.requestScoped || resp.status <= 400 || resp.status === 403 || resp.status === 422 };
+      // A balance denial reported as 429 is not a transient rate limit.
+      if (!failure.localFailure && failure.status === 429 && classifyAvailabilityError(429, failure.diagnostics).kind === "billing") {
+        return { ...failure, status: 503, error: "Insufficient balance", diagnostics: { code: "insufficient_credits", type: "billing_error" } };
+      }
+      return { ...failure, error: `Search returned HTTP ${failure.status}` };
     }
     const data = JSON.parse(await readWebBody(resp, requestSignal, timeout));
+    // A stale MCP response is not evidence about this account, even if it
+    // carries a typed error. Correlate before any policy classification.
+    if (params.rpcId && (data?.jsonrpc !== "2.0" || data.id !== params.rpcId)) throw new Error("Unmatched search tool result");
     const denial = classifyProviderAccess(provider.id, resp.status, data);
     if (denial) return { success: false, status: denial.status, error: denial.message, diagnostics: denial, localFailure: true };
     const normalized = normalizeSearchResponse(provider.id, data, params.query, params.searchType, params);
@@ -177,6 +199,9 @@ async function tryDedicatedProvider({ provider, providerConfig, body, credential
     const isTimeout = controller.signal.aborted || err?.name === "AbortError" || err?.code === "media_body_timeout";
     const status = isTimeout ? 504 : 502;
     const error = isTimeout ? "Upstream timeout" : "Search unavailable or invalid upstream response";
+    if (provider.id === "searxng" && !isTimeout) {
+      log?.warn?.("SEARCH", "Check SEARXNG_URL and JSON search availability. Private endpoints require a verified unforwarded local caller and no proxy or endpoint override.");
+    }
     log?.error?.("SEARCH", `${provider.id} | ${error}`);
     return { success: false, status, error, localFailure: true };
   } finally {
@@ -197,7 +222,8 @@ async function tryDedicatedProvider({ provider, providerConfig, body, credential
  */
 export async function handleSearchCore({ body, provider, providerConfig, credentials, log, signal, proxyOptions = null, trustedLocal = false, observeUsage }) {
   if (signal?.aborted) return errorResult(499, "Client closed request", "request", true);
-  const routingFailure = getSearchAccountTransportFailure(credentials, providerConfig, proxyOptions);
+  const routingFailure = getSearchAccountTransportFailure(credentials, providerConfig, proxyOptions,
+    body.provider_options?.baseUrl ? undefined : provider.id);
   if (routingFailure) return routingFailure;
 
   // 1. Sanitize query
@@ -222,6 +248,7 @@ export async function handleSearchCore({ body, provider, providerConfig, credent
       provider: provider.id,
       query: clean,
       maxResults: body.max_results,
+      contentOptions: body.content_options,
       model: body.model || provider.searchViaChat.defaultModel,
       observeUsage,
       credentials,

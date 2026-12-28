@@ -1,4 +1,12 @@
 {
+  "Add all active models": "Lisää kaikki aktiiviset mallit",
+  "Add by ID": "Lisää tunnuksella",
+  "All pages": "Kaikki sivut",
+  "Average": "Keskiarvo",
+  "Provider default": "Palveluntarjoajan oletus",
+  "Release notes": "Julkaisutiedot",
+  "Upstream API": "Palveluntarjoajan API",
+  "Weekly": "Viikoittain",
   "Cancel": "Peruuta",
   "Delete": "Poista",
   "Edit": "Muokkaa",

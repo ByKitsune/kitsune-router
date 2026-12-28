@@ -48,6 +48,25 @@ function toolChunks() {
 
 const expectedTool = { id: "call_real", type: "function", function: { name: "lookup", arguments: args } };
 
+describe("metered Chat frames are cumulative snapshots, not additive deltas", () => {
+  it.each(["sync", "forced", "buffered"])("merges output-first details and honors a final zero correction via %s", async mode => {
+    const raw = wire([
+      chat({ content: "answer" }, null, { usage: { completion_tokens: 5, completion_tokens_details: { reasoning_tokens: 2 }, cost: 0.3 } }),
+      chat({}, "stop", { usage: { prompt_tokens: 19, prompt_tokens_details: { cached_tokens: 11, audio_tokens: 1 } } }),
+      { choices: [], usage: { prompt_tokens: 13, prompt_tokens_details: { cached_tokens: 0 }, cost: 0 } },
+    ]);
+    const opts = { providerResponse: new Response(source(raw), { headers: { "content-type": "text/event-stream" } }),
+      provider: "offline", model: "wire-model", targetFormat: F.OPENAI, sourceFormat: F.OPENAI,
+      body: { model: "wire-model", messages: [] }, stream: false, requestStartTime: Date.now(), appendLog() {},
+      reqLogger: { logProviderResponse() {}, logConvertedResponse() {} } };
+    const handler = mode === "forced" ? handleForcedSSEToJson : handleNonStreamingResponse;
+    const result = mode === "sync" ? parseSSEToOpenAIResponse(raw, "wire-model") : await (await handler(opts)).response.json();
+    expect(result.usage).toMatchObject({ ...usage, cost: 0, completion_tokens_details: { reasoning_tokens: 2 },
+      prompt_tokens_details: { cached_tokens: 0, audio_tokens: 1 } });
+    expect(result.usage.token_counts_partial).not.toBe(true);
+  });
+});
+
 describe("Chat placeholder handling while aggregating SSE to JSON", () => {
   it.each([undefined, null, ""])("does not invent tools from empty placeholder fields (%s)", empty => {
     const result = parseSSEToOpenAIResponse(wire([
@@ -135,7 +154,7 @@ describe("complete tool turns mislabeled stop by compatible Chat providers (#619
     return { events, raw, status: complete.mock.calls[0][3] };
   }
 
-  async function reply(sourceFormat, transport, finish_reason = "stop", calls = [expectedTool], extra = {}) {
+  async function reply(sourceFormat, transport, finish_reason = "stop", calls = [expectedTool], extra = {}, status = 200) {
     const content = "Checking now.";
     const message = { role: "assistant", content, tool_calls: calls };
     const chunks = toolChunks();
@@ -150,7 +169,8 @@ describe("complete tool turns mislabeled stop by compatible Chat providers (#619
       body: { model: "wire-model", messages: [] }, stream: false, requestStartTime: Date.now(),
       trackDone: vi.fn(), appendLog: vi.fn(), reqLogger: { logProviderResponse: vi.fn(), logConvertedResponse: vi.fn() },
     });
-    expect(result.response.status).toBe(200);
+    expect(result.response.status).toBe(status);
+    if (status !== 200) expect(result.response.headers.get("x-should-retry")).toBe("false");
     return result.response.json();
   }
 
@@ -259,13 +279,25 @@ describe("complete tool turns mislabeled stop by compatible Chat providers (#619
       .toEqual(["stop"]);
     expect(chatOutput.events.at(-1)).toMatchObject({ choices: [], usage });
     const messages = await live(chunks, F.CLAUDE);
-    expect(messages.events.filter(event => event.type === "message_delta")).toMatchObject([{ delta: { stop_reason: "end_turn" } }]);
+    const interrupted = refusal || terminal.native_finish_reason;
+    const stop = terminal.native_finish_reason === "max_tokens" ? "max_tokens" : "refusal";
+    if (interrupted) {
+      expect(messages.events.filter(event => event.type === "message_delta")).toMatchObject([{ delta: { stop_reason: stop } }]);
+    } else {
+      expect(messages.events.at(-1)).toMatchObject({ type: "error", error: { code: "malformed_function_call" } });
+      expect(messages.events.some(event => event.type === "message_stop")).toBe(false);
+    }
 
     const fromSSE = await convertSSEToOpenAIResponse(source(wire(chunks)), "fallback");
     expect(fromSSE.choices[0]).toMatchObject({ finish_reason: "stop", message: { tool_calls: calls } });
     const json = { choices: [{ message: { refusal, tool_calls: calls }, finish_reason: "stop", ...terminal }] };
     expect(translateNonStreamingResponse(json, F.OPENAI, F.OPENAI).choices[0].finish_reason).toBe("stop");
-    expect(translateNonStreamingResponse(json, F.OPENAI, F.CLAUDE).stop_reason).toBe("end_turn");
+    if (interrupted) {
+      expect(translateNonStreamingResponse(json, F.OPENAI, F.CLAUDE).stop_reason).toBe(stop);
+    } else {
+      expect(() => translateNonStreamingResponse(json, F.OPENAI, F.CLAUDE))
+        .toThrow(expect.objectContaining({ code: "malformed_function_call" }));
+    }
   });
 
   it("retains a typed refusal across aggregation instead of promoting the following tool", async () => {
@@ -334,8 +366,8 @@ describe("complete tool turns mislabeled stop by compatible Chat providers (#619
   it("does not promote incomplete calls or provider failures", async () => {
     const incomplete = await reply(F.OPENAI, "json", "stop", [expectedTool, { id: "unresolved", function: {} }]);
     expect(incomplete.choices[0].finish_reason).toBe("stop");
-    const failed = await reply(F.OPENAI, "json", "stop", [expectedTool], { native_finish_reason: "network_error" });
-    expect(failed.choices[0].finish_reason).toBe("stop");
-    expect((await reply(F.OPENAI, "json", "error")).choices[0].finish_reason).toBe("error");
+    const failed = await reply(F.OPENAI, "json", "stop", [expectedTool], { native_finish_reason: "network_error" }, 502);
+    expect(failed.error.code).toBe("upstream_generation_failed");
+    expect((await reply(F.OPENAI, "json", "error", [expectedTool], {}, 502)).error.code).toBe("upstream_generation_failed");
   });
 });

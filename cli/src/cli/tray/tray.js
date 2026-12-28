@@ -12,7 +12,7 @@ function reportTrayError(options, error) {
   let failure = error?.message ? error : new Error(String(error || "Tray startup failed"));
   if (process.platform === "darwin" && (error?.code === "EBADARCH" || error?.errno === -86 ||
       /(?:error -86|bad cpu type|EBADARCH)/i.test(failure.message))) {
-    failure = new Error("The installed tray executable is incompatible with this Mac. The Intel tray requires Rosetta 2 on Apple Silicon. Use --foreground without a tray.");
+    failure = new Error("The installed tray executable is incompatible with this Mac. The Intel tray requires Rosetta 2 on Apple Silicon. Use --no-tray for the terminal menu or --foreground for supervision.");
   }
   if (typeof options.onError === "function") options.onError(failure);
   else process.stderr.write(`[kitsunerouter] tray failed to start: ${failure.message}\n`);
@@ -25,16 +25,20 @@ function ownedTrayProcess(instance) {
 
 function watchTrayReadiness(instance, options, promiseReady) {
   let ready = false, stopped = false;
-  const child = ownedTrayProcess(instance);
+  let child;
   const cancel = () => {
     stopped = true;
     clearTimeout(timer);
     child?.off?.("error", fail);
     child?.off?.("exit", exited);
+    child?.off?.("close", exited);
     if (stopWatchingTray === cancel) stopWatchingTray = null;
   };
   const acknowledge = () => {
     if (ready || stopped) return;
+    // Some adapters publish their process handle only at the native handshake.
+    watchChild();
+    if (stopped) return;
     ready = true;
     clearTimeout(timer);
     // Keep watching the actual child after startup. A dead icon must never
@@ -49,12 +53,17 @@ function watchTrayReadiness(instance, options, promiseReady) {
   const exited = (code, signal) => fail(new Error(`Tray process exited ${ready ? "after startup" : "before startup"} (${signal || code})`));
   const timer = setTimeout(() => fail(new Error(`No tray startup handshake within ${TRAY_READY_TIMEOUT_MS}ms`)), TRAY_READY_TIMEOUT_MS);
   stopWatchingTray = cancel;
-  child?.once?.("error", fail);
-  child?.once?.("exit", exited);
-  if (child && (child.exitCode != null || child.signalCode != null)) {
-    exited(child.exitCode, child.signalCode);
-    return;
+  function watchChild() {
+    if (child) return;
+    child = ownedTrayProcess(instance);
+    if (!child) return;
+    child.once?.("error", fail);
+    child.once?.("exit", exited);
+    child.once?.("close", exited);
+    if (child.exitCode != null || child.signalCode != null) exited(child.exitCode, child.signalCode);
   }
+  watchChild();
+  if (stopped) return;
   try {
     if (promiseReady) Promise.resolve(instance.ready()).then(acknowledge, fail);
     else { instance.onReady(acknowledge); instance.onError(fail); }
@@ -94,7 +103,7 @@ function isTraySupported() {
 
 /**
  * Initialize system tray with menu
- * @param {Object} options - { port, onQuit, onOpenDashboard, onReady, onError }
+ * @param {Object} options - { host, port, smol, onQuit, onOpenDashboard, onReady, onError }
  * @returns {Object|null} tray instance or null if not supported/failed
  */
 function initTray(options) {
@@ -158,7 +167,9 @@ function handleClick(index, options, onAutostartToggle) {
     const enabled = getAutostartEnabled();
     try {
       const { enableAutoStart, disableAutoStart } = require("./autostart");
-      const changed = enabled ? disableAutoStart() : enableAutoStart();
+      const changed = enabled ? disableAutoStart() : enableAutoStart(undefined, {
+        host: options.host, port, smol: options.smol, dataDir: process.env.DATA_DIR,
+      });
       if (changed) onAutostartToggle(getAutostartEnabled());
       else process.stderr.write("[kitsune-router] Could not change auto-start. Check the startup record and permissions.\n");
     } catch (e) {}

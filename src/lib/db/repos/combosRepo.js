@@ -45,6 +45,25 @@ function checkName(db, name, id) {
   }
 }
 
+function nextVersion(previous, now = Date.now()) {
+  const before = Date.parse(previous);
+  return new Date(before >= now ? before + 1 : now).toISOString();
+}
+
+function assertCurrent(row, expected) {
+  if (expected && (row.name !== expected.name || row.createdAt !== expected.createdAt || row.updatedAt !== expected.updatedAt)) {
+    throw Object.assign(new Error("Combo changed"), { code: "COMBO_CHANGED" });
+  }
+}
+
+function checkPreset(db, name) {
+  const settings = parseJson(db.get("SELECT data FROM settings WHERE id = 1")?.data);
+  if (db.get("SELECT 1 FROM kv WHERE scope = 'modelAliases' AND key = ?", [name]) ||
+      [settings?.comboStrategies, settings?.comboAttemptBudget].some(map => map && Object.hasOwn(map, name))) {
+    throw Object.assign(new Error("Name is already in use"), { code: "COMBO_PRESET_CONFLICT" });
+  }
+}
+
 function rewriteReferences(db, row, nextName, updatedAt) {
   const deleting = nextName === null;
   const inUse = () => {
@@ -65,10 +84,11 @@ function rewriteReferences(db, row, nextName, updatedAt) {
     }
     return changed;
   };
-  for (const parent of db.all("SELECT id, models FROM combos WHERE id <> ? AND instr(models, ?) > 0", [row.id, row.name])) {
+  for (const parent of db.all("SELECT id, models, updatedAt FROM combos WHERE id <> ? AND instr(models, ?) > 0", [row.id, row.name])) {
     const models = parseJson(parent.models);
     if (rewriteList(models, "fullModel")) {
-      db.run("UPDATE combos SET models = ?, updatedAt = ? WHERE id = ?", [stringifyJson(models), updatedAt, parent.id]);
+      const version = nextVersion(parent.updatedAt, Date.parse(updatedAt));
+      db.run("UPDATE combos SET models = ?, updatedAt = ? WHERE id = ?", [stringifyJson(models), version, parent.id]);
     }
   }
 
@@ -108,7 +128,7 @@ function rewriteReferences(db, row, nextName, updatedAt) {
   }
 }
 
-export async function createCombo(data) {
+export async function createCombo(data, { preset = false } = {}) {
   const db = await getAdapter();
   const now = new Date().toISOString();
   const combo = {
@@ -117,6 +137,7 @@ export async function createCombo(data) {
   };
   db.transaction(() => {
     checkName(db, combo.name, combo.id);
+    if (preset) checkPreset(db, combo.name);
     db.run(`INSERT INTO combos(id, name, kind, models, createdAt, updatedAt) VALUES(?, ?, ?, ?, ?, ?)`,
       [combo.id, combo.name, combo.kind, stringifyJson(combo.models), combo.createdAt, combo.updatedAt]);
     bumpScopeRevisions(db, ["combos"]);
@@ -125,13 +146,16 @@ export async function createCombo(data) {
   return combo;
 }
 
-export async function updateCombo(id, data) {
+export async function updateCombo(id, data, { expected } = {}) {
   const db = await getAdapter();
   let result = null;
   db.transaction(() => {
     const row = db.get(`SELECT * FROM combos WHERE id = ?`, [id]);
     if (!row) return;
-    result = { ...rowToCombo(row), ...data, id, updatedAt: new Date().toISOString() };
+    assertCurrent(row, expected);
+    result = rowToCombo(row);
+    for (const key of ["name", "models", "kind"]) if (Object.hasOwn(data, key)) result[key] = data[key];
+    result.updatedAt = nextVersion(row.updatedAt);
     if (row.name !== result.name) {
       checkName(db, result.name, row.id);
       rewriteReferences(db, row, result.name, result.updatedAt);
@@ -144,12 +168,13 @@ export async function updateCombo(id, data) {
   return result;
 }
 
-export async function deleteCombo(id) {
+export async function deleteCombo(id, { expected } = {}) {
   const db = await getAdapter();
   let removed = false;
   db.transaction(() => {
-    const row = db.get("SELECT id, name FROM combos WHERE id = ?", [id]);
+    const row = db.get("SELECT id, name, createdAt, updatedAt FROM combos WHERE id = ?", [id]);
     if (!row) return;
+    assertCurrent(row, expected);
     rewriteReferences(db, row, null);
     removed = (db.run("DELETE FROM combos WHERE id = ?", [id])?.changes ?? 0) > 0;
     bumpScopeRevisions(db, ["combos"]);

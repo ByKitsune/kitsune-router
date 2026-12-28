@@ -439,8 +439,8 @@ describe("autoDetectFilter (extras)", () => {
 
 describe("safeApply", () => {
   it("returns input if filter throws", () => {
-    diagnostics.expectWarn("[rtk] warning: filter 'anonymous' panicked — passing through raw output: boom");
-    const out = safeApply(() => { throw new Error("boom"); }, "hello");
+    diagnostics.expectWarn("[rtk] warning: filter 'anonymous' panicked — passing through raw output");
+    const out = safeApply(() => { throw new Error("private tool output"); }, "hello");
     expect(out).toBe("hello");
   });
   it("returns input if filter returns non-string", () => {

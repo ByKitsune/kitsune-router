@@ -61,6 +61,13 @@ async function get(headers = {}) {
 }
 
 describe("custom-server peer header sanitizing", () => {
+  it("keeps framework revalidation controls outside the public request boundary", async () => {
+    const headers = await get({ "x-prerender-revalidate": "fixture", "x-prerender-revalidate-if-generated": "1", "if-none-match": "fixture-tag" });
+    expect(headers["x-prerender-revalidate"]).toBeUndefined();
+    expect(headers["x-prerender-revalidate-if-generated"]).toBeUndefined();
+    expect(headers["if-none-match"]).toBe("fixture-tag");
+  });
+
   it("generates only the canonical peer trust token at boot", () => {
     expect(process.env.KITSUNE_ROUTER_PEER_TOKEN).toMatch(/^[0-9a-f]{48}$/);
     expect(process.env.NINEROUTER_PEER_TOKEN).toBeUndefined();

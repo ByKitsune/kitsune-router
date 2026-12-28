@@ -2,29 +2,31 @@ import { translateResponse, initState } from "../translator/index.js";
 import { toResponsesUsage } from "../translator/concerns/responsesUsage.js";
 import { FORMATS, isGoogleFormat } from "../translator/formats.js";
 import { appendRequestLog } from "@/lib/usageDb.js";
-import { extractUsage, mergeUsage, mergeUsageSnapshot, hasValidUsage, estimateInputTokens, estimateOutputTokens, formatUsage, logUsage, COLORS } from "./usageTracking.js";
+import { mergeUsageSnapshot, hasValidUsage, estimateInputTokens, estimateOutputTokens, formatUsage, logUsage, COLORS } from "./usageTracking.js";
 import { codexQuotaCode, codexQuotaResetAtMs } from "./codexQuota.js";
 import { ACCESS_DECISION } from "../services/providerAccess.js";
+import { compactionFailure, hasCompactionTrigger } from "../services/compact.js";
 import { OPENCODE_QUOTA } from "./opencodeQuota.js";
 import { PROVIDERS } from "../config/providers.js";
 import { hasValuableContent, hasSemanticContent, hasChatDeltaText, normalizeResponseIdentity, formatSSE } from "./streamHelpers.js";
 import { createResponsesStreamState, isOpenAIResponsesTerminalEvent } from "./responsesStreamHelpers.js";
+import { grokCliCompletionFailure, grokCliContext, observeGrokCliOutput } from "../translator/response/grok-cli.js";
 import { createSSEParser, parseSSEEvent, streamEventPayload, createEventTransform, SSE_COMPLETION_GRACE_MS, SSE_LIMITS } from "./sse.js";
 import { isCodeBuddy } from "../config/codebuddy.js";
 import { normalizeCodeBuddyFrame } from "./codebuddyStream.js";
+import { acceptsChatEnvelope, unwrapChatEnvelope } from "./compatibleChat.js";
 import { extractReasoningText, captureResponsesReasoning } from "../translator/concerns/reasoning.js";
 import { captureResponsesText } from "../translator/concerns/responsesText.js";
 import { normalizeTypedContent } from "../translator/concerns/typedContent.js";
-import { visitRequestMedia } from "../translator/concerns/requestMedia.js";
-import { isExplicitToolMediaPart } from "../translator/concerns/multimodal.js";
 import { openAIContentToGeminiParts } from "../translator/concerns/googleResponseParts.js";
 import { normalizeGeminiFrame, observeGeminiFinish } from "../translator/concerns/googleResponse.js";
 import { CLAUDE_BLOCK, OPENAI_FINISH } from "../translator/schema/index.js";
 import { decloakStreamChunk } from "./claudeCloaking.js";
 import { decloakOpenAIChunk, restoreOpenAIToolNameDeltas } from "./toolCompressor.js";
 import { sanitizeClientError } from "./clientErrors.js";
-import { extractResponseError, geminiResponseError, responseErrorToClient } from "../translator/concerns/responseError.js";
-import { geminiFinishReason, geminiGenerationFailure, malformedGeminiCallFailure, responsesSchemaError } from "../translator/concerns/finishReason.js";
+import { googleErrorAccounting } from "./error.js";
+import { chatChoiceFailure, extractResponseError, geminiResponseError, responseErrorToClient } from "../translator/concerns/responseError.js";
+import { geminiFinishReason, geminiGenerationFailure, malformedFunctionCallFailure, responsesSchemaError } from "../translator/concerns/finishReason.js";
 import { unsupportedResponseMedia } from "../translator/concerns/responseMedia.js";
 import { getResponseServiceTier } from "../providers/serviceTiers.js";
 import { normalizeChatDeltaFields, discardEmptyChatToolDeltas, createChatToolIdentityBuffer } from "./chatDelta.js";
@@ -40,7 +42,6 @@ export { SSE_DONE, SSE_HEADERS, SSE_HEADERS_NO_BUFFER };
 const sharedEncoder = new TextEncoder();
 
 const responsesFormat = format => format === FORMATS.OPENAI_RESPONSES || format === FORMATS.CODEX;
-const failedReasons = new Set(["network_error", "error", "server_error", "timeout"]);
 
 const googleUsageOf = chunk => geminiUsageMetadata(chunk.response) || geminiUsageMetadata(chunk);
 
@@ -75,12 +76,12 @@ export function buildAbortedOpenAITerminalBytes(model) {
 }
 
 
-function hasCompleteChatTools(evidence, sourceFormat) {
+function hasCompleteChatTools(evidence) {
   if (!evidence?.tools?.size || evidence.blocked) return false;
   if (evidence.complete !== undefined) return evidence.complete;
   for (const tool of evidence.tools.values()) {
     const call = chatToolSnapshot(tool);
-    if (tool.invalid || (sourceFormat === FORMATS.CLAUDE && call.custom) || !isCompleteChatTool(call)) {
+    if (tool.invalid || !isCompleteChatTool(call)) {
       evidence.complete = false;
       return false;
     }
@@ -165,28 +166,24 @@ export function createSSEStream(options = {}) {
   } : null;
   if (state) state.declaredToolNames = new Set((body?.tools || []).flatMap(tool => tool.functionDeclarations?.map(fn => fn.name) || [tool.function?.name || tool.name]).filter(Boolean));
   if (state && targetFormat === FORMATS.OPENAI && isGoogleFormat(sourceFormat)) state.deferGeminiTools = true;
-  const responses = responsesFormat(targetFormat) ? createResponsesStreamState({ collectOutput: passthrough }) : null;
+  const grok = provider === "grok-cli" && responsesFormat(targetFormat) ? grokCliContext(body, toolNameMap, sourceFormat) : null;
+  const responses = responsesFormat(targetFormat) ? createResponsesStreamState({
+    collectOutput: passthrough, publicCodex: provider === "codex" && sourceFormat !== FORMATS.CODEX, grokCli: !!grok,
+  }) : null;
+  const requireCompaction = passthrough && !!responses && hasCompactionTrigger(body);
   const googleInput = isGoogleFormat(targetFormat);
   const openGoogleCandidates = googleInput ? new Set() : null;
   const parseOptions = googleInput ? { allowGoogleBatch: true } : undefined;
   const codeBuddy = targetFormat === FORMATS.OPENAI && isCodeBuddy(provider);
+  const wrappedChat = acceptsChatEnvelope(provider, targetFormat);
   const parser = createSSEParser({ mode: targetFormat === FORMATS.OLLAMA || (codeBuddy && options.ndjson) ? "ndjson" : "sse",
     allowIndentedData: googleInput, responses: Boolean(responses) });
-  // Codex histories can be large even with text-only tool results. Capture
-  // their scalar before yielding; other text streams can defer estimation.
-  let estimateBody = body;
-  let inputEstimate;
-  if (body) {
-    let snapshot = provider === "codex";
-    if (!snapshot) visitRequestMedia(body, part => { snapshot ||= isExplicitToolMediaPart(part); });
-    if (snapshot) {
-      inputEstimate = estimateInputTokens(body);
-      estimateBody = null;
-    }
-  }
+  // A caller can remain connected for minutes. Retain the fallback scalar,
+  // not an entire history or its attachments. Real provider usage still wins.
+  const inputEstimate = body && !requireCompaction ? estimateInputTokens(body) : 0;
   const responseIdentity = {};
   const toolNameDeltas = { names: new Map(), frames: [] };
-  const chatToolIdentities = createChatToolIdentityBuffer();
+  const chatToolIdentities = createChatToolIdentityBuffer({ messages: sourceFormat === FORMATS.CLAUDE });
   const declaredWireNames = toolNameMap?.size > 0 ? new Set([...toolNameMap.keys(), ...(wireToolNames || [])]) : null;
   const contentChunks = [];
   const thinkingChunks = [];
@@ -226,7 +223,6 @@ export function createSSEStream(options = {}) {
   let deferredTrailerChars = 0;
   let trailerHasInput = false;
   let trailerHasOutput = false;
-  let partialChatUsage = false;
 
   const finishedChoices = new Set();
   const upstreamFinishedChoices = new Set();
@@ -254,11 +250,7 @@ export function createSSEStream(options = {}) {
     actualServiceTier = getResponseServiceTier(chunk, undefined, provider) ?? actualServiceTier;
     const next = mergeUsageSnapshot(usage, chunk);
     if (!next || next === usage) return false;
-    estimateBody = null;
     usage = next;
-    if (sourceFormat === FORMATS.CLAUDE && targetFormat === FORMATS.OPENAI && chunk.usage) {
-      partialChatUsage = chunk.usage.prompt_tokens === undefined || chunk.usage.completion_tokens === undefined;
-    }
     return true;
   };
   const accumulateContent = (parsed, eventName) => {
@@ -295,7 +287,16 @@ export function createSSEStream(options = {}) {
     const quota = provider === "codex" && streamErrorStatus === 429 ? codexQuotaCode(error) : null;
     providerAccessFailure = error?.[ACCESS_DECISION];
     streamErrorCode = quota || error?.[OPENCODE_QUOTA] || (providerAccessFailure ? error.code : null);
-    requestScopedFailure = failure?.requestScoped === true;
+    // A missing terminal, invalid framing or a failed translation is an
+    // attempt failure, not an upstream decision about the credential.
+    requestScopedFailure = !failure || failure.requestScoped === true || failure.noReplay === true ||
+      (grok && failure.error?.requestScoped === true) || (requireCompaction && !quota);
+    const trace = sseStream.diagnostics;
+    if (trace) {
+      trace.failed = true;
+      trace.failureStatus = streamErrorStatus;
+      trace.cause ||= failure ? "provider_error" : "missing_terminal";
+    }
     if (quota) streamErrorResetsAtMs = codexQuotaResetAtMs(error);
     if (googleInput || error?.[OPENCODE_QUOTA]) {
       if (Number.isFinite(failure?.resetsAtMs)) streamErrorResetsAtMs = failure.resetsAtMs;
@@ -309,25 +310,32 @@ export function createSSEStream(options = {}) {
       if (data?.response?.error) data.response.error = sanitizeClientError(data.response.error, { providerIds: [provider] });
       return chunk;
     }
-    // A rejected attempt may echo its entire request alongside the error.
-    // Rebuild that rejection from trusted status fields, not a shallow spread.
+    // An upstream failure can echo instructions, input, headers and even
+    // debug data inside usage. Only project the terminal's public fields.
+    if (responses && responsesFormat(sourceFormat) && (data.type === "error" || data.type === "response.failed")) {
+      const error = sanitizeClientError(failure.error, { providerIds: [provider], status: failure.status });
+      const measured = data.response?.usage ?? failure.usage;
+      const report = toResponsesUsage(measured, true);
+      const cost = reportedUsageCost(measured);
+      const receipt = report || (cost !== undefined ? {} : null);
+      if (cost !== undefined) receipt.cost = cost;
+      let payload;
+      if (data.type === "error") {
+        payload = failure.flat ? { ...error, type: "error" } : { type: "error", error };
+        if (receipt) payload.usage = receipt;
+      } else {
+        const id = responses.responseId || data.response?.id;
+        payload = { type: "response.failed", response: {
+          ...(id && { id }), status: "failed", error, ...(receipt && { usage: receipt }),
+          ...(responseModel && { model: responseModel }),
+        } };
+      }
+      if (Number.isSafeInteger(data.sequence_number) && data.sequence_number >= 0) payload.sequence_number = data.sequence_number;
+      return data === chunk ? payload : { event: data.type, data: payload };
+    }
     if (failure.error?.[ACCESS_DECISION] || failure.error?.[OPENCODE_QUOTA] || failure.requestScoped || failure.claudeAccessFailure) {
-      const native = responses && responsesFormat(sourceFormat);
-      const sequenced = native && Number.isSafeInteger(data.sequence_number) && data.sequence_number >= 0;
-      if (native && data.type === "error") {
-        // Preserve a typed Responses error, not the provider's entire event.
-        const error = sanitizeClientError(failure.error, { providerIds: [provider], status: failure.status });
-        const payload = failure.flat ? { ...error, type: "error" } : { type: "error", error };
-        const report = toResponsesUsage(failure.usage, true);
-        if (report) payload.usage = report;
-        if (sequenced) payload.sequence_number = data.sequence_number;
-        return data === chunk ? payload : { event: "error", data: payload };
-      }
       const item = responseErrorToClient(sourceFormat, failure, responses ?? state ?? {});
-      if (item?.event && item.data) {
-        if (sequenced) item.data.sequence_number = data.sequence_number;
-        return data === chunk ? item.data : item;
-      }
+      if (item?.event && item.data) return data === chunk ? item.data : item;
       return data === chunk ? item : { ...chunk, data: item };
     }
     // Untyped 400 responses are request errors, not generic server faults.
@@ -358,7 +366,9 @@ export function createSSEStream(options = {}) {
       if (responses.usage && !failure.requestScoped && !failure.error?.[ACCESS_DECISION] && !failure.error?.[OPENCODE_QUOTA]) {
         item.data.response.usage = responses.usage;
       }
-      if (responses.nextSequence !== undefined) item.data.sequence_number = responses.nextSequence;
+      if (responses.nextSequence !== undefined) item.data.sequence_number = failure.replacedSequence ?? responses.nextSequence;
+    } else if (!responses && item?.data?.response && Number.isSafeInteger(state?.seq)) {
+      item.data.sequence_number = deferredClientTerminals.get("terminal")?.item?.data?.sequence_number ?? state.seq;
     }
     return item;
   };
@@ -367,7 +377,9 @@ export function createSSEStream(options = {}) {
   let pendingGoogleBatch = null;
   const parseEvent = event => {
     const parsed = streamEventPayload(event, parseSSEEvent(event, parseOptions));
+    sseStream.diagnostics?.event(parsed.type || event.event, parsed);
     if (codeBuddy) return normalizeCodeBuddyFrame(parsed);
+    if (wrappedChat) return unwrapChatEnvelope(parsed, event);
     if (responses) return responses.observe(event.event, parsed, event.data.length, eventIterator);
     return googleInput ? normalizeGeminiFrame(parsed) : parsed;
   };
@@ -384,15 +396,16 @@ export function createSSEStream(options = {}) {
     return null;
   };
   const captureBatchUsage = (batch, failure) => {
-    if (failure?.usage) captureUsage({ usage: failure.usage });
-    else for (const frame of batch) captureUsage(normalizeGeminiFrame(frame));
+    const report = failure?.usage || googleErrorAccounting(batch)?.usage;
+    if (report) captureUsage({ usage: report });
   };
   const captureEventUsage = event => {
     const data = event.data.trim();
     if (!data || data === "[DONE]") return !data;
     const parsed = parseEvent(event);
     if (!parsed) {
-      captureUsage(responses.terminal);
+      if (responses.terminal) captureUsage(responses.terminal);
+      else if (responses.usage) captureUsage({ usage: responses.usage });
       return !responses.hasFinalUsage;
     }
     const batch = googleBatch(parsed);
@@ -418,7 +431,7 @@ export function createSSEStream(options = {}) {
     }
     return {
       content: contentChunks.join(""), thinking: thinkingChunks.join(""),
-      usage: usage || state?.usage || (totalContentLength > 0 ? formatUsage(inputEstimate ??= estimateInputTokens(estimateBody),
+      usage: usage || state?.usage || (!requireCompaction && totalContentLength > 0 ? formatUsage(inputEstimate,
         estimateOutputTokens(totalContentLength), passthrough ? FORMATS.OPENAI : sourceFormat) : null),
       ...(actualServiceTier ? { actualServiceTier } : {}), ttftAt,
     };
@@ -463,6 +476,11 @@ export function createSSEStream(options = {}) {
   const emit = (controller, text) => {
     reqLogger?.appendConvertedChunk?.(text);
     controller.enqueue(sharedEncoder.encode(text));
+    const trace = sseStream.diagnostics;
+    if (trace) {
+      trace.emitted++;
+      if (clientTerminalSeen && trace.terminalIndex == null) trace.terminalIndex = trace.emitted;
+    }
   };
   const emitDone = controller => {
     if (streamDoneSent || !(sourceFormat === FORMATS.OPENAI || responsesFormat(sourceFormat))) return;
@@ -569,6 +587,14 @@ export function createSSEStream(options = {}) {
     delete data.prompt_filter_results;
     if (onStreamComplete && !chatToolDetails) accumulateToolCalls(toolCallStore, data);
     if (terminal) {
+      // The shared observer has now reconciled output_item.done and any
+      // deferred receipt. A normal answer cannot stand in for compact state.
+      if (requireCompaction) {
+        const invalid = compactionFailure(data.response);
+        if (invalid) return fail(invalid.error.message, controller, {
+          ...invalid, usage: responses.usage, replacedSequence: data.sequence_number,
+        });
+      }
       if (data.type === "response.failed" && responsesSchemaError(data.response?.error?.code)) {
         markFailed(data.response.error.message, extractResponseError(data));
       }
@@ -578,6 +604,10 @@ export function createSSEStream(options = {}) {
     if (!disposed) emit(controller, formatClientSSE(item, eventName));
   };
   const translate = async (parsed, controller, eventName = null, truncated = false) => {
+    if (grok && parsed && responses.terminal && isOpenAIResponsesTerminalEvent(eventName, parsed)) {
+      const invalid = grokCliCompletionFailure(parsed.response, grok);
+      if (invalid) return fail(invalid.error.message, controller, { ...invalid, usage: responses.usage });
+    }
     if (passthrough) { await emitClientChunk(parsed, controller, eventName, truncated); return; }
     const translated = translateResponse(targetFormat, sourceFormat, parsed, state);
     if (translated?._openaiIntermediate) for (const item of translated._openaiIntermediate) reqLogger?.appendOpenAIChunk?.(formatSSE(item, FORMATS.OPENAI));
@@ -605,6 +635,9 @@ export function createSSEStream(options = {}) {
     if (finished || disposed) return;
     clearCompletionTimer();
     deferredNative = null;
+    // A late failure replaces the withheld success in its original slot.
+    const withheld = deferredClientTerminals.get("terminal")?.item?.data?.sequence_number;
+    if (!responses && state && Number.isSafeInteger(withheld)) state.seq = withheld;
     deferredClientTerminals.clear();
     deferredClientTrailers.length = 0;
     chatToolIdentities.clear();
@@ -612,8 +645,8 @@ export function createSSEStream(options = {}) {
     discardPendingTools();
     await finalizeStream();
     if (disposed) return;
+    clientTerminalSeen = true;
     if (sourceFormat === FORMATS.OPENAI && !failure) {
-      clientTerminalSeen = true;
       emit(controller, formatClientSSE(buildAbortedOpenAITerminal(model)));
     } else {
       const info = failure || { error: { type: "stream_error", code: "stream_disconnected", message }, status: 502 };
@@ -626,14 +659,14 @@ export function createSSEStream(options = {}) {
       } else {
         emit(controller, formatClientSSE(terminal));
       }
-      clientTerminalSeen = true;
     }
     await finish(controller);
   };
   const invalidEvent = (error, controller) => {
     if (error?.code === "usage_acceptance_failed") throw error;
-    if (error?.code === "malformed_function_call" && (googleInput || isGoogleFormat(sourceFormat))) {
-      const failure = malformedGeminiCallFailure();
+    if (sseStream.diagnostics) sseStream.diagnostics.cause = error instanceof RangeError ? "event_limit" : "invalid_event";
+    if (error?.code === "malformed_function_call") {
+      const failure = malformedFunctionCallFailure();
       return fail(failure.error.message, controller, failure);
     }
     return fail(error instanceof RangeError ? "Upstream stream event exceeds limit" : "Invalid upstream stream event", controller);
@@ -645,7 +678,10 @@ export function createSSEStream(options = {}) {
     completionWork = (async () => {
       let identityChunks;
       try { identityChunks = chatToolIdentities.flushCompleted(); }
-      catch { return fail("Upstream tool call closed without a complete identity", controller); }
+      catch (error) {
+        if (error.code === "malformed_function_call") return invalidEvent(error, controller);
+        return fail("Upstream tool call closed without a complete identity", controller);
+      }
       for (const parsed of identityChunks) {
         await controller.ready();
         if (disposed || finished) return;
@@ -694,9 +730,9 @@ export function createSSEStream(options = {}) {
           if (finalUsage) data.response.usage = finalUsage;
           else delete data.response.usage;
         } else if (actualUsage && sourceFormat === FORMATS.CLAUDE && data.type === "message_delta") {
-          // Messages exposes one trailer. A partial final Chat frame on its
-          // own would erase counters from the preceding frame.
-          data.usage = partialChatUsage ? toClaudeUsage(actualUsage, "openai") : state?.claudeUsage || state?.usage || data.usage;
+          // The translator retains explicit zero corrections to cache buckets
+          // emitted in message_start. Do not rebuild them from a sparse tail.
+          data.usage = state?.claudeUsage || toClaudeUsage(actualUsage, "openai") || data.usage;
         }
         await controller.ready();
         if (disposed || finished) return;
@@ -727,6 +763,7 @@ export function createSSEStream(options = {}) {
     const data = event.data.trim();
     if (!data && !resolvedChunk) return;
     if (data === "[DONE]") {
+      sseStream.diagnostics?.event("[DONE]");
       // Cancellation during a backpressured terminal flush must not inspect
       // bytes beyond this attempt's sentinel.
       eventIterator?.return();
@@ -742,7 +779,7 @@ export function createSSEStream(options = {}) {
           if (upstreamFinishedChoices.has(index)) continue;
           const evidence = generatedChatChoices.get(index);
           if (!evidence || evidence.legacyFunction ||
-            (evidence.tools ? !hasCompleteChatTools(evidence, sourceFormat) : !evidence.hasOutput)) {
+            (evidence.tools ? !hasCompleteChatTools(evidence) : !evidence.hasOutput)) {
             complete = false;
             break;
           }
@@ -767,9 +804,10 @@ export function createSSEStream(options = {}) {
     }
     let parsed = resolvedChunk || parseEvent(event);
     if (!parsed) {
-      // A pending Responses completion owns its usage trailer. Do not
-      // translate a second terminal or leak a bare usage object before it.
-      captureUsage(responses.terminal);
+      // Private provider frames do not occupy a client sequence number.
+      // Retain their accounting without exposing a bare usage object.
+      if (responses.terminal) captureUsage(responses.terminal);
+      else if (responses.usage) captureUsage({ usage: responses.usage });
       if (responses.hasFinalUsage) await flushDeferred(controller);
       return;
     }
@@ -789,6 +827,7 @@ export function createSSEStream(options = {}) {
           if (disposed || finished) return;
         }
         if (failure) {
+          if (sseStream.diagnostics) sseStream.diagnostics.terminalReceived = true;
           captureBatchUsage(batch, failure);
           await fail(failure.error.message, controller, failure);
         }
@@ -798,23 +837,12 @@ export function createSSEStream(options = {}) {
     normalizeChatDeltaFields(parsed);
     discardEmptyChatToolDeltas(parsed);
     if (Array.isArray(parsed.choices) && !parsed.error && parsed.type !== "error") {
-      for (const choice of parsed.choices) {
-        const error = choice?.error || choice?.delta?.error;
-        if (error) {
-          captureUsage(parsed);
-          // Chat chunk metadata can echo caller fields. Only the error owns
-          // a quota deadline, just as in the buffered response path.
-          const failure = extractResponseError({ error, usage: parsed.usage }, provider);
-          await fail(failure.error.message, controller, failure);
-          return;
-        }
-        if (!choice || typeof choice !== "object" || Array.isArray(choice) ||
-            failedReasons.has(choice.native_finish_reason) || failedReasons.has(choice.finish_reason) ||
-            (choice.finish_reason != null && choice.finish_reason !== "" && (typeof choice.finish_reason !== "string" || !choice.finish_reason.trim()))) {
-          captureUsage(parsed);
-          await fail("Upstream stream failed", controller);
-          return;
-        }
+      const choiceFailure = chatChoiceFailure(parsed, provider);
+      if (choiceFailure) {
+        captureUsage(parsed);
+        if (choiceFailure.error.code === "upstream_generation_failed") await fail("Upstream stream failed", controller);
+        else await fail(choiceFailure.error.message, controller, choiceFailure);
+        return;
       }
     }
     if (!identityResolved && Array.isArray(parsed.choices) && (chatToolIdentities.hasPending() || parsed.choices.some(choice => choice.delta?.tool_calls?.length)) &&
@@ -830,20 +858,24 @@ export function createSSEStream(options = {}) {
     const accountingChunk = !parsed.type && event.event && targetFormat !== FORMATS.OPENAI ? { ...parsed, type: event.event } : parsed;
     // Translator state can mutate its usage. Keep that copy separate from accounting.
     if (captureUsage(accountingChunk) && state) {
-      state.usage = mergeUsage(state.usage, extractUsage(accountingChunk));
+      state.usage = { ...usage };
     }
     const failure = upstreamFailure(parsed) || unsupportedResponseMedia(targetFormat, sourceFormat, parsed);
     if (failure) {
+      if (sseStream.diagnostics) sseStream.diagnostics.terminalReceived = true;
       if (responses && responsesFormat(sourceFormat) && (parsed.type === "response.failed" || parsed.type === "error")) {
         markFailed(failure.error.message, failure);
         await finalizeStream();
         if (disposed) return;
-        emit(controller, formatClientSSE(parsed, eventName));
         clientTerminalSeen = true;
+        emit(controller, formatClientSSE(parsed, eventName));
         await finish(controller);
       } else await fail(failure.error.message || "Upstream stream failed", controller, failure);
       return;
     }
+    // Keep reading through a malformed item for the real terminal receipt,
+    // but never forward a rejected call or close it as an executable tool.
+    if (grok && !responses.terminal && !observeGrokCliOutput(grok, parsed)) return;
     if (responses && parsed.choices?.length) {
       await fail("Unexpected Chat payload in Responses stream", controller);
       return;
@@ -887,7 +919,7 @@ export function createSSEStream(options = {}) {
         }
         // Only Chat and Messages need this repair. Responses uses the real
         // stop to distinguish a final answer after a tool from a preamble.
-        if (chatToolDetails && choice.finish_reason === OPENAI_FINISH.STOP && hasCompleteChatTools(evidence, sourceFormat)) {
+        if (chatToolDetails && choice.finish_reason === OPENAI_FINISH.STOP && hasCompleteChatTools(evidence)) {
           choice.finish_reason = OPENAI_FINISH.TOOL_CALLS;
         }
       }
@@ -909,6 +941,7 @@ export function createSSEStream(options = {}) {
         : isTerminalPayload(parsed, targetFormat, eventName);
     if (googleInput && state) state.googleStreamPending = openGoogleCandidates.size > 0;
     if (chatInput || nativeTerminal) inputTerminalSeen = Boolean(nativeTerminal);
+    if (nativeTerminal && sseStream.diagnostics) sseStream.diagnostics.terminalReceived = true;
     if (chatInput && !nativeTerminal) completionDeadline = null;
     const googleUsage = googleInput && googleUsageOf(parsed);
     if (nativeTerminal && !chatInput && ((responses && !responses.hasFinalUsage) || (googleInput && !hasCompleteGeminiUsage(googleUsage)))) {
@@ -945,7 +978,7 @@ export function createSSEStream(options = {}) {
         trailerHasOutput ||= chatTrailer.completion_tokens !== undefined || chatTrailer.output_tokens !== undefined;
         // Replaying a withheld ID-less call also visits handleEvent. Only the
         // actual trailer can trigger a flush, never the flush's own replay.
-        if (trailerHasInput && trailerHasOutput && hasHeldFinish()) return flushDeferred(controller);
+        if (sourceFormat !== FORMATS.CLAUDE && trailerHasInput && trailerHasOutput && hasHeldFinish()) return flushDeferred(controller);
       }
       armCompletion(controller);
     }
@@ -1018,6 +1051,7 @@ export function createSSEStream(options = {}) {
   void sseStream.whenClosed.then(dispose);
   sseStream.getStreamSnapshot = getStreamSnapshot;
   sseStream.isTerminal = () => finished;
+  sseStream.hasClientTerminal = () => clientTerminalSeen;
   sseStream.onTerminal = listener => { if (finished) listener(); else terminalListeners.add(listener); return () => terminalListeners.delete(listener); };
   sseStream.dispose = dispose;
   sseStream.abortTerminalBytes = message => {

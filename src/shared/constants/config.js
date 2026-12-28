@@ -76,8 +76,8 @@ export const QUOTA_AUTOPING_CONFIG = {
       resetAtDriftMs: 30000,
       minPingIntervalMs: 600000,
       skipWhenBlockingQuotaExhausted: true,
-      // Use the lightweight Codex route with supported zero reasoning effort.
-      pingModel: "gpt-6-luna",
+      // Select an eligible account model from its live catalog at dispatch.
+      pingMaxTokens: 16,
       pingText: "hi",
       pingInstructions: "Reply with OK.",
       pingReasoningEffort: "none",

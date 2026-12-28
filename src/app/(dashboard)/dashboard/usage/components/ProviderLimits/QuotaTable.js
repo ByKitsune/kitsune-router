@@ -2,8 +2,7 @@
 
 import { useMemo, useState, useSyncExternalStore } from "react";
 import { formatResetTime, getQuotaVisibilityKey, getRemainingPercentage } from "./utils";
-import { onLocaleChange, translate } from "@/i18n/runtime";
-import { readDisplayLocale } from "@/shared/constants/locales";
+import { getCurrentLocale, onLocaleChange, translate } from "@/i18n/runtime";
 
 const serverLocale = () => "en";
 const PAGE_SIZE = 10;
@@ -35,7 +34,7 @@ function formatters(locale) {
 }
 
 function quotaValues(row, remaining, provider, format) {
-  if (row.isCreditBalance) return [translate("Remaining balance"), format.amount(row.balance, row.unit)];
+  if (row.isCreditBalance) return [row.unavailable ? translate("Unavailable") : translate("Remaining balance"), format.amount(row.balance, row.unit)];
   if (row.isSpend) return [translate("Reported spend"), format.amount(row.used, row.unit)];
   const used = format.amount(row.used, row.unit);
   if (row.unlimited) return [row.used == null ? "" : translate("{used} used", { used }), translate("Unlimited")];
@@ -96,7 +95,7 @@ function Activity({ activity, format }) {
 
 export default function QuotaTable({ quotas = [], provider, now, onHideQuota, saving, activity }) {
   const [requestedPage, setPage] = useState(1);
-  const locale = useSyncExternalStore(onLocaleChange, readDisplayLocale, serverLocale);
+  const locale = useSyncExternalStore(onLocaleChange, getCurrentLocale, serverLocale);
   const format = useMemo(() => formatters(locale), [locale]);
   const totalPages = Math.max(1, Math.ceil(quotas.length / PAGE_SIZE));
   const page = Math.min(requestedPage, totalPages);
@@ -113,10 +112,12 @@ export default function QuotaTable({ quotas = [], provider, now, onHideQuota, sa
       )}
       <div className="divide-y divide-border-subtle">
         {quotas.slice(start, start + PAGE_SIZE).map(row => {
-          const remaining = getRemainingPercentage(row);
-          const [amount, value] = quotaValues(row, remaining, provider, format);
-          const colors = color(remaining);
+          const name = row.quotaType === "weekly" ? translate("Weekly") : row.name;
           const countdown = formatResetTime(row.resetAt, now);
+          const expired = row.resetAt != null && countdown === "-";
+          const remaining = expired ? null : getRemainingPercentage(row);
+          const [amount, value] = expired ? ["", translate("Not reported")] : quotaValues(row, remaining, provider, format);
+          const colors = color(remaining);
           const reset = Date.parse(row.resetAt);
           const deadline = Number.isFinite(reset) ? format.date.format(reset) : null;
           const resetLabel = countdown === "-"
@@ -125,7 +126,10 @@ export default function QuotaTable({ quotas = [], provider, now, onHideQuota, sa
 
           return (
             <div key={getQuotaVisibilityKey(row)} className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-2 gap-y-1.5 px-1 py-2 text-xs @min-[26rem]:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)_auto_auto]">
-              <span className="col-start-1 row-start-1 min-w-0 font-medium text-text-main [overflow-wrap:anywhere] @min-[26rem]:row-span-2">{row.name}</span>
+              <span className="col-start-1 row-start-1 min-w-0 font-medium text-text-main [overflow-wrap:anywhere] @min-[26rem]:row-span-2">
+                {name}
+                {row.isActive === false && <span className="block text-[11px] font-normal text-text-muted">Inactive</span>}
+              </span>
               <span className={`col-start-2 row-start-1 max-w-36 text-right font-semibold [overflow-wrap:anywhere] @min-[26rem]:col-start-3 ${colors.text}`}>{value}</span>
               {onHideQuota && (
                 <button
@@ -134,14 +138,14 @@ export default function QuotaTable({ quotas = [], provider, now, onHideQuota, sa
                   onClick={() => onHideQuota(row)}
                   className="col-start-3 row-start-1 inline-flex size-10 items-center justify-center rounded-md text-text-muted hover:bg-surface-2 hover:text-text-main focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-50 sm:size-8 @min-[26rem]:col-start-4 @min-[26rem]:row-span-2"
                   title="Hide this quota row"
-                  aria-label={translate("Hide quota {name}", { name: row.name })}
+                  aria-label={translate("Hide quota {name}", { name })}
                 >
                   <span aria-hidden="true" className="material-symbols-outlined text-[17px]">visibility_off</span>
                 </button>
               )}
               {remaining !== null && (
                 <div
-                  role="meter" aria-label={translate("{name} remaining", { name: row.name })}
+                  role="meter" aria-label={translate("{name} remaining", { name })}
                   aria-valuenow={remaining} aria-valuemin={0} aria-valuemax={100} aria-valuetext={value}
                   className="col-span-full row-start-2 h-1.5 overflow-hidden rounded-full bg-surface-3 @min-[26rem]:col-span-1 @min-[26rem]:col-start-2 @min-[26rem]:row-start-1"
                 >

@@ -145,8 +145,8 @@ describe("OpenAI cache writes on consumed SSE accounting/forwarding paths", () =
   });
 
   it("keeps provisional Responses speed out of accounting and recognizes a confirmed fallback", async () => {
-    const created = { type: "response.created", response: { id: "resp_cache", status: "in_progress", service_tier: "priority" } };
     const completed = { type: "response.completed", response: nativeBody(nativeUsage()) };
+    const created = { type: "response.created", response: { id: completed.response.id, status: "in_progress", service_tier: "priority" } };
     const convert = terminal => convertResponsesStreamToJson(new Response([created, terminal]
       .map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("")).body);
     expect(await convert(completed)).not.toHaveProperty("service_tier");

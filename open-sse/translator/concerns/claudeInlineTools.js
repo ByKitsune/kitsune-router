@@ -19,7 +19,9 @@ function followsUserTurn(item) {
   }
   if (item?.role !== ROLE.USER || (item.type && item.type !== RESPONSES_ITEM.MESSAGE)) return false;
   return typeof item.content === "string" ? !!item.content.trim() : Array.isArray(item.content) && item.content.some(part =>
-    part?.type === RESPONSES_ITEM.INPUT_TEXT && typeof part.text === "string" && part.text.trim());
+    ((part?.type === RESPONSES_ITEM.INPUT_TEXT || part?.type === CLAUDE_BLOCK.TEXT) && typeof part.text === "string" && part.text.trim()) ||
+    (part?.type === RESPONSES_ITEM.INPUT_IMAGE && part.image_url) ||
+    (part?.type === RESPONSES_ITEM.INPUT_FILE && part.file_data));
 }
 
 // Only the official API-key adapter has no second, OAuth-specific name mapping.
@@ -44,6 +46,7 @@ export function stageClaudeInlineTools(body, provider, rawHeaders) {
   for (const index of staged) {
     const content = body.input[index].tools.map((tool, position) => ({
       [CLAUDE_INLINE_FUNCTION]: { tool, param: `input.${index}.tools.${position}.parameters` },
+      ...(tool.cache_control != null ? { cache_control: tool.cache_control } : {}),
     }));
     body.input[index] = { type: RESPONSES_ITEM.MESSAGE, role: ROLE.DEVELOPER, content };
   }

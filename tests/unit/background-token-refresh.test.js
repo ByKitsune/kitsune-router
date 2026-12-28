@@ -83,6 +83,15 @@ describe("selectConnectionsNeedingRefresh", () => {
     expect(list[0].id).toBe("c1");
   });
 
+  it("keeps scanning due grants after an API-key-only provider with imported OAuth fields", async () => {
+    const { selectConnectionsNeedingRefresh } = await import("../../src/sse/services/backgroundTokenRefresh.js");
+    const due = selectConnectionsNeedingRefresh([
+      conn({ id: "unavailable", provider: "openai" }),
+      conn({ id: "supported" }),
+    ], NOW);
+    expect(due.map(connection => connection.id)).toEqual(["supported"]);
+  });
+
   it("skips connection expiring in 2 hours", async () => {
     const { selectConnectionsNeedingRefresh } = await import(
       "../../src/sse/services/backgroundTokenRefresh.js"

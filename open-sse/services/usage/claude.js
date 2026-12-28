@@ -78,15 +78,21 @@ function claudeWindows(data) {
   }
   if (data.limits != null && !Array.isArray(data.limits)) return {};
   for (const limit of data.limits || []) {
-    if (limit?.kind === "session" || limit?.kind === "weekly") {
-      const key = limit.kind === "session" ? "session (5h)" : "weekly (7d)";
-      if (limit.scope != null || (limit.group != null && limit.group !== limit.kind)) quotas[key] = null;
+    if (limit?.kind === "session" || limit?.kind === "weekly" || limit?.kind === "weekly_all") {
+      const session = limit.kind === "session";
+      const key = session ? "session (5h)" : "weekly (7d)";
+      const scope = limit.scope;
+      const scoped = scope != null && (typeof scope !== "object" || Array.isArray(scope)
+        || Object.entries(scope).some(([key, value]) => !["model", "surface"].includes(key) || value != null));
+      if (scoped || (limit.group != null && limit.group !== (session ? "session" : "weekly"))) quotas[key] = null;
       else add(key, limit, limit.percent);
     } else if (limit?.kind === "weekly_scoped") {
       const displayName = limit.scope?.model?.display_name;
       const model = typeof displayName === "string" && displayName.trim().toLowerCase();
       if (!model || !/^[a-z0-9][a-z0-9 _.()-]{0,79}$/.test(model)) quotas["weekly (7d)"] = null;
-      else add(`weekly ${model} (7d)`, limit, limit.percent);
+      else if (limit.scope.surface != null || (limit.group != null && limit.group !== "weekly")) {
+        quotas[`weekly ${model} (7d)`] = null;
+      } else add(`weekly ${model} (7d)`, limit, limit.percent);
     }
   }
   return quotas;
@@ -168,7 +174,9 @@ async function getClaudeUsageLegacy(accessToken, proxyOptions, signal) {
     const settingsDenial = usageDenial(settingsResponse);
     if (settingsDenial) return settingsDenial;
     const settings = settingsResponse.data;
-    if (!settings || settings.error != null) return { message: "Claude usage unavailable. The API may require admin permissions." };
+    if (settingsResponse.status !== 200 || !settings || settings.error != null || settings.success === false) {
+      return { message: "Claude usage unavailable. The API may require admin permissions." };
+    }
 
     if (settings.organization_id) {
       const response = await fetchQuotaJson(
@@ -180,10 +188,11 @@ async function getClaudeUsageLegacy(accessToken, proxyOptions, signal) {
       const denial = usageDenial(response);
       if (denial) return denial;
       const usage = response.data;
-      if (usage && usage.error == null) {
+      if (response.status === 200 && usage && usage.error == null && usage.success !== false) {
         return {
           plan: settings.plan || "Unknown",
           organization: settings.organization_name,
+          organizationUsage: true,
           quotas: usage,
         };
       }

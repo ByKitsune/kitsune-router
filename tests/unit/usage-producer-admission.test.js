@@ -8,8 +8,8 @@ vi.mock("@/lib/localDb", () => ({ getSettings: async () => ({}), isApiKeyRequire
 vi.mock("@/sse/services/model.js", () => ({
   getModelInfo: async model => model.includes("embedding")
     ? { provider: "openai-compatible-producer", model: "embedding-fixture" }
-    : { provider: "codex", model: "gpt-5.6-sol-image" },
-  getComboModels: async model => model === "image-combo" ? ["cx/gpt-5.6-sol-image", "cx/gpt-5.6-sol-image"] : null,
+    : { provider: "codex", model: "gpt-5.5-image" },
+  getComboModels: async model => model === "image-combo" ? ["cx/gpt-5.5-image", "cx/gpt-5.5-image"] : null,
 }));
 vi.mock("@/sse/services/auth.js", () => ({
   getProviderCredentials: async () => ({ connectionId: "producer-account", apiKey: "synthetic-upstream", accessToken: "synthetic-access", _writeFence: state.fence, providerSpecificData: { baseUrl: "http://127.0.0.1:1/v1" } }),
@@ -143,7 +143,7 @@ describe("direct producers acknowledge durable acceptance rather than synchronou
     state.commit = false;
     const pending = producer === "embeddings"
       ? embeddings(request("/v1/embeddings", { model: "fixture/embedding", input: "hello" }))
-      : images(request("/v1/images/generations", { model: "cx/gpt-5.6-sol-image", prompt: "fixture" }));
+      : images(request("/v1/images/generations", { model: "cx/gpt-5.5-image", prompt: "fixture" }));
     const response = await pending;
     expect(response.status).toBe(503);
     expect((await response.json()).error.code).toBe("STALE_CONNECTION_WRITE");
@@ -176,7 +176,7 @@ describe("direct producers acknowledge durable acceptance rather than synchronou
     const text = 'event: response.output_item.done\ndata: {"item":{"type":"image_generation_call","result":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQWQAAAAASUVORK5CYII="}}\n\n'
       + 'event: response.completed\ndata: {"response":{"usage":{"input_tokens":3,"output_tokens":5,"input_tokens_details":{"cached_tokens":1}}}}\n\n';
     state.upstream = async () => new Response(text, { headers: { "content-type": "text/event-stream" } });
-    const req = request("/v1/images/generations", { model: "cx/gpt-5.6-sol-image", prompt: "fixture" });
+    const req = request("/v1/images/generations", { model: "cx/gpt-5.5-image", prompt: "fixture" });
     if (stream) req.headers.set("accept", "text/event-stream");
     let accept;
     state.beforeAccept = () => new Promise(resolve => { accept = resolve; });
@@ -204,7 +204,7 @@ describe("direct producers acknowledge durable acceptance rather than synchronou
       + 'event: response.completed\ndata: {"response":{"usage":{"input_tokens":3,"output_tokens":5}}}\n\n';
     state.upstream = async () => new Response(text, { headers: { "content-type": "text/event-stream" } });
     state.fail = true;
-    const req = request("/v1/images/generations", { model: "cx/gpt-5.6-sol-image", prompt: "fixture" });
+    const req = request("/v1/images/generations", { model: "cx/gpt-5.5-image", prompt: "fixture" });
     if (stream) req.headers.set("accept", "text/event-stream");
     const response = await images(req);
     const body = await response.text();
@@ -222,7 +222,7 @@ describe("direct producers acknowledge durable acceptance rather than synchronou
     const cancel = vi.fn();
     const source = new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode(frame)); if (terminal === "failed") controller.close(); }, cancel }, { highWaterMark: 0 });
     state.upstream = async () => new Response(source, { headers: { "content-type": "text/event-stream" } });
-    const req = request("/v1/images/generations", { model: "cx/gpt-5.6-sol-image", prompt: "fixture" });
+    const req = request("/v1/images/generations", { model: "cx/gpt-5.5-image", prompt: "fixture" });
     if (terminal === "cancelled") req.headers.set("accept", "text/event-stream");
     const response = await images(req);
     if (terminal === "failed") expect(response.status).toBe(502);
@@ -403,7 +403,24 @@ describe("native Gemini bounded observation and terminal resource ownership", ()
     expect(outbox()).toHaveLength(1);
   });
 
-  it.each([undefined, { promptTokenCount: 0, candidatesTokenCount: 0, totalTokenCount: 0 }, { ...metadata, estimated: true }])("does not manufacture native usage %#", async usageMetadata => {
+  it("accepts a measured zero on complete native delivery but ignores the same streaming placeholder on disconnect", async () => {
+    const usageMetadata = { promptTokenCount: 0, candidatesTokenCount: 0, totalTokenCount: 0 };
+    const prefix = `data: ${JSON.stringify({ usageMetadata })}\n\n`;
+    state.upstream = async () => new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode(prefix)); },
+    }), { headers: { "content-type": "text/event-stream" } });
+    const reader = (await dispatchNative({ sse: true })).body.getReader();
+    await reader.read();
+    await reader.cancel("caller left");
+    expect(outbox()).toEqual([]);
+    state.upstream = async () => Response.json({
+      candidates: [{ content: { parts: [{ inlineData: { data: "AAE=", mimeType: "audio/L16" } }] } }], usageMetadata,
+    });
+    await (await dispatchNative()).text();
+    expect(outbox()).toMatchObject([{ status: "success", tokens: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 } }]);
+  });
+
+  it.each([undefined, { totalTokenCount: 0 }, { ...metadata, estimated: true }])("does not manufacture native usage %#", async usageMetadata => {
     state.upstream = async () => Response.json({ candidates: [{ content: { parts: [{ text: "no usage" }] } }], usageMetadata });
     await (await dispatchNative()).text();
     expect(state.calls).toEqual([]);

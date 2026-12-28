@@ -62,6 +62,7 @@ describe("Claude 2.1.346 production OAuth endpoint contract", () => {
     });
     expect(claude.mapTokens(tokens)).toEqual({
       accessToken: "fixture-access", refreshToken: "fixture-refresh", expiresIn: 3600, scope: undefined,
+      lastRefreshAt: expect.stringMatching(/Z$/),
     });
   });
 

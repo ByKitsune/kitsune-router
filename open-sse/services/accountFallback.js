@@ -1,10 +1,13 @@
 import {
-  ERROR_RULES, CLIENT_REFUSAL_TEXTS, BACKOFF_CONFIG, TRANSIENT_COOLDOWN_MS, MAX_RATE_LIMIT_COOLDOWN_MS,
+  ERROR_RULES, ERROR_TYPES, CLIENT_REFUSAL_TEXTS, BACKOFF_CONFIG, TRANSIENT_COOLDOWN_MS, MAX_RATE_LIMIT_COOLDOWN_MS,
   FALLBACK_SCOPE, NON_RETRYABLE_ROUTER_CODES, REQUEST_SAFETY_ERROR_CODES, GROQ_REQUEST_TOKEN_BUDGET_CODE,
   CODEX_SUBSCRIPTION_SHARING_QUOTA_CODE, CONTEXT_OVERFLOW, REQUEST_REFUSAL_CODES, REQUEST_REFUSAL_PATTERN,
 } from "../config/errorConfig.js";
 import { getModelUpstreamId, getModelQuotaFamily, PROVIDER_ID_TO_ALIAS } from "../config/providerModels.js";
+import { CODEX_REVIEW_SUFFIX } from "../providers/models/helpers.js";
+import { stripThinkingSuffix } from "../translator/concerns/thinkingUnified.js";
 import { googleRpcError } from "./googleEligibility.js";
+import { parseHttpDate, parseQuotaTimestamp } from "../utils/quotaTimestamp.js";
 import { hasExplicitVeto, retryVetoed } from "../config/accountTransport.js";
 
 const QUOTA_CODES = new Set(["rate_limit", "rate_limit_exceeded", "quota_exceeded", "quota_exhausted", "insufficient_quota", "usage_limit_reached", "resource_exhausted", "too_many_requests", CODEX_SUBSCRIPTION_SHARING_QUOTA_CODE]);
@@ -19,7 +22,30 @@ function unquotedDiagnostic(message) {
   return message.replace(/"(?:\\[\s\S]|[^"\\])*(?:"|\\?$)|(?<![\p{L}\p{N}])'(?:\\[\s\S]|[^'\\])*(?:'|\\?$)|`(?:\\[\s\S]|[^`\\])*(?:`|\\?$)|“[^”]*(?:”|$)|‘[^’]*(?:’|$)/gu, " ");
 }
 
-function errorEvidence(value, diagnostics = {}) {
+const INVALID_MODEL_IDS = new Set(["INVALID_MODEL_ID", "invalid_model_id"]);
+const INVALID_MODEL_MESSAGE = /^invalid model(?: id)?(?:\. please select a different model to continue)?(?:\.|\.\.\.)?$/i;
+const LOW_CREDIT_MESSAGE = /^(?:usage credits too low|(?:your )?credit balance is too low(?: to access the anthropic api(?:\. please go to plans & billing to upgrade or purchase credits)?)?)\.?$/i;
+
+// These two native 400s have different scopes. Match only the complete error,
+// before redaction could clip contradictory parameters or policy diagnostics.
+export function classifySpecificBadRequest(body) {
+  const wrapped = body?.error != null;
+  if (wrapped && ((body.type != null && body.type !== "error")
+    || Object.keys(body).some(key => !["type", "error", "request_id"].includes(key)))) return null;
+  const error = wrapped ? body.error : body;
+  const message = typeof error === "string" ? error.trim() : typeof error?.message === "string" ? error.message.trim() : "";
+  if (typeof error !== "string" && (!error || typeof error !== "object" || Array.isArray(error)
+    || (error.type != null && error.type !== "invalid_request_error")
+    || Object.keys(error).some(key => !["type", "code", "message", "reason", "request_id"].includes(key) && error[key] != null))) return null;
+  if (INVALID_MODEL_IDS.has(error.code) || INVALID_MODEL_IDS.has(error.reason)) {
+    if ((error.code != null && !INVALID_MODEL_IDS.has(error.code)) || (error.reason != null && !INVALID_MODEL_IDS.has(error.reason))
+      || (error.message != null && !INVALID_MODEL_MESSAGE.test(message))) return null;
+    return ERROR_TYPES[404];
+  }
+  return error.code == null && error.reason == null && LOW_CREDIT_MESSAGE.test(message) ? ERROR_TYPES[402] : null;
+}
+
+function errorEvidence(value, diagnostics, status) {
   let source = value;
   if (typeof value === "string" && /^\s*(?:upstream error:\s*|\[\d{3}\]:\s*)?(?:\{|\[\s*[{"])/i.test(value)) {
     // Never scan an unrecognized/partial JSON document as prose: it may
@@ -30,6 +56,10 @@ function errorEvidence(value, diagnostics = {}) {
     }
   }
   const veto = hasExplicitVeto(source);
+  // Core supplies its own diagnostics from the bounded, original document.
+  // Direct fallback callers can also supply that document themselves.
+  if (diagnostics == null && status === 400) diagnostics = classifySpecificBadRequest(source);
+  diagnostics ??= {};
   if (source && typeof source === "object") source = googleRpcError(source) || source;
   const scalar = value => typeof value === "string" ? value.trim().toLowerCase() : "";
   const rawCode = diagnostics.code ?? source?.code ?? source?.error_code;
@@ -83,8 +113,8 @@ export function isRequestRefusal(errorText, diagnostics = {}) {
   return refusalEvidence(errorEvidence(errorText, diagnostics));
 }
 
-export function isRequestValidationError(status, errorText, diagnostics = {}) {
-  return validationEvidence(Number(status), errorEvidence(errorText, diagnostics));
+export function isRequestValidationError(status, errorText, diagnostics) {
+  return validationEvidence(Number(status), errorEvidence(errorText, diagnostics, Number(status)));
 }
 
 function isNativeContextOverflow(status, { message, type, code }) {
@@ -119,9 +149,9 @@ function validationEvidence(status, evidence, unquoted) {
   return /\b(?:invalid|unsupported|unknown|unrecognized|unexpected|missing|malformed)\s+(?:(?:request|input|body)\s+)?(?:role|parameter|param|field|value|argument|property|enum|messages?|json)\b|\b(?:role|parameter|param|field|argument|property|enum|messages?)\s+(?:is |was )?(?:invalid|unsupported|unknown|not allowed|not supported|must\b)|\b(?:improperly formed request|expected one of|received value)\b/i.test(message);
 }
 
-export function classifyAvailabilityError(status, errorText, diagnostics = {}) {
+export function classifyAvailabilityError(status, errorText, diagnostics) {
   const statusCode = Number(status);
-  const evidence = errorEvidence(errorText, diagnostics);
+  const evidence = errorEvidence(errorText, diagnostics, statusCode);
   const text = unquotedDiagnostic(evidence.message).toLowerCase();
   if (validationEvidence(statusCode, evidence, text)) return { statusCode, kind: null };
   return availabilityEvidence(statusCode, evidence, text);
@@ -152,14 +182,13 @@ export function retryAfterDateMs(value, now = Date.now()) {
     // Reject it before a caller turns it into an ISO deadline.
     return seconds > 0 && ms > now && ms <= 8.64e15 ? ms : null;
   }
-  const dated = /^(?:[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT|[A-Za-z]+, \d{2}-[A-Za-z]{3}-\d{2} \d{2}:\d{2}:\d{2} GMT|[A-Za-z]{3} [A-Za-z]{3} [ \d]\d \d{2}:\d{2}:\d{2} \d{4}|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))$/i.test(text);
-  const ms = dated ? Date.parse(text) : NaN;
+  const ms = /^\d{4}-/.test(text) ? parseQuotaTimestamp(text.toUpperCase()) : parseHttpDate(text, now);
   return Number.isFinite(ms) && ms > now ? ms : null;
 }
 
 /**
  * Calculate exponential backoff cooldown for rate limits (429)
- * Level 1: 1s, Level 2: 2s, Level 3: 4s... → max 4 min
+ * The configured ladder applies only when there is no upstream reset hint.
  * @param {number} backoffLevel - Current backoff level
  * @returns {number} Cooldown in milliseconds
  */
@@ -191,9 +220,9 @@ export function extractResetsAtMs(response, message, now = Date.now()) {
   }
   if (!message) return null;
   const text = unquotedDiagnostic(errorEvidence(message).message);
-  const resetAt = text.match(/\bresets? at\s+(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2}(?:\.\d+)?)(Z|[+-]\d{2}:\d{2})?(?![\w:+-])/i);
+  const resetAt = text.match(/\bresets? at\s+(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2}(?:\.\d+)?)(Z|[+-]\d{2}:\d{2})?(?![\w:+-]|\.\d)/i);
   if (resetAt) {
-    const ms = Date.parse(`${resetAt[1]}T${resetAt[2]}${resetAt[3] || "Z"}`);
+    const ms = parseQuotaTimestamp(`${resetAt[1]}T${resetAt[2]}${resetAt[3]?.toUpperCase() || "Z"}`);
     if (Number.isFinite(ms) && ms > now) return ms;
   }
   // Daily limits often only name a UTC time-of-day ("Resets at 00:00 UTC").
@@ -339,7 +368,7 @@ export function needsOperatorReauth(status, errorText) {
  */
 export function checkFallbackError(status, errorText, backoffLevel = 0, response = null, scope = FALLBACK_SCOPE.ACCOUNT) {
   status = Number(status);
-  const evidence = errorEvidence(errorText);
+  const evidence = errorEvidence(errorText, undefined, status);
   const lowerError = unquotedDiagnostic(evidence.message).toLowerCase();
   if (evidence.noReplay || NON_RETRYABLE_ROUTER_CODES.has(evidence.code) || retryVetoed(response)) return { shouldFallback: false, cooldownMs: 0 };
 
@@ -484,7 +513,14 @@ export function getModelLockKey(model) {
  */
 export function getModelLockIdentity(provider, model) {
   const alias = PROVIDER_ID_TO_ALIAS[provider] || provider;
-  return alias && model ? `${getModelQuotaFamily(alias, model) || "normal"}:${getModelUpstreamId(alias, model)}` : model;
+  if (!alias || !model) return model;
+  // These endpoints carry effort separately from the wire model. Antigravity
+  // can encode distinct quota tiers in a suffix, so never strip it globally.
+  const codex = alias === PROVIDER_ID_TO_ALIAS.codex;
+  const route = codex || alias === PROVIDER_ID_TO_ALIAS.claude || provider === "openai" || provider === "anthropic"
+    ? stripThinkingSuffix(model) : model;
+  const family = codex && route.endsWith(CODEX_REVIEW_SUFFIX) ? "review" : getModelQuotaFamily(alias, route);
+  return `${family || "normal"}:${getModelUpstreamId(alias, route)}`;
 }
 
 function readModelLockUntil(connection, model, equivalentModel, now = Date.now()) {
@@ -545,9 +581,9 @@ export function getEarliestModelLockUntil(connection) {
 /**
  * Build update object to set a model lock on a connection.
  */
-export function buildModelLockUpdate(model, cooldownMs) {
+export function buildModelLockUpdate(model, cooldownMs, now = Date.now()) {
   const key = getModelLockKey(model);
-  return { [key]: new Date(Date.now() + cooldownMs).toISOString() };
+  return { [key]: new Date(now + cooldownMs).toISOString() };
 }
 
 /**

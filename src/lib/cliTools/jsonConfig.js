@@ -22,7 +22,7 @@ function valueSpans(content) {
     token = next();
     return current;
   }
-  function value(root = false) {
+  function value() {
     const first = take();
     const node = { start: first.start, end: first.end };
     if (first.text === "{") {
@@ -40,17 +40,17 @@ function valueSpans(content) {
       }
       node.end = take().end;
     } else if (first.text === "[") {
-      if (root) node.items = [];
+      node.items = [];
       while (token.text !== "]") {
         const child = value();
         const comma = token.text === "," ? take() : null;
-        node.items?.push({ value: child, comma });
+        node.items.push({ value: child, comma });
       }
       node.end = take().end;
     }
     return node;
   }
-  return value(true);
+  return value();
 }
 
 function parseDocument({ file, content }, array) {
@@ -95,8 +95,39 @@ function editDocument({ file, content, config: before, root }, config, index) {
   const indent = content.match(/^([\t ]+)"/m)?.[1] || "  ";
   const format = (value, depth) => JSON.stringify(value, null, indent).replace(/\n/g, newline + indent.repeat(depth));
 
+  // A model list can be reordered, extended or pruned. Keep a retained
+  // entry's literal tokens, comments and nested settings with that entry,
+  // rather than serializing the whole array (which also rounds large numbers).
+  function editList(node, beforeList, afterList, depth) {
+    const key = row => typeof row.id === "string" ? `${row.type ?? "chat"}\0${row.id}` : row;
+    const positions = new Map(beforeList.map((row, i) => [key(row), i]));
+    const last = node.items.at(-1);
+    const parts = [];
+    for (const row of afterList) {
+      const i = positions.get(key(row));
+      if (i === undefined) {
+        parts.push(newline + indent.repeat(depth + 1) + format(row, depth + 1));
+        continue;
+      }
+      positions.delete(key(row));
+      const { value, comma } = node.items[i];
+      const start = i ? node.items[i - 1].comma.end : node.start + 1;
+      const mark = edits.length;
+      visit(value, beforeList[i], row, depth + 1);
+      parts.push(render(edits.splice(mark), start, comma?.start ?? value.end));
+    }
+    const tail = last?.comma?.end ?? last?.value.end ?? node.start + 1;
+    const suffix = content.slice(tail, node.end - 1);
+    const trailing = parts.length && last?.comma ? "," : "";
+    edits.push({ start: node.start + 1, end: node.end - 1, text: parts.join(",") + trailing + suffix });
+  }
+
   function visit(node, oldValue, newValue, depth) {
     if (isDeepStrictEqual(oldValue, newValue)) return;
+    if (node.items && Array.isArray(newValue) && oldValue.every(isRecord) && newValue.every(isRecord)) {
+      editList(node, oldValue, newValue, depth);
+      return;
+    }
     if (!node.properties || !isRecord(newValue)) {
       edits.push({ start: node.start, end: node.end, text: format(newValue, depth) });
       return;
@@ -140,13 +171,15 @@ function editDocument({ file, content, config: before, root }, config, index) {
   if (!edits.length) return content;
   // In compact objects the separator and new members share an offset. Keep
   // insertion order for ties so the comma still precedes the new members.
-  let result = "";
-  let cursor = 0;
-  for (const edit of edits.sort((a, b) => a.start - b.start)) {
-    result += content.slice(cursor, edit.start) + edit.text;
-    cursor = edit.end;
+  function render(changes, cursor, end) {
+    let result = "";
+    for (const edit of changes.sort((a, b) => a.start - b.start)) {
+      result += content.slice(cursor, edit.start) + edit.text;
+      cursor = edit.end;
+    }
+    return result + content.slice(cursor, end);
   }
-  result += content.slice(cursor);
+  const result = render(edits, 0, content.length);
   if (!isDeepStrictEqual(parseDocument({ file, content: result }, index !== undefined).config, config)) {
     throw new CliConfigError(`Cannot safely edit ${path.basename(file)}; refusing to overwrite it.`);
   }

@@ -51,6 +51,9 @@ export const OPENCODE_LIMIT_CODES = new Set([...Object.values(OPENCODE_QUOTA_COD
 // Preserve metadata from the failure event across Responses normalization.
 // response.metadata is caller-controlled and must never supply a retry time.
 export const ERROR_EVENT_METADATA = Symbol("errorEventMetadata");
+// Internal witness only. Provider JSON and a long Retry-After by itself
+// cannot turn an ordinary throttle into a final usage-limit decision.
+export const EXHAUSTED_QUOTA = Symbol("exhaustedQuota");
 // The longest documented billing window is a calendar month. Reject epochs
 // mislabelled as relative delays instead of persisting a multi-year lock.
 export const OPENCODE_MAX_RESET_MS = 32 * 24 * 60 * 60 * 1000;
@@ -139,6 +142,10 @@ export const GOOGLE_QUOTA_RESET_HINTS = {
   reasons: new Set([
     "QUOTA_EXHAUSTED", "QUOTA_ENDPOINT_EXHAUSTED", "QUOTA_PRODUCT_EXHAUSTED",
     "QUOTA_RECIPE_EXHAUSTED", "QUOTA_EXCEEDED", "RATE_LIMIT_EXCEEDED",
+  ]),
+  billingReasons: new Set([
+    "INSUFFICIENT_G1_CREDITS_BALANCE", "PREPAID_BALANCE_EXHAUSTED", "PREPAID_BALANCE_EXCEEDED",
+    "INSUFFICIENT_CREDITS", "CREDITS_EXHAUSTED",
   ]),
   maxDetails: 32,
 };

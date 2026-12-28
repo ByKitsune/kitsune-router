@@ -8,8 +8,10 @@ import { useState, useEffect } from "react";
 import { Card, Badge, Button, AddCustomEmbeddingModal, NoAuthProxyCard, ProviderInfoCard } from "@/shared/components";
 import ProviderIcon from "@/shared/components/ProviderIcon";
 import { ProviderLoadingState } from "../../../providers/components/ProviderWorkspace";
+import DeleteProviderNode from "../../../providers/components/DeleteProviderNode";
 import { MEDIA_PROVIDER_KINDS, AI_PROVIDERS, isCustomEmbeddingProvider } from "@/shared/constants/providers";
 import { TTS_PROVIDER_CONFIG } from "@/shared/constants/ttsProviders";
+import { getRetiredService } from "open-sse/providers/modelLifecycle.js";
 import { useMediaModelCatalog } from "@/shared/hooks/useMediaModelCatalog";
 import { providerModelPrefix } from "@/shared/utils/providerCustomModels";
 import ConnectionsCard from "@/app/(dashboard)/dashboard/providers/components/ConnectionsCard";
@@ -31,21 +33,12 @@ function MediaProviderDetail({ kind, id }) {
   const kindConfig = MEDIA_PROVIDER_KINDS.find((k) => k.id === kind);
   const isCustom = isCustomEmbeddingProvider(id) && kind === "embedding";
 
-  const handleDeleteCustom = async () => {
-    if (!confirm("Delete this Custom Embedding node?")) return;
-    try {
-      const res = await fetch(`/api/provider-nodes/${id}`, { method: "DELETE" });
-      if (res.ok) router.push(`/dashboard/media-providers/${kind}`);
-    } catch (error) {
-      console.log("Error deleting custom embedding node:", error);
-    }
-  };
-
   const [customNode, setCustomNode] = useState(null);
   const [customLoading, setCustomLoading] = useState(isCustom);
   const [showEditModal, setShowEditModal] = useState(false);
   const [displayAlias, setDisplayAlias] = useState(null);
-  const hasModels = kind !== "webSearch" && kind !== "webFetch"
+  const retirement = !isCustom && getRetiredService(id, kind);
+  const hasModels = !retirement && kind !== "webSearch" && kind !== "webFetch"
     && (kind !== "tts" || TTS_PROVIDER_CONFIG[id]?.hasModelSelector === true);
   const catalog = useMediaModelCatalog(id, kind, displayAlias || undefined, !!kindConfig && hasModels && (!isCustom || !!customNode));
 
@@ -111,7 +104,7 @@ function MediaProviderDetail({ kind, id }) {
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2 sm:gap-3">
               <h1 className="break-words text-2xl font-semibold tracking-tight sm:text-3xl">{provider.name}</h1>
-              {!isCustom && provider.notice?.apiKeyUrl && (
+              {!retirement && !isCustom && provider.notice?.apiKeyUrl && (
                 <a
                   href={provider.notice.apiKeyUrl}
                   target="_blank"
@@ -137,9 +130,7 @@ function MediaProviderDetail({ kind, id }) {
               <Button size="sm" variant="secondary" icon="edit" onClick={() => setShowEditModal(true)}>
                 Edit
               </Button>
-              <Button size="sm" variant="secondary" icon="delete" onClick={handleDeleteCustom}>
-                Delete
-              </Button>
+              <DeleteProviderNode node={customNode} onDeleted={() => router.push(`/dashboard/media-providers/${kind}`)} />
             </div>
           )}
         </div>
@@ -148,14 +139,17 @@ function MediaProviderDetail({ kind, id }) {
       <nav className="provider-section-nav" aria-label="Provider library">
         <a href="#provider-connections">Connections</a>
         {hasModels && <a href="#provider-models">Models</a>}
-        <a href="#provider-reference">Test Example</a>
+        {!retirement && <a href="#provider-reference">Test Example</a>}
       </nav>
 
       {/* Kind-specific notice (e.g. codex/image requires Plus) */}
       {!isCustom && provider.kindNotice?.[kind] && (
         <div className="flex items-start gap-3 px-4 py-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-700 dark:text-amber-400">
           <span className="material-symbols-outlined text-[20px] mt-0.5">warning</span>
-          <p className="text-sm">{provider.kindNotice[kind]}</p>
+          <p className="min-w-0 text-sm leading-relaxed">
+            {provider.kindNotice[kind]}
+            {retirement && <> <a className="underline underline-offset-2" href={retirement.source} target="_blank" rel="noopener noreferrer">Release notes</a></>}
+          </p>
         </div>
       )}
 
@@ -182,7 +176,7 @@ function MediaProviderDetail({ kind, id }) {
       {!isCustom && provider.noAuth ? (
         <NoAuthProxyCard providerId={id} />
       ) : (
-        <ConnectionsCard key={id} providerId={id} isOAuth={false} />
+        <ConnectionsCard key={id} providerId={id} isOAuth={false} serviceRetired={!!retirement} />
       )}
 
       </section>
@@ -198,7 +192,7 @@ function MediaProviderDetail({ kind, id }) {
         </section>
       )}
 
-      <div id="provider-reference" className="provider-reference-grid provider-detail-section">
+      {!retirement && <div id="provider-reference" className="provider-reference-grid provider-detail-section">
       {/* Provider Info — config-driven, supports searchConfig, fetchConfig, ttsConfig, embeddingConfig, searchViaChat */}
       {!isCustom && (provider.searchConfig || provider.fetchConfig || provider.ttsConfig || provider.sttConfig || provider.embeddingConfig || provider.searchViaChat) && (
         <ProviderInfoCard
@@ -223,7 +217,7 @@ function MediaProviderDetail({ kind, id }) {
         </>
       )}
 
-      </div>
+      </div>}
 
       {isCustom && (
         <AddCustomEmbeddingModal

@@ -3,16 +3,13 @@ import { discardTtsBody, getTtsTransport, responseToBase64, readTtsJson, readTts
 import { audioRejection } from "../audioTransport.js";
 import { invalidSpeech } from "./parameters.js";
 
-const REFRESH_MS = 5 * 60 * 1000; // token TTL ~1h, refresh early
 const VOICES_TTL = 24 * 60 * 60 * 1000;
-
-const cache = { token: null, tokenTime: 0 };
 let _voicesCache = null;
 let _voicesCacheTime = 0;
 
+// Unlike the public voice list, the session and cookies belong exclusively
+// to this request and transport. A failed POST never refreshes and resubmits.
 async function getToken(fetch, signal) {
-  const now = Date.now();
-  if (cache.token && now - cache.tokenTime < REFRESH_MS) return cache.token;
   const res = await fetch("https://www.bing.com/translator", {
     signal,
     headers: { "User-Agent": UA, "Accept-Language": "vi,en-US;q=0.9,en;q=0.8" },
@@ -23,9 +20,7 @@ async function getToken(fetch, signal) {
   const html = await readTtsText(res, signal);
   const match = html.match(/params_AbusePreventionHelper\s*=\s*\[([^,]+),([^,]+),/);
   if (!match) throw new Error("Failed to parse Bing token");
-  cache.token = { key: match[1], token: match[2].replace(/"/g, ""), cookie };
-  cache.tokenTime = now;
-  return cache.token;
+  return { key: match[1], token: match[2].replace(/"/g, ""), cookie };
 }
 
 async function ttsRequest(text, voiceId, token, fetch, signal) {
@@ -76,10 +71,7 @@ export default {
     if (!/^[a-z]{2,3}-[a-z0-9-]+$/i.test(voiceId)) return invalidSpeech("Invalid Edge voice ID", "voice");
     const token = await getToken(fetch, signal);
     const res = await ttsRequest(text, voiceId, token, fetch, signal);
-    if (!res.ok) {
-      if ((res.status === 401 || res.status === 403) && cache.token === token) cache.token = null;
-      return audioRejection(res, "Edge speech", options);
-    }
+    if (!res.ok) return audioRejection(res, "Edge speech", options);
     return responseToBase64(res, "mp3", signal, responseFormat, 1024, options.audio);
   },
 };

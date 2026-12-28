@@ -7,7 +7,7 @@
  */
 
 import { fetchZedAuthenticatedUser } from "../../shared/zedAuth.js";
-import { UPSTREAM_QUOTA_TIMEOUT_MS } from "../../config/runtimeConfig.js";
+import { quotaSignal } from "./observation.js";
 import { parseResetTime } from "./shared.js";
 
 /** Map plan_v3 ids to dashboard labels (CodexBar-compatible). */
@@ -112,6 +112,7 @@ export async function getZedUsage(
   accessToken = null,
   providerSpecificData = {},
   proxyOptions = null,
+  { signal: callerSignal } = {},
 ) {
   const psd = providerSpecificData || {};
   const userId = psd.userId;
@@ -129,11 +130,12 @@ export async function getZedUsage(
   };
 
   try {
-    const signal = AbortSignal.timeout(UPSTREAM_QUOTA_TIMEOUT_MS);
+    const signal = quotaSignal(callerSignal);
     const userInfo = await fetchZedAuthenticatedUser(credentials, { proxyOptions, signal });
     signal.throwIfAborted();
     return parseZedAuthenticatedUserUsage(userInfo);
   } catch (error) {
+    callerSignal?.throwIfAborted();
     const status = error?.status;
     if (status === 401 || status === 403) {
       return {

@@ -15,7 +15,11 @@ import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy.js";
 import { getExecutor } from "open-sse/index.js";
 import { verifyGoogleAccess, blockGoogleAccess } from "open-sse/services/projectId.js";
 import { getAccountRoutingPolicy } from "open-sse/utils/accountTransport.js";
-import { stripThinkingSuffix } from "open-sse/translator/concerns/thinkingUnified.js";
+import { parseSuffix, stripThinkingSuffix } from "open-sse/translator/concerns/thinkingUnified.js";
+import { compatibleModelApi, isOpenAICompatible, resolveOpenAICompatibleApiType } from "open-sse/services/provider.js";
+import { FORMATS } from "open-sse/translator/formats.js";
+import { getDeclaredModelCaps } from "open-sse/providers/declaredCaps.js";
+import { isModelRetired } from "open-sse/providers/modelLifecycle.js";
 
 function quotaDiagnosticFailure(status = 409) {
   return Response.json({ success: false, error: "Direct diagnostics unavailable for this connection. Use the routed API." },
@@ -79,6 +83,7 @@ export async function POST(request) {
         || (envelopeStream !== undefined && typeof envelopeStream !== "boolean")) {
       return diagnosticError(400);
     }
+    if (isModelRetired(provider, model, undefined, "llm")) return diagnosticError(410);
     const codeAssist = provider === "antigravity" || provider === "gemini-cli";
     google = codeAssist || provider === "gemini";
 
@@ -100,6 +105,20 @@ export async function POST(request) {
     if (body.model != null && body.model !== model
         && (codeAssist || body.model !== getModelUpstreamId(PROVIDER_ID_TO_ALIAS[provider] || provider, stripThinkingSuffix(model)))) {
       return diagnosticError(400);
+    }
+
+    let selectedApi;
+    if (isOpenAICompatible(provider)) {
+      // The operator may edit a preview, but may not use it to change this
+      // model's current endpoint. Never submit the wrong wire after an edit.
+      const chat = Array.isArray(body.messages);
+      const responses = Array.isArray(body.input) || typeof body.input === "string";
+      if (chat === responses || (chat ? body.input : body.messages) != null) return diagnosticError(400);
+      const format = chat ? FORMATS.OPENAI : FORMATS.OPENAI_RESPONSES;
+      const declaration = await getDeclaredModelCaps(provider, parseSuffix(model).cleanModel);
+      selectedApi = compatibleModelApi(declaration?.upstreamApi, format) ?? resolveOpenAICompatibleApiType(provider, connection);
+      if (responses !== (selectedApi === "responses")) return diagnosticError(409);
+      body.model ??= model;
     }
 
     const credentials = {
@@ -133,7 +152,7 @@ export async function POST(request) {
       const wireModel = provider === "gemini-cli" ? stripThinkingSuffix(model) : model.replace(/-\d+x\d+$/, "");
       for (const target of new Set([model, wireModel])) {
         access = await verifyGoogleAccess({
-          provider, model: target, wireModel, connectionId: connection.id, accessToken: credentials.accessToken,
+          provider, model: target, wireModel, connectionId: connection.id, accessToken: credentials.accessToken, googleAccount: connection,
           projectId: credentials.projectId, proxyOptions: args.proxyOptions, signal: request.signal,
           policy: settings.providerStrategies?.[provider],
         });
@@ -161,9 +180,12 @@ export async function POST(request) {
       request.signal.throwIfAborted();
       if (!checkAdmission()) return { reply: quotaDiagnosticFailure() };
       const timestamp = new Date().toISOString();
+      if (selectedApi && selectedApi !== credentials.providerSpecificData?.apiType) {
+        credentials.providerSpecificData = { ...credentials.providerSpecificData, apiType: selectedApi };
+      }
       const { response } = await executor.execute(args);
       return inspectDiagnostic(response, { provider, model, connectionId: connection.id, selectedTier: body.service_tier,
-        timestamp, executor, signal: request.signal, onFailure });
+        timestamp, executor, signal: request.signal, onFailure, selectedApi });
     };
     let result = await dispatch();
     if (!google && result.refreshable && !executor.noAuth && executor.canRefreshCredentials?.(credentials) !== false) {

@@ -33,6 +33,55 @@ afterEach(async () => {
 });
 
 describe("Codex custom gateway config", () => {
+  it("preserves hand-written TOML and restores previous selectors after repeated Apply and Reset", async () => {
+    const original = [
+      "# Personal setup", "model = 'old-model' # my chat", 'model_provider = "personal"', 'model_reasoning_effort = "medium"',
+      'service_tier = "flex"', "", "[agents] # Agent defaults", 'default_subagent_model = "personal-agent"',
+      "[model_providers.personal]", 'name = "Personal"', 'env_key = "PRIVATE_KEY"',
+      "[mcp_servers.personal]", "args = [", '  "# text", # essential option', "  'escaped\\literal',", "]", "",
+    ].join("\r\n");
+    await fs.writeFile(config, original);
+    expect((await apply()).status).toBe(200);
+    expect((await apply(undefined, { model: "next", subagentModel: undefined })).status).toBe(200);
+    const active = await fs.readFile(config, "utf8");
+    expect(active).toContain('model = "next" # my chat');
+    expect(active).toContain(original.slice(original.indexOf("[model_providers.personal]")));
+    expect(active).not.toMatch(/(?<!\r)\n/);
+    expect(parseTOML(active)).toMatchObject({ agents: { default_subagent_model: "sub-route" }, model_reasoning_effort: "medium", service_tier: "flex" });
+    expect((await DELETE()).status).toBe(200);
+    const result = await fs.readFile(config, "utf8");
+    expect(parseTOML(result)).toEqual(parseTOML(original));
+    expect(result).toContain("# Personal setup");
+    expect(result).toContain("# Agent defaults");
+    expect(result).not.toContain("test-gateway-key");
+  });
+
+  it("updates an inline bearer table without losing auxiliary headers or comments, then strips old authentication on a move", async () => {
+    const text = `model_provider = "kitsunerouter"
+[model_providers.kitsunerouter]
+base_url = "https://gateway.test/prefix/v1"
+http_headers = { authorization = "Bearer old-key", X-Trace = "old-tenant" } # custom
+[projects."/foo.bar"]
+trust_level = 'untrusted' # keep
+`;
+    await fs.writeFile(config, text);
+    expect((await apply()).status).toBe(200);
+    const next = await fs.readFile(config, "utf8");
+    expect(parseTOML(next).model_providers.kitsunerouter.http_headers).toEqual({ Authorization: "Bearer test-gateway-key", "X-Trace": "old-tenant" });
+    expect(next).toContain("# custom");
+    expect(next).toContain(text.slice(text.indexOf("[projects.")));
+    expect((await apply("https://elsewhere.test", { apiKey: "replacement" })).status).toBe(200);
+    expect(parseTOML(await fs.readFile(config, "utf8")).model_providers.kitsunerouter.http_headers).toEqual({ Authorization: "Bearer replacement" });
+  });
+
+  it("bootstraps the configured absolute CODEX_HOME even when its directory is not yet present", async () => {
+    const fresh = path.join(home, "new", "codex");
+    vi.stubEnv("CODEX_HOME", fresh);
+    expect((await apply()).status).toBe(200);
+    expect(parseTOML(await fs.readFile(path.join(fresh, "config.toml"), "utf8")).model).toBe("my-route");
+    await expect(fs.stat(config)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   it("applies and resets the gateway in CODEX_HOME while preserving native credentials and named roles", async () => {
     const credentials = '{"auth_mode":"chatgpt","OPENAI_API_KEY":"fixture-openai","tokens":{"refresh_token":"fixture-token"}}\n';
     await fs.writeFile(auth, credentials);
@@ -65,6 +114,7 @@ description = "User-defined role"
     });
     expect((await DELETE()).status).toBe(200);
     expect(parseTOML(await fs.readFile(config, "utf8"))).toEqual({
+      model_provider: "other",
       agents: { subagent: { description: "User-defined role" } },
       model_providers: { other: { name: "Other" } },
     });

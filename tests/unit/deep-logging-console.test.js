@@ -122,6 +122,24 @@ describe("console diagnostics cannot break request processing", () => {
     expect(log.getConsoleLogs()).toEqual(expected.map(line => `[LOG] ${line}`));
   });
 
+  it("does not lend a request ID to an unscoped reader or double-prefix structured stream diagnostics", async () => {
+    const captureModule = await capture();
+    const { requestLogContext, bindRequestLogContext } = await import("open-sse/utils/requestLogContext.js");
+    const logger = await import("@/sse/utils/logger.js");
+    const finish = bindRequestLogContext(() => console.log("unscoped completion"));
+    const metadata = { outcome: "completed", firstByteMs: 0, terminalReceived: true, sent: 3 };
+    await requestLogContext.run({ requestId: "owner", attempt: 2 }, async () => {
+      await Promise.resolve();
+      finish();
+      logger.info("STREAM", JSON.stringify(metadata));
+    });
+    const [unscoped, scoped] = captureModule.getConsoleLogs();
+    expect(unscoped).toBe("[LOG] unscoped completion");
+    expect(scoped.match(/request_id=owner/g)).toHaveLength(1);
+    expect(scoped).toContain(`[attempt=2]`);
+    expect(scoped).toContain(`[STREAM] ${JSON.stringify(metadata)}`);
+  });
+
   it("removes unlabelled credentials, signed links and split schemes before either sink", async () => {
     const stderr = console.error;
     const log = await capture();

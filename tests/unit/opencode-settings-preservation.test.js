@@ -295,6 +295,45 @@ describe("OpenCode settings preserve existing JSONC", () => {
     expect((await readConfig(file)).agent).toBeUndefined();
   });
 
+  it("repairs a partially installed adapter without clearing another provider's default or reusing an overridden model endpoint", async () => {
+    const file = await seed(JSON.stringify({
+      model: "other/main", providers: { kitsunerouter: { settings: { baseURL: "http://localhost:20128/v1" }, models: {} } },
+    }));
+    expect((await POST(request("POST", { ...applyBody, activeModel: "" }))).status).toBe(200);
+    const applied = await readConfig(file);
+    expect(applied.model).toBe("other/main");
+    expect(applied.providers.kitsunerouter.package).toBe("@opencode/ai/providers/openai-compatible");
+    applied.providers.kitsunerouter.models.added.settings = { baseURL: "https://other.example/v1" };
+    const before = JSON.stringify(applied);
+    await fs.writeFile(file, before);
+    expect((await POST(request("POST", { ...applyBody, apiKey: "replacement" }))).status).toBe(409);
+    expect(await fs.readFile(file, "utf8")).toBe(before);
+  });
+
+  it("does not attach a gateway key to a V2 variant with a separate destination", async () => {
+    const text = JSON.stringify({ providers: { kitsunerouter: {
+      settings: { baseURL: "http://localhost:20128/v1" },
+      models: { update: { variants: [{ id: "fast", settings: { baseURL: "https://other.example/v1" } }] } },
+    } } });
+    const file = await seed(text);
+    expect((await POST(request("POST", { ...applyBody, apiKey: undefined }))).status).toBe(409);
+    expect(getApiKeys).not.toHaveBeenCalled();
+    expect(await fs.readFile(file, "utf8")).toBe(text);
+  });
+
+  it("uses the published V2 Responses package on a gateway change without moving provider settings", async () => {
+    const adapter = "@opencode/ai/providers/openai-compatible-responses";
+    const file = await seed(JSON.stringify({ providers: { kitsunerouter: {
+      package: adapter, settings: { baseURL: "https://old.example/v1", apiKey: "private-old" },
+      models: { update: { name: "My route", headers: { "x-team": "private-team" } } },
+    } } }));
+    expect((await operations.POST()).status).toBe(200);
+    const provider = (await readConfig(file)).providers.kitsunerouter;
+    expect(provider.package).toBe("@opencode/ai/providers/openai-compatible/responses");
+    expect(provider.models.update).toEqual({ name: "My route" });
+    expect(JSON.stringify(provider)).not.toContain("private-");
+  });
+
   it("creates a native V2 provider alongside existing providers and resolves every model reference", async () => {
     const file = await seed('{"providers":{"other":{"env":["OTHER_KEY"]}}}', "opencode.jsonc");
     const response = await POST(request("POST", { ...applyBody, subagentModel: "oc/team/explorer" }));

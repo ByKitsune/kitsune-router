@@ -80,6 +80,31 @@ describe("public catalog sync and pricing publication", { timeout: 20_000 }, () 
     expect(sync.getSyncState().lastError).toBeNull();
   });
 
+  it("keeps a retry hint across a failed manual dial without exporting private diagnostics", async () => {
+    useSchedulerClock();
+    const secret = "private-network-address-and-token";
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(new Response(null, { status: 429, headers: { "Retry-After": "180" } }))
+      .mockRejectedValueOnce(new Error(secret))
+      .mockResolvedValueOnce(Response.json(payload(1)));
+    vi.stubGlobal("fetch", fetch);
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      sync.startModelCatalogSync();
+      await advanceSchedule(60_000);
+      expect(sync.getSyncState().lastError).toBe("HTTP 429");
+      expect(await sync.syncModelCatalog()).toBeNull();
+      expect(sync.getSyncState().lastError).toBe("Catalog request failed");
+      expect(JSON.stringify(log.mock.calls)).not.toContain(secret);
+      await advanceSchedule(179_999);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      await advanceSchedule(1);
+      expect(sync.getSyncState()).toMatchObject({ lastSync: Date.now(), lastError: null });
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   it("caps repeated failures, then restarts the short backoff after recovery", async () => {
     useSchedulerClock();
     const fetch = vi.fn(async () => new Response(null, { status: 503 }));
@@ -235,6 +260,7 @@ describe("public catalog sync and pricing publication", { timeout: 20_000 }, () 
   });
   it.each([new Response(null, { status: 304 }), new Response("{}"), new Response('not-json'),
     Response.json(payload(2), { status: 206 }),
+    Response.json(payload(2), { headers: { Link: '<https://other.invalid/page>; rel="next"' } }),
     Response.json(payload(2), { headers: { "content-length": "999" } }),
     new Response(Buffer.concat([Buffer.from('{"row":{"models":{"'), Buffer.from([0xff]), Buffer.from('":{}}}}')]))])
     ("does not extend or replace prices when refresh is incomplete", async response => {

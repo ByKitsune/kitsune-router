@@ -175,7 +175,11 @@ describe("native passthrough suffix choices reach the provider payload", () => {
   });
 });
 
-describe("Kimi Code K3.1 Pro thinking admission", () => {
+describe("Kimi Code model-specific thinking admission", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-28T00:00:00Z") });
+    return () => vi.useRealTimers();
+  });
   async function dispatchKimi(model, format, controls = {}, providerThinking) {
     const content = format === "claude" ? [{ type: "text", text: "Explain the result." }] : "Explain the result.";
     const body = { model: `kimi/${model}`, messages: [{ role: "user", content }], max_tokens: 4096, stream: false, ...controls };
@@ -186,11 +190,21 @@ describe("Kimi Code K3.1 Pro thinking admission", () => {
     });
   }
 
+  it("enforces the new stable Kimi Code model's controls only from the announced switch", async () => {
+    vi.setSystemTime(new Date("2027-01-12T12:00:00Z"));
+    const result = await dispatchKimi("kimi-for-coding", "openai", { reasoning_effort: "none" });
+    expect(result.status).toBe(400);
+    expect((await result.response.json()).error).toMatchObject({ code: "unsupported_parameter", param: "reasoning_effort" });
+    expect(proxyAwareFetch).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["k3.1-pro", "openai", { reasoning_effort: "off" }, "reasoning_effort"],
     ["k3.1-pro-highspeed", "claude", { thinking: { type: "disabled" }, output_config: { effort: "high" } }, "thinking.type"],
     ["k3.1-pro-highspeed", "openai", { reasoning: { effort: "none" } }, "reasoning.effort"],
     ["k3.1-pro(0)", "openai", {}, "model"],
+    ["k3.2-flash", "claude", { thinking: { type: "disabled" } }, "thinking.type"],
+    ["k3.2-flash", "openai", { reasoning_effort: "none" }, "reasoning_effort"],
   ])("rejects disabled thinking for %s from %s before sending an upstream request", async (model, format, controls, param) => {
     const result = await dispatchKimi(model, format, controls, { mode: "high" });
     expect(result.status).toBe(400);
@@ -200,6 +214,9 @@ describe("Kimi Code K3.1 Pro thinking admission", () => {
 
   it.each([
     ["k3.1-pro", {}, undefined, {}],
+    ["k3.2-flash", { reasoning_effort: "max" }, undefined, { reasoning_effort: "max" }],
+    ["k3-256k", { reasoning_effort: "max" }, undefined, { reasoning_effort: "max" }],
+    ["k3", { reasoning_effort: "medium" }, undefined, { reasoning_effort: "high" }],
     ["k3.1-pro-highspeed", {}, { mode: "off" }, { reasoning_effort: "low" }],
     ["kimi-for-coding", { thinking: { type: "disabled" } }, undefined, { thinking: { type: "disabled" } }],
   ])("admits %s with an unset, generated, or supported thinking selection", async (model, controls, providerThinking, fields) => {

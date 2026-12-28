@@ -39,7 +39,7 @@ async function dashboard(page, provider, count = 1) {
       if (!current) custom.push({ ...row, providerAlias: body.providerAlias });
       else Object.assign(current.caps, row.caps);
     }
-    return route.fulfill({ json: { success: true, added: true } });
+    return route.fulfill({ json: { success: true, added: body.models ? body.models.length : true } });
   });
   await page.goto(`/dashboard/providers/${provider}`);
   const models = page.locator("#provider-models");
@@ -102,6 +102,103 @@ test("typed custom probes, failed writes and model filters preserve service iden
   await models.getByLabel("Model type", { exact: true }).selectOption("stt");
   await row.getByRole("button", { name: /Test groq/ }).click();
   await expect.poll(() => tests.at(1)).toEqual({ model: "groq/vendor/private-audio", kind: "stt" });
+  expect(errors).toEqual([]);
+});
+
+test("NVIDIA custom model input preserves one native namespace in preview, probe and save", async ({ page }) => {
+  const { add, edits, tests, errors } = await dashboard(page, "nvidia");
+  const dialog = page.getByRole("dialog", { name: "Add Custom Model" });
+  const id = "nvidia/nemotron-fixture";
+  await add.click();
+  const input = dialog.getByLabel("Model ID", { exact: true });
+  for (const [entered, native] of [["nvidia/nvidia/nemotron-fixture", id], ["nvidia/meta/native", "meta/native"],
+    ["meta/native", "meta/native"], ["nvidia/fastpitch", "fastpitch"], ["unqualified", "unqualified"], [id, id]]) {
+    await input.fill(entered);
+    await expect(dialog.locator("code")).toHaveText(`nvidia/${native}`);
+  }
+  await dialog.getByRole("button", { name: "Test", exact: true }).click();
+  await expect(dialog.getByRole("status")).toContainText("Model is reachable");
+  expect(tests).toEqual([{ model: `nvidia/${id}`, kind: "llm" }]);
+  await dialog.getByRole("button", { name: "Add Model", exact: true }).click();
+  await expect(dialog).toBeHidden();
+  expect(edits).toEqual([{ id, providerAlias: "nvidia", type: "llm", caps: {}, importRevision: "1" }]);
+  expect(errors).toEqual([]);
+});
+
+test("compatible import retains checked rows across filters, never submits hidden choices and scopes reads to the chosen account", async ({ page }) => {
+  const { models, edits, errors } = await dashboard(page, "openai-compatible-chat-fixture", 2);
+  await page.route("**/api/providers/fixture-1/models", route => route.fulfill({ json: { models: [{ id: "first-account" }] } }));
+  await page.route("**/api/providers/fixture-2/models", route => route.fulfill({ json: { models: [
+    { id: "vendor/choice:free", top_provider: { max_completion_tokens: 8192 }, per_request_limits: { prompt_tokens: 86000 } },
+    { id: "vendor/false:free", is_free: true, pricing: { prompt: "0", completion: "0", request: "1" } },
+    { id: "vendor/preview", tier: "free" }, { id: "vector", type: "embedding", free: true }, { id: "other" },
+  ] } }));
+  await models.getByRole("button", { name: "Import from /models" }).click();
+  const preview = page.getByRole("dialog", { name: "Import from /models" });
+  const row = name => preview.getByRole("checkbox", { name, exact: true });
+  await row("first-account").check();
+  await preview.getByLabel("Import account").selectOption("fixture-2");
+  await expect(row("first-account")).toHaveCount(0);
+  await expect(preview.getByRole("button", { name: /Import selected/ })).toBeDisabled();
+  await preview.getByLabel("Price filter").selectOption("free");
+  await expect(row("vendor/false:free")).toHaveCount(0);
+  await expect(row("other")).toHaveCount(0);
+  await row("vector").check();
+  await preview.getByLabel("Model type").selectOption("llm");
+  await preview.getByLabel("Exclude model IDs containing").fill("PREVIEW");
+  await preview.getByRole("checkbox", { name: /Select visible models/ }).check();
+  await preview.getByRole("button", { name: "Clear filters" }).click();
+  await expect(row("vector")).toBeChecked();
+  await expect(row("vendor/choice:free")).toBeChecked();
+  await expect(row("vendor/preview")).not.toBeChecked();
+  await preview.getByRole("searchbox", { name: "Search models..." }).fill("choice");
+  await expect(preview.getByRole("status")).toContainText("Only visible selections");
+  await preview.getByRole("button", { name: /Import selected/ }).click();
+  await expect(preview).toBeHidden();
+  expect(edits).toEqual([{ connectionId: "fixture-2", providerAlias: "openai-compatible-chat-fixture", importRevision: "1",
+    models: [{ id: "vendor/choice:free", type: "llm", name: "vendor/choice:free", caps: { maxInput: 86000, maxOutput: 8192 } }] }]);
+  expect(errors).toEqual([]);
+});
+
+test("partial catalogs and unconfirmed imports never masquerade as success", async ({ page }) => {
+  const { models, errors } = await dashboard(page, "openai-compatible-chat-fixture");
+  let reads = 0;
+  await page.route("**/api/providers/fixture-1/models", route => route.fulfill({
+    status: ++reads === 1 ? 206 : 200, json: { models: [{ id: "private" }] },
+  }));
+  await page.route("**/api/models/custom", route => route.request().method() === "POST"
+    ? route.fulfill({ json: { success: false } }) : route.fallback());
+  await models.getByRole("button", { name: "Import from /models" }).click();
+  const preview = page.getByRole("dialog", { name: "Import from /models" });
+  await expect(preview.getByRole("alert")).toContainText("Failed to fetch models");
+  await preview.getByRole("button", { name: "Retry" }).click();
+  await preview.getByRole("checkbox", { name: "private" }).check();
+  await preview.getByRole("button", { name: /Import selected/ }).click();
+  await expect(preview.getByRole("alert")).toContainText("Failed to import models");
+  await expect(preview.getByRole("checkbox", { name: "private" })).toBeChecked();
+  expect(errors).toEqual([]);
+});
+
+test("a saved compatible chat model can choose its API without testing an unsaved draft", async ({ page }) => {
+  const provider = "openai-compatible-chat-fixture";
+  const { add, models, edits, tests, errors } = await dashboard(page, provider);
+  await add.click();
+  const editor = page.getByRole("dialog", { name: "Add Custom Model" });
+  await editor.getByLabel("Model ID", { exact: true }).fill("vendor/mixed");
+  await editor.getByLabel("Upstream API").selectOption("match");
+  await expect(editor.getByRole("button", { name: "Test", exact: true })).toBeDisabled();
+  await editor.getByRole("button", { name: "Add Model", exact: true }).click();
+  await expect(editor).toBeHidden();
+  expect(edits[0]).toMatchObject({ providerAlias: provider, id: "vendor/mixed", caps: { upstreamApi: "match" } });
+  const row = models.getByRole("group", { name: "local/vendor/mixed", exact: true });
+  await row.getByRole("button", { name: "Configure capabilities" }).click();
+  const saved = page.getByRole("dialog", { name: "Configure Model Capabilities" });
+  await expect(saved.getByLabel("Upstream API")).toHaveValue("match");
+  await saved.getByLabel("Upstream API").selectOption("");
+  await saved.getByRole("button", { name: "Save Capabilities" }).click();
+  await expect(saved).toBeHidden();
+  expect(edits[1].caps).toEqual({ upstreamApi: null });
+  expect(tests).toEqual([]);
   expect(errors).toEqual([]);
 });
 

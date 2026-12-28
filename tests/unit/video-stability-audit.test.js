@@ -125,6 +125,25 @@ describe("bounded complete video metadata", () => {
     expect(stream.locked).toBe(false);
   });
 
+  it("bounds a stalled authorization renewal without losing a late rotated grant or replaying the job", async () => {
+    const entered = Promise.withResolvers();
+    const grant = Promise.withResolvers();
+    const committed = Promise.withResolvers();
+    const deadline = new AbortController();
+    global.fetch.mockResolvedValueOnce(Response.json({ error: "expired" }, { status: 401 }));
+    fixture.refreshTokenByProvider.mockImplementationOnce(() => { entered.resolve(); return grant.promise; });
+    const pending = invokeCore({ deadline: deadline.signal, credentials: { ...account(), refreshToken: "synthetic-refresh" },
+      onCredentialsRefreshed: committed.resolve });
+    await entered.promise;
+    deadline.abort(new Error("expired"));
+    const result = await promptly(pending);
+    expect(result.status).toBe(408);
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    grant.resolve({ accessToken: "late-token" });
+    expect(await promptly(committed.promise)).toEqual({ accessToken: "late-token" });
+    expect(global.fetch).toHaveBeenCalledOnce();
+  });
+
   it("keeps the request deadline active during a stalled body read", async () => {
     const body = stalledBody();
     global.fetch.mockResolvedValueOnce(new Response(body.stream));
@@ -194,7 +213,7 @@ describe("video cancellation is terminal", () => {
 describe.each(["create", "poll"])("video %s account health", operation => {
   const invoke = signal => operation === "create"
     ? handleVideoCreate(new Request("http://localhost/v1/videos/generations", { method: "POST", body: '{"prompt":"synthetic"}', headers: { "content-type": "application/json" }, signal }), "generations")
-    : handleVideoGet(new Request("http://localhost/v1/videos/job", { signal }), "job");
+    : handleVideoGet(new Request("http://localhost/v1/videos/job", { signal, headers: { "x-connection-id": account().connectionId } }), "job");
 
   it("does not select or mutate an account after caller cancellation", async () => {
     const controller = new AbortController();
@@ -260,7 +279,7 @@ describe("video account egress policy", () => {
       method: "POST", body: '{"prompt":"synthetic relay fixture"}',
       headers: { "content-type": "application/json", "idempotency-key": "synthetic-video-idempotency" },
     }), "generations")
-    : handleVideoGet(new Request("http://localhost/v1/videos/synthetic-job"), "synthetic-job");
+    : handleVideoGet(new Request("http://localhost/v1/videos/synthetic-job", { headers: { "x-connection-id": account().connectionId } }), "synthetic-job");
 
   beforeEach(() => {
     directRequests = [];

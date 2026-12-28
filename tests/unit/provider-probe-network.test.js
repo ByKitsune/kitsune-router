@@ -56,7 +56,7 @@ beforeAll(async () => {
     } else if (request.url === "/fallback/messages") {
       response.end(JSON.stringify({ content: [{ type: "text", text: "ok" }] }));
     } else if (request.url === "/fallback/responses") {
-      response.end(JSON.stringify({ output: [{ type: "message", content: [] }] }));
+      response.end(JSON.stringify({ output: [{ type: "message", content: [{ type: "output_text", text: "ok" }] }] }));
     } else if (request.url === "/fallback/chat/completions") {
       response.end(JSON.stringify({ choices: [{ message: { content: "ok" } }] }));
     } else if (request.url === "/html/models") {

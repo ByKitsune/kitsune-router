@@ -279,8 +279,10 @@ export function loadTomlFilters() {
     for (const f of entries.filter((e) => e.endsWith(".toml")).sort()) {
       const full = join(dir, f);
       try {
-        signature.push(full + ":" + statSync(full).mtimeMs);
-        docs.push({ source, file: f, text: readFileSync(full, "utf8") });
+        const stat = statSync(full);
+        if (!stat.isFile()) continue;
+        signature.push([full, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs]);
+        docs.push({ source, file: f, full });
       } catch { /* unreadable — skip */ }
     }
   };
@@ -288,23 +290,27 @@ export function loadTomlFilters() {
   scan(BUILTIN_FILTER_DIR, "builtin");
   for (const dir of userFilterDirs()) scan(dir, "user");
 
-  const sig = signature.join("|");
+  const sig = JSON.stringify(signature);
   const cache = (globalThis.__rtkTomlCache ??= { sig: null, defs: [] });
   if (cache.sig === sig) return cache.defs;
 
   const defs = [];
+  let complete = true;
   for (const doc of docs) {
     try {
-      const parsed = parseFilterToml(doc.text);
-      for (const [name, def] of parsed.filters) {
+      const parsed = parseFilterToml(readFileSync(doc.full, "utf8"));
+      for (const def of parsed.filters.values()) {
         def.__source = `${doc.source}:${doc.file}`;
         defs.push(def);
       }
-    } catch (e) {
-      console.warn(`[RTK] Failed to parse filter ${doc.source}/${doc.file}:`, e.message);
+    } catch {
+      // A temporary read failure must not permanently hide a user filter.
+      complete = false;
     }
   }
-  cache.sig = sig;
-  cache.defs = defs;
+  if (complete) {
+    cache.sig = sig;
+    cache.defs = defs;
+  }
   return defs;
 }

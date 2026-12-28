@@ -148,10 +148,12 @@ const nextConfig = {
         source: "/v1/v1",
         destination: "/api/v1"
       },
-      {
-        source: "/codex/:path*",
+      // Only generation aliases belong here. An unknown sub-operation such
+      // as /codex/responses/input_tokens must never become a generation.
+      ...["/codex", "/codex/responses", "/codex/v1/responses"].map(source => ({
+        source,
         destination: "/api/v1/responses"
-      },
+      })),
       {
         source: "/responses",
         destination: "/api/v1/responses"

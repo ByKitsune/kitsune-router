@@ -95,13 +95,35 @@ describe("metadata-only request inspection", () => {
     expect(renderPanel(detail)).toMatch(/Partial usage.*<code>84<\/code> total/);
   });
 
+  it("keeps the serving account and measured subsets without adding them to incomplete provider totals", () => {
+    const detail = requestDetailMetadata({
+      connectionId: "serving-account", provider: "custom-id", tokens: {
+        totalTokenCount: 50, thoughtsTokenCount: 8, toolUsePromptTokenCount: 5, cost: 0,
+        cache_creation_5m_tokens: 0, cache_creation_1h_tokens: 4, cache_write_30m_tokens: 1, cache_write_12h_tokens: null,
+      },
+    });
+    const html = renderToStaticMarkup(React.createElement(RequestDetailPanel, { detail, providerName: "Friendly" }));
+    expect(html).toContain("serving-account");
+    expect(html).toContain("custom-id");
+    const text = html.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
+    expect(text).toContain("Partial usage · 50 total");
+    expect(text).toContain("Reasoning 8");
+    expect(text).toContain("Tools · Input Tokens 5");
+    expect(text).toContain("Provider-reported cost 0");
+    expect(text).toContain("Cache Write (5m/default) 0");
+    expect(text).toContain("Cache Write (1h) 4");
+    expect(text).toContain("Cache Write (OpenAI 30m) 1");
+    expect(text).not.toContain("Cache Write (OpenAI 12h)");
+    expect(detail.tokens).toMatchObject({ input: "—", output: "—" });
+  });
+
   it("combines exact filters with an absolute range before server pagination", () => {
     const url = new URL(requestDetailsUrl({ page: 2, pageSize: 10, filters: {
-      requestId: "req:123", provider: "custom", model: "family/a+b", nonZero: true,
+      requestId: "req:123", provider: "custom", model: "family/a+b", connectionId: "acct+7", status: "error", nonZero: true,
       startDate: "2026-12-12T14:00:00+05:30", endDate: "2026-12-12T09:10:00Z",
     } }), "https://test.invalid");
     expect(Object.fromEntries(url.searchParams)).toEqual({
-      page: "2", pageSize: "10", requestId: "req:123", provider: "custom", model: "family/a+b", nonZero: "1",
+      page: "2", pageSize: "10", totals: "1", requestId: "req:123", provider: "custom", model: "family/a+b", connectionId: "acct+7", status: "error", nonZero: "1",
       startDate: "2026-12-12T08:30:00.000Z", endDate: "2026-12-12T09:10:00.000Z",
     });
   });
@@ -141,6 +163,29 @@ describe("bounded console trace viewer", () => {
     expect(state.rows[0].message).toBe("line-4");
     expect(state.rows.at(-1).message).toBe("latest");
     expect(state.rows.at(-1).level).toBe("ERROR");
+  });
+
+  it("keeps a paused view through an empty reconnect and shows only current rows upon resume", () => {
+    const initial = ["[LOG] older", "[WARN] inspect", "[INFO] repeat", "[INFO] repeat"];
+    let state = updateConsoleFeed(startFeed(initial), { type: "pause" });
+    state = updateConsoleFeed(state, { type: "init", logs: [] });
+    expect(state.frozen.map(row => row.raw)).toEqual(initial);
+    state = updateConsoleFeed(state, { type: "init", logs: ["[INFO] new"] });
+    expect(state.frozen.map(row => row.raw)).toEqual(initial);
+    state = updateConsoleFeed(state, { type: "pause" });
+    expect(state.rows.map(row => row.raw)).toEqual(["[INFO] new"]);
+  });
+
+  it("doesn't collapse duplicate log lines or drop replayed entries on a late DELETE acknowledgement", () => {
+    const repeated = "[INFO] repeat";
+    let state = startFeed(["[LOG] older", repeated, repeated, "[WARN] inspect"]);
+    const through = state.sequence;
+    const snapshot = [repeated, repeated, "[WARN] inspect", repeated];
+    state = updateConsoleFeed(state, { type: "init", logs: snapshot });
+    state = updateConsoleFeed(state, { type: "clear", through });
+    expect(state.rows.map(row => row.raw)).toEqual(snapshot);
+    state = updateConsoleFeed(state, { type: "clear", through: state.sequence });
+    expect(state.rows).toEqual([]);
   });
 
   it("applies a clear while paused exactly once even if DELETE completes after newer events", () => {

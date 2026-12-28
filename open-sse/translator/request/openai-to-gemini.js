@@ -3,6 +3,10 @@ import { FORMATS } from "../formats.js";
 import { readOutputTokenCap } from "../formats/maxTokens.js";
 import { readCloudCodeProjectId } from "../../utils/cloudCodeProject.js";
 import { openaiToClaudeRequestForAntigravity } from "./openai-to-claude.js";
+import { geminiToOpenAIRequest } from "./gemini-to-openai.js";
+import { antigravityToOpenAIRequest } from "./antigravity-to-openai.js";
+import { isHostedWebSearchTool, responsesWebSearchTools } from "../formats/responsesApi.js";
+import { renameGeminiToolReferences } from "../concerns/geminiToolNames.js";
 function generateUUID() {
   return crypto.randomUUID();
 }
@@ -21,17 +25,18 @@ import {
   convertOpenAIContentToParts,
   convertToolResultToGemini,
   normalizeGeminiContents,
+  normalizeGeminiToolResultMedia,
   extractTextContent,
   tryParseJSON,
   generateRequestId,
   generateSessionId,
-  cleanJSONSchemaForAntigravity,
+  createCloudCodeToolProjector,
   cloudCodeToolConfig,
   googleSearchTools,
 } from "../formats/gemini.js";
 import { deriveSessionId, toNumericSessionId } from "../../utils/sessionManager.js";
 import { ROLE, GEMINI_ROLE, OPENAI_BLOCK, CLAUDE_BLOCK, RESPONSES_TOOL } from "../schema/index.js";
-import { splitToolCallId, googleExtensionSignature, thoughtSignatureError, validateGoogleThoughtSignatures } from "../concerns/thoughtSignature.js";
+import { splitToolCallId, googleCallSignature, thoughtSignatureError, validateGoogleThoughtSignatures } from "../concerns/thoughtSignature.js";
 import { expandToolResultMessages } from "../concerns/toolCall.js";
 import { antigravityOutputConfig, geminiOutputConfig } from "../concerns/structuredOutput.js";
 import { translateOpenAIToolChoice } from "../concerns/openAIToolChoice.js";
@@ -87,64 +92,97 @@ export function sanitizeAntigravitySystemPrompt(text) {
 // messages: the same body can be retried against another provider.
 function normalizeGeminiToolCalls(messages) {
   const reservedIds = new Set();
-  for (const msg of messages) {
-    if (msg.role !== ROLE.ASSISTANT || !Array.isArray(msg.tool_calls)) continue;
-    for (const tc of msg.tool_calls) {
-      if (tc === null || typeof tc !== "object" || Array.isArray(tc)) {
-        throw Object.assign(new Error("Expected a Chat tool call object."), {
-          code: "unsupported_parameter", param: "messages.tool_calls",
-        });
-      }
-      if (tc.type === OPENAI_BLOCK.FUNCTION) reservedIds.add(splitToolCallId(tc.id).rawId);
-    }
-  }
-
   const callsByMessage = new Map();
-  const usedIds = new Set();
   const pendingById = new Map();
-  const nextSuffixById = new Map();
+  let ambiguous;
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i];
     if (msg.role === ROLE.ASSISTANT && Array.isArray(msg.tool_calls)) {
       const calls = [];
-      const turnPending = new Map();
       for (const tc of msg.tool_calls) {
+        if (tc === null || typeof tc !== "object" || Array.isArray(tc)) {
+          throw Object.assign(new Error("Expected a Chat tool call object."), {
+            code: "unsupported_parameter", param: "messages.tool_calls",
+          });
+        }
+        if (tc.toolCall != null || tc.tool_call != null || tc.toolResponse != null || tc.tool_response != null) {
+          throw Object.assign(new Error("Google server tools require native history, not a Chat tool call."), {
+            code: "unsupported_parameter", param: "messages.tool_calls",
+          });
+        }
         if (tc.type !== OPENAI_BLOCK.FUNCTION) continue;
         if (typeof tc.function?.name !== "string" || !tc.function.name.trim()) {
           throw Object.assign(new Error("Google function calls require a nonempty name."), {
             code: "unsupported_parameter", param: "messages.tool_calls.function.name",
           });
         }
-        const { rawId, thoughtSignature: encodedSignature } = splitToolCallId(tc.id, null, { strict: true });
-        const explicitSignature = googleExtensionSignature(tc, "messages.tool_calls");
-        if (encodedSignature && explicitSignature !== undefined && encodedSignature !== explicitSignature) throw thoughtSignatureError("messages.tool_calls");
-        const thoughtSignature = explicitSignature ?? encodedSignature;
-        let wireId = rawId;
-        if (usedIds.has(wireId)) {
-          let suffix = nextSuffixById.get(rawId) || 2;
-          do {
-            wireId = `${rawId}_d${suffix++}`;
-          } while (reservedIds.has(wireId) || usedIds.has(wireId));
-          nextSuffixById.set(rawId, suffix);
-        }
-        usedIds.add(wireId);
-        const call = { toolCall: tc, wireId, thoughtSignature, args: googleCallArguments(tc.function?.arguments), response: undefined };
+        const { rawId, thoughtSignature: encoded } = splitToolCallId(tc.id, null, { strict: true });
+        const thoughtSignature = googleCallSignature(tc, encoded, "messages.tool_calls");
+        const call = { toolCall: tc, wireId: rawId, thoughtSignature, args: googleCallArguments(tc.function.arguments) };
         calls.push(call);
-        if (!turnPending.has(rawId)) turnPending.set(rawId, []);
-        turnPending.get(rawId).push(call);
+        reservedIds.add(rawId);
+        let group = pendingById.get(rawId);
+        if (group?.turn !== i) pendingById.set(rawId, group = { turn: i, calls: [] });
+        group.calls.push(call);
       }
       callsByMessage.set(i, calls);
-      // A later turn reusing an ID owns subsequent results. Within one turn,
-      // duplicate IDs pair FIFO, just like parallel call/result occurrences.
-      for (const [rawId, calls] of turnPending) pendingById.set(rawId, { calls, next: 0 });
     } else if (msg.role === ROLE.TOOL && msg.tool_call_id) {
-      const pending = pendingById.get(splitToolCallId(msg.tool_call_id).rawId);
-      if (pending && pending.next < pending.calls.length) {
-        const call = pending.calls[pending.next++];
-        call.response = msg.content;
-        call.responseIndex = i;
-        call.isError = msg.is_error === true || msg.status === "error";
+      const param = `messages.${i}.tool_call_id`;
+      const { rawId, thoughtSignature } = splitToolCallId(msg.tool_call_id, null, { strict: true, param });
+      const group = pendingById.get(rawId);
+      if (!group) continue;
+      if (group.calls.length === 1) {
+        const call = group.calls[0];
+        if (thoughtSignature && call.thoughtSignature !== thoughtSignature) throw thoughtSignatureError(param);
+        call.responseIndex ??= i;
+      } else if (thoughtSignature) {
+        if (!group.signed) {
+          group.signed = new Map();
+          for (const call of group.calls) {
+            if (!call.thoughtSignature) continue;
+            let queue = group.signed.get(call.thoughtSignature);
+            if (!queue) group.signed.set(call.thoughtSignature, queue = { calls: [], next: 0 });
+            queue.calls.push(call);
+          }
+        }
+        const queue = group.signed.get(thoughtSignature);
+        if (!queue || queue.next === queue.calls.length) throw thoughtSignatureError(param);
+        queue.calls[queue.next++].responseIndex = i;
+      } else {
+        // Reserve signed replies first, even if a raw-ID reply arrived
+        // earlier. Only indistinguishable remaining occurrences pair FIFO.
+        if (!group.rawReplies) {
+          group.rawReplies = [];
+          (ambiguous ??= []).push(group);
+        }
+        group.rawReplies.push(i);
       }
+    }
+  }
+  if (ambiguous) for (const group of ambiguous) {
+    let index = 0;
+    for (const call of group.calls) {
+      if (index === group.rawReplies.length) break;
+      call.responseIndex ??= group.rawReplies[index++];
+    }
+  }
+  const usedIds = new Set();
+  const nextSuffixById = new Map();
+  for (const calls of callsByMessage.values()) {
+    for (const call of calls) {
+      const rawId = call.wireId;
+      if (usedIds.has(rawId)) {
+        let suffix = nextSuffixById.get(rawId) || 2;
+        do {
+          call.wireId = `${rawId}_d${suffix++}`;
+        } while (reservedIds.has(call.wireId) || usedIds.has(call.wireId));
+        nextSuffixById.set(rawId, suffix);
+      }
+      usedIds.add(call.wireId);
+      if (call.responseIndex === undefined) continue;
+      const reply = messages[call.responseIndex];
+      call.response = reply.content;
+      call.isError = reply.is_error === true || reply.status === "error";
     }
   }
   return callsByMessage;
@@ -195,11 +233,56 @@ function normalizeAntigravityClaudeHistory(body) {
 // tools keep their declaration semantics even when named web_search.
 function isWebSearchTool(t) {
   if (!t || typeof t !== "object") return false;
-  const type = typeof t.type === "string" ? t.type : "";
-  if (/^web_search(?:_preview)?(?:_\d{4}_?\d{2}_?\d{2})?$/.test(type)) return true;
-  if (type || t.input_schema || t.function) return false;
+  if (isHostedWebSearchTool(t)) return true;
+  if (t.type || t.input_schema || t.function || t.parameters) return false;
+  if (t.googleSearch != null || t.google_search != null) return true;
   const name = t.name || "";
   return /^(web_search|webSearch|googleSearch|google_search)$/.test(name);
+}
+
+function excludesSearch(choice) {
+  const type = choice?.type ?? choice;
+  return type === "none" || type === OPENAI_BLOCK.FUNCTION || type === RESPONSES_TOOL.ALLOWED_TOOLS || type === "tool";
+}
+
+function chatSearch(tool) {
+  const explicit = tool.googleSearch ?? tool.google_search;
+  if (explicit != null) {
+    if (typeof explicit !== "object" || Array.isArray(explicit) ||
+        Object.keys(tool).some(key => key !== "googleSearch" && key !== "google_search") ||
+        (tool.googleSearch != null && tool.google_search != null)) {
+      throw Object.assign(new Error("Supply one Google Search settings object."), { code: "unsupported_parameter", param: "tools" });
+    }
+    return { googleSearch: explicit };
+  }
+  if (Object.keys(tool).some(key => key !== "type" && key !== "name") ||
+      (tool.name != null && !/^(web_search|webSearch|googleSearch|google_search)$/.test(tool.name))) {
+    throw Object.assign(new Error("This route cannot preserve the requested search options."), {
+      code: "unsupported_parameter", param: "tools",
+    });
+  }
+  return { googleSearch: {} };
+}
+
+function hostedSearch(body, target, model) {
+  const tools = responsesWebSearchTools(body);
+  if (!tools) return;
+  const choice = body.tool_choice?.type ?? body.tool_choice;
+  if (excludesSearch(choice)) return;
+  // Do not silently widen domain filters, location or an offline-only
+  // request. Neither API can express a forced hosted search via function mode.
+  if (choice != null && choice !== "auto") {
+    throw Object.assign(new Error("This Google route cannot enforce the hosted search choice."), {
+      code: "unsupported_parameter", param: "tool_choice",
+    });
+  }
+  if (tools.length !== 1 || Object.keys(tools[0]).some(key => key !== "type") || isClaudeModel(model) ||
+      (target === FORMATS.GEMINI_CLI && body.tools?.length)) {
+    throw Object.assign(new Error("This route cannot preserve the requested hosted search options or tool combination."), {
+      code: "unsupported_parameter", param: "tools",
+    });
+  }
+  return [{ googleSearch: {} }];
 }
 
 function googleCallArguments(value) {
@@ -213,22 +296,21 @@ function googleCallArguments(value) {
   return parsed;
 }
 
-function toolSchema(fn, useJSONSchema) {
+function toolSchema(fn, project) {
   const schema = fn.parameters ?? fn.input_schema ?? { type: "object", properties: {} };
   if (typeof schema !== "object" || Array.isArray(schema) ||
-      (fn.strict != null && typeof fn.strict !== "boolean") || (!useJSONSchema && fn.strict === true)) {
+      (fn.strict != null && typeof fn.strict !== "boolean") || (project && fn.strict === true)) {
     throw Object.assign(new Error("This destination requires an object schema and cannot preserve unsupported strict tool constraints."), {
       code: "unsupported_parameter", param: "tools",
     });
   }
-  return useJSONSchema ? { parametersJsonSchema: schema }
-    : { parameters: cleanJSONSchemaForAntigravity(structuredClone(schema)) };
+  return project ? { parameters: project(schema) } : { parametersJsonSchema: schema };
 }
 
 function geminiToolChoice(choice, rename) {
   if (choice === "none" || choice?.type === "none") return { mode: "NONE" };
   if (choice === "auto" || choice?.type === "auto") return { mode: "AUTO" };
-  if (choice === "required" || choice?.type === "any") return { mode: "ANY" };
+  if (choice === "required" || choice?.type === "required" || choice?.type === "any") return { mode: "ANY" };
   const name = choice?.function?.name || ((choice?.type === OPENAI_BLOCK.FUNCTION || choice?.type === "tool") && choice.name);
   if (name) return { mode: "ANY", allowedFunctionNames: [rename(name)] };
   if (choice?.type === RESPONSES_TOOL.ALLOWED_TOOLS && choice.allowed_tools) {
@@ -241,7 +323,8 @@ function geminiToolChoice(choice, rename) {
 }
 
 // Core: Convert OpenAI request to Gemini format (base for all variants)
-function openaiToGeminiBase(model, body, stream, useJSONSchema = false) {
+export function openaiToGeminiBase(model, body, stream, target) {
+  const useJSONSchema = target === FORMATS.GEMINI || target === FORMATS.VERTEX;
   const result = {
     model: model,
     contents: [],
@@ -375,11 +458,15 @@ function openaiToGeminiBase(model, body, stream, useJSONSchema = false) {
 
   // Convert tools
   const functionDeclarations = [];
-  let grounding = googleSearchTools(body);
+  let project;
+  let grounding = googleSearchTools(body) ?? hostedSearch(body, target, model);
   if (Array.isArray(body.tools)) {
     for (const tool of body.tools) {
       if (isWebSearchTool(tool)) {
-        if (body.tool_choice !== "none" && body.tool_choice?.type !== "none") grounding ??= [{ googleSearch: {} }];
+        if (!excludesSearch(body.tool_choice)) {
+          if (grounding) throw Object.assign(new Error("Supply one search declaration."), { code: "unsupported_parameter", param: "tools" });
+          grounding = [chatSearch(tool)];
+        }
         continue;
       }
       const fn = tool?.input_schema && tool.name ? tool
@@ -388,7 +475,7 @@ function openaiToGeminiBase(model, body, stream, useJSONSchema = false) {
       functionDeclarations.push({
         name: sanitizeGeminiFunctionName(fn.name, existingToolNames, toolNameMap),
         description: fn.description || "",
-        ...toolSchema(fn, useJSONSchema),
+        ...toolSchema(fn, useJSONSchema ? null : (project ??= createCloudCodeToolProjector())),
       });
     }
   }
@@ -401,6 +488,11 @@ function openaiToGeminiBase(model, body, stream, useJSONSchema = false) {
   const selector = body.tool_choice?.type === RESPONSES_TOOL.ALLOWED_TOOLS
     ? translateOpenAIToolChoice(body.tool_choice, body.tools, FORMATS.OPENAI) : body.tool_choice;
   const choice = geminiToolChoice(selector, name => sanitizeGeminiFunctionName(name, existingToolNames, toolNameMap));
+  if (grounding && ((selector != null && !choice) || (!functionDeclarations.length && choice?.mode === "ANY"))) {
+    throw Object.assign(new Error("This route cannot enforce the requested hosted search choice."), {
+      code: "unsupported_parameter", param: "tool_choice",
+    });
+  }
   if (choice?.allowedFunctionNames?.length) {
     const declared = new Set(functionDeclarations.map(fn => fn.name));
     if (choice.allowedFunctionNames.some(name => !declared.has(name))) {
@@ -408,8 +500,13 @@ function openaiToGeminiBase(model, body, stream, useJSONSchema = false) {
     }
   }
   if (choice && functionDeclarations.length) result.toolConfig = { functionCallingConfig: choice };
+  // The Developer API needs this opt-in for mixed tools. Do not infer
+  // support for the same field on Vertex or Cloud Code.
+  if (target === FORMATS.GEMINI && functionDeclarations.length && grounding?.some(tool => tool.googleSearch)) {
+    (result.toolConfig ??= {}).includeServerSideToolInvocations = true;
+  }
 
-  validateGoogleThoughtSignatures(result.contents, model);
+  result.contents = validateGoogleThoughtSignatures(result.contents, model, "contents", target);
   result.contents = normalizeGeminiContents(result.contents, model);
 
   // Expose toolNameMap (sanitizedName -> originalName) for response decloaking
@@ -426,12 +523,12 @@ function openaiToGeminiBase(model, body, stream, useJSONSchema = false) {
 
 // OpenAI -> Gemini (standard API)
 export function openaiToGeminiRequest(model, body, stream) {
-  return openaiToGeminiBase(model, body, stream, true);
+  return openaiToGeminiBase(model, body, stream, FORMATS.GEMINI);
 }
 
 // OpenAI -> Gemini CLI (Cloud Code Assist)
 export function openaiToGeminiCLIRequest(model, body, stream) {
-  const result = openaiToGeminiBase(model, body, stream);
+  const result = openaiToGeminiBase(model, body, stream, FORMATS.GEMINI_CLI);
   const outputConfig = antigravityOutputConfig(body, model);
   if (outputConfig) Object.assign(result.generationConfig, outputConfig);
   return result;
@@ -585,6 +682,7 @@ function wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials, too
   // Convert Claude tools to Gemini functionDeclarations (+ native grounding
   // for Anthropic web_search built-ins, decolua/9router#6060)
   const functionDeclarations = [];
+  let project;
   for (const tool of claudeRequest.tools || []) {
     if (isWebSearchTool(tool)) {
       if (claudeRequest.tool_choice?.type !== "none") grounding ??= [{ googleSearch: {} }];
@@ -594,7 +692,7 @@ function wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials, too
       functionDeclarations.push({
         name: sanitizeGeminiFunctionName(tool.name, existingToolNames, toolNameMap),
         description: tool.description || "",
-        ...toolSchema(tool, false),
+        ...toolSchema(tool, project ??= createCloudCodeToolProjector()),
       });
     }
   }
@@ -656,14 +754,87 @@ export function openaiToAntigravityRequest(model, body, stream, credentials = nu
       ? narrowClaudeToolAllowlist(bridge, FORMATS.OPENAI, FORMATS.ANTIGRAVITY) : null;
     const claudeRequest = openaiToClaudeRequestForAntigravity(model, bridge, stream);
     assertClaudeAllowlist(claudeRequest, subset);
-    return wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials, normalized.toolResponses, normalized.toolSignatures, googleSearchTools(body));
+    return wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials, normalized.toolResponses, normalized.toolSignatures,
+      googleSearchTools(body) ?? hostedSearch(body, FORMATS.ANTIGRAVITY, model));
   }
 
   const geminiCLI = openaiToGeminiCLIRequest(model, body, stream);
   return wrapInCloudCodeEnvelope(model, geminiCLI, credentials, true);
 }
 
-// Register
-register(FORMATS.OPENAI, FORMATS.GEMINI, openaiToGeminiRequest, null);
-register(FORMATS.OPENAI, FORMATS.GEMINI_CLI, (model, body, stream, credentials) => wrapInCloudCodeEnvelope(model, openaiToGeminiCLIRequest(model, body, stream), credentials), null);
-register(FORMATS.OPENAI, FORMATS.ANTIGRAVITY, openaiToAntigravityRequest, null);
+// The Chat declaration omits Google response constraints and maps VALIDATED
+// to auto. Recover only the original normalized controls, matching declarations
+// by name rather than position (a Cloud Code allowlist can narrow the list).
+function restoreGoogleTools(request, wire, reverseNames, target) {
+  let aliases;
+  if (reverseNames) {
+    for (const [name, original] of reverseNames) {
+      if (name !== original) (aliases ??= new Map()).set(original, name);
+    }
+  }
+  let metadata;
+  for (const group of request.tools ?? []) {
+    const declarations = group.functionDeclarations ?? group.function_declarations;
+    if (!declarations) continue;
+    for (const fn of declarations) {
+      if (fn.response == null && fn.responseJsonSchema == null && fn.response_json_schema == null && fn.behavior == null) continue;
+      (metadata ??= new Map()).set(fn.name, fn);
+    }
+  }
+  if (metadata) for (const group of wire.tools ?? []) {
+    if (!group.functionDeclarations) continue;
+    for (const fn of group.functionDeclarations) {
+      const original = metadata.get(reverseNames?.get(fn.name) ?? fn.name);
+      if (!original) continue;
+      const schema = original.responseJsonSchema ?? original.response_json_schema;
+      if (schema != null) fn.responseJsonSchema = schema;
+      else if (original.response != null) fn.response = original.response;
+      if (original.behavior != null) fn.behavior = original.behavior;
+    }
+  }
+  const renamed = aliases ? renameGeminiToolReferences(request, aliases) : request;
+  const config = renamed.toolConfig;
+  if (config?.includeServerSideToolInvocations != null) {
+    (wire.toolConfig ??= {}).includeServerSideToolInvocations = config.includeServerSideToolInvocations;
+  }
+  const selection = config?.functionCallingConfig;
+  if (selection && wire.tools?.some(group => group.functionDeclarations?.length)) {
+    const choice = (wire.toolConfig ??= {}).functionCallingConfig ??= {};
+    if (selection.mode != null) choice.mode = selection.mode;
+    if (selection.allowedFunctionNames) choice.allowedFunctionNames = selection.allowedFunctionNames;
+    if (target === FORMATS.VERTEX && selection.streamFunctionCallArguments != null) {
+      choice.streamFunctionCallArguments = selection.streamFunctionCallArguments;
+    }
+  }
+  return renamed.contents;
+}
+
+// Project declarations and generation controls through the existing target
+// codec, but not GenerateContent history. Chat cannot represent server tools,
+// signed reasoning, detached Parts or the order of calls among those Parts.
+export function translateGoogleBridge(source, target, fromChat, model, body, stream, credentials) {
+  const controls = source === FORMATS.ANTIGRAVITY ? antigravityToOpenAIRequest : geminiToOpenAIRequest;
+  const request = body.request ?? body;
+  const { generationConfig, systemInstruction, tools, toolConfig } = request;
+  const pivot = controls(model, { generationConfig, systemInstruction, tools, toolConfig }, stream);
+  const result = fromChat(model, pivot, stream, credentials);
+  const wire = result.request ?? result;
+  // The registry owns this private snapshot. Do not import credentials,
+  // session bindings or unrecognized request options from the source.
+  if (request.contents) normalizeGeminiToolResultMedia(request);
+  const contents = restoreGoogleTools(request, wire, result._toolNameMap, target);
+  const path = body.request ? "request.contents" : "contents";
+  if (contents) wire.contents = validateGoogleThoughtSignatures(contents, model, path, target);
+  return result;
+}
+
+function registerGoogleDestination(target, fromChat) {
+  register(FORMATS.OPENAI, target, fromChat, null);
+  for (const source of [FORMATS.GEMINI, FORMATS.GEMINI_CLI, FORMATS.ANTIGRAVITY, FORMATS.VERTEX]) {
+    if (source !== target) register(source, target, translateGoogleBridge.bind(null, source, target, fromChat), null);
+  }
+}
+
+registerGoogleDestination(FORMATS.GEMINI, openaiToGeminiRequest);
+registerGoogleDestination(FORMATS.GEMINI_CLI, (model, body, stream, credentials) => wrapInCloudCodeEnvelope(model, openaiToGeminiCLIRequest(model, body, stream), credentials));
+registerGoogleDestination(FORMATS.ANTIGRAVITY, openaiToAntigravityRequest);

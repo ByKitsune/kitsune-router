@@ -1,18 +1,21 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const io = vi.hoisted(() => ({ public: vi.fn(), local: vi.fn(), trusted: vi.fn(), proxy: vi.fn(), env: vi.fn(), policy: vi.fn(),
-  read: vi.fn(), update: vi.fn(), nodes: vi.fn(), keys: vi.fn(), chat: vi.fn(), loopback: vi.fn() }));
+  read: vi.fn(), update: vi.fn(), nodes: vi.fn(), node: vi.fn(), custom: vi.fn(), disabled: vi.fn(), keys: vi.fn(),
+  chat: vi.fn(), embedding: vi.fn(), loopback: vi.fn() }));
+vi.mock("@/models", () => ({ getProviderNodeById: io.node }));
 vi.mock("@/lib/localDb", () => ({ getProviderConnectionById: io.read, getApiKeys: io.keys, getProviderNodes: io.nodes, updateProviderConnection: io.update,
-  getCustomModels: async () => [{ providerAlias: provider, id: "vendor/model" }, { providerAlias: provider, id: "hidden", caps: { unlisted: true } }],
+  getCustomModels: io.custom,
   getModelAliases: async () => ({ legacy: `${provider}/legacy-model` }),
 }));
-vi.mock("@/lib/db/index.js", () => ({ getDisabledByProvider: async () => ["disabled"] }));
+vi.mock("@/lib/db/index.js", () => ({ getDisabledByProvider: io.disabled }));
 vi.mock("@/dashboardGuard", () => ({ isLocalRequest: io.trusted, hasValidCliToken: async () => true }));
 vi.mock("@/shared/utils/machineId", () => ({ getConsistentMachineId: async () => "private-cli" }));
 vi.mock("@/lib/network/connectionProxy", () => ({ resolveConnectionProxyConfig: io.policy }));
 vi.mock("@/shared/utils/ssrfGuard.js", () => ({ fetchPublic: io.public, fetchTrustedLocal: io.local }));
 vi.mock("open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: io.proxy, getEnvProxyUrl: io.env }));
 vi.mock("@/sse/handlers/chat.js", () => ({ handleChat: io.chat }));
+vi.mock("@/sse/handlers/embeddings.js", () => ({ handleEmbeddings: io.embedding }));
 
 import { POST as single } from "@/app/api/providers/[id]/test/route.js";
 import { POST as validate } from "@/app/api/providers/validate/route.js";
@@ -30,11 +33,116 @@ beforeEach(() => {
   vi.resetAllMocks();
   io.read.mockResolvedValue(selected);
   io.policy.mockResolvedValue({});
+  io.custom.mockResolvedValue([{ providerAlias: provider, id: "vendor/model" }, { providerAlias: provider, id: "hidden", caps: { unlisted: true } }]);
+  io.disabled.mockResolvedValue(["disabled"]);
   io.nodes.mockResolvedValue([{ id: provider, prefix: "custom" }]);
   io.keys.mockResolvedValue([{ isActive: true, key: "private-gateway" }]);
   vi.stubGlobal("fetch", io.loopback);
 });
 afterEach(() => vi.unstubAllGlobals());
+
+describe.each([["initial", validate], ["saved", single]])("%s read-only service probes", (_, route) => {
+  async function verify(provider, providerSpecificData = {}, apiKey = "private-proof") {
+    const account = { ...selected, provider, apiKey, providerSpecificData };
+    io.read.mockResolvedValue(account);
+    return (await run(route, undefined, account)).json();
+  }
+
+  it.each([
+    ["deepseek", "https://api.deepseek.com/models", { data: [{ id: "deepseek-chat" }] }],
+    ["perplexity", "https://api.perplexity.ai/v1/models", { data: [{ id: "sonar" }] }],
+    ["perplexity-agent", "https://api.perplexity.ai/v1/models", { data: [{ id: "sonar" }] }],
+    ["venice", "https://api.venice.ai/api/v1/models", { data: [{ id: "a" }] }],
+    ["openrouter", "https://openrouter.ai/api/v1/auth/key", { data: { label: "private-label" } }],
+    ["xiaomi-tokenplan", "https://token-plan-ams.xiaomimimo.com/v1/models", { data: [{ id: "mimo" }] }],
+    ["kimi", "https://api.kimi.com/coding/v1/usages", { usage: { remaining: 0 } }],
+    ["cloudflare-ai", "https://api.cloudflare.com/client/v4/accounts/tenant/ai/models/search", { success: true, result: [] }],
+  ])("uses only %s's registered metadata route and credential scheme", async (provider, url, reply) => {
+    io.public.mockResolvedValueOnce(Response.json(reply));
+    const result = await verify(provider, { region: "ams", baseUrl: "https://unrelated.invalid", accountId: "tenant" });
+    expect(result.valid).toBe(true);
+    expect(JSON.stringify(result)).not.toContain("private");
+    expect(io.public).toHaveBeenCalledOnce();
+    const [target, init, policy] = io.public.mock.calls[0];
+    expect(target).toBe(url);
+    expect(init).toMatchObject({ method: "GET", redirect: "error", cache: "no-store" });
+    expect(policy).toEqual({ maxRedirects: 0 });
+    const headers = new Headers(init.headers);
+    expect(headers.get(provider === "kimi" ? "x-api-key" : "authorization")).toBe(provider === "kimi" ? "private-proof" : "Bearer private-proof");
+    expect(init.body).toBeUndefined();
+    expect(io.loopback).not.toHaveBeenCalled();
+  });
+
+  it.each(["deepseek", "perplexity", "tokenrouter", "venice"])("does not accept a malformed or partial %s list, or diagnose a bad key", async provider => {
+    for (const response of [
+      new Response("<html>Sign in</html>"), Response.json({ data: [], status: "failed" }),
+      Response.json({ data: [{ id: "private" }] }, { headers: { "content-length": "5000" } }),
+      Response.json({ data: [{ id: "private" }] }, { status: 206 }),
+    ]) {
+      io.public.mockResolvedValueOnce(response);
+      const result = await verify(provider);
+      expect(result).toMatchObject({ valid: false, inconclusive: true });
+      expect(JSON.stringify(result)).not.toMatch(/invalid api key|private/i);
+    }
+    expect(io.public).toHaveBeenCalledTimes(4);
+    expect(io.update).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("checks keyless Ollama Local at its own host and path (trusted=%s)", async local => {
+    io.trusted.mockReturnValue(local);
+    const target = local ? io.local : io.public;
+    target.mockResolvedValueOnce(Response.json({ models: [{ name: "vendor/model:q4" }] }));
+    const result = await verify("ollama-local", { baseUrl: "http://fixture.invalid:14444/subpath/" }, "");
+    expect(result.valid).toBe(true);
+    const [url, init, policy] = target.mock.calls[0];
+    expect(url).toBe("http://fixture.invalid:14444/subpath/api/tags");
+    expect(init.method).toBe("GET");
+    expect(new Headers(init.headers).has("authorization")).toBe(false);
+    expect(policy.maxRedirects).toBe(0);
+    expect(local ? io.public : io.local).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["openai-compatible-chat-example", "/chat/completions"],
+    ["openai-compatible-responses-example", "/responses"],
+    ["anthropic-compatible-example", "/messages"],
+    ["custom-embedding-example", "/embeddings"],
+  ])("normalizes the saved %s endpoint without accepting a caller override or issuing paid work", async (id, path) => {
+    const saved = { baseUrl: baseUrl + path + "///" };
+    io.node.mockResolvedValue(saved);
+    io.public.mockResolvedValueOnce(catalog(["vendor/model"]));
+    const result = await verify(id, route === validate ? { baseUrl: "https://unrelated.invalid" } : saved);
+    expect(result).toMatchObject({ valid: true, verification: "catalog" });
+    expect(io.public).toHaveBeenCalledExactlyOnceWith(baseUrl + "/models", expect.objectContaining({
+      method: "GET", headers: expect.objectContaining({ Authorization: "Bearer private-proof" }),
+    }), { maxRedirects: 0 });
+    expect(io.loopback).not.toHaveBeenCalled();
+  });
+
+  it.each([403, 404, 429, 500])("does not try embeddings after a catalog HTTP %d", async status => {
+    io.node.mockResolvedValue({ baseUrl });
+    io.public.mockResolvedValueOnce(new Response("private", { status }));
+    const result = await verify("custom-embedding-example", { baseUrl });
+    expect(result).toMatchObject({ valid: false, inconclusive: true, statusCode: status });
+    expect(JSON.stringify(result)).not.toContain("private");
+    expect(io.public).toHaveBeenCalledOnce();
+    expect(io.public.mock.calls[0][1].method).toBe("GET");
+    expect(io.update).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["ENOTFOUND", 502, "DNS lookup failed"], ["ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION", 502, "TLS protocol"],
+    ["UND_ERR_CONNECT_TIMEOUT", 504, "timed out"],
+  ])("reports bounded %s diagnostics without exposing exception details", async (code, statusCode, message) => {
+    io.node.mockResolvedValue({ baseUrl });
+    io.public.mockRejectedValueOnce(new Error("private endpoint", { cause: { code } }));
+    const result = await verify(provider, { baseUrl });
+    expect(result).toMatchObject({ valid: false, inconclusive: true, statusCode, error: expect.stringContaining(message) });
+    expect(JSON.stringify(result)).not.toContain("private");
+    expect(io.public).toHaveBeenCalledOnce();
+    expect(io.update).not.toHaveBeenCalled();
+  });
+});
 
 describe("saved credential destination and disclosure", () => {
   it.each([false, true])("pins the actual /models GET to the authenticated peer's allowed network (local=%s)", async local => {
@@ -136,6 +244,36 @@ describe("saved credential destination and disclosure", () => {
     expect(io.update).not.toHaveBeenCalled();
   });
 
+  it.each([{ isActive: false }, { pausedUntil: "2099-01-01T00:00:00Z" }])("skips an unavailable key and expired OAuth account (%j) before routing", async patch => {
+    for (const fields of [{}, { provider: "codex", authType: "oauth", accessToken: "private-expired", expiresAt: "2001-01-01T00:00:00Z", refreshToken: "private-refresh" }]) {
+      io.read.mockResolvedValue({ ...selected, ...fields, ...patch });
+      expect(await (await run(single)).json()).toMatchObject({ valid: false, skipped: true, statusCode: 409 });
+    }
+    for (const mock of [io.policy, io.public, io.local, io.proxy, io.loopback, io.update]) expect(mock).not.toHaveBeenCalled();
+  });
+
+  it.each([{ isActive: false }, { testStatus: "needs_reauth" }, { pausedUntil: "2099-01-01T00:00:00Z" }])("rechecks activation after slow route selection (%j)", async patch => {
+    io.policy.mockImplementationOnce(() => { io.read.mockResolvedValue({ ...selected, ...patch }); return {}; });
+    expect(await (await run(single)).json()).toMatchObject({ valid: false, inconclusive: true, statusCode: 409 });
+    for (const mock of [io.public, io.local, io.proxy, io.loopback, io.update]) expect(mock).not.toHaveBeenCalled();
+  });
+
+  it("never labels a multiline Vertex credential as an expired HTTP header", async () => {
+    io.read.mockResolvedValue({ ...selected, provider: "vertex", apiKey: JSON.stringify({ type: "service_account", data: "private" }, null, 2) });
+    const result = await (await run(single)).json();
+    expect(result).toMatchObject({ valid: false, inconclusive: true, code: "probe_unsupported" });
+    expect(JSON.stringify(result)).not.toContain("private");
+    expect(io.update).not.toHaveBeenCalled();
+    expect(io.public).not.toHaveBeenCalled();
+  });
+
+  it.each([provider, "anthropic-compatible-example", "custom-embedding-example"])("does not allow blank custom keys for %s", async provider => {
+    expect((await run(validate, undefined, { provider, apiKey: "" })).status).toBe(400);
+    io.read.mockResolvedValue({ ...selected, provider, apiKey: "" });
+    expect(await (await run(single)).json()).toMatchObject({ valid: false, statusCode: 401 });
+    for (const mock of [io.public, io.local, io.proxy, io.loopback]) expect(mock).not.toHaveBeenCalled();
+  });
+
   it("does not test a replacement account after the batch snapshot changed", async () => {
     const { testSingleConnection } = await import("@/app/api/providers/[id]/test/testUtils.js");
     expect(await testSingleConnection("conn", { selected: { ...selected, apiKey: "old" } })).toMatchObject({ valid: false, statusCode: 409 });
@@ -163,7 +301,9 @@ describe.each([["saved", single], ["unsaved", validate]])("OpenCode %s key check
     io.policy.mockResolvedValue(policy);
     io.proxy.mockResolvedValue(Response.json(data));
     const result = await (await check(provider)).json();
-    expect(result).toMatchObject({ valid: true, error: null, code });
+    expect(result).toMatchObject({ valid: true, error: null, code, verification: "metadata" });
+    expect(result.skipped).toBeUndefined();
+    expect(result.skipHealth).toBeUndefined();
     expect(JSON.stringify(result)).not.toContain("private");
     expect(io.proxy).toHaveBeenCalledExactlyOnceWith(url, expect.objectContaining({
       method: "GET", redirect: "error", cache: "no-store", signal: expect.any(AbortSignal),
@@ -234,6 +374,86 @@ describe.each([["saved", single], ["unsaved", validate]])("OpenCode %s key check
 });
 
 describe("account-specific model tests", () => {
+  it("tests exactly one selected chat model, with a proven public prefix and saved account pin (#5943, #6070)", async () => {
+    io.public.mockResolvedValueOnce(catalog(["vendor/model", "legacy-model"]));
+    io.chat.mockImplementation(answer);
+    const report = await (await run(models, undefined, { modelId: "vendor/model" })).json();
+    expect(report).toMatchObject({ connectionId: "conn", provider, results: [{ modelId: "vendor/model", kind: "llm", ok: true }],
+      summary: { passed: 1, failed: 0, skipped: 0, inconclusive: 0, total: 1 } });
+    expect(io.chat).toHaveBeenCalledOnce();
+    const [request, , , options] = io.chat.mock.calls[0];
+    expect((await request.json()).model).toBe("custom/vendor/model");
+    expect(options).toMatchObject({ requiredConnectionId: "conn" });
+    expect(request.headers.get("x-connection-id")).toBeNull();
+    expect(JSON.stringify(report)).not.toMatch(/private|fixture output/);
+    expect(io.loopback).not.toHaveBeenCalled();
+    expect(io.update).not.toHaveBeenCalled();
+  });
+
+  it.each([null, { modelId: null }, { modelId: " " }, { modelId: "bad\ninput" }, { model: "vendor/model" }, { modelId: "vendor/model", headers: {} },
+    { modelId: "disabled" }, { modelId: "hidden" }, { modelId: "not-approved" }])("cannot expand an invalid or disallowed single test to Test All (%j)", async body => {
+    expect([400, 409]).toContain((await run(models, undefined, body)).status);
+    for (const mock of [io.public, io.keys, io.loopback, io.chat, io.embedding]) expect(mock).not.toHaveBeenCalled();
+  });
+
+  it.each(["custom-embedding-fixture", provider])("keeps the operator's saved embedding kind for %s regardless of upstream labels", async id => {
+    io.read.mockResolvedValue({ ...selected, provider: id });
+    io.nodes.mockResolvedValue([{ id, prefix: "embed-fixture" }]);
+    io.custom.mockResolvedValue([{ providerAlias: "embed-fixture", id: "vendor/vector", type: "embedding" }]);
+    io.public.mockResolvedValueOnce(Response.json({ data: [{ id: "vendor/vector", kind: "llm" }, { id: "unwanted" }] }));
+    io.embedding.mockImplementation(async () => Response.json({ data: [{ embedding: [0, 0.2] }] }));
+    const { results } = await (await run(models)).json();
+    expect(results.find(row => row.modelId === "vendor/vector")).toMatchObject({ kind: "embedding", ok: true });
+    expect(io.embedding).toHaveBeenCalledOnce();
+    const [request, opts] = io.embedding.mock.calls[0];
+    expect(await request.json()).toEqual({ model: "embed-fixture/vendor/vector", input: "test" });
+    expect(opts.requiredConnectionId).toBe("conn");
+    expect(io.chat).not.toHaveBeenCalled();
+  });
+
+  it("retains skipped rows for missing and unavailable models without authorizing a paid fallback", async () => {
+    io.read.mockResolvedValue({ ...selected, providerSpecificData: { baseUrl, enabledModels: ["chosen", "missing", "inactive", "hidden"] } });
+    io.public.mockResolvedValueOnce(Response.json({ data: [{ id: "chosen" }, { id: "inactive", enabled: false }, { id: "hidden" }, "unwanted"] }));
+    io.chat.mockImplementation(answer);
+    const { results, summary } = await (await run(models)).json();
+    expect(results.map(row => [row.modelId, row.ok, row.skipped])).toEqual([
+      ["chosen", true, undefined], ["missing", false, true], ["inactive", false, true],
+    ]);
+    expect(summary).toEqual({ total: 3, passed: 1, skipped: 2, failed: 0, inconclusive: 0 });
+    expect(io.chat).toHaveBeenCalledOnce();
+  });
+
+  it("does not start a paid test under a replacement grant that arrives during gateway-key lookup", async () => {
+    io.public.mockResolvedValueOnce(catalog(["vendor/model"]));
+    io.keys.mockImplementationOnce(() => {
+      io.read.mockResolvedValue({ ...selected, credentialEpoch: "new-registration" });
+      return [{ key: "private-gateway", isActive: true }];
+    });
+    const report = await (await run(models, undefined, { modelId: "vendor/model" })).json();
+    expect(report.results).toMatchObject([{ ok: false, status: 409, skipped: true }]);
+    expect(io.chat).not.toHaveBeenCalled();
+    expect(io.loopback).not.toHaveBeenCalled();
+  });
+
+  it("does not send more model requests after a new disabled-model policy", async () => {
+    io.public.mockResolvedValueOnce(catalog(["vendor/model", "legacy-model"]));
+    io.chat.mockImplementation(() => { io.disabled.mockResolvedValue(["legacy-model"]); return answer(); });
+    const data = await (await run(models)).json();
+    expect(data.summary).toMatchObject({ total: 2, passed: 1, skipped: 1, failed: 0 });
+    expect(io.chat).toHaveBeenCalledOnce();
+  });
+
+  it.each([{ key: "private\nkey", isActive: true }, { key: "private-雪", isActive: true }, { key: "private-inactive", isActive: false }])(
+    "will not bypass disabled or malformed gateway keys (%j)", async key => {
+      io.keys.mockResolvedValue([key]);
+      io.public.mockResolvedValueOnce(catalog(["vendor/model"]));
+      const report = await (await run(models, undefined, { modelId: "vendor/model" })).json();
+      expect(report.results).toMatchObject([{ ok: false, status: 401 }]);
+      expect(io.chat).not.toHaveBeenCalled();
+      expect(io.loopback).not.toHaveBeenCalled();
+      expect(JSON.stringify(report)).not.toContain("private");
+    });
+
   it("serializes warmup and keeps ordered, sanitized mixed outcomes (#6135)", async () => {
     const ids = Array.from({ length: 9 }, (_, index) => `vendor/m${index}`);
     io.read.mockResolvedValue({ ...selected, providerSpecificData: { baseUrl, enabledModels: ids } });
@@ -268,7 +488,8 @@ describe("account-specific model tests", () => {
     release.resolve();
     const response = await pending;
     expect(response.status).toBe(200);
-    const { results } = await response.json();
+    const { results, summary } = await response.json();
+    expect(summary).toEqual({ total: 9, passed: 4, failed: 0, skipped: 0, inconclusive: 5 });
     expect(peak).toBe(4);
     expect(results.map(row => row.modelId)).toEqual(ids);
     expect(results.map(row => row.status)).toEqual([200, 504, 429, 502, 502, 502, 200, 200, 200]);
@@ -278,6 +499,29 @@ describe("account-specific model tests", () => {
       expect(request.headers.get("authorization")).toBe("Bearer private-gateway");
       expect(request.headers.has("x-kitsune-router-cli-token")).toBe(false);
     }
+    expect(io.loopback).not.toHaveBeenCalled();
+  });
+
+  it("does not call an unsupported TTS model a failed chat check", async () => {
+    io.read.mockResolvedValue({ ...selected, provider: "selfhosted-tts" });
+    const data = await (await run(models)).json();
+    expect(data.results).toMatchObject([{ modelId: "kokoro", kind: "tts", ok: false, skipped: true }]);
+    expect(data.summary).toEqual({ total: 1, skipped: 1, passed: 0, failed: 0, inconclusive: 0 });
+    for (const mock of [io.keys, io.public, io.proxy, io.loopback, io.chat, io.embedding]) expect(mock).not.toHaveBeenCalled();
+  });
+
+  it.each([401, 403])("does not turn metadata access into permission or rotate gateway keys on a DeepSeek %i", async status => {
+    io.read.mockResolvedValue({ ...selected, provider: "deepseek", testStatus: "active" });
+    io.keys.mockResolvedValue([{ isActive: true, key: "first" }, { isActive: true, key: "second" }]);
+    io.chat.mockResolvedValueOnce(Response.json({ error: "private denial" }, { status }));
+    const report = await (await run(models, undefined, { modelId: "deepseek-flash" })).json();
+    expect(report.results).toMatchObject([{ modelId: "deepseek-flash", kind: "llm", ok: false, status }]);
+    expect(report.summary).toEqual({ total: 1, passed: 0, failed: 1, skipped: 0, inconclusive: 0 });
+    expect(io.chat).toHaveBeenCalledOnce();
+    const [request, , , options] = io.chat.mock.calls[0];
+    expect(request.headers.get("authorization")).toBe("Bearer first");
+    expect(options).toMatchObject({ requiredConnectionId: "conn" });
+    expect(JSON.stringify(report)).not.toContain("private");
     expect(io.loopback).not.toHaveBeenCalled();
   });
 

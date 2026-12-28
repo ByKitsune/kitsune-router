@@ -38,6 +38,7 @@ import { POST as speechRoute } from "@/app/api/v1/audio/speech/route.js";
 const privateDetail = "synthetic private database detail";
 const encoder = new TextEncoder();
 const nativeUsage = { input_tokens: 3, output_tokens: 5, total_tokens: 8 };
+const preview = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 const event = (name, data) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
 
 function request(path, body, signal, headers = {}) {
@@ -73,8 +74,8 @@ afterEach(() => {
 
 describe("public image combo caller cancellation", () => {
   it("preserves completed Codex image SSE and exact usage through a combo", async () => {
-    io.combo = ["codex/gpt-5.6-image", "openai/gpt-image-1"];
-    const wire = event("response.image_generation_call.partial_image", { partial_image_b64: "cGFydA==", partial_image_index: 0 })
+    io.combo = ["codex/gpt-5.5-image", "openai/gpt-image-1"];
+    const wire = event("response.image_generation_call.partial_image", { partial_image_b64: preview, partial_image_index: 0 })
       + event("response.output_item.done", { item: { type: "image_generation_call", result: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQWQAAAAASUVORK5CYII=" } })
       + event("response.completed", { response: { usage: nativeUsage } });
     io.fetch.mockResolvedValueOnce(new Response(wire, { headers: { "content-type": "text/event-stream" } }));
@@ -83,7 +84,7 @@ describe("public image combo caller cancellation", () => {
     expect(response.headers.get("content-type")).toContain("text/event-stream");
     const text = await response.text();
     expect(text).toContain("event: partial_image");
-    expect(text).toContain('"b64_json":"cGFydA=="');
+    expect(text).toContain(`"b64_json":"${preview}"`);
     expect(text).toContain("event: done");
     expect(text).toContain('"b64_json":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQWQAAAAASUVORK5CYII="');
     expect(io.enqueue).toHaveBeenCalledOnce();
@@ -94,7 +95,7 @@ describe("public image combo caller cancellation", () => {
 
   it("aborts streaming image dispatch before provider headers and discards a late response without replay", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    io.combo = ["codex/gpt-5.6-image", "openai/gpt-image-1"];
+    io.combo = ["codex/gpt-5.5-image", "openai/gpt-image-1"];
     const headers = Promise.withResolvers();
     io.fetch.mockReturnValueOnce(headers.promise);
     const caller = new AbortController();
@@ -125,7 +126,7 @@ describe("public image combo caller cancellation", () => {
     ["streaming", "accepted"], ["streaming", "rejected"],
   ])("aborts %s Codex image delivery and observes %s late accounting", async (delivery, outcome) => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    io.combo = ["codex/gpt-5.6-image", "openai/gpt-image-1"];
+    io.combo = ["codex/gpt-5.5-image", "openai/gpt-image-1"];
     const acceptance = Promise.withResolvers();
     io.enqueue.mockReturnValueOnce(acceptance.promise);
     const pull = vi.fn().mockImplementationOnce(controller => {
@@ -192,7 +193,7 @@ describe("public image combo caller cancellation", () => {
     io.combo = ["sdwebui/fixture-image", "openai/gpt-image-1"];
     let accepting, rejectAcceptance;
     const acceptanceStarted = new Promise(resolve => { accepting = resolve; });
-    io.fetch.mockResolvedValueOnce(Response.json({ images: ["aW1hZ2U="], usage: { prompt_tokens: 3, completion_tokens: 5, total_tokens: 8 } }));
+    io.fetch.mockResolvedValueOnce(Response.json({ images: [preview], usage: { prompt_tokens: 3, completion_tokens: 5, total_tokens: 8 } }));
     io.enqueue.mockImplementation(() => new Promise((_resolve, reject) => { rejectAcceptance = reject; accepting(); }));
     const caller = new AbortController();
     const pending = imageRoute(imageRequest(caller.signal));
@@ -209,8 +210,8 @@ describe("public image combo caller cancellation", () => {
   });
 
   it("does not retry or cool an account when real image usage acceptance fails without cancellation", async () => {
-    io.combo = ["openai/dall-e-3", "openai/gpt-image-1"];
-    io.fetch.mockImplementation(async () => Response.json({ data: [{ b64_json: "aW1hZ2U=" }],
+    io.combo = ["openai/gpt-image-2.5-flare", "openai/gpt-image-2.5-sunburst"];
+    io.fetch.mockImplementation(async () => Response.json({ data: [{ b64_json: preview }],
       usage: { prompt_tokens: 3, completion_tokens: 5, total_tokens: 8 } }));
     io.enqueue.mockRejectedValue(Object.assign(new Error(privateDetail), { code: "SQLITE_FULL" }));
     const response = await imageRoute(imageRequest());
@@ -227,7 +228,7 @@ describe("public image combo caller cancellation", () => {
 
   it("cancels a combo handoff after a real pre-work image rejection without starting a replacement", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    io.combo = ["openai/dall-e-3", "openai/gpt-image-1"];
+    io.combo = ["openai/gpt-image-2.5-flare", "openai/gpt-image-2.5-sunburst"];
     const caller = new AbortController();
     // A pre-work quota rejection has no transient backoff. Cancel when the
     // combo receives the exhausted member's status, before its next selection.

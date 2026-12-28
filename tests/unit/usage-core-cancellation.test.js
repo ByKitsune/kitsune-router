@@ -10,7 +10,7 @@ vi.mock("../../open-sse/executors/index.js", () => ({ getExecutor: () => fixture
 vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: (...args) => globalThis.fetch(...args) }));
 vi.mock("@/lib/localDb", () => ({ getSettings: async () => ({}), isApiKeyRequired: () => false }));
 vi.mock("@/lib/usageDb.js", () => ({ enqueueRequestUsage: async entry => { fixture.entries.push(structuredClone(entry)); return { accepted: true, eventId: entry.eventId }; } }));
-vi.mock("@/sse/services/model.js", () => ({ getModelInfo: async () => ({ provider: fixture.provider, model: fixture.provider === "codex" ? "gpt-5.6-image" : "fixture" }), getComboModels: async () => null }));
+vi.mock("@/sse/services/model.js", () => ({ getModelInfo: async () => ({ provider: fixture.provider, model: fixture.provider === "codex" ? "gpt-5.5-image" : "fixture" }), getComboModels: async () => null }));
 vi.mock("@/sse/services/auth.js", () => ({
   getProviderCredentials: async () => ({ connectionId: "fixture", accessToken: "synthetic-token", apiKey: "synthetic-key", providerSpecificData: fixture.policy }),
   extractApiKey: () => null, isValidApiKey: async () => true,
@@ -35,8 +35,12 @@ const servers = [];
 const encoder = new TextEncoder();
 const event = (name, data) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
 const usageEvent = event("response.completed", { response: { usage: nativeUsage } });
-const imageEvent = event("response.output_item.done", { item: { type: "image_generation_call", result: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQWQAAAAASUVORK5CYII=" } });
-const imageOptions = extra => ({ body: { prompt: "fixture" }, modelInfo: { provider: "codex", model: "gpt-5.6-image" }, credentials: { accessToken: "synthetic" }, log, ...extra });
+const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQWQAAAAASUVORK5CYII=";
+const imageEvent = event("response.output_item.done", { item: { type: "image_generation_call", result: png } });
+const imageModel = provider => ({
+  antigravity: "gemini-3.1-flash-image", nanobanana: "nanobanana-flash", runwayml: "gen4_image",
+})[provider] ?? "fixture-image";
+const imageOptions = extra => ({ body: { prompt: "fixture" }, modelInfo: { provider: "codex", model: "gpt-5.5-image" }, credentials: { accessToken: "synthetic" }, log, ...extra });
 const embeddingOptions = extra => ({ body: { input: "fixture" }, modelInfo: { provider: "openai", model: "embedding" }, credentials: { apiKey: "synthetic" }, log, ...extra });
 
 beforeEach(() => {
@@ -127,7 +131,7 @@ describe("Codex image reader terminal ownership", () => {
   });
 
   it("retains usage already buffered after a partial-image frame when downstream cancels", async () => {
-    const upstream = source(event("response.image_generation_call.partial_image", { partial_image_b64: "cGFydA==" }) + usageEvent);
+    const upstream = source(event("response.image_generation_call.partial_image", { partial_image_b64: png }) + usageEvent);
     const onUsage = vi.fn();
     const { sseResponse } = await codex.parseResponse(upstream.response, { streamToClient: true, onUsage });
     const reader = sseResponse.body.getReader(); await reader.read();
@@ -146,7 +150,7 @@ describe("Codex image reader terminal ownership", () => {
 
   it("does not read eagerly or run past downstream backpressure", async () => {
     let reads = 0;
-    const chunks = [event("response.image_generation_call.partial_image", { partial_image_b64: "cGFydA==", partial_image_index: 0 }), imageEvent + usageEvent];
+    const chunks = [event("response.image_generation_call.partial_image", { partial_image_b64: png, partial_image_index: 0 }), imageEvent + usageEvent];
     const stream = new ReadableStream({ pull(controller) { reads++; if (chunks.length) controller.enqueue(encoder.encode(chunks.shift())); else controller.close(); } }, { highWaterMark: 0 });
     const onUsage = vi.fn();
     const { sseResponse } = await codex.parseResponse(new Response(stream, { headers: { "Content-Type": "text/event-stream" } }), { streamToClient: true, onUsage });
@@ -217,13 +221,13 @@ describe("image core cancellation and exact provider usage", () => {
   });
 
   it.each(["openai", "gemini", "antigravity", "cloudflare-ai"])("accepts exact reported %s usage before normalized success without duplicates", async provider => {
-    const wire = provider === "openai" ? { data: [{ b64_json: "image" }], usage: tokens }
-      : provider === "cloudflare-ai" ? { result: { image: "image", usage: tokens } }
-      : { candidates: [{ content: { parts: [{ inlineData: { data: "image" } }] } }], usageMetadata: metadata };
+    const wire = provider === "openai" ? { data: [{ b64_json: png }], usage: tokens }
+      : provider === "cloudflare-ai" ? { result: { image: png, usage: tokens } }
+      : { candidates: [{ content: { parts: [{ inlineData: { data: png } }] } }], usageMetadata: metadata };
     fixture.executor = { noAuth: true, execute: vi.fn(async () => ({ response: Response.json(wire) })) };
     vi.stubGlobal("fetch", vi.fn(async () => Response.json(wire)));
     let accept; const onUsage = vi.fn(() => new Promise(resolve => { accept = resolve; }));
-    const pending = handleImageGenerationCore(imageOptions({ modelInfo: { provider, model: "fixture-image" }, credentials: { apiKey: "synthetic", providerSpecificData: { accountId: "synthetic" } }, onUsage }));
+    const pending = handleImageGenerationCore(imageOptions({ modelInfo: { provider, model: imageModel(provider) }, credentials: { apiKey: "synthetic", providerSpecificData: { accountId: "synthetic" } }, onUsage }));
     await vi.waitFor(() => expect(accept).toBeTypeOf("function"));
     expect(onUsage).toHaveBeenCalledOnce(); accept();
     expect((await pending).success).toBe(true);
@@ -234,7 +238,7 @@ describe("image core cancellation and exact provider usage", () => {
     const caller = new AbortController();
     fixture.executor = { noAuth: true, execute: vi.fn(async () => ({ response: Response.json({ usageMetadata: metadata, candidates: [] }) })) };
     const onUsage = vi.fn();
-    const result = await handleImageGenerationCore(imageOptions({ modelInfo: { provider: "antigravity", model: "fixture-image" }, clientSignal: caller.signal, onUsage }));
+    const result = await handleImageGenerationCore(imageOptions({ modelInfo: { provider: "antigravity", model: "gemini-3.1-flash-image" }, clientSignal: caller.signal, onUsage }));
     expect(result.success).toBe(false); expect(onUsage).toHaveBeenCalledOnce();
     expect(onUsage.mock.calls[0]).toEqual([expect.objectContaining(tokens), { status: "error" }]);
     expect(fixture.executor.execute.mock.calls[0][0].signal).toBe(caller.signal);
@@ -301,7 +305,7 @@ describe("image core cancellation and exact provider usage", () => {
       began();
       return new Promise((_resolve, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true }));
     });
-    const pending = handleImageGenerationCore(imageOptions({ modelInfo: { provider: "cloudflare-ai", model: "fixture" },
+    const pending = handleImageGenerationCore(imageOptions({ modelInfo: { provider: "cloudflare-ai", model: "@cf/runwayml/stable-diffusion-v1-5-img2img" },
       body: { prompt: "fixture", image: "https://public-image.example/reference" }, credentials: { apiKey: "synthetic", providerSpecificData: { accountId: "fixture" } }, clientSignal: caller.signal }));
     await entered; caller.abort(new Error("client left"));
     expect((await pending).status).toBe(499); expect(download).toHaveBeenCalledOnce(); expect(fetch).not.toHaveBeenCalled();
@@ -316,7 +320,7 @@ describe("image core cancellation and exact provider usage", () => {
   });
 
   it.each([null, {}, { prompt_tokens: 0, completion_tokens: 0 }, { ...tokens, estimated: true }, { prompt_tokens: "3", completion_tokens: 5 }])("never invents provider image counters %#", async usage => {
-    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ created: 1, data: [{ b64_json: "aW1hZ2U=" }], usage })));
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ created: 1, data: [{ b64_json: png }], usage })));
     const onUsage = vi.fn();
     const result = await handleImageGenerationCore(imageOptions({ modelInfo: { provider: "openai", model: "fixture" }, onUsage }));
     expect(result.success).toBe(true); expect(onUsage).not.toHaveBeenCalled();
@@ -326,7 +330,7 @@ describe("image core cancellation and exact provider usage", () => {
     const caller = new AbortController();
     const submit = { polling_url: "https://api.bfl.ai/poll", status_url: "https://queue.fal.run/poll", response_url: "https://queue.fal.run/result", code: 200, data: { taskId: "fixture" }, id: "fixture" };
     const fetch = vi.fn(async () => Response.json(submit)); vi.stubGlobal("fetch", fetch);
-    const pending = handleImageGenerationCore(imageOptions({ modelInfo: { provider, model: "fixture-image" }, clientSignal: caller.signal }));
+    const pending = handleImageGenerationCore(imageOptions({ modelInfo: { provider, model: imageModel(provider) }, clientSignal: caller.signal }));
     await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce()); caller.abort(new Error("client left"));
     expect((await pending).status).toBe(499); expect(fetch).toHaveBeenCalledOnce();
   });
@@ -341,7 +345,7 @@ describe("image core cancellation and exact provider usage", () => {
         errorResponse = Response.json({ error: { message: "quota" }, usage: tokens }, { status: 429 });
         return errorResponse;
       }));
-    const result = await handleImageGenerationCore(imageOptions({ modelInfo: { provider, model: "fixture-image" }, onUsage }));
+    const result = await handleImageGenerationCore(imageOptions({ modelInfo: { provider, model: imageModel(provider) }, onUsage }));
     expect(result.status).toBe(429); expect(fetch).toHaveBeenCalledTimes(2);
     expect(errorResponse.body.locked).toBe(false);
     expect(onUsage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(tokens), { status: "error" });

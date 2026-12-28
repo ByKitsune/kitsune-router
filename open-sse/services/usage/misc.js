@@ -1,171 +1,105 @@
-/**
- * Misc usage handlers (iFlow, Ollama, GLM, Vercel AI Gateway, Qoder)
- */
-
-import { proxyAwareFetch } from "../../utils/proxyFetch.js";
+import { invalidateQoderJobToken, isQoderPat, resolveQoderCredentials } from "../qoderModels.js";
+import { refreshPolicy, validToken } from "../tokenRefresh/grant.js";
+import { quotaAmount, quotaSignal, readQuotaSnapshot } from "./observation.js";
+import { quotaResetTime } from "./quotaRead.js";
 import { U } from "./shared.js";
 
 export { getGlmUsage } from "./glm.js";
-
-
-// Vercel AI Gateway credits endpoint
-// Returns { balance: "95.50", total_used: "4.50" } (USD as decimal strings).
-const VERCEL_AI_GATEWAY_CREDITS_URL = U("vercel-ai-gateway").url;
-
-/**
- * iFlow Usage
- */
-export async function getIflowUsage(accessToken) {
-  try {
-    // iFlow may have usage endpoint
-    return { message: "iFlow connected. Usage tracked per request." };
-  } catch (error) {
-    return { message: "Unable to fetch iFlow usage." };
-  }
-}
-
 export { getOllamaUsage } from "./ollama.js";
 
-/**
- * Vercel AI Gateway usage — credit balance for the API key
- *
- * Calls GET /v1/credits which returns:
- *   { "balance": "95.50", "total_used": "4.50" }   (USD as decimal strings)
- *
- * We surface this as a single "Balance ($)" quota row so the existing
- * QuotaTable / progress-bar UI can render it. used = total_used,
- * total = balance + total_used (the original credit allotment), so the
- * remaining percentage equals balance / total.
- *
- * Docs: https://vercel.com/docs/ai-gateway/usage
- */
-export async function getVercelAiGatewayUsage(apiKey, proxyOptions = null) {
-  if (!apiKey) {
-    return { message: "Vercel AI Gateway API key not available." };
-  }
+export async function getIflowUsage() {
+  return { message: "iFlow usage tracked per request. No account quota reported." };
+}
 
+// /v1/credits returns separate USD amounts, not a monthly allowance. A key
+// with a balance need not have a $5 plan (https://vercel.com/docs/ai-gateway/usage).
+export async function getVercelAiGatewayUsage(apiKey, proxyOptions = null, { signal: callerSignal } = {}) {
+  if (!validToken(apiKey)) return { message: "Vercel AI Gateway API key not available." };
+  const unavailable = { message: "Unable to fetch Vercel AI Gateway credits." };
   try {
-    const response = await proxyAwareFetch(VERCEL_AI_GATEWAY_CREDITS_URL, {
-      method: "GET",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        Accept: "application/json",
-      },
-    }, proxyOptions);
+    const { status, data } = await readQuotaSnapshot(U("vercel-ai-gateway").url, {
+      Authorization: `Bearer ${apiKey}`, Accept: "application/json",
+    }, proxyOptions, quotaSignal(callerSignal));
+    if (status === 401) return { message: "Vercel AI Gateway API key invalid or expired." };
+    if (status === 403) return { message: "Vercel AI Gateway credits access denied (403)." };
+    if (!data) return unavailable;
 
-    if (response.status === 401 || response.status === 403) {
-      return { message: "Vercel AI Gateway API key invalid or expired." };
-    }
-
-    if (!response.ok) {
-      const errorText = await response.text().catch(() => "");
-      const trimmed = errorText ? `: ${errorText.slice(0, 200)}` : "";
-      return { message: `Vercel AI Gateway credits API error (${response.status})${trimmed}` };
-    }
-
-    const data = await response.json();
-
-    // Vercel returns numeric strings; coerce safely.
-    const balance = Number(data?.balance) || 0;
-    const totalUsed = Number(data?.total_used) || 0;
-
-    // Vercel gives $5/month free credit. The API doesn't return the
-    // monthly allocation so we use the known constant as the denominator.
-    const MONTHLY_CREDIT = 5;
-    const remainingPercentage = (balance / MONTHLY_CREDIT) * 100;
-
-    if (balance <= 0 && totalUsed <= 0) {
-      return {
-        plan: "Pay-as-you-go",
-        message: "Vercel AI Gateway connected. No credit allocation found (BYOK or unfunded account).",
-        quotas: {},
-      };
-    }
-
-    // "Used (USD)": how much has been spent this month (no fixed cap → unlimited).
-    // "Remaining (USD)": balance remaining out of the $5 monthly allocation.
+    const balance = quotaAmount(data.balance);
+    const used = quotaAmount(data.total_used);
+    if (balance === null && used === null) return { message: "Vercel AI Gateway returned no balance or spend data." };
+    const quotas = {};
+    if (used !== null) quotas["Used (USD)"] = { used, unit: "USD", isSpend: true };
+    if (balance !== null) quotas["Remaining (USD)"] = { balance, unit: "USD", currency: "USD", isCreditBalance: true };
     return {
-      plan: "Pay-as-you-go",
-      quotas: {
-        "Used (USD)": {
-          used: totalUsed,
-          total: 0,
-          remaining: 0,
-          remainingPercentage: 100,
-          unlimited: true,
-        },
-        "Remaining (USD)": {
-          used: balance,
-          total: MONTHLY_CREDIT,
-          remaining: balance,
-          remainingPercentage,
-          unlimited: false,
-        },
-      },
+      quotas,
+      ...(balance === 0 && used === 0 && {
+        message: "Vercel AI Gateway connected. No credit allocation found (BYOK or unfunded account).",
+      }),
     };
-  } catch (error) {
-    return { message: `Vercel AI Gateway error: ${error.message}` };
+  } catch {
+    callerSignal?.throwIfAborted();
+    return unavailable;
   }
 }
 
-export async function getQoderUsage(accessToken, proxyOptions = null) {
-  if (!accessToken) {
-    return { message: "Qoder usage unavailable: no access token" };
+// A plan's expiry is not the lifetime of a separately redeemed add-on, and
+// 9999-12-31 is a sentinel rather than a real reset (9router #4758).
+function qoderQuota(row, resetAt, addOn) {
+  if (!row || typeof row !== "object") return null;
+  const total = quotaAmount(row.total);
+  const remaining = quotaAmount(row.remaining);
+  let used = quotaAmount(row.used);
+  if (used === null && remaining !== null && total !== null && remaining <= total) used = total - remaining;
+  if ((total === 0 && used === 0 && remaining === 0) || (total === null && used === null && remaining === null)) return null;
+  const unit = typeof row.unit === "string" && /^[a-z]{1,24}$/i.test(row.unit) ? row.unit : "credits";
+  if (!(total > 0) && remaining !== null) {
+    return { balance: remaining, unit, isCreditBalance: true, resetAt, ...(used !== null && { used }) };
   }
+  return { total, used, remaining, unit, resetAt, ...(addOn && { recurring: false }) };
+}
+
+export async function getQoderUsage(connection) {
+  const { signal: callerSignal, apiKey, accessToken } = connection;
+  if (!validToken(apiKey || accessToken)) return { message: "Qoder usage unavailable: no access token" };
+  const unavailable = { message: "Unable to fetch Qoder usage." };
   try {
-    const response = await proxyAwareFetch(
-      U("qoder").url,
-      {
-        method: "GET",
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          Accept: "application/json",
-        },
-      },
-      proxyOptions,
-    );
-    if (!response.ok) {
-      return { message: `Qoder connected. Usage fetch returned ${response.status}.` };
+    const signal = quotaSignal(callerSignal);
+    const proxyOptions = refreshPolicy(connection, connection.proxyOptions);
+    // The key form accepts a PAT with or without its prefix. A failed exchange
+    // never authorizes sending the PAT itself or a stale OAuth bearer instead.
+    const credentials = apiKey && !isQoderPat(apiKey) ? { ...connection, apiKey: `pt-${apiKey}` } : connection;
+    const resolved = await resolveQoderCredentials(credentials, proxyOptions, signal);
+    if (!validToken(resolved?.accessToken) || isQoderPat(resolved.accessToken)) return unavailable;
+    const { status, data } = await readQuotaSnapshot(U("qoder").url, {
+      Authorization: `Bearer ${resolved.accessToken}`, Accept: "application/json",
+    }, proxyOptions, signal);
+    if (status === 401) {
+      invalidateQoderJobToken(resolved);
+      return { message: "Qoder authorization expired (401).", ...(!apiKey && !isQoderPat(accessToken) && { httpStatus: 401 }) };
     }
-    const body = await response.json().catch(() => null);
-    if (!body) {
-      return { message: "Qoder connected. Usage response was not JSON." };
+    if (status === 403) return { message: "Qoder quota access denied (403)." };
+    if (!data || (data.code != null && ![0, 200, "0", "200"].includes(data.code))) return unavailable;
+
+    const sentinel = data.expiresAt === 253402214400000 || data.expiresAt === "253402214400000";
+    const resetAt = sentinel ? null : quotaResetTime(data.expiresAt);
+    const quotas = {};
+    if (data.expiresAt == null || sentinel || resetAt) {
+      const user = qoderQuota(data.userQuota, resetAt, false);
+      const organization = qoderQuota(data.orgResourcePackage, resetAt, false);
+      if (user) quotas.user = user;
+      if (organization) quotas.organization = organization;
     }
-    // Quota records live under `quotas`; scalar metadata
-    // (totalUsagePercentage, isQuotaExceeded, expiresAt) are surfaced as
-    // siblings so the dashboard parser doesn't try to render them as rows.
-    const userQuota = body.userQuota || {};
-    const orgQuota = body.orgResourcePackage || {};
-    // Qoder publishes a single absolute reset timestamp (`expiresAt` in ms);
-    // surface it on every quota record as ISO so the table can render
-    // "resets at" alongside used/total.
-    const expiresAtMs = Number.isFinite(Number(body.expiresAt)) && Number(body.expiresAt) > 0
-      ? Number(body.expiresAt)
-      : null;
-    const resetAt = expiresAtMs ? new Date(expiresAtMs).toISOString() : null;
-    const quotas = {
-      user: {
-        total: Number(userQuota.total) || 0,
-        used: Number(userQuota.used) || 0,
-        remaining: Number(userQuota.remaining) || 0,
-        unit: userQuota.unit || "credits",
-        resetAt,
-      },
-      organization: {
-        total: Number(orgQuota.total) || 0,
-        used: Number(orgQuota.used) || 0,
-        remaining: Number(orgQuota.remaining) || 0,
-        unit: orgQuota.unit || "credits",
-        resetAt,
-      },
-    };
+    const addOn = qoderQuota(data.addOnQuota, null, true);
+    if (addOn) quotas.addOn = addOn;
     return {
       quotas,
-      totalUsagePercentage: Number(body.totalUsagePercentage) || 0,
-      isQuotaExceeded: !!body.isQuotaExceeded,
-      expiresAt: expiresAtMs,
+      ...(Object.keys(quotas).length === 0 && { message: "Qoder returned no quota data." }),
+      totalUsagePercentage: quotaAmount(data.totalUsagePercentage),
+      isQuotaExceeded: typeof data.isQuotaExceeded === "boolean" ? data.isQuotaExceeded : null,
+      expiresAt: resetAt ? Date.parse(resetAt) : null,
     };
-  } catch (error) {
-    return { message: `Qoder connected. Unable to fetch usage: ${error.message}` };
+  } catch {
+    callerSignal?.throwIfAborted();
+    return unavailable;
   }
 }

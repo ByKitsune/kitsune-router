@@ -43,6 +43,7 @@ async function terminal({ tunnel, unauthorized = false, keys } = {}) {
     baseUrl: "https://example.invalid/private-config", updatedAt: "snapshot" };
   const writes = [];
   const reads = [];
+  const combos = [];
   const server = http.createServer(async (req, res) => {
     const path = req.url;
     res.setHeader("content-type", "application/json");
@@ -56,9 +57,27 @@ async function terminal({ tunnel, unauthorized = false, keys } = {}) {
       for await (const part of req) body += part;
       const value = body && JSON.parse(body);
       writes.push({ method: req.method, path, value });
+      if (path.startsWith("/api/provider-nodes/node-1?") && req.method === "DELETE") {
+        node = { ...node, name: "Concurrent edit", updatedAt: "newer" };
+        res.writeHead(409);
+        return send({ error: "Changed", code: "STALE_PROVIDER_NODE" });
+      }
       if (path === "/api/provider-nodes/node-1" && req.method === "PATCH") {
         node = { ...node, ...value, name: "Server Name", updatedAt: "next" };
         return send({ node });
+      }
+      if (path === "/api/combos" && req.method === "POST") {
+        const row = { id: 5, updatedAt: "2026-12-28T12:00:00.000Z", ...value };
+        combos.push(row);
+        return send(row);
+      }
+      if (path === "/api/combos/5" && req.method === "PUT") {
+        if (req.headers["x-kitsune-router-combo-updated-at"] !== encodeURIComponent(combos[0].updatedAt)) {
+          res.writeHead(409);
+          return send({ error: "Stale version" });
+        }
+        Object.assign(combos[0], value);
+        return send(combos[0]);
       }
       if (path === "/api/keys" && req.method === "POST") {
         const record = { id: "new", name: value.name, key: created, isActive: true };
@@ -70,6 +89,13 @@ async function terminal({ tunnel, unauthorized = false, keys } = {}) {
       return send({ error: "Unsupported method" });
     }
     reads.push(path);
+    if (path === "/api/combos") return send({ combos });
+    if (path === "/v1/models") return send({ data: [] });
+    if (path === "/api/models") return send({ models: [
+      { name: "unroutable" }, { provider: "ag", model: "other", fullModel: "ag/flash", name: "Not a route" },
+      { provider: "kc", id: "vendor/model:free", metadata: { ignored: true } },
+      { provider: "cx", model: "example(xhigh)" }, { fullModel: `untrusted/${controls}` },
+    ] });
     if (path === "/api/provider-nodes") return send({ nodes: [node] });
     if (path === "/api/providers") return send({ connections: [] });
     if (path === "/api/keys") return send({ keys: records });
@@ -140,6 +166,45 @@ describe.skipIf(process.platform === "win32")("terminal UI over real Bun PTY and
     await term.see("Back to Interface Menu", enter);
     await term.exit();
     expect(term.writes).toEqual([{ path: "/api/keys", method: "POST", value: { name: "Fixture" } }]);
+  });
+
+  it("creates combos using ordered IDs only, including repeated seats, and sends no stale members on rename", async () => {
+    const term = await terminal();
+    await term.see("Create New Combo", choose(3));
+    await term.see("Combo name:", choose(1));
+    await term.see("Action:", "ordered" + enter);
+    expect(term.contains("2. kc/vendor/model:free")).toBe(true);
+    expect(term.contains("unroutable")).toBe(false);
+    for (const number of ["2", "1", "2", "3"]) await term.see("Action:", number + enter);
+    await term.see("Press Enter to continue", "done" + enter);
+    await term.see("ordered: kc/vendor/model:free", enter);
+    await term.see("Edit Combo", choose(2));
+    await term.see("New name", choose(1));
+    await term.see("Select option (m/0):", "renamed" + enter);
+    await term.see("Press Enter to continue", "0" + enter);
+    await term.see("renamed: kc/vendor/model:free", enter);
+    await term.see("Back to Interface Menu", enter);
+    await term.exit();
+    expect(term.writes).toEqual([
+      { method: "POST", path: "/api/combos", value: { name: "ordered", models: ["kc/vendor/model:free", "ag/flash", "kc/vendor/model:free", "cx/example(xhigh)"] } },
+      { method: "PUT", path: "/api/combos/5", value: { name: "renamed" } },
+    ]);
+  });
+
+  it("does not report a stale deletion as success and reloads the reviewed provider", async () => {
+    const term = await terminal();
+    await term.see("Custom Providers - 1 Configured", choose(1));
+    await term.see("Add Custom Provider", up + enter);
+    await term.see("Delete Node", choose(2));
+    await term.see("and all its connections?", choose(3));
+    await term.see("Press Enter to continue", "y" + enter);
+    expect(term.contains("Delete failed: HTTP 409")).toBe(true);
+    expect(term.contains("Node deleted!")).toBe(false);
+    expect(term.writes).toEqual([{ method: "DELETE", path: "/api/provider-nodes/node-1?updatedAt=snapshot", value: "" }]);
+    await term.see("[team] Concurrent edit", enter);
+    await term.see("Providers Management", enter);
+    await term.see("Back to Interface Menu", enter);
+    await term.exit();
   });
 
   it("refreshes the selected custom provider after a versioned sparse edit", async () => {

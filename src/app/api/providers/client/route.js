@@ -111,6 +111,9 @@ function sanitize(c) {
   if (typeof c.isActive === "boolean") safe.isActive = c.isActive;
   if (c.quotaCaps === null) safe.quotaCaps = null;
   else if (c.quotaCaps && typeof c.quotaCaps === "object" && !Array.isArray(c.quotaCaps)) {
+    if (c.provider === "claude" && c.authType === "oauth" && c.quotaCaps.requireExtraUsageOff === true) {
+      safe.quotaCaps = { requireExtraUsageOff: true };
+    }
     for (const window of ["session", "weekly"]) {
       const cap = c.quotaCaps[window];
       if (Number.isFinite(cap) && cap > 0 && cap <= 100) (safe.quotaCaps ??= {})[window] = cap;

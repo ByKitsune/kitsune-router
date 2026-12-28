@@ -1,12 +1,13 @@
 import { AttemptWindowExpired, checkAttemptWindow } from "./attemptBudget.js";
 import { requiresOfficialAgent } from "./antigravityAccess.js";
-import { PROVIDERS } from "../config/providers.js";
+import { PROVIDERS, PROVIDER_OAUTH } from "../config/providers.js";
 import { OAUTH_ENDPOINTS, REFRESH_LEAD_MS } from "../config/appConstants.js";
 import { proxyAwareFetch } from "../utils/proxyFetch.js";
 import { dedupRefresh, getRefreshProxyKey, MAX_DEDUP_CACHE_SIZE } from "./tokenRefresh/dedup.js";
 import { isAccountRoutingFailure } from "../utils/accountTransport.js";
 import { ManagedRelayConfigurationError } from "../config/managedRelay.js";
-import { parseExpiresIn, permitsRefresh, refreshPolicy, validToken } from "./tokenRefresh/grant.js";
+import { permitsRefresh, refreshPolicy, validToken } from "./tokenRefresh/grant.js";
+import { parseExpiresIn, parseTimeMs } from "./tokenRefresh/time.js";
 import { safeRefreshErrorType } from "../utils/oauthDiagnostics.js";
 import { CLAUDE_ACCESS } from "./claudeAccountPolicy.js";
 import { setTimeout as delay } from "node:timers/promises";
@@ -176,6 +177,7 @@ const REFRESH_HANDLERS = {
   "codebuddy-intl": (c, log, proxyOptions, signal) => refreshCodebuddyIntlToken(c.refreshToken, log, proxyOptions, signal),
   trae: (c, log, proxyOptions, signal) => refreshTraeToken(c.refreshToken, c, log, proxyOptions, signal),
   cline: (c, log, proxyOptions, signal) => refreshClineToken(c.refreshToken, log, proxyOptions, signal),
+  clinepass: (c, log, proxyOptions, signal) => refreshClineToken(c.refreshToken, log, proxyOptions, signal),
   zed: (c, log, proxyOptions, signal) => refreshZedToken(signal),
   windsurf: (c, log, proxyOptions, signal) => refreshWindsurfToken(c, log, signal),
   // Kimi Code OAuth (merged into id `kimi`); legacy id still routes here
@@ -184,6 +186,12 @@ const REFRESH_HANDLERS = {
   vertex: vertexRefreshHandler,
   "vertex-partner": vertexRefreshHandler
 };
+
+export function supportsRefreshGrant(provider) {
+  if (provider === "zed" || provider === "windsurf") return false;
+  return Object.hasOwn(REFRESH_HANDLERS, provider) || (Object.hasOwn(PROVIDERS, provider)
+    && !!(PROVIDERS[provider].refreshUrl || PROVIDER_OAUTH[provider]?.tokenUrl));
+}
 
 export async function getAccessToken(provider, credentials, log, proxyOptions = null, signal = null) {
   signal?.throwIfAborted();
@@ -285,7 +293,8 @@ export async function getAllAccessTokens(userInfo, log, signal = null) {
         const token = await getAccessToken(connection.provider, connection, log, null, signal);
         signal?.throwIfAborted();
 
-        if (token) {
+        if (validToken(token?.accessToken) && token.accessToken !== connection.accessToken
+          && (parseTimeMs(token.expiresAt) ?? Infinity) > Date.now()) {
           results[connection.provider] = token;
         }
       }

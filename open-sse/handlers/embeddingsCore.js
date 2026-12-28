@@ -2,59 +2,36 @@ import { HTTP_STATUS, FETCH_CONNECT_TIMEOUT_MS, UPSTREAM_JSON_MAX_BYTES } from "
 import { hasExplicitVeto, retryVetoed } from "../config/accountTransport.js";
 import { getExecutor } from "../executors/index.js";
 import { getEmbeddingAdapter } from "./embeddingProviders/index.js";
+import { prepareEmbeddingRequest } from "./embeddingProviders/request.js";
+import { normalizeVectors } from "./embeddingProviders/vectors.js";
 import { proxyAwareFetch } from "../utils/proxyFetch.js";
 import { discardAccountResponse, getAccountRoutingPolicy } from "../utils/accountTransport.js";
-import { providerMeasurements, providerRejection, readProviderDocument, renewForRetry, terminalFailure } from "./embeddingVideoResponse.js";
-
-function validVectors(result, input, encoding) {
-  const rows = result?.data ?? result?.embeddings;
-  const expected = Array.isArray(input) && typeof input[0] !== "number" ? input.length : 1;
-  if (!Array.isArray(rows) || !rows.length || rows.length !== expected) return false;
-  let width;
-  const indexes = new Set();
-  for (const row of rows) {
-    const vector = result.data ? row?.embedding : row;
-    if (row?.index !== undefined) {
-      if (!Number.isInteger(row.index) || row.index < 0 || row.index >= expected || indexes.has(row.index)) return false;
-      indexes.add(row.index);
-    }
-    if (typeof vector === "string") {
-      if (encoding !== "base64" || !vector.length || vector.length % 4 !== 0 || !/^[a-zA-Z0-9+/]+={0,2}$/.test(vector)) return false;
-    } else if (!Array.isArray(vector) || !vector.length || !vector.every(Number.isFinite)) return false;
-    if (width !== undefined && vector.length !== width) return false;
-    width = vector.length;
-  }
-  return indexes.size === 0 || indexes.size === expected;
-}
+import { awaitProvider, providerMeasurements, providerRejection, readProviderDocument, renewForRetry, terminalFailure } from "./embeddingVideoResponse.js";
 
 /** Provider URL, headers and normalization live in embeddingProviders/. */
 export async function handleEmbeddingsCore({
   body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess,
-  beforeRefresh, clientSignal, proxyOptions,
+  beforeRefresh, clientSignal, proxyOptions, prepared, deadline = AbortSignal.timeout(FETCH_CONNECT_TIMEOUT_MS),
 }) {
   const { provider, model } = modelInfo;
   let usage = null;
   const cancelled = () => terminalFailure(499, "Client closed request", usage);
   const timedOut = () => terminalFailure(HTTP_STATUS.BAD_GATEWAY, "Upstream response timed out", usage);
   if (clientSignal?.aborted) return cancelled();
-  const input = body.input;
-  if (!input) return terminalFailure(400, "Missing required field: input");
-  if (typeof input !== "string" && (!Array.isArray(input) || !input.length)) {
-    return terminalFailure(400, "input must be a string or array with at least one item");
-  }
+  if (deadline.aborted) return timedOut();
   const adapter = getEmbeddingAdapter(provider);
   if (!adapter) return terminalFailure(400, "This model does not support embeddings.");
+  const plan = prepared ?? prepareEmbeddingRequest(body, provider, model);
+  if (plan.error) return terminalFailure(400, plan.error, null, { code: "invalid_parameter", param: plan.param });
 
   // Pin the URL and serialized payload before sending any credentials. A
   // refresh may change authentication, never the approved origin or input.
-  const ctx = { input, model };
+  const ctx = { input: plan.params.input, model };
   let url, headers, payload;
   try {
     url = adapter.buildUrl(model, credentials, ctx);
     headers = adapter.buildHeaders(credentials, ctx);
-    payload = JSON.stringify(adapter.buildBody(model, {
-      input, encoding_format: body.encoding_format || "float", dimensions: body.dimensions,
-    }));
+    payload = JSON.stringify(adapter.buildBody(model, plan.params));
   } catch (error) {
     const message = error?.isConfigError ? error.message : "Invalid embedding request or endpoint";
     return { ...terminalFailure(400, message), localFailure: true };
@@ -62,14 +39,14 @@ export async function handleEmbeddingsCore({
 
   const policy = proxyOptions ?? getAccountRoutingPolicy(credentials);
   let active = credentials;
-  const deadline = AbortSignal.timeout(FETCH_CONNECT_TIMEOUT_MS);
   const signal = clientSignal ? AbortSignal.any([clientSignal, deadline]) : deadline;
   let retried = false;
   let upstream, document;
   while (true) {
     try {
       signal.throwIfAborted();
-      upstream = await proxyAwareFetch(url, { method: "POST", headers, body: payload, signal, redirect: "error" }, policy);
+      upstream = await awaitProvider(proxyAwareFetch(url, { method: "POST", headers, body: payload, signal, redirect: "error" }, policy),
+        signal, discardAccountResponse);
       if (signal.aborted || (upstream.status >= 300 && upstream.status < 400)) {
         discardAccountResponse(upstream);
         signal.throwIfAborted();
@@ -111,17 +88,20 @@ export async function handleEmbeddingsCore({
   }
   if (clientSignal?.aborted) return cancelled();
   if (signal.aborted) return timedOut();
-  if (!validVectors(normalized, input, body.encoding_format)) return terminalFailure(502, "Invalid or incomplete embedding vectors", usage);
+  if (!normalizeVectors(normalized, plan)) return terminalFailure(502, "Invalid or incomplete embedding vectors", usage);
   if (usage) normalized.usage = usage;
   else delete normalized.usage;
+  let response;
+  try {
+    response = Response.json(normalized, { headers: {
+      "Access-Control-Allow-Origin": "*",
+      ...((retryVetoed(upstream) || hasExplicitVeto(document.body)) && { "x-should-retry": "false" }),
+    } });
+  } catch {
+    return terminalFailure(502, "Invalid embedding response", usage);
+  }
   if (onRequestSuccess) await onRequestSuccess();
   if (clientSignal?.aborted) return cancelled();
   if (signal.aborted) return timedOut();
-  return {
-    success: true, usage,
-    response: Response.json(normalized, { headers: {
-      "Access-Control-Allow-Origin": "*",
-      ...((retryVetoed(upstream) || hasExplicitVeto(document.body)) && { "x-should-retry": "false" }),
-    } }),
-  };
+  return { success: true, usage, hasOutput: true, response };
 }

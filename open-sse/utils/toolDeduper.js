@@ -10,7 +10,7 @@
  * depends on them. Never rewrite signed history just to deduplicate declarations.
  */
 import { isDeepSeekModel } from "../providers/models/helpers.js";
-import { CLAUDE_BLOCK, OPENAI_BLOCK } from "../translator/schema/blocks.js";
+import { CLAUDE_BLOCK, OPENAI_BLOCK, RESPONSES_ITEM, RESPONSES_TOOL } from "../translator/schema/blocks.js";
 import { ROLE } from "../translator/schema/roles.js";
 import { getClaudeToolReferenceNames } from "./claudeToolReferences.js";
 
@@ -32,8 +32,15 @@ const DEDUP_RULES = [
   },
 ];
 
-function getToolName(t) {
-  return t?.name || t?.function?.name || "";
+// A namespace, hosted service or malformed wrapper is not a client function.
+// Dropping one by its display name can hide the real validation error.
+function getToolName(tool) {
+  if (!tool || tool.namespace != null || (tool.type != null && tool.type !== OPENAI_BLOCK.FUNCTION &&
+      tool.type !== RESPONSES_TOOL.CUSTOM) || (tool.custom != null && (tool.function != null || tool.type === OPENAI_BLOCK.FUNCTION)) ||
+      (tool.type === RESPONSES_TOOL.CUSTOM && tool.function != null)) return;
+  const fn = tool.function ?? tool.custom ?? tool;
+  if (typeof fn.name !== "string" || !fn.name.trim() || (tool.name != null && tool.name !== fn.name)) return;
+  return fn.name;
 }
 
 function matches(name, pattern) {
@@ -41,23 +48,43 @@ function matches(name, pattern) {
   return pattern instanceof RegExp ? pattern.test(name) : false;
 }
 
-function replayToolNames(messages, toolChoice) {
+function replayToolNames({ messages, input, toolChoice }) {
   const needed = new Set();
-  if (toolChoice?.type === ROLE.TOOL && typeof toolChoice.name === "string") needed.add(toolChoice.name);
-  if (toolChoice?.type === OPENAI_BLOCK.FUNCTION) {
-    const name = toolChoice.function?.name || toolChoice.name;
-    if (typeof name === "string") needed.add(name);
-  }
+  const include = selector => {
+    if (selector?.type === ROLE.TOOL) needed.add(selector.name);
+    else if (selector?.type === OPENAI_BLOCK.FUNCTION || selector?.type === RESPONSES_TOOL.CUSTOM) {
+      needed.add(getToolName(selector));
+    }
+  };
+  if (toolChoice?.type === RESPONSES_TOOL.ALLOWED_TOOLS) {
+    const group = toolChoice.allowed_tools ?? toolChoice;
+    if (Array.isArray(group.tools)) for (const selector of group.tools) include(selector);
+  } else include(toolChoice);
   for (const message of Array.isArray(messages) ? messages : []) {
+    if (message?.role === ROLE.TOOL) {
+      needed.add(message.name ?? message.tool_name);
+      continue; // Tool output is application data, not another protocol envelope.
+    }
     if (message?.role === ROLE.ASSISTANT && Array.isArray(message.tool_calls)) {
-      for (const call of message.tool_calls) {
-        if (call?.type === OPENAI_BLOCK.FUNCTION && typeof call.function?.name === "string") needed.add(call.function.name);
+      for (const call of message.tool_calls) needed.add(getToolName(call));
+    }
+    const content = message?.content;
+    if (!content || typeof content !== "object") continue;
+    for (const block of Array.isArray(content) ? content : [content]) {
+      for (const name of getClaudeToolReferenceNames(block)) needed.add(name);
+      if (message.role === ROLE.ASSISTANT && block?.type === CLAUDE_BLOCK.TOOL_USE) needed.add(block.name);
+      if (message.role === ROLE.SYSTEM && (block?.type === CLAUDE_BLOCK.TOOL_ADDITION ||
+          block?.type === CLAUDE_BLOCK.TOOL_REMOVAL) && block.tool?.type === CLAUDE_BLOCK.TOOL_REFERENCE) {
+        needed.add(block.tool.name);
       }
     }
-    if (!Array.isArray(message?.content)) continue;
-    for (const block of message.content) {
-      for (const name of getClaudeToolReferenceNames(block)) needed.add(name);
-      if (message.role === ROLE.ASSISTANT && block?.type === CLAUDE_BLOCK.TOOL_USE && typeof block.name === "string") needed.add(block.name);
+  }
+  for (const item of Array.isArray(input) ? input : []) {
+    if (item?.namespace != null) continue;
+    if (item?.type === RESPONSES_ITEM.FUNCTION_CALL || item?.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL) {
+      needed.add(item.name);
+    } else if (item?.type === RESPONSES_ITEM.TOOL_SEARCH_OUTPUT && Array.isArray(item.tools)) {
+      for (const tool of item.tools) needed.add(getToolName(tool));
     }
   }
   return needed;
@@ -69,6 +96,7 @@ function replayToolNames(messages, toolChoice) {
  * @param {string|null} [opts.clientTool] - detected client ("claude" | "codex" | ...)
  * @param {string|null} [opts.model] - model id, may carry a (level) thinking suffix
  * @param {Array|null} [opts.messages] - final translated history, read-only
+ * @param {Array|null} [opts.input] - final Responses history, read-only
  * @param {Object|null} [opts.toolChoice] - final explicit tool selection
  * @returns {{ tools: Array, stripped: Array<string> }}
  */
@@ -86,7 +114,7 @@ function dedupeTools(tools, opts = {}) {
       if (!hasTrigger) continue;
       const candidates = names.filter((n) => rule.strip.some((p) => matches(n, p)));
       if (!candidates.length) continue;
-      needed ??= replayToolNames(opts.messages, opts.toolChoice);
+      needed ??= replayToolNames(opts);
       for (const n of candidates) {
         if (!needed.has(n)) toStrip.add(n);
       }
@@ -97,18 +125,23 @@ function dedupeTools(tools, opts = {}) {
   // every client × provider that serves a deepseek-* model (official API, Console Go,
   // LiteLLM gateways); non-DeepSeek models are untouched.
   if (isDeepSeekModel(opts.model)) {
-    const seen = new Set();
+    const functions = new Set();
+    let freeform;
     for (let i = 0; i < tools.length; i++) {
-      const n = getToolName(tools[i]);
+      const n = names[i];
       if (!n) continue;
+      // A freeform tool and a JSON function of the same name aren't retries
+      // of one declaration. Leave their conflicting contracts visible.
+      const seen = tools[i].type === RESPONSES_TOOL.CUSTOM && tools[i].input_schema == null
+        ? (freeform ??= new Set()) : functions;
       if (seen.has(n)) toDrop.add(i);
       else seen.add(n);
     }
   }
 
   if (toStrip.size === 0 && toDrop.size === 0) return { tools, stripped: [] };
-  const out = tools.filter((t, i) => !toDrop.has(i) && !toStrip.has(getToolName(t)));
-  const stripped = Array.from(toDrop).map((i) => getToolName(tools[i])).concat(Array.from(toStrip));
+  const out = tools.filter((_, i) => !toDrop.has(i) && !toStrip.has(names[i]));
+  const stripped = Array.from(toDrop, i => names[i]).concat(Array.from(toStrip));
   return { tools: out, stripped };
 }
 

@@ -1,19 +1,11 @@
 import { NextResponse } from "next/server";
-import path from "node:path";
-import os from "node:os";
 import { normalizeProviderNodeBaseUrl, normalizeV1BaseUrl, PROVIDER_NODE_URL_ERROR } from "open-sse/utils/providerNodeUrl.js";
-import { CliConfigError, configDirectory, configError, hasCliBinary, isRecord, readConfigFile, readSettingsRequest, serializeConfig, writeConfigFiles } from "@/lib/cliTools/configFiles.js";
-import { defaultGatewayKey, selectedKey, usableKey } from "@/lib/cliTools/gatewayKey.js";
+import { CliConfigError, configError, hasCliBinary, isRecord, readConfigFile, readSettingsRequest, serializeConfig, writeConfigFiles } from "@/lib/cliTools/configFiles.js";
+import { isHermesKey } from "@/lib/cliTools/keySyntax.js";
+import { defaultGatewayKey, selectedKey } from "@/lib/cliTools/gatewayKey.js";
 import { isTrustedGatewayEndpoint } from "@/lib/cliTools/trustedGatewayEndpoint.js";
 import { editHermesModel, KEY_REFERENCE, LEGACY_REFERENCE, parseHermesConfig, readHermesEnv, usesGatewayKeyElsewhere } from "./hermesConfig.js";
-
-function profile(request, body) {
-  if ((request?.url && new URL(request.url).searchParams.has("profile")) || body?.profile != null || body?.applyToAll) {
-    throw new CliConfigError("Select the Hermes profile using HERMES_HOME on the router host.", 400);
-  }
-  const dir = configDirectory("HERMES_HOME", path.join(os.homedir(), ".hermes"));
-  return { configPath: path.join(dir, "config.yaml"), envPath: path.join(dir, ".env") };
-}
+import { hermesProfile } from "./profiles.js";
 
 function ownedModel(model) {
   if (model?.provider !== "custom" || !normalizeProviderNodeBaseUrl(model.base_url)) return false;
@@ -31,13 +23,20 @@ function visibleModel(model) {
 
 export async function GET(request) {
   try {
-    const { configPath, envPath } = profile(request);
-    const snapshot = await readConfigFile(configPath);
-    const { model } = parseHermesConfig(snapshot.content);
-    const installed = snapshot.content !== null || hasCliBinary("hermes");
-    return NextResponse.json(installed ? {
-      installed, settings: { model: visibleModel(model) }, hasKitsuneRouter: ownedModel(model), configPath, envPath,
-    } : { installed, settings: null, configPath, envPath, message: "Hermes Agent is not installed" }, { headers: { "Cache-Control": "no-store" } });
+    const profile = await hermesProfile(request);
+    const { configPath, envPath, visible } = profile;
+    return await serializeConfig(configPath, async () => {
+      const snapshot = await readConfigFile(configPath);
+      const { model } = parseHermesConfig(snapshot.content);
+      const installed = profile.installed || snapshot.content !== null || hasCliBinary("hermes");
+      const canReset = ownedModel(model);
+      const env = canReset && readHermesEnv((await readConfigFile(envPath)).content ?? "");
+      const hasSavedCredential = canReset && isHermesKey(model.api_key === KEY_REFERENCE ? env.current : env.legacy);
+      return NextResponse.json({
+        ...visible, installed, hasSavedCredential, canReset, hasKitsuneRouter: hasSavedCredential && Boolean(model.default),
+        settings: installed ? { model: visibleModel(model) } : null,
+      }, { headers: { "Cache-Control": "no-store" } });
+    });
   } catch (error) {
     return configError(error, "Failed to check Hermes settings");
   }
@@ -53,7 +52,7 @@ export async function POST(request) {
       throw new CliConfigError("Select a valid Hermes model.", 400);
     }
     const explicitKey = selectedKey(apiKey);
-    const { configPath, envPath } = profile(request, body);
+    const { configPath, envPath, visible, checkIdentity } = await hermesProfile(request, body);
     await serializeConfig(configPath, async () => {
       const yaml = await readConfigFile(configPath);
       const config = parseHermesConfig(yaml.content);
@@ -67,12 +66,14 @@ export async function POST(request) {
       // A running Hermes session can keep its old URL while rereading .env.
       // Rotating the shared variable across destinations would send the new
       // key to the previous gateway even with atomic per-file replacement.
-      if (previous?.api_key === KEY_REFERENCE && !sameDestination
-          && !(isTrustedGatewayEndpoint(previous.base_url) && isTrustedGatewayEndpoint(endpoint))) {
+      if (previous?.api_key === KEY_REFERENCE && !sameDestination) {
         throw new CliConfigError("Stop Hermes and reset the previous gateway before changing destinations.", 409);
       }
       const priorKey = previous?.api_key === LEGACY_REFERENCE ? env.legacy : env.current;
-      const reuse = sameDestination && ownedModel(previous) && !explicitKey && usableKey(priorKey);
+      const reuse = sameDestination && ownedModel(previous) && !explicitKey && isHermesKey(priorKey);
+      if (body.preserveCredential === true && !reuse) {
+        throw new CliConfigError("The saved Hermes key is unavailable for this profile and gateway. Reload and select a key.", 409);
+      }
       // Only retain a working legacy OPENAI_API_KEY reference at the same
       // gateway. New keys must never replace a user's global OpenAI credential.
       const key = reuse ? null : explicitKey || await defaultGatewayKey(endpoint);
@@ -82,14 +83,15 @@ export async function POST(request) {
       };
       const nextYaml = editHermesModel(yaml.content || "", config, settings);
       if (key && key !== env.current && (usesGatewayKeyElsewhere(config)
-          || (previous?.api_key !== KEY_REFERENCE && usableKey(env.current)))) {
+          || (previous?.api_key !== KEY_REFERENCE && env.current !== undefined))) {
         throw new CliConfigError("Another Hermes setting uses KITSUNE_ROUTER_API_KEY. Use a separate Hermes profile.", 409);
       }
       const nextEnv = settings.api_key !== KEY_REFERENCE ? undefined
         : key && key !== env.current ? env.setKey(key) : envFile.content;
+      if (checkIdentity) await checkIdentity();
       await writeConfigFiles([[envFile, nextEnv], [yaml, nextYaml]]);
     });
-    return NextResponse.json({ success: true, message: "Hermes settings applied successfully!", configPath });
+    return NextResponse.json({ success: true, message: "Hermes settings applied successfully!", ...visible });
   } catch (error) {
     return configError(error, "Failed to update Hermes settings");
   }
@@ -97,7 +99,8 @@ export async function POST(request) {
 
 export async function DELETE(request) {
   try {
-    const { configPath, envPath } = profile(request);
+    const body = request?.body ? await readSettingsRequest(request) : undefined;
+    const { configPath, envPath } = await hermesProfile(request, body);
     await serializeConfig(configPath, async () => {
       const yaml = await readConfigFile(configPath);
       const config = parseHermesConfig(yaml.content);

@@ -144,6 +144,26 @@ describe("bounded scoped configuration cache", () => {
     expect(await db.getProviderNodeById(node.id)).toMatchObject({ name: "child" });
   });
 
+  it("isolates concurrent public list readers and retires serialized bytes with their owning snapshot", async () => {
+    const { getCurrentModelsResponse, invalidateModelsResponse } = await import("@/lib/modelsResponseCache.js");
+    const { GET } = await import("@/app/api/v1/models/route.js");
+    const read = () => GET(new Request("http://localhost/v1/models"));
+    const publish = id => getCurrentModelsResponse("v1-models", () => [{ id, object: "model" }]);
+    const before = await publish("fixture/昨日");
+    const [discarded, held, changed] = await Promise.all([read(), read(), read()]);
+    await discarded.body.cancel();
+    changed.headers.set("Cache-Control", "no-store");
+    new Uint8Array(await changed.arrayBuffer()).fill(0);
+    const current = await read();
+    expect(current.headers.get("cache-control")).toContain("max-age");
+    expect(current.headers.get("content-type")).toMatch(/^application\/json/);
+    expect(await current.json()).toEqual({ object: "list", data: before });
+    await invalidateModelsResponse();
+    const after = await publish("fixture/今日");
+    expect(await (await read()).json()).toEqual({ object: "list", data: after });
+    expect(await held.json()).toEqual({ object: "list", data: before });
+  });
+
   it("keys model responses by parameters/access and ignores accounting/runtime-only writes", async () => {
     const { getCachedModelsResponse } = await import("@/lib/modelsResponseCache.js");
     const connection = await db.createProviderConnection({ provider: "catalog-fixture", authType: "apikey", name: "catalog" });

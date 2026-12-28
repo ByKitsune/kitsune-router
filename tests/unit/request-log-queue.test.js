@@ -109,6 +109,27 @@ describe("bounded async request logs", () => {
     expect((await db.getRequestDetails({ requestId: "caller-canary" })).pagination.totalItems).toBe(0);
   });
 
+  it("respects an explicit recording opt-out and retains only bounded details for multi-megabyte requests", async () => {
+    const db = await import("@/lib/db/index.js");
+    adapter = await (await import("@/lib/db/driver.js")).getAdapter();
+    await db.updateSettings({ enableObservability: true, observabilityMaxRecords: 1 });
+    const large = { input: "private-canary".repeat(160_000), toJSON: vi.fn(() => { throw new Error("must not serialize payload"); }) };
+    const detail = { request: large, response: large, providerRequest: large, providerResponse: large };
+    vi.stubEnv("OBSERVABILITY_ENABLED", "false");
+    expect(await db.saveRequestDetail({ id: "disabled", ...detail })).toEqual({ accepted: false, disabled: true });
+    expect((await db.getRequestDetailQueueMetrics()).depth).toBe(0);
+    vi.stubEnv("OBSERVABILITY_ENABLED", "true");
+    await db.saveRequestDetail({ id: "older", timestamp: "2026-12-01T00:00:00Z", ...detail });
+    await db.saveRequestDetail({ id: "newer", timestamp: "2026-12-02T00:00:00Z", ...detail });
+    expect((await db.getRequestDetailQueueMetrics()).bytes).toBeLessThan(2048);
+    expect(await db.flushRequestDetails()).toMatchObject({ drained: true, written: 2 });
+    const records = await db.getRequestDetails();
+    expect(records.details.map(row => row.id)).toEqual(["newer"]);
+    expect(records.details[0]).toMatchObject({ request: { redacted: true }, providerResponse: { redacted: true } });
+    expect(JSON.stringify(records)).not.toContain("private-canary");
+    expect(large.toJSON).not.toHaveBeenCalled();
+  });
+
   it("bounds the detail buffer without fabricating usage rows", async () => {
     const db = await import("@/lib/db/index.js");
     adapter = await (await import("@/lib/db/driver.js")).getAdapter();

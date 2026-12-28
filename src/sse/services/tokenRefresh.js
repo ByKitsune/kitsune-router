@@ -3,7 +3,8 @@ import { requiresOfficialAgent } from "open-sse/services/antigravityAccess.js";
 import * as log from "../utils/logger.js";
 import { getProviderConnectionById, updateProviderConnection } from "../../lib/localDb.js";
 import { resolveConnectionProxyConfig } from "../../lib/network/connectionProxy.js";
-import { createRefreshOperation, getRefreshProxyKey, waitForRefresh } from "open-sse/services/tokenRefresh/dedup.js";
+import { createRefreshOperation, getGrantTime, getRefreshProxyKey, waitForRefresh } from "open-sse/services/tokenRefresh/dedup.js";
+import { kiroGrantBinding } from "open-sse/services/tokenRefresh/kiroBinding.js";
 import { permitsRefresh, refreshedExpiry, refreshPolicy, validToken } from "open-sse/services/tokenRefresh/grant.js";
 import { hasAccountProxyPolicy } from "open-sse/utils/accountTransport.js";
 import { safeRefreshErrorType } from "open-sse/utils/oauthDiagnostics.js";
@@ -100,7 +101,8 @@ export const getAllAccessTokens = async (userInfo, signal = null) => {
         || connection.testStatus === "restricted" || connection.testStatus === "needs_reauth") continue;
     const token = await getAccessToken(connection.provider, connection, null, signal);
     signal?.throwIfAborted();
-    if (token) results[connection.provider] = token;
+    if (validToken(token?.accessToken) && token.accessToken !== connection.accessToken
+      && (getCredentialExpiryMs(token) ?? Infinity) > Date.now()) results[connection.provider] = token;
   }
   return results;
 };
@@ -147,6 +149,9 @@ async function committedFence(connectionId, expected, changes) {
     || latest.accessToken !== (changes.accessToken ?? prior.accessToken)
     || latest.refreshToken !== (changes.refreshToken ?? prior.refreshToken)
     || latest.idToken !== (changes.idToken ?? prior.idToken)
+    || latest.providerAccessFailure || savedClaudeAccessRestriction(latest)
+    || (changes.lastRefreshAt && latest.lastRefreshAt !== changes.lastRefreshAt)
+    || (changes.accessToken && getCredentialExpiryMs(latest) !== getCredentialExpiryMs(changes))
     || (changes.copilotToken && latest.providerSpecificData?.copilotToken !== changes.copilotToken)) {
     throw staleCredentials();
   }
@@ -211,18 +216,24 @@ export async function updateProviderCredentials(connectionId, newCredentials, { 
   try {
     const updates = {};
 
+    if (!connectionId || !newCredentials || newCredentials.error || newCredentials.providerAccessFailure || newCredentials.claudeAccessFailure) return false;
     if (newCredentials.accessToken != null && !validToken(newCredentials.accessToken)) return false;
     if (newCredentials.refreshToken != null && !validToken(newCredentials.refreshToken)) return false;
-    if (newCredentials.accessToken) updates.accessToken = newCredentials.accessToken;
-    if (newCredentials.refreshToken) updates.refreshToken = newCredentials.refreshToken;
-    if (validToken(newCredentials.idToken)) updates.idToken = newCredentials.idToken;
-    const issued = parseTimeMs(newCredentials.lastRefreshAt);
-    if (issued !== null || updates.accessToken) updates.lastRefreshAt = new Date(issued ?? Date.now()).toISOString();
-    if (updates.accessToken || newCredentials.expiresIn != null || newCredentials.expiresAt != null) {
-      const expiry = refreshedExpiry(newCredentials);
-      if (updates.accessToken || expiry.expiresAt) Object.assign(updates, expiry);
-      if (updates.accessToken && (!expected || expected.connection.tokenExpiresAt != null)) updates.tokenExpiresAt = null;
+    if (newCredentials.copilotToken != null && !validToken(newCredentials.copilotToken)) return false;
+    const previous = expected?.connection;
+    const sameAccess = previous && newCredentials.accessToken === previous.accessToken;
+    const rotated = newCredentials.refreshToken && newCredentials.refreshToken !== previous?.refreshToken;
+    if (newCredentials.accessToken && (!sameAccess || rotated)) {
+      const issued = parseTimeMs(newCredentials.lastRefreshAt) ?? getGrantTime(newCredentials);
+      if (previous && issued < getCredentialLastRefreshMs(previous)) return false;
+      updates.accessToken = newCredentials.accessToken;
+      if (rotated) updates.refreshToken = newCredentials.refreshToken;
+      if (validToken(newCredentials.idToken)) updates.idToken = newCredentials.idToken;
+      updates.lastRefreshAt = new Date(issued).toISOString();
+      Object.assign(updates, refreshedExpiry(newCredentials, issued, sameAccess ? getCredentialExpiryMs(previous) : null));
+      if (!previous || previous.tokenExpiresAt != null) updates.tokenExpiresAt = null;
     }
+    if (sameAccess && !rotated && !newCredentials.copilotToken && !newCredentials.projectId) return false;
     const existing = expected ? expected.connection.providerSpecificData : newCredentials.existingProviderSpecificData;
     if (newCredentials.providerSpecificData) {
       updates.providerSpecificData = { ...existing, ...newCredentials.providerSpecificData };
@@ -243,12 +254,21 @@ export async function updateProviderCredentials(connectionId, newCredentials, { 
     }
     if (newCredentials.projectId)            updates.projectId = newCredentials.projectId;
 
-    const result = await updateProviderConnection(connectionId, updates, ...(expected ? [{ expected }] : []));
+    if (!Object.keys(updates).length) return false;
+    const result = await updateProviderConnection(connectionId, updates, ...(expected ? [{
+      expected,
+      expectedValues: {
+        expiresIn: previous.expiresIn, tokenExpiresAt: previous.tokenExpiresAt,
+        providerAccessFailure: previous.providerAccessFailure, claudeAccessFailure: previous.claudeAccessFailure,
+      },
+    }] : []));
     log.info("TOKEN_REFRESH", "Credentials updated in localDb", {
       connectionId,
       success: !!result
     });
-    return !!result;
+    // Save a consumed proof even if its bearer expired in transit. Reactive
+    // callers use this return value as admission for a second upstream send.
+    return !!result && (!updates.accessToken || (getCredentialExpiryMs(updates) ?? Infinity) > Date.now());
   } catch (error) {
     log.error("TOKEN_REFRESH", "Error updating credentials in localDb", {
       connectionId,
@@ -361,6 +381,7 @@ async function checkAndRefreshTokenInternal(provider, creds, options) {
       || (credentialFence && (original.credentialEpoch !== latest.credentialEpoch
         || (revision != null && revision !== credentialFence.importRevision)
         || original.apiKey !== latest.apiKey
+        || (provider === "kiro" && kiroGrantBinding(original.providerSpecificData) !== kiroGrantBinding(latest.providerSpecificData))
         || BINDING_FIELDS.some(field => original.providerSpecificData?.[field] !== latest.providerSpecificData?.[field])))) {
       throw staleCredentials();
     }
@@ -381,9 +402,16 @@ async function checkAndRefreshTokenInternal(provider, creds, options) {
       creds.idToken = latest.idToken;
       creds.expiresAt = latest.expiresAt ?? latest.tokenExpiresAt;
       creds.expiresIn = latest.expiresIn;
-      creds.lastRefreshAt = latest.lastRefreshAt ?? latest.lastRefresh ?? latest.providerSpecificData?.lastRefreshAt;
+      creds.lastRefreshAt = latestRefreshMs === null ? undefined : new Date(latestRefreshMs).toISOString();
       if (creds.tokenExpiresAt != null || latest.tokenExpiresAt != null) creds.tokenExpiresAt = latest.tokenExpiresAt;
-      if (credentialFence) creds.projectId = latest.projectId;
+      if (credentialFence) {
+        creds.projectId = latest.projectId;
+        // Current operator metadata wins over stale projected fields. Keep the
+        // selected transport on the request, not in the saved credential.
+        const data = latest.providerSpecificData;
+        if (data?.refreshTokenExpiresAt != null) creds.providerSpecificData.refreshTokenExpiresAt = data.refreshTokenExpiresAt;
+        else delete creds.providerSpecificData.refreshTokenExpiresAt;
+      }
     }
 
     // Copilot service-token freshness is independent of the GitHub OAuth grant.
@@ -406,7 +434,7 @@ async function checkAndRefreshTokenInternal(provider, creds, options) {
   }
 
   const renew = permitsRefresh(creds) && validToken(creds.refreshToken)
-    && (options.force === true || !!options.backgroundLeadMs || _shouldRefreshCredentials(provider, creds));
+    && (options.force === true || !!options.backgroundLeadMs || !validToken(creds.accessToken) || _shouldRefreshCredentials(provider, creds));
   let proxyOptions;
   if (renew || provider === "github") {
     proxyOptions = await refreshProxyOptions(creds.providerSpecificData, options.proxyOptions, signal);
@@ -431,7 +459,8 @@ async function checkAndRefreshTokenInternal(provider, creds, options) {
       lastRefreshAt: getCredentialLastRefreshMs(creds),
     });
 
-    const newCreds = await _refreshProviderCredentials(provider, creds, log, proxyOptions, signal);
+    const input = credentialFence ? latest : creds;
+    const newCreds = await _refreshProviderCredentials(provider, input, log, proxyOptions, signal);
     if (provider === "claude" && newCreds?.claudeAccessFailure) {
       signal?.throwIfAborted();
       await recordClaudeAccessFailure(creds.connectionId, newCreds.claudeAccessFailure, credentialFence && { ...credentialFence, signal });
@@ -462,12 +491,21 @@ async function checkAndRefreshTokenInternal(provider, creds, options) {
           : creds.providerSpecificData,
       };
 
-      if (options.refreshProject !== false && !signal?.aborted) {
+      if (options.backgroundLeadMs && needsProjectId(provider)) {
+        // Scheduled rotation must not start a fleet of project probes.
+        invalidateProjectId(creds.connectionId);
+      } else if (options.refreshProject !== false && !signal?.aborted) {
         _refreshProjectId(provider, creds.connectionId, creds.accessToken, proxyOptions, options.projectSignal || signal, credentialFence);
       }
     }
   }
   signal?.throwIfAborted();
+
+  // A transient renewal failure can leave a still-valid bearer available.
+  // A known expired one is not a credential for a new inference attempt.
+  if (/^o_?auth$/i.test(creds.authType) && (getCredentialExpiryMs(creds) ?? Infinity) <= Date.now()) {
+    throw Object.assign(new Error("Selected access token expired without a usable renewal"), { code: "STALE_CONNECTION_WRITE" });
+  }
 
   // ── 2. GitHub Copilot token expiry ────────────────────────────────────────
   if (provider === "github") {

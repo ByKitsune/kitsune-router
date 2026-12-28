@@ -378,6 +378,18 @@ describe("guard, cancellation and diagnostic boundaries", () => {
     expect(trap.requests).toEqual([]);
   });
 
+  it.each([true, false])("does not treat a lost upload on an external transport as an unsent dial (signal: %s)", async withSignal => {
+    const signal = withSignal ? new AbortController().signal : undefined;
+    const failure = Object.assign(new Error("private relay detail"), { cause: { code: "UND_ERR_SOCKET" } });
+    globalThis.fetch = vi.fn(async () => { throw failure; });
+    const endpoint = "https://egress-upstream.invalid/v1/chat/completions";
+    const upload = await outcome(proxyAwareFetch(endpoint, { method: "POST", body, signal }));
+    expect(upload.error?.code).toBe("UPSTREAM_DELIVERY_UNCONFIRMED");
+    expect(upload.error.message).not.toContain("private");
+    expect((await outcome(proxyAwareFetch(endpoint, { method: "GET", signal }))).error).toBe(failure);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+  });
+
   it("retains the ordinary direct global-fetch mock seam", async () => {
     globalThis.fetch = vi.fn(async () => Response.json({ fixture: true }));
     const response = await proxyAwareFetch("https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist");

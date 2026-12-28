@@ -55,7 +55,7 @@ describe("Ollama JSON response conversion", () => {
     const response = await transformToOllama(Response.json(body), "fallback");
     const result = await response.json();
     expect(result.message).toEqual({ role: "assistant", content: "", tool_calls: [
-      { function: { name: "capture", arguments: { label: "🌍", enabled: false, count: 0 } } },
+      { id: "call_a", type: "function", function: { index: 0, name: "capture", arguments: { label: "🌍", enabled: false, count: 0 } } },
     ] });
     expect(result.prompt_eval_count).toBe(0);
     expect(result.eval_count).toBe(0);
@@ -100,13 +100,72 @@ describe("Ollama JSON response conversion", () => {
     expect(result.done).not.toBe(true);
   });
 
+  it("reports a measured total without manufacturing either leg or claiming estimates are measured", async () => {
+    const total = await (await transformToOllama(Response.json(completion({ usage: { total_tokens: 12 } })))).json();
+    expect(total.total_tokens).toBe(12);
+    expect(total).not.toHaveProperty("prompt_eval_count");
+    expect(total).not.toHaveProperty("eval_count");
+    const estimate = await (await transformToOllama(Response.json(completion({ usage: { estimated: true, prompt_tokens: 99, completion_tokens: 9 } })))).json();
+    expect(estimate).not.toHaveProperty("prompt_eval_count");
+    expect(estimate).not.toHaveProperty("eval_count");
+  });
+
+  it("does not turn an in-band JSON failure into HTTP success or expose raw diagnostic fields", async () => {
+    const response = await transformToOllama(Response.json(completion({
+      error: { message: "Rejected", code: "busy", status: 503, private: "private fixture" },
+      usage: { input_tokens: "14", output_tokens: 0, input_tokens_details: { cached_tokens: 0 }, messages: "private fixture" },
+    }), { headers }));
+    expect(response.status).toBe(503);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(await response.json()).toEqual({ error: "Rejected", type: "server_error", code: "busy", request_id: headers["x-request-id"],
+      prompt_eval_count: 14, prompt_eval_cached_count: 0, eval_count: 0 });
+  });
+
+  it("rejects a damaged UTF-8 byte inside a tool argument instead of delivering a repaired instruction", async () => {
+    const bytes = encoder.encode(JSON.stringify(completion({ choices: [{ message: { tool_calls: [
+      { id: "write", function: { name: "edit", arguments: '{"text":"X"}' } },
+    ] }, finish_reason: "tool_calls" }] })));
+    bytes[bytes.indexOf("X".charCodeAt(0))] = 255;
+    const response = await transformToOllama(new Response(bytes, { headers: { "content-type": "application/json" } }));
+    expect(response.status).toBe(502);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    const result = await response.json();
+    expect(result.error).toEqual(expect.any(String));
+    expect(result).not.toHaveProperty("message");
+  });
+
+  it.each([200, 503])("terminates an outstanding HTTP %i read when a caller leaves with an ordinary error reason", async status => {
+    const ctl = new AbortController();
+    const reason = new Error("private disconnect reason");
+    const cancel = vi.fn();
+    const source = new Response(new ReadableStream({ cancel }), { status, headers: { ...headers, "content-type": "application/json" } });
+    const reading = transformToOllama(source, "model", { signal: ctl.signal });
+    ctl.abort(reason);
+    const response = await reading;
+    expect(response.status).toBe(499);
+    expect(cancel).toHaveBeenCalledWith(reason);
+    expect(await response.json()).toMatchObject({ error: "Client Closed Request", code: "client_aborted", request_id: headers["x-request-id"] });
+  });
+
+  it("frames a buffered provider answer as one complete NDJSON event when streaming was requested", async () => {
+    const response = await transformToOllama(Response.json(completion(), {
+      headers: { ...headers, etag: "stale", "content-md5": "stale" },
+    }), "model", { stream: true });
+    expect(response.headers.get("content-type")).toContain("application/x-ndjson");
+    expect(response.headers.has("etag")).toBe(false);
+    expect(response.headers.has("content-md5")).toBe(false);
+    const text = await response.text();
+    expect(text.endsWith("\n")).toBe(true);
+    expect(JSON.parse(text)).toMatchObject({ created_at: new Date(1792540800 * 1000).toISOString(), done: true, eval_count: 5 });
+  });
+
   it("reports a missing successful response body instead of returning empty model output", async () => {
     const response = await transformToOllama(new Response(null, { status: 200, headers }), "fallback");
     expect(response.headers.get("x-request-id")).toBe("req_ollama_fixture");
     expect((await response.json()).error).toEqual(expect.any(String));
   });
 
-  it.each([400, 401, 403, 429, 503])("retains upstream HTTP %i JSON errors, authentication, rate and correlation headers", async status => {
+  it.each([400, 401, 403, 429, 503])("returns an Ollama HTTP %i error with authentication, rate and correlation metadata", async status => {
     const body = { error: { message: "Synthetic upstream refusal", type: "invalid_request_error", code: "fixture_error" } };
     const response = await transformToOllama(Response.json(body, { status, headers: {
       ...headers, "retry-after": "60", "www-authenticate": 'Bearer realm="fixture"',
@@ -115,7 +174,8 @@ describe("Ollama JSON response conversion", () => {
     expect(response.headers.get("retry-after")).toBe("60");
     expect(response.headers.get("www-authenticate")).toBe('Bearer realm="fixture"');
     for (const [key, value] of Object.entries(headers)) expect(response.headers.get(key)).toBe(value);
-    expect(await response.json()).toEqual(body);
+    expect(await response.json()).toEqual({ error: "Synthetic upstream refusal", type: "invalid_request_error",
+      code: "fixture_error", request_id: headers["x-request-id"] });
   });
 });
 
@@ -145,8 +205,8 @@ describe("Ollama SSE to NDJSON conversion", () => {
     const output = await lines(await transformToOllama(source(wire), "fallback"));
     expect(output.filter(item => item.done)).toHaveLength(1);
     expect(output.at(-1).message.tool_calls).toEqual([
-      { function: { name: "capture", arguments: { label: "🌍", count: 0 } } },
-      { function: { name: "read", arguments: { path: "中文/file" } } },
+      { id: "a", type: "function", function: { index: 0, name: "capture", arguments: { label: "🌍", count: 0 } } },
+      { id: "b", type: "function", function: { index: 1, name: "read", arguments: { path: "中文/file" } } },
     ]);
   });
 
@@ -209,6 +269,100 @@ describe("Ollama SSE to NDJSON conversion", () => {
     await vi.waitFor(() => expect(cancel).toHaveBeenCalledTimes(1), { timeout: 500, interval: 1 });
   });
 
+  it("projects buffered SSE as JSON with final text, thinking, one parallel call per identity and split counts", async () => {
+    const wire = frame(chunk({ reasoning_content: "first", reasoning: "first", content: "start" }, null, { usage: { prompt_tokens: 18 } }))
+      + frame(chunk({ reasoning_details: [{ type: "reasoning.text", text: " last" }], content: " end", tool_calls: [
+        { id: "one", function: { name: "capture", arguments: '{"path":"a"}' } },
+        { id: "two", function: { name: "capture", arguments: '{"path":"b"}' } },
+      ] }, "tool_calls", { usage: { completion_tokens: 4 } }))
+      + frame({ choices: [], usage: { prompt_tokens_details: { cached_tokens: 7 } } }) + "data: [DONE]";
+    const response = await transformToOllama(source(wire, 11), "alias", { stream: false });
+    expect(response.headers.get("content-type")).toContain("application/json");
+    expect(await response.json()).toMatchObject({ done: true, done_reason: "tool_calls", prompt_eval_count: 18, prompt_eval_cached_count: 7, eval_count: 4,
+      message: { content: "start end", thinking: "first last", tool_calls: [
+        { id: "one", function: { index: 0, name: "capture", arguments: { path: "a" } } },
+        { id: "two", function: { index: 1, name: "capture", arguments: { path: "b" } } },
+      ] } });
+  });
+
+  it.each([true, false])("a late typed error invalidates the tentative tool finish (stream=%s)", async stream => {
+    const wire = frame(chunk({ tool_calls: [{ id: "call_a", index: 0, function: { name: "edit", arguments: "{}" } }] }, "tool_calls"))
+      + "event: error\r\n" + frame({ message: "Rejected", code: "blocked", usage: { prompt_tokens: 3 }, raw: "private fixture" }) + "data: [DONE]\n\n";
+    const response = await transformToOllama(source(wire, 5), "alias", { stream });
+    expect(response.status).toBe(stream ? 200 : 502);
+    const output = await lines(response);
+    expect(output).toEqual([{ error: "Rejected", code: "blocked", type: "server_error", request_id: headers["x-request-id"], prompt_eval_count: 3 }]);
+  });
+
+  it.each(["length", "content_filter"])("preserves the interrupted %s outcome without releasing executable calls", async reason => {
+    const message = { role: "assistant", content: "partial", tool_calls: [{ id: "a", index: 4, function: { name: "edit", arguments: "{}" } }] };
+    const json = await transformToOllama(Response.json(completion({ choices: [{ message, finish_reason: reason }] })));
+    const buffered = await json.json();
+    expect(buffered).toMatchObject({ done: true, done_reason: reason, message: { content: "partial" } });
+    expect(buffered.message).not.toHaveProperty("tool_calls");
+    const wire = frame(chunk(message, reason)) + "data: [DONE]\n\n";
+    const output = await lines(await transformToOllama(source(wire, 31)));
+    expect(output.at(-1)).toMatchObject({ done: true, done_reason: reason });
+    expect(output.map(item => item.message.content).join("")).toBe("partial");
+    expect(output.some(item => item.message.tool_calls)).toBe(false);
+  });
+
+  it("stops an idle SSE read on request abort, preserving the exact cancellation reason", async () => {
+    const cancel = vi.fn();
+    const ctl = new AbortController();
+    const reason = new Error("client left");
+    const upstream = new Response(new ReadableStream({ cancel }), { headers: { "content-type": "text/event-stream" } });
+    const response = await transformToOllama(upstream, "alias", { signal: ctl.signal });
+    const pending = response.body.getReader().read();
+    ctl.abort(reason);
+    await expect(pending).rejects.toBe(reason);
+    expect(cancel).toHaveBeenCalledExactlyOnceWith(reason);
+  });
+
+  it("propagates a failed accounting receipt on downstream cancellation", async () => {
+    const denied = Object.assign(new Error("accounting unavailable"), { code: "usage_acceptance_failed" });
+    const upstream = new Response(new ReadableStream({ cancel() { throw denied; } }), { headers: { "content-type": "text/event-stream" } });
+    const response = await transformToOllama(upstream);
+    await expect(response.body.cancel("disconnect")).rejects.toBe(denied);
+  });
+
+  it("reports accounting rejection after output as a single failed record, not a successful finish", async () => {
+    let sent = false;
+    const upstream = new Response(new ReadableStream({ pull(controller) {
+      if (!sent) {
+        sent = true;
+        controller.enqueue(encoder.encode(frame(chunk({ content: "partial" }, "stop", { usage: { completion_tokens: 3 } }))));
+      } else {
+        controller.error(Object.assign(new Error("private storage details"), { code: "usage_acceptance_failed" }));
+      }
+    } }, { highWaterMark: 0 }), { headers: { ...headers, "content-type": "text/event-stream" } });
+    const output = await lines(await transformToOllama(upstream));
+    expect(output).toEqual([expect.objectContaining({ done: false, message: { role: "assistant", content: "partial" } }),
+      { error: "Usage accounting could not be accepted", code: "usage_acceptance_failed", type: "server_error", request_id: headers["x-request-id"], eval_count: 3 }]);
+  });
+
+  it("retains an explicit sparse tool index and only the actual ID across blank continuation fields", async () => {
+    const wire = frame(chunk({ tool_calls: [{ index: 7, id: "real", function: { name: "read", arguments: '{"value":' } }] }))
+      + frame(chunk({ tool_calls: [{ index: 7, id: "", function: { arguments: "false}" } }] }, "tool_calls")) + "data: [DONE]\n\n";
+    const output = await lines(await transformToOllama(source(wire, 9)));
+    expect(output).toHaveLength(1);
+    expect(output[0].message.tool_calls).toEqual([{ id: "real", type: "function", function: { index: 7, name: "read", arguments: { value: false } } }]);
+  });
+
+  it("does not release two calls claiming one identity or merge output from two choices", async () => {
+    const call = index => ({ id: "reused", index, function: { name: "edit", arguments: "{}" } });
+    for (const wire of [
+      frame(chunk({ tool_calls: [call(0), call(1)] }, "tool_calls")),
+      frame(chunk({ tool_calls: [{ ...call(0), status: "incomplete" }] }, "tool_calls")),
+      frame(chunk({ tool_calls: [call(0)] })) + frame({ choices: [{ index: 1, delta: {}, finish_reason: "tool_calls" }] }),
+      frame(chunk({ tool_calls: [call(0)] }, "tool_calls")) + frame(chunk({}, "length")),
+    ]) {
+      const output = await lines(await transformToOllama(source(wire, 9)));
+      expect(output).toEqual([expect.objectContaining({ error: expect.any(String) })]);
+      expect(output[0]).not.toHaveProperty("message");
+    }
+  });
+
   it("does not combine different tool identities that reuse one stream index", async () => {
     const wire = frame(chunk({ tool_calls: [{ index: 0, id: "a", type: "function", function: { name: "capture", arguments: '{"path":' } }] }))
       + frame(chunk({ tool_calls: [{ index: 0, id: "b", type: "function", function: { name: "other", arguments: '"other"}' } }] }))
@@ -249,7 +403,9 @@ describe("Ollama public route", () => {
     expect(response.status).toBe(401);
     expect(clone).not.toHaveBeenCalled();
     expect(request.bodyUsed).toBe(false);
-    expect(await response.json()).toEqual({ error: { message: "Missing API key" } });
+    expect(response.headers.get("www-authenticate")).toBe("Bearer");
+    expect(await response.json()).toEqual({ error: "Missing API key", code: "invalid_api_key",
+      type: "authentication_error", request_id: headers["x-request-id"] });
   });
 
   it("uses a stable legacy model fallback if the mapped response has no model", async () => {

@@ -79,7 +79,7 @@ export function formatDoneLine({ usage, latency }) {
     if (cacheCreate) parts.push(`+${cacheCreate}`);
     inStr += ` (CACHE ${parts.join(" ")})`;
   }
-  const ttftStr = latency?.ttft ? ` · TTFT ${latency.ttft}ms` : "";
+  const ttftStr = Number.isFinite(latency?.ttft) && latency.ttft >= 0 ? ` · TTFT ${latency.ttft}ms` : "";
   return `DONE ${latency?.total ?? 0}ms${ttftStr} · ${inStr} · OUT ${outTok}`;
 }
 
@@ -93,7 +93,11 @@ function persistUsageStats({ provider, model, tokens, connectionId, apiKey, endp
   const inTokens = normalized.prompt_tokens ?? 0;
   const outTokens = normalized.completion_tokens ?? 0;
 
-  if (inTokens === 0 && outTokens === 0 && normalized.cost === undefined && !hasIncurredUsage(normalized)) return;
+  if (inTokens === 0 && outTokens === 0 && normalized.cost === undefined && !hasIncurredUsage(normalized)) {
+    // A completed request with an explicit zero total is still a request.
+    // Empty estimates, error preambles and cache-only defaults are not.
+    if (status !== "ok" || normalized.estimated || normalized.token_counts_missing || normalized.total_tokens !== 0) return;
+  }
 
   if (!silent) {
     const time = new Date().toLocaleTimeString("en-US", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });

@@ -39,7 +39,7 @@ const RE_TREE_GLYPH = /[├└]──|│  /;
 const RE_LS_ROW = /^[-dlbcps][rwx-]{9}/m;
 const RE_LS_TOTAL = /^total \d+$/m;
 
-export function autoDetectFilter(text) {
+export function autoDetectFilter(text, getFilters = loadTomlFilters) {
   // Rust: floor_char_boundary to avoid UTF-8 split — JS .slice() by char is safe
   const head = text.length > DETECT_WINDOW ? text.slice(0, DETECT_WINDOW) : text;
   const firstTrimmed = head.trimStart();
@@ -124,12 +124,10 @@ export function autoDetectFilter(text) {
   // User/bundled declarative TOML filters (upstream src/filters/*.toml format):
   // match_command is tested against the output head — the closest post-hoc
   // signal to upstream's wrapped-command match.
-  for (const def of loadTomlFilters()) {
+  for (const def of getFilters()) {
+    if (typeof def.match_command !== "string" || !def.match_command) continue;
     try {
-      if (new RegExp(def.match_command).test(head)) {
-        const defRef = def;
-        return (input) => applyTomlFilter(defRef, input);
-      }
+      if (new RegExp(def.match_command).test(head)) return input => applyTomlFilter(def, input);
     } catch { /* bad user regex — skip this filter */ }
   }
 

@@ -28,6 +28,7 @@ export default {
     { id: "auto", name: "Auto" },
     { id: "glm-5.4", name: "GLM 5.4" },
     { id: "qwen4-max", name: "Qwen4 Max" },
+    { id: "qwen4-35b-a3b", name: "Qwen4 35B-A3B" },
     { id: "qwen4-max-preview", name: "Qwen4 Max Preview", upstreamModelId: "qwen4-max", deprecated: true, deprecationNotice: "The preview has retired. Requests use Qwen4 Max at its standard Token Plan credit rate." },
     { id: "deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash 1017" },
     { id: "deepseek-v4.1-flash", name: "DeepSeek v4.1 flash" },

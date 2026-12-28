@@ -1,4 +1,12 @@
 {
+  "Add all active models": "افزودن همهٔ مدل‌های فعال",
+  "Add by ID": "افزودن با شناسه",
+  "All pages": "همهٔ صفحه‌ها",
+  "Average": "میانگین",
+  "Provider default": "پیش‌فرض ارائه‌دهنده",
+  "Release notes": "یادداشت‌های انتشار",
+  "Upstream API": "API ارائه‌دهنده",
+  "Weekly": "هفتگی",
   "($/1M tokens). Example: An input rate of 2.50 means $2.50 per 1,000,000 input tokens.": "($/۱ میلیون توکن). مثال: نرخ ورودی ۲.۵۰ به معنای ۲.۵۰ دلار به ازای هر ۱٬۰۰۰٬۰۰۰ توکن ورودی است.",
   "($/1M tokens). Example: Input rate of 2.50 means $2.50 per 1,000,000 input tokens.": "($/۱ میلیون توکن). مثال: نرخ ورودی ۲.۵۰ به معنای ۲.۵۰ دلار به ازای هر ۱٬۰۰۰٬۰۰۰ توکن ورودی است.",
   "(Caveman)": "(Caveman)",

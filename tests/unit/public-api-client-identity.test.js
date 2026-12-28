@@ -40,7 +40,7 @@ describe.each(["initial", "saved"])("%s public API-key credential probes", mode 
 
   it.each([
     ["openai", "https://api.openai.com/v1/models", "authorization", "Bearer "],
-    ["anthropic", `https://api.anthropic.com/v1/${mode === "initial" ? "messages" : "models"}`, "x-api-key", ""],
+    ["anthropic", "https://api.anthropic.com/v1/models", "x-api-key", ""],
     ["gemini", "https://generativelanguage.googleapis.com/v1beta/models", "x-goog-api-key", ""],
     ["xai", "https://api.x.ai/v1/models", "authorization", "Bearer "],
   ])("puts %s credentials in the documented field and identifies the gateway", async (provider, endpoint, authHeader, prefix) => {
@@ -57,9 +57,9 @@ describe.each(["initial", "saved"])("%s public API-key credential probes", mode 
     expect(headers.has("x-goog-api-client")).toBe(false);
   });
 
-  it("retains the existing xAI forbidden-response policy", async () => {
+  it("does not infer key validity or a credit balance from an ambiguous xAI 403", async () => {
     proxyAwareFetch.mockResolvedValueOnce(new Response("{}", { status: 403 }));
-    expect((await probe("xai", apiKey)).valid).toBe(mode === "initial");
+    expect(await probe("xai", apiKey)).toMatchObject({ valid: false, inconclusive: true, statusCode: 403 });
   });
 });
 

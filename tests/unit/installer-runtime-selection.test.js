@@ -153,6 +153,20 @@ describe.skipIf(!hasBash)("installer runtime selection (pure Bun)", () => {
     expect(log).not.toContain("npm:");
     expect(fs.existsSync(path.join(setup.home, ".local", "bin", "kitsune-router"))).toBe(true);
     expect(output).toContain("successfully installed");
+    const guide = globalThis.Bun.stripANSI(result.stdout).split("Get Started with Kitsune Router:").at(-1);
+    const commands = guide.split("\n").map(line => line.split("#", 1)[0].trim())
+      .filter(line => line.startsWith("kitsune-router "));
+    expect(commands).toContain("kitsune-router --host 127.0.0.1 --port 20128");
+    expect(guide).toContain("http://127.0.0.1:20128/api/health");
+    // --help validates every operand without launching another gateway.
+    for (const command of commands) {
+      const parsed = spawnSync(process.execPath, ["--no-env-file", path.join(root, "cli/cli.js"),
+        ...command.split(/\s+/).slice(1), "--help"], {
+        cwd: setup.home, env: { HOME: setup.home, PATH: process.env.PATH }, encoding: "utf8", timeout: 5000,
+      });
+      expect(parsed.status, `${command}: ${parsed.stderr}`).toBe(0);
+      expect(parsed.stdout).toContain("Usage: kitsune-router");
+    }
   });
 
   it("fails with --skip-deps when Bun is missing, without invoking npm", () => {

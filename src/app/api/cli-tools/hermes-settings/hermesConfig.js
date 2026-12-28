@@ -109,6 +109,7 @@ export function usesGatewayKeyElsewhere(config) {
 }
 
 const envError = () => new CliConfigError("Cannot safely update the Hermes .env file. Check for duplicate assignments and unfinished quoted values.", 409);
+const gatewayInterpolation = new RegExp(`\\$\\{?${KEY_NAME}\\b`);
 
 // Skip complete quoted values, including multiline secrets. Lines inside one
 // are data, not new variables. Only a single, unambiguous binding is editable.
@@ -146,7 +147,7 @@ export function readHermesEnv(text) {
       value = value.slice(0, value.length - suffix.length).trim();
     }
     if (name !== KEY_NAME) {
-      for (let j = start; j <= i; j++) if (lines[j].includes(KEY_REFERENCE)) shared = true;
+      for (let j = start; j <= i; j++) if (gatewayInterpolation.test(lines[j])) shared = true;
     }
     if (name !== KEY_NAME && name !== "OPENAI_API_KEY") continue;
     if (name === KEY_NAME && (bindings.has(name) || start !== i)) throw envError();

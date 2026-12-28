@@ -18,9 +18,13 @@ export function codexRetryHints(headers, now = Date.now()) {
   let retryAt = null;
   let veto = false;
   const read = (key, value) => {
-    if (key !== "retry-after" && key !== "retry-after-ms" && key !== "x-should-retry") return;
+    if (key !== "retry-after" && key !== "retry-after-ms" && key !== "x-should-retry" && key !== "x-retry-metadata") return;
     if (typeof value !== "string" && typeof value !== "number" && value !== false) return;
     const text = String(value).trim();
+    if (key === "x-retry-metadata") {
+      veto ||= /(?:^|,)\s*NO_MORE_RETRY\s*(?:,|$)/i.test(text);
+      return;
+    }
     if (key === "x-should-retry") {
       veto ||= /(?:^|,)\s*false\s*(?:,|$)/i.test(text);
       return;
@@ -33,6 +37,7 @@ export function codexRetryHints(headers, now = Date.now()) {
     read("retry-after", headers.get("retry-after"));
     read("retry-after-ms", headers.get("retry-after-ms"));
     read("x-should-retry", headers.get("x-should-retry"));
+    read("x-retry-metadata", headers.get("x-retry-metadata"));
   } else if (headers && typeof headers === "object" && !Array.isArray(headers)) {
     for (const key of Object.keys(headers)) read(key.toLowerCase(), headers[key]);
   }

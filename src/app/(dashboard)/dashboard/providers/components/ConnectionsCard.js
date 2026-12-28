@@ -1,24 +1,18 @@
 "use client";
 
-import { useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } from "react";
+import { useState, useEffect, useLayoutEffect, useCallback, useRef } from "react";
 import PropTypes from "prop-types";
 import { translate } from "@/i18n/runtime";
-import { Card, Button, Input, Select, EditConnectionModal, ConfirmModal } from "@/shared/components";
+import { Card, Button, Select, EditConnectionModal, ConfirmModal } from "@/shared/components";
 import { AI_PROVIDERS } from "@/shared/constants/providers";
 import { PROVIDER_ACCOUNT_STRATEGIES, updateAccountStrategy } from "@/shared/components/accountStrategies.js";
-import { useVisibleSelection, setRowsActive } from "@/shared/hooks/useVisibleSelection.js";
+import { setRowsActive } from "@/shared/hooks/useVisibleSelection.js";
 import { getConnectionHoldStatus } from "@/shared/utils/connectionStatus";
-import { CONNECTIONS_PER_PAGE, useConnectionMove } from "../useConnectionMove";
-import ConnectionRow from "../[id]/ConnectionRow";
+import { useConnectionMove } from "../useConnectionMove";
+import { ConnectionRows, ConnectionTools, useConnectionView } from "./ConnectionView";
 import AddApiKeyModal from "../[id]/AddApiKeyModal";
 
-const statusOptions = [
-  { value: "all", label: "All" },
-  { value: "enabled", label: "Enabled" },
-  { value: "disabled", label: "Disabled" },
-];
-
-export default function ConnectionsCard({ providerId, isOAuth }) {
+export default function ConnectionsCard({ providerId, isOAuth, serviceRetired = false }) {
   const [connections, setConnections] = useState([]);
   const [proxyPools, setProxyPools] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -27,16 +21,15 @@ export default function ConnectionsCard({ providerId, isOAuth }) {
   const [editor, setEditor] = useState(null);
   const [providerStrategy, setProviderStrategy] = useState(null);
   const [providerStickyLimit, setProviderStickyLimit] = useState("1");
-  const [confirmId, setConfirmId] = useState(null);
+  const [deleteTarget, setDeleteTarget] = useState(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [settingsFailed, setSettingsFailed] = useState(false);
   const [saveError, setSaveError] = useState("");
   const [saving, setSaving] = useState(false);
   const [savingStrategy, setSavingStrategy] = useState(false);
-  const [query, setQuery] = useState("");
-  const [status, setStatus] = useState("all");
-  const headingRef = useRef(null);
-  const rangeRef = useRef(null);
+  const view = useConnectionView(connections);
+  const { headingRef, selection } = view;
+  const { rows, selected } = selection;
   const restoreFocus = useRef(null);
   const readRef = useRef(null);
   const session = useRef(null);
@@ -83,14 +76,14 @@ export default function ConnectionsCard({ providerId, isOAuth }) {
   useEffect(() => {
     const controller = new AbortController();
     session.current = controller;
-    Promise.all([fetchConnections(), fetchSettings(controller.signal)]).then(() => {
+    Promise.all([fetchConnections(), !serviceRetired && fetchSettings(controller.signal)]).then(() => {
       if (!controller.signal.aborted) setLoading(false);
     });
     return () => {
       controller.abort();
       readRef.current?.abort();
     };
-  }, [fetchConnections, fetchSettings]);
+  }, [fetchConnections, fetchSettings, serviceRetired]);
 
   const saveStrategy = async (strategy, stickyLimit) => {
     const { signal } = session.current;
@@ -117,20 +110,9 @@ export default function ConnectionsCard({ providerId, isOAuth }) {
   };
 
   const { handleSwapPriority, listRef, moving, moveFailed } = useConnectionMove(
-    providerId, connections, setConnections, fetchConnections
+    providerId, connections, setConnections, fetchConnections, view.canMove && !serviceRetired && !saving && !loadFailed
   );
   const busy = moving || saving;
-  const search = query.trim().toLowerCase();
-  const filtered = !!search || status !== "all";
-  const matches = useMemo(() => {
-    if (!filtered) return connections;
-    return connections.filter(row => {
-      if (status !== "all" && (row.isActive !== false) !== (status === "enabled")) return false;
-      return !search || [row.name, row.displayName, row.email].some(name => name?.toLowerCase().includes(search));
-    });
-  }, [connections, filtered, search, status]);
-  const selection = useVisibleSelection(matches, CONNECTIONS_PER_PAGE);
-  const { rows, selected, selectAllRef, pageIndex, pageStart, lastPage } = selection;
   const toEnable = selected.filter(c => c.isActive === false && !getConnectionHoldStatus(c));
   const toDisable = selected.filter(c => c.isActive !== false);
 
@@ -146,13 +128,15 @@ export default function ConnectionsCard({ providerId, isOAuth }) {
     if (document.activeElement === document.body) {
       (trigger.isConnected && !trigger.disabled ? trigger : headingRef.current)?.focus();
     }
-  }, [saving]);
+  }, [saving, headingRef]);
 
-  const handleDelete = useCallback(id => setConfirmId(id), []);
   const deleteConnection = async () => {
-    const id = confirmId;
-    setConfirmId(null);
-    if (!rows.some(row => row.id === id)) return;
+    setDeleteTarget(null);
+    if (busy || !rows.includes(deleteTarget)) {
+      setSaveError("Failed to save");
+      return;
+    }
+    const { id } = deleteTarget;
     const { signal } = session.current;
     beginChange();
     try {
@@ -247,23 +231,13 @@ export default function ConnectionsCard({ providerId, isOAuth }) {
   };
 
   if (loading) return <Card><div role="status" aria-label="Loading..." className="h-20 animate-pulse bg-surface-2 rounded-lg" /></Card>;
-  const goToPage = page => {
-    selection.goToPage(page);
-    if (page === 0 || page === lastPage) rangeRef.current?.focus();
-  };
-  const resetFilters = () => {
-    setQuery("");
-    setStatus("all");
-    selection.goToPage(0);
-    headingRef.current?.focus();
-  };
 
   return (
     <>
       <Card className="provider-detail-section">
         <div className="provider-detail-toolbar mb-4">
           <h2 ref={headingRef} tabIndex={-1} className="text-lg font-semibold">Connections</h2>
-          <div className="flex flex-wrap items-center gap-2">
+          {!serviceRetired && <div className="flex flex-wrap items-center gap-2">
             <Select aria-label="Account selection" options={PROVIDER_ACCOUNT_STRATEGIES} disabled={settingsFailed || savingStrategy}
               value={providerStrategy || "inherit"} selectClassName="min-h-9 sm:text-xs"
               onChange={event => saveStrategy(event.target.value === "inherit" ? null : event.target.value, providerStickyLimit)} />
@@ -276,9 +250,9 @@ export default function ConnectionsCard({ providerId, isOAuth }) {
                   className="w-16 rounded-md border border-border bg-surface px-2 py-1 text-xs focus:border-primary" />
               </label>
             )}
-          </div>
+          </div>}
         </div>
-        {settingsFailed && <div role="alert" className="mb-3 flex flex-wrap items-center gap-2 text-sm text-red-600 dark:text-red-400">
+        {settingsFailed && !serviceRetired && <div role="alert" className="mb-3 flex flex-wrap items-center gap-2 text-sm text-red-600 dark:text-red-400">
           Could not load proxy pools or account settings.
           <Button size="sm" variant="secondary" onClick={() => fetchSettings(session.current.signal)}>Retry</Button>
         </div>}
@@ -292,74 +266,31 @@ export default function ConnectionsCard({ providerId, isOAuth }) {
           <div className="provider-empty-state">
             <span aria-hidden="true" className="material-symbols-outlined text-[28px] text-text-muted/60">link</span>
             <p className="text-sm text-text-muted">No connections yet</p>
-            <Button size="sm" icon="add" disabled={busy || settingsFailed} onClick={openAdd}>Add Connection</Button>
+            {!serviceRetired && <Button size="sm" icon="add" disabled={busy || settingsFailed} onClick={openAdd}>Add Connection</Button>}
           </div>
         ) : (
           <>
-            {(connections.length > 1 || filtered) && (
-              <div className="mb-2 flex min-w-0 flex-wrap items-center gap-2">
-                <Input type="search" icon="search" aria-label="Search connections" placeholder="Search connections" className="flex-[1_1_12rem]"
-                  inputClassName="sm:min-h-9 sm:py-1.5" value={query} disabled={busy}
-                  onChange={event => { setQuery(event.target.value); selection.goToPage(0); }} />
-                <Select aria-label="Filter connections by status" options={statusOptions} selectClassName="sm:min-h-9 sm:py-1.5"
-                  value={status} disabled={busy} onChange={event => { setStatus(event.target.value); selection.goToPage(0); }} />
-                {filtered && <Button size="sm" variant="ghost" disabled={busy} onClick={resetFilters}>Clear filters</Button>}
-              </div>
-            )}
-            {filtered && <p className="mb-2 text-xs text-text-muted">{rows.length ? "Clear filters to change priority." : "No connections match your filters."}</p>}
-            {rows.length > 0 && <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-border-subtle pb-2">
-              <label className="flex min-h-9 cursor-pointer items-center gap-2 pl-1 text-xs text-text-muted sm:pl-2">
-                <input ref={selectAllRef} type="checkbox" checked={selection.allSelected} disabled={busy}
-                  onChange={selection.selectAll} className="size-4 accent-primary" />
-                {lastPage > 0 ? "Select page" : "Select all"}
-              </label>
-              <div className="flex flex-wrap items-center gap-x-2">
-                <span ref={rangeRef} tabIndex={-1} className="text-xs tabular-nums text-text-muted" aria-live="polite" aria-atomic="true">
-                  {pageStart + 1}–{pageStart + rows.length} / {matches.length}
-                </span>
-                {lastPage > 0 && <div className="flex items-center">
-                  {lastPage > 1 && <Button variant="ghost" size="sm" icon="first_page" className="w-11" aria-label="First Page" disabled={busy || !pageIndex} onClick={() => goToPage(0)} />}
-                  <Button variant="ghost" size="sm" icon="chevron_left" className="w-11" aria-label="Previous page" disabled={busy || !pageIndex} onClick={() => goToPage(pageIndex - 1)} />
-                  <Button variant="ghost" size="sm" icon="chevron_right" className="w-11" aria-label="Next page" disabled={busy || pageIndex === lastPage} onClick={() => goToPage(pageIndex + 1)} />
-                  {lastPage > 1 && <Button variant="ghost" size="sm" icon="last_page" className="w-11" aria-label="Last Page" disabled={busy || pageIndex === lastPage} onClick={() => goToPage(lastPage)} />}
-                </div>}
-              </div>
-            </div>}
-            {selected.length > 0 && <div className="flex min-w-0 flex-wrap items-center gap-2 border-b border-border-subtle py-2">
-              <span role="status" className="mr-auto text-xs tabular-nums text-text-muted">{translate("{count} selected", { count: selected.length })}</span>
+            <ConnectionTools view={view} busy={busy} serviceRetired={serviceRetired}>
               <Button size="sm" variant="secondary" disabled={busy || !toEnable.length} onClick={() => setActive(toEnable, true, selection.retainSelection)}>Enable Selected</Button>
               <Button size="sm" variant="secondary" disabled={busy || !toDisable.length} onClick={() => setActive(toDisable, false, selection.retainSelection)}>Disable Selected</Button>
-              <Button size="sm" variant="ghost" disabled={busy} onClick={selection.clearSelection}>Clear</Button>
-            </div>}
-            <fieldset key={pageIndex} ref={listRef} disabled={busy} aria-busy={busy} aria-label="Connections" tabIndex={-1}
-              className="flex min-w-0 flex-col divide-y divide-border-subtle max-h-[min(500px,65dvh)] overflow-y-auto pr-1">
-              {rows.map((conn, offset) => (
-                <div key={conn.id} className="flex min-w-0 items-center gap-1 pl-1 sm:pl-2">
-                  <input type="checkbox" aria-label={translate("Select {name}", { name: conn.name || conn.email || conn.displayName || `#${conn.priority}` })}
-                    {...selection.checkboxProps(conn.id)} className="size-4 shrink-0 accent-primary" />
-                  <div className="min-w-0 flex-1">
-                    <ConnectionRow connection={conn} proxyPools={proxyPools} isOAuth={isOAuth}
-                      isFirst={filtered || pageStart + offset === 0} isLast={filtered || pageStart + offset === connections.length - 1}
-                      index={pageStart + offset} onMoveUp={handleMoveUp} onMoveDown={handleMoveDown}
-                      onToggleActive={handleToggleActive} onUpdateProxy={settingsFailed ? null : handleUpdateProxy}
-                      onEdit={handleEditConnection} onDelete={handleDelete} />
-                  </div>
-                </div>
-              ))}
-            </fieldset>
-            <div className="mt-4 flex justify-stretch sm:justify-start">
+            </ConnectionTools>
+            <ConnectionRows view={view} listRef={listRef} busy={busy} serviceRetired={serviceRetired}
+              proxyPools={proxyPools} isOAuth={isOAuth} onMoveUp={handleMoveUp} onMoveDown={handleMoveDown}
+              onToggleActive={handleToggleActive} onUpdateProxy={settingsFailed ? null : handleUpdateProxy}
+              onEdit={handleEditConnection} onDelete={setDeleteTarget} />
+            {!serviceRetired && <div className="mt-4 flex justify-stretch sm:justify-start">
               <Button size="sm" icon="add" disabled={busy || settingsFailed} onClick={openAdd}>Add</Button>
-            </div>
+            </div>}
           </>
         )}
       </Card>
-      <AddApiKeyModal isOpen={showAddModal} provider={providerId} providerName={provider?.name} authType={provider?.authType}
+      {!serviceRetired && <AddApiKeyModal isOpen={showAddModal} provider={providerId} providerName={provider?.name} authType={provider?.authType}
         authHint={provider?.authHint} website={provider?.website} proxyPools={proxyPools}
         error={addError} existingNames={showAddModal ? connections.map(c => c.name).filter(Boolean) : undefined}
-        onSave={handleSaveApiKey} onBulkDone={fetchConnections} onClose={() => { setAddError(""); setShowAddModal(false); }} />
-      <EditConnectionModal isOpen={!!editor?.open} connection={editor?.connection} proxyPools={proxyPools}
-        onSave={handleUpdateConnection} onClose={closeEditor} />
-      <ConfirmModal isOpen={!!confirmId} onClose={() => setConfirmId(null)} onConfirm={deleteConnection}
+        onSave={handleSaveApiKey} onBulkDone={fetchConnections} onClose={() => { setAddError(""); setShowAddModal(false); }} />}
+      {!serviceRetired && <EditConnectionModal isOpen={!!editor?.open} connection={editor?.connection} proxyPools={proxyPools}
+        onSave={handleUpdateConnection} onClose={closeEditor} />}
+      <ConfirmModal isOpen={!!deleteTarget} onClose={() => setDeleteTarget(null)} onConfirm={deleteConnection}
         title="Delete Connection" message="Delete this connection?" variant="danger" />
     </>
   );
@@ -368,4 +299,5 @@ export default function ConnectionsCard({ providerId, isOAuth }) {
 ConnectionsCard.propTypes = {
   providerId: PropTypes.string.isRequired,
   isOAuth: PropTypes.bool,
+  serviceRetired: PropTypes.bool,
 };

@@ -31,7 +31,7 @@ function fixture(platform = "linux") {
     require(name) {
       if (name === "child_process") return { execFileSync() { systemCommands++; throw new Error("Automatic startup migration must never invoke OS commands"); } };
       if (name === "os") return { homedir: () => home };
-      if (["fs", "path", "crypto"].includes(name)) return require(name);
+      if (["fs", "path", "crypto", "node:net"].includes(name)) return require(name);
       throw new Error(`Unexpected auto-start dependency: ${name}`);
     },
   });
@@ -117,6 +117,38 @@ describe("legacy opt-in auto-start migration", () => {
     expect(f.api.isAutoStartEnabled()).toBe(false);
     expect(fs.existsSync(f.target)).toBe(false);
     expect(f.commands()).toBe(0);
+  });
+
+  it.each(["darwin", "linux", "win32"])("keeps the actual listener and custom data directory on a %s tray opt-in", platform => {
+    const f = fixture(platform);
+    f.options.env.WAYLAND_DISPLAY = "wayland-fixture";
+    const dataDir = path.join(f.home, "data & settings");
+    const launch = { dataDir, host: "::1", port: 22019, smol: true };
+    expect(f.api.enableAutoStart(f.cli, launch)).toBe(true);
+    const record = fs.readFileSync(f.target, "utf8");
+    expect(record).toContain("--smol");
+    if (platform === "darwin") {
+      expect(record).toContain(`<string>${dataDir.replaceAll("&", "&amp;")}</string>`);
+      expect(record.match(/<string>(--host|::1|--port|22019)<\/string>/g)).toEqual(
+        ["--host", "::1", "--port", "22019"].map(value => `<string>${value}</string>`));
+    } else {
+      expect(record).toContain(platform === "win32"
+        ? `processEnv("DATA_DIR") = "${dataDir}"` : `/usr/bin/env "DATA_DIR=${dataDir}"`);
+      expect(record).toContain("--tray --skip-update --host ::1 --port 22019");
+    }
+    expect(f.commands()).toBe(0);
+    expect(f.api.disableAutoStart()).toBe(true);
+    expect(fs.existsSync(f.target)).toBe(false);
+  });
+
+  it("rejects an incomplete or unrepresentable launch context instead of reverting to public defaults", () => {
+    const f = fixture("linux");
+    f.options.env.DISPLAY = ":fixture";
+    const valid = { dataDir: f.home, host: "127.0.0.1", port: 22018 };
+    for (const override of [{ dataDir: "relative" }, { dataDir: `${f.home}\nextra` }, { host: "" }, { port: -1 }]) {
+      expect(f.api.enableAutoStart(f.cli, { ...valid, ...override })).toBe(false);
+    }
+    expect(fs.existsSync(f.target)).toBe(false);
   });
 
   it("migrates recognized launchd records without loading or unloading an agent and XML-escapes paths", () => {

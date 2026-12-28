@@ -10,7 +10,8 @@
 // No embedded client_id/secret — the credential is a per-login keypair.
 
 import crypto from "node:crypto";
-import { discardAccountResponse, fetchWithAccountPolicy } from "../utils/accountTransport.js";
+import { discardAccountResponse, fetchWithAccountPolicy, isAccountRoutingFailure } from "../utils/accountTransport.js";
+import { unconfirmedDelivery } from "../config/accountTransport.js";
 import { inspectRetryResponse } from "../utils/retryResponse.js";
 import { checkAttemptWindow } from "../services/attemptBudget.js";
 import { getRefreshProxyKey } from "../services/tokenRefresh/dedup.js";
@@ -311,15 +312,24 @@ export async function zedLlmFetch(credentials, path, options = {}) {
   const url = zedUrl(config, "llmBaseUrl", path, ZED_LLM_BASE_URL);
   const buildRequest = async (forceRefresh) => {
     const token = await fetchZedLlmToken(credentials, { ...options, forceRefresh });
+    // Token acquisition can outlive the selected connection, including on
+    // the single inspected authorization retry.
+    if (options.beforeDispatch) await options.beforeDispatch();
     checkAttemptWindow(options.attemptBudget, options.signal);
-    return fetchWithAccountPolicy(url, {
-      ...options.fetchOptions,
-      headers: {
-        ...(options.fetchOptions?.headers || {}),
-        Authorization: `Bearer ${token}`,
-      },
-      signal: options.signal ?? undefined,
-    }, options.proxyOptions ?? null);
+    try {
+      return await fetchWithAccountPolicy(url, {
+        ...options.fetchOptions,
+        headers: {
+          ...(options.fetchOptions?.headers || {}),
+          Authorization: `Bearer ${token}`,
+        },
+        signal: options.signal ?? undefined,
+      }, options.proxyOptions ?? null);
+    } catch (error) {
+      options.signal?.throwIfAborted();
+      if (options.fetchOptions?.method !== "POST" || isAccountRoutingFailure(error)) throw error;
+      throw unconfirmedDelivery();
+    }
   };
 
   let response = await buildRequest(false);

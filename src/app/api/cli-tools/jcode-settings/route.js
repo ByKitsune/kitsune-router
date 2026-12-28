@@ -10,6 +10,7 @@ import {
 import { defaultGatewayKey, selectedKey } from "@/lib/cliTools/gatewayKey.js";
 import { isHermesKey as isEnvKey } from "@/lib/cliTools/keySyntax.js";
 import { editTerminalToml, parseTerminalToml, requireTables } from "@/lib/cliTools/terminalToml.js";
+import { addJcodeModels, jcodeModels, removeJcodeModels, selectJcodeModels } from "./models.js";
 
 const ENV_FILE = "provider-kitsunerouter.env";
 const KEY = "JCODE_KITSUNE_ROUTER_API_KEY";
@@ -23,7 +24,7 @@ const sharedKey = () => new CliConfigError("Another jcode setting uses this prov
 function paths() {
   const configDir = configDirectory("XDG_CONFIG_HOME", path.join(os.homedir(), ".config"));
   return {
-    configPath: path.join(os.homedir(), ".jcode", "config.toml"),
+    configPath: path.join(configDirectory("JCODE_HOME", path.join(os.homedir(), ".jcode")), "config.toml"),
     envPath: path.join(configDir, "jcode", ENV_FILE),
   };
 }
@@ -48,7 +49,7 @@ function readProfile(text) {
   const independent = provider && (Object.entries(fields).some(([name, value]) => provider[name] !== undefined && provider[name] !== value)
     || ["api_key", "auth_token", "api_key_command"].some(name => Object.hasOwn(provider, name)));
   const managed = !independent && provider?.api_key_env === KEY && provider.env_file === ENV_FILE;
-  return { config, provider, managed, independent, endpoint: normalizeProviderNodeBaseUrl(provider?.base_url) };
+  return { config, provider, managed, independent, catalog: jcodeModels(text, provider), endpoint: normalizeProviderNodeBaseUrl(provider?.base_url) };
 }
 
 // Never rotate a variable referenced by another profile or custom setting.
@@ -114,14 +115,17 @@ export async function GET() {
     return await serializeConfig(configPath, async () => {
       const file = await readConfigFile(configPath);
       const installed = file.content !== null || await installedLocally(configPath);
-      const { provider, managed, endpoint } = readProfile(file.content);
+      const { provider, managed, catalog, endpoint } = readProfile(file.content);
       const env = managed ? readEnv((await readConfigFile(envPath)).content) : null;
       const providers = {};
-      if (provider) providers.kitsunerouter = { base_url: endpoint, default_model: provider.default_model };
+      if (provider) providers.kitsunerouter = {
+        base_url: endpoint, default_model: provider.default_model,
+        models: Array.from(catalog.byId.keys(), id => ({ id, managed: catalog.managed.has(id) })),
+      };
       const configured = Boolean(endpoint && isEnvKey(env?.key));
       return NextResponse.json({
         installed, config: { providers }, configPath, envPath,
-        hasKitsuneRouter: configured, hasSavedCredential: configured, canReset: managed,
+        hasKitsuneRouter: configured && Boolean(provider.default_model?.trim()), hasSavedCredential: configured, canReset: managed,
       }, { headers: { "Cache-Control": "no-store" } });
     });
   } catch (error) {
@@ -131,19 +135,16 @@ export async function GET() {
 
 export async function POST(request) {
   try {
-    const { baseUrl, apiKey, models } = await readSettingsRequest(request);
+    const { baseUrl, apiKey, models, removeModels } = await readSettingsRequest(request);
     const endpoint = normalizeV1BaseUrl(baseUrl);
     if (!endpoint) throw new CliConfigError(PROVIDER_NODE_URL_ERROR, 400);
-    if (models !== undefined && (!Array.isArray(models) || models.some(model => typeof model !== "string"
-        || !model.trim() || /[\p{Cc}\p{Cs}\p{Zl}\p{Zp}]/u.test(model)))) {
-      throw new CliConfigError("Select a valid jcode model.", 400);
-    }
+    const { selected, remove } = selectJcodeModels(models, removeModels);
     const explicitKey = selectedKey(apiKey);
     const { configPath, envPath } = paths();
     await serializeConfig(configPath, async () => {
       const file = await readConfigFile(configPath);
       const profile = readProfile(file.content);
-      const { config, provider, managed } = profile;
+      const { config, provider, managed, catalog } = profile;
       if (profile.independent) throw sharedKey();
       // A running client can retain the prior URL while reloading its env
       // file. Two separate renames cannot safely switch that pair in place.
@@ -155,19 +156,20 @@ export async function POST(request) {
           throw new CliConfigError("This jcode profile contains independent settings. Use Manual Config to merge your changes.", 409);
         }
       }
+      const defaultModel = selected.values().next().value || provider?.default_model;
+      if (!defaultModel?.trim() || remove.has(defaultModel)) throw new CliConfigError("Select a default jcode model.", 400);
+      const text = removeJcodeModels(file.content ?? "", provider, catalog, remove);
       const envFile = await readConfigFile(envPath);
       const env = readEnv(envFile.content);
       const saved = managed && isEnvKey(env.key) ? env.key : null;
-      if (!managed && isEnvKey(env.key) && explicitKey !== env.key) throw sharedKey();
+      if (!managed && isEnvKey(env.key)) throw sharedKey();
       const key = explicitKey || saved || await defaultGatewayKey(endpoint);
       if (!isEnvKey(key)) throw new CliConfigError("Select a single literal API key for jcode.", 400);
       if (key !== env.key && (env.shared || referencedElsewhere(config))) throw sharedKey();
-      const next = editTerminalToml(file.content ?? "", config, {
-        [PROFILE]: {
-          ...fields, base_url: endpoint,
-          default_model: models?.[0]?.trim() || provider?.default_model || "cc/claude-opus-4-7",
-        },
+      const updated = editTerminalToml(text, config, {
+        [PROFILE]: { ...fields, base_url: endpoint, default_model: defaultModel },
       });
+      const next = addJcodeModels(updated, config, catalog, selected);
       const nextEnv = key === env.key ? envFile.content : env.update(key);
       await writeConfigFiles([[envFile, nextEnv], [file, next]]);
     });
@@ -182,14 +184,15 @@ export async function DELETE() {
     const { configPath, envPath } = paths();
     await serializeConfig(configPath, async () => {
       const file = await readConfigFile(configPath);
-      const { config, managed, independent } = readProfile(file.content);
+      const { config, provider, managed, independent, catalog } = readProfile(file.content);
       if (independent) throw sharedKey();
       if (!managed) return;
       const envFile = await readConfigFile(envPath);
       const env = readEnv(envFile.content);
       const removeKey = env.key !== undefined && !env.shared && !referencedElsewhere(config);
       const remove = Object.fromEntries([...Object.keys(fields), "base_url", "default_model"].map(field => [field, undefined]));
-      const next = editTerminalToml(file.content, config, { [PROFILE]: remove });
+      const text = removeJcodeModels(file.content, provider, catalog);
+      const next = editTerminalToml(text, config, { [PROFILE]: remove });
       await writeConfigFiles([[file, next], [envFile, removeKey ? env.update(null) : undefined]]);
     });
     return NextResponse.json({ success: true, message: "Kitsune Router configuration removed from jcode" });

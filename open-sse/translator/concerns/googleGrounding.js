@@ -5,32 +5,51 @@ function append(items, item) {
   items.push(item);
 }
 
+function appendSupport(supports, support, slots) {
+  const indices = support?.groundingChunkIndices;
+  if (!Array.isArray(indices)) return;
+  const mapped = [];
+  const scores = Array.isArray(support.confidenceScores) ? [] : null;
+  for (const [position, index] of indices.entries()) {
+    if (!Number.isSafeInteger(index) || index < 0 || index >= slots.length) continue;
+    append(mapped, slots[index]);
+    if (scores) scores.push(support.confidenceScores[position]);
+  }
+  if (mapped.length) append(supports, { ...support, groundingChunkIndices: mapped, ...(scores ? { confidenceScores: scores } : {}) });
+}
+
 // Grounding can arrive before/after text and in separate source/support frames.
 // A later empty shell must not erase the citations or change their source indices.
 export function collectGeminiGrounding(state, metadata) {
   if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return state.metadata;
   const result = state.metadata ??= {};
-  const indices = [];
-  if (Array.isArray(metadata.groundingChunks)) {
+  if (Array.isArray(metadata.groundingChunks) && metadata.groundingChunks.length) {
     const chunks = result.groundingChunks ??= [];
     const known = state.sources ??= new Map();
+    // A support-only frame still addresses the original provider slots,
+    // not the compacted URL table (duplicates need not be adjacent).
+    const slots = state.sourceSlots = [];
     for (const chunk of metadata.groundingChunks) {
       const url = chunk?.web?.uri;
       let index = known.get(url);
-      if (index === undefined) {
+      if (index === undefined || chunks[index].web.title !== chunk.web.title) {
         index = chunks.length;
         append(chunks, chunk);
         if (typeof url === "string" && url) known.set(url, index);
       }
-      indices.push(index);
+      append(slots, index);
+    }
+    if (state.pendingSupports) {
+      const supports = result.groundingSupports = [];
+      for (const support of state.pendingSupports) appendSupport(supports, support, slots);
+      state.pendingSupports = null;
     }
   }
   if (Array.isArray(metadata.groundingSupports)) {
     const supports = result.groundingSupports ??= [];
     for (const support of metadata.groundingSupports) {
-      if (!indices.length || !Array.isArray(support?.groundingChunkIndices)) append(supports, support);
-      else append(supports, { ...support, groundingChunkIndices: support.groundingChunkIndices.map(index =>
-        Number.isSafeInteger(index) ? indices[index] ?? index : index) });
+      if (state.sourceSlots) appendSupport(supports, support, state.sourceSlots);
+      else append(state.pendingSupports ??= supports, support);
     }
   }
   for (const [key, value] of Object.entries(metadata)) {
@@ -49,7 +68,7 @@ export function collectGeminiGrounding(state, metadata) {
 }
 
 function citationSource(url, title) {
-  if (typeof url !== "string" || !/^https?:\/\//i.test(url) || /[\s\\]/u.test(url)) return null;
+  if (typeof url !== "string" || !/^https?:\/\/[^/]/i.test(url) || /[\s\\\p{Cc}]/u.test(url)) return null;
   try {
     const parsed = new URL(url);
     if (parsed.username || parsed.password) return null;
@@ -60,7 +79,7 @@ function citationSource(url, title) {
 // Preserve source slots when a malformed web location is withheld: dropping
 // the array entry would silently reassign every subsequent citation.
 export function normalizeGroundingSource(source) {
-  if (!source.web?.uri || citationSource(source.web.uri, source.web.title)) return source;
+  if (source.web == null || citationSource(source.web.uri, source.web.title)) return source;
   const { web: _unsafe, ...rest } = source;
   return rest;
 }
@@ -68,7 +87,8 @@ export function normalizeGroundingSource(source) {
 // Gemini Segment offsets count UTF-8 bytes. Chat and Responses index into
 // the delivered text, never into the concatenation of thoughts and answers.
 export function geminiAnnotations(metadata, textParts) {
-  if (!metadata?.groundingChunks?.length || !Array.isArray(metadata.groundingSupports) || !textParts?.length) return [];
+  if (!Array.isArray(metadata?.groundingChunks) || !metadata.groundingChunks.length ||
+      !Array.isArray(metadata.groundingSupports) || !textParts?.length) return [];
   const offsets = [];
   let bytes = 0;
   for (const text of textParts) {
@@ -81,8 +101,9 @@ export function geminiAnnotations(metadata, textParts) {
     const segment = support?.segment;
     if (!segment || !Array.isArray(support.groundingChunkIndices)) continue;
     const { partIndex, startIndex = 0, endIndex } = segment;
+    if (partIndex != null && (!Number.isSafeInteger(partIndex) || partIndex < 0 || partIndex >= offsets.length)) continue;
     const base = partIndex == null ? 0 : offsets[partIndex];
-    if (base == null || (partIndex != null && (!Number.isSafeInteger(partIndex) || partIndex < 0)) ||
+    if ((segment.text != null && typeof segment.text !== "string") ||
         !Number.isSafeInteger(startIndex) || !Number.isSafeInteger(endIndex) || startIndex < 0 || startIndex >= endIndex ||
         base + endIndex > (partIndex == null ? bytes : offsets[partIndex + 1] ?? bytes)) continue;
     positions.set(base + startIndex, null);

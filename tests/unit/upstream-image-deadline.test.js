@@ -183,8 +183,25 @@ describe("one image deadline for admission, refresh, model fallback and body del
     expect(response.status).toBe(200);
     const text = response.text();
     await advance(IMAGE_REQUEST_TIMEOUT_MS - 15_000);
-    expect(JSON.parse(await text).error.code).toBe("upstream_timeout");
+    expect(JSON.parse(await text).error).toMatchObject({ code: "upstream_timeout", status: 504 });
     expect(io.post.mock.calls[0][1].signal.aborted).toBe(true);
+    expect(io.mark).not.toHaveBeenCalled();
+  });
+
+  it("keeps a late typed failure and a single failed receipt after the JSON keepalive commits", async () => {
+    const late = Promise.withResolvers();
+    io.post.mockReturnValueOnce(late.promise);
+    const pending = generate(request());
+    await advance(15_000);
+    const response = await pending;
+    expect(response.status).toBe(200);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    const payload = response.json();
+    late.resolve(Response.json({ error: { code: "unsupported_parameter", message: "Unsupported parameter", param: "size" }, usage }));
+    expect((await payload).error).toMatchObject({ status: 400, code: "unsupported_parameter", param: "size" });
+    expect(io.post).toHaveBeenCalledOnce();
+    expect(io.usage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ status: "error" }));
+    expect(io.clear).not.toHaveBeenCalled();
     expect(io.mark).not.toHaveBeenCalled();
   });
 
@@ -239,6 +256,45 @@ describe("pre-work rejection and billing boundaries", () => {
       expect(io.usage).not.toHaveBeenCalled();
     });
 
+  it("does not repeat an accepted queue job identified by the provider request ID alone", async () => {
+    io.combo = ["fal-ai/draw", model];
+    io.post.mockResolvedValueOnce(rejection(429, { request_id: "queue-job" }));
+    io.select.mockResolvedValueOnce(account).mockResolvedValueOnce(null);
+    const res = await generate(request({ route: "image-combo" }));
+    expect(res.status).toBe(429);
+    expect(res.headers.get("x-should-retry")).toBe("false");
+    expect(io.select).toHaveBeenCalledOnce();
+    expect(io.post).toHaveBeenCalledOnce();
+    expect(io.usage).not.toHaveBeenCalled();
+  });
+
+  it.each(["openai", "codex"])("retains a fully received %s receipt if the caller leaves before the final read settles", async provider => {
+    const caller = new AbortController();
+    const upstream = Response.json(image);
+    const getReader = upstream.body.getReader.bind(upstream.body);
+    upstream.body.getReader = () => {
+      const reader = getReader();
+      const read = reader.read.bind(reader);
+      reader.read = async () => {
+        const chunk = await read();
+        if (!chunk.done) {
+          await reader.closed;
+          caller.abort(new Error("caller left after the complete body"));
+        }
+        return chunk;
+      };
+      return reader;
+    };
+    io.post.mockResolvedValueOnce(upstream);
+    const onUsage = vi.fn();
+    const result = await handleImageGenerationCore({ body: { prompt: "Draw" }, modelInfo: { provider, model: "gpt-image-2" },
+      clientSignal: caller.signal, credentials: account, onUsage, onRequestSuccess: io.clear });
+    expect(result.status).toBe(499);
+    expect(onUsage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ total_tokens: 8 }), { status: "aborted" });
+    expect(io.clear).not.toHaveBeenCalled();
+    expect(io.post).toHaveBeenCalledOnce();
+  });
+
   it("rejects an explicitly unsuccessful native result even with a valid image in its stream", async () => {
     io.post.mockResolvedValueOnce(Response.json({ ...image, success: false }));
     const response = await generate(request({ stream: true }));
@@ -261,6 +317,20 @@ describe("pre-work rejection and billing boundaries", () => {
     expect(io.post).toHaveBeenCalledOnce();
   });
 
+  it.each([false, true])("keeps a post-generation account write failure local (stream=%s)", async stream => {
+    io.combo = [model, "openai/gpt-image-2"];
+    io.clear.mockRejectedValueOnce(new Error("private storage details"));
+    const response = await generate(request({ route: "image-combo", stream }));
+    const text = await response.text();
+    expect(response.status).toBe(stream ? 200 : 503);
+    expect(text).toContain("image_account_state_failed");
+    expect(text).not.toMatch(/event: done|private storage details/);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(io.post).toHaveBeenCalledOnce();
+    expect(io.usage).toHaveBeenCalledOnce();
+    expect(io.mark).not.toHaveBeenCalled();
+  });
+
   it("turns a plain unsupported Codex model detail into a terminal machine-readable error", async () => {
     io.post.mockResolvedValueOnce(Response.json({
       detail: "The 'gpt-image-2' model is not supported when using Codex with a ChatGPT account.",
@@ -269,6 +339,58 @@ describe("pre-work rejection and billing boundaries", () => {
     expect(response.status).toBe(400);
     expect((await response.json()).error.code).toBe("model_not_supported");
     expect(io.mark).not.toHaveBeenCalled();
+    expect(io.post).toHaveBeenCalledOnce();
+  });
+
+  it("does not rotate credentials or downgrade the image model on a version requirement", async () => {
+    io.post.mockResolvedValueOnce(Response.json({
+      detail: "The 'gpt-image-2' model requires a newer version of Codex. Please upgrade to the latest app or CLI and try again.",
+    }, { status: 400 }));
+    const response = await generate(request());
+    expect(response.status).toBe(400);
+    expect((await response.json()).error.code).toBe("client_upgrade_required");
+    expect(response.headers.has("retry-after")).toBe(false);
+    expect(io.mark).not.toHaveBeenCalled();
+    expect(io.post).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])("retains in-band quota evidence without resubmitting paid work (stream=%s)", async stream => {
+    const reset = Math.floor(Date.now() / 1000) + 3600;
+    io.post.mockResolvedValueOnce(Response.json({ error: { type: "usage_limit_reached", message: "Usage limit reached", resets_at: reset }, usage }));
+    const response = await generate(request({ stream }));
+    if (stream) {
+      const wire = await response.text();
+      expect(wire).not.toContain("event: done");
+      expect(JSON.parse(wire.split("event: error\ndata: ")[1])).toMatchObject({ code: "usage_limit_reached", quota_reset_at: reset });
+    } else {
+      expect(response.status).toBe(429);
+      expect(response.headers.get("x-quota-reset-at")).toBe(String(reset));
+      expect((await response.json()).error.code).toBe("usage_limit_reached");
+    }
+    expect(io.post).toHaveBeenCalledOnce();
+    expect(io.clear).not.toHaveBeenCalled();
+    expect(io.usage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ status: "error" }));
+  });
+
+  it("does not accept a ranged body as a complete native response even when it parses", async () => {
+    io.post.mockResolvedValueOnce(Response.json(image, { status: 206, headers: { "content-range": "bytes 1-100/200" } }));
+    const response = await generate(request());
+    expect(response.status).toBe(502);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(io.usage).not.toHaveBeenCalled();
+    expect(io.clear).not.toHaveBeenCalled();
+    expect(io.post).toHaveBeenCalledOnce();
+  });
+
+  it("rejects legacy multi-image binary output before recording terminal success", async () => {
+    const output = [png, "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="].map(result => ({ type: "image_generation_call", result }));
+    io.post.mockResolvedValueOnce(new Response(`event: response.completed\ndata: ${JSON.stringify({ response: { output, usage } })}\n\n`,
+      { headers: { "content-type": "text/event-stream" } }));
+    const res = await generate(request({ binary: true }));
+    expect(res.status).toBe(502);
+    expect((await res.json()).error.code).toBe("image_not_returned");
+    expect(io.clear).not.toHaveBeenCalled();
+    expect(io.usage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ status: "error", tokens: expect.objectContaining({ total_tokens: 8 }) }));
     expect(io.post).toHaveBeenCalledOnce();
   });
 
@@ -281,12 +403,12 @@ describe("pre-work rejection and billing boundaries", () => {
     expect(io.post).toHaveBeenCalledOnce();
   });
 
-  it.each(["body", "header"])("preserves a typed Codex %s quota reset separately from the local retry time", async source => {
+  it.each(["body", "header", "header-ms"])("preserves a typed Codex %s quota reset separately from the local retry time", async source => {
     const reset = Math.floor(Date.now() / 1000) + 86000;
     const error = { message: "Usage limit reached", type: "usage_limit_reached" };
     const headers = {};
     if (source === "body") error.resets_at = reset;
-    else headers["x-codex-primary-reset-at"] = String(reset);
+    else headers["x-codex-primary-reset-at"] = String(source === "header-ms" ? reset * 1000 : reset);
     io.post.mockResolvedValueOnce(Response.json({ error }, { status: 429, headers }));
     io.select.mockResolvedValueOnce(account).mockResolvedValueOnce({ allRateLimited: true, retryAfter: new Date(Date.now() + 5000).toISOString() });
     const response = await generate(request());

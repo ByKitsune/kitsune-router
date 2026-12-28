@@ -15,7 +15,7 @@ export default {
     textIcon: "CF",
     website: "https://developers.cloudflare.com/workers-ai/",
     notice: {
-      text: "Workers AI free tier. Requires a Cloudflare API token and Account ID.",
+      text: "Workers AI requires a Cloudflare API token and Account ID. Some models require Workers Paid or prepaid AI Gateway credits.",
       apiKeyUrl: "https://dash.cloudflare.com/profile/api-tokens",
     },
   },
@@ -28,6 +28,12 @@ export default {
     thinkingFormat: "openai",
   },
   models: [
+    // The publisher's OpenAI compatibility guide uses this model for Chat.
+    // Keep a standard-tier route first, not a paid-only model or a retired ID.
+    { id: "@cf/google/gemma-4-26b-a4b-it", name: "Gemma 4 26B A4B IT" },
+    { id: "@cf/deepseek-ai/deepseek-v4.1-flash-1214", name: "DeepSeek V4.1 Flash (1214)" },
+    { id: "@cf/deepseek-ai/deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash (1017)" },
+    { id: "@cf/thinkingmachines/inkling-2-small", name: "Inkling 2 Small" },
     { id: "@cf/meta/llama-3.2-1b-instruct", name: "Llama 3.2 1B Instruct" },
     { id: "@cf/meta/llama-3.2-3b-instruct", name: "Llama 3.2 3B Instruct" },
     { id: "@cf/meta/llama-3.1-8b-instruct-fp8-fast", name: "Llama 3.1 8B Instruct FP8 Fast" },
@@ -37,7 +43,9 @@ export default {
     { id: "@cf/deepseek-ai/deepseek-r1-distill-qwen-32b", name: "DeepSeek R1 Distill Qwen 32B" },
     { id: "@cf/deepseek-ai/deepseek-v4-flash-0731", name: "DeepSeek V4 Flash" },
     { id: "@cf/deepseek-ai/deepseek-v4-pro-0813", name: "DeepSeek V4 Pro" },
-    { id: "@cf/moonshotai/kimi-k2.5", name: "Kimi K2.5" },
+    // https://developers.cloudflare.com/changelog/post/2026-05-08-planned-model-deprecations/
+    { id: "@cf/moonshotai/kimi-k2.5", name: "Kimi K2.5", deprecated: true, deprecationDate: "2026-05-30",
+      deprecationNotice: "Cloudflare redirected this ID to Kimi K2.6, which it subsequently retired. Select an active Workers AI model." },
     { id: "@cf/moonshotai/kimi-k2.6", name: "Kimi K2.6" },
     { id: "@cf/moonshotai/kimi-k2.7-code", name: "Kimi K2.7 Code" },
     { id: "@cf/zai-org/glm-4.7-flash", name: "GLM 4.7 Flash" },
@@ -49,6 +57,10 @@ export default {
     { id: "@cf/qwen/qwen3.8-27b", name: "Qwen3.8 27B" },
     { id: "@cf/qwen/qwq-32b", name: "QwQ 32B" },
     { id: "@cf/qwen/qwen2.5-coder-32b-instruct", name: "Qwen 2.5 Coder 32B Instruct" },
+    { id: "@cf/baai/bge-base-en-v1.5", name: "BGE Base English v1.5", kind: "embedding" },
+    { id: "@cf/baai/bge-large-en-v1.5", name: "BGE Large English v1.5", kind: "embedding" },
+    { id: "@cf/baai/bge-small-en-v1.5", name: "BGE Small English v1.5", kind: "embedding" },
+    { id: "@cf/baai/bge-m3", name: "BGE M3", kind: "embedding" },
     { id: "@cf/black-forest-labs/flux-2-klein-9b", name: "FLUX.2 Klein 9B", params: ["size"], kind: "image" },
     { id: "@cf/black-forest-labs/flux-2-klein-4b", name: "FLUX.2 Klein 4B", params: ["size"], kind: "image" },
     { id: "@cf/black-forest-labs/flux-2-dev", name: "FLUX.2 Dev", params: ["size"], kind: "image" },
@@ -61,6 +73,11 @@ export default {
     { id: "@cf/runwayml/stable-diffusion-v1-5-inpainting", name: "Stable Diffusion v1.5 Inpainting", params: ["size"], capabilities: ["edit","mask"], kind: "image" },
     { id: "@cf/stabilityai/stable-diffusion-xl-base-1.0", name: "SDXL Base 1.0", params: ["size"], kind: "image" },
   ],
-  serviceKinds: ["llm","image"],
+  serviceKinds: ["llm","image","embedding"],
+  embeddingConfig: {
+    baseUrl: "https://api.cloudflare.com/client/v4/accounts/{accountId}/ai/v1/embeddings",
+    authType: "apikey",
+    authHeader: "bearer",
+  },
   imageConfig: { baseUrl: "https://api.cloudflare.com/client/v4/accounts" },
 };

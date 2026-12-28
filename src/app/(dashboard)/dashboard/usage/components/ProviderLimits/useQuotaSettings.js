@@ -74,11 +74,14 @@ export function useQuotaSettings() {
     pingEnabled(connection) {
       return settings?.[pingKeys[connection.provider]]?.connections?.[connection.id] === true;
     },
-    setPing({ provider, id }, enabled) {
+    setPing({ provider, id }, enabled, canEnable) {
       const key = pingKeys[provider];
-      return change(latest => ({
-        [key]: { ...latest[key], connections: { ...latest[key].connections, [id]: enabled } },
-      }));
+      return change(latest => {
+        // The settings GET can outlive a hide, a pause, or a new account
+        // hold. Revoking an existing opt-in remains possible in every state.
+        if (enabled && !canEnable()) throw new Error("Quota selection changed");
+        return { [key]: { ...latest[key], connections: { ...latest[key].connections, [id]: enabled } } };
+      });
     },
     setHidden(connection, row, hide) {
       return change(latest => ({ quotaVisibility: setQuotaRowHidden(latest.quotaVisibility, connection, row, hide) }));

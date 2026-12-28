@@ -373,6 +373,85 @@ describe("bounded live-catalog requests (#6201)", () => {
     expect(request).toHaveBeenCalledTimes(3);
   });
 
+  it("rechecks a positive fenced listing near expiry, never extending its lifetime through a rate limit", async () => {
+    vi.useFakeTimers();
+    const connection = { provider: "tokenrouter", id: "one", apiKey: "A", credentialEpoch: "first" };
+    const read = () => load("A", { connection, isCurrent: () => true });
+    request.mockResolvedValueOnce(response("known"))
+      .mockResolvedValueOnce(new Response(null, { status: 429, headers: { "retry-after": "90" } }))
+      .mockResolvedValueOnce(response("recovered"));
+    expect((await read())[0].id).toBe("known");
+    await vi.advanceTimersByTimeAsync(MODEL_CATALOG_CACHE_TTL_MS - MODEL_CATALOG_ERROR_COOLDOWN_MS - 1);
+    expect((await read())[0].id).toBe("known");
+    expect(request).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    const [first, follower] = await Promise.all([read(), read()]);
+    first[0].capabilities.tools = false;
+    expect(follower[0]).toMatchObject({ id: "known", capabilities: { tools: true } });
+    expect((await read())[0].capabilities.tools).toBe(true);
+    await vi.advanceTimersByTimeAsync(MODEL_CATALOG_ERROR_COOLDOWN_MS);
+    expect(await read()).toBeNull();
+    expect(request).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(90_000 - MODEL_CATALOG_ERROR_COOLDOWN_MS);
+    expect((await read())[0].id).toBe("recovered");
+  });
+
+  it.each(["import", "registration", "expiry"])("does not hand out an in-flight fallback after %s", async change => {
+    vi.useFakeTimers();
+    const connection = { provider: "tokenrouter", id: "one", apiKey: "A", credentialEpoch: "first" };
+    const checked = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let checking = false;
+    const isCurrent = () => {
+      if (!checking) return true;
+      checked.resolve();
+      return release.promise;
+    };
+    const read = () => load("A", { connection, isCurrent });
+    request.mockResolvedValueOnce(response("previous")).mockImplementationOnce(async () => {
+      checking = true;
+      return new Response(null, { status: 503 });
+    });
+    await read();
+    await vi.advanceTimersByTimeAsync(MODEL_CATALOG_CACHE_TTL_MS - MODEL_CATALOG_ERROR_COOLDOWN_MS);
+    const blocked = read();
+    await checked.promise;
+    if (change === "import") advanceDbImportGeneration();
+    if (change === "registration") connection.credentialEpoch = "second";
+    if (change === "expiry") await vi.advanceTimersByTimeAsync(MODEL_CATALOG_ERROR_COOLDOWN_MS);
+    release.resolve(true);
+    expect(await blocked).toBeNull();
+  });
+
+  it("recovers a lost later-page dial once at the same cursor, never replaying the previous page", async () => {
+    request.mockResolvedValueOnce(Response.json({ data: [{ id: "start" }], has_more: true, last_id: "start" }))
+      .mockRejectedValueOnce(Object.assign(new TypeError("connection failed"), { cause: { code: "ECONNRESET" } }))
+      .mockResolvedValueOnce(Response.json({ data: [{ id: "finish" }], has_more: false }));
+    const result = await fetchProviderLiveModels("anthropic", "page-proof");
+    expect(result.map(row => row.id)).toEqual(["start", "finish"]);
+    expect(request.mock.calls.map(([url]) => new URL(url).searchParams.get("after_id"))).toEqual([null, "start", "start"]);
+  });
+
+  it("does not retry a dial when the registration has changed or the transport vetoed replay", async () => {
+    const connection = { provider: "tokenrouter", id: "one", apiKey: "A" };
+    request.mockImplementationOnce(async () => {
+      connection.isActive = false;
+      throw Object.assign(new Error("transient"), { code: "ECONNRESET" });
+    });
+    expect(await load("A", { connection, isCurrent: () => true })).toBeNull();
+    request.mockRejectedValueOnce(Object.assign(new Error("veto"), { code: "ECONNRESET", retryable: false }));
+    expect(await load("B")).toBeNull();
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not convert a chained routing miss into a long-lived negative catalog", async () => {
+    request.mockResolvedValueOnce(Response.json({ error: { code: "model_not_found", message: "unknown provider for model fixture" } }, { status: 400 }))
+      .mockResolvedValueOnce(response("restored-route"));
+    expect(await load()).toBeNull();
+    expect((await load())[0].id).toBe("restored-route");
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
   it("releases waiters at the deadline even when a transport returns late headers", async () => {
     vi.useFakeTimers();
     const finish = holdRequest();

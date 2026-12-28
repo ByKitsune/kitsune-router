@@ -251,8 +251,16 @@ function hasWriterLock(db) {
   return db.raw?.inTransaction ?? db.raw?.isTransaction;
 }
 
-function deleteProjectedRow(db, row) {
-  db.run("DELETE FROM usageOutbox WHERE eventId = ?", [row.eventId]);
+function projectReceipt(db, row, project) {
+  const entry = JSON.parse(row.payload);
+  // Never consume a damaged receipt under another attempt's identity, even
+  // when that other attempt is already present in history.
+  if (!row.eventId || entry?.eventId !== row.eventId) throw new Error("Usage receipt identity mismatch");
+  const updated = project(entry);
+  if (db.run("DELETE FROM usageOutbox WHERE eventId = ?", [row.eventId]).changes !== 1) {
+    throw new Error("Usage receipt deletion was ignored");
+  }
+  return updated;
 }
 
 export function projectOutboxBatch(db, { eventId = null, force = false } = {}) {
@@ -300,8 +308,7 @@ export function projectOutboxBatch(db, { eventId = null, force = false } = {}) {
         const group = db.transaction(() => state.project(db, project => {
           let updated = 0;
           const visited = visitProjectionRows(rows, started, row => {
-            if (project(JSON.parse(row.payload))) updated++;
-            deleteProjectedRow(db, row);
+            if (projectReceipt(db, row, project)) updated++;
           });
           return { updated, visited };
         }));
@@ -320,11 +327,7 @@ export function projectOutboxBatch(db, { eventId = null, force = false } = {}) {
       try {
         // One bad event rolls back to its savepoint without dropping the
         // queued event or losing successfully projected siblings.
-        const result = db.transaction(() => {
-          const updated = state.project(db, project => project(JSON.parse(row.payload)));
-          deleteProjectedRow(db, row);
-          return updated;
-        });
+        const result = db.transaction(() => state.project(db, project => projectReceipt(db, row, project)));
         if (result) projected++;
         processed++;
       } catch (error) {

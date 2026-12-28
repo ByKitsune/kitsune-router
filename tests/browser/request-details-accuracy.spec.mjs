@@ -118,3 +118,98 @@ test("even legacy responses with structured thinking never put private payloads 
   }
   expect(failures).toEqual([]);
 });
+
+test("recorded account suggestions and measured HTTP and latency filters survive paging and recover an expired page", async ({ page }) => {
+  let expired = false;
+  await page.route("**/api/usage/providers", route => route.fulfill({ json: {
+    providers: [{ id: "one", name: "One" }, { id: "two", name: "Two" }],
+  } }));
+  await page.route("**/api/usage/request-details/accounts?*", route => {
+    const provider = new URL(route.request().url()).searchParams.get("provider");
+    return route.fulfill({ json: { accounts: [{ id: `${provider}-id`, provider, name: `Account ${provider}` }] } });
+  });
+  await page.route("**/api/usage/request-details?*", route => {
+    const params = new URL(route.request().url()).searchParams;
+    const current = Number(params.get("page"));
+    const provider = params.get("provider") || "one";
+    const filtered = params.get("connectionId") === "one-id" && params.get("httpStatus") === "429" && params.get("minLatencyMs") === "0";
+    const totalItems = filtered && !expired ? 21 : 1;
+    const start = (current - 1) * 20;
+    const rows = Array.from({ length: Math.min(20, Math.max(0, totalItems - start)) }, (_, i) => ({
+      ...detail(`attempt-${start + i}`, {}, { total: 0 }), provider, connectionId: `${provider}-id`, status: "failed", httpStatus: 429,
+    }));
+    return route.fulfill({ json: { details: rows, pagination: { page: current, pageSize: 20, totalItems } } });
+  });
+  await page.goto("/dashboard/usage?tab=details");
+  const panel = page.locator(".usage-history-panel");
+  const provider = page.getByLabel("Provider", { exact: true });
+  const account = page.getByLabel("Account ID", { exact: true });
+  await provider.selectOption("one");
+  await account.focus();
+  await expect(page.locator("#recorded-accounts option[value='one-id']")).toHaveAttribute("label", "Account one · one");
+  await account.fill("one-id");
+  const status = page.getByLabel("HTTP status", { exact: true });
+  const latency = page.getByLabel("Min. total (ms)", { exact: true });
+  await status.fill("99");
+  await expect(page.getByText("Enter an HTTP status from 100 to 599.")).toBeVisible();
+  await status.fill("429");
+  await latency.fill("-1");
+  await expect(page.getByText("Enter a non-negative whole number of milliseconds.")).toBeVisible();
+  await latency.fill("0");
+  await expect(panel).toContainText("21 recorded");
+  await panel.getByRole("button", { name: "2", exact: true }).click();
+  await expect(panel.getByRole("heading", { name: "Request history" })).toBeFocused();
+  await expect(panel).toContainText("accuracy-attempt-20");
+  await expect(panel).toContainText("HTTP 429");
+  expired = true;
+  await panel.getByRole("button", { name: "Refresh" }).click();
+  await expect(panel).toContainText("This page is no longer available.");
+  await expect(panel).not.toContainText("No requests match these filters.");
+  await panel.getByRole("button", { name: "First page" }).click();
+  await expect(panel).toContainText("accuracy-attempt-0");
+  await expect(account).toHaveValue("one-id");
+  await provider.selectOption("two");
+  await expect(account).toHaveValue("");
+  await account.focus();
+  await expect(page.locator("#recorded-accounts option[value='two-id']")).toHaveCount(1);
+  await expect(page.locator("#recorded-accounts option[value='one-id']")).toHaveCount(0);
+});
+
+test("local queue warnings clear on refresh, and a measured zero is distinct from missing token modalities", async ({ page }) => {
+  let committed = false;
+  await page.route("**/api/usage/request-details?*", route => {
+    const records = committed ? [detail("mixed", {
+      input_tokens: 50, output_tokens: 0, requestedServiceTier: "priority", actualServiceTier: "default",
+      input_tokens_details: { text_tokens: 30, image_tokens: 20, cached_tokens_details: { text_tokens: 0 }, private: "canary" },
+      output_tokens_details: { text_tokens: 0, image_tokens: null },
+    }, { total: 3_599_999 })] : [];
+    const count = value => ({ total: value, knownTokens: value ?? 0, unknownRequests: value === null ? 1 : 0 });
+    return route.fulfill({ json: {
+      details: records, pagination: { page: 1, pageSize: 20, totalItems: records.length },
+      totals: committed ? {
+        requests: 1,
+        tokens: { input: count(50), output: count(0), cached: count(null), creation: count(null), total: count(null) },
+        latency: { ttft: { samples: 0, meanMs: null, knownMs: 0 }, total: { samples: 1, knownMs: 3_599_999, meanMs: 3_599_999 } },
+      } : undefined,
+      localQueue: committed ? undefined : { pending: 3, retrying: true, dropped: 1, raw: "private canary" },
+    } });
+  });
+  await page.goto("/dashboard/usage?tab=details");
+  const panel = page.locator(".usage-history-panel");
+  await expect(panel).toContainText("Pending detail writes on this instance: 3");
+  await expect(panel).toContainText("Retry pending");
+  await expect(panel).toContainText("Detail writes dropped on this instance: 1");
+  await expect(panel).not.toContainText("canary");
+  committed = true;
+  await panel.getByRole("button", { name: "Refresh" }).click();
+  await expect(panel.getByRole("row", { name: /All pages/ })).toContainText("Total duration: 59m 59s");
+  await panel.getByRole("button", { name: "Detail", exact: true }).click();
+  await expect(panel).not.toContainText("Retry pending");
+  const drawer = page.getByRole("dialog", { name: "Request Details" });
+  await expect(drawer.getByText("priority", { exact: true })).toBeVisible();
+  await expect(drawer.getByText("default", { exact: true })).toBeVisible();
+  const table = drawer.getByRole("table", { name: "Token breakdown" });
+  await expect(table.getByRole("row").filter({ hasText: "Text" }).getByRole("cell")).toHaveText(["30", "0", "0"]);
+  await expect(table.getByRole("row").filter({ hasText: "Image" }).getByRole("cell")).toHaveText(["20", "—", "—"]);
+  await expect(drawer).not.toContainText("canary");
+});

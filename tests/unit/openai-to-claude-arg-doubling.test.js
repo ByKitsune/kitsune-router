@@ -43,10 +43,9 @@ describe("openaiToClaudeResponse arg doubling guards (#2869)", () => {
       choices: [{ delta: {}, finish_reason: "tool_calls" }],
     }, state);
 
-    // Malformed input cannot be distinguished from a premature finish
-    // until the actual stream boundary. It must still survive literally.
-    const partials = getInputJsonDeltas([...(events || []), ...(openaiToClaudeResponse(null, state) || [])]);
-    expect(partials).toEqual([ARGS.slice(0, 10) + ARGS]);
+    // Neither guessing a cumulative snapshot nor fabricating {} is safe.
+    expect(getInputJsonDeltas(events || [])).toEqual([]);
+    expect(() => openaiToClaudeResponse(null, state)).toThrow(expect.objectContaining({ code: "malformed_function_call" }));
   });
 
   it("emits buffered args only once when finish_reason repeats on a trailing chunk", () => {
@@ -71,10 +70,10 @@ describe("openaiToClaudeResponse arg doubling guards (#2869)", () => {
       usage: { prompt_tokens: 10, completion_tokens: 5 },
     }, state);
 
-    const firstPartials = getInputJsonDeltas(first || []);
-    const secondPartials = getInputJsonDeltas(second || []);
-    expect(firstPartials).toHaveLength(1);
-    expect(secondPartials).toHaveLength(0);
+    const events = [...(first || []), ...(second || []), ...openaiToClaudeResponse(null, state)];
+    expect(getInputJsonDeltas(events)).toEqual([ARGS]);
+    expect(events.filter(event => event.type === "message_stop")).toHaveLength(1);
+    expect(events.at(-2).usage).toMatchObject({ input_tokens: 10, output_tokens: 5 });
   });
 
   it("still appends for true incremental providers", () => {
@@ -101,6 +100,7 @@ describe("openaiToClaudeResponse arg doubling guards (#2869)", () => {
       choices: [{ delta: {}, finish_reason: "tool_calls" }],
     }, state);
 
-    expect(JSON.parse(getInputJsonDeltas(events)[0])).toEqual({ file_path: "x" });
+    const complete = [...(events || []), ...openaiToClaudeResponse(null, state)];
+    expect(JSON.parse(getInputJsonDeltas(complete)[0])).toEqual({ file_path: "x" });
   });
 });

@@ -1,9 +1,12 @@
 import { restoredCustomNames } from "../../translator/concerns/responsesNamespaces.js";
+import { compactionFailure, hasCompactionTrigger } from "../../services/compact.js";
 import { bufferedFailureDiagnostics, outputBudgetError, emptyNonfinalCompletionError, openAICompletionToClient, nativeGeminiResponseToClient, normalizeResponsesRefusal, OUTPUT_ORDER, recordOutputRun } from "./jsonCompletionOutcome.js";
 export { isTruncatedEmptyCompletion } from "./jsonCompletionOutcome.js";
 import { FORMATS, isGoogleFormat } from "../../translator/formats.js";
 import { needsTranslation } from "../../translator/index.js";
 import { ollamaBodyToOpenAI, ollamaJsonFailure } from "../../translator/response/ollama-to-openai.js";
+import { validClaudeToolIdentity } from "../../translator/response/claude-to-openai.js";
+import { invalidClaudeTool } from "../../translator/response/openai-to-claude.js";
 import { geminiUsageMetadata, toOpenAIUsage } from "../../translator/concerns/usage.js";
 import { googleCreationTime, googleThoughtSignature, normalizeGeminiFrame } from "../../translator/concerns/googleResponse.js";
 import { geminiAnnotations } from "../../translator/concerns/googleGrounding.js";
@@ -17,6 +20,7 @@ import { aggregateGoogleBatch, convertSSEToOpenAIResponse, createSSEAggregationS
 import { acceptUsageRecord } from "./streamingHandler.js";
 import { unsupportedResponseMedia } from "../../translator/concerns/responseMedia.js";
 import { convertResponsesStreamToJson } from "../../transformer/streamToJsonConverter.js";
+import { grokCliBudgetStop, grokCliCompletionFailure, grokCliContext, normalizeGrokCliError } from "../../translator/response/grok-cli.js";
 import { openaiResponsesObjectToCompletion } from "../../translator/response/openai-responses.js";
 import { buildRequestDetail, extractRequestConfig, extractUsageFromResponse, formatDoneLine, recordBufferedFailure } from "./requestDetail.js";
 import { saveRequestDetail } from "@/lib/usageDb.js";
@@ -26,14 +30,15 @@ import { claimGeminiToolCallId, geminiFunctionCall, reserveGeminiToolCallIds } f
 import { extractReasoningText } from "../../translator/concerns/reasoning.js";
 import { normalizeTypedContent } from "../../translator/concerns/typedContent.js";
 import { normalizeMediaPart } from "../../translator/concerns/multimodal.js";
-import { CLAUDE_REFUSAL_ERROR, claudeRefusalError, geminiFinishReason, geminiGenerationFailure, malformedGeminiCallFailure, responsesSchemaError, toOpenAIFinish } from "../../translator/concerns/finishReason.js";
-import { CLAUDE_BLOCK, OPENAI_FINISH, ROLE } from "../../translator/schema/index.js";
-import { extractResponseError } from "../../translator/concerns/responseError.js";
+import { CLAUDE_REFUSAL_ERROR, claudeRefusalError, geminiFinishReason, geminiGenerationFailure, malformedFunctionCallFailure, responsesSchemaError, toOpenAIFinish } from "../../translator/concerns/finishReason.js";
+import { CLAUDE_BLOCK, CLAUDE_STOP, OPENAI_FINISH, ROLE } from "../../translator/schema/index.js";
+import { chatChoiceFailure, extractResponseError } from "../../translator/concerns/responseError.js";
 import { getServiceTierAccounting } from "../../providers/serviceTiers.js";
 
 import { normalizeResponseIdentity } from "../../utils/streamHelpers.js";
 import { isCodeBuddy } from "../../config/codebuddy.js";
 import { isCodeBuddyNDJSON, normalizeCodeBuddyFrame } from "../../utils/codebuddyStream.js";
+import { acceptsChatEnvelope, unwrapChatEnvelope } from "../../utils/compatibleChat.js";
 
 function convertGeminiParts(parts = [], order) {
   const text = [];
@@ -147,6 +152,7 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
 
     const textParts = [], thinkingParts = [], toolCalls = [];
     const order = sourceFormat === FORMATS.OPENAI_RESPONSES ? [] : null;
+    let toolIds;
 
     for (const block of (responseBody.content || [])) {
       if (block.type === CLAUDE_BLOCK.TEXT) {
@@ -159,8 +165,13 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
         thinkingParts.push(block.thinking);
         recordOutputRun(order, "reasoning_content", block.thinking.length);
       } else if (block.type === CLAUDE_BLOCK.TOOL_USE) {
+        if (!validClaudeToolIdentity(block, toolIds ??= new Set()) || !block.input ||
+            typeof block.input !== "object" || Array.isArray(block.input)) {
+          if ([CLAUDE_STOP.MAX_TOKENS, CLAUDE_STOP.CONTEXT_LIMIT, CLAUDE_STOP.REFUSAL].includes(responseBody.stop_reason)) continue;
+          invalidClaudeTool();
+        }
         recordOutputRun(order, "tool_calls", 1);
-        toolCalls.push({ id: block.id, type: "function", function: { name: block.name, arguments: JSON.stringify(block.input || {}) } });
+        toolCalls.push({ id: block.id, type: "function", function: { name: block.name, arguments: JSON.stringify(block.input) } });
       }
     }
 
@@ -173,7 +184,8 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
     if (toolCalls.length > 0) message.tool_calls = toolCalls;
     if (!message.content && !message.tool_calls) message.content = "";
 
-    const finishReason = toOpenAIFinish(responseBody.stop_reason || "end_turn", "claude");
+    const finishReason = sourceFormat === FORMATS.OPENAI_RESPONSES && responseBody.stop_reason === CLAUDE_STOP.PAUSE_TURN
+      ? CLAUDE_STOP.PAUSE_TURN : toOpenAIFinish(responseBody.stop_reason || CLAUDE_STOP.END_TURN, FORMATS.CLAUDE);
 
     const result = {
       id: `chatcmpl-${responseBody.id || Date.now()}`,
@@ -185,6 +197,9 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
 
     if (responseBody.usage) {
       result.usage = toOpenAIUsage(responseBody.usage, "claude");
+    }
+    if (sourceFormat === FORMATS.OPENAI && responseBody.safeguard_results != null) {
+      result.safeguard_results = responseBody.safeguard_results;
     }
     if (sourceFormat === FORMATS.OPENAI_RESPONSES) result[CLAUDE_REFUSAL_ERROR] = claudeRefusalError(responseBody);
     return openAICompletionToClient(result, sourceFormat, customToolNames);
@@ -218,7 +233,8 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
         const parsed = await convertSSEToOpenAIResponse(providerResponse.body, model, targetFormat, aggregationState, { signal, onAbort, onActivity, provider, ndjson });
         if (!parsed) {
           appendLog({ status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}` });
-          return createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Invalid SSE response for non-streaming request");
+          return createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Invalid SSE response for non-streaming request", null,
+            { code: "invalid_stream", noReplay: true });
         }
         responseBody = parsed.error ? parsed : aggregationState.nativeResponse || parsed;
         accountingUsage = aggregationState.accountingUsage;
@@ -252,6 +268,8 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
         null, { noReplay: true, code: timeout ? "upstream_body_timeout" : "invalid_upstream_response" });
     }
     if (targetFormat === FORMATS.OPENAI && isCodeBuddy(provider)) responseBody = normalizeCodeBuddyFrame(responseBody);
+    else if (acceptsChatEnvelope(provider, targetFormat)) responseBody = unwrapChatEnvelope(responseBody);
+    if (provider === "grok-cli") normalizeGrokCliError(responseBody);
     const batch = isGoogleFormat(targetFormat) && googleResponseBatch(responseBody);
     if (batch) {
       const aggregationState = createSSEAggregationState(targetFormat, sourceFormat, model);
@@ -268,11 +286,15 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
 
   reqLogger.logProviderResponse(providerResponse.status, providerResponse.statusText, providerResponse.headers, responseBody);
   const refusal = targetFormat === FORMATS.OPENAI_RESPONSES && normalizeResponsesRefusal(responseBody);
+  const compact = body?._compact === true || (sourceFormat === FORMATS.OPENAI_RESPONSES && hasCompactionTrigger(body));
   // A bare failed Responses object is the JSON equivalent of the SSE
   // response.failed event, even when the provider omitted the error object.
   const outcome = responseBody?.object === "response" && responseBody.status === "failed"
     ? { response: responseBody } : responseBody;
   const failure = aggregatedFailure || (!refusal && extractResponseError(outcome, provider))
+    || (provider === "grok-cli" && grokCliCompletionFailure(responseBody, grokCliContext(body, toolNameMap, sourceFormat)))
+    || (compact && compactionFailure(responseBody, body._compact === true))
+    || chatChoiceFailure(responseBody, provider)
     || (isGoogleFormat(targetFormat) && geminiGenerationFailure(responseBody, provider))
     || (targetFormat === FORMATS.OLLAMA && ollamaJsonFailure(responseBody))
     || unsupportedResponseMedia(targetFormat, sourceFormat, responseBody);
@@ -295,6 +317,21 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
       : createErrorResult(failure.status, failure.error.message || "Upstream response failed", failure.resetsAtMs,
         bufferedFailureDiagnostics(failure, usage)));
   }
+  if (responseBody?.object === "response") {
+    const { status, id, output } = responseBody;
+    const cancelled = status === "cancelled" || status === "canceled";
+    const background = sourceFormat === FORMATS.OPENAI_RESPONSES && (finalBody || translatedBody || body)?.background === true
+      && typeof id === "string" && id.trim() && (status === "queued" || status === "in_progress");
+    // A cancelled or pending snapshot cannot be projected as a completed
+    // tool turn. A native client may explicitly request a background job.
+    if ((status != null && status !== "completed" && status !== "incomplete" && !background) ||
+        (output != null && !Array.isArray(output))) {
+      appendLog({ tokens: usage, status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}` });
+      return persist("error", createErrorResult(HTTP_STATUS.BAD_GATEWAY,
+        cancelled ? "The upstream response was cancelled." : "The upstream returned an invalid or nonterminal response.",
+        null, { code: cancelled ? "response_cancelled" : "invalid_upstream_response", noReplay: true }));
+    }
+  }
   if (isGoogleFormat(targetFormat) && !Array.isArray(responseBody?.choices)) {
     const native = responseBody?.response || responseBody;
     const candidates = native?.candidates;
@@ -310,7 +347,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
       }
     } catch (error) {
       if (error.code !== "malformed_function_call") throw error;
-      const failure = malformedGeminiCallFailure();
+      const failure = malformedFunctionCallFailure();
       appendLog({ tokens: usage, status: `FAILED ${failure.status}` });
       return persist("error", createErrorResult(failure.status, failure.error.message, null,
         bufferedFailureDiagnostics(failure, usage)));
@@ -332,22 +369,20 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
         { code: "upstream_incomplete_choices" }));
     }
   }
-  // Detect upstream gateway errors masked as HTTP 200 (e.g. OpenRouter
-  // sending choices[0].native_finish_reason:"network_error" with empty content).
   const rawChoice = responseBody?.choices?.[0];
-  const nativeReason = rawChoice?.native_finish_reason;
-  const rawMsg = rawChoice?.message || {};
-  const hasContent = (typeof rawMsg.content === "string" && rawMsg.content.length > 0)
-    || (Array.isArray(rawMsg.tool_calls) && rawMsg.tool_calls.length > 0);
-  if (nativeReason && ["network_error", "error", "server_error", "timeout"].includes(nativeReason) && !hasContent) {
-    appendLog({ status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}` });
-    return persist("error", createErrorResult(HTTP_STATUS.BAD_GATEWAY, `Upstream provider error: ${nativeReason}`));
+  if (targetFormat === FORMATS.OPENAI && !rawChoice &&
+      (responseBody.object === "chat.completion" || Array.isArray(responseBody.choices) ||
+       Object.keys(responseBody).length === 0 || responseBody.text === "" && !responseBody.output)) {
+    appendLog({ tokens: usage, status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}` });
+    return persist("error", createErrorResult(HTTP_STATUS.BAD_GATEWAY, "The upstream service returned no completion choices.",
+      null, { code: "empty_response", noReplay: true }));
   }
 
   // A request can spend its output budget on reasoning before producing text.
   // This is not an account outage: repeating the same budget cannot repair it,
   // and cooling down the credential would block unrelated healthy requests.
-  const budgetError = outputBudgetError(responseBody, sourceFormat, body, googleChatParts);
+  const budgetError = !(provider === "grok-cli" && grokCliBudgetStop(responseBody)) &&
+    outputBudgetError(responseBody, sourceFormat, body, googleChatParts);
   if (budgetError) {
     appendLog({ tokens: usage, status: `FAILED ${HTTP_STATUS.BAD_REQUEST}` });
     return persist("error", budgetError);
@@ -375,7 +410,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
       : responseBody;
   } catch (error) {
     if (error.code !== "malformed_function_call") throw error;
-    const failure = malformedGeminiCallFailure();
+    const failure = malformedFunctionCallFailure();
     appendLog({ tokens: usage, status: `FAILED ${failure.status}` });
     return persist("error", createErrorResult(failure.status, failure.error.message, null,
       bufferedFailureDiagnostics(failure, usage)));
@@ -399,7 +434,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
   const isClaudeMessageResponse = sourceFormat === FORMATS.CLAUDE && translatedResponse?.type === "message";
   // Responses-format translation produces a `object:"response"` body with no
   // `choices`; skip the Chat-Completions-specific post-processing below for it.
-  const isResponsesResponse = sourceFormat === FORMATS.OPENAI_RESPONSES && translatedResponse?.object === "response";
+  const isResponsesResponse = compact || (sourceFormat === FORMATS.OPENAI_RESPONSES && translatedResponse?.object === "response");
   const isGeminiResponse = !!(translatedResponse?.candidates || translatedResponse?.response?.candidates);
 
   // Ensure OpenAI-required fields

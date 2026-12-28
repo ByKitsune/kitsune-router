@@ -1,7 +1,7 @@
 // ElevenLabs TTS — voice id with optional model_id prefix
 import { createHash } from "node:crypto";
 import { discardTtsBody, getTtsTransport, readTtsJson, responseToBase64 } from "./_base.js";
-import { audioRejection } from "../audioTransport.js";
+import { audioRejection, audioTerminal } from "../audioTransport.js";
 import { invalidSpeech } from "./parameters.js";
 import { PROVIDER_MEDIA } from "../../providers/index.js";
 
@@ -44,10 +44,11 @@ export default {
     if (options.audio) options.audio.model = modelId;
     const voiceId = pathVoice ?? (explicit ? options.voice?.trim() : name);
     if (!voiceId || !/^[A-Za-z0-9_-]+$/.test(voiceId)) return invalidSpeech("Select an ElevenLabs voice ID", "voice");
-    const format = responseFormat === "json" ? "mp3" : responseFormat ?? "mp3";
+    const outputFormat = options.elevenOutputFormat;
+    const format = outputFormat?.split("_", 1)[0] ?? (responseFormat === "json" ? "mp3" : responseFormat ?? "mp3");
     if (!Object.hasOwn(OUTPUT_FORMATS, format)) return invalidSpeech("Unsupported ElevenLabs audio format", "response_format");
     const url = new URL(`${PROVIDER_MEDIA.elevenlabs.ttsConfig.baseUrl}/${encodeURIComponent(voiceId)}`);
-    if (format !== "mp3") url.searchParams.set("output_format", OUTPUT_FORMATS[format]);
+    if (outputFormat || format !== "mp3") url.searchParams.set("output_format", outputFormat ?? OUTPUT_FORMATS[format]);
     const res = await fetch(url.toString(), {
       signal,
       method: "POST",
@@ -59,6 +60,8 @@ export default {
       }),
     });
     if (!res.ok) return audioRejection(res, "ElevenLabs", options);
-    return responseToBase64(res, format, signal, responseFormat, format === "mp3" ? 1024 : 1, options.audio);
+    const result = await responseToBase64(res, format, signal, responseFormat, format === "mp3" ? 1024 : 1, options.audio);
+    if (outputFormat && result.format && result.format !== format) return audioTerminal(502, "Unexpected ElevenLabs audio encoding");
+    return result;
   },
 };

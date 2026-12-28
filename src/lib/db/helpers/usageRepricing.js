@@ -1,6 +1,7 @@
 // An accepted quote is immutable. Only replace the derived USD estimate, and
 // only when we can identify its previous contribution to every retained axis.
 import { canonicalizeUsage } from "../../../../open-sse/utils/usageTracking.js";
+import { isMediaPricingUnavailable } from "../../../../open-sse/config/pricingConfig.js";
 import { parseJson, stringifyJson } from "./jsonCol.js";
 import { canonicalUsageTimestamp } from "./usageTimestamp.js";
 import { addNullableCost } from "../../../shared/utils/cost.js";
@@ -54,9 +55,9 @@ export function hasReportedAmount(raw) {
 }
 
 export function measuredPricingTokens(raw) {
-  // Dated recovery and current-price previews share this gate. Native audio
+  // Dated recovery and current-price previews share this gate. Native media
   // counts remain measured, but a text quote cannot value those units.
-  if (!raw || raw.audio_pricing_unavailable === true || raw.token_counts_missing || raw.token_counts_partial || raw.usage_invalid || raw.cache_write_invalid) return null;
+  if (!raw || isMediaPricingUnavailable(raw) || raw.token_counts_missing || raw.token_counts_partial || raw.usage_invalid || raw.cache_write_invalid) return null;
   const measured = [raw.prompt_tokens ?? raw.input_tokens, raw.completion_tokens ?? raw.output_tokens];
   if (!measured.every(count => Number.isSafeInteger(count) && count >= 0)) return null;
   const tokens = canonicalizeUsage(raw);
@@ -79,7 +80,7 @@ export function revalueCandidate(row, resolveQuote, calculateBreakdown, pricedAt
     || !isUsd(raw) || !isUsd(meta) || !canReplace(row, meta)) {
     return { reason: "protected" };
   }
-  if (raw?.audio_pricing_unavailable === true) return { reason: "unavailable" };
+  if (isMediaPricingUnavailable(raw)) return { reason: "unavailable" };
   const tokens = measuredPricingTokens(raw);
   if (!tokens || !(tokens.total_tokens > 0)) return { reason: "invalidUsage" };
   const pricing = resolveQuote(row.provider, row.model);

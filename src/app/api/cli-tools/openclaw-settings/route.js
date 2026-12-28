@@ -2,11 +2,26 @@ import { NextResponse } from "next/server";
 import path from "node:path";
 import os from "node:os";
 import { normalizeProviderNodeBaseUrl, normalizeV1BaseUrl, PROVIDER_NODE_URL_ERROR } from "open-sse/utils/providerNodeUrl.js";
-import { CliConfigError, configError, hasCliBinary, isRecord, readConfigFile, readSettingsRequest, serializeConfig, writeConfigFiles } from "@/lib/cliTools/configFiles.js";
+import { CliConfigError, configDirectory, configError, hasCliBinary, isRecord, readConfigFile, readSettingsRequest, serializeConfig, writeConfigFiles } from "@/lib/cliTools/configFiles.js";
 import { editJsonConfig, parseJsonConfig } from "@/lib/cliTools/jsonConfig.js";
 import { defaultGatewayKey, selectedKey, usableKey } from "@/lib/cliTools/gatewayKey.js";
+import { profileModelDefaults } from "@/lib/cliTools/modelSettings.js";
 
-const settingsPath = () => path.join(os.homedir(), ".openclaw", "openclaw.json");
+// The config file can live outside the state tree. Resolve both once per
+// operation; never infer an agent directory from a custom config filename.
+function profilePaths(write = false) {
+  if (write && process.env.OPENCLAW_CONFIG_READONLY === "1") {
+    throw new CliConfigError("OpenClaw configuration is managed externally and is read-only.", 409);
+  }
+  const home = configDirectory("OPENCLAW_HOME", os.homedir());
+  const profile = process.env.OPENCLAW_PROFILE || "default";
+  if (!/^[a-zA-Z0-9_-]{1,64}$/.test(profile)) throw new CliConfigError("Invalid OpenClaw profile name.", 409);
+  const state = configDirectory("OPENCLAW_STATE_DIR", path.join(home, profile === "default" ? ".openclaw" : `.openclaw-${profile}`));
+  const file = configDirectory("OPENCLAW_CONFIG_PATH", path.join(state, "openclaw.json"));
+  return { file, home, state };
+}
+
+const savedKey = value => usableKey(value) || (typeof value === "string" && /^\$\{[a-z_]\w*\}$/i.test(value));
 const prefix = "kitsunerouter/";
 const managed = value => typeof value === "string" && value.startsWith(prefix);
 const validId = value => typeof value === "string" && value.trim() && !/[\p{Cc}\p{Zl}\p{Zp}]|\$\{/u.test(value);
@@ -38,19 +53,19 @@ function validateModel(model) {
       || (model.fallbacks !== undefined && (!Array.isArray(model.fallbacks) || !model.fallbacks.every(validId)))) invalidSettings();
 }
 
-function agentFile(root, agent) {
+function agentFile({ state: root, home }, agent) {
   if (agent.agentDir === undefined) return path.join(root, "agents", agent.id, "agent", "models.json");
   const dir = agent.agentDir;
-  const fail = () => { throw new CliConfigError("Choose a distinct OpenClaw agent directory inside ~/.openclaw.", 409); };
+  const fail = () => { throw new CliConfigError("Choose a distinct agent directory inside the OpenClaw state directory.", 409); };
   if (!validId(dir) || dir.split(/[\\/]/).includes("..")) fail();
-  const absolute = dir.startsWith("~/") ? path.join(os.homedir(), dir.slice(2)) : dir;
+  const absolute = dir.startsWith("~/") ? path.join(home, dir.slice(2)) : dir;
   const relative = path.relative(root, absolute);
   if (!path.isAbsolute(absolute) || !relative || path.isAbsolute(relative) || relative === ".." || relative.startsWith(`..${path.sep}`)) fail();
   return path.join(absolute, "models.json");
 }
 
-async function readProfiles(file) {
-  const snapshot = await readConfigFile(file);
+async function readProfiles(paths) {
+  const snapshot = await readConfigFile(paths.file);
   const document = parseJsonConfig(snapshot);
   const { agents = {}, models = {} } = document.config || {};
   const { defaults = {}, list = [] } = agents || {};
@@ -59,13 +74,13 @@ async function readProfiles(file) {
   validateModel(defaults.model);
   const provider = readProvider(models.providers);
   const profiles = new Map();
-  const files = new Set();
+  const files = new Set([process.platform === "win32" ? paths.file.toLowerCase() : paths.file]);
   // OpenClaw generates the implicit main profile even without an agents.list.
   // Never create an inferred profile; only update an existing generated file.
   for (const agent of list.length ? list : [{ id: "main" }]) {
     if (!isRecord(agent) || typeof agent.id !== "string" || !/^[\w-]+$/.test(agent.id) || profiles.has(agent.id)) invalidSettings();
     validateModel(agent.model);
-    const target = agentFile(path.dirname(file), agent);
+    const target = agentFile(paths, agent);
     const identity = process.platform === "win32" ? target.toLowerCase() : target;
     if (files.has(identity)) throw new CliConfigError("Two OpenClaw agents share a models.json. Choose separate directories.", 409);
     files.add(identity);
@@ -81,9 +96,9 @@ async function readProfiles(file) {
 
 export async function GET() {
   try {
-    const { document, provider, list, profiles, defaults } = await readProfiles(settingsPath());
+    const { document, provider, list, profiles, defaults } = await readProfiles(profilePaths());
     const headers = { "Cache-Control": "no-store" };
-    if (!document.config && !hasCliBinary("openclaw")) {
+    if (!document.config && !profiles.get("main")?.document.config && !hasCliBinary("openclaw")) {
       return NextResponse.json({ installed: false, settings: null, message: "OpenClaw CLI is not installed" }, { headers });
     }
     const baseUrl = normalizeProviderNodeBaseUrl(provider?.baseUrl);
@@ -99,7 +114,7 @@ export async function GET() {
       agents,
       hasKitsuneRouter: Boolean(provider || current || agents.some(agent => agent.currentModel)
         || Array.from(profiles.values()).some(profile => profile.provider)),
-      hasSavedCredential: Boolean(baseUrl && usableKey(provider?.apiKey)),
+      hasSavedCredential: Boolean(baseUrl && savedKey(provider?.apiKey)),
     }, { headers });
   } catch (error) {
     return configError(error, "Failed to check OpenClaw settings.");
@@ -131,7 +146,10 @@ function updateProvider(previous, ids, endpoint, key) {
     throw new CliConfigError("OpenClaw has custom provider settings for another endpoint. Review them before changing gateways.", 409);
   }
   const existing = new Map(models.map(model => [model.id, model]));
-  const selected = Array.from(ids, id => existing.get(id) || { id, name: id.split("/").pop() || id });
+  const selected = Array.from(ids, id => {
+    const saved = existing.get(id);
+    return { ...profileModelDefaults(id), ...(saved || { id, name: id.split("/").pop() || id }) };
+  });
   return {
     api: "openai-completions", ...previous, baseUrl: endpoint, apiKey: key,
     models: selected.concat(models.filter(model => !ids.has(model.id))),
@@ -145,8 +163,8 @@ function removeProvider(owner) {
   if (!Object.keys(owner.providers).length) delete owner.providers;
 }
 
-async function updateSettings(file, selection) {
-  const { snapshot, document, provider, list, profiles, defaults } = await readProfiles(file);
+async function updateSettings(paths, selection) {
+  const { snapshot, document, provider, list, profiles, defaults } = await readProfiles(paths);
   const settings = { ...document.config };
   const agents = { ...settings.agents };
   const nextDefaults = { ...defaults };
@@ -181,7 +199,7 @@ async function updateSettings(file, selection) {
       removeProvider(settings.models);
     }
   } else {
-    const reuse = sameTarget(provider, endpoint) && usableKey(provider.apiKey);
+    const reuse = sameTarget(provider, endpoint) && savedKey(provider.apiKey);
     if (preserveCredential === true && !reuse) {
       throw new CliConfigError("The saved OpenClaw key is no longer available for this gateway. Select a key and retry.", 409);
     }
@@ -206,10 +224,10 @@ async function updateSettings(file, selection) {
     const config = { ...profile.document.config };
     if (reset) removeProvider(config);
     else {
-      if (!explicit && usableKey(previous?.apiKey) && !sameTarget(previous, endpoint)) {
+      if (!explicit && savedKey(previous?.apiKey) && !sameTarget(previous, endpoint)) {
         throw new CliConfigError("An OpenClaw agent uses a different gateway. Select a key to change its endpoint.", 409);
       }
-      const agentKey = !explicit && usableKey(previous?.apiKey) ? previous.apiKey.trim() : key;
+      const agentKey = !explicit && savedKey(previous?.apiKey) ? previous.apiKey.trim() : key;
       const ids = new Set([agentModels.get(id) || model]);
       config.providers = { ...config.providers, kitsunerouter: updateProvider(previous, ids, endpoint, agentKey) };
     }
@@ -228,9 +246,9 @@ export async function POST(request) {
     if (!validId(model) || !isRecord(agentModels) || Object.values(agentModels).some(id => id !== "" && !validId(id))) {
       throw new CliConfigError("Select valid OpenClaw models.", 400);
     }
-    const file = settingsPath();
+    const paths = profilePaths(true);
     const selection = { endpoint, explicit: selectedKey(apiKey), model: model.trim(), overrides: agentModels, preserveCredential };
-    await serializeConfig(file, () => updateSettings(file, selection));
+    await serializeConfig(paths.state, () => updateSettings(paths, selection));
     return NextResponse.json({ success: true, message: "OpenClaw settings applied." });
   } catch (error) {
     return configError(error, "Failed to update OpenClaw settings.");
@@ -239,8 +257,8 @@ export async function POST(request) {
 
 export async function DELETE() {
   try {
-    const file = settingsPath();
-    await serializeConfig(file, () => updateSettings(file));
+    const paths = profilePaths(true);
+    await serializeConfig(paths.state, () => updateSettings(paths));
     return NextResponse.json({ success: true, message: "Kitsune Router settings removed from OpenClaw." });
   } catch (error) {
     return configError(error, "Failed to reset OpenClaw settings.");

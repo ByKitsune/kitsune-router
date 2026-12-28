@@ -31,7 +31,7 @@ const FEED_RESPONSE = {
 let fetchMock;
 
 function jsonResponse(obj) {
-  return { ok: true, status: 200, json: async () => obj, text: async () => JSON.stringify(obj) };
+  return Response.json(obj);
 }
 
 beforeEach(() => {
@@ -81,7 +81,7 @@ describe("resolveClineModels free-tier merge", () => {
   it("survives a failing feed and still returns the /models catalog", async () => {
     fetchMock.mockImplementation(async (url) => {
       if (String(url) === MODELS_URL) return jsonResponse(MODELS_RESPONSE);
-      return { ok: false, status: 503, json: async () => ({}), text: async () => "" };
+      return new Response(null, { status: 503 });
     });
     const { resolveClineModels } = await import("../../open-sse/services/clinepassModels.js");
     const result = await resolveClineModels({ accessToken: "test-token" });
