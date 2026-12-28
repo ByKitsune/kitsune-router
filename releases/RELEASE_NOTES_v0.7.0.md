@@ -1,5 +1,7 @@
 # ZenRouter v0.7.0 Release Notes
 
+> **Later source, December 28, 2026:** [Current client setup](../docs/audit/2026-12-28-upstream-reconciliation.md#operators-and-local-clients).
+
 > **Kitsune Router archive:** original ZenRouter release record; old names/artifacts and dated verification are preserved, not republished as Kitsune 0.x. Use [current docs](../docs/INSTALLATION.md) and [migration](../docs/MIGRATION.md).
 > Next: [0.7.1 — Antigravity project permissions](RELEASE_NOTES_v0.7.1.md). For the outcome of the public callback experiment below, see [0.7.3 — restored loopback redirects](RELEASE_NOTES_v0.7.3.md).
 

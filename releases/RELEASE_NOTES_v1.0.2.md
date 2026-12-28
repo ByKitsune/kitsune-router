@@ -1,5 +1,7 @@
 # Kitsune Router 1.0.2 — container published privately; npm blocked
 
+> **Later source, December 28, 2026:** [Publication boundaries for later work](../docs/audit/2026-12-28-upstream-reconciliation.md#verification).
+
 **Your models. Your routes.**
 
 **Status: source verified and canonical GHCR 1.0.2 published, but the container package is private; anonymous pulls are not yet available. npm remains blocked.** Runtime source is immutable `v1.0.2` / `65c8b97d783becab3f1e1210d2ab9ce67992e13b`; PR #2 merged at `23375bf121e926f2d2b1330d3c2b8c124a639b40`. Recovery used separate tooling without a version bump or tag move. The owner selected making the package Public but has not confirmed completion; anonymous grants still return HTTP 401. Use authorized private container access or [source installation](../docs/INSTALLATION.md#source-checkout). npm publication, a GitHub Release and production deployment are not established.

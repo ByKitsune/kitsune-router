@@ -1,5 +1,7 @@
 # Kitsune Router 1.0.6 — provider safety, routing and runtime follow-up
 
+> **Later source, December 28, 2026:** [Current provider and retry safeguards](../docs/audit/2026-12-28-upstream-reconciliation.md#routing-and-retries).
+
 Date: **2026-11-05**. The root, CLI, tests and documentation packages are
 synchronized to **1.0.6**. This source revision consolidates changes since the
 October 31 source closing and the reviewed Codex model-plan routing follow-up.

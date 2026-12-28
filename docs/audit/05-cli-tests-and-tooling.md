@@ -1,5 +1,7 @@
 # 05 — CLI package, tests, scripts & release tooling
 
+> **Later source, December 28, 2026:** [Launcher identity and client profiles](2026-12-28-upstream-reconciliation.md#operators-and-local-clients).
+
 > **Kitsune Router archive:** dated ZenRouter audit evidence; original names, paths, hashes and results remain historical, not current verification. See [current docs](../INSTALLATION.md) and [migration](../MIGRATION.md).
 
 > The maintained CLI targets Bun. See [launcher installation](../INSTALLATION.md#launcher-112) and [the current test runners](../../tests/README.md#install-and-run) before using historical commands.

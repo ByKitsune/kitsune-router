@@ -2,7 +2,9 @@
 
 **Your models. Your routes.**
 
-Gateway AI ưu tiên cục bộ, trung lập giữa các nhà cung cấp, do [ByKitsune](https://bykitsune.com) duy trì và tài trợ. Bạn chọn mô hình, tài khoản và thứ tự dự phòng. Không bắt buộc tài khoản ByKitsune hay mua API lưu trữ sẵn. Yêu cầu vẫn được gửi tới upstream đã cấu hình; local-first không có nghĩa là suy luận ngoại tuyến.
+Kitsune Router là gateway AI chạy ngay trên máy của bạn, do [ByKitsune](https://bykitsune.com) duy trì và tài trợ. Bạn có thể kết nối trình soạn thảo và các công cụ dòng lệnh với cùng một gateway, tự chọn mô hình, tài khoản và thứ tự dự phòng. Gateway không ưu tiên nhà cung cấp nào và không yêu cầu bạn tạo tài khoản ByKitsune hay mua dịch vụ API do bên khác vận hành.
+
+Chạy gateway trên máy không có nghĩa là mô hình suy luận ngoại tuyến. Nội dung yêu cầu, kết quả gọi công cụ và tệp đính kèm có thể được gửi tới nhà cung cấp đã chọn. Đăng nhập được vào tài khoản thuê bao không đồng nghĩa với việc bạn được phép chuyển tiếp yêu cầu qua gateway.
 
 [English](../README.md) · [Kho mã](https://github.com/ByKitsune/kitsune-router) · [Thay đổi](../CHANGELOG.md) · [Di chuyển](../docs/MIGRATION.md)
 
@@ -10,7 +12,7 @@ Gateway AI ưu tiên cục bộ, trung lập giữa các nhà cung cấp, do [By
 
 **Kitsune Router 1.1.2** đã có trên [GitHub](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) và [kho gói npm](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2). Dùng **Bun 1.4.4 trở lên** để cài và chạy. Kiểm tra bằng `bun --version`. Không còn hỗ trợ cài bằng Node.js hoặc npm.
 
-Nhánh JavaScript `master` có thêm các bản sửa sau thẻ 1.1.2 nhưng vẫn hiển thị cùng số phiên bản. Đây chưa phải là bản phát hành hay đợt triển khai mới. Để thử các thay đổi này, hãy chạy từ mã nguồn và ghi lại mã commit.
+[Báo cáo đối chiếu ngày 28/12](../docs/audit/2026-12-28-upstream-reconciliation.md) mô tả các thay đổi trên nhánh JavaScript `master` sau khi phát hành 1.1.2. Mã nguồn vẫn hiển thị `1.1.2`, nhưng gói đã phát hành không chứa những thay đổi này. Đây không phải là bản phát hành hay đợt triển khai mới. Muốn dùng các thay đổi này, hãy chạy từ mã nguồn và ghi lại mã commit.
 
 **Nếu đã có dữ liệu**, trước khi cài hãy dừng gateway, các tiến trình phụ trợ và mọi ứng dụng đang ghi vào SQLite. Sao lưu riêng **toàn bộ** `DATA_DIR` cùng tệp chứa khóa bí mật bên ngoài. Làm theo [hướng dẫn nâng cấp](../docs/audit/2026-12-22-js-router.md#updating-a-running-source-installation), không tạo lại khóa như khi cài mới.
 
@@ -69,7 +71,7 @@ Khi [triển khai từ mã nguồn](../docs/INSTALLATION.md#source-checkout), ch
 ## Tích hợp
 
 1. Đặt `INITIAL_PASSWORD` mạnh trước khi mở quyền truy cập. Vào `http://localhost:20128/dashboard` và chọn **Providers** để kết nối tài khoản mà bạn có quyền dùng.
-2. **Google có thể tạm ngưng hoặc khóa vĩnh viễn tài khoản** nếu bạn dùng OAuth của Gemini CLI hay Antigravity qua gateway bên thứ ba. Cả hai đều tắt mặc định và cần [xác nhận rõ ràng khi khởi động](../docs/audit/2026-12-22-js-router.md#google-oauth-risk).
+2. **Google có thể tạm ngưng hoặc khóa vĩnh viễn tài khoản** nếu bạn dùng OAuth của Gemini CLI hay Antigravity qua gateway bên thứ ba. Cả hai đều tắt mặc định. Người vận hành phải [đặt biến môi trường để xác nhận đã chấp nhận rủi ro](../docs/audit/2026-12-22-js-router.md#google-oauth-risk) rồi khởi động lại gateway. Lựa chọn này áp dụng cho cả tài khoản cũ lẫn mới của từng dịch vụ đã chọn, không thay thế sự cho phép của Google.
 3. Trong **Endpoint → API Keys**, tạo hoặc sao chép **khóa API của gateway** vào biến `KITSUNE_ROUTER_API_KEY` trên máy khách. Không đưa khóa của nhà cung cấp hoặc token OAuth cho máy khách. Việc đặt biến môi trường không tự tạo khóa.
 4. Đặt URL cơ sở là `http://localhost:20128/v1`. Gửi `GET /v1/models` kèm khóa gateway dưới dạng Bearer rồi chọn đúng ID mô hình hoặc combo đã tạo. `/api/health` không xác nhận quyền dùng mô hình. Chạy thử mô hình có thể phát sinh phí.
 
@@ -94,9 +96,14 @@ Trong mã nguồn hiện tại, ByKitsune được đánh dấu là nhà cung c�
 
 ## Các thay đổi trên `master` sau 1.1.2
 
+- **Cấu hình đúng máy:** **CLI tools** sửa tệp trên máy chạy gateway, không phải máy đang mở bảng điều khiển. Hãy sao lưu trước, kiểm tra URL rồi chọn khóa do chính gateway đó cấp. Nếu công cụ chạy trên máy khác, hãy cấu hình thủ công ở máy đó. Tên biến trong bản xem trước không phải là khóa.
+- **Chọn mô hình cho từng công cụ:** trong Pi, dùng **Add all active models** để thêm hàng loạt rồi chỉnh kiểu đầu vào, mức suy luận và giới hạn token cho từng mô hình. Với Hermes, thay đổi chỉ áp dụng cho hồ sơ đã chọn. Với jcode, mô hình chọn đầu tiên là mặc định.
+- **Giữ tên mô hình trong trình soạn thảo:** nếu máy khách gửi ID không có tiền tố nhà cung cấp, mở **Combos & adapters → Use client model names** và chọn bộ thiết lập sẵn cho Cursor hoặc Claude Code. Kiểm tra từng tên và tuyến đích rồi chọn các combo cần tạo. Thao tác này bỏ qua tên và bí danh đã có, không sửa cấu hình trình soạn thảo.
+- **Chọn API cho từng mô hình:** với mô hình chat bạn tự thêm vào một nút tương thích OpenAI, đặt **Upstream API** thành **Chat Completions** hoặc **Responses API**. Với **Match Chat and Responses clients**, gateway giữ nguyên giao thức của yêu cầu Chat và Responses; các định dạng khác dùng giao thức mặc định của nút. Chọn **Provider default** để bỏ thiết lập riêng. URL và thông tin xác thực của nút không đổi.
 - **Tạm ngừng dùng một tài khoản:** trong **Providers → Edit Connection → Pause routing until**, chọn thời điểm trong tương lai theo múi giờ của trình duyệt. Xóa thời điểm để dùng lại sớm hơn. Thao tác này chỉ ảnh hưởng đến việc chọn tài khoản cho yêu cầu mới, không hủy yêu cầu đã gửi hay gỡ giới hạn sử dụng.
 - **Tìm nguyên nhân khi luồng trả lời bị ngắt:** nếu đã bật ghi chi tiết từ trước, theo liên kết từ **Console log** sang **Usage → Details**. Tìm chính xác `x-request-id`, kể cả chữ hoa và chữ thường, để xem [từng lần thử và đường đi qua các combo](../docs/OPERATIONS.md#trace-a-failed-request). Mục này ghi siêu dữ liệu, không lưu nội dung câu lệnh.
-- **Tránh tính phí hai lần:** mã HTTP 200 chưa đủ để kết luận luồng đã hoàn tất. Nếu chưa rõ nhà cung cấp đã nhận việc hay chưa, hãy kiểm tra lịch sử bên họ trước khi gửi lại. Không đổi tài khoản để thử lại yêu cầu bị từ chối do quyền truy cập hoặc chính sách.
+- **Tránh gửi trùng:** HTTP 200 không đảm bảo luồng đã hoàn tất. Nếu chưa rõ nhà cung cấp đã nhận yêu cầu hay chưa, hoặc nếu đã có đầu ra hay phát sinh phí, gateway không gửi lại qua tài khoản hoặc mô hình khác. Hãy kiểm tra lịch sử bên nhà cung cấp. Khi nhận `x-should-retry: false`, máy khách cũng không được tự động gửi lại. Không đổi tài khoản để thử lại yêu cầu bị từ chối do quyền truy cập hoặc chính sách.
+- **Xem mức sử dụng theo khóa:** vào **Usage → Select API key** và chọn `keyId`, không nhập khóa bí mật. Khoảng ngày tùy chọn gồm 1–60 ngày tính cả hai đầu theo múi giờ của gateway, muộn nhất là hôm nay. [Báo cáo theo khóa](../docs/OPERATIONS.md#per-key-usage-reports) chỉ tính những yêu cầu còn lưu, không suy ra số liệu từng khóa từ tổng cũ theo ngày.
 - **Giữ định dạng cho một quy trình:** trong [Token Saver](../docs/OPERATIONS.md#token-saver-scope), chọn combo và từng tính năng cần bỏ qua. Quy tắc áp dụng cả với combo lồng nhau và không bật lại tính năng đã tắt.
 
 ## Di chuyển và an toàn
@@ -105,7 +112,9 @@ Giữ nguyên các giá trị `JWT_SECRET`, `API_KEY_SECRET`, `MACHINE_ID_SALT` 
 
 Nếu bạn chỉ định `DATA_DIR`, gateway giữ nguyên vị trí đó. Nếu không, khi khởi động, gateway có thể chuyển dữ liệu từ `~/.zenrouter` hoặc `~/.9router` đã dừng sang `~/.kitsune-router` (trên Windows là các thư mục tương ứng trong `%APPDATA%`). Hệ thống kiểm tra tính nhất quán của bản chụp SQLite và các tệp đã sao chép, giữ bản gốc và không ghi đè đích có sẵn. Nếu Linux hạn chế quyền kiểm tra tiến trình, đừng bỏ qua lỗi. Sau khi dừng và sao lưu, hãy đặt `DATA_DIR` trỏ đến vị trí cũ hoặc nhờ quản trị viên kiểm tra.
 
-Bản 1.1.2 dùng `bun:sqlite` với [lược đồ 8](../docs/MIGRATION.md#schema-8-client-keys-in-usage-records). Chừa đủ chỗ cho bản chụp trước khi nâng cấp. Khóa máy khách được che trong lịch sử sử dụng, nhưng tệp cấu hình và bản sao lưu cũ vẫn có thể chứa thông tin xác thực đầy đủ. Các bản sửa trên `master` không đổi lược đồ. Giá mới không tự động thay đổi chi phí quá khứ. Hãy xem trước ở **Usage → Update usage estimates** trước khi áp dụng. Ước tính không phải hóa đơn và giá chưa biết không có nghĩa là miễn phí.
+Bản 1.1.2 dùng `bun:sqlite` với [lược đồ 8](../docs/MIGRATION.md#schema-8-client-keys-in-usage-records). Chừa đủ chỗ cho bản chụp trước khi nâng cấp. Khóa máy khách được che trong lịch sử sử dụng, nhưng tệp cấu hình và bản sao lưu cũ vẫn có thể chứa thông tin xác thực đầy đủ. Các bản sửa trên `master` không đổi lược đồ.
+
+Giá mới không tự động thay đổi chi phí đã ghi. Hãy xem trước các thay đổi tại **Usage → Update usage estimates** rồi mới xác nhận. Chi phí ước tính bằng USD theo đơn giá API không phải là hóa đơn thuê bao hay khoản phí thực tế do nhà cung cấp báo về. Với Codex, gateway ước tính riêng mức sử dụng tín dụng mua thêm, không cộng vào tổng USD. Chưa biết giá không có nghĩa là miễn phí.
 
 **Docker:** kiểm tra riêng quyền tải, thẻ và digest của `ghcr.io/bykitsune/kitsune-router` cho `linux/amd64`. Gói npm đã phát hành không có nghĩa là ảnh đã có trên GHCR hay có thể tải ẩn danh. Gắn lại volume cũ vào đúng `DATA_DIR` trước đây (mặc định `/app/data` hoặc đường dẫn tuyệt đối bạn đã chọn). Truy cập từ xa cần HTTPS có xác thực. Không có dịch vụ Kitsune lưu trữ sẵn mặc định và tính năng đồng bộ đám mây cũ đã bị gỡ. [Docker](../DOCKER.md) · [Cài đặt](../docs/INSTALLATION.md) · [Vận hành](../docs/OPERATIONS.md)
 

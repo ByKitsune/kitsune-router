@@ -1,5 +1,7 @@
 # Model catalog sources and subscription limits
 
+> **Later source, December 28, 2026:** [Market references versus provider tariffs](2026-12-28-upstream-reconciliation.md#usage-and-prices).
+
 > The [later pricing inventory](2026-12-22-model-pricing.md) and [history update workflow](2026-12-22-price-history.md) separate observed rates from manual overrides and old usage quotes.
 
 The bundled models.dev capture contains 9,887 model records across 327 products. Compared with the December 3 capture, 141 product/model pairs appeared, 67 disappeared and 548 changed. Updates include 117 price objects and 101 limit objects. Across both captures, 46 existing records gained a deprecation flag and 11 had it cleared. The current catalog marks 599 records deprecated. A product-specific deprecation or delisting needs a check against that provider before changing a saved router alias. [Capture and comparison](data/2026-12-06-modelsdev-source.json) · [Previous capture](data/2026-12-03-modelsdev-source.json)

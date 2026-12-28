@@ -1,5 +1,7 @@
 # Publisher release review on December 12, 2026 UTC
 
+> **Later source, December 28, 2026:** [Current client inventory scope](2026-12-28-upstream-reconciliation.md#operators-and-local-clients).
+
 > For the actual request pins used on the wire, consult [clientVersions.js](../../open-sse/config/clientVersions.js), not a newer publisher version shown on the dashboard.
 
 The review covered all 36 entries in the [publisher inventory](../../open-sse/config/clientReleases.json) and updated 28 version values. The table pairs each entry with its release channel. Git commit links identify the checked-out source or distribution tag. The inventory supplies reference versions for CLI Tools. Applications installed by the operator use their own releases and credentials.

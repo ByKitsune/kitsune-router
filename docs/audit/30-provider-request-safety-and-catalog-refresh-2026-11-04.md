@@ -1,5 +1,7 @@
 # Provider request safety and catalog refresh — 2026-11-04
 
+> **Later source, December 28, 2026:** [Reviewed models and supported services](2026-12-28-upstream-reconciliation.md#models-and-availability).
+
 > The [current web-routing contract](../WEB-SEARCH.md) and [remote image limits](../OPERATIONS.md#image-references) specify when a route must refuse an unsafe network path.
 
 Review date uses Asia/Jakarta. Source base:

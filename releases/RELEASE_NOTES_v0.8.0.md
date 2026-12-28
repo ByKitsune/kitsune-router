@@ -1,5 +1,7 @@
 # ZenRouter v0.8.0 Release Notes
 
+> **Later source, December 28, 2026:** [Cross-protocol tool handling](../docs/audit/2026-12-28-upstream-reconciliation.md#translation-and-tools).
+
 > **Kitsune Router archive:** original ZenRouter release record; old names/artifacts and dated verification are preserved, not republished as Kitsune 0.x. Use [current docs](../docs/INSTALLATION.md) and [migration](../docs/MIGRATION.md).
 > The September catalog sits between [0.7.4 — Claude Opus 5.5](RELEASE_NOTES_v0.7.4.md) and [0.8.5 — additional models and pricing](RELEASE_NOTES_v0.8.5.md) in this archive. For a model in a saved route, check [current discovery](../docs/OPERATIONS.md#health-and-model-discovery).
 

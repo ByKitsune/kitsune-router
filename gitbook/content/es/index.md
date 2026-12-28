@@ -18,6 +18,8 @@ En el código fuente actual, **Providers → Connect ByKitsune** permite añadir
 
 La rama `master` de JavaScript y Bun incluye cambios posteriores a la etiqueta aunque aún indica `1.1.2`. Identifica esas compilaciones por su commit. Los cambios de la rama no actualizan una instalación ni suponen otra publicación o despliegue. La imagen de contenedor se publica por separado: [comprueba su etiqueta y su digest](/es/deployment/cloud/).
 
+Si usas `master`, en **CLI Tools** puedes [configurar Pi, Hermes Agent y jcode](/es/integration/other-tools/) en el equipo del gateway. Para comparar el consumo de dos clientes, asigna una clave distinta a cada uno y elige el período en [Usage → Select API key](/es/features/quota-tracking/).
+
 | Superficie | Destino |
 | --- | --- |
 | Repositorio | [ByKitsune/kitsune-router](https://github.com/ByKitsune/kitsune-router) |

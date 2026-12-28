@@ -1,5 +1,7 @@
 # PR #6 Codex entitlement routing and 1.0.6 readiness — 2026-11-05
 
+> **Later source, December 28, 2026:** [Current Codex admission policy](2026-12-28-upstream-reconciliation.md#routing-and-retries).
+
 > For current eligibility, see [Codex model and price distinctions](2026-12-22-codex-pricing.md). An unavailable model, account suspension and depleted allowance require different actions.
 
 This **pre-bump source review** was captured while root, CLI, tests and

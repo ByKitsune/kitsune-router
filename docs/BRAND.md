@@ -10,6 +10,12 @@ It ships in client bundles. Never place a secret, private account identifier or
 runtime option there. In setup copy, distinguish the package `@bykitsune/router`,
 the command `kitsune-router` and the client provider identifier `kitsunerouter`.
 
+Keep route names, upstream model IDs and public product labels separate in
+examples. A compatible account may use a local prefix while the provider
+still expects a namespaced model ID. Choosing a different endpoint does not
+change the publisher, grant account access or authorize a client identity.
+Use the [integration guide](INTEGRATIONS.md) for client-specific names.
+
 ## Relationship to ByKitsune
 
 The existing ByKitsune source was reviewed at `/root/ByKitsuneV2`. Its established

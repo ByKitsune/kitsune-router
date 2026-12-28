@@ -1,5 +1,7 @@
 # Models.dev pricing and capability refresh — December 13, 2026 (local)
 
+> **Later source, December 28, 2026:** [Provider-reported versus estimated cost](2026-12-28-upstream-reconciliation.md#usage-and-prices).
+
 > The [December 16 follow-up](2026-12-16-modelsdev-refresh.md) has the next catalog snapshot. [Current pricing coverage](2026-12-22-model-pricing.md) includes provider-specific sources in addition to models.dev.
 
 On December 12, 2026 at 20:51:39 UTC (December 13 local time, Asia/Jakarta) the public models.dev catalog returned 6,948,779 JSON bytes with 10,098 models across 330 products. The bundled capture includes 2,253 exact pricing references across 46 approved products. Of those, 442 qualify as dated text-token estimates. The previous December 12 06:04 UTC observation is preserved unchanged as `modelsDevPricing20261212.js` and remains selected for requests recorded at its original quote instant. [Public catalog](https://models.dev/api.json) · [Capture manifest](data/2026-12-13-modelsdev-source.json) · [Previous capture](data/2026-12-12-modelsdev-source.json)

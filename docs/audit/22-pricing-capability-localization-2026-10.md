@@ -1,5 +1,7 @@
 # Pricing, capability and localization follow-up — October 2026
 
+> **Later source, December 28, 2026:** [Supported meters and precise token splits](2026-12-28-upstream-reconciliation.md#usage-and-prices).
+
 > For current price and capability comparisons, use [the model inventory](2026-12-22-model-pricing.md). [Dashboard language verification](../../tests/README.md#full-verification-gates) is a separate check.
 
 This review starts from Kitsune Router `a1400d7a`. It follows the

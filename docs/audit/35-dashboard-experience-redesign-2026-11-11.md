@@ -1,5 +1,7 @@
 # Dashboard experience redesign — 2026-11-11
 
+> **Later source, December 28, 2026:** [Current provider and reporting UI](2026-12-28-upstream-reconciliation.md#operators-and-local-clients).
+
 > Use [the dashboard design guide](../UI-DESIGN.md) for current viewport and interaction coverage. Historical screenshots do not show subsequent account and request-history controls.
 
 ## Scope

@@ -27,4 +27,10 @@ env_key = "KITSUNE_ROUTER_API_KEY"
 
 推理强度和处理速度是两项设置。显式 `service_tier` 优先于模型名隐含的速度和提供商默认值；`Auto` 不保证按标准档计费。若只想按标准档请求，请选择 **Standard**。订阅用量的 API 等值估算不代表账单。
 
+## 输出上限与上下文压缩
+
+以下行为对应 1.1.2 发布后的 `master`。若 Codex HTTP 生成请求返回 `400 invalid_output_budget`，检查客户端是否用 1 个 token 做探测。显式 `max_output_tokens` 必须是至少 16 的整数；网关不会擅自提高上限，未指定时也不补默认值。此限制不代表金额上限。
+
+支持的 Codex 路由可用 `POST /v1/responses/compact` 压缩历史，只返回一份 JSON，省略 `stream` 或设为 `false`。V2 则继续请求 `/v1/responses`，把唯一的 `compaction_trigger` 放在 `input` 最后。收到含非空 `encrypted_content` 的完整 `compaction` 项之前请保留原历史，之后原样回传该项。提交后不要自动重发；网关不会用普通聊天摘要替代加密状态。
+
 [处理速度](https://github.com/ByKitsune/kitsune-router/blob/master/docs/PROCESSING-SPEED.md) · [完整集成](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md#codex-cli) · [迁移](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)

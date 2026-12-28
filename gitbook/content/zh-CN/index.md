@@ -5,6 +5,7 @@
 - **第一次使用**：准备 Bun 1.4.4 或更新版本，按[快速开始](/zh-CN/getting-started/quick-start/)在本机启动网关，连接上游并为客户端签发密钥。
 - **已有数据**：先停服并备份整个私有数据目录，再按[安装与升级](/zh-CN/getting-started/installation/)迁移到 SQLite schema 8。不要重新生成安装密钥。
 - **接入工具**：[Codex CLI](/zh-CN/integration/codex/) 使用 `/v1` 和 Responses；[Claude Code](/zh-CN/integration/claude-code/) 会自行追加 `/v1/messages`。其他客户端见[集成示例](/zh-CN/integration/other-tools/)。
+- **核对费用**：给不同工具签发各自的网关密钥。在发布后的 `master` 中，可在 [Usage → Select API key](/zh-CN/features/quota-tracking/) 按日期比较各工具的用量。只需选择密钥，不要把密钥原文粘贴到查询地址中。
 
 ## 官方 ByKitsune 提供商
 
@@ -14,7 +15,7 @@
 
 **1.1.2 已于 2026 年 12 月 23 日发布。** 可查看 [GitHub Release v1.1.2](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) 和 [npm 仓库中的 `@bykitsune/router@1.1.2`](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2)。安装和运行都使用 Bun。[容器镜像](/zh-CN/deployment/cloud/)的标签、摘要和访问权限需单独核实。
 
-[更新日志](/zh-CN/changelog/)区分了正式版与发布后 `master` 上的 JavaScript 源码修复。源码版本号仍为 `1.1.2`；要判断是否包含定时暂停路由、按请求 ID 追踪等改动，请核对提交 SHA。源码更新不代表已发布新包或已更新你的服务。[Rust alpha](https://github.com/ByKitsune/kitsune-router/tree/rust/gateway) 在独立分支。
+[更新日志](/zh-CN/changelog/)区分了正式版与发布后 `master` 上的 JavaScript 源码修复。源码版本号仍为 `1.1.2`；要判断是否包含定时暂停路由、按请求 ID 追踪或 [12 月 28 日的协议与路由改动](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-28-upstream-reconciliation.md)，请核对提交 SHA。源码更新不代表已发布新包或已更新你的服务。[Rust alpha](https://github.com/ByKitsune/kitsune-router/tree/rust/gateway) 在独立分支。
 
 | 项目 | 新标识 |
 | --- | --- |

@@ -1,5 +1,7 @@
 # Kitsune Router 1.0.0 technical changelog — attempted, not published to npm/GHCR
 
+> **Later source, December 28, 2026:** [Current verification and source provenance](audit/2026-12-28-upstream-reconciliation.md#verification).
+
 **Status: immutable tag retained after a failed publication attempt.** `v1.0.0` points to `390a65677c06a30084386d2a2adf8b0c48709281`. The workflow failed on the non-root process-ownership scan; no npm 1.0.0 package or canonical GHCR 1.0.0 image was published. This document preserves the attempted release's scope, not a successful registry release. [Attempt record](../releases/RELEASE_NOTES_v1.0.0.md) · [1.0.1 attempt](CHANGELOG_v1.0.1.md) · [1.0.2 private container](CHANGELOG_v1.0.2.md) · [Complete changelog](../CHANGELOG.md) · [Migration](MIGRATION.md).
 
 > The [1.0.1 test harness change](CHANGELOG_v1.0.1.md#follow-up-changes-and-safety-constraints) did not relax production ownership checks. An explicit `DATA_DIR` prevents relocation, not [in-place schema upgrades](MIGRATION.md#sqlite-schema-upgrades).

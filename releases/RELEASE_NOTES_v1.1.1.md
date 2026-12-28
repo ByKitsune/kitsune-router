@@ -1,5 +1,7 @@
 # Kitsune Router 1.1.1
 
+> **Later source, December 28, 2026:** [Relay, retry and authorization boundaries](../docs/audit/2026-12-28-upstream-reconciliation.md#routing-and-retries).
+
 Cloudflare, Deno and Vercel managed relays can now follow Kitsune's built-in provider endpoints. Automatic routing covers known service hosts, including separate inference and OAuth refresh endpoints. The gateway signs each catalog request, so future catalog changes can take effect when you upgrade the gateway.
 
 ## Upgrade a relay

@@ -1,5 +1,7 @@
 # GPT-5.6 Codex Reasoning Overrides Design
 
+> **Later source, December 28, 2026:** [Current distinction between effort and token budget](../../audit/2026-12-28-upstream-reconciliation.md#translation-and-tools).
+
 > **Kitsune Router archive:** this dated ZenRouter design preserves its original terminology; it is not a fresh support/verification matrix. See [current docs](../../INSTALLATION.md), [reasoning policy](../../REASONING-BUDGETS.md) and [migration](../../MIGRATION.md).
 >
 > **What changed since the [plan](../plans/2026-08-02-gpt-5-6-codex-reasoning-overrides.md):** the current [Codex effort rules](../../../open-sse/providers/thinkingLevels.js) top out at `max` for GPT-5.6 Sol, Terra and Luna. The [native executor cases](../../../tests/unit/codex-fast-capacity.test.js) reject `ultra` for all three. A saved route is not proof of availability; see the [Sol and Terra picker withdrawal and workspace exceptions](../../audit/2026-12-22-codex-pricing.md#coverage-and-routing).

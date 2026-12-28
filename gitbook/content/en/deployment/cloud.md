@@ -40,6 +40,10 @@ Use authenticated HTTPS, reviewed firewall/body limits, disabled SSE buffering a
 
 On **post-1.1.2 source**, distinguish an idle connection from a slow answer. `KITSUNE_ROUTER_HTTP_KEEP_ALIVE_MS` covers idle time between client requests. `KITSUNE_ROUTER_STREAM_HEADERS_TIMEOUT_MS` and `KITSUNE_ROUTER_MINIMAX_CODE_HEADERS_TIMEOUT_MS` govern the wait for upstream headers, not an active stream. `KITSUNE_ROUTER_MAX_CONNECTING_PER_ORIGIN` limits simultaneous new connections, not generation length. Check the [environment reference](https://github.com/ByKitsune/kitsune-router/blob/master/.env.example) before changing proxy timeouts.
 
+For concurrent uploads, the standalone server on that branch also supports `KITSUNE_ROUTER_HTTP_MAX_IN_FLIGHT_BODY_BYTES` (off by default). It counts incoming bytes plus decompression space until the response ends, including time spent streaming. When the budget is full, new uploads can receive **503** with `Retry-After: 1`. This is separate from a single request's size limit and does not cap process memory.
+
+Keep the proxy's `Content-Encoding` consistent with the body it forwards. For supported JSON routes, send uncompressed data or one layer of `gzip`, `x-gzip` or `zstd` (up to an 8 MiB window). Stacked or unsupported encodings return **415**.
+
 ## Managed provider relays
 
 In the dashboard, open **Proxy pools → Deploy Relay** and choose a host. Leave **Additional HTTPS origins** empty to use the built-in provider catalog. Add up to 32 exact HTTPS origins for custom or regional endpoints, or select **Custom origins only** to restrict the relay to your list. To use automatic destinations with an older relay, deploy a new one, test it and assign it to the provider connection. [Relay configuration](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md#network-workspace-and-managed-relays)

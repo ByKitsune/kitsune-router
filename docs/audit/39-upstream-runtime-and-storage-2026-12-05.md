@@ -1,5 +1,7 @@
 # Upstream runtime, storage, and routing review — December 5, 2026
 
+> **Later source, December 28, 2026:** [Current storage and routing measurements](2026-12-28-upstream-reconciliation.md#resource-measurements).
+
 > For production state today, use [the current storage upgrade](../MIGRATION.md#sqlite-schema-upgrades) and [routing controls](../OPERATIONS.md#limit-retries-and-reserve-account-quota). Read the old performance figures with their original configuration.
 
 This pass starts after the [December 4 review](38-upstream-streaming-accounting-and-provider-compatibility-2026-12-04.md). GitHub's paginated issue feeds returned 92 records updated between December 4 at 10:16 WIB and the December 5 collection at about 01:46 WIB. The records include open and closed items. 9Router contributed 4 issues and 9 PRs. CLIProxyAPI contributed 70 issues and 9 PRs. The comparisons below use Kitsune commit `c125c9d63a3b27c5ec593b454f92c04c262f2a57` as the baseline. [9Router issue feed](https://github.com/decolua/9router/issues) · [CLIProxyAPI issue feed](https://github.com/router-for-me/CLIProxyAPI/issues) · [Kitsune baseline](https://github.com/ByKitsune/kitsune-router/commit/c125c9d63a3b27c5ec593b454f92c04c262f2a57)

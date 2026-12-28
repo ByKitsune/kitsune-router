@@ -1,5 +1,7 @@
 # Provider client release inventory
 
+> **Later source, December 28, 2026:** [Release labels versus wire identities](2026-12-28-upstream-reconciliation.md#operators-and-local-clients).
+
 > The [December 13 wire review](2026-12-13-client-wire-refresh.md) distinguishes the pinned request version from the publisher release. Use [the integration guide](../INTEGRATIONS.md) for current client setup.
 
 Public feed observations run through December 6, 2026 UTC. Individual publishers use their own release dates and channels.

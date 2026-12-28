@@ -36,3 +36,7 @@ bun --no-env-file cli/cli.js --foreground --host 127.0.0.1 --no-browser --skip-u
 ```
 
 此模式不启动托盘或菜单，重启由服务管理器负责，不要再加 `--tray`。端口冲突时先核对占用者。关闭服务时应留出时间让请求结束、用量落盘和 SQLite 关闭；默认应用期限为 15 秒，服务管理器至少再多留 5 秒。[运行参数](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md#transport-budgets)
+
+如果不希望启动器和仪表盘查询新版本，在服务环境中设置 `KITSUNE_ROUTER_DISABLE_UPDATE_CHECK=1`。仍可查看本地版本；这个开关不会阻止上游请求或模型目录刷新。
+
+若已启用请求文件日志，可给 `KITSUNE_ROUTER_REQUEST_LOG_MAX_BYTES` 设置正整数，限制当前进程在 `DATA_DIR/logs` 下写入的日志总量。首次计算会包含已有文件。留空不设上限，设为 `0` 则停止写入新文件。网关不会自动删除旧日志；手动清理后重启服务。多进程共用目录时，另设文件系统配额。

@@ -14,6 +14,8 @@ bun --no-env-file cli/cli.js --foreground --host 127.0.0.1 --no-browser --skip-u
 
 Esta opción del código fuente posterior a 1.1.2 no actualiza el paquete publicado. Si el puerto está ocupado, identifica el servicio que lo usa antes de detenerlo.
 
+Si administras muchas conexiones OAuth en `master`, puedes escalonar las renovaciones en segundo plano. `KITSUNE_ROUTER_BACKGROUND_REFRESH_MAX_PER_MINUTE` limita cuántas empiezan por minuto en cada proceso y `KITSUNE_ROUTER_BACKGROUND_REFRESH_JITTER_SECONDS` permite adelantarlas un número variable de segundos. Son opciones independientes; no alargan la validez de los tokens ni limitan las renovaciones durante una solicitud.
+
 ## Contenedores
 
 La [publicación de 1.1.2 en GitHub](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) y la del [paquete del lanzador](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2) no confirman que puedas descargar la imagen de GHCR. Comprueba la etiqueta con tu acceso al registro:
@@ -49,6 +51,8 @@ Antes de actualizar, detén los procesos y respalda todo el volumen privado, inc
 - Usa un proxy inverso de confianza, HTTPS y reglas de cortafuegos. El proxy debe añadir a `X-Forwarded-For` la IP real de la conexión entrante, no aceptar sin más la que declare el cliente. No publiques los controles de Headroom ni de MITM.
 - Limita el tamaño y el tiempo de lectura de las solicitudes. Desactiva el almacenamiento en búfer de las respuestas SSE. Si el cliente recibe todo al final, compara una solicitud local con otra que pase por el proxy.
 - Configura en los clientes tu propia base, por ejemplo `https://router.example.com/v1`. Claude Code usa el origen sin `/v1`. La sesión del panel no sustituye la clave de la API.
+
+En el servidor independiente de `master`, `KITSUNE_ROUTER_HTTP_MAX_IN_FLIGHT_BODY_BYTES` limita la suma de las cargas en curso, con un margen para descomprimirlas. El presupuesto se mantiene hasta que termina cada respuesta. Si no cabe otra carga, el servidor devuelve `503` con `Retry-After: 1`. El límite está desactivado por defecto y no sustituye los límites por solicitud ni el límite de memoria del contenedor.
 
 ## Relés para proveedores
 

@@ -6,6 +6,7 @@ upstream issue references remain provenance, not product branding.
 
 Tests for `open-sse/translator/`. Goals: data-driven protocol coverage and regression tests for information lost at format boundaries. Do not equate a catalog matrix entry with verified live-provider behavior.
 
+For [current stream contracts](../../docs/audit/2026-12-28-upstream-reconciliation.md#translation-and-tools), keep the same response ID from creation through completion unless the test deliberately injects a foreign record. Test both buffered JSON and the actual client stream. Distinguish the provider item ID from the tool's execution ID, verify reconstructed arguments once per call and never turn an interrupted call into a successful handoff. Include usage after the finish reason, measured zeroes and a missing split.
 ## 1. Translation layer structure (`open-sse/translator/`)
 
 The pipeline uses **OpenAI as the intermediate format**.

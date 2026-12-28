@@ -1,6 +1,6 @@
 # Upstream follow-up on December 8, 2026 WIB
 
-> For ongoing provider, tool and streaming changes, see [the December 22 transport study](2026-12-22-upstream-transport.md) and [the new regression inventory](2026-12-25-upstream-reliability.md).
+> For ongoing provider, tool and streaming changes, see [the December 22 transport study](2026-12-22-upstream-transport.md) and [the new regression inventory](2026-12-28-upstream-reconciliation.md).
 
 This review started from Kitsune `bb9f245d`. It sampled priority issues filed from December 6 onward and retrieved earlier linked fixes where they described the same failure. The upstream default refs identify the code inspected. GitHub reports can concern a different provider product, endpoint or distribution.
 

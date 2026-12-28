@@ -1,22 +1,22 @@
 # Operate Kitsune Router
 
-The [1.1.2 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) runs the gateway on Bun with native SQLite. This guide also covers [changes on master after that tag](audit/2026-12-25-upstream-reliability.md). Check the installed commit before relying on a new control. [Installation and upgrades](INSTALLATION.md)
+The [1.1.2 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) runs the gateway on Bun with native SQLite. This guide also covers [reliability changes](audit/2026-12-25-upstream-reliability.md) and the [December 28 source changes](audit/2026-12-28-upstream-reconciliation.md) on `master` after that tag. Check the installed commit before relying on a new control. [Installation and upgrades](INSTALLATION.md)
 
 Kitsune Router is a provider-neutral, local-first gateway maintained/sponsored by [ByKitsune](https://bykitsune.com), not a bundled hosted inference subscription. You control accounts, routing and exposure.
 
 ## Protect state
 
 - Use an absolute `DATA_DIR`. Default paths are `~/.kitsune-router` or `%APPDATA%\kitsune-router`; containers default to `/app/data`. For a supported custom container path, mount the same existing volume at that exact effective `DATA_DIR`.
-- Stop the gateway, tray and MITM/tunnel helpers before backups or migration. Keep SQLite plus secrets, machine identity, auth keys and certificates. A config export is not a complete backup.
+- Stop the gateway, tray and MITM/tunnel helpers before backups or migration. Keep SQLite plus secrets, machine identity, auth keys and certificates. In particular, a saved v2 MITM password needs the matching `DATA_DIR/auth/mitm-password.key`. A config export is not a complete backup.
 - Keep owner-only permissions where supported. Do not use broad `chmod 755`, delete ownership locks blindly, raw-copy a live database, or replace a whole directory on top of active state.
 - Keep operator secrets stable. `.env.example` documents current `KITSUNE_ROUTER_*` settings; unprefixed `JWT_SECRET`, `API_KEY_SECRET`, `MACHINE_ID_SALT` and `DATA_DIR` retain their meanings.
 - Migration verifies copied state and keeps the source; existing destinations are never overwritten. Read [MIGRATION.md](MIGRATION.md) before resolving an ambiguous/busy/damaged source or attempting rollback. Existing encryption derivation constants and certificate subjects are intentionally retained.
 
-For measured usage-admission limits, queue drain times and the workload used for each figure, see the [native SQLite capacity report](audit/2026-12-04-native-sqlite-capacity.md).
+Usage recording has its own per-process admission limits. Active and waiting events share `USAGE_ADMISSION_MAX_EVENTS` (default 4,096, maximum 100,000) and `USAGE_ADMISSION_MAX_BYTES` (default 16 MiB, maximum 128 MiB of serialized input). `USAGE_ACCEPT_BUSY` means the gateway could not accept that receipt. It does **not** mean the provider did no work. Keep the request ID and check storage, queue depth and provider history before sending another request. [Measured admission and drain times](audit/2026-12-04-native-sqlite-capacity.md)
 
 ### Automatic schema updates
 
-The current source upgrades SQLite to **schema 8**. Stop every writer before upgrading. Allow time and disk space for a verified backup, conversion of usage records and the new key-ID index. Keys in usage history, daily summaries and queued receipts become masked labels and non-secret identifiers. The configuration and old backups still contain credentials. Keep the same absolute `DATA_DIR` and installation secrets. Startup preserves dated pricing observations, original legacy files, overrides and settled charges. [Migration and rollback](MIGRATION.md#sqlite-schema-upgrades)
+The current target remains **schema 8, migration ledger 5**. The December 28 changes require no new conversion. When upgrading older state, stop every writer and allow time and disk space for a verified backup, conversion of usage records and the key-ID index. Keys in usage history, daily summaries and queued receipts become masked labels and non-secret identifiers. The configuration and old backups still contain credentials. Keep the same absolute `DATA_DIR` and installation secrets. Startup preserves dated pricing observations, original legacy files, overrides and settled charges. [Migration and rollback](MIGRATION.md#sqlite-schema-upgrades)
 
 Integrity checks run before mutation. Schema changes require a verified pre-change
 backup. Startup stops if it cannot create that backup. Keep a separately verified
@@ -81,7 +81,7 @@ production startup and migration to Bun. [Source installation](INSTALLATION.md#s
 
 Local-first describes state/control, not a firewall guarantee. The launcher can bind to all interfaces by default; use `kitsune-router --host 127.0.0.1` for local-only access and review actual listeners. For source deployments use their supported bind settings and network policy.
 
-Before exposure, set a strong initial password, configure gateway API keys, and use authenticated HTTPS. Place a reverse proxy on the reviewed trust boundary. Append the actual peer to `X-Forwarded-For` rather than forwarding a client-controlled value verbatim; untrusted `x-kitsune-router-*` fields are not authority. Disable proxy buffering for SSE, choose bounded timeouts/body sizes, and do not publish optional Headroom/MITM control services to the Internet. Inspect current source proxy/auth behavior; a historical audit is not a live security certification.
+Before exposure, set a strong initial password, configure gateway API keys and use authenticated HTTPS. A trusted loopback reverse proxy must append the actual peer to `X-Forwarded-For`. The bundled server accepts only a valid rightmost address from that hop. A lone `X-Real-IP` or a client-supplied `x-kitsune-router-*` peer marker is not authority. Disable proxy buffering for SSE, choose bounded timeouts/body sizes, and do not publish optional Headroom/MITM control services to the Internet. Inspect the deployed proxy and authentication policy; a historical audit is not a live security certification.
 
 Disabling **Require login** applies to direct loopback dashboard traffic through the bundled server. Remote dashboard pages and management APIs still require authentication. Turning off dashboard access through a configured tunnel also blocks login, SSO, and management endpoints on that tunnel hostname. The model APIs keep their separate gateway authentication.
 
@@ -97,13 +97,18 @@ Change the setting for the stage that actually timed out. Restart after changing
 | Upstream connection | `UPSTREAM_CONNECT_TIMEOUT_MS` | 10,000 ms by default, including applicable proxy tunnel setup. |
 | Simultaneous cold connections | `KITSUNE_ROUTER_MAX_CONNECTING_PER_ORIGIN` | Optional. No larger than the connection pool. An established stream releases the dial slot but still occupies a connection. |
 | Upstream headers | `FETCH_CONNECT_TIMEOUT_MS` | 60,000 ms by default. Separate overrides for a streaming wire request and MiniMax Code use `KITSUNE_ROUTER_STREAM_HEADERS_TIMEOUT_MS` and `KITSUNE_ROUTER_MINIMAX_CODE_HEADERS_TIMEOUT_MS`. An explicit provider timeout wins. |
+| Before Chat or Google SSE headers | `KITSUNE_ROUTER_STREAM_PREFLIGHT_MS` | Off at 0 (default), capped at 1,000 ms. Inspect a bounded prefix for an empty reply or explicit failure before committing HTTP 200. This can delay the first event. |
 | Streaming body | `STREAM_FIRST_CHUNK_TIMEOUT_MS`, `STREAM_STALL_TIMEOUT_MS` | Defaults of 200,000 and 360,000 ms. These are not a single deadline for the whole conversation. |
 | Buffered Chat JSON | `KITSUNE_ROUTER_JSON_TIMEOUT_MS` | 360,000 ms after headers, with a 64 MiB decoded limit. A truncated, partial or invalid UTF-8 document is not a successful answer. |
 | Managed shutdown | `KITSUNE_ROUTER_SHUTDOWN_DEADLINE_MS` | 15,000 ms for the drain and cleanup sequence. Allow at least five more seconds in Compose or the supervisor. |
 
-A client or ingress timeout cannot establish whether the provider already accepted a POST. If an answer, tool call or charge might exist, check its status before sending it again. A response with `x-should-retry: false` must not be replayed automatically, even if another field suggests a delay.
+A client or ingress timeout cannot establish whether the provider already accepted a POST. Even with preflight enabled, a stream can fail after HTTP 200. Read its terminal event. If an answer, tool call or charge might exist, check its status before sending it again. A response with `x-should-retry: false` must not be replayed automatically, even if another field suggests a delay.
 
 The standalone HTTP listener rejects uploads over 128 MiB by default and limits encoded inference uploads to 32 MiB. A declared oversized body is rejected before Next.js dispatch. Streamed uploads are counted without adding another copy of the body, and the default absolute body-read deadline is 30 seconds. `KITSUNE_ROUTER_HTTP_MAX_BODY_BYTES` accepts 1–536,870,912 bytes and `KITSUNE_ROUTER_HTTP_BODY_DEADLINE_MS` accepts 100–120,000 milliseconds. Next.js and route-specific decoding may enforce lower limits. Configure equivalent request size and upload time limits on ingress proxies, especially when they buffer a request before forwarding it.
+
+Authenticated inference routes using the shared JSON reader accept one `Content-Encoding`: `identity`, `gzip`, `x-gzip` or `zstd` when available. The reader allows up to 32 MiB on the wire and 64 MiB expanded within 30 seconds, with an 8 MiB maximum zstd window. Individual routes can set lower limits. Unsupported or stacked encodings return 415, malformed compressed input returns 400 and a size or window violation returns 413.
+
+To bound simultaneous uploads, set `KITSUNE_ROUTER_HTTP_MAX_IN_FLIGHT_BODY_BYTES` to a positive byte count on the standalone server. Zero or unset disables this additional limit. The process reserves declared bytes or counts chunks as they arrive, plus 8 MiB per zstd body or 256 KiB per gzip/x-gzip body. Reservations last until the response finishes or closes, including during streaming. A full budget returns 503 with `Retry-After: 1`. This is an admission limit, not a ceiling on process memory.
 
 The bundled server downgrades legacy h2c upgrades to HTTP/1.1. This path defaults to a 16 MiB request body and a 30-second absolute body-read deadline, with a shared 64 MiB in-flight reservation per listener. Operators can adjust `KITSUNE_ROUTER_H2C_MAX_BODY_BYTES` and `KITSUNE_ROUTER_H2C_READ_DEADLINE_MS` within 1–67,108,864 bytes and 100–120,000 milliseconds. The standalone body size cap also applies to h2c.
 
@@ -135,11 +140,15 @@ Usage Overview also estimates recorded requests at the rates available now. The 
 
 ### Catalog and connection checks
 
-A connection check tests a particular credential and route. An inconclusive response, such as a timeout, temporary overload or incomplete catalog, does not clear an existing lock. **Test model** and the Translator's **Send** action can submit real, billable input. Check that the intended account is eligible first. A successful key check does not prove that a model or speed is included in a plan.
+A connection check tests a particular credential and route. **Test All** on saved compatible connections checks catalogs, not generations. A timeout, missing read permission, temporary overload or incomplete catalog can leave the result inconclusive. It does not clear an existing lock. A successful read does not prove that a model or speed is included in a plan.
+
+**Test model**, an explicitly selected inference fallback and the Translator's **Send** action can submit real, billable input. The chat test in **Edit Connection** targets one eligible saved account and model, without trying a sibling account. Check the selected account and save edits first. A model denial is not a reason to try another gateway key.
 
 Use the exact provider, service and model ID from discovery. Two keys can expose different models. For GitHub Copilot, endpoint support and capabilities are tied to the credential and network route that supplied them. A new discovery result cannot redirect a prepared request to an arbitrary URL. A private Vertex deployment must use the correct project, region and approved origin. The provider validation envelope is limited to 1 MiB, with a 64 KiB limit for a Vertex credential document.
 
-When editing a combo, check the effective context, input and output limits separately. An unknown value is not an unlimited allowance. Renaming a route updates dependent combo members and named routing settings. If deletion is refused, check parent combos, judges and capability adapters first. A concurrent edit returns 409 instead of silently replacing the newer configuration.
+A custom chat model on an OpenAI-compatible node can use Chat, Responses or **Match**. Match keeps the native API for Chat and Responses clients. Other clients keep the node default. This does not change the destination or credentials. Clear the override to restore the node default for that model.
+
+When editing a combo, check the effective context, input and output limits separately. An unknown value is not an unlimited allowance. Renaming a route updates dependent combo members and named routing settings. If deletion is refused, check parent combos, judges and capability adapters first. On a 409, reload and compare the saved node or combo before editing again. Rearranging the combo list in your browser does not change fallback order.
 
 ### OpenCode rate limits
 
@@ -159,20 +168,67 @@ If a request encounters an OpenCode throttle and ends in HTTP 429, Kitsune retur
 
 ## Per-key usage reports
 
-Open **Endpoint → API Keys → Show usage** to see today, 30 days and all retained history for each key. The **Key ID** is the identifier to use in filters. It is not the secret key you send to `/v1`. Keep the dashboard cookie jar private. Use a signed-in dashboard session or the local CLI's `x-kitsune-router-cli-token`, not an inference bearer key, for these management calls.
+Open **Usage → Select API key** to compare configured keys for the selected period. Choose a row to filter the breakdowns, chart and activity. **Endpoint → API Keys → Show usage** shows today, 30 days and all retained history together. Use the **Key ID** shown there or `keys[].keyId` from the first request below. This is a non-secret identifier. Names and masks can repeat. **Never put the `/v1` secret in a URL.**
+
+**Access.** These are dashboard management requests. Sign in and use the session's `auth_token` cookie. The examples use `COOKIE_JAR`, an owner-only curl cookie file from a login to the same host. Use HTTPS off the gateway host. The local CLI can instead supply its valid `x-kitsune-router-cli-token` header. Keep both credentials private. An inference bearer key does not grant management access. If **Require login** is off, only a verified direct loopback dashboard request through the bundled server can omit authentication, not a proxied or remote request.
 
 ```bash
 gateway=http://127.0.0.1:20128
+
+# All configured keys, including disabled and unused keys
 curl -fsS -b "$COOKIE_JAR" "$gateway/api/usage/keys?period=7d"
+
+# One key: replace a with a keyId returned above
+key_id=a
+curl -fsS -b "$COOKIE_JAR" --get "$gateway/api/usage/keys" \
+  --data-urlencode "period=7d" --data-urlencode "keyId=$key_id"
+
+# Today, 30 days and all retained history for every configured key
+curl -fsS -b "$COOKIE_JAR" "$gateway/api/usage/keys?view=summary"
+
+# One key's statistics and breakdowns
 curl -fsS -b "$COOKIE_JAR" --get "$gateway/api/usage/stats" \
   --data-urlencode "period=30d" --data-urlencode "keyId=$key_id"
+
+# One key over a completed calendar month
+curl -fsS -b "$COOKIE_JAR" --get "$gateway/api/usage/keys" \
+  --data-urlencode "startDate=2026-11-01" --data-urlencode "endDate=2026-11-30" \
+  --data-urlencode "keyId=$key_id"
 ```
 
-`GET /api/usage/keys` returns a `period` and a `keys` array. Rows include `keyId`, `keyName`, `requests`, `promptTokens`, `completionTokens`, `totalTokens`, `cost`, `costCoverage` and `lastUsed`. Use `keyId`, never the secret, to filter stats, history or charts for one configured key. An unknown ID returns 404. Invalid or repeated filters return 400. Authentication runs before lookup. The default period for the key report is `7d`; `today`, `7d`, `30d` and `60d` use calendar days in the server's time zone, `24h` is a rolling window and `all` has no lower cutoff.
+**Choose one window.** `GET /api/usage/keys` and `GET /api/usage/stats` default to `7d`. `today`, `7d`, `30d` and `60d` count calendar days including today in the gateway's time zone. `24h` rolls back exactly 24 hours. `all` has no lower cutoff. `GET /api/usage/history` defaults to `all`; `GET /api/usage/chart` defaults to `7d` and rejects `all`. All four accept `keyId`.
 
-If the provider only reported 72 tokens in total, the report can show 72 with unknown input and output. It cannot establish the cost of two differently priced components. A known subtotal across other requests remains a subtotal. A provider-reported charge, an optional API-equivalent estimate and subscription credits are separate values. [Usage and price examples](audit/2026-12-25-upstream-reliability.md#usage-and-prices)
+For a custom window, send both `startDate` and `endDate` as `YYYY-MM-DD` **instead of** `period` or `view`. Choose 1–60 consecutive gateway-local dates, inclusive, ending no later than today. Older months are valid; today stops at the current instant. The key report returns `period: "custom"`, both dates and `keys`.
 
-For the dashboard's three windows in one request, use `/api/usage/keys?view=summary` without `period`. These reports use retained, attributable requests, not legacy daily totals. Zero requests and a zero cost differ from an incomplete cost (`null`). Costs are recorded estimates, not a provider invoice. [Upstream usage request](https://github.com/decolua/9router/pull/6184) · [Report examples request](https://github.com/decolua/9router/issues/6228)
+**Read the response.** `GET /api/usage/keys` returns an object with a `keys` array, even when it contains only one key. This sanitized seven-day example includes one measured zero-token request and one reporting only a total of 72 tokens:
+
+```json
+{
+  "period": "7d",
+  "keys": [
+    {
+      "keyId": "a",
+      "keyName": "Team",
+      "lastUsed": "2026-11-03T17:00:00.000Z",
+      "requests": 2,
+      "promptTokens": null,
+      "completionTokens": null,
+      "totalTokens": 72,
+      "cost": null,
+      "costCoverage": {
+        "totalCost": { "knownCost": 0, "unknownRequests": 1 }
+      }
+    }
+  ]
+}
+```
+
+- `cost` is the complete recorded estimate, not an invoice. It is `null` if any request is unpriced. `costCoverage.totalCost.knownCost` is only the known subtotal when `unknownRequests` is positive. Here the subtotal is zero, **not** evidence that both calls were free. Input and output counts cannot be recovered from the total alone. Provider-reported charges, API-equivalent estimates and subscription credits remain separate. [Usage and price examples](audit/2026-12-25-upstream-reliability.md#usage-and-prices)
+- A configured key with no requests in the window returns 200, zero requests, tokens and cost, and `lastUsed: null`. Check `period=all` to distinguish an idle window from a key never used in retained history. An unknown or deleted `keyId` returns 404 (`{"error":"Unknown keyId"}`), never global data. Missing required credentials return 401 before lookup. Blank IDs, repeated or unknown filters and conflicting windows return 400.
+- Only `/api/usage/keys` accepts `view=summary`, optionally with `keyId`. Omit `period` and dates. The response has `view: "summary"` and `keys`; each row has `keyId`, `keyName`, an all-history `lastUsed` and separate `today`, `30d` and `all` measurement objects.
+- `/api/usage/stats` returns a snapshot with `totalRequests`, `totalTokens`, `totalCost`, `costCoverage` and breakdowns such as `byModel`, not a `keys` array. The key report and key-filtered totals use retained, attributable requests. Unfiltered calendar totals can include older daily summaries with no surviving per-key history. Global pending requests are not attributed to one key.
+
+[Report scope and limits](audit/2026-12-28-upstream-reconciliation.md#usage-and-prices) · [Upstream usage request](https://github.com/decolua/9router/pull/6184) · [Report examples request](https://github.com/decolua/9router/issues/6228)
 
 ## Opt-in route headers
 
@@ -194,7 +250,9 @@ A status code alone cannot diagnose a ban. In **Providers**, check the selected 
 | Quota exhausted or overloaded | Respect a confirmed reset. A mixed quota and capacity failure can be HTTP 503, not a blanket quota diagnosis. A separate model entitlement refusal is not a quota reset. |
 | Delivery uncertain or usage recording failed | Keep the request ID. Check provider history and the local usage queue. Do not assume the missing response or local record makes the request free to repeat. |
 
-**Google OAuth remains opt-in.** Third-party Antigravity or Gemini CLI access can result in suspension or permanent loss of the account. The launch-time choice affects every saved and new connection of the selected profile. It is not permission from Google. Prefer a supported client or a separate Gemini API key. [Risk and controls](audit/2026-12-22-js-router.md#google-oauth-risk) · [Location troubleshooting in Indonesian](antigravity-location-error.md)
+**Google OAuth remains opt-in.** Third-party Antigravity or Gemini CLI access can result in suspension or permanent loss of the account. `KITSUNE_GOOGLE_OAUTH_RISK_ACCEPTED` at launch affects every saved and new connection of the selected profile. A copied `DATA_DIR/.env` cannot opt in. This is not permission from Google. Prefer a supported client or a separately authorized Gemini API key. [Risk and controls](audit/2026-12-22-js-router.md#google-oauth-risk) · [Location troubleshooting in Indonesian](antigravity-location-error.md)
+
+For Code Assist, check the grant's permissions, provider-confirmed project and license separately. A missing permission, a temporary discovery failure or a third-party model restriction is not proof of account suspension. A generic `RESOURCE_EXHAUSTED` without a usable deadline can stop one request with 429 and no automatic retry. A paid-credit refusal does not authorize a switch to paid usage. [Google authorization limits](audit/2026-12-28-upstream-reconciliation.md#google-authorization)
 
 The first-party Claude Code path distinguishes an account hold, an organization policy, expired authorization and a temporary request refusal. A generic 401 or 403 from a compatible host is not automatically a Claude account decision. For Codex, a confirmed workspace block is distinct from a ChatGPT plan that lacks one specific model. A failed login requires action even when a previous quota read succeeded.
 
@@ -204,19 +262,31 @@ The first-party Claude Code path distinguishes an account hold, an organization 
 
 **Settings → Routing Strategy → Chat attempt limits** sets the maximum number of account selections and the time allowed to start new attempts per model. Provider and combo limits apply together. Disable transient retries in the same editor for faster failover. Active responses keep streaming.
 
+Two optional process settings default to off. `KITSUNE_ROUTER_COMPUTED_COOLDOWN_MAX_MS` caps only calculated quota or transient backoff, never an explicit provider deadline or access hold. `KITSUNE_ROUTER_POOL_WAIT_MS` lets direct Chat wait once before its first send for a known opening, up to 30 seconds and 64 waiting requests per process. It rechecks eligibility and respects cancellation and attempt deadlines. Combos and dashboard probes do not wait here.
+
+For a pool blocked entirely by confirmed usage limits with the earliest eligible reset more than five minutes away, Chat, Responses and Messages can return 429 with `x-should-retry: false` and no `Retry-After`. Do not loop on the missing header. Short throttles and mixed failures can have different outcomes. [Routing and retries](audit/2026-12-28-upstream-reconciliation.md#routing-and-retries)
+
 **Providers → Codex or Claude Code → Edit → Account usage limits** sets separate percentages of usage for five-hour and weekly windows. Empty fields leave the corresponding window unrestricted. At 50%, the router stops selecting that account once a fresh observation shows half the allowance used. The router also skips capped accounts when it cannot verify the configured windows. An unavailable usage endpoint can therefore prevent routing. Concurrent requests and delayed provider reports can exceed the observed threshold. Background auto-ping skips capped accounts.
 
-Both settings are optional. Auto-ping checks up to four eligible accounts at a time. Simultaneous quota selectors can share an observation, but one caller's cancellation does not cancel a sibling. Claude, Codex and OpenRouter quota reads reject incomplete or oversized responses rather than treating missing counters as available quota. [Examples, API payloads and limitations](audit/2026-12-22-reliability.md)
+For Claude OAuth, **Require Claude usage credits to be off** (`requireExtraUsageOff`) skips the account unless a fresh observation explicitly says extra usage is disabled. Change billing in Claude. The gateway cannot turn off credits, reserve capacity or guarantee zero charges. A confirmed shared five-hour or weekly rejection can affect sibling models; an overage-only model refusal does not establish a shared reset.
+
+Auto-ping is opt-in for eligible Claude and Codex OAuth accounts and can send a billable generation. It checks up to four accounts at a time. Codex uses the account's current catalog and rechecks availability before sending. A completed ping does not prove a new window opened or redeem a reset credit. Simultaneous quota selectors can share an observation, but one caller's cancellation does not cancel a sibling. Claude, Codex and OpenRouter quota reads reject incomplete or oversized responses rather than treating missing counters as available quota. [Examples, API payloads and limitations](audit/2026-12-22-reliability.md)
+
+To spread scheduled OAuth renewals, set `KITSUNE_ROUTER_BACKGROUND_REFRESH_MAX_PER_MINUTE` (1–60,000 starts per minute per process) or `KITSUNE_ROUTER_BACKGROUND_REFRESH_JITTER_SECONDS` (1–3,600 seconds of earlier scheduling). Both are optional. Neither changes foreground renewal or extends credential validity. An interrupted rotating-token exchange may have consumed the old credential. Check **Providers** before attempting another login; the replay guard is process-local, not a shared renewal journal.
 
 ## Managing large connection pools
 
-Provider connections display up to 40 rows per page. Priority arrows use the order of the whole pool, including paused accounts, so an account at a page boundary can move to the adjacent page. If another operator moved either neighbor first, the dashboard refreshes the order instead of replaying the move against a different account. Check the refreshed positions before trying again. Pagination bounds the displayed rows, not the size of the initial account list.
+Provider connections display up to 40 rows per page. Filter by status, recorded HTTP error or redacted diagnostic before using Shift-click or Shift-Space to select a visible range. Changing the page or view clears selection. Review the selected rows before confirming a bulk action. An old 401 or 403 alone is not a reason to delete an account. Pagination bounds displayed rows, not the initial account list.
+
+Return to priority order to move accounts. Priority arrows use the order of the whole pool, including paused accounts, so an account at a page boundary can move to the adjacent page. If another operator moved either neighbor first, the dashboard refreshes the order instead of replaying the move against a different account. Check the refreshed positions before trying again.
 
 ## Quota Tracker and Codex reset credits
 
 Quota Tracker distinguishes an account you turned off from one that requires a new credential or provider review. A previous positive balance is not evidence of permission. A held account is excluded from quota polling, credit lookup and bulk activation. You can still turn off an existing auto-ping. Resolve the cause in **Providers** before using the connection again.
 
 **Hide connection** removes a row from this browser's Quota Tracker, including refreshes and bulk actions. Open **Hidden connections** to restore it. Hiding is not deactivation: the router and background auto-ping can still use the account. If local storage is blocked, the preference lasts only until you leave the page. [Upstream request](https://github.com/decolua/9router/pull/6258)
+
+A reported Codex credit balance is an amount, not a reset credit, a percentage or a dollar estimate. The tracker can show a relative countdown when no absolute reset is available. Refreshing cached data does not restart that countdown. Neither the countdown nor a positive balance unlocks an account.
 
 **Using a Codex reset credit is irreversible.** On confirmation the router reads the account's credit list and selects the usable credit that expires first. A pause or manual disablement prevents spending. If the registration changes during the lookup, review the account before trying again. A missing credit ID, expired selection or unavailable list never authorizes a substitute credit.
 
@@ -239,11 +309,13 @@ Use `/v1/images/edits` only for a route supporting edits. Supported routes accep
 ### Trace a failed request
 
 1. Keep the server's `x-request-id`, endpoint and time. Do not paste keys or signed URLs into a search field. In **Console log**, use a request link to open **Usage → Details**. The exact, case-sensitive request ID links related attempts, not different concurrent calls that happen to use the same model.
-2. Clear the nonzero-token filter to see early denials and failed attempts. Narrow the time, provider and model. Suggestions come from recorded attempts, not the live model menu. Historical records without a request ID cannot be reconstructed.
+2. Clear the nonzero-token filter to see early denials and failed attempts. Narrow the time, provider, model, serving account, HTTP status or minimum measured duration. Suggestions come from recorded attempts, not the live model menu. Historical records without a request ID cannot be reconstructed.
 3. Compare the requested combo, selected provider/model, status, timing and any upstream request ID. With `KITSUNE_ROUTER_REQUEST_TIMING=1` the detail can include preparation and upstream-header latency. These are not semantic time to first token. Missing measurements differ from measured zero.
 4. For a provider review, share the upstream ID only through its official support channel. Requests may be rejected before any provider generated an ID. An HTTP 200 stream can still fail after a tool call or partial output. [Reporting guidance](../SECURITY.md#reporting-a-vulnerability)
 
-Request details must be enabled before the incident. An explicit `OBSERVABILITY_ENABLED` overrides `ENABLE_REQUEST_LOGS` for detail collection, then the saved setting applies. File logging is separate. A database usage row can exist without a detail row and vice versa.
+Request details must be enabled before the incident. An explicit `OBSERVABILITY_ENABLED` overrides `ENABLE_REQUEST_LOGS` for detail collection, then the saved setting applies. File logging is separate. A database usage row can exist without a detail row and vice versa. Check pending, retrying and dropped detail writes on the serving instance. The footer totals matching retained records across pages, not the entire usage ledger. A latency sample count can be smaller than the request count.
+
+For a streaming incident, `KITSUNE_ROUTER_STREAM_DIAGNOSTICS=1` adds an INFO-level `STREAM` exit summary for live SSE/NDJSON pipelines. Compare frame progress and timing with the cancellation, timeout or protocol outcome. No event contents, headers or upstream IDs are included in this summary. Enqueuing a final event does not prove the client received it. The Codex `WIRE` line describes dispatched tier, reasoning effort and HTTP status, not the delivered tier or charge.
 
 With `ENABLE_TRANSLATOR=true` the operator can inspect translations in **Translator**. Start with synthetic data. Preview does not use a saved provider credential. Send does, and can incur charges. The live diagnostic inspects the reply before exposing it and records measured usage, including on failures. Its input and provider capture are bounded to 4 MiB each. It does not bypass an account pause, model lock or quota cap. Do not resend an interrupted diagnostic automatically. Store downloaded examples privately. Earlier shared server captures are not automatically erased.
 
@@ -296,16 +368,18 @@ new bounded OAuth/SQLite work and video response/cancellation handling. OAuth
 grants, not evidence that an account needs reauthentication. Let active refreshes
 settle before retrying; do not rotate credentials as a cache troubleshooting step.
 
-Video submission can create a billable job even when its response is interrupted.
+Video submission can incur a charge even when its response is interrupted.
 A malformed/truncated successful response is an upstream error, not an empty
-success; do not automatically resubmit it or switch accounts. Retain a caller's
-idempotency key and use the returned job ID to poll when available. Successful
-video metadata is capped at 1 MiB, error diagnostics at 8 KiB, and
+success; do not automatically resubmit it or switch accounts. For asynchronous
+xAI jobs, retain a caller's idempotency key and poll the returned job ID on the
+creating connection. Successful job metadata is capped at 1 MiB, error diagnostics at 8 KiB, and
 `VIDEO_FETCH_TIMEOUT_MS` defaults to 120,000 ms inside the video core across its
 authorization-refresh retry, fetch and body work. Application proactive refresh
 precedes that timer and observes caller cancellation; it is not included in a
 single 120-second application-wide bound.
 Caller cancellation remains terminal and does not mark a provider account unhealthy.
+
+The separate paid Gemini API-key route `POST /v1/videos/generations` with `gemini/gemini-omni-1.2-flash` returns a completed inline MP4 in `data[0].url` (4 MiB decoded, 6 MiB JSON limit). It does not accept an idempotency key or support hosted files, job polling or automatic replay. Retired Veo 3.1 Developer API preview IDs return 410 rather than selecting this model. `store: false` is not a provider retention guarantee.
 
 Media operations carry the selected account's routing policy explicitly through
 STT/TTS/image requests and polls. This does not make every guarded operation
@@ -413,14 +487,15 @@ lines and 512 KiB, with an 8 KiB formatted-line cap. Reconnecting sends the
 current snapshot followed by new lines. Clearing the console also clears pending
 replay. The server drops a slow stream so it can reconnect to current history.
 
-Opt-in request diagnostics use the resolved `DATA_DIR/logs` and store metadata.
-New appended stream/error files stop at 64 KiB and count dropped records.
-Queued writes are grouped per file. `KITSUNE_ROUTER_LOG_OMIT_SENSITIVE_HEADERS=1` omits sensitive and control header names from new files instead of retaining a redacted value. This changes neither the wire request nor older files. Interactive stderr uses severity colors unless `NO_COLOR` is set. Stored and streamed entries do not need terminal color escapes.
+`ENABLE_REQUEST_LOGS=true` opts into request files under `DATA_DIR/logs`. They record metadata such as payload presence, selected protocol headers and HTTP status, not conversation bodies. A credential retry has a separate target record. `KITSUNE_ROUTER_LOG_OMIT_SENSITIVE_HEADERS=1` omits redacted header names from new files. It does not change the wire request or old files. Interactive stderr uses severity colors unless `NO_COLOR` is set. The launcher's `--no-logs` discards worker stdout and stderr, not database or file diagnostics.
 
-Request details reject invalid dates, reversed ranges and unsafe paging; page
-size is bounded to 100. Empty/unknown usage and failed durable acceptance retain
-their existing accounting meanings. Logs are best-effort telemetry, not the
-durable billing ledger.
+| Store | Limits and behavior on current source |
+| --- | --- |
+| Request files | Queue of at most 1,000 records and 2 MiB per process. Records over 16 KiB are dropped. Appended stream-size and error files stop at 64 KiB each. Writes are grouped by file. |
+| Optional file budget | Set `KITSUNE_ROUTER_REQUEST_LOG_MAX_BYTES` to a positive integer in bytes. On the first drain each process counts existing regular files under `DATA_DIR/logs`, including nested sessions. Only complete records that fit are admitted. Blank or unset gives no aggregate ceiling; zero, invalid nonblank input or an incomplete inventory blocks new writes. |
+| SQLite request details | Separate queue of up to 1,000 records and 2 MiB. Fresh installations default to collection off, 1,000 retained rows, batches of 20, a 5-second flush interval and 5 KiB per serialized detail. Page size is at most 100. Invalid dates, reversed ranges and unsafe paging are rejected. |
+
+The file budget never prunes or rotates old sessions. After private archival or cleanup, restart to recount. For multiple workers or external writers, enforce a filesystem quota too. Disabling diagnostics does not delete prior records. Neither queue limits durable usage history. Logs are best-effort telemetry, not the billing ledger.
 
 Historical request-log sessions remain operator-managed; this source change
 does not silently delete their directories. Existing MITM dump cleanup is
@@ -438,6 +513,8 @@ respect `Retry-After` rather than rotating identities to evade it.
 ## Upgrades and verification
 
 Preserve the effective data directory and installation secrets. Stop the old process, take a verified full backup, upgrade, then check login, model discovery and usage before restoring traffic. An installed package, source build and container can have different provenance. [Installation](INSTALLATION.md) · [Docker](../DOCKER.md) · [1.1.2 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2)
+
+Compare the installed launcher with the running server before acting on an update notice. Replacing a package does not replace a running process. `KITSUNE_ROUTER_DISABLE_UPDATE_CHECK=1` suppresses optional registry lookups and notices, not local version reporting. Containers skip npm notices; check the image you deployed separately.
 
 ### Recover an accepted npm upload
 

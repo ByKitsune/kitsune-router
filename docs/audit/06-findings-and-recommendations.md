@@ -2,7 +2,7 @@
 
 > **Kitsune Router archive:** dated ZenRouter audit evidence; original names, paths, hashes and results remain historical, not current verification. See [current docs](../INSTALLATION.md) and [migration](../MIGRATION.md).
 
-> For the disposition of newer reliability reports, consult the [issue evidence and remaining work](2026-12-25-upstream-reliability.md#limits-and-remaining-work). An earlier recommendation does not establish a current failure.
+> For the disposition of newer reliability reports, consult the [issue evidence and remaining work](2026-12-28-upstream-reconciliation.md#limits-and-remaining-work). An earlier recommendation does not establish a current failure.
 
 Consolidates: [01](01-open-sse-engine.md) §8, [02](02-persistence-and-data-model.md) §7,
 [03](03-app-surface-and-request-flow.md) §7, [04](04-security-audit.md) §11, plus new

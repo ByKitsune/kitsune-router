@@ -1,5 +1,7 @@
 # Technical changes in Kitsune Router 1.1.1
 
+> **Later source, December 28, 2026:** [Current relay and admission policy](audit/2026-12-28-upstream-reconciliation.md#verification).
+
 > [1.1.0 relay deployments](CHANGELOG_v1.1.0.md#routing-and-dependencies) keep their original destinations. The [1.1.1 rollout steps](../releases/RELEASE_NOTES_v1.1.1.md#upgrade-a-relay) move connections to a new worker. If one model still fails after a successful proxy test, distinguish [provider restrictions](OPERATIONS.md#provider-access-decisions) from a relay rejection before retrying.
 
 ## Managed relay destinations

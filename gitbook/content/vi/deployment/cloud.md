@@ -6,6 +6,8 @@ Bạn tự vận hành máy chủ. Đường hầm chỉ cho phép truy cập ga
 
 Dùng Bun 1.4.4 trở lên và `bun install --frozen-lockfile` tại gốc kho. [Dựng máy chủ độc lập](/vi/getting-started/installation/) rồi cấp `DATA_DIR` tuyệt đối, bí mật cài đặt và mật khẩu qua môi trường riêng của dịch vụ. Không đưa khóa vào ảnh hoặc tệp cấu hình công khai. Nếu cần các sửa đổi trên `master` sau 1.1.2, ghi lại commit đã dựng; nâng cấp gói không tự thay container đang chạy.
 
+Nếu nhiều tài khoản OAuth cùng sắp hết hạn, trên `master` sau 1.1.2 bạn có thể đặt `KITSUNE_ROUTER_BACKGROUND_REFRESH_MAX_PER_MINUTE` để giới hạn số lượt làm mới theo lịch trong mỗi tiến trình và `KITSUNE_ROUTER_BACKGROUND_REFRESH_JITTER_SECONDS` để phân tán thời điểm bắt đầu. Các biến này không kéo dài hiệu lực token hay giới hạn việc làm mới trong lúc xử lý yêu cầu.
+
 ## Container
 
 [GitHub Release 1.1.2](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) không xác nhận rằng ảnh cùng phiên bản đã có trên GHCR hoặc có thể tải ẩn danh. Dùng quyền truy cập registry của bạn để kiểm tra thẻ, digest và nền tảng:
@@ -37,6 +39,7 @@ Ví dụ mới lưu dữ liệu ở `./data` trên máy chủ. Khi nâng cấp, 
 
 - Dùng HTTPS có xác thực và tường lửa. Chỉ mở các tuyến API cần thiết. Bảo vệ riêng bảng điều khiển và API quản trị; cookie phiên quản trị không phải khóa gọi `/v1`. Không công khai Headroom hoặc giao diện điều khiển MITM.
 - Đặt giới hạn thời gian và dung lượng tải lên, tắt bộ đệm của proxy cho SSE. Proxy ngược tin cậy trên loopback phải thêm địa chỉ thực của bên kết nối vào cuối `X-Forwarded-For`, không chuyển nguyên giá trị do máy khách cung cấp.
+- Với máy chủ độc lập trên `master` sau 1.1.2, `KITSUNE_ROUTER_HTTP_MAX_IN_FLIGHT_BODY_BYTES` giới hạn tổng dung lượng các yêu cầu đang xử lý trong mỗi tiến trình. Gateway tính cả phần dự phòng để giải nén và giữ phần đã tính đến khi phản hồi kết thúc. Để trống hoặc đặt `0` để tắt. Khi vượt ngưỡng, gateway trả 503 kèm `Retry-After: 1`. Đây không phải giới hạn bộ nhớ của container.
 - Trên `master` sau 1.1.2, `KITSUNE_ROUTER_HTTP_KEEP_ALIVE_MS` áp dụng giữa hai yêu cầu. `KITSUNE_ROUTER_STREAM_HEADERS_TIMEOUT_MS` và `KITSUNE_ROUTER_MINIMAX_CODE_HEADERS_TIMEOUT_MS` giới hạn thời gian chờ tiêu đề trả về, không phải thời lượng câu trả lời đang truyền. `KITSUNE_ROUTER_MAX_CONNECTING_PER_ORIGIN` giới hạn số kết nối đang mở đồng thời tới cùng một nguồn, không phải tổng số phiên đang hoạt động. Xem [biến môi trường](https://github.com/ByKitsune/kitsune-router/blob/master/.env.example).
 
 ## Relay cho nhà cung cấp

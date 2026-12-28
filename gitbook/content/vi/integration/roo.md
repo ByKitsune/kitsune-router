@@ -12,6 +12,8 @@ Model: ID bật chính xác hoặc combo đã tạo
 
 Nếu muốn dùng `my-route`, hãy [tạo combo](/vi/features/combos/) trước. Đừng dùng cookie trình duyệt hoặc token OAuth của nhà cung cấp làm khóa. Giữ nguyên các hồ sơ khác. Nếu Roo chạy trên máy khác, thay `localhost` bằng [địa chỉ HTTPS được bảo vệ](/vi/deployment/cloud/) của bạn.
 
+Nếu Roo báo 404 tại `/api/chat`, kiểm tra **API Provider** của hồ sơ đang dùng. Ví dụ trên cần **OpenAI Compatible** và gửi Chat đến `/v1/chat/completions`. Trên `master` sau 1.1.2, [giao thức Ollama](/vi/providers/free/) dùng `/v1/api/chat`, không có bí danh `/api/chat` ở gốc. Chỉ chọn giao thức đó khi bản Roo của bạn cho phép gửi đúng đường dẫn và khóa gateway.
+
 ## Kiểm tra trước khi cho phép thao tác
 
 - Thử một câu hỏi ngắn không cần công cụ sau khi chấp nhận chi phí. `/api/health` chỉ xác nhận gateway và lưu trữ. Mỗi lượt của tác vụ nhiều bước có thể tính phí.

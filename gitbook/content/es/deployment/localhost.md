@@ -22,8 +22,12 @@ Por defecto, el lanzador usa `~/.kitsune-router` en macOS y Linux o `%APPDATA%\k
 
 Para mantener la instalación en su ubicación actual, define `DATA_DIR` con la ruta absoluta **antes** de arrancar. Esa opción evita el traslado, no la actualización del esquema de `db/data.sqlite`. Si el panel parece vacío después de un cambio, detén el proceso y verifica la ruta y el usuario del servicio antes de crear cuentas nuevas.
 
+Si activas los archivos de diagnóstico con `ENABLE_REQUEST_LOGS=true`, en `master` puedes fijar `KITSUNE_ROUTER_REQUEST_LOG_MAX_BYTES` en bytes. Cada proceso cuenta los archivos existentes en `DATA_DIR/logs` y solo añade registros completos que quepan. Deja el valor vacío para no imponer este límite; `0` impide nuevas escrituras. No se borran sesiones antiguas ni se limita el historial de uso. Tras archivar los registros en privado, reinicia el servicio para que vuelva a contar los archivos.
+
 ## Parada y recuperación
 
-Usa el menú del lanzador o `Ctrl+C` y deja que terminen las escrituras pendientes. Para actualizar o restaurar, detén también los procesos auxiliares y guarda una copia privada de todo el directorio, incluidos la base de datos, los secretos, la identidad, `auth/` y `mitm/`. Conserva las sales y los certificados de confianza. No copies solo el archivo SQLite en uso ni borres sus archivos auxiliares.
+Pulsa `Ctrl+C` en la terminal que inició el servicio o elige **Quit** en la bandeja del sistema. Deja que terminen las escrituras pendientes. Si el puerto sigue ocupado, identifica al proceso que escucha antes de detenerlo: podría ser otro servicio.
+
+Para actualizar o restaurar, detén también los procesos auxiliares y guarda una copia privada de todo el directorio, incluidos la base de datos, los secretos, la identidad, `auth/` y `mitm/`. Conserva las sales y los certificados de confianza. No copies solo el archivo SQLite en uso ni borres sus archivos auxiliares.
 
 [Migración y recuperación](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md) · [Operación](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md) · [Variables de entorno](https://github.com/ByKitsune/kitsune-router/blob/master/.env.example)

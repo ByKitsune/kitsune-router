@@ -1,5 +1,7 @@
 # 02 — Persistence and Data Model
 
+> **Later source, December 28, 2026:** [Receipt identity, tokens and costs](2026-12-28-upstream-reconciliation.md#usage-and-prices).
+
 > **Kitsune Router archive:** dated ZenRouter audit evidence; original names, paths, hashes and results remain historical, not current verification. See [current docs](../INSTALLATION.md) and [migration](../MIGRATION.md).
 
 > The storage map has changed. [Schema 8](../MIGRATION.md#schema-8-client-keys-in-usage-records) replaces client secrets in pending and recorded usage with stable identifiers or digests. Backups and provider configuration still contain secrets.

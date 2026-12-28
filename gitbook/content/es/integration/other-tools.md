@@ -34,11 +34,31 @@ En **CLI Tools → OpenCode**, selecciona el destino, la clave del gateway y los
 
 Ejecuta `opencode models` para comprobar los nombres registrados. Si creaste el combo `my-route`, el nombre en OpenCode es `kitsunerouter/my-route`. Si la ruta contiene más barras, conserva el ID completo después de `kitsunerouter/`. [Ejemplos V1 y V2](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md#opencode)
 
+## Pi, Hermes Agent y jcode
+
+En `master`, después de 1.1.2, **CLI Tools** modifica los archivos del equipo donde se ejecuta el gateway, no los del navegador. Guarda una copia privada y revisa **Manual Config** antes de aplicar cambios. Si usas un directorio personalizado, configura su ruta absoluta en el entorno del gateway y del cliente.
+
+- **Pi:** elige **Add Model** o **Add all active models**. Comprueba las entradas de texto e imagen, el razonamiento y los límites de cada ruta. Se actualiza `~/.pi/agent/models.json` o `models.json` bajo `PI_CODING_AGENT_DIR`. La configuración manual usa `$KITSUNE_ROUTER_API_KEY`; define la variable en Pi. Abre `/model` para recargar.
+- **Hermes Agent:** selecciona **Hermes profile**. El perfil predeterminado está en `~/.hermes` o `HERMES_HOME`; los perfiles con nombre están en `profiles/<nombre>/`. La configuración nueva usa `KITSUNE_ROUTER_API_KEY` en el `.env` de ese perfil. No reemplaces la variable general `OPENAI_API_KEY`. Detén Hermes antes de cambiar de servidor y usa un perfil separado para el nuevo destino.
+- **jcode:** elige **Default Model** y añade **Additional models**. El primer modelo es el predeterminado; puedes cambiarlo con **Set as default**. Los modelos se guardan en `~/.jcode/config.toml` o en `config.toml` bajo `JCODE_HOME`. La clave `JCODE_KITSUNE_ROUTER_API_KEY` se guarda aparte. Inicia `jcode --provider-profile kitsunerouter`.
+
+## Clientes de Ollama Chat
+
+Si el cliente añade `/api/chat`, usa `http://127.0.0.1:20128/v1` como base. En `master`, el destino es `POST /v1/api/chat`; no hay un alias `/api/chat` en la raíz. Envía la clave del gateway, el `model` completo y una lista no vacía de `messages`. El formato predeterminado es NDJSON, un objeto JSON por línea. Con `stream: false` recibes un solo objeto.
+
+Espera a `done: true` y comprueba `done_reason` antes de usar una llamada a herramienta. Un `error` tardío termina el flujo sin indicar éxito. El formato Ollama no obliga a que el modelo se ejecute en tu equipo; comprueba la [ruta local](/es/providers/free/) antes de enviar contenido privado.
+
 ## Acciones nativas de Gemini
 
 En `master`, después de 1.1.2, consulta `/v1beta/models` y los métodos admitidos por el modelo. Con una conexión de Gemini habilitada mediante clave de API, el cliente puede enviar `POST` a `/v1beta/models/{modelo}:countTokens`, `:embedContent` o `:batchEmbedContents` según el servicio. El cliente se autentica ante Kitsune con la clave del gateway, no con la del proveedor.
 
 Para contar tokens envía `contents` o `generateContentRequest`, no ambos. Para generar vectores elige un modelo de ese tipo. Un lote admite de 1 a 100 solicitudes; si una indica su propio modelo, debe coincidir con el de la URL. No presupongas que una conexión OAuth, de Workspace o de Vertex AI admite estas operaciones.
+
+## Vídeo con Gemini
+
+En `master`, los ID retirados de la vista previa de Veo 3.1 en la API de Gemini devuelven `410`. Para elegir expresamente la alternativa de pago, usa una conexión directa de Gemini con clave de API y envía JSON a `POST /v1/videos/generations` con `model: "gemini/gemini-omni-1.2-flash"` y un `prompt` de hasta 8 KiB. Son opcionales `duration` (entero de 3 a 10 segundos), `aspect_ratio` (`16:9` o `9:16`) y `resolution` (`360p` o `720p`).
+
+Esta ruta devuelve el MP4 terminado en `data[0].url`, integrado en la respuesta, con un máximo de 4 MiB decodificados y 6 MiB de JSON. No admite archivos, edición, consulta posterior de un trabajo ni claves de idempotencia. No reintentes una entrega incierta. `store: false` no garantiza que el proveedor descarte los datos.
 
 ## Edición de imágenes
 

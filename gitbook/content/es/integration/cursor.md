@@ -20,4 +20,6 @@ Si llega el texto pero fallan imágenes, documentos o herramientas, comprueba la
 
 En el código fuente actual, el transporte nativo de Cursor puede devolver llamadas a herramientas declaradas por el cliente. El cliente debe ejecutarlas con los permisos correspondientes y enviar los resultados con sus ID originales. El gateway no ejecuta las herramientas del editor por ti. Si la respuesta se corta, comprueba primero qué acciones se realizaron para no duplicarlas.
 
+Si recibes `unsupported_parameter` en `master`, mira el campo `param`. La ruta nativa de Cursor rechaza controles explícitos de razonamiento como `reasoning_effort`, `enable_thinking` y `thinking_budget`, incluso `enable_thinking: false`. Si necesitas imponer ese ajuste, elige una ruta que lo admita. Cambiar la clave no corrige el parámetro.
+
 [Transporte de Cursor](https://github.com/ByKitsune/kitsune-router/blob/master/docs/ARCHITECTURE.md#cursor-agentservice-input-and-tool-handoff) · [Otros clientes](/es/integration/other-tools/) · [Diagnóstico](/es/troubleshooting/)

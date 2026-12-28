@@ -8,15 +8,15 @@ Kitsune Router est une passerelle d’IA locale dont [ByKitsune](https://bykitsu
 
 ## Fournisseur officiel ByKitsune
 
-Le tableau de bord met ByKitsune en avant, sans imposer son utilisation. Dans **Providers → Connect ByKitsune**, ajoutez une clé du [tableau de bord ByKitsune](https://bykitsune.com/dashboard?tab=keys), puis sélectionnez **Fetch Models**. Utilisez les routes `bykitsune/<model-id>` du catalogue accessible avec cette clé. L’API du fournisseur (`https://api.bykitsune.com/v1`, authentification Bearer) est distincte de l’API locale à configurer dans vos clients.
+Sur `master`, le tableau de bord met ByKitsune en avant sans imposer son utilisation ni modifier l’ordre de vos routes. Dans **Providers → Connect ByKitsune**, ajoutez une clé du [tableau de bord ByKitsune](https://bykitsune.com/dashboard?tab=keys), puis sélectionnez **Fetch Models**. Utilisez les routes `bykitsune/<model-id>` du catalogue accessible avec cette clé. L’API du fournisseur (`https://api.bykitsune.com/v1`, authentification Bearer) est distincte de l’API locale à configurer dans vos clients.
 
 ## Publication et installation
 
-**Kitsune Router 1.1.2** est paru le 23 décembre 2026 sur [GitHub](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2). Le paquet est disponible dans le [registre npm](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2). Les correctifs ultérieurs de la branche JavaScript `master` ne font pas partie de ce paquet et n’ont donné lieu ni à une nouvelle publication ni à un déploiement.
+**Kitsune Router 1.1.2** est paru le 23 décembre 2026 sur [GitHub](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2). Le paquet est disponible dans le [registre npm](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2). Les [changements ultérieurs sur `master`](../docs/audit/2026-12-28-upstream-reconciliation.md) ne font pas partie de ce paquet et n’ont donné lieu ni à une nouvelle publication ni à un déploiement. Pour les essayer, lancez les sources JavaScript et notez le commit : le numéro de version reste 1.1.2.
 
 ### Installation
 
-**Vous utilisez déjà la passerelle ?** Avant l’installation ou le démarrage, arrêtez la passerelle et tous les processus qui écrivent dans la base. Sauvegardez **tout** le répertoire de données en lieu sûr. Conservez le chemin absolu de `DATA_DIR` et les valeurs effectives de `JWT_SECRET`, `API_KEY_SECRET` et `MACHINE_ID_SALT`. Suivez le [guide de migration](../docs/MIGRATION.md) ou la [procédure de mise à jour depuis les sources](../docs/audit/2026-12-22-js-router.md#updating-a-running-source-installation). Ne régénérez pas les secrets.
+**Vous utilisez déjà la passerelle ?** Avant l’installation ou le démarrage, arrêtez la passerelle, ses auxiliaires et tous les processus qui écrivent dans la base. Sauvegardez en lieu sûr **tout** le répertoire de données ainsi que les fichiers externes contenant des secrets. Conservez le chemin absolu de `DATA_DIR` et les valeurs effectives de `JWT_SECRET`, `API_KEY_SECRET` et `MACHINE_ID_SALT`. Suivez le [guide de migration](../docs/MIGRATION.md) ou la [procédure de mise à jour depuis les sources](../docs/audit/2026-12-22-js-router.md#updating-a-running-source-installation). Ne régénérez pas les secrets.
 
 L’installation et l’exécution nécessitent **Bun >=1.4.4** (`bun --version`) et son module intégré `bun:sqlite`. npm est le registre, pas l’outil d’installation. Node.js n’est plus pris en charge. Par défaut, le lanceur peut écouter sur toutes les interfaces. Pour limiter l’accès à votre machine, choisissez l’une des deux méthodes suivantes :
 
@@ -66,11 +66,11 @@ bun --env-file="$kitsune_env" run dev --hostname 127.0.0.1
 
 ## Intégration
 
-Ouvrez `http://127.0.0.1:20128/dashboard`, connectez un fournisseur autorisé et créez une **clé de passerelle** pour le client. N’utilisez pas la clé du fournisseur dans le client. Avant tout accès à distance, définissez un `INITIAL_PASSWORD` robuste, exigez des clés d’API et utilisez HTTPS avec authentification.
+Avant tout accès à distance, définissez un `INITIAL_PASSWORD` robuste, exigez des clés d’API et utilisez HTTPS avec authentification. Ouvrez `http://127.0.0.1:20128/dashboard`. Dans **Providers**, connectez un compte dont l’utilisation via la passerelle est autorisée. Dans **Endpoint → API Keys**, créez une **clé de passerelle** pour le client. Ne lui transmettez ni clé du fournisseur ni jeton OAuth.
 
-**Google peut suspendre ou bannir définitivement un compte** utilisé via OAuth avec Gemini CLI ou Antigravity sur une passerelle tierce. Ces deux profils sont désactivés par défaut et nécessitent une [acceptation explicite du risque](../docs/audit/2026-12-22-js-router.md#google-oauth-risk).
+**Google peut suspendre ou bannir définitivement un compte** utilisé via OAuth avec Gemini CLI ou Antigravity sur une passerelle tierce. Ces deux profils sont désactivés par défaut. L’[acceptation explicite du risque](../docs/audit/2026-12-22-js-router.md#google-oauth-risk) au démarrage concerne tous les comptes du profil choisi, existants ou nouveaux. Elle ne vaut pas autorisation de Google. Les clés de l’API Gemini et l’autorisation Vertex AI sont indépendantes de ce choix.
 
-L’URL de base du client est `http://127.0.0.1:20128/v1`. Interrogez `GET /v1/models` avec la clé de passerelle et choisissez l’identifiant exact d’un modèle activé, ou créez le combo `my-route` de l’exemple. `/api/health` ne vérifie pas l’accès au fournisseur. Les essais de modèles peuvent être facturés.
+Pour un client compatible OpenAI, utilisez l’URL de base `http://127.0.0.1:20128/v1`. Interrogez `GET /v1/models` avec la clé de passerelle comme jeton Bearer et choisissez l’identifiant exact d’un modèle de chat, ou créez le combo `my-route` de l’exemple. Ni le catalogue ni `/api/health` ne prouvent que le compte peut utiliser le modèle. Les essais de modèles peuvent être facturés.
 
 L’exécutable est **`kitsune-router`** et l’identifiant du fournisseur dans le client est **`kitsunerouter`**. Pour Codex, intégrez ce bloc à `~/.codex/config.toml` sans écraser le reste de la configuration :
 
@@ -89,9 +89,13 @@ Dans l’environnement de Codex, affectez la clé émise à `KITSUNE_ROUTER_API_
 
 ### Exploitation sur `master` après la version 1.1.2
 
+- **Choisir l’API par modèle :** pour un modèle de chat personnalisé sur un nœud compatible OpenAI, réglez **Upstream API** sur **Chat Completions** ou **Responses API**. **Match Chat and Responses clients** conserve le protocole des clients Chat et Responses et utilise le réglage du nœud pour les autres. **Provider default** supprime la dérogation. Enregistrez avant de tester. L’URL de base et la clé du nœud restent inchangées.
+- **Configurer Pi :** dans **CLI Tools → Pi**, sélectionnez les modèles un à un ou choisissez **Add all active models**. Vérifiez la destination, la clé et les limites avant d’appliquer les modifications. Sauvegardez d’abord `~/.pi/agent/models.json` ou, si `PI_CODING_AGENT_DIR` indique un répertoire absolu, le fichier `models.json` de ce répertoire. Les modifications se font sur la machine qui héberge la passerelle.
+- **Connecter un client Ollama :** utilisez la clé de passerelle avec `POST /v1/api/chat`, et non `POST /api/chat`. Vous recevez par défaut un flux NDJSON ou, avec `stream: false`, un seul objet JSON.
 - **Réserver un compte :** dans **Providers → Edit Connection → Pause routing until**, choisissez une heure future dans le fuseau horaire du navigateur. Videz le champ pour lever la pause plus tôt. Elle ne concerne que les nouvelles requêtes, sans annuler les envois précédents ni lever les autres restrictions.
 - **Examiner un échec :** conservez le `x-request-id`. Si l’enregistrement des détails était déjà activé, recherchez cet identifiant exact dans **Console log** ou **Usage → Details** pour retrouver les tentatives et le parcours du combo. [Suivre une requête](../docs/OPERATIONS.md#trace-a-failed-request).
-- **Décider de réessayer :** un flux peut s’interrompre après un HTTP 200. Si vous ignorez si le fournisseur a accepté la génération, vérifiez son historique et les frais avant de la relancer. Ne changez pas de compte pour contourner un refus d’accès.
+- **Éviter une double facturation :** le flux peut s’interrompre après un HTTP 200. Si une partie de la réponse a été produite, si des frais ont été engagés ou si l’acceptation de la requête reste incertaine, la passerelle ne relance pas la génération sur un autre compte ou membre du combo. Respectez `x-should-retry: false` et consultez l’historique et les frais du fournisseur avant tout nouvel envoi. Ne changez pas de compte pour contourner un refus d’accès.
+- **Lire la consommation par clé :** dans **Usage → Select API key**, filtrez les [requêtes conservées](../docs/OPERATIONS.md#per-key-usage-reports) par `keyId`, jamais avec la clé secrète. **Custom** permet de choisir de 1 à 60 jours calendaires, dates incluses, sans dépasser la date du jour dans le fuseau de la passerelle. Si le fournisseur ne communique que le total des tokens, la répartition entre entrée et sortie reste inconnue. Une mesure nulle est différente d’une mesure absente. Distinguez les frais déclarés, les crédits et les estimations tarifaires.
 
 ## Migration et sécurité
 

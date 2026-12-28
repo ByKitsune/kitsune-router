@@ -1,6 +1,6 @@
 # Translator performance and upstream follow-up — 2026-11-04
 
-> The [newer timing samples](2026-12-25-upstream-reliability.md#resource-measurements) isolate decoding, estimation and selection. They are not directly comparable to this translation benchmark.
+> The [newer timing samples](2026-12-28-upstream-reconciliation.md#resource-measurements) isolate decoding, estimation and selection. They are not directly comparable to this translation benchmark.
 
 Review date uses Asia/Jakarta. Baseline:
 `d598b149f965e026c1de2dace79f17a4232feac7`.

@@ -1,5 +1,7 @@
 # 04 — Security audit
 
+> **Later source, December 28, 2026:** [Operator and platform safety boundaries](2026-12-28-upstream-reconciliation.md#limits-and-remaining-work).
+
 > **Kitsune Router archive:** dated ZenRouter audit evidence; original names, paths, hashes and results remain historical, not current verification. See [current docs](../INSTALLATION.md) and [migration](../MIGRATION.md).
 
 > For a present-day deployment, use [the security policy](../../SECURITY.md) and [the current peer trust boundary](../OPERATIONS.md#local-and-remote-access). A forwarded request is not a local operator session.

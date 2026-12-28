@@ -2,7 +2,7 @@
 
 > **Kitsune Router archive:** dated ZenRouter audit evidence; original names, paths, hashes and results remain historical, not current verification. See [current docs](../INSTALLATION.md) and [migration](../MIGRATION.md).
 
-> The [later stability audit](2026-11-17-deep-stability-audit.md) and [current cross-project review](2026-12-25-upstream-reliability.md) track subsequent fixes independently of this closing snapshot.
+> The [later stability audit](2026-11-17-deep-stability-audit.md) and [current cross-project review](2026-12-28-upstream-reconciliation.md) track subsequent fixes independently of this closing snapshot.
 
 **Date:** 2026-10-16 · **Repo:** `/root/ZenRouter` @ `master` · **Published:** 0.9.8 (backfill) and 0.9.9
 

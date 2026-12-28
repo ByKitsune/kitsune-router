@@ -1,5 +1,7 @@
 # December 2 model catalog refresh
 
+> **Later source, December 28, 2026:** [Updated model lifecycle and routing evidence](2026-12-28-upstream-reconciliation.md#models-and-availability).
+
 > For subsequent observations, see [the December 16 catalog reconciliation](2026-12-16-modelsdev-refresh.md) and the [December 22 model inventory](2026-12-22-model-pricing.md).
 
 Kitsune retrieved the live models.dev catalog at 21:16 WIB on December 2,

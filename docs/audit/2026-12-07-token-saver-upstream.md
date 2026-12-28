@@ -1,5 +1,7 @@
 # Token Saver component release review
 
+> **Later source, December 28, 2026:** [Current final-body and tool handling](2026-12-28-upstream-reconciliation.md#translation-and-tools).
+
 > The [December 12 component review](2026-12-12-token-saver-components.md) pins the source versions. [Current saver controls](../OPERATIONS.md#token-saver-scope) explain workload-specific exclusions and separate helper ownership.
 
 Official release metadata and tagged source on December 7, 2026 WIB identify the following stable versions.

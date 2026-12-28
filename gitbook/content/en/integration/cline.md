@@ -20,6 +20,8 @@ Review the Cline preset before applying it. Keep unrelated editor settings and c
 
 Start with a small text request, then a harmless read-only tool call. If text works but a tool fails, check the selected model's tool support and the error before approving another run. Streamed arguments can arrive in fragments; a partial tool call is not a successful action. Check the workspace for side effects before resuming an interrupted task.
 
+If you're also using **Cline as the upstream**, check the account catalog first. A `cline-pass/` model belongs to ClinePass, not the regular Cline list. On post-1.1.2 source the gateway unwraps successful `success`/`data` Chat replies, including streamed reasoning, tool arguments and final usage. A failed reply can still carry usage. Check **Usage** before rerunning a task that appeared blank.
+
 For screenshots, choose a vision-capable route and confirm every [combo](/en/features/combos/) member can handle the attachment. On post-1.1.2 source, typed images stay associated with their tool results. If a remote image cannot be fetched safely, use a supported inline attachment rather than sending credentials in its URL.
 
 Respect 429/503 retry deadlines; adding accounts is not permission to bypass provider limits. For remote use, configure your own authenticated HTTPS origin. No ByKitsune account or default hosted endpoint is required. [Integration reference](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md) · [Troubleshooting](/en/troubleshooting/).

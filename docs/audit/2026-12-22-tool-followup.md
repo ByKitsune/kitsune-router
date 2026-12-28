@@ -1,6 +1,6 @@
 # Responses tool selection and replay, December 22, 2026
 
-> See the [later translation matrix](2026-12-25-upstream-reliability.md#translation-and-tools) for typed errors, parallel reply ordering and stricter malformed-input handling. Unsupported schemas are not silently loosened.
+> See the [later translation matrix](2026-12-28-upstream-reconciliation.md#translation-and-tools) for typed errors, parallel reply ordering and stricter malformed-input handling. Unsupported schemas are not silently loosened.
 
 ## Upstream comparison
 

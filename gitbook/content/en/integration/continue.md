@@ -21,4 +21,6 @@ The custom provider identifier, when needed, is **`kitsunerouter`**. The executa
 
 If chat works but indexing fails, check the embedding model's exact ID and connection. Try one small input before restarting a batch. `/api/health` checks gateway/storage health only. A 429 on a batch is a reason to pause and respect `Retry-After`, not to restart the whole index in parallel. See [quota tracking](/en/features/quota-tracking/).
 
+For example, on post-1.1.2 source, `nvidia/nvidia/nemotron-3.5-embed-8b` needs `input_type: "passage"` when indexing files and `input_type: "query"` when searching. Keep both `nvidia/` segments: the first selects the gateway provider. If your Continue adapter cannot set a different value for each operation, choose a compatible embedding model rather than using the same role for both.
+
 For remote access use your own authenticated HTTPS `/v1` service. No ByKitsune account or hosted provider order is required. See [integration reference](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md) and [troubleshooting](/en/troubleshooting/).

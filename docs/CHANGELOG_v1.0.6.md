@@ -1,5 +1,7 @@
 # Kitsune Router 1.0.6 — provider safety, routing and runtime follow-up
 
+> **Later source, December 28, 2026:** [Provider, account and retry eligibility](audit/2026-12-28-upstream-reconciliation.md#verification).
+
 Date: **2026-11-05**. All four application/CLI/tests/documentation manifest and
 lockfile pairs are synchronized to **1.0.6**. Provider client, SDK and API versions
 remain separate identities.

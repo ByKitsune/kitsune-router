@@ -1,5 +1,7 @@
 # ZenRouter 0.9.12 technical changelog
 
+> **Later source, December 28, 2026:** [Model overrides and route eligibility](audit/2026-12-28-upstream-reconciliation.md#models-and-availability).
+
 > **Kitsune Router archive:** this dated ZenRouter record keeps its original names, artifacts and evidence; it is not current installation or verification guidance. See [current docs](INSTALLATION.md) and [migration](MIGRATION.md).
 > [0.9.13 separated probe budgets from client limits](CHANGELOG_v0.9.13.md#thinking-probes-and-persisted-configuration). For Argon, distinguish [model quota windows](ARCHITECTURE.md#antigravity-native-argon-routing-and-quota) from the [Google OAuth suspension risk](audit/2026-12-22-js-router.md#google-oauth-risk); available quota does not grant permission.
 

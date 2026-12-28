@@ -25,8 +25,10 @@ Use an issued gateway key, not an upstream refresh token. OpenAI-compatible clie
 | --- | --- |
 | Health works, inference fails | Check the gateway key first. For an upstream access denial, verify the account, product, region and permissions. Don't retry a policy refusal or rotate identities. |
 | `unsupported_parameter` or invalid input | Check the rejected field, tool call or attachment and use a supporting route. Correct the request explicitly rather than stripping content or retrying unchanged. |
-| 404 or 410 | Verify the exact model ID, service kind and retirement notice. A denial on one account does not prove global retirement. |
-| 429 or 503 | Check [quota windows and caps](/en/features/quota-tracking/), connection eligibility and [chat attempt limits](/en/features/smart-routing/). Honor `Retry-After` when supplied. A failed quota probe is not a reset; don't launch parallel retries. |
+| 404 or 410 | Verify the exact model ID, service kind and retirement notice. A denial on one account does not prove global retirement. On current source, retired Gemini Developer API Veo 3.1 preview IDs return 410, not a paid [Omni video](/en/integration/other-tools/) request. |
+| 415 on a compressed JSON request | Check the client's and proxy's `Content-Encoding`. On current source use uncompressed JSON or one layer of `gzip`, `x-gzip` or `zstd` (8 MiB maximum window). Don't stack encodings. |
+| 429 with `x-should-retry: false` | Stop automatic retries. On post-1.1.2 source, Chat, Responses and Messages omit `Retry-After` when confirmed usage limits block every eligible account for more than five minutes. Check the earliest reset, not just the last account tried. |
+| Other 429 or 503 | Check [quota windows and caps](/en/features/quota-tracking/), connection eligibility and [chat attempt limits](/en/features/smart-routing/). Honor retry vetoes and `Retry-After` when supplied. A failed quota probe is not a reset; don't launch parallel retries. A 503 with `Retry-After: 1` can also mean the standalone server's [upload budget](/en/deployment/cloud/) is full. |
 | Stream ends early or a job times out | A successful HTTP status or initial event is not a completed answer. Check for a terminal error, prior output, usage and provider job status before resubmitting. Never replay accepted or uncertain paid work automatically. |
 | `usage_acceptance_failed` | Check local storage and accounting capacity. Honor `x-should-retry: false`; resending inference cannot repair a failed usage write. |
 
@@ -34,7 +36,9 @@ Use an issued gateway key, not an upstream refresh token. OpenAI-compatible clie
 
 In **Console log**, filter by the exact request ID. Select the ID to open **Usage → Request details** and compare the recorded attempts and combo path. Detail collection is optional and off on fresh installs. It records diagnostic metadata, not a prompt transcript. Missing detail is not evidence that a request was never billed.
 
-For latency diagnosis, `KITSUNE_ROUTER_REQUEST_TIMING=1` adds aggregate preparation and upstream-header timings. Keep `KITSUNE_ROUTER_ROUTE_HEADERS` off unless all clients may see internal route names. `KITSUNE_ROUTER_LOG_OMIT_SENSITIVE_HEADERS=1` omits sensitive and control header names from new request-log files, not existing files or network traffic. See the [environment reference](https://github.com/ByKitsune/kitsune-router/blob/master/.env.example).
+For latency diagnosis, `KITSUNE_ROUTER_REQUEST_TIMING=1` adds aggregate preparation and upstream-header timings. `KITSUNE_ROUTER_STREAM_DIAGNOSTICS=1` logs a metadata-only summary when a live SSE or NDJSON stream ends. A queued final event does not prove the client received it. For Chat and Google SSE, `KITSUNE_ROUTER_STREAM_PREFLIGHT_MS` can check for an empty stream or an early error before sending HTTP 200. It defaults to off and waits at most 1,000 ms. It does not make uncertain or paid work safe to replay.
+
+Keep `KITSUNE_ROUTER_ROUTE_HEADERS` off unless all clients may see internal route names. `KITSUNE_ROUTER_LOG_OMIT_SENSITIVE_HEADERS=1` omits sensitive and control header names from new request-log files, not existing files or network traffic. `KITSUNE_ROUTER_REQUEST_LOG_MAX_BYTES` limits opt-in file writes per process without deleting old files. After manual cleanup, restart to recalculate the budget. See the [environment reference](https://github.com/ByKitsune/kitsune-router/blob/master/.env.example).
 
 ## Costs and reporting
 

@@ -1,5 +1,7 @@
 # 🌿 ZenRouter v0.9.5 Release Notes
 
+> **Later source, December 28, 2026:** [Current Google access restrictions](../docs/audit/2026-12-28-upstream-reconciliation.md#google-authorization).
+
 > **Kitsune Router archive:** original ZenRouter release record; old names/artifacts and dated verification are preserved, not republished as Kitsune 0.x. Use [current docs](../docs/INSTALLATION.md) and [migration](../docs/MIGRATION.md).
 > [0.9.6](RELEASE_NOTES_v0.9.6.md) addressed cancellations. [0.9.7](../docs/CHANGELOG_v0.9.7.md#reasoning-budgets-terminals-and-actual-usage) superseded the 65,536-token floor below: enabling reasoning does not authorize raising a caller's explicit output limit.
 

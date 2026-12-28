@@ -1,5 +1,7 @@
 # Public gateway contract audit and implementation
 
+> **Later source, December 28, 2026:** [Response commitments and retry vetoes](2026-12-28-upstream-reconciliation.md#routing-and-retries).
+
 > **Kitsune Router archive:** dated ZenRouter audit evidence; original names, paths, hashes and results remain historical, not current verification. See [current docs](../INSTALLATION.md) and [migration](../MIGRATION.md).
 
 > For current client-visible errors and IDs, see [response transport](../ARCHITECTURE.md#response-transport-contracts) and [optional route headers](../OPERATIONS.md#opt-in-route-headers).

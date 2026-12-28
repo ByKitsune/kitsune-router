@@ -31,7 +31,7 @@ Use a single embedding route, not a chat combo. Preserve the complete ID, includ
 
 ## Request contract
 
-`POST /v1/embeddings` accepts OpenAI-shaped JSON:
+For ordinary text batches, `POST /v1/embeddings` accepts OpenAI-shaped JSON:
 
 | Field | Requirement |
 |---|---|
@@ -39,8 +39,13 @@ Use a single embedding route, not a chat combo. Preserve the complete ID, includ
 | `input` | A nonempty string or array of nonempty strings. Keep a stable mapping from each input to its result. |
 | `encoding_format` | Prefer `float`; `base64` only if the selected provider supports it and the client decodes it correctly. |
 | `dimensions` | Optional positive integer only when supported by this model/provider. It is not limited to one provider family; for Gemini the gateway maps it to `outputDimensionality`. |
+| `input_type` | Route-specific retrieval role. NVIDIA Nemotron 3.5 Embed 8B requires `query` for searches or `passage` for indexed text. Supporting Voyage routes use `query` or `document` instead. Do not send this field to every provider. |
 
 Batch and per-input token limits vary. Bound batch size and input length to verified provider limits; never truncate documents silently. Record the embedding model, dimensions, encoding and preprocessing with the index. Keep document/query task settings compatible with that model. A different model can return the same vector length but a different vector space: use a separate index or deliberately re-embed.
+
+On current source, keep both `nvidia` segments in the discovered `nvidia/nvidia/nemotron-3.5-embed-8b` route. It accepts up to 10,240 input tokens and 1–4,096 dimensions. The retired hosted `nvidia/nvidia/nv-embedqa-e5-v5` returns 410; do not migrate the index or submit to a paid replacement automatically. Workers AI BGE uses fixed widths: for example, `cf/@cf/baai/bge-small-en-v1.5` produces 384 dimensions. Do not infer BGE-M3's input ceiling from its vector width.
+
+Use this example on a text route that does not require a retrieval role. For Nemotron document ingestion, add `input_type:"passage"` to the same object **before** sending. Keep queries in a separate batch.
 
 ```bash
 : "${KITSUNE_ROUTER_MODEL:?Choose a discovered embedding model}"
@@ -68,10 +73,10 @@ Expected structural shape (illustrative vector lengths only):
 ## Validate before indexing
 
 1. Check HTTP success, JSON content type and a complete body without `error`. Require exactly one `data` row for each input. Each `index` must be an integer in `[0, input count)` and occur once. Reorder by index rather than trusting response order.
-2. For `float`, require finite numbers and a consistent, nonzero dimension matching the index schema. Never index an error, empty vector, missing row or base64 string as a numeric vector.
-3. Only then commit the batch and advance the checkpoint. Retain the requested route and returned `model` for provenance. Missing or zero normalized usage is not proof of free work or precise measurement. Cache only within the user's privacy policy.
+2. For `float`, require finite numbers and a consistent, nonzero dimension matching the index schema. For `base64`, decode little-endian float32 values and require four bytes per dimension. Reject malformed data, mixed encodings, nonfinite values and wrong widths. Never index an error, empty vector, missing row or encoded string as a numeric vector.
+3. Only then commit the batch and advance the checkpoint. Retain the requested route and returned `model` for provenance. Keep measured zeroes distinct from missing or partial usage. A rejected vector can still incur a charge; absence of metering is not proof of free work. Cache only within the user's privacy policy.
 
-On 400/404 correct the input, model or dimensions; on 401/403 stop and diagnose access. On 429/503 reduce concurrency and inspect `Retry-After`. Do not replay on `x-should-retry: false` or `usage_acceptance_failed`; accounting can fail after computation. After an abort or timeout, mark that batch unconfirmed. Never resend the whole corpus automatically.
+On 400/404 correct the input, model, retrieval role or dimensions; on 401/403 stop and diagnose access. On 429/503 reduce concurrency and inspect `Retry-After`. Do not replay on `x-should-retry: false` or `usage_acceptance_failed`; accounting can fail after computation. After an abort, timeout or malformed success, mark the batch unconfirmed and reconcile it before any new submission. Never resend the batch or the whole corpus automatically.
 
 ## Native Gemini is a different contract
 

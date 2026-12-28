@@ -14,11 +14,16 @@ Kitsune Router 在本地记录用量，并显示受支持上游提供的配额/�
 
 在 1.1.2 的 **Endpoint → API Keys → Show usage** 查看今天、近 30 天和全部保留历史。按密钥筛选时使用 **Key ID**，不要粘贴密钥原文。`today` 按服务器本地日历日统计，`24h` 是滚动窗口，两者不必相等。
 
+在发布后的 `master` 上，打开 **Usage → Select API key** 比较各密钥，选择一行即可筛选图表、分类统计和活动记录。要核对上个月，在 **Custom** 中填写 **Start Date** 和 **End Date**，再点 **Apply**。按网关本地日期计算，首尾都算，共 1 至 60 天，结束日期不能晚于今天；选到今天时只统计到当前时刻。
+
+通过管理 API 查询时，使用已登录的仪表盘会话或本地 CLI 的 `x-kitsune-router-cli-token`，不要用推理密钥。参数 `keyId` 填稳定标识；自选日期同时传 `startDate`、`endDate`（`YYYY-MM-DD`），不能再传 `period` 或 `view`。`/api/usage/keys` 返回 `keys` 列表，`/api/usage/stats` 返回总量和分类统计。按密钥只统计仍能归属的请求，未筛选的日历总量还可能包含仅剩每日汇总的旧记录。[按密钥查询示例与返回字段](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md#per-key-usage-reports)
+
 [SQLite schema 8](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md#schema-8-client-keys-in-usage-records) 按稳定标识归集用量。同一 ID 下轮换密钥可保留统计；掩码相同的两个密钥不一定属于同一组。配置和旧备份仍可能有完整凭据。
 
 ## 配额操作的影响
 
-- **Quota Tracker → Hide connection** 只在当前浏览器隐藏该行，不停止路由。用 **Hidden connections** 恢复显示。要为未来请求保留额度，请改用[账户用量阈值或定时暂停](/zh-CN/features/smart-routing/)。
+- **Quota Tracker → Hide connection** 只在当前浏览器隐藏该行，不停止路由或已启用的自动探测。用 **Hidden connections** 恢复显示。要为未来请求保留额度，请改用[账户用量阈值或定时暂停](/zh-CN/features/smart-routing/)。
+- 当前源码的 **Auto-ping** 仅适用于主动启用且符合条件的 Claude 和 Codex OAuth 账户。它会重新检查账户状态，Codex 还要核对该账户的模型目录。探测可能产生付费请求；成功不代表新窗口已经开启，也不会兑换重置额度。
 - 使用 Codex 重置额度的操作不可逆。确认时会选择最早到期的可用额度，失败后不会自动改用另一份。若结果不明，先查账户用量和剩余额度，不要连续确认。
 
 ## 仪表盘刷新
@@ -37,7 +42,7 @@ models.dev 参考值按提供商产品和模型 ID 匹配。目录估算只采�
 2. 如需按公开 API 费率估算 Codex 或 Claude Code 用量，单独勾选本次更新选项。为未来请求记录 API 等值费用是另一个开关，默认关闭。购买的 Codex 积分不计入美元小计。
 3. 选择 **Preview changes**，核对受影响的请求数、金额及跳过原因，再决定是否 **Apply changes**。手动定价和提供商报告的实际收费受保护。操作中断后可能已有部分批次提交，请重新预览。[更新规则](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-22-price-history.md)
 
-用量账本目前不保存 OpenCode 返回的 `usage.cost` 和 Go 额度字段。请在提供商的仪表盘查看这些数值；额度不等于现金收费。
+用量账本目前不保存 OpenCode 返回的 `usage.cost` 和 `usage.opencode` 中的 Go 额度字段。请在提供商的仪表盘查看这些数值；额度不等于现金收费。对 Codex 的 GPT Image 2，购买积分的估算也与美元费用分开；如果只有合计 token 数，无法按文本和图片分别计算积分。
 
 ## 存储与监控
 

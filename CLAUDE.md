@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Source version **1.1.2**, with subsequent work on `master`. [Published 1.1.2 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) · [Technical changelog](docs/CHANGELOG_v1.1.2.md) · [Later routing, access and accounting changes](docs/audit/2026-12-25-upstream-reliability.md)
+Source version **1.1.2**, with subsequent work on `master`. [Published 1.1.2 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) · [Technical changelog](docs/CHANGELOG_v1.1.2.md) · [Current routing, access and accounting changes](docs/audit/2026-12-28-upstream-reconciliation.md) · [Issue evidence](docs/audit/data/2026-12-28-upstream.json)
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
@@ -116,6 +116,12 @@ Two authoritative docs already exist — read them before working in these areas
 - One file per provider. `providers/registry/index.js` is a checked-in static import list and array. When adding a provider, add both its import and array entry while preserving deliberately hidden entries. No checked-in index generator has been identified; `scripts/migrate-registry.mjs` and `scripts/injectDisplayToRegistry.mjs` do not generate it.
 - Add a provider: copy `providers/REGISTRY_TEMPLATE.js` and declare its models in the provider's registry entry. `providers/index.js` builds `PROVIDER_MODELS` from the registry plus special TTS tables, and `config/providerModels.js` re-exports it; do not maintain a separate model matrix there. Only add an executor for non-OpenAI-compatible upstreams.
 - After changing provider identities, aliases or declared upstream model IDs, run `bun scripts/generate-provider-identity.mjs` and verify with `bun scripts/generate-provider-identity.mjs --check`. This generates `open-sse/providers/identity.js`, not the registry index.
+
+### Endpoint and attempt boundaries
+
+- Input-count requests must never dispatch a generation. Preserve the distinction between a local Messages text estimate and a provider-counted OpenAI Responses request. An unsupported path, account or modality is an error, not a fallback to Chat.
+- Keep compacted state and provider-owned signatures on compatible routes. A response ID, item ID and callable tool ID are separate identities. Never merge a foreign terminal or a companion receipt with conflicting IDs. A locally detected truncated stream fails the request but does not establish an account fault.
+- Serialize attempts for a single paid generation. Bound parallelism for independent discovery and eligible explicit Fusion members. Check current admission before dispatch, including after credential renewal. Do not reuse rotating grant material across transports, or replay a write whose delivery is uncertain.
 
 ### Persistence
 State uses SQLite under `src/lib/db/`. The only supported driver is Bun's

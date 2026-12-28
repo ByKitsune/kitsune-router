@@ -1,5 +1,7 @@
 # Dashboard administration and session handling
 
+> **Later source, December 28, 2026:** [Administrative actions and client settings](2026-12-28-upstream-reconciliation.md#operators-and-local-clients).
+
 > For an active session, follow [current dashboard access rules](../OPERATIONS.md#local-and-remote-access). Signing out, changing credentials and restoring state have distinct session consequences.
 
 The protected controls for dashboard login, gateway API keys, dashboard access through tunnels, and the global outbound proxy now update through `/api/settings/security`. The endpoint requires a dashboard session and returns the saved settings. Operators who view the dashboard in local no-login mode can sign in at `/login?reauth=1` to change these controls. `REQUIRE_API_KEY=true` still takes precedence over the stored preference.

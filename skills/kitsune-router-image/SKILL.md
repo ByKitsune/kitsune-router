@@ -38,6 +38,8 @@ curl --fail-with-body --silent --show-error --connect-timeout 10 --max-time 30 \
 
 Use the returned `params`, `options` and capabilities when present. Missing metadata is unknown support, not permission to invent a size, quality tier or editing feature. If no suitable route exists, explain which connection/capability the operator must configure before generating.
 
+On current source, the retired direct Stability AI image service returns 410 `model_retired`. Do not substitute another service or a similarly named model. A Gemini API-key image route does not establish Antigravity access to the same model. Use an exact supported selector and respect any authorization or safety denial.
+
 ## Submit one request
 
 For a **new image**, `POST /v1/images/generations` accepts JSON. `model` and a nonempty `prompt` are required. `n`, `size`, `quality`, `style`, and `response_format` are adapter/model-dependent. Start with `n: 1`; do not increase count or select more expensive options without user intent. Run the chosen example in a fresh private directory so request and response files cannot overwrite existing work.
@@ -69,7 +71,7 @@ For an **edit instead**, `POST /v1/images/edits` requires the model, nonempty ed
 ```
 
 - Let curl/FormData set the multipart boundary. For multiple supported references, repeat `image` or `image[]` in order. Do not repeat scalar fields such as `prompt`.
-- For JSON, use `image` for a single reference or `images` for an ordered array. A supported inline reference can be a `data:image/png;base64,` URL followed by the actual encoded PNG. Use `mask` only where supported: native OpenAI GPT Image edits can accept a mask; Codex Images does not. Never drop a rejected reference or mask to force a prompt-only submission.
+- For JSON, use `image` for a single reference or `images` for an ordered array where supported. An inline reference can be a `data:image/png;base64,` URL followed by the actual encoded PNG. Native OpenAI GPT Image edits can accept a PNG mask, not a mask `file_id`. Codex Images does not accept masks. Registered xAI edit routes accept **one** reference, without a mask, via JSON or multipart. Never drop a rejected reference or mask to force a prompt-only submission.
 - For gateway-side inline conversion, budget at most 16 references, 10 MiB per image and 32 MiB decoded in total. Model limits may be lower. The separate 32 MiB request limit includes multipart overhead or base64 expansion. Remote downloads use at most three concurrent slots; required account proxies can prevent guarded downloads. Use authorized inline bytes when available, never disable network protections.
 
 A timeout bounds the client wait, not upstream billing or cancellation. Do not retry either POST automatically. A lost response, failed asset download, late stream error or ambiguous 5xx can follow accepted work. Preserve the request ID and any returned generation ID privately, then check the existing outcome. A single client request can already involve several account or combo attempts.
@@ -82,14 +84,14 @@ A normalized JSON success generally has this shape; URLs and embedded bytes depe
 {"created":1735000000,"data":[{"url":"https://example.invalid/generated-image.png"}]}
 ```
 
-Alternatively an item contains `b64_json`, and may include `revised_prompt`. A slow JSON request can send HTTP 200 and leading whitespace before the result. Wait for the complete document, reject an `error` envelope, require a nonempty `data` array, then validate each artifact. Never log base64, private prompts or signed URLs.
+Alternatively an item contains `b64_json`, and may include `revised_prompt`. A slow JSON request can send HTTP 200 and leading whitespace before the result. Wait for the complete document: a late timeout can carry `error.status: 504` inside that 200 response. Reject errors, nonfinal states, empty `data`, duplicate generation IDs and items with both a URL and embedded bytes. Validate each artifact. Never log base64, private prompts or signed URLs.
 
 - For `b64_json`, decode to a private temporary file, validate recognizable image magic bytes/MIME, then atomically rename to a user-approved unused destination with the matching extension.
 - For `url`, treat it as an untrusted, potentially expiring download address. Download only an expected HTTPS image destination; do not attach the gateway Authorization header to that different host. Reject unexpected schemes, private/local targets and unsafe redirects. Check the downloaded bytes before presenting a file.
 - Query `?response_format=binary` asks for one image as raw bytes. A requested `n > 1` is rejected before dispatch, and a provider returning multiple images is an error rather than silently truncating the result. A rejected remote-image download is also an error; inspect HTTP status and `Content-Type` before saving any body as an image. Actual PNG/JPEG/WebP/GIF content and MIME must agree. This query is separate from an adapter's JSON-body `response_format` option.
 - Request `Accept: text/event-stream` only for adapters that implement it. Native Codex Images can wrap a final JSON result in `event: done` or report `event: error`. A partial event, interrupted body or HTTP 200 alone is not a completed image.
 
-Report the saved artifact(s), requested model and any material limitation. Do not claim a model interpreted a reference image or that usage is free solely because generation returned successfully.
+Report the saved artifact(s), requested model and any material limitation. A valid result does not prove how the model interpreted a reference. Report measured charges separately from estimates or subscription credits. Missing token splits do not imply a free image; xAI can report a charge even on failure. Stop on `x-should-retry: false` or `usage_acceptance_failed` rather than repeating generation to recover a receipt.
 
 ## Provider boundaries and recovery
 

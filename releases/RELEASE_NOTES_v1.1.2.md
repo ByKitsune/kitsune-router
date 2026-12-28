@@ -1,5 +1,7 @@
 # Kitsune Router 1.1.2
 
+> **Later source, December 28, 2026:** [Unreleased changes after 1.1.2](../docs/audit/2026-12-28-upstream-reconciliation.md#scope-and-counts).
+
 [Publication afterword](#publication-afterword-2026-12-25) · [Previous release: 1.1.1](RELEASE_NOTES_v1.1.1.md)
 
 **Requires Bun 1.4.4 or newer.** Before upgrading, stop all gateway processes and back up your complete private `DATA_DIR`. Keep the existing installation secrets and absolute data path. First startup migrates usage history to SQLite schema 8.

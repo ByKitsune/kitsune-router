@@ -1,5 +1,7 @@
 # Technical changes in Kitsune Router 1.1.2
 
+> **Later source, December 28, 2026:** [Source changes after 1.1.2](audit/2026-12-28-upstream-reconciliation.md#verification).
+
 **Published:** [v1.1.2 on GitHub](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) · [Publication afterword](#publication-afterword-2026-12-25)
 
 > **Original pre-publication note:** These changes describe the source candidate. Package and container publication have their own verification and distribution steps.

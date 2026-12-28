@@ -17,14 +17,20 @@ Create `my-route` with exact enabled models. Under **Settings → Routing Strate
 
 A stream counts as active until completion or cancellation. Each worker tracks its own load. Independent requests can overlap; ordered fallback does not race several paid models. On current source, simultaneous refreshes for the same credentials and transport can share one operation without serializing unrelated accounts.
 
+On post-1.1.2 source, **Session Sticky** uses the conversation identifier and eligible account IDs. Removing an unrelated account does not reshuffle the conversation. If the preferred account becomes unavailable, another eligible account can take over; the original can be selected again when it recovers. A conversation may change accounts once when you upgrade.
+
 ## Control new attempts
 
 - **Routing Strategy → Chat attempt limits:** choose a provider or combo and set the maximum accounts per resolved model, an attempt window, or both. The tighter applicable rule wins, including in nested combos. The window governs new attempts and backoff; it does not cut off a running response. Skip transient retries on the same account for faster failover.
 - **Post-1.1.2 source:** in **Providers → Edit Connection → Pause routing until**, set a future time in your local time zone. Clear it to resume early. A pause prevents new selections; it does not revoke work already sent. Disabled accounts, model cooldowns and [usage caps](/en/features/quota-tracking/) still apply.
 
+On current source, filter or sort the provider's accounts to distinguish a manual pause, automatic cooldown and a hold requiring action. Shift-click or use Shift-Space to select a range in the displayed order. Bulk actions target eligible rows on the visible page only. Sorting by health does not change routing priority.
+
+For direct chat requests, an operator can set `KITSUNE_ROUTER_POOL_WAIT_MS` to wait **once before the first send** for a known opening. The gateway rechecks eligibility after the wait. The limit is 30 seconds and 64 waiting requests per server; it never extends the attempt deadline or delays combo fallback or dashboard tests. The default is off. `KITSUNE_ROUTER_COMPUTED_COOLDOWN_MAX_MS` caps only calculated backoff, never a provider reset, billing restriction or account hold.
+
 ## Failure boundaries
 
-- Honor `Retry-After` when supplied. A provider reset and a local retry delay are different: a backoff timer does not prove quota will be restored.
+- Honor `x-should-retry: false` and stop automatic retries. On current source, when confirmed usage limits block the whole eligible pool for more than five minutes, Chat, Responses and Messages return 429 with that header and no `Retry-After`. For ordinary throttling, honor `Retry-After` when supplied. A local backoff timer does not prove quota will be restored.
 - Don't retry malformed requests, cancellations or policy refusals. A combo may try a different capable model for a destination-specific incompatibility without penalizing the current account.
 - Partial output or incurred usage can mean a request already cost money. Check [request details](/en/troubleshooting/) before considering another submission.
 - Routing does not bypass provider terms, regional restrictions, billing or entitlement. Multiple providers can all be unavailable.

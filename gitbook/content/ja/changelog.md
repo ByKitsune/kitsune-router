@@ -9,6 +9,8 @@
 - [Token Saver の除外規則](/ja/features/combos/)は入れ子のコンボにも適用できます。[使用量](/ja/features/quota-tracking/)では履歴の見積もりを更新する前に影響を確認できます。
 - [診断](/ja/troubleshooting/)では、リクエスト ID を使ってコンソールと任意記録のリクエスト詳細を照合し、試行番号やコンボの経路を追跡できます。
 
+**2026年12月28日追記（未リリースの `master`）**：コンボの表示順とフォールバック順を別々に編集できるようになりました。**Usage** ではキーの ID と日付を指定して集計できます。[クライアント設定](/ja/integration/other-tools/)では Pi のモデルや Hermes のプロファイルを選べます。Ollama 形式のチャットにも `POST /v1/api/chat` で対応しました。SQLite はスキーマ 8、移行台帳 5 のままです。[変更内容と検証範囲](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-28-upstream-reconciliation.md)
+
 ## Kitsune Router 1.1.2 — 2026年12月23日
 
 [GitHub Release v1.1.2](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) · [npm レジストリの @bykitsune/router@1.1.2](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2) · [技術変更履歴](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.1.2.md)

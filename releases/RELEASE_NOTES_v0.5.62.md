@@ -1,5 +1,7 @@
 # 🌿 ZenRouter v0.5.62 — Enhanced Cache Anchoring, Session Continuity & PAT/Bulk Import Sync
 
+> **Later source, December 28, 2026:** [Current conversation and tool identity rules](../docs/audit/2026-12-28-upstream-reconciliation.md#translation-and-tools).
+
 > **Kitsune Router archive:** original ZenRouter release record; old names/artifacts and dated verification are preserved, not republished as Kitsune 0.x. Use [current docs](../docs/INSTALLATION.md) and [migration](../docs/MIGRATION.md).
 > Next: [0.5.63 — request security and translation](RELEASE_NOTES_v0.5.63.md). For cache hits in today's reports, see [how cached input is counted](../docs/ARCHITECTURE.md#usage-accounting-across-formats).
 

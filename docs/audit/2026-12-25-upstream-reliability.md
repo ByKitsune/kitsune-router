@@ -1,5 +1,7 @@
 # Upstream compatibility and reliability, December 25, 2026
 
+> **Later source, December 28, 2026:** [December 28 reconciliation of both trackers](2026-12-28-upstream-reconciliation.md#scope-and-counts).
+
 This report covers JavaScript/Bun source after [739dbea0](https://github.com/ByKitsune/kitsune-router/commit/739dbea03e9924b6818d3da076daeb22008c175e). It is **not** a new release. The [published 1.1.2 package](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) predates these changes. A version string alone cannot identify this source.
 
 ## Scope and counts

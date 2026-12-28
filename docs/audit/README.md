@@ -1,6 +1,8 @@
 # Kitsune Router — historical audit & knowledge map
 
-Start with the [December 25 9Router and CLIProxyAPI review](2026-12-25-upstream-reliability.md) and [machine-readable issue evidence](data/2026-12-25-upstream.json). The review covers source after the [published 1.1.2 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2). Use [schema 8](../MIGRATION.md#schema-8-client-keys-in-usage-records) for upgrades. Current links at the top of archived pages are navigation aids, not revisions to the original measurements or publication records.
+Start with the [December 28 9Router and CLIProxyAPI comparison](2026-12-28-upstream-reconciliation.md) and [searchable issue evidence](data/2026-12-28-upstream.json). Each disposition belongs to one upstream number; a shared fix may address several reports. Check [limitations](2026-12-28-upstream-reconciliation.md#limits-and-remaining-work) before treating a related change as full support.
+
+The [December 25 review](2026-12-25-upstream-reliability.md) and [earlier ledger](data/2026-12-25-upstream.json) establish the comparison set. Both reviews describe source after the [published 1.1.2 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2). Use [schema 8](../MIGRATION.md#schema-8-client-keys-in-usage-records) for upgrades. Links at the top of archived pages provide navigation, not revisions to the original measurements or publication records.
 
 The [JavaScript reliability follow-up](2026-12-22-reliability.md) covers chat attempt limits, optional per-account usage caps, [catalog performance](2026-12-22-catalog-performance.md), [tool selection and replay](2026-12-22-tool-followup.md), [usage reports, dashboard buffering and SQLite schema 7](2026-12-22-storage-followup.md).
 

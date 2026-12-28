@@ -24,6 +24,12 @@ curl http://localhost:20128/v1/models/embedding \
 
 例如，只有实际部署并启用了 `nomic-embed-text` 时，才使用 `ollama-local/nomic-embed-text` 调用 `/v1/embeddings`。保留模型命名空间和标签。目录可以包含手动声明，不会替你安装模型。还要检查外部压缩、搜索和工具设置；选择本地模型并不会自动关闭其他网络请求。
 
+如果客户端使用 **Ollama Chat** 协议，1.1.2 发布后的 `master` 提供 `POST /v1/api/chat`。让自行追加 `/api/chat` 的客户端使用 `http://localhost:20128/v1` 和网关密钥，选择完整的 `ollama-local/…` 聊天路由。这个入口不会自动限定为本机模型；请求是否发往远程仍取决于所选路由。[Roo 配置](/zh-CN/integration/roo/)
+
 ## OpenCode
 
-前缀 `oc/` 选择 Free 路由。2026 年 12 月 3 日，Zen 目录列出了九个文本输入、输出单价均为零的聊天模型。这是当日记录，不是当前承诺。`ocg/` 使用 Go 订阅，其参考费率表示套餐配额消耗。收到限流响应时遵守 `Retry-After`；不要轮换账户或出口重复触发同一限制。[Zen](https://opencode.ai/zen/v1/models) · [Go](https://opencode.ai/zen/go/v1/models)
+前缀 `oc/` 选择 Free 路由，免费聊天仍要求符合条件的 OpenCode 客户端。仪表盘模型测试是独立对话，不能代替实际的 OpenCode 会话。`ocg/` 使用 Go 订阅，其参考费率表示套餐配额消耗；`opencode-zen/` 是付费 Zen 路由。
+
+2026 年 12 月 3 日，Zen 目录列出了九个文本输入、输出单价均为零的聊天模型。这是当日记录，不是当前承诺。历史目录：[Zen](https://opencode.ai/zen/v1/models) · [Go](https://opencode.ai/zen/go/v1/models)
+
+遇到 `429` 和 `x-should-retry: false` 时停止自动重试。若同时有 `Retry-After`，请等待指定时间后再考虑发起新请求，不要轮换账户或出口重复触发同一限制。

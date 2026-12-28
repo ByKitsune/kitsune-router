@@ -1,7 +1,7 @@
 # ZenRouter v0.6.1 Release Notes
 
 > **Kitsune Router archive:** original ZenRouter release record; old names/artifacts and dated verification are preserved, not republished as Kitsune 0.x. Use [current docs](../docs/INSTALLATION.md) and [migration](../docs/MIGRATION.md).
-> [0.6.0 — dashboard and web fetch](RELEASE_NOTES_v0.6.0.md) · [0.7.0 — hosted dashboard callbacks](RELEASE_NOTES_v0.7.0.md)
+> [0.6.0 — dashboard and web fetch](RELEASE_NOTES_v0.6.0.md) · [0.7.0 — hosted dashboard callbacks](RELEASE_NOTES_v0.7.0.md) [Current delivery safeguards](../docs/audit/2026-12-28-upstream-reconciliation.md#routing-and-retries) (December 28).
 
 ZenRouter `v0.6.1` is a stability, security, and frontier capability release.
 

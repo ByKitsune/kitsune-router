@@ -1,5 +1,7 @@
 # ZenRouter 0.9.8 technical changelog
 
+> **Later source, December 28, 2026:** [Activated features and wire compatibility](audit/2026-12-28-upstream-reconciliation.md#models-and-availability).
+
 > **Kitsune Router archive:** this dated ZenRouter record keeps its original names, artifacts and evidence; it is not current installation or verification guidance. See [current docs](INSTALLATION.md) and [migration](MIGRATION.md).
 > October 13 is the preparation date. [Publication followed on October 16](../releases/RELEASE_NOTES_v0.9.8.md), after [0.9.9](CHANGELOG_v0.9.9.md) had shipped this batch plus the external-audit fixes.
 

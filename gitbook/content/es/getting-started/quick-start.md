@@ -27,6 +27,8 @@ curl -fsS http://127.0.0.1:20128/v1/models \
 
 La primera consulta comprueba el servidor y su almacenamiento. En la segunda, copia el `id` exacto de una ruta de chat disponible. Una instalación sin cuentas puede mostrar rutas que no requieren credenciales. Ver un modelo o un combo en el catálogo no demuestra que tu cuenta pueda usarlo.
 
+Si usas el código fuente posterior a 1.1.2, puedes comprobar una cuenta concreta en **Providers → Edit Connection**. **Test Connection** comprueba las credenciales cuando el proveedor lo permite. **Test Model** envía una solicitud real solo a esa conexión si es apta y puede generar cargos. Para esta prueba, escribe el ID sin el prefijo del gateway; para el cliente, conserva el `id` completo del catálogo. Si prefieres hacer una sola generación, pasa directamente al paso siguiente.
+
 ## Envía la primera solicitud
 
 Configura en el cliente la base `http://127.0.0.1:20128/v1`, la clave del gateway y el ID que acabas de copiar. Para usar `my-route` primero debes [crear ese combo](/es/features/combos/). Envía un mensaje breve sin datos privados y comprueba la actividad en **Usage**. La generación puede consumir cuota o generar cargos.

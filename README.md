@@ -12,7 +12,7 @@ Kitsune Router connects coding tools, agents and SDKs to the providers **you cho
 
 [**Update an existing installation**](docs/audit/2026-12-22-js-router.md#updating-a-running-source-installation) · [Balance concurrent requests](docs/LOAD-BALANCING.md) · [Bun CLI and JSON profiles](docs/audit/2026-12-22-js-router.md#source-cli) · [Rust alpha](https://github.com/ByKitsune/kitsune-router/tree/rust/gateway)
 
-The dashboard, gateway and SQLite driver run on Bun. Select **Least busy** to distribute overlapping requests across eligible accounts. The [December 25 review](docs/audit/2026-12-25-upstream-reliability.md) maps 9Router and CLIProxyAPI reports to changes **on master after the 1.1.2 release**. Installing that published package does not install later source changes.
+The dashboard, gateway and SQLite driver run on Bun. Choose **Least busy** for overlapping requests or **Session Sticky** to prefer the same eligible account across turns. The [December 28 comparison](docs/audit/2026-12-28-upstream-reconciliation.md) maps 9Router and CLIProxyAPI reports to changes **on master after the 1.1.2 release**. The published 1.1.2 package does not contain these changes.
 
 **Google can suspend or permanently ban accounts for third-party Gemini CLI or Antigravity OAuth use.** Both profiles require [explicit opt-in](docs/audit/2026-12-22-js-router.md#google-oauth-risk). The router can stop using a restricted account. It cannot guarantee safety, reverse a suspension or confer access.
 
@@ -21,7 +21,9 @@ The dashboard, gateway and SQLite driver run on Bun. Select **Least busy** to di
 | Reserve an account until a particular time | **Providers → Edit Connection → Pause routing until**. This is separate from [quota limits and account restrictions](docs/OPERATIONS.md#provider-access-decisions). |
 | Understand a failed tool call or a stream that ended after HTTP 200 | Keep the `x-request-id` and [trace the request](docs/OPERATIONS.md#trace-a-failed-request). Do not replay a generation if delivery is uncertain. |
 | Preserve the exact input of one workflow | [Exclude the relevant savers](docs/OPERATIONS.md#token-saver-scope) for its combo. This does not turn off endpoint translation. |
-| Interpret a partial token report | [Check the recorded total and its components](docs/audit/2026-12-25-upstream-reliability.md#usage-and-prices). A missing split or price is not zero. |
+| Count input without generating a reply | [Compare the two counting paths](docs/audit/2026-12-28-upstream-reconciliation.md#translation-and-tools). Messages returns a local estimate. Responses requires a supported direct OpenAI API-key route. |
+| Interpret a partial token report | [Check the recorded total and its components](docs/audit/2026-12-28-upstream-reconciliation.md#usage-and-prices). A missing split or price is not zero. |
+| Inspect one key's usage | In **Usage**, choose **Select API key**. The [report API](docs/OPERATIONS.md#per-key-usage-reports) takes a non-secret key ID, never the bearer key. |
 
 ## Version 1.1.2
 
@@ -152,7 +154,7 @@ Preserve `secrets.json`, `machine-id`, `auth/`, and `mitm/` as well as the datab
 - [Agent skills and API workflows](skills/README.md) · [Contributor/agent guidance](CLAUDE.md)
 - [Environment settings](.env.example) · [Dependency compatibility](docs/audit/2026-12-04-dependency-refresh.md) · [Native SQLite capacity and queue tuning](docs/audit/2026-12-04-native-sqlite-capacity.md)
 - [Model inventory and pricing](docs/audit/2026-12-22-model-pricing.md) · [Network workspace](docs/audit/2026-12-03-network-workspace.md)
-- [Upstream issue evidence](docs/audit/data/2026-12-25-upstream.json) · [Current limitations](docs/audit/2026-12-25-upstream-reliability.md#limits-and-remaining-work) · [Audit index](docs/audit/README.md) · [Release history](CHANGELOG.md)
+- [Upstream issue evidence](docs/audit/data/2026-12-28-upstream.json) · [Current limitations](docs/audit/2026-12-28-upstream-reconciliation.md#limits-and-remaining-work) · [Audit index](docs/audit/README.md) · [Release history](CHANGELOG.md)
 
 The [historical 1.0.2 evidence](docs/CHANGELOG_v1.0.2.md) separates its runtime,
 recovery tooling, npm tarballs and published image. Historical 1.0.8 publication and

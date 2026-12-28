@@ -2,7 +2,9 @@
 
 **Your models. Your routes.**
 
-中立、多提供商、本地优先的 AI 网关，由 [ByKitsune](https://bykitsune.com) 维护和赞助。你选择模型、账户和回退顺序；无需 ByKitsune 账户，也不强制使用任何托管 API。推理请求仍会发送到你配置的上游，“本地优先”不代表离线推理。
+Kitsune Router 是由 [ByKitsune](https://bykitsune.com) 维护和赞助的本地优先 AI 网关，不偏向任何提供商。编辑器和命令行工具都可以用网关密钥连接同一个网关。模型、账户和回退顺序由你决定，无需 ByKitsune 账户，也不强制使用任何托管 API。
+
+“本地优先”不等于离线推理。提示词、工具结果和附件可能会发往所选上游。只连接允许这样使用的账户；能登录订阅服务不代表有权通过网关转发请求。
 
 [English](README.md) · [仓库](https://github.com/ByKitsune/kitsune-router) · [更新日志](CHANGELOG.md) · [迁移指南](docs/MIGRATION.md)
 
@@ -11,7 +13,7 @@
 **1.1.2 已于 2026 年 12 月 23 日发布。** [GitHub Release v1.1.2](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) · [npm 注册表中的 @bykitsune/router@1.1.2](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2) · [版本说明](releases/RELEASE_NOTES_v1.1.2.md)
 
 - 想使用已发布版本，请按下文[安装和启动](#安装和启动)。**升级前**先停止所有写入进程，完整备份私有 `DATA_DIR` 和配套密钥。1.1.2 首次打开旧数据库时会将其升级至 [SQLite 版本 8](docs/MIGRATION.md#schema-8-client-keys-in-usage-records)。
-- 如需 1.1.2 之后针对 9Router 和 CLIProxyAPI 相关问题的[源码修复](#当前源码的路由与排障)，请使用 JavaScript `master`，并记录实际提交。源码版本号仍为 `1.1.2`，数据库仍用版本 8。安装已发布的包不会获得这些后续改动，本轮也没有发布新版本或部署服务。[Rust 实验版](https://github.com/ByKitsune/kitsune-router/tree/rust/gateway)在独立分支。
+- 如需 1.1.2 发布后的[路由与排障功能](#当前源码的路由与排障)，请从 JavaScript `master` 启动，记录实际提交。[12 月 28 日的上游问题核对报告](docs/audit/2026-12-28-upstream-reconciliation.md)说明了与 9Router、CLIProxyAPI 相关的修复和适用范围。源码版本号仍为 `1.1.2`，数据库仍用版本 8。已发布的包不含后续改动，也没有因此发布新版本或部署服务。[Rust 实验版](https://github.com/ByKitsune/kitsune-router/tree/rust/gateway)在独立分支。
 - [容器镜像](DOCKER.md)单独发布。不能据 npm 或 GitHub 的发布状态推断 GHCR 标签、摘要或匿名拉取权限。
 
 ## 安装和启动
@@ -147,14 +149,21 @@ Docker 升级时将原卷挂到实际的 `DATA_DIR`（默认 `/app/data`，也�
 
 ## 能力与边界
 
-网关会转换协议，按配置在可用的账户和模型间回退。1.1.2 已支持在 **Profile → Routing Strategy → Chat attempt limits** 限制每个模型的账户尝试次数及发起新尝试的时限。它不会按这个时限中断已开始的流。Codex 和 Claude Code 还可分别设置 5 小时及每周用量上限。上游数据可能延迟，这不是硬性消费上限。[账户与配额](docs/OPERATIONS.md#limit-retries-and-reserve-account-quota)
+网关会转换协议，在允许重试时按配置切换账户或模型。1.1.2 已支持限制每个模型的账户尝试次数及发起新尝试的时限。当前源码中的入口是 **Settings → Routing Strategy → Chat attempt limits**。时限不会中断已开始的流。Codex 和 Claude Code 还可分别设置 5 小时及每周用量上限。上游数据可能延迟，这不是硬性消费上限。[账户与配额](docs/OPERATIONS.md#limit-retries-and-reserve-account-quota)
 
-**成本估算不是账单。** 例如，上游只报告总共 72 个 token，未区分输入和输出时，不能按两种不同的单价推算总费用。已知部分的小计不是完整总额，未知不等于免费。升级不会按今天的价格重算已有费用。若需更新历史估算，在 **Usage → Update usage estimates** 选择时段，先点 **Preview changes**，核对后再确认。Codex 和 Claude Code 的 API 等价估算需另行选择，不能当作订阅账单，购买的积分也不计入美元合计。[价格与历史用量](docs/audit/2026-12-22-price-history.md)
+**成本估算不是账单。** 例如，上游只报告总共 72 个 token，未区分输入和输出时，不能按两种不同的单价推算总费用。已知部分的小计不是完整总额，未知不等于免费。上游报告的实际费用、按公开 API 单价估算的美元金额和订阅积分分开记录。Codex 的已购积分用量估算不计入美元合计，也不能据此推断套餐还剩多少额度。
+
+升级不会按今天的价格重算已有费用。若需更新历史估算，在 **Usage → Update usage estimates** 选择时段，先点 **Preview changes**，核对后再确认。Codex 和 Claude Code 的 API 等价估算需另行勾选。[价格与历史用量](docs/audit/2026-12-22-price-history.md)
 
 ### 当前源码的路由与排障
 
-以下示例针对 **1.1.2 发布后的 `master`**，不要据此判断已安装的 1.1.2 包具有相同功能。
+以下示例以 **1.1.2 发布后的 `master`** 为准。已发布的 1.1.2 包不一定具备相同功能。
 
+- **配置本地工具**：**CLI tools** 修改的是网关所在机器的配置文件，不是打开仪表盘的电脑。先备份并核对目标地址，只有同一目标才可沿用已保存的密钥。客户端在另一台机器上时，请在那台机器上手动配置。预览里的变量名不是密钥，客户端版本信息也不代表可以冒用其他客户端的身份。
+- **选择模型和配置文件**：在 Pi Coding Agent 中可用 **Add all active models** 批量添加模型，再逐个调整输入类型、推理级别和 token 上限。Hermes Agent 一次只修改选中的默认或具名配置；jcode 可选多个模型，第一个为默认模型。
+- **让编辑器沿用原模型名**：如果 Cursor 或 Claude Code 发送的模型名没有提供商前缀，在 **Combos & adapters → Use client model names** 选择 **Cursor presets** 或 **Claude Code presets**。逐项核对名称和目标路由，只勾选需要创建的组合。已有名称和别名会跳过。这个操作不会修改编辑器配置或授予模型访问权。
+- **为单个模型指定上游协议**：在 OpenAI 兼容节点的自定义聊天模型中，将 **Upstream API** 设为 **Chat Completions** 或 **Responses API**。若上游两者都支持，选 **Match Chat and Responses clients** 可让这两类请求分别沿用原协议，其他格式仍按节点默认设置处理。选 **Provider default** 可撤销覆盖。该设置不更改节点地址、凭据或其他模型。
+- **按密钥查用量**：在 **Usage → Select API key** 选择已配置的 `keyId`，不要把密钥原文填进筛选条件。自定义时段按网关所在时区计算，含首尾共 1–60 天，最晚到今天。[按密钥统计的用量](docs/OPERATIONS.md#per-key-usage-reports)只来自仍保留的请求，不能从旧的每日总数反推。
 - **临时保留一个账户**：在 **Providers → Edit Connection → Pause routing until** 选择浏览器本地时区的未来时间。暂停只影响后续选路，不会撤回已提交的请求。清空时间可提前解除暂停，但不会解除禁用、冷却、访问限制或配额上限。
 - **按组合跳过压缩**：例如，为需要严格结构化输出的组合跳过 Caveman 和 Ponytail，其他组合仍可使用它们。内外层组合的排除规则都生效，不能借此启用已关闭的功能。使用外部压缩服务前确认接收方可信，它可能收到提示词和工具结果。[Token Saver](docs/OPERATIONS.md#token-saver-scope)
 - **编辑图片**：只有支持编辑的目标才能使用 `/v1/images/edits`，按目标能力提交 JSON 或 multipart。以 Antigravity 的参考图为例，每批最多 16 张、单张解码后不超过 10 MiB、合计不超过 32 MiB，最多同时下载 3 张。同一远程 URL 在一批中只下载一次，重复出现仍占数量和大小配额。[图片限制](docs/OPERATIONS.md#image-references)
@@ -162,7 +171,9 @@ Docker 升级时将原卷挂到实际的 `DATA_DIR`（默认 `/app/data`，也�
 
 `KITSUNE_ROUTER_REQUEST_TIMING=1` 可记录请求准备及等待上游响应头的耗时，不代表首个 token 的到达时间。`KITSUNE_ROUTER_LOG_OMIT_SENSITIVE_HEADERS=1` 让新写入的请求日志文件省略敏感头和内部控制头的名称，不改变网络请求或清理旧文件。仅在所有客户端都可以看到提供商、模型和组合名称时才启用 `KITSUNE_ROUTER_ROUTE_HEADERS=1`；该选项默认关闭。见[环境变量说明](.env.example)。
 
-HTTP 200 不保证流已完整结束。若请求可能已被上游接收、执行工具或产生费用，先核对用量和上游记录，不要自动重发。凭据检查不能证明模型可用，实际模型测试可能计费；遇到授权或策略拒绝时，按[提供商的处理要求](docs/OPERATIONS.md#provider-access-decisions)处理，不要换账户或代理重试。
+HTTP 200 不保证流已完整结束。上游是否受理尚不明确、已产生输出或费用，或客户端已取消时，网关不会再换账户或模型重发请求。若工具可能已执行，先核对工具状态、用量和上游记录。客户端收到 `x-should-retry: false` 时也不要自动重试。
+
+例如，若已确认整个可用账户池都耗尽额度，且最早重置时间距现在超过 5 分钟，Chat、Responses 和 Messages 会返回 HTTP 429，附带 `x-should-retry: false`，不附 `Retry-After`。普通的短期限流或证据不足的情况不能一概而论。凭据检查不能证明模型可用，实际模型测试可能计费；遇到授权或策略拒绝时，按[提供商的处理要求](docs/OPERATIONS.md#provider-access-decisions)处理，不要换账户或代理重试。
 
 具体能力取决于传输协议与模型；无法表示的参数或文档可能被明确拒绝。RTK、Headroom 等功能的节省量因请求而异，没有固定节省比例、无限免费额度或不中断运行的保证。旧云同步已移除，没有默认托管的 Kitsune 服务。详见[架构](docs/ARCHITECTURE.md)。
 

@@ -1,5 +1,7 @@
 # Kitsune Router 1.0.5 — October source closing
 
+> **Later source, December 28, 2026:** [Current source and package boundary](audit/2026-12-28-upstream-reconciliation.md#verification).
+
 Date: **2026-10-31 (Asia/Jakarta)**. This revision synchronizes the root, CLI,
 tests and documentation manifests and lock metadata to **1.0.5**, directly from
 1.0.2. There are no invented 1.0.3/1.0.4 release records. Publisher client

@@ -34,6 +34,8 @@ Usa `bun pm -g ls` para consultar la instalación global y `bun remove -g @bykit
 
 La rama `master` ejecuta el gateway de JavaScript con Bun. Incluye [cambios posteriores a 1.1.2](/es/changelog/); anota el commit si necesitas reproducir una instalación. No requiere el proceso de la rama `rust`. Los comandos se ejecutan en la raíz, donde `bun install --frozen-lockfile` lee `bun.lock`. La integración continua y la compilación del contenedor usan Bun 1.4.5.
 
+Si administras tú las actualizaciones, puedes definir `KITSUNE_ROUTER_DISABLE_UPDATE_CHECK=1` al iniciar la versión de `master`. El lanzador y el panel omiten las consultas opcionales al registro y los avisos, pero siguen mostrando la versión local. `--skip-update` solo afecta al lanzador. La ausencia de un aviso no confirma que estés al día.
+
 **Solo para una instalación nueva** en un intérprete de órdenes POSIX: crea una vez `kitsune-router.source.env` fuera del repositorio. El servidor de desarrollo y el ejecutable independiente no generan los secretos del lanzador. Sin un `JWT_SECRET` aleatorio de al menos 32 caracteres falla el inicio de sesión. Si ya existe el archivo, comprueba en privado su contenido y la ruta de datos antes de continuar.
 
 ```bash
@@ -82,6 +84,6 @@ El servidor independiente cambia de directorio y lee `HOSTNAME` y `PORT` del ent
 
 El lanzador usa por defecto `~/.kitsune-router` en macOS y Linux o `%APPDATA%\kitsune-router` en Windows. El ejemplo de código fuente elige expresamente `.data` con una ruta absoluta. La configuración y el uso se guardan en `db/data.sqlite` mediante `bun:sqlite`; `db.json` y `usage.json` son fuentes de importación antiguas.
 
-Si el esquema es anterior al 8, el primer arranque con 1.1.2 necesita espacio para una copia verificada de SQLite y para actualizar el historial. No borres archivos WAL ni modifiques la versión del esquema para forzar el arranque. Verifica el acceso al panel, las conexiones, los combos y el uso por clave antes de retirar la copia anterior.
+La revisión de `master` del 28 de diciembre conserva el esquema 8 y la revisión 5 del registro de migraciones. Si el esquema es anterior al 8, el primer arranque con 1.1.2 necesita espacio para una copia verificada de SQLite y para actualizar el historial. No borres archivos WAL ni modifiques la versión del esquema para forzar el arranque. Verifica el acceso al panel, las conexiones, los combos y el uso por clave antes de retirar la copia anterior.
 
 [Inicio rápido](/es/getting-started/quick-start/) · [Contenedores](/es/deployment/cloud/) · [Recuperación](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md#rollback)

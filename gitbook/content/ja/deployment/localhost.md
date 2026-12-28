@@ -18,6 +18,8 @@ kitsune-router --host 127.0.0.1
 
 ダッシュボードのログインとモデル API の認証は別です。クライアントには専用のゲートウェイキーを設定します。別端末の `localhost` はその端末自身です。接続できない場合は無認証でポートを開放せず、[リモート利用の手順](/ja/deployment/cloud/)を確認してください。
 
+起動を確認するには、別のターミナルから `curl -fsS http://127.0.0.1:20128/api/health` を実行します。`kitsune-router --check-install` は起動ファイルの検査だけで、待ち受け中のサービスを調べるコマンドではありません。ポートが使用中なら、既存のプロセスを特定し、起動したターミナルかトレイから終了してください。
+
 ## 保存先と停止手順
 
 既定の保存先は `~/.kitsune-router`、Windows では `%APPDATA%\kitsune-router` です。独自の `DATA_DIR` を使う場合は、上の起動コマンドの代わりに次を使います。例のパスを実際の非公開ディレクトリの絶対パスに置き換えてください。
@@ -29,5 +31,7 @@ DATA_DIR=/absolute/private/path kitsune-router --host 127.0.0.1
 `DATA_DIR` の指定は自動移動より優先されます。停止済みの `~/.zenrouter` や `~/.9router` から自動移行する場合は、空の保存先を先に作らず、[移行ガイド](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)で条件を確認します。元のデータは保持され、既存データへの上書きは行いません。
 
 停止はランチャーの終了操作か `Ctrl+C` で行い、終了を待ちます。利用中の SQLite ファイルだけをコピーせず、全プロセスを止めてから秘密情報・識別子・認証ファイル・証明書を含む保存先全体をバックアップします。作業中の DB や WAL は削除しないでください。
+
+1.1.2 公開後の `master` でリクエストのファイル記録を有効にする場合、`KITSUNE_ROUTER_REQUEST_LOG_MAX_BYTES` に正のバイト数を指定すると、プロセスごとに `DATA_DIR/logs` の既存ファイルも含めて新規書き込みを制限できます。古いファイルは自動削除されません。手動で整理した後は再起動してください。使用量の記録とは別の設定です。
 
 [運用ガイド](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md) · [環境変数一覧](https://github.com/ByKitsune/kitsune-router/blob/master/.env.example)

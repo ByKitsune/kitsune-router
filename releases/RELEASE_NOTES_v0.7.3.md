@@ -1,5 +1,7 @@
 # ZenRouter v0.7.3 Release Notes
 
+> **Later source, December 28, 2026:** [Google authorization and reconnect guidance](../docs/audit/2026-12-28-upstream-reconciliation.md#google-authorization).
+
 > **Kitsune Router archive:** original ZenRouter release record; old names/artifacts and dated verification are preserved, not republished as Kitsune 0.x. Use [current docs](../docs/INSTALLATION.md) and [migration](../docs/MIGRATION.md).
 > This reverses the [0.7.0 callback change](RELEASE_NOTES_v0.7.0.md). A successful callback does not remove the [suspension risk for Gemini CLI or Antigravity OAuth](../docs/audit/2026-12-22-js-router.md#google-oauth-risk). Next: [0.7.4 — Claude and stream handling](RELEASE_NOTES_v0.7.4.md).
 

@@ -1,5 +1,7 @@
 # Client wire refresh — December 13, 2026
 
+> **Later source, December 28, 2026:** [Client profile and authentication scope](2026-12-28-upstream-reconciliation.md#operators-and-local-clients).
+
 > Use [live registry pins](../../open-sse/config/clientVersions.js) and the [client setup guide](../INTEGRATIONS.md) to troubleshoot the current source. These historical version checks do not establish account eligibility.
 
 This review aligns the gateway's transport identities in

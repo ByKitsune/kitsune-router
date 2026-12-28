@@ -2,7 +2,9 @@
 
 **Your models. Your routes.**
 
-由 [ByKitsune](https://bykitsune.com) 维护和赞助的中立、多提供商、本地优先 AI 网关。你选择模型、账户与回退顺序；无需 ByKitsune 账户或购买托管服务。请求仍会发送到配置的上游，本地优先不等于离线推理。
+Kitsune Router 是本地优先的多提供商 AI 网关，由 [ByKitsune](https://bykitsune.com) 维护和赞助。编辑器和命令行工具连到本地网关，由你选择模型、账户和回退顺序。网关不偏向任何提供商，无需 ByKitsune 账户或购买托管服务。
+
+本地优先不等于离线推理。提示词、工具结果和附件可能发往所选上游。能登录订阅服务不代表有权通过网关转发请求。
 
 [完整中文说明](../README.zh-CN.md) · [English](../README.md) · [仓库](https://github.com/ByKitsune/kitsune-router) · [更新日志](../CHANGELOG.md)
 
@@ -10,7 +12,7 @@
 
 **1.1.2 已于 2026 年 12 月 23 日发布。** [GitHub Release v1.1.2](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) · [@bykitsune/router@1.1.2](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2) · [版本说明](../releases/RELEASE_NOTES_v1.1.2.md)
 
-JavaScript `master` 已有发布后的修复，但源码版本号仍为 `1.1.2`。下列启动器不会安装这些后续改动，本轮也没有发布新版本或部署服务。GHCR 镜像单独发布，请使用自己的访问权限核对标签、平台和摘要，不要把 `latest` 当作特定版本。
+[12 月 28 日的核对报告](../docs/audit/2026-12-28-upstream-reconciliation.md)介绍了 1.1.2 发布后 JavaScript `master` 的变化。源码仍显示 `1.1.2`，请记录实际使用的提交。下面的启动器不含这些改动，也没有因此发布新版本或部署服务。GHCR 镜像单独发布，请使用自己的访问权限核对标签、平台和摘要，不要把 `latest` 当作特定版本。
 
 ### 安装
 
@@ -62,8 +64,12 @@ Claude Code 会追加 `/v1/messages`，所以用 `ANTHROPIC_BASE_URL=http://127.
 
 ## 当前源码中的排障示例
 
-- 暂时保留某个账户时，在 **Providers → Edit Connection → Pause routing until** 选择本地未来时间；清空即可提前解除暂停。它不撤回已发送的请求，也不解除禁用、模型冷却或配额上限。
-- 流在 HTTP 200 后中断时，保留 `x-request-id`。若已提前启用请求详情，从 **Console log** 打开 **Usage → Details**，按完整 ID 核对组合路径和各次尝试。请求详情只保留元数据。若上游可能已接受或计费，先核对记录，不要自动重发。授权或策略拒绝不能靠换账户重试。
+- **本地工具没读到配置？** **CLI tools** 修改的是网关主机上的文件。先备份，核对地址后再选该网关签发的密钥。如果客户端在另一台机器上，请在那台机器上手动配置。Pi 可用 **Add all active models** 批量添加模型；Hermes 只修改选中的配置，jcode 默认使用第一个选中的模型。
+- **编辑器只发模型名？** 在 **Combos & adapters → Use client model names** 选择 Cursor 或 Claude Code 预设。预览不带提供商前缀的名称对应哪条路由，确认后再创建所选组合。已有名称和别名不会被覆盖，预设也不会改写编辑器配置。
+- **同一节点上的模型需要不同协议？** 编辑 OpenAI 兼容节点的自定义聊天模型，在 **Upstream API** 中指定 **Chat Completions** 或 **Responses API**。选择 **Match Chat and Responses clients** 时，Chat 和 Responses 分别沿用自己的协议，其他格式走节点默认协议。选 **Provider default** 可恢复默认值，不必更换地址或密钥。
+- **暂时保留某个账户？** 在 **Providers → Edit Connection → Pause routing until** 选择本地未来时间；清空即可提前解除暂停。它不撤回已发送的请求，也不解除禁用、模型冷却或配额上限。
+- **流在 HTTP 200 后中断？** 保留 `x-request-id`。若已提前启用请求详情，从 **Console log** 打开 **Usage → Details**，按完整 ID 核对组合路径和各次尝试。请求详情只保留元数据。若上游是否受理尚不明确、已有输出或已计费，网关不会通过回退重发请求。先核对上游记录；收到 `x-should-retry: false` 时不要自动重试。授权或策略拒绝不能靠换账户重试。
+- **只查某个密钥的用量？** 在 **Usage → Select API key** 按 `keyId` 筛选保留的请求，不要输入密钥原文。自定义日期范围按网关本地时间计算，含首尾共 1–60 天，最晚到今天。[按密钥查看用量](../docs/OPERATIONS.md#per-key-usage-reports)
 
 更多[源码功能与诊断选项](../README.zh-CN.md#当前源码的路由与排障)不代表已发布的 1.1.2 包具备相同行为。
 
@@ -73,7 +79,9 @@ Claude Code 会追加 `/v1/messages`，所以用 `ANTHROPIC_BASE_URL=http://127.
 
 显式 `DATA_DIR` 优先，Docker 保留挂到该路径的原卷（默认 `/app/data`）。未指定路径时可从 `~/.zenrouter` 或 `~/.9router` 验证迁移至 `~/.kitsune-router`（Windows 使用 `%APPDATA%` 下的对应目录），保留源文件，不覆盖已有数据。受限 Linux 无法核实归属时，停机备份后显式指定原路径或请管理员审查权限。项目变量为 `KITSUNE_ROUTER_*`、扩展头为 `x-kitsune-router-*`，`/v1/*` 和端口 20128 不变。[迁移](../docs/MIGRATION.md) · [安装](../docs/INSTALLATION.md) · [Docker](../DOCKER.md) · [运维](../docs/OPERATIONS.md)
 
-升级不会按新价格重算旧费用。如需更新历史估算，先在 **Usage → Update usage estimates** 预览。缺少价格或输入输出明细不等于免费，API 等价估算也不是订阅账单。压缩效果取决于工作负载，没有无限额度、永久免费服务或零停机保证。上游权限、条款和地域限制仍适用；旧云同步已移除，没有默认托管服务。
+升级不会按新价格重算旧费用。如需更新历史估算，先在 **Usage → Update usage estimates** 预览。缺少价格或输入输出明细不等于免费。上游报告的实际费用与按 API 单价估算的美元金额分开显示，后者不是订阅账单。Codex 的已购积分用量另行估算，不计入美元合计。
+
+压缩效果取决于工作负载，没有无限额度、永久免费服务或零停机保证。上游权限、条款和地域限制仍适用；旧云同步已移除，没有默认托管服务。
 
 ### 2026 年 11 月发布记录
 

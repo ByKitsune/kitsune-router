@@ -8,6 +8,8 @@ The `master` branch still reports 1.1.2 and uses SQLite schema 8. These later ch
 - [Trace a request](/en/troubleshooting/) by its exact ID across the console and recorded attempts, including nested combo paths. [Exclude individual token savers](/en/features/combos/) from selected chat combos.
 - [Streaming clients](/en/integration/other-tools/) retain tool arguments and typed media across supported translations. Eligible Gemini API-key routes support native token counting and embeddings. Supported image routes accept JSON or multipart edits. An interrupted paid request is not permission to replay it.
 
+**December 28, 2026 — unpublished source after 1.1.2.** The [source review](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-28-upstream-reconciliation.md) covers Google authorization checks, retry limits for exhausted accounts, linked combos, native Responses counting and compaction, and custom date ranges for per-key usage. SQLite remains at schema 8, migration ledger 5. These changes are not part of the published 1.1.2 artifacts.
+
 ## Kitsune Router 1.1.2 — December 23, 2026
 
 [GitHub Release v1.1.2](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) · [Published @bykitsune/router@1.1.2](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2) · [Release notes](https://github.com/ByKitsune/kitsune-router/blob/master/releases/RELEASE_NOTES_v1.1.2.md)

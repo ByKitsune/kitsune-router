@@ -1,5 +1,7 @@
 # Dependency and runtime audit — 2026-11-17
 
+> **Later source, December 28, 2026:** [Current build and dependency checks](2026-12-28-upstream-reconciliation.md#verification).
+
 > For the Bun runtime cutover see [the December 13 audit](2026-12-13-pure-bun.md). Use [the active test guide](../../tests/README.md#install-and-run) to select a verification runtime.
 
 Base checkout: `2ba52e092acf606fef08df6f4dc96f4933af4dad`. The application,

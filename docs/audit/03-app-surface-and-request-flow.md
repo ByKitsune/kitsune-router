@@ -1,5 +1,7 @@
 # 03 — Next.js app surface & request flow
 
+> **Later source, December 28, 2026:** [From compatible model setup to client diagnostics](2026-12-28-upstream-reconciliation.md#operators-and-local-clients).
+
 > **Kitsune Router archive:** dated ZenRouter audit evidence; original names, paths, hashes and results remain historical, not current verification. See [current docs](../INSTALLATION.md) and [migration](../MIGRATION.md).
 
 > The developer workspace now uses browser file selection instead of shared server replay files. For request IDs and the metadata operators can inspect, see [diagnostic logging](../OPERATIONS.md#logging-bounds-and-sharing).

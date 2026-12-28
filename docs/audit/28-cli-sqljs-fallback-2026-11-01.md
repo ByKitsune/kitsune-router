@@ -1,5 +1,7 @@
 # CLI SQL.js fallback package follow-up — 2026-11-01
 
+> **Later source, December 28, 2026:** [Current Bun-only runtime checks](2026-12-28-upstream-reconciliation.md#verification).
+
 > The SQL.js fallback is historical. [Current SQLite ownership and recovery](../MIGRATION.md#sqlite-engine-ownership-and-recovery) require Bun and a verified state backup.
 
 Source base: `7496e20d8fad022b9e7a056e4f71282f8cb22683`. This records a

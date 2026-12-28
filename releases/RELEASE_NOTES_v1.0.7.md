@@ -1,5 +1,7 @@
 # Kitsune Router 1.0.7 — stable publication follow-up
 
+> **Later source, December 28, 2026:** [Launcher and dashboard version reporting](../docs/audit/2026-12-28-upstream-reconciliation.md#operators-and-local-clients).
+
 Date: **2026-11-05**. Root, CLI, tests and documentation versions are synchronized
 to **1.0.7**. This patch carries the 1.0.6 provider/account integrity, catalog,
 translation/SSE, CLI packaging and stable dependency work into the repaired

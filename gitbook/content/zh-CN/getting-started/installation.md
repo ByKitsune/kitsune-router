@@ -11,7 +11,7 @@
 3. 使用原数据路径、挂载和密钥启动新版本。显式 `DATA_DIR` 阻止目录搬迁，但不会跳过数据库升级。未指定时，默认目录为 `~/.kitsune-router`，Windows 为 `%APPDATA%\kitsune-router`。从旧产品搬迁前先看[迁移与回滚](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)。
 4. 从旧版升级到 1.1.2 时，启动程序先创建并验证 SQLite 快照，再迁移到 **schema 8**。为快照、WAL 和索引留出空间。若校验失败，请保留原件并排查，不手改版本号或删除锁文件。升级后检查登录、连接、组合和按密钥统计的用量。
 
-schema 8 将用量记录中的客户端密钥改为掩码和稳定标识，不会清除旧备份或加密整个数据库。1.1.2 之后的 `master` 仍使用 schema 8，升级不会按今天的费率重算既有费用。
+schema 8 将用量记录中的客户端密钥改为掩码和稳定标识，不会清除旧备份或加密整个数据库。1.1.2 之后的 `master` 仍使用 schema 8、迁移记录版本 5。升级不会按今天的费率重算既有费用，也不需要为[按密钥查询用量](/zh-CN/features/quota-tracking/)重建数据库。
 
 ## 1.1.2 启动器
 
@@ -31,7 +31,9 @@ kitsune-router --check-install
 kitsune-router --host 127.0.0.1
 ```
 
-`--check-install` 只检查生产服务文件是否齐全，不启动网关或验证上游账户。启动器默认可能监听所有网络接口，仅本机访问时保留 `--host 127.0.0.1`。用 `bun pm -g ls` 查看全局安装，`bun remove -g @bykitsune/router` 卸载包；不要删除数据目录。
+`--check-install` 只检查生产服务文件是否齐全，不启动网关或验证上游账户。启动器默认可能监听所有网络接口，仅本机访问时保留 `--host 127.0.0.1`。启动后在另一终端访问 `http://127.0.0.1:20128/api/health`，确认服务和存储可用。
+
+停止时在启动它的终端按 `Ctrl+C`，或从托盘退出。不要按端口号终止未知进程。用 `bun pm -g ls` 查看全局安装，`bun remove -g @bykitsune/router` 卸载包；不要删除数据目录。
 
 ## 源码运行
 

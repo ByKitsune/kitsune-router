@@ -1,5 +1,7 @@
 # P09 — Model coverage report (empirical)
 
+> **Later source, December 28, 2026:** [Confirmed inventory and exact retirements](2026-12-28-upstream-reconciliation.md#models-and-availability).
+
 > **Kitsune Router archive:** dated ZenRouter audit evidence; original names, paths, hashes and results remain historical, not current verification. See [current docs](../INSTALLATION.md) and [migration](../MIGRATION.md).
 
 > The [December 22 inventory](2026-12-22-model-pricing.md) counts service routes separately. For an account-specific list, [query the gateway](../INTEGRATIONS.md#discover-a-model) rather than assuming entitlement from this survey.

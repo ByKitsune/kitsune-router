@@ -18,6 +18,12 @@ claude --model my-route
 
 `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1` を設定すると、Claude Code は `/v1/models` を参照し、ID に `claude` または `anthropic` を含むものを `/model` に表示します。`my-route` のように別の名前を付けたコンボは、作成後に `claude --model my-route` で直接選びます。一覧に出ても、すべてのツールや文書形式が使えるとは限りません。
 
+## トークン数とツールの判定を確認する
+
+1.1.2 公開後の `master` で `POST /v1/messages/count_tokens` が返す `input_tokens` は、ゲートウェイで計算したテキストの概算です。応答ヘッダーの `x-kitsune-router-token-count: local-text-estimate` で区別できます。Anthropic が計測した使用量や残りの利用枠ではありません。
+
+対応する Anthropic のネイティブ Messages でツールの安全性を確認する場合は、最初の `stop_reason` で読み取りを止めず、`message_stop` まで待ちます。`safeguard_results` を `tool_use_id` ごとに照合し、拒否と Claude Code 側の権限設定に従ってください。判定がないことや別の提供元からの応答は、Anthropic による許可を意味しません。
+
 ## プロファイルを分ける
 
 ダッシュボードのプリセットは `~/.claude/settings.json` の `env` に設定を追加します。トップレベルの `baseUrl` や `defaultModel` は使いません。変更前にバックアップし、別の接続先の API キーや独自ヘッダーがある場合は専用のプロファイルを用意してください。`CLAUDE_CONFIG_DIR` を使う場合は、Claude Code とゲートウェイの両方に同じ絶対パスを指定します。Claude Desktop の設定は別です。

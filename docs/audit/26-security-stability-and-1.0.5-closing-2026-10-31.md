@@ -1,5 +1,7 @@
 # October 31 security/stability closing and source 1.0.5
 
+> **Later source, December 28, 2026:** [Verification and operational limits](2026-12-28-upstream-reconciliation.md#verification).
+
 > For deployments after 1.0.5, see the [1.0.6–1.0.8 publication record](33-1.0.6-publication-and-registry-verification-2026-11-05.md) and [current upgrade procedure](../MIGRATION.md).
 
 Review date: **2026-10-31, Asia/Jakarta**. Source base:

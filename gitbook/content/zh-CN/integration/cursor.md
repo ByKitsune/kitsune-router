@@ -12,6 +12,8 @@
 
 ## 将 Cursor 作为上游时
 
-当前 `master` 的原生 Cursor 路由会把已声明的工具调用交还给请求客户端。客户端负责审批、执行并按原调用 ID 回传结果；收到 `tool_calls` 不是执行完成。若出现 `unsupported_parameter`，请核对工具选择、输出上限或采样选项，不能假定它们都有原生映射。
+当前 `master` 的原生 Cursor 路由会把已声明的工具调用交还给请求客户端。客户端负责审批、执行并按原调用 ID 回传结果；收到 `tool_calls` 不是执行完成。若出现 `unsupported_parameter`，请核对工具选择、输出上限或采样选项。原生路由也不接受 `reasoning_effort`、`enable_thinking` 或 `thinking_budget`；需要这些控制时，请选择明确支持它们的路由。
+
+若上游 HTTP 状态是 `200` 却没有回答，请检查最终错误和[用量记录](/zh-CN/features/quota-tracking/)。Cursor 的 Connect 协议仍可能在响应体中返回拒绝。空回复不表示上游没有处理请求，不要自动重发。
 
 原生 HTTP/2 路径无法满足必需的代理或中继策略时会拒绝连接，不会自行改为直连。请核对网络策略，必要时选择获准的其他路由。[传输与工具边界](https://github.com/ByKitsune/kitsune-router/blob/master/docs/ARCHITECTURE.md#cursor-agentservice-input-and-tool-handoff) · [其他工具](/zh-CN/integration/other-tools/) · [故障排查](/zh-CN/troubleshooting/)

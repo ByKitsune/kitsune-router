@@ -13,7 +13,11 @@ The current source highlights ByKitsune as the primary official provider. To use
 3. Fetch the catalog for the intended connection. Check the exact ID and service kind: a chat entry cannot establish image or embedding support. On post-1.1.2 source, different keys do not share a live catalog. Check each key's actual access.
 4. Issue a gateway key for clients and optionally add the route to a [combo](/en/features/combos/).
 
-A connection check is not an inference test. Current source avoids paid fallback generations when checking credentials. An unavailable catalog or rate limit may leave the result inconclusive. A separate model test can consume quota or incur charges.
+On post-1.1.2 source, **Test all custom connections (catalog only)** sends no model requests. An unavailable catalog or rate limit may leave a result inconclusive. To check a saved account directly, open **Edit Connection**, enter **Chat Model ID (optional)** where available and choose **Test Model**. It sends a real request on that eligible account, without switching to a sibling. This test and any explicitly selected inference fallback during node setup can consume quota or incur charges.
+
+For a custom chat model on an OpenAI-compatible node, choose **Upstream API** before testing. Select **Chat Completions** or **Responses API** to use one endpoint. **Match Chat and Responses clients** sends each of those protocols to its native endpoint; other clients use the node default. Choose **Provider default** to remove the override. Save before testing.
+
+**Vertex AI:** check the project, location and exact publisher model ID. Reviewed Claude routes use Messages and require an authorized Google OAuth grant, explicit authorized-user credentials or a service account, not a raw API key. Supported open models use publisher-qualified Chat IDs. Neither a model listing nor a project ID grants access. [Claude on Vertex AI](https://docs.cloud.google.com/gemini/platform/models/partner-models/claude/use-claude) · [Open models](https://docs.cloud.google.com/gemini/platform/maas/call-open-model-apis) · [Locations](https://docs.cloud.google.com/gemini/platform/resources/locations)
 
 Never paste provider secrets into a public issue or commit them to config examples. Use an absolute private `DATA_DIR` and keep full backups. A key stored locally is not necessarily encrypted at rest.
 

@@ -1,5 +1,7 @@
 # Provider model retirement enforcement
 
+> **Later source, December 28, 2026:** [Current model shutdown enforcement](2026-12-28-upstream-reconciliation.md#models-and-availability).
+
 > To diagnose an unavailable route, [query current model discovery](../INTEGRATIONS.md#discover-a-model) and check the exact model and service kind. A provider denial is not by itself evidence of a public retirement.
 
 Kitsune Router keeps provider declarations, saved aliases and combos, and usage history. Ordinary discovery and new model pickers exclude deprecated suggestions. An explicit saved route can continue to run before its verified shutdown. At the shutdown cutoff, discovery excludes the retired model even when a saved whitelist, alias, custom declaration or live catalog still names it. An inference request resolves to HTTP 410 `model_retired` before upstream dispatch. A combo can proceed with another member. A combo with only verifiably retired members stays in configuration and leaves public discovery.

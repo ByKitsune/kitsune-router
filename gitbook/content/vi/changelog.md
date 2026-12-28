@@ -2,6 +2,13 @@
 
 ## Chưa phát hành — JavaScript trên `master` sau 1.1.2
 
+**Ngày 28 tháng 12 năm 2026 — chỉ có trong mã nguồn, chưa phát hành.** Nhánh `master` vẫn mang số phiên bản 1.1.2, giữ nguyên schema 8 và sổ theo dõi di chuyển ở mức 5. [Báo cáo đối chiếu và giới hạn kiểm chứng](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-28-upstream-reconciliation.md) không xác nhận cập nhật gói, ảnh container hay hệ thống đang chạy.
+
+- [Usage](/vi/features/quota-tracking/) cho phép so sánh từng khóa gateway theo khoảng ngày tự chọn. Lịch sử phân biệt số 0 đã đo, số liệu còn thiếu và phần chi phí đã biết.
+- Có thể nhóm các [combo đã lưu](/vi/features/combos/) bằng liên kết, chọn giao thức cho từng mô hình tương thích OpenAI và [thử một mô hình trên đúng kết nối](/vi/getting-started/quick-start/). Lần thử này có thể mất phí.
+- Khi mọi tài khoản phù hợp đều được xác nhận hết hạn mức và còn hơn 5 phút mới đến lần đặt lại sớm nhất, [máy khách phải dừng thử lại](/vi/features/smart-routing/).
+- Bổ sung [Ollama Chat](/vi/providers/free/) tại `POST /v1/api/chat`, phân biệt ước tính token Messages với phép đếm trực tiếp của OpenAI và hỗ trợ [cấu hình Pi, Hermes, jcode](/vi/integration/other-tools/) trên máy chạy gateway.
+
 Ngày 25 tháng 12 năm 2026, mã nguồn đã tiếp nhận có chọn lọc các sửa đổi từ việc đối chiếu 9Router và CLIProxyAPI. Đây không phải bản phát hành mới, bản cập nhật của gói 1.1.2 hay thông báo triển khai. Các thay đổi này giữ nguyên schema 8 và không tự định giá lại lịch sử.
 
 - Có thể [tạm dừng một kết nối](/vi/features/smart-routing/) đến giờ địa phương đã chọn. Gateway kiểm tra lại điều kiện sử dụng trước khi thử tiếp, dừng khi có xác nhận tài khoản bị đình chỉ hoặc yêu cầu bị chặn theo chính sách, và không tự gửi lại tác vụ đã được nhận hoặc chưa rõ kết quả.

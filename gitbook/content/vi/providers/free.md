@@ -16,4 +16,8 @@ Khi nhận 429, tôn trọng `Retry-After` và thời điểm đặt lại hạn
 
 ## Ollama Local
 
-Thêm kết nối **Ollama Local** đang hoạt động và kiểm tra mô hình đã cài trên máy chạy Ollama. Khóa phía Ollama là tùy chọn. Với embedding, giữ đúng tên và thẻ mô hình; `/v1/models/embedding` không phải danh sách các tệp đã cài. Với `/v1/audio/speech`, dùng WAV mặc định hoặc PCM thay vì MP3. Nếu không muốn dữ liệu ra ngoài máy, kiểm tra cả địa chỉ dịch vụ, công cụ nén và các tuyến dự phòng. Chi phí phần cứng và vận hành vẫn do bạn chịu.
+Thêm kết nối **Ollama Local** đang hoạt động và kiểm tra mô hình đã cài trên máy chạy Ollama. Khóa phía Ollama là tùy chọn. Với embedding, giữ đúng tên và thẻ mô hình; `/v1/models/embedding` không phải danh sách các tệp đã cài. Với `/v1/audio/speech`, dùng WAV mặc định hoặc PCM thay vì MP3.
+
+Nếu ứng dụng khách dùng giao thức Ollama Chat, trên `master` sau 1.1.2 hãy gửi `POST /v1/api/chat` đến **gateway** bằng khóa gateway. Không dùng `/api/chat` ở gốc. Mặc định phản hồi là NDJSON, mỗi dòng là một đối tượng JSON. Đặt `stream: false` nếu muốn nhận một đối tượng JSON duy nhất.
+
+Giao thức Ollama không bảo đảm mô hình chạy tại chỗ. Nếu không muốn dữ liệu ra ngoài máy, chọn đúng ID thuộc kết nối Ollama Local và kiểm tra cả địa chỉ dịch vụ, công cụ nén và các tuyến dự phòng. Chi phí phần cứng và vận hành vẫn do bạn chịu.

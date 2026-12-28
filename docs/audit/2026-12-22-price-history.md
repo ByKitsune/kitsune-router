@@ -1,6 +1,6 @@
 # Updating usage estimates after a tariff refresh
 
-> Before confirming an update, review [how partial and unknown usage is counted](2026-12-25-upstream-reliability.md#usage-and-prices). A price alone cannot recover an unreported input/output split.
+> Before confirming an update, review [how partial and unknown usage is counted](2026-12-28-upstream-reconciliation.md#usage-and-prices). A price alone cannot recover an unreported input/output split.
 
 Reviewed on 22 December 2026 for the JavaScript and Bun router.
 

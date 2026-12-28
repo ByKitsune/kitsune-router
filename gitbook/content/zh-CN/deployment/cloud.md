@@ -42,7 +42,11 @@ services:
 
 通过防火墙限制入口，启用 HTTPS 和认证，限制上传大小与耗时，并为 SSE 关闭代理缓冲。受信任的本地反向代理须向 `X-Forwarded-For` 追加实际对端地址，不能原样转发客户端提供的值。管理页面和推理 API 分别鉴权，不要公开 Headroom 或 MITM 控制接口。`https://router.example.com/v1` 只是自建地址示例。隧道不会同步数据库或 OAuth 状态。
 
+在 1.1.2 发布后的 `master` 独立服务上，可用 `KITSUNE_ROUTER_HTTP_MAX_IN_FLIGHT_BODY_BYTES` 限制单个进程同时接收的请求体总量。未设置或设为 `0` 时不启用。每个请求按传输字节数计算，`zstd` 另计 8 MiB，`gzip` 或 `x-gzip` 另计 256 KiB。直到响应结束或连接关闭才释放这部分预算，长时间输出的流也会占用预算。预算不足时返回 `503` 和 `Retry-After: 1`。这不是进程内存上限，也不能替代反向代理的单次上传限制。
+
 若 `master` 源码服务频繁断流，先定位所处阶段。`KITSUNE_ROUTER_HTTP_KEEP_ALIVE_MS` 只管相邻请求间的空闲时间，`KITSUNE_ROUTER_MAX_CONNECTING_PER_ORIGIN` 限制同一上游同时新建的连接数；流式请求及 MiniMax Code 等待上游响应头的时间分别由 `KITSUNE_ROUTER_STREAM_HEADERS_TIMEOUT_MS` 和 `KITSUNE_ROUTER_MINIMAX_CODE_HEADERS_TIMEOUT_MS` 调整。这些都不是正在输出的流的总时限。修改进程环境后重启，另查反向代理超时。[运维](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md#transport-budgets) · [迁移](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)
+
+若多个 OAuth 连接集中到期，可用 `KITSUNE_ROUTER_BACKGROUND_REFRESH_MAX_PER_MINUTE` 限制每个进程每分钟启动的后台刷新次数，或用 `KITSUNE_ROUTER_BACKGROUND_REFRESH_JITTER_SECONDS` 将刷新时间随机提前。两项均为可选设置，不改变请求期间的刷新行为，也不延长令牌有效期。
 
 ## 提供商中继
 

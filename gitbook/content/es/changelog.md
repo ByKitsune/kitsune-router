@@ -4,6 +4,8 @@
 
 La rama `master` de JavaScript y Bun mantiene la versión `1.1.2` y el esquema 8 de SQLite. Los cambios posteriores a la etiqueta se identifican por su commit; no forman parte del paquete publicado ni indican un nuevo despliegue. La rama `rust` es independiente.
 
+**28 de diciembre de 2026 · Código fuente sin publicar.** En `master` puedes consultar el uso por clave y por fechas, agrupar combos sin copiar sus miembros y conectar clientes de Ollama Chat a `/v1/api/chat`. El gateway distingue los límites de consumo confirmados de los rechazos de acceso y evita repetir una generación si el proveedor pudo aceptarla. Se mantienen el esquema 8 y la revisión 5 del registro de migraciones. [Alcance y límites de la revisión](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-28-upstream-reconciliation.md)
+
 - En [Providers](/es/features/smart-routing/) puedes pausar la selección de una cuenta hasta una hora local concreta sin cancelar las solicitudes en curso. Las comprobaciones de credenciales se distinguen de las pruebas de modelos, que pueden generar cargos.
 - En [Uso](/es/features/quota-tracking/) puedes revisar una actualización de las estimaciones antes de aplicarla. **Console log** y **Usage → Details** permiten seguir los intentos de una solicitud por su ID exacto si se registraron los detalles.
 - [Token Saver](/es/features/combos/) permite excluir funciones de compresión o instrucciones para combos concretos, incluso anidados. Las reglas solo desactivan funciones.

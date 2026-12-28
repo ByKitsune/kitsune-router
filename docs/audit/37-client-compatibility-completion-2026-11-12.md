@@ -1,5 +1,7 @@
 # Client compatibility and pending-contract completion — 2026-11-12
 
+> **Later source, December 28, 2026:** [Current client configuration and release labels](2026-12-28-upstream-reconciliation.md#operators-and-local-clients).
+
 > For supported client edits, consult [current integration instructions](../INTEGRATIONS.md). Profile ownership and existing-key preservation are distinct from endpoint compatibility.
 
 Base source: `cf3e96de` on top of the signature and complete dashboard/navigation

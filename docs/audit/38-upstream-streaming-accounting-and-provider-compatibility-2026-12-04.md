@@ -1,6 +1,6 @@
 # Upstream streaming, accounting, and provider compatibility — December 4, 2026
 
-> The [latest stream and tool results](2026-12-25-upstream-reliability.md#translation-and-tools) include downstream cancellation, short error bodies and partial usage. The previous test totals remain scoped to this audit.
+> The [latest stream and tool results](2026-12-28-upstream-reconciliation.md#translation-and-tools) include downstream cancellation, short error bodies and partial usage. The previous test totals remain scoped to this audit.
 
 The GitHub survey covers records updated from November 1 at 00:00 WIB through the December 4 collection at about 10:16 WIB. It includes open and closed records, deduplicated by repository and number. 9Router contributed 300 issues and 502 pull requests. CLIProxyAPI contributed 1,149 issues and 1,254 pull requests. The tables record the selected reports checked against Kitsune's HTTP routes, stream translators, and usage pipeline. [9Router issues](https://github.com/decolua/9router/issues) · [CLIProxyAPI issues](https://github.com/router-for-me/CLIProxyAPI/issues) · [Earlier tracker review](2026-12-03-upstream-tracker-evening.md)
 

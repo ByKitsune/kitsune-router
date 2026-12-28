@@ -1,5 +1,7 @@
 # Stable npm dependency refresh and CI repair — 2026-10-31
 
+> **Later source, December 28, 2026:** [Source and CI verification](2026-12-28-upstream-reconciliation.md#verification).
+
 > The [active CI workflow](../../.github/workflows/ci.yml) and [current verification commands](../../tests/README.md#full-verification-gates) supersede the runner assumptions in this repair.
 
 Review date uses **Asia/Jakarta**. Source base:

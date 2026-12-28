@@ -6,7 +6,7 @@ Dùng `bun --version` để kiểm tra **Bun 1.4.4 trở lên**. Cả [bản ph�
 
 1. Dừng gateway, khay hệ thống, các tiến trình phụ trợ và mọi tiến trình ghi SQLite. Sao lưu **toàn bộ** thư mục dữ liệu và các biến môi trường riêng của dịch vụ. Giữ `db/data.sqlite`, `secrets.json`, `machine-id`, `auth/`, `mitm/` và mọi tệp khóa cũ. Không sao chép riêng tệp SQLite đang mở.
 2. Giữ nguyên đường dẫn tuyệt đối `DATA_DIR`, volume và các giá trị `JWT_SECRET`, `API_KEY_SECRET`, `MACHINE_ID_SALT` đang có hiệu lực. Không chạy đoạn tạo khóa cho cài mới. Khi không đặt `DATA_DIR`, lần khởi động đầu có thể sao chép trạng thái đã dừng từ `~/.zenrouter` hoặc `~/.9router` sang `~/.kitsune-router` mà vẫn giữ bản gốc. Không tự hợp nhất hai thư mục.
-3. Chừa dung lượng cho bản sao SQLite được xác minh trước khi nâng cấp. Bản 1.1.2 dùng **schema 8**: lịch sử sử dụng lưu ID và nhãn khóa đã che. Cấu hình và bản sao lưu vẫn có thể chứa thông tin xác thực. Mã nguồn sau 1.1.2 không yêu cầu chuyển đổi lại.
+3. Chừa dung lượng cho bản sao SQLite được xác minh trước khi nâng cấp. Bản 1.1.2 dùng **schema 8**: lịch sử sử dụng lưu ID và nhãn khóa đã che. Cấu hình và bản sao lưu vẫn có thể chứa thông tin xác thực. Mã nguồn ngày 28 tháng 12 sau 1.1.2 giữ nguyên schema 8 và sổ theo dõi di chuyển ở mức 5, không yêu cầu chuyển đổi lại.
 4. Khởi động một bản duy nhất rồi kiểm tra tài khoản, combo, mức sử dụng theo khóa và `/api/health`. Nếu chuyển đổi thất bại, giữ cả bản gốc và bản sao; làm theo [hướng dẫn khôi phục](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md) thay vì xóa khóa bảo vệ hay chỉnh số phiên bản trong SQLite.
 
 ## Trình khởi chạy 1.1.2
@@ -25,11 +25,13 @@ kitsune-router --check-install
 kitsune-router --host 127.0.0.1
 ```
 
-`--check-install` kiểm tra các tệp máy chủ, không thử tài khoản nhà cung cấp. Xem danh sách gói bằng `bun pm -g ls`; gỡ bằng `bun remove -g @bykitsune/router`. Gỡ gói không xóa dữ liệu.
+`--check-install` kiểm tra các tệp máy chủ mà không khởi động dịch vụ. Sau khi chạy lệnh cuối, mở cửa sổ lệnh khác và dùng `curl -fsS http://127.0.0.1:20128/api/health` để kiểm tra máy chủ đang chạy. Cả hai cách đều không thử tài khoản nhà cung cấp. Xem danh sách gói bằng `bun pm -g ls`; gỡ bằng `bun remove -g @bykitsune/router`. Gỡ gói không xóa dữ liệu.
 
 ## Từ mã nguồn
 
 Chọn nhánh `master` và ghi lại mã commit nếu cần các [sửa đổi sau 1.1.2](/vi/changelog/). Chỉ nhìn số phiên bản không phân biệt được mã nguồn này với gói đã phát hành.
+
+Trên mã nguồn này, nếu bạn thay gói trình khởi chạy trong khi máy chủ vẫn chạy, bảng điều khiển có thể hiển thị hai phiên bản khác nhau: gói đã cài và máy chủ đang chạy. Muốn tắt tra cứu phiên bản mới ở cả trình khởi chạy và bảng điều khiển, đặt `KITSUNE_ROUTER_DISABLE_UPDATE_CHECK=1`. Bạn vẫn xem được phiên bản cục bộ. Container không dùng thông báo cập nhật gói npm.
 
 **Đoạn dưới chỉ dành cho cài mới**, dùng shell POSIX và Bun. Máy chủ phát triển không dùng bộ tạo khóa của trình khởi chạy. Muốn đăng nhập bảng điều khiển, cần `JWT_SECRET` ngẫu nhiên dài ít nhất 32 ký tự. Tạo một lần và giữ tệp `kitsune-router.source.env` ngoài thư mục mã nguồn. Nếu tệp đã có, kiểm tra riêng xem nó có thuộc bản cài này không; ví dụ không ghi đè tệp.
 

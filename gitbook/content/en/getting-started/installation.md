@@ -28,6 +28,8 @@ kitsune-router --host 127.0.0.1
 
 The default JavaScript `master` branch includes [changes after the release](/en/changelog/). For the exact published source choose [tag v1.1.2](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) instead. Run from the repository root. Bun uses the committed `bun.lock`; CI and the source container pin Bun 1.4.5.
 
+Record the commit you build. The tag and later checkouts can both display **1.1.2**. On later source, if you replace a packaged launcher while the gateway is running, the sidebar distinguishes **Installed** from **Running**. Restart the intended service before relying on a new feature. Setting `KITSUNE_ROUTER_DISABLE_UPDATE_CHECK=1` at launch skips optional registry checks and notices, not local version reporting. Containers skip npm notices automatically; verify images separately.
+
 **Fresh source installation only** (POSIX shell): `next dev` does not provision secrets like the launcher. Login requires a strong `JWT_SECRET` of at least 32 characters. Generate the external `kitsune-router.source.env` once. Review the path first: this example selects a new absolute `.data` directory and will not relocate an older installation. Never commit, print or shell-source the secret file.
 
 ```bash
@@ -72,6 +74,6 @@ See [source setup](https://github.com/ByKitsune/kitsune-router/blob/master/docs/
 
 - **Default launcher state:** `~/.kitsune-router` or `%APPDATA%\kitsune-router` on Windows. Without `DATA_DIR`, startup can migrate stopped ZenRouter/9Router state by verifying a consistent SQLite snapshot and the copied files. It keeps the originals and refuses to overwrite existing state.
 - **Explicit state:** An absolute `DATA_DIR` skips relocation, not schema updates. Keep `db/data.sqlite`, `secrets.json`, `machine-id`, `auth/`, `mitm/` and the effective `JWT_SECRET`, `API_KEY_SECRET` and `MACHINE_ID_SALT` together. A database export alone cannot restore installation keys or trusted roots.
-- **First 1.1.2 startup:** Bun's built-in `bun:sqlite` upgrades older supported databases to [schema 8](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md#schema-8-client-keys-in-usage-records). Allow space for a verified rollback snapshot and replacement index. Don't open the upgraded database with an older writer.
+- **First 1.1.2 startup:** Bun's built-in `bun:sqlite` upgrades older supported databases to [schema 8](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md#schema-8-client-keys-in-usage-records). The December 28 source still uses schema 8 and migration ledger 5. Allow space for a verified rollback snapshot and replacement index. Don't open the upgraded database with an older writer.
 
 Check `/api/health`, sign in and verify saved providers, keys and usage before resuming traffic. See [quick start](/en/getting-started/quick-start/) or [container deployment](/en/deployment/cloud/).

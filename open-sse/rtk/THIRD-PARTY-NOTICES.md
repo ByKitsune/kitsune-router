@@ -12,6 +12,10 @@ Before Caveman 3.0.0, the parts of the repository outside the Engine-linked runt
 
 The full [Apache License, Version 2.0](LICENSE-APACHE-2.0) accompanies these adaptations.
 
+## Gateway integration
+
+The [request and tool translation notes](../../docs/audit/2026-12-28-upstream-reconciliation.md#translation-and-tools) describe the gateway's treatment of tool arguments, partial replies and native state. Those protocol decisions belong to Kitsune Router, independently of the filter versions and licenses recorded here.
+
 ## MIT license notices
 
 The Ponytail-inspired prompt projection is a modified adaptation. [Original Ponytail MIT license](https://github.com/DietrichGebert/ponytail/blob/4b36f09c2754e7663f93afe1ee8b79b684e59356/LICENSE)

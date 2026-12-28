@@ -8,15 +8,15 @@ O Kitsune Router é um gateway local de IA mantido e patrocinado pela [ByKitsune
 
 ## Provedor oficial ByKitsune
 
-A ByKitsune aparece em destaque no painel, mas o uso é opcional. Em **Providers → Connect ByKitsune**, adicione uma chave do [painel da ByKitsune](https://bykitsune.com/dashboard?tab=keys) e escolha **Fetch Models**. Use as rotas `bykitsune/<model-id>` do catálogo disponível para essa chave. A API do provedor (`https://api.bykitsune.com/v1`, autenticação Bearer) é diferente da API local que você configura nos clientes.
+Na `master`, a ByKitsune aparece em destaque no painel, mas o uso é opcional e não altera a prioridade das rotas. Em **Providers → Connect ByKitsune**, adicione uma chave do [painel da ByKitsune](https://bykitsune.com/dashboard?tab=keys) e escolha **Fetch Models**. Use as rotas `bykitsune/<model-id>` do catálogo disponível para essa chave. A API do provedor (`https://api.bykitsune.com/v1`, autenticação Bearer) é diferente da API local que você configura nos clientes.
 
 ## Publicação e instalação
 
-O **Kitsune Router 1.1.2** foi publicado em 23 de dezembro de 2026 no [GitHub](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) e está disponível no [registro npm](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2). As correções posteriores da branch JavaScript `master` não fazem parte desse pacote. Não houve nova publicação nem implantação dessas correções.
+O **Kitsune Router 1.1.2** foi publicado em 23 de dezembro de 2026 no [GitHub](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) e está disponível no [registro npm](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2). As [mudanças posteriores na `master`](../docs/audit/2026-12-28-upstream-reconciliation.md) não fazem parte desse pacote. Não houve nova publicação nem implantação dessas mudanças. Para testá-las, execute o código-fonte JavaScript e anote o commit: o número da versão continua sendo 1.1.2.
 
 ### Instalação
 
-**Já usa o gateway?** Antes de instalar ou iniciar a nova versão, pare o gateway e todos os processos que gravam no banco. Faça um backup privado de **todo** o diretório de dados. Mantenha o caminho absoluto de `DATA_DIR` e os valores em uso de `JWT_SECRET`, `API_KEY_SECRET` e `MACHINE_ID_SALT`. Siga o [guia de migração](../docs/MIGRATION.md) ou o de [atualização pelo código-fonte](../docs/audit/2026-12-22-js-router.md#updating-a-running-source-installation). Não gere novos segredos.
+**Já usa o gateway?** Antes de instalar ou iniciar a nova versão, pare o gateway, os processos auxiliares e todos os processos que gravam no banco. Faça um backup privado de **todo** o diretório de dados e dos arquivos de segredos externos. Mantenha o caminho absoluto de `DATA_DIR` e os valores em uso de `JWT_SECRET`, `API_KEY_SECRET` e `MACHINE_ID_SALT`. Siga o [guia de migração](../docs/MIGRATION.md) ou o de [atualização pelo código-fonte](../docs/audit/2026-12-22-js-router.md#updating-a-running-source-installation). Não gere novos segredos.
 
 Para instalar e executar o gateway, use **Bun >=1.4.4** (`bun --version`), com o módulo nativo `bun:sqlite`. O npm é o registro de pacotes, não o instalador. Não há mais suporte ao Node.js. Por padrão, o inicializador pode escutar em todas as interfaces. Para restringir o acesso à própria máquina, escolha uma opção:
 
@@ -66,11 +66,11 @@ bun --env-file="$kitsune_env" run dev --hostname 127.0.0.1
 
 ## Integração
 
-Acesse `http://127.0.0.1:20128/dashboard`, conecte um provedor autorizado e crie uma **chave do gateway** para o cliente. Não use a chave do provedor no cliente. Antes de liberar acesso remoto, defina um `INITIAL_PASSWORD` forte, exija chaves de API e use HTTPS com autenticação.
+Antes de liberar acesso remoto, defina um `INITIAL_PASSWORD` forte, exija chaves de API e use HTTPS com autenticação. Acesse `http://127.0.0.1:20128/dashboard`. Em **Providers**, conecte uma conta que você tenha permissão para usar por meio do gateway. Em **Endpoint → API Keys**, crie uma **chave do gateway** para o cliente. Não repasse a chave do provedor nem o token OAuth.
 
-**O Google pode suspender ou banir permanentemente uma conta** pelo uso do OAuth do Gemini CLI ou do Antigravity em um gateway de terceiros. Os dois perfis vêm desativados e exigem [aceitação explícita do risco](../docs/audit/2026-12-22-js-router.md#google-oauth-risk).
+**O Google pode suspender ou banir permanentemente uma conta** pelo uso do OAuth do Gemini CLI ou do Antigravity em um gateway de terceiros. Os dois perfis vêm desativados. A [aceitação explícita do risco](../docs/audit/2026-12-22-js-router.md#google-oauth-risk) na inicialização vale para todas as contas salvas e novas do perfil escolhido. Isso não equivale a uma autorização do Google. As chaves da API Gemini e a autorização do Vertex AI são independentes dessa escolha.
 
-A URL base do cliente é `http://127.0.0.1:20128/v1`. Consulte `GET /v1/models` com a chave do gateway e use o ID exato de um modelo habilitado ou crie o combo `my-route` do exemplo. O endpoint `/api/health` não comprova acesso ao provedor. Testar um modelo pode gerar cobrança.
+Para clientes compatíveis com OpenAI, use a URL base `http://127.0.0.1:20128/v1`. Consulte `GET /v1/models` com a chave do gateway como token Bearer e use o ID exato de um modelo de chat ou crie o combo `my-route` do exemplo. Nem o catálogo nem o endpoint `/api/health` comprovam que a conta tem acesso ao modelo. Testar um modelo pode gerar cobrança.
 
 O executável é **`kitsune-router`** e o identificador do provedor no cliente é **`kitsunerouter`**. No Codex, incorpore o trecho abaixo a `~/.codex/config.toml` sem substituir as demais configurações:
 
@@ -89,9 +89,13 @@ No ambiente do Codex, atribua a chave emitida a `KITSUNE_ROUTER_API_KEY`. Para o
 
 ### Operação na `master` após a versão 1.1.2
 
+- **Escolher a API por modelo:** ao editar um modelo de chat personalizado em um nó compatível com OpenAI, abra **Upstream API**. Você pode fixar **Chat Completions** ou **Responses API**. **Match Chat and Responses clients** mantém o protocolo dos clientes Chat e Responses e usa o padrão do nó para os demais. **Provider default** remove a escolha específica do modelo. Salve antes de testar. A URL base e a chave do nó não mudam.
+- **Configurar o Pi:** em **CLI Tools → Pi**, selecione modelos individuais ou use **Add all active models**. Confira o destino, a chave e os limites dos modelos antes de aplicar as alterações. Faça primeiro um backup de `~/.pi/agent/models.json` ou do arquivo `models.json` no diretório absoluto indicado por `PI_CODING_AGENT_DIR`. O painel altera o arquivo na máquina que executa o gateway.
+- **Conectar um cliente Ollama:** use `POST /v1/api/chat` com a chave do gateway, não `POST /api/chat`. Por padrão, a resposta vem em um fluxo NDJSON. Com `stream: false`, você recebe um único objeto JSON.
 - **Reservar uma conta:** em **Providers → Edit Connection → Pause routing until**, escolha um horário futuro no fuso do navegador. Limpe o campo para retomar antes do prazo. A pausa só afeta novas requisições. Não cancela as que já foram enviadas nem remove outros limites.
 - **Investigar uma falha:** guarde o `x-request-id`. Se o registro de detalhes já estava ativo, procure o ID exato em **Console log** ou **Usage → Details** para conferir as tentativas e o caminho do combo. [Como rastrear uma requisição](../docs/OPERATIONS.md#trace-a-failed-request).
-- **Decidir se vale repetir:** uma transmissão pode falhar mesmo após um HTTP 200. Se não souber se o provedor aceitou a geração, confira o histórico e as cobranças antes de reenviar. Não troque de conta para contornar uma restrição de acesso.
+- **Evitar cobranças duplicadas:** a transmissão pode falhar mesmo após um HTTP 200. Se já houve saída ou custo, ou se não está claro se o provedor aceitou o pedido, o gateway não repete a geração em outra conta ou em outro membro do combo. Respeite `x-should-retry: false` e confira o histórico e as cobranças do provedor antes de fazer uma nova requisição. Não troque de conta para contornar uma restrição de acesso.
+- **Conferir o uso por chave:** em **Usage → Select API key**, filtre as [requisições armazenadas](../docs/OPERATIONS.md#per-key-usage-reports) pelo `keyId`, nunca pela chave secreta. Em **Custom**, escolha de 1 a 60 dias corridos, incluindo as duas datas, até hoje no fuso do gateway. Se o provedor informar só o total de tokens, as quantidades de entrada e saída ficam desconhecidas, não zeradas. Diferencie as cobranças informadas pelo provedor, os créditos consumidos e as estimativas por tarifa.
 
 ## Migração e segurança
 

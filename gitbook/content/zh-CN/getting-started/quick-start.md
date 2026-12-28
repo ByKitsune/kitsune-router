@@ -37,4 +37,6 @@ curl -i http://localhost:20128/v1/chat/completions \
 
 检查回复和 [Usage 用量](/zh-CN/features/quota-tracking/)。若中途断开，保留响应头中的 `x-request-id` 并先[排查](/zh-CN/troubleshooting/)，不要直接重发。
 
+如果你运行的是 **1.1.2 发布后的 `master` 源码**，想单独检查某个账户，可以改用 **Providers → Edit Connection**。先保存连接，再在 **Chat Model ID (optional)** 填上游列出的模型 ID，**不加网关路由前缀**。选择 **Test Model** 会向符合条件的这个账户发送一次可能计费的聊天请求，不会换账户。上面的 `curl` 示例和实际客户端则仍需完整路由 ID 或组合名。
+
 OpenAI 兼容客户端的基址为 `http://localhost:20128/v1`。自定义提供商标识是 **`kitsunerouter`**，启动命令是 **`kitsune-router`**。接下来可配置 [Codex CLI](/zh-CN/integration/codex/) 或 [Claude Code](/zh-CN/integration/claude-code/)。

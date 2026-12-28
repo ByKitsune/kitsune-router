@@ -1,5 +1,7 @@
 # Kitsune Router 1.0.5 — 2026-10-31 source closing
 
+> **Later source, December 28, 2026:** [Current source checks and limitations](../docs/audit/2026-12-28-upstream-reconciliation.md#verification).
+
 Source packages are synchronized to **1.0.5**. This closes the October source
 work on provider compatibility, model discovery, pricing/usage accuracy and
 smoother dashboard navigation, plus a final security/resource/error audit.

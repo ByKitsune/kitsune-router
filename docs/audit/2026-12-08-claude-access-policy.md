@@ -1,5 +1,7 @@
 # Claude OAuth access decisions
 
+> **Later source, December 28, 2026:** [Claude shared limits and credits](2026-12-28-upstream-reconciliation.md#routing-and-retries).
+
 > For operator action on a hold, an organization policy or a rejected grant, use [access restrictions](../OPERATIONS.md#provider-access-decisions). Ordinary quota exhaustion does not authorize a new sign-in.
 
 CLIProxyAPI has recorded structured OAuth refresh errors for a Claude account on hold. Kitsune recognizes HTTP 400 `invalid_grant` with the exact hold reason or the official restricted-account URL. It stops use of that credential and stores a fixed diagnostic. Editing the connection or receiving an older successful response cannot reopen it. Resolve an account hold or an organization access restriction with Anthropic. [CLIProxyAPI #8797](https://github.com/router-for-me/CLIProxyAPI/issues/8797) · [Pinned implementation](https://github.com/router-for-me/CLIProxyAPI/commit/e171b9ec8d62b6053ab682a572f62e6772b28faf)

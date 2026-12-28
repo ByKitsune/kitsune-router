@@ -1,5 +1,7 @@
 # Stability and translator latency follow-up — 2026-10-31
 
+> **Later source, December 28, 2026:** [Current parser and stream measurements](2026-12-28-upstream-reconciliation.md#translation-and-tools).
+
 > The [benchmark instructions](../../tests/README.md#local-translator-latency-benchmark) now use Bun. Compare identical input and output fixtures before interpreting historical latency changes.
 
 Review date uses Asia/Jakarta. Fork base: `81765193a491a262e6aabaaa2aa27198a68e35bf`.

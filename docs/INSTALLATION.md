@@ -6,7 +6,7 @@
 
 The `@bykitsune/router` 1.1.2 package includes the production server and requires Bun >=1.4.4. The linux/amd64 image `ghcr.io/bykitsune/kitsune-router` has an independent publication workflow. Check its tag and digest separately. [npm package](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2) · [1.1.2 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2)
 
-The source branch has [changes after the 1.1.2 tag](audit/2026-12-25-upstream-reliability.md). To test them, use a [source checkout](#source-checkout) and record its commit. The package version alone does not identify a source build. Updating a checkout does not replace an installed launcher or running container.
+The source branch has [changes after the 1.1.2 tag](audit/2026-12-25-upstream-reliability.md), including [later installer, launcher and dashboard changes](audit/2026-12-28-upstream-reconciliation.md#operators-and-local-clients). To test them, use a [source checkout](#source-checkout) and record its commit. The package version alone does not identify a source build. Updating a checkout does not replace an installed launcher or running container.
 
 ### Historical distribution records
 
@@ -112,7 +112,7 @@ The gateway requires the built-in `bun:sqlite` driver and the Bun runtime; there
 
 Node.js/npm installation is no longer supported. Existing Node-based installations must move their state to a Bun (>=1.4.4) install (see [Migration and recovery](MIGRATION.md)); `KITSUNE_ROUTER_RUNTIME` is no longer consulted.
 
-The current source CLI can also launch the completed root standalone build:
+The current source CLI can also launch the completed root standalone build. Before the final command, supply the same absolute `DATA_DIR` and private settings in the launch environment. `--no-env-file` does not load the external file used above.
 
 ```bash
 bun install --frozen-lockfile
@@ -126,10 +126,9 @@ creating state, generating secrets, starting the gateway or calling an upstream.
 Version 1.1.1 includes this check. Normal CLI startup keeps its documented private
 secret setup. A version response alone does not establish a usable server build.
 
-The installer requires Bun (installing it when allowed), tries the published CLI before the source build, and rejects `--runtime node` with a migration message. The source path stops on locked dependency or build failure. `--no-build`
-requires a completed existing production bundle; it does not enable development
-mode. A failed clone/build remains on disk for diagnosis. Review its error and
-retry after fixing it; preserve operator changes and state.
+**Choosing the installer channel.** The current [`install.sh`](../install.sh) tries `bun add -g @bykitsune/router` first, then falls back to source if global installation fails. This is not a pin to 1.1.2. Use the [pinned launcher commands](#launcher-112) for that release, or `--source` to skip the registry package. `--skip-deps` disables automatic system dependency installation; `--runtime node` is rejected.
+
+For source, `--branch` defaults to `master` and `--dir` selects the checkout, not `DATA_DIR`. Use a new or empty directory, or a clean checkout already on the requested branch. The installer only fast-forwards; it will not switch branches, stash local changes or retry a missing branch against the default. If it stops, preserve local work and resolve the reported conflict before retrying. A failed clone or build stays on disk for diagnosis. Locked dependency or build failures stop installation. `--no-build` requires an existing production bundle; it does not enable development mode or check that the bundle matches the new commit.
 
 The Bun installer pins the wrapper to the selected Bun executable and installed CLI entry point. Verification invokes the launcher users will run. Source verification also requires `--check-install`. That verifies the installation layout, not provider authorization or a particular platform's tray behavior.
 
@@ -147,15 +146,21 @@ On current `master`, a service manager can run the built checkout without a desk
 bun --no-env-file cli/cli.js --foreground --host 127.0.0.1 --no-browser --skip-update
 ```
 
-Supply the existing absolute `DATA_DIR` and secrets in the service environment. The supervisor owns restarts. Do not combine `--foreground` with `--tray`. A bind conflict is a startup failure, not authorization to close the listener. Identify the existing service before stopping it. Send a normal termination signal and allow the [shutdown window](OPERATIONS.md#transport-budgets) before escalation.
+Supply the existing absolute `DATA_DIR` and secrets in the service environment. The supervisor owns restarts. Do not combine `--foreground` with `--tray`. To keep the interactive terminal but disable tray setup, use `--no-tray` instead of `--foreground`. A bind conflict is a startup failure, not authorization to close the listener. Identify the existing service before stopping it. Send a normal termination signal and allow the [shutdown window](OPERATIONS.md#transport-budgets) before escalation.
+
+For the standalone server, `KITSUNE_ROUTER_HTTP_BODY_DEADLINE_MS` is an absolute upload deadline (30 seconds by default), not a stream timeout. The optional `KITSUNE_ROUTER_HTTP_MAX_IN_FLIGHT_BODY_BYTES` budget is per process, disabled at zero or unset. It counts encoded uploads plus decoder space until responses finish or disconnect. Capacity exhaustion returns 503 with `Retry-After: 1`; exceeding a single request's size or read deadline returns 413 or 408 respectively. Size this separately from process memory and [upstream response deadlines](OPERATIONS.md#transport-budgets).
 
 ### Updates and shutdown on current source
 
+**Check what is running before updating.** `kitsune-router --version` identifies the launcher on your path. In a packaged installation, each dashboard version request reads the installed `@bykitsune/router` version even when the registry result is cached. If **Installed** and **Running** differ, check who replaced the package and restart through the original service manager rather than installing again. A source build reports its bundled version. Images built from this checkout skip npm notices and do not query GHCR; [verify the digest separately](../DOCKER.md#run-a-verified-image).
+
+`--skip-update` skips only the interactive launcher's optional registry check. Set `KITSUNE_ROUTER_DISABLE_UPDATE_CHECK=1` in the launch environment to disable checks and notices in both the launcher and dashboard. Local version reporting still works. A failed lookup also produces no notice, so verify the installed version independently.
+
 A dashboard shutdown request targets the current server, not every process using the same port. HTTP 202 acknowledges the request. It does not establish that the server has stopped. If the result is uncertain, check the running process before issuing another command.
 
-Automatic replacement requires the supported global Bun launcher with a separate state directory. A source checkout, externally supervised service, local installation or installation with state inside the package needs a manual update. Back up the private `DATA_DIR`, stop the relevant service, update by its original installation method and verify readiness after restart. Do not run a second instance to force a listener off the port.
+Automatic replacement requires the supported global Bun launcher with a separate state directory. A source checkout, externally supervised service, local installation or installation with state or `.env` files inside the package needs a manual update. Stop the relevant service, back up the entire private `DATA_DIR` and external settings, update by the original installation method and verify readiness after restart. Do not run a second instance to force a listener off the port.
 
-For a supported update, the launcher waits for its own server to drain. Treat the returned `statusToken` as a temporary secret. The loopback status request to `http://127.0.0.1:20129/update/status` requires it as a bearer token, not as a URL parameter. A rejected installation or an unconfirmed listener after restart can require manual recovery. Do not assume the new version is running from HTTP 202 alone.
+For a supported update, the launcher checks the installed version before and after draining its own server. If the version changes or another process claims the address, installation stops. Success requires the replacement to confirm its version, bind address, port and requested tray mode. Treat the returned `statusToken` as a temporary secret. The loopback status request to `http://127.0.0.1:20129/update/status` requires it as a bearer token, not as a URL parameter. A rejected installation or an unconfirmed listener after restart can require manual recovery. Do not assume the new version is running from HTTP 202 alone.
 
 ## First configuration
 
@@ -172,6 +177,8 @@ curl http://localhost:20128/v1/models \
 ```
 
 `KITSUNE_ROUTER_API_KEY` here is a **client-side environment variable holding an issued gateway key**, not a server setting that creates one. A health response checks gateway/storage health, not upstream inference or entitlement.
+
+On current `master`, [the interactive CLI](../cli/README.md#editing-combos-in-the-current-terminal-ui) saves combo members in selection order, including repeats. Changing the dashboard display order does not change fallback priority. If an edit or deletion returns 409, reload and review the saved combo before trying again.
 
 ## State and upgrades
 

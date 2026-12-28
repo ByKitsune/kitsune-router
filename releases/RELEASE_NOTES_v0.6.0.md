@@ -1,5 +1,7 @@
 # 🌿 ZenRouter v0.6.0 — Full Dependabot Remediation, Web Fetch Providers, Theme Pre-Hydration & Complete Localization
 
+> **Later source, December 28, 2026:** [Provider and dashboard controls](../docs/audit/2026-12-28-upstream-reconciliation.md#operators-and-local-clients).
+
 > **Kitsune Router archive:** original ZenRouter release record; old names/artifacts and dated verification are preserved, not republished as Kitsune 0.x. Use [current docs](../docs/INSTALLATION.md) and [migration](../docs/MIGRATION.md).
 > Earlier: [0.5.63 — SSRF and redirect checks](RELEASE_NOTES_v0.5.63.md). The [0.6.1 hotfix](RELEASE_NOTES_v0.6.1.md) addresses the Translator editor's content security policy.
 

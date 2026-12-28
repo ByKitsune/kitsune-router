@@ -1,5 +1,7 @@
 # Kitsune Router 1.0.8 — runtime retention and publication-readback follow-up
 
+> **Later source, December 28, 2026:** [Current launcher and operator controls](../docs/audit/2026-12-28-upstream-reconciliation.md#operators-and-local-clients).
+
 Date: **2026-11-05**. Version **1.0.8** fixes managed runtime dependency retention
 and extends bounded registry readbacks. Publication requires full exact-source
 CI and a normally installed final-candidate smoke. See the [publication receipt](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)

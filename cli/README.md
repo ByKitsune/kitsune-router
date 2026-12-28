@@ -43,6 +43,8 @@ No ByKitsune account or prescribed provider order is required. Local-first does 
 
 ## Launcher options
 
+These options are for the pinned 1.1.2 package. For the additional flags on `master`, see [the source launcher](#supervised-launcher-in-a-source-checkout).
+
 ```text
 Usage: kitsune-router [options]
 
@@ -90,10 +92,24 @@ bun --no-env-file cli/cli.js --check-install
 bun --no-env-file cli/cli.js --foreground --host 127.0.0.1 --skip-update
 ```
 
-- `--foreground` (alias `--supervised`) forwards server logs and disables the tray, terminal menu and internal restarts. The supervisor owns restarts. Do not combine it with `--tray`. A noninteractive launch also skips the UI by default; use `--log` for server output if not using `--foreground`. `--skip-update` does not select a tray.
+- `--foreground` (alias `--supervised`) forwards server logs and disables the tray, terminal menu and internal restarts. The supervisor owns restarts. Do not combine it with `--tray`. A noninteractive launch also skips the UI by default; use `--log` for server output if not using `--foreground`.
+- `--no-logs` discards worker stdout and stderr even in the foreground. It conflicts with `--log` and does not hide the worker's failure status or disable usage accounting. `--smol` asks Bun to collect garbage more often in the server process; it is not a memory limit.
+- For an interactive terminal without a tray, use `--no-tray` (alias `--disable-tray`). It overrides `TRAY_MODE=1`, removes **Hide to Tray** and conflicts with `--tray`. `--skip-update` does not select a tray.
 - A busy address is a startup error. This source launcher does **not** kill an existing listener or trust a PID file as proof of ownership. Identify the owner. Stop your own service normally during a planned upgrade, or use a free `--port` and independent state for a separate evaluation.
 - On exit the launcher requests a managed drain over private IPC. The server has `KITSUNE_ROUTER_SHUTDOWN_DEADLINE_MS` (15 seconds by default) to drain HTTP, flush accounting and close SQLite. Allow at least five extra seconds in the supervisor. Forced termination of a stuck owned child tree reports failure. [Transport and shutdown budgets](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md#transport-budgets)
-- A missing tray permission or failed three-second readiness handshake leaves the gateway running. **Hide to Tray** requires a ready tray and does not enable login startup. [Synthetic lifecycle checks](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/docs/audit/2026-11-17-upstream-reconciliation.md) do not establish native Windows shutdown or Windows/macOS tray behavior.
+- Missing tray permissions or a failed three-second readiness check at startup leave the server running. **Hide to Tray** requires a ready tray and does not enable login startup. On Linux and Windows, hiding drains the old server and waits for the background launcher to confirm both the listener and tray. If that handoff fails, check whether the gateway needs a manual restart. Opting into login startup separately saves the resolved `DATA_DIR`, bind address and port. [Synthetic lifecycle checks](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/docs/audit/2026-11-17-upstream-reconciliation.md) do not establish native Windows shutdown or Windows/macOS tray behavior.
+
+### Version checks on current source
+
+`--version` reports the launcher you invoked, not the worker already serving requests. With a packaged launcher, the dashboard compares the installed `@bykitsune/router` package with the registry. If a manual replacement changed the package on disk, reload the dashboard to see **Installed** and **Running** separately. Restart through the service that owns the gateway to activate the replacement. A source build needs its commit ID; an image needs its digest.
+
+`--skip-update` skips only the interactive launcher's registry lookup. Tray and supervised launches already skip that lookup. Set `KITSUNE_ROUTER_DISABLE_UPDATE_CHECK=1` in the launch environment to suppress both launcher and dashboard update checks while keeping local version reporting. Choosing **Update** in the terminal shows an installer command and exits; it does not run the installer. Use your original installation method after backing up.
+
+### Editing combos in the current terminal UI
+
+Choose **Terminal UI → Combos → Create New Combo**. Enter a name, then select at least two model numbers in the order you want. `done` saves the full provider/model IDs, including nested paths and repeated selections; `cancel` abandons creation. For ordered fallback the first entry has priority. Rearranging combo cards in the browser does not change this chain.
+
+In **Edit Combo**, selecting models replaces the chain. To rename only, enter the new name and leave the model picker without adding any models. Edits and deletions use the revision you reviewed. On **HTTP 409**, reload the list and compare the current name and members before retrying. Renaming a linked child can change its parent even if nobody edited the parent directly.
 
 ## Historical releases
 

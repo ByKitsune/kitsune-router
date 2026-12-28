@@ -11,6 +11,8 @@ Moving an existing installation? Follow [Moving to Kitsune Router](MIGRATION.md)
 before starting the new gateway. The records below document the original rename
 and publication attempts. They are not current installation or recovery commands.
 
+For a local client upgrade, review the [profile rules](audit/2026-12-28-upstream-reconciliation.md#operators-and-local-clients) before applying a new endpoint. Keep unrelated providers, named profiles and model overrides. A credential stored for one destination is not authorization to copy it to a new origin. The legacy names in the publication record are not aliases for a new client entry.
+
 **Historical 1.0.8 publication.** The [publication receipt](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)
 records publication on GitHub, npm and canonical GHCR, original-byte integrity,
 provenance and successful public-package installation/runtime checks. GHCR

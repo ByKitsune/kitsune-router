@@ -49,6 +49,12 @@ The app first resolves aliases/combos and selects an account in `src/sse/`. `han
 - Treat `services/providerAccess.js` and the provider-specific policy modules as the authority for structured refusals. Only trusted metadata may reach a credential-bound status write. Never inspect a prompt, tool result or echoed example for a restriction or authorization. Do not rotate identities around a denial.
 - Keep native cumulative usage together until the complete report is known. Prefer measured counters over estimates and preserve genuine zero, total-only and unknown amounts. A terminal tool event or cancellation must not duplicate or erase an incurred attempt. [Focused checks](../tests/README.md#regression-coverage)
 
+### Verifying an attempt
+
+- A compatibility model can select Chat, Responses or client-matched dispatch. Resolve that choice before translating tools, reasoning or limits. Input counting and compaction are distinct operations; neither may silently become an ordinary generation.
+- Treat first-frame refusals, accepted streams and confirmed account restrictions separately. Once delivery, output or payment is uncertain, keep the original failure and measured counters. A successful client terminal remains successful when the client closes before transport EOF.
+- Bind late receipts to their generation, not just a nearby SSE event. Retain private invalid/partial accounting evidence internally without manufacturing public zeroes. Verify both the consumed stream and buffered JSON paths. [Cross-provider cases](../docs/audit/2026-12-28-upstream-reconciliation.md#translation-and-tools)
+
 ## How to add
 
 - **Provider**: copy `providers/REGISTRY_TEMPLATE.js` → `providers/registry/{id}.js`, declare its models in that entry, and add its import and array entry to `providers/registry/index.js`. Preserve intentionally hidden entries. Generic providers need no executor (DefaultExecutor handles OpenAI-compatible APIs).

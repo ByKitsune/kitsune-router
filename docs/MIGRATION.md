@@ -5,8 +5,11 @@ package is `@bykitsune/router`, and its command is `kitsune-router`.
 
 Use the [published 1.1.2 launcher](INSTALLATION.md#launcher-112) or pin an exact
 source commit. The [later reliability changes](audit/2026-12-25-upstream-reliability.md)
-retain schema 8. Do not replay the key-history conversion, regenerate
-installation secrets or apply a historical pricing update as part of a restart.
+and [December 28 work on master](audit/2026-12-28-upstream-reconciliation.md)
+retain **schema 8, migration ledger 5**. An installation already at those stamps
+does not need another key-history conversion, a daily usage rebuild or a price
+rewrite. Keep the installation secrets. Older state still follows the
+[verified upgrade path](#sqlite-schema-upgrades).
 
 ## Automatic local-data migration
 
@@ -14,7 +17,9 @@ installation secrets or apply a historical pricing update as part of a restart.
    against the same state.
 2. Back up the **entire** old data directory, not just `db/data.sqlite`. Include
    `secrets.json`, `machine-id`, `auth/`, and `mitm/`; they contain the keys needed
-   to read existing credentials and certificates. Keep the backup private.
+   to read existing credentials and certificates. A v2 MITM password requires
+   the matching `auth/mitm-password.key`. A database export alone cannot restore
+   it. Keep the backup private.
 3. Install/start Kitsune Router. If there is no new data directory, it discovers
    `~/.zenrouter` (or older `~/.9router`) and migrates into `~/.kitsune-router`.
    Windows uses the corresponding directories under `%APPDATA%`.
@@ -39,7 +44,7 @@ ownership/lock files without confirming the old process has stopped.
 | --- | --- |
 | `DATA_DIR=/absolute/path` | Keep using that exact state directory, without relocating it. Back it up first. |
 | `KITSUNE_ROUTER_MIGRATE_FROM=/absolute/legacy/path` | Select the source when multiple legacy installations exist or it was stored elsewhere. |
-| `KITSUNE_ROUTER_MIGRATION=skip` | Start a separate fresh installation; leave old files alone. |
+| `KITSUNE_ROUTER_MIGRATION=skip` | Skip legacy discovery and copying. Use the default target if it exists, or start fresh there if absent. This does not erase existing state or skip SQLite schema checks. |
 
 An existing new data directory is never merged or overwritten. Runtime binaries,
 dependency caches, temporary files, stale PID/socket files and updater logs are
@@ -54,7 +59,7 @@ permissions; they are not treated as disposable dependencies.
 An explicitly selected migration source must not be silently ignored: a
 conflicting existing target (including secrets-only state) refuses startup.
 An already completed migration may reopen only when its recorded source matches
-the selected source; `DATA_DIR` and the explicit `MIGRATION=skip` option remain
+the selected source; `DATA_DIR` and the explicit `KITSUNE_ROUTER_MIGRATION=skip` option remain
 authoritative. Keep the private migration record with the migrated installation.
 
 For SQLite migration use the Bun runtime with its native `bun:sqlite` module.
@@ -62,12 +67,14 @@ There is no unsafe raw-file fallback if that snapshot API is unavailable.
 Keep the old gateway stopped throughout migration: an older process does not
 understand the new migration lock. Ownership and content are checked repeatedly,
 but the source lock cannot stop an unmodified old binary from being restarted.
-Windows requires a clean shutdown with no leftover WAL; macOS fails closed if
-open-file ownership cannot be established. Linux tests and synthetic platform
-fixtures do not establish behavior on native Windows or macOS.
-On restricted Linux systems, an unreadable same-user/root process descriptor
-also prevents automatic relocation: permissions are not evidence of a stopped
-database. After stopping the old gateway and taking a verified full backup,
+Windows relocation requires a clean shutdown with no leftover WAL file, even
+an empty one. macOS refuses relocation if open-file ownership cannot be
+established. Linux tests and synthetic platform fixtures do not establish
+behavior on native Windows or macOS.
+On restricted Linux systems, an unreadable process descriptor for the same
+user (including root when running as root) also prevents automatic relocation:
+permissions are not evidence of a stopped database. After stopping the old
+gateway and taking a verified full backup,
 either resolve inspection permissions through an operator-reviewed maintenance
 session or keep using the old state in place with an explicit absolute
 `DATA_DIR`. Do not remove this safeguard or delete state to force migration.
@@ -99,11 +106,12 @@ signing/API/identity secrets rather than following fresh-install generation step
 
 ### Switching from 1.1.2 to current source
 
-1. Finish or cancel outstanding OAuth prompts, drain traffic, stop all writers and back up the complete private installation. Preserve the service environment outside the build directory. Restart once and reload open dashboard tabs. An old callback or a stale editor must not overwrite a newer account.
-2. Check **Providers** for disabled, paused, restricted and sign-in-required connections. Review [the access decision](OPERATIONS.md#provider-access-decisions) before reconnecting. A startup opt-in for a Google profile covers existing registrations too. It is not consent from the provider.
-3. Check saved compatible-node URLs and proxy assignments before enabling tests. A missing or invalid custom endpoint is not a request to send that key to the publisher's public API. Credential checks and paid model tests serve different purposes.
-4. If you used the developer Translator, keep any old `logs/translator` files under the previous working directory private. Later source builds do not import or erase them. Review the data before sharing or retaining it. The [new workflow](OPERATIONS.md#trace-a-failed-request) uses local file selection and explicit downloads.
-5. Verify gateway health, configured model discovery and a permitted request. Check the corresponding usage and confirmed provider charges before deciding to retry a request interrupted during the upgrade. Do not run the older launcher against the upgraded live directory.
+1. Finish or cancel outstanding OAuth prompts, drain traffic, stop all writers and back up the complete private installation. Preserve the service environment outside the build directory. Start the selected source build and reload open dashboard tabs. Pending browser login receipts do not survive a restart. Start a fresh login if needed, rather than reusing an old callback.
+2. Check **Providers** for disabled, paused, restricted and sign-in-required connections. Review [the access decision](OPERATIONS.md#provider-access-decisions) before reconnecting. A matching OAuth login preserves operator settings such as model choices, usage caps and proxy assignments. It cannot lift an account restriction or manual pause. For Codex, check the workspace as well as the email. An identical email can belong to more than one workspace.
+3. Review `KITSUNE_GOOGLE_OAUTH_RISK_ACCEPTED` in the launch environment. The default is off. Copying `DATA_DIR/.env` cannot grant consent. An opt-in covers every saved and new connection on the named profile and does not confer provider permission. Third-party use can lead to suspension or permanent loss of access.
+4. Check saved compatible-node URLs, protocol choices and proxy assignments before testing. A missing or invalid custom endpoint is not a request to send that key to the publisher's public API. Existing models keep the node's API unless explicitly overridden. If a save or deletion returns 409, reload the current record and review it again. Credential checks and paid model tests serve different purposes.
+5. Keep any old `logs/translator` files under the previous working directory private. Later source builds do not import or erase them. The [new workflow](OPERATIONS.md#trace-a-failed-request) uses local file selection and explicit downloads. Review retained `DATA_DIR/logs` separately: an optional [file budget](OPERATIONS.md#logging-bounds-and-sharing) counts existing files but never rotates or sanitizes them.
+6. Verify gateway health, configured model discovery and a permitted request. If using Session Sticky, an existing conversation can select a different eligible account once as the ranking changes. Check the selected account, corresponding usage and confirmed provider charges before deciding to retry interrupted work. Do not run the older launcher against the upgraded live directory.
 
 ### Client identities
 
@@ -111,6 +119,10 @@ signing/API/identity secrets rather than following fresh-install generation step
 - New tool-provider configuration uses `kitsunerouter`; extension headers use
   `x-kitsune-router-*`. Re-apply tool presets rather than deleting an entire
   client configuration file.
+  Back up the actual client profiles separately from `DATA_DIR`. Check the
+  destination and selected profile before applying a preset. A change to more
+  than one file is not a single crash-safe transaction. If a rollback is
+  incomplete, compare each file with its backup before running the client.
 - Existing encryption derivation constants deliberately remain unchanged; they
   are compatibility inputs, not current branding.
 - An existing SAML installation's implicit legacy entity ID is persisted during
@@ -170,9 +182,19 @@ after the verified snapshot. The migration ledger advances to 5.
   frozen quotes, pending retries and leases. Invalid summary or receipt JSON
   stops the upgrade without committing a partial conversion. Preserve the
   original database and repair it offline before restarting.
-- Check **Usage → Usage by API Key** and your configured key totals after the
-  upgrade. The offline `inspect` command accepts snapshots from schema 6 or 7
-  with ledger 4, and schema 8 with ledger 5. It never upgrades a snapshot.
+- Check **Usage → Usage by API Key** and your [configured-key totals](OPERATIONS.md#per-key-usage-reports)
+  after the upgrade. Compare the same gateway-local dates and key IDs, not
+  display names. An older daily total can survive without attributable request
+  history. Rebuilding daily totals from remaining requests would lose that
+  activity. Missing token splits and prices cannot be inferred from a total.
+- The offline `inspect` command accepts snapshots from schema 6 or 7 with
+  ledger 4, and schema 8 with ledger 5. It never upgrades a snapshot.
+
+Current source keeps a queued usage receipt for repair if its event ID does not
+match or a retained daily summary cannot be read. A missing report row is not
+evidence that the provider did no work. Preserve the database and queue, check
+the storage error and reconcile with provider records. Do not clear the queue
+or repeat the inference to fill a gap.
 
 **This is not secure erasure or database encryption.** The key configuration,
 exports, original legacy JSON and pre-upgrade backups can still contain full
@@ -212,33 +234,37 @@ ordinary same-host access by several native processes, use a local volume with
 working SQLite file locks and shared memory. Check each loaded engine for the
 WAL-reset fix before enabling shared writes. [Shared deployment requirements](INSTALLATION.md#shared-sqlite-state-on-one-host)
 
-Participating native adapters reserve a unique empty `handle-*` directory under
-`db/data.sqlite.native-owners/` for each open handle. Clean close removes that
-handle's reservation. Other native handles can coexist under SQLite locking.
-The single-process SQL.js fallback requires
-`KITSUNE_ROUTER_SQLJS_SINGLE_PROCESS=true` and creates
-`db/data.sqlite.sqljs-owner`. SQL.js refuses any native reservation, including
-one left by a crash. Participating native adapters refuse an existing SQL.js
-owner. Old releases and external SQLite tools require separate operator
-coordination.
+Current source requires Bun 1.4.4 or newer and its built-in `bun:sqlite`.
+There is no fallback engine. `KITSUNE_ROUTER_SQLJS_SINGLE_PROCESS=true` was
+an option for older software, not a recovery switch for this gateway. Native
+SQLite locks coordinate current connections. The absence of an old ownership
+marker does not establish that the database is idle. Check every process,
+container and external SQLite tool using the volume.
 
-Automatic data-directory relocation refuses a nonempty native ownership
-directory. An empty ownership directory stays at the source.
+**Legacy ownership markers.** Automatic relocation refuses a nonempty
+`db/data.sqlite.native-owners/` directory, `db/.sqljs-owner` or
+`db/data.sqlite.sqljs-owner`. An empty native ownership directory stays at the
+source. Stop all owners and verify they have exited before removing only
+confirmed stale, empty `handle-*` entries or a confirmed stale, empty
+`data.sqlite.sqljs-owner` directory. Leave the native owner parent directory
+in place. Have an operator review unfamiliar markers. Keep state and backups
+private, including owner-only access controls on Windows.
 
-If a marker remains, stop all processes and containers using the volume and
-confirm that no owner is running. Remove only confirmed stale, empty
-`handle-*` entries or a confirmed stale, empty `data.sqlite.sqljs-owner`
-directory. Leave the native owner parent directory in place. Keep the state
-directory and backups private. Use owner-only access controls on Windows as
-well.
+**Interrupted writes.** Preserve the database and its matching WAL, SHM and
+journal files together. Never delete a sidecar to satisfy a migration check.
+If an older installation reports `SQLJS_WAL_RECOVERY_REQUIRED`, let a compatible
+native SQLite engine recover committed writes under exclusive access. Run
+`PRAGMA wal_checkpoint(TRUNCATE)`, confirm the checkpoint completed, close
+cleanly and check the WAL is absent or empty before any legacy SQL.js recovery.
+For Windows relocation it must be absent. Recover a nonempty rollback journal
+with the original compatible engine before attempting relocation. Bun on macOS
+uses Apple's system SQLite, which can retain sidecars after close.
+[Bun WAL sidecar cleanup](https://bun.com/docs/runtime/sqlite#wal-sidecar-file-cleanup)
 
-SQL.js stops with `SQLJS_WAL_RECOVERY_REQUIRED` when a native WAL is nonempty.
-Preserve the database and its sidecars together. Let a compatible native SQLite
-engine recover the committed WAL and run `PRAGMA wal_checkpoint(TRUNCATE)` while
-it has exclusive access. Confirm the checkpoint completed, then close the
-connection cleanly and verify the WAL is absent or empty before opening SQL.js.
-Bun on macOS uses Apple's system SQLite, which can retain sidecar files after
-close. [Bun WAL sidecar cleanup](https://bun.com/docs/runtime/sqlite#wal-sidecar-file-cleanup)
+A normal passive checkpoint may leave work pending while readers are active.
+With WAL and `synchronous=NORMAL`, recent commits can be lost after a power
+failure or system crash. A clean process restart and a verified backup are
+different safeguards.
 
 ## Rollback
 

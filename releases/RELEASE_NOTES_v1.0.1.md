@@ -1,5 +1,7 @@
 # Kitsune Router 1.0.1 — attempted release; publication not established
 
+> **Later source, December 28, 2026:** [Source verification and release status](../docs/audit/2026-12-28-upstream-reconciliation.md#verification).
+
 **Your models. Your routes.**
 
 **Status: immutable source tag retained after failed publication workflows.** [`v1.0.1`](https://github.com/ByKitsune/kitsune-router/tree/v1.0.1) remains at **`745834026a5a9f55dffce40c0ad01bf3106e8237`**. No canonical GHCR 1.0.1 image was published; the npm publish command failed and public readback returned HTTP 404 on 2026-10-27. No GitHub Release 1.0.1 was created. The next authorized version was [1.0.2](RELEASE_NOTES_v1.0.2.md).

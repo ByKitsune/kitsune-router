@@ -14,7 +14,7 @@ Nếu muốn dùng dịch vụ của nhà tài trợ, chọn **Providers → Con
 
 **1.1.2** được phát hành ngày 23 tháng 12 năm 2026: [GitHub Release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) · [Gói trên npm](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2) · [Nhật ký thay đổi](/vi/changelog/). Dùng **Bun 1.4.4 trở lên** để cài và chạy. Kiểm tra riêng thẻ và digest của ảnh container.
 
-Nhánh `master` dùng JavaScript và Bun. Các sửa đổi sau thẻ `v1.1.2`, như tạm dừng định tuyến đến giờ đã chọn và tra cứu từng lần thử theo mã yêu cầu, chỉ có trong mã nguồn tương ứng. Không có bản phát hành hay đợt triển khai mới cho các sửa đổi đó.
+Nhánh `master` dùng JavaScript và Bun. Với mã nguồn sau thẻ `v1.1.2`, bạn có thể [tạm dừng một kết nối](/vi/features/smart-routing/), [tra từng lần thử](/vi/troubleshooting/) và [so sánh các khóa gateway trong khoảng ngày tự chọn](/vi/features/quota-tracking/). [Báo cáo ngày 28 tháng 12](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-28-upstream-reconciliation.md) mô tả thay đổi trong mã nguồn, không phải bản phát hành hay thông báo triển khai. Hãy kiểm tra commit đang chạy trước khi dùng các tính năng này.
 
 | Thành phần | Định danh |
 | --- | --- |

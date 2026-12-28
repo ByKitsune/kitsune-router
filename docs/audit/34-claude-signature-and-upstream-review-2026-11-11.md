@@ -1,6 +1,6 @@
 # Claude signature integrity and selective upstream review — 2026-11-11
 
-> For newer signature handling see [Google protocol checks](data/google-protocol-review-20261104.md) and [current translation limits](2026-12-25-upstream-reliability.md#translation-and-tools). Signatures stay opaque and bound to their original parts.
+> For newer signature handling see [Google protocol checks](data/google-protocol-review-20261104.md) and [current translation limits](2026-12-28-upstream-reconciliation.md#translation-and-tools). Signatures stay opaque and bound to their original parts.
 
 ## Scope and evidence
 

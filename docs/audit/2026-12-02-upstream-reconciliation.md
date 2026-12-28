@@ -1,5 +1,7 @@
 # 9Router and CLIProxyAPI review through December 2, 2026
 
+> **Later source, December 28, 2026:** [Issue coverage and evidence](2026-12-28-upstream-reconciliation.md#scope-and-counts).
+
 > Follow [the December 16 batch](2026-12-16-upstream-issue-batch.md) and [the December 25 results](2026-12-25-upstream-reliability.md) for the next review stages. Previously covered cases stay separate from newly fixed ones.
 
 This review covers November 1 through December 2, 2026 UTC. The Kitsune

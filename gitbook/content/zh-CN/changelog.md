@@ -9,6 +9,8 @@
 - [组合](/zh-CN/features/combos/)：组合改名时保留关联设置，可按组合分别跳过指定的 Token Saver 功能。保存时发现其他人已修改配置，请重新加载并核对。
 - [诊断](/zh-CN/troubleshooting/)：可用 `x-request-id` 在控制台和用量明细之间追踪一次请求的多次尝试。上游只报告总 token 数时，不把缺失的输入、输出明细当作零。
 
+**2026 年 12 月 28 日，`master` 源码补充（未发布）**：可按密钥和自选日期核对用量，调整组合内的回退顺序，并为兼容节点上的单个聊天模型选择上游 API。新增 Ollama Chat 入口和受支持的 Responses 计数、压缩操作。已退役的 Gemini Developer API Veo 3.1 预览模型不会自动切换到另行收费的 Omni。SQLite 仍为 schema 8、迁移记录版本 5。[变更范围与限制](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-28-upstream-reconciliation.md)
+
 [源码变更记录](https://github.com/ByKitsune/kitsune-router/blob/master/CHANGELOG.md#unreleased) · [从源码运行](/zh-CN/getting-started/installation/)
 
 ## Kitsune Router 1.1.2 — 2026-12-23

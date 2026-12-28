@@ -1,5 +1,7 @@
 # 🌿 ZenRouter v0.8.5 Release Notes
 
+> **Later source, December 28, 2026:** [Measured streaming and catalog costs](../docs/audit/2026-12-28-upstream-reconciliation.md#resource-measurements).
+
 > **Kitsune Router archive:** original ZenRouter release record; old names/artifacts and dated verification are preserved, not republished as Kitsune 0.x. Use [current docs](../docs/INSTALLATION.md) and [migration](../docs/MIGRATION.md).
 > [0.8.0 — September catalog](RELEASE_NOTES_v0.8.0.md) · [0.8.6 — Codex cache and reasoning counters](RELEASE_NOTES_v0.8.6.md)
 > The image and search examples are not proof of present access. Review the [Google OAuth suspension risk](../docs/audit/2026-12-22-js-router.md#google-oauth-risk) before connecting Antigravity.

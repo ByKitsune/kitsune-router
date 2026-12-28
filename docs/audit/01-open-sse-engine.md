@@ -1,5 +1,7 @@
 # Audit 01 — `open-sse/` engine map
 
+> **Later source, December 28, 2026:** [Live delivery and provider formatting](2026-12-28-upstream-reconciliation.md#translation-and-tools).
+
 > **Kitsune Router archive:** dated ZenRouter audit evidence; original names, paths, hashes and results remain historical, not current verification. See [current docs](../INSTALLATION.md) and [migration](../MIGRATION.md).
 
 > **Engine today:** [Request and response ownership](../ARCHITECTURE.md#request-lifecycle-v1chatcompletions) now includes caller cancellation, per-attempt billing and independent provider access checks. Use the [engine guide](../../open-sse/AGENTS.md) for the live registration rules.

@@ -1,5 +1,7 @@
 # December 3 provider and model inventory
 
+> **Later source, December 28, 2026:** [Effective catalog and model retirements](2026-12-28-upstream-reconciliation.md#models-and-availability).
+
 > For later service-specific model and pricing counts, use [the December 22 report](2026-12-22-model-pricing.md); the linked CSV below still refers to this date only.
 
 The inventory records Kitsune's built-in model IDs by provider and service kind.

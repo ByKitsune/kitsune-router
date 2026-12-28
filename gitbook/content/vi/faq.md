@@ -20,6 +20,14 @@ Phiên trình duyệt dùng cho bảng điều khiển. Ứng dụng khách cầ
 
 Giấy phép MIT áp dụng cho phần mềm, không cấp hạn mức suy luận. Thử mô hình, gọi công cụ nhiều lượt hoặc dùng nhiều thành viên Fusion có thể phát sinh phí. [Ước tính chưa đầy đủ](/vi/features/quota-tracking/) không phải 0 và giá API quy đổi không phải hóa đơn thuê bao.
 
+## Đếm token có gửi nội dung ra ngoài không?
+
+Trên `master` sau 1.1.2, điều này phụ thuộc vào thao tác:
+
+- `POST /v1/messages/count_tokens` ước tính phần văn bản ngay trên gateway. Kết quả không phải số token tính phí.
+- `POST /v1/responses/input_tokens` gửi dữ liệu đến OpenAI để đếm. Cần mô hình Responses được hỗ trợ và kết nối trực tiếp bằng khóa API OpenAI. Dùng văn bản hoặc tin nhắn văn bản ngay trong yêu cầu và các tùy chọn hàm được hỗ trợ. Không dùng tham chiếu đã lưu, tệp, dữ liệu đa phương tiện, công cụ do dịch vụ lưu trữ hay tham số tạo câu trả lời. Tuyến Codex, combo và nút tương thích không dùng được phép đếm này. Nếu không đếm được, gateway trả lỗi thay vì gọi mô hình để tạo câu trả lời.
+- Với [Gemini dùng khóa API](/vi/integration/other-tools/), `:countTokens` cũng gửi nội dung cho nhà cung cấp.
+
 ## Có thể xem trước mà không gọi nhà cung cấp không?
 
 Trên `master` sau 1.1.2, Translator chỉ hoạt động khi người vận hành bật `ENABLE_TRANSLATOR=true`. Nội dung xem trước được xử lý trên máy chủ gateway bằng thông tin xác thực giả lập, không phải chỉ trong trình duyệt. Chọn dữ liệu mẫu đã loại bỏ bí mật. Chỉ bấm **Send** nếu chấp thuận gửi đến nhà cung cấp thật và chịu phí có thể phát sinh. Bảo vệ cả tệp tải về và bản ghi cũ nếu có.
@@ -32,4 +40,4 @@ Tên gói là `@bykitsune/router`, lệnh là `kitsune-router`, định danh nh�
 
 Cấu hình và lịch sử nằm tại `${DATA_DIR}/db/data.sqlite`. Không có đồng bộ đám mây tự động. Đường hầm truy cập từ xa không tạo bản sao lưu. Schema 8 che khóa trong lịch sử, không mã hóa toàn bộ dữ liệu. Dừng mọi tiến trình ghi và sao lưu cả thư mục riêng cùng môi trường của dịch vụ trước khi [di chuyển](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md).
 
-Sao lưu hoặc khôi phục trong **Profile** cần phiên quản trị, mật khẩu hiện tại và một khóa gateway đang hoạt động. Giữ kín tệp tải về vì nó có thể chứa thông tin xác thực. Bản xuất cơ sở dữ liệu không thay thế bản sao đầy đủ các tệp khóa và chứng chỉ. Đăng nhập lại sau khi khôi phục. [Hướng dẫn vận hành](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md).
+Sao lưu hoặc khôi phục trong **Profile** (**Settings** trên `master` sau 1.1.2) cần phiên quản trị, mật khẩu hiện tại và một khóa gateway đang hoạt động. Giữ kín tệp tải về vì nó có thể chứa thông tin xác thực. Bản xuất cơ sở dữ liệu không thay thế bản sao đầy đủ các tệp khóa và chứng chỉ. Đăng nhập lại sau khi khôi phục. [Hướng dẫn vận hành](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md).

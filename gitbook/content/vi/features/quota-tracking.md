@@ -8,6 +8,14 @@
 - Trên `master` sau 1.1.2, nếu nhà cung cấp chỉ báo tổng token, các phần đầu vào và đầu ra chưa biết vẫn để trống. Không cộng lại phần bộ nhớ đệm hoặc suy luận đã nằm trong tổng. **Giá chưa biết không phải miễn phí**: `costCoverage` chỉ phản ánh phần đã định giá. `null` khác 0.
 - [Mức tốc độ thực nhận](https://github.com/ByKitsune/kitsune-router/blob/master/docs/PROCESSING-SPEED.md) có thể khác mức yêu cầu. Một lần thử bị hủy vẫn có thể phát sinh phí. Giới hạn token không đặt trần chi phí.
 
+## So sánh các khóa theo ngày trên `master` sau 1.1.2
+
+1. Trong **Usage**, chọn **Custom**, nhập **Start Date** và **End Date**, rồi bấm **Apply**. Chọn từ 1 đến 60 ngày liên tiếp theo múi giờ gateway, tính cả hai đầu. Có thể xem một tháng cũ; ngày cuối không được sau hôm nay. Để xem riêng một ngày, nhập cùng ngày ở cả hai ô.
+2. Mở **Usage → Select API key** để so sánh các khóa đã cấu hình, kể cả khóa chưa dùng. Chọn dòng có đúng `keyId` để lọc thống kê và biểu đồ. Dùng **Clear Filters** để bỏ bộ lọc khóa. Nếu liên kết đã lưu trỏ đến khóa không còn tồn tại, hãy chọn lại thay vì coi dữ liệu thiếu là 0.
+3. Khi đối chiếu, nhớ rằng báo cáo theo khóa chỉ tính các yêu cầu còn lưu và xác định được khóa. Tổng chung có thể gồm cả số liệu ngày cũ không còn chi tiết để phân bổ cho từng khóa.
+
+Nếu gọi [API báo cáo theo khóa](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md#per-key-usage-reports), dùng phiên quản trị đã đăng nhập hoặc `x-kitsune-router-cli-token`, không dùng khóa gọi `/v1`. Gửi cả `startDate` và `endDate` theo dạng `YYYY-MM-DD` thay cho `period` hoặc `view`. `GET /api/usage/keys` trả về mảng `keys` trong một đối tượng; `GET /api/usage/stats` trả về số tổng và các nhóm thống kê. Không đưa khóa bí mật vào URL.
+
 ## Dành lại một phần hạn mức
 
 Trong **Providers → Codex** hoặc **Claude Code**, sửa kết nối và mở **Account usage limits**. Đặt phần trăm đã dùng tối đa cho cửa sổ 5 giờ hoặc hằng tuần. Để trống nếu không muốn đặt giới hạn. Ví dụ, nhập `50` cho cửa sổ 5 giờ để bỏ qua tài khoản sau khi số liệu mới cho thấy đã dùng ít nhất một nửa hạn mức.
@@ -15,6 +23,8 @@ Trong **Providers → Codex** hoặc **Claude Code**, sửa kết nối và mở
 Nếu không xác minh được cửa sổ đã đặt giới hạn, gateway cũng bỏ qua tài khoản đó. Những yêu cầu đang chạy và báo cáo đến chậm vẫn có thể làm mức sử dụng vượt ngưỡng. **Hide connection** chỉ ẩn hàng trong trình duyệt này; dùng **Hidden connections** để hiện lại. Muốn ngừng chọn tài khoản, hãy tắt kết nối hoặc [tạm dừng định tuyến](/vi/features/smart-routing/) nếu bản cài hỗ trợ.
 
 **Dùng tín dụng đặt lại hạn mức Codex là thao tác không thể hoàn tác.** Chỉ xác nhận khi đã kiểm tra đúng tài khoản. Gateway chọn tín dụng hợp lệ hết hạn sớm nhất. Nếu mất kết nối khi xác nhận, kiểm tra danh sách tín dụng và hạn mức tại nhà cung cấp trước khi quyết định có thử lại hay không.
+
+Trên `master` sau 1.1.2, **Auto-ping** là tùy chọn riêng cho kết nối OAuth Claude và Codex. Khi đủ điều kiện, gateway có thể gửi một yêu cầu thật, có thể mất phí. Với Codex, gateway kiểm tra lại danh mục của tài khoản và tình trạng hạn mức trước khi gửi. Auto-ping không dùng tín dụng đặt lại và phản hồi thành công không bảo đảm nhà cung cấp đã mở cửa sổ mới.
 
 ## Làm mới dashboard
 

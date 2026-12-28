@@ -1,5 +1,7 @@
 # Whole-catalog model lifecycle audit — 2026-10-16
 
+> **Later source, December 28, 2026:** [Provider-specific retirement rules](2026-12-28-upstream-reconciliation.md#models-and-availability).
+
 > **Kitsune Router archive:** dated ZenRouter audit evidence; original names, paths, hashes and results remain historical, not current verification. See [current docs](../INSTALLATION.md) and [migration](../MIGRATION.md).
 
 > For removal and availability decisions, use [the later lifecycle review](2026-12-12-model-retirement-enforcement.md). A missing catalog row alone is not a retirement notice.

@@ -19,6 +19,17 @@ A combo is a named route containing models you select. It lets clients use one s
 
 Create the combo first. Avoid cycles when nesting routes: a member's context size or tool support does not carry over to the others. A combo can appear in `/v1/models` even if none of its members currently has an eligible account.
 
+On post-1.1.2 source, use `GET /v1/models/info?id=my-route` with your gateway key to inspect the saved combo without testing an account. Check context, input and output limits separately. The gateway reports shared reasoning options and conservative limits across eligible branches, not the largest member's window. An omitted limit is unknown.
+
+## Arrange models and link combos
+
+On current source, **where you move a row matters**:
+
+- **Inside the editor**, select one or more model rows. Shift-click to select a range, enter the first position for the group (`1` puts it first), then choose **Move selected** and save. Repeated IDs keep their own positions. This changes priority for ordered fallback, not round-robin or Fusion.
+- **In the saved combo list**, moving rows changes the display order in this browser only. To use that order in a new route, select the saved combos and choose **Group selected**. Review the linked members before saving. Each child keeps its own models and strategy; later edits to the child affect the group.
+
+If another editor changed a combo while you were working, reload the saved version and review your changes against it before trying to save or delete again.
+
 ## Follow a fallback
 
 Ordered fallback tries eligible members in sequence. A Fusion panel can start several paid model calls for one request. Set **Routing Strategy → Chat attempt limits** for the appropriate provider or combo; a tighter parent rule applies to nested members too. An attempt window doesn't cancel work already in progress.

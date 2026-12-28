@@ -14,6 +14,8 @@ Model ID: model bật hoặc combo đã cấu hình
 
 Kiểm tra cả **Plan** và **Act** nếu bạn cấu hình riêng hai chế độ. Khi chỉ một chế độ báo 404, đối chiếu ID và đường dẫn thực tế với `/v1/models` và `/v1/chat/completions`. Đảm bảo `/v1` chỉ xuất hiện một lần.
 
+Nếu bạn còn chọn Cline hoặc Cline Pass **làm nhà cung cấp** trong Kitsune, đó là một kết nối khác với cấu hình trình soạn thảo. Trên `master` sau 1.1.2, gateway đọc phản hồi Chat được bọc trong `success` và `data`, kể cả số token đến ở cuối luồng. Khi lớp ngoài báo `success: false`, đừng chạy công cụ chỉ vì `data` có nội dung. Kiểm tra [mức sử dụng](/vi/features/quota-tracking/) trước khi thử lại.
+
 ## Cấu hình Cline CLI trên máy chạy gateway
 
 Trong **CLI Tools → Cline**, chọn địa chỉ, khóa và mô hình. Sao lưu `~/.cline/data/globalState.json` và `~/.cline/data/secrets.json` trước khi áp dụng. Mẫu cho CLI đặt cả Plan và Act thành `openai` và lưu `openAiBaseUrl` **không có `/v1` ở cuối**. Khóa nằm trong `secrets.json`, không phải trong `globalState.json`. Không chia sẻ tệp bí mật hoặc ảnh chụp mẫu có khóa.

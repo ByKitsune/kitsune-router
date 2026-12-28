@@ -12,7 +12,9 @@ Model: an exact enabled model ID or your configured combo
 
 Start the gateway, connect a permitted provider and create/copy the gateway key first. Discover actual routes through authenticated `/v1/models`. A sample name such as `my-route` works only after you create it as a combo.
 
-The `/v1` URL above is for **OpenAI-compatible** mode. If the dashboard guide shows Ollama, do not mix that mode's native paths with these settings. Keep other editor and provider settings. Custom provider identifiers use **`kitsunerouter`**, while **`kitsune-router`** is the executable. Never put upstream OAuth secrets in client examples or issues.
+In **Roo Settings → API Provider**, choose **OpenAI Compatible**. Enter the `/v1` base above, not a full Chat Completions URL. If you see requests for `/api/chat`, check the selected provider mode: that's an Ollama path. The [Ollama bridge](/en/integration/other-tools/) on post-1.1.2 source uses `/v1/api/chat`, not a root `/api/chat` alias.
+
+Keep other editor and provider settings. Custom provider identifiers use **`kitsunerouter`**, while **`kitsune-router`** is the executable. Never put upstream OAuth secrets in client examples or issues.
 
 ## Limits and diagnostics
 

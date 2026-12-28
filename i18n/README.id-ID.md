@@ -11,7 +11,7 @@ Kitsune Router menghubungkan aplikasi Anda ke berbagai penyedia AI lewat satu ga
 **Kitsune Router 1.1.2** sudah terbit di [GitHub](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) dan [registri npm](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2). Gunakan **Bun 1.4.4 atau lebih baru** untuk memasang dan menjalankannya. Periksa versi dengan `bun --version`. Node.js dan npm tidak lagi didukung untuk instalasi.
 
 - **Ingin memakai versi rilis?** Pilih salah satu cara menjalankan CLI di bawah.
-- **Ingin mencoba [perbaikan setelah 1.1.2](#perubahan-di-master-setelah-112)?** Jalankan kode JavaScript dari cabang `master` dan catat commit-nya. Nomor versi masih 1.1.2. Perbaikan ini belum menjadi rilis atau deployment baru.
+- **Ingin mencoba [perbaikan setelah 1.1.2](#perubahan-di-master-setelah-112)?** Jalankan kode JavaScript dari cabang `master` dan catat commit-nya. Nomor versi masih 1.1.2. [Perubahan di kode sumber](../docs/audit/2026-12-28-upstream-reconciliation.md) tidak ada dalam paket tersebut dan belum menjadi rilis atau deployment baru.
 - **Sudah punya data?** Sebelum memasang versi baru, hentikan gateway, proses pendamping, dan semua penulis SQLite. Cadangkan **seluruh** `DATA_DIR` beserta berkas rahasia eksternal. Ikuti [panduan pembaruan](../docs/audit/2026-12-22-js-router.md#updating-a-running-source-installation), bukan langkah pembuatan rahasia baru.
 
 ### Instalasi
@@ -68,10 +68,10 @@ Untuk menjalankan ulang, gunakan berkas yang sama dengan `--env-file`. Untuk [bu
 
 ## Integrasi
 
-1. Tetapkan `INITIAL_PASSWORD` yang kuat sebelum membuka akses. Buka `http://localhost:20128/dashboard`. Untuk instalasi baru dari kode sumber, gunakan kata sandi yang dibuat di berkas privat tadi.
-2. Di **Providers**, hubungkan akun yang berhak Anda gunakan. **Google dapat menangguhkan akun atau memblokirnya secara permanen** jika Anda menggunakan OAuth Gemini CLI atau Antigravity lewat gateway pihak ketiga. Keduanya nonaktif secara bawaan dan memerlukan [persetujuan eksplisit saat server dijalankan](../docs/audit/2026-12-22-js-router.md#google-oauth-risk).
+1. Tetapkan `INITIAL_PASSWORD` yang kuat sebelum membuka akses. Buka `http://localhost:20128/dashboard`. Untuk instalasi baru dari kode sumber, gunakan kata sandi yang dibuat di berkas privat tadi. Sebelum mengizinkan akses jarak jauh, wajibkan kunci API dan gunakan HTTPS dengan autentikasi.
+2. Di **Providers**, hubungkan akun yang boleh Anda gunakan melalui gateway. **Google dapat menangguhkan akun atau memblokirnya secara permanen** jika Anda menggunakan OAuth Gemini CLI atau Antigravity lewat gateway pihak ketiga. Kedua profil ini nonaktif secara bawaan. [Persetujuan eksplisit saat server dijalankan](../docs/audit/2026-12-22-js-router.md#google-oauth-risk) mencakup semua akun lama dan baru pada profil yang dipilih. Persetujuan ini bukan izin dari Google. Kunci Gemini API dan otorisasi Vertex AI terpisah dari pengaturan tersebut.
 3. Di **Endpoint → API Keys**, salin atau buat **kunci API gateway**. Simpan nilainya di variabel lingkungan klien `KITSUNE_ROUTER_API_KEY`. Jangan berikan kunci penyedia atau token OAuth kepada klien. Menetapkan variabel itu saja tidak membuat kunci.
-4. Periksa gateway dan daftar model. Gunakan ID persis seperti yang dikembalikan `/v1/models` atau nama combo yang sudah Anda buat. `/api/health` tidak membuktikan bahwa akun Anda dapat memakai model tertentu. Pengujian model bisa dikenai biaya.
+4. Periksa gateway dan daftar model. Gunakan ID model chat persis seperti yang dikembalikan `/v1/models` atau nama combo yang sudah Anda buat. Baik `/api/health` maupun daftar model tidak membuktikan bahwa akun Anda dapat memakai model tertentu. Pengujian model bisa dikenai biaya.
 
 ```bash
 curl http://localhost:20128/api/health
@@ -100,9 +100,13 @@ Di kode sumber saat ini, ByKitsune ditandai sebagai penyedia resmi di **Provider
 
 ## Perubahan di `master` setelah 1.1.2
 
+- **Memilih API untuk tiap model.** Saat mengedit model chat kustom di simpul yang kompatibel dengan OpenAI, buka **Upstream API**. Pilih **Chat Completions** atau **Responses API** untuk menetapkan satu protokol. **Match Chat and Responses clients** mengikuti protokol klien Chat dan Responses. Untuk klien lain, opsi ini mengikuti pengaturan simpul. Pilih **Provider default** untuk menghapus pengaturan khusus model. Simpan sebelum menguji. URL dasar dan kunci simpul tidak berubah.
+- **Menyiapkan Pi.** Di **CLI Tools → Pi**, pilih model satu per satu atau klik **Add all active models**. Periksa tujuan, kunci, dan batas tiap model sebelum menerapkan perubahan. Cadangkan `~/.pi/agent/models.json` terlebih dahulu. Jika `PI_CODING_AGENT_DIR` berisi jalur absolut, gunakan `models.json` di direktori itu. Dasbor mengedit berkas di komputer yang menjalankan gateway, bukan di perangkat yang membuka dasbor.
+- **Menghubungkan klien Ollama.** Kirim `POST /v1/api/chat` dengan kunci gateway, bukan `POST /api/chat`. Secara bawaan respons berupa aliran NDJSON. Gunakan `stream: false` untuk menerima satu objek JSON.
 - **Mengistirahatkan akun.** Di **Providers → Edit Connection → Pause routing until**, pilih waktu mendatang sesuai zona waktu peramban. Kosongkan kolom untuk melanjutkan lebih awal. Jeda hanya berlaku saat memilih akun untuk permintaan baru. Permintaan yang sudah terkirim tidak dibatalkan, dan batas kuota atau pembatasan penyedia tetap berlaku.
 - **Menelusuri permintaan yang gagal.** Jika pencatatan detail sudah aktif, ikuti tautan dari **Console log** ke **Usage → Details**. Cari nilai `x-request-id` persis, termasuk huruf besar dan kecil, untuk melihat setiap upaya dan jalur combo. [Detail permintaan](../docs/OPERATIONS.md#trace-a-failed-request) berisi metadata, bukan arsip prompt.
-- **Menghindari tagihan ganda.** Jika aliran respons terputus, status HTTP 200 saja belum membuktikan pekerjaan selesai. Periksa riwayat di penyedia sebelum mengirim ulang, terutama untuk pembuatan gambar. Jangan mengulang permintaan yang ditolak karena izin atau kebijakan lewat akun lain.
+- **Menghindari tagihan ganda.** Status HTTP 200 tidak menjamin aliran respons selesai. Jika sudah ada keluaran atau biaya, atau jika belum jelas apakah penyedia menerima pekerjaan itu, gateway tidak mengirim ulang lewat akun atau anggota combo lain. Patuhi `x-should-retry: false`. Sebelum mengirim permintaan baru, periksa riwayat dan tagihan penyedia, terutama untuk pembuatan gambar. Jangan gunakan akun lain untuk mengakali penolakan karena izin atau kebijakan.
+- **Memeriksa pemakaian per kunci.** Di **Usage → Select API key**, saring [permintaan yang masih tersimpan](../docs/OPERATIONS.md#per-key-usage-reports) dengan `keyId`, bukan nilai rahasia kunci. Di **Custom**, pilih 1–60 hari kalender termasuk tanggal awal dan akhir, paling lambat hari ini menurut zona waktu gateway. Jika penyedia hanya melaporkan total token, rincian masukan dan keluaran tidak diketahui, bukan nol. Bedakan biaya yang dilaporkan penyedia, kredit yang terpakai, dan estimasi berdasarkan tarif.
 - **Menjaga format keluaran.** Jika suatu alur kerja butuh format yang ketat, buat [pengecualian Token Saver](../docs/OPERATIONS.md#token-saver-scope) untuk combo itu saja. Pilih fitur yang ingin dilewati. Aturan tetap berlaku pada combo bertingkat dan tidak mengaktifkan fitur yang sudah dimatikan.
 
 ## Migrasi dan keamanan

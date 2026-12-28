@@ -12,7 +12,9 @@ API key: 已签发的 Kitsune Router 网关 key
 Model: 准确启用模型 ID 或已创建组合
 ```
 
-如果按照 **CLI Tools → Roo** 的 **Ollama** 指引配置，请先确认该版本能发送网关要求的认证信息。Ollama 客户端会在基址后追加 `/api/chat`，网关对应路径是 `/v1/api/chat`；OpenAI 兼容聊天则使用 `/v1/chat/completions`。不要把完整请求路径重复填进基址，也不要为了让扩展连接而关闭网关认证。
+如果按照 **CLI Tools → Roo** 的 **Ollama** 指引配置，请先确认该版本能发送网关要求的认证信息。1.1.2 发布后的 `master` 提供 `POST /v1/api/chat`，没有根路径 `/api/chat` 的别名。若客户端会追加 `/api/chat`，基址填 `http://localhost:20128/v1`。OpenAI 兼容聊天则使用 `/v1/chat/completions`。不要把完整请求路径重复填进基址，也不要为了让扩展连接而关闭网关认证。
+
+Ollama Chat 默认逐行返回 JSON（NDJSON），不是 OpenAI 的 SSE。若客户端只解析单个 JSON 对象，需支持发送 `stream: false`。流式调用请等到 `done: true` 并检查 `done_reason`，中途出现 `error` 时不要执行尚未收齐的工具调用。
 
 ## 检查工具调用
 

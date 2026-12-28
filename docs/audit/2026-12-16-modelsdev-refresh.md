@@ -1,5 +1,7 @@
 # Models.dev pricing, capability and Codex mapping refresh — December 16, 2026
 
+> **Later source, December 28, 2026:** [Media units and pricing provenance](2026-12-28-upstream-reconciliation.md#usage-and-prices).
+
 > See [Codex price provenance](2026-12-22-codex-pricing.md) and [usage estimates](2026-12-22-price-history.md) for subsequent alias mapping and how to preview an update without changing an actual reported charge.
 
 On December 16, 2026 at 14:51:55 UTC the public models.dev catalog returned 7,012,230 JSON bytes with 10,171 models across 330 products. The bundled capture includes 2,279 exact pricing references across 46 approved products (441 qualify as dated text-token estimates). The previous December 12 20:51 UTC observation is preserved unchanged as `modelsDevPricing20261213.js` and remains selected for requests recorded at its original quote instant. [Public catalog](https://models.dev/api.json) · [Capture manifest](data/2026-12-16-modelsdev-source.json) · [Previous capture](data/2026-12-13-modelsdev-source.json)

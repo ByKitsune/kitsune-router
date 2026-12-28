@@ -1,5 +1,7 @@
 # Vision, catalog and audit follow-up
 
+> **Later source, December 28, 2026:** [Vision inputs and typed tool results](2026-12-28-upstream-reconciliation.md#translation-and-tools).
+
 > **Kitsune Router archive:** dated ZenRouter audit evidence; original names, paths, hashes and results remain historical, not current verification. See [current docs](../INSTALLATION.md) and [migration](../MIGRATION.md).
 
 > For current attachment limits and remote-source validation, see [image references](../OPERATIONS.md#image-references). Model visibility is separate from permission to fetch a URL.

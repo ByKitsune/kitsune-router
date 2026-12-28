@@ -94,6 +94,16 @@ tell the operator whether a request is allowed.
   from testing a model or selecting **Send** in Translator: those actions can
   submit billable input.
 
+### Filtering and selecting connections
+
+Check a list longer than one page. Search by name or plan, change the sort,
+select a range with Shift and then narrow the filter. **Select page** applies
+to the visible page, not every stored account. Compare the selected count
+with the rows that will change before confirming a bulk action. Clearing a
+selection should return keyboard focus to the range indicator. Check that
+sorting does not silently change routing priority. If the editor reports a
+conflict, reload the latest record instead of overwriting someone else's edit.
+
 ### Reviewing a translation without sending a request upstream
 
 In [Translator](../tests/browser/translator-workbench.spec.mjs), load a
@@ -139,6 +149,12 @@ first token and total duration. Missing timings are not `0ms`.
 [Trace a failed request](OPERATIONS.md#trace-a-failed-request)
 
 ### Reading usage and cost
+
+With **Select API key**, verify a used key and a never-used key separately.
+Change the range while the previous query is still loading. The heading,
+rows and totals must all refer to the new selection. Use gateway-local dates
+for the inclusive range and never display a raw bearer key in a request URL.
+See [per-key report semantics](OPERATIONS.md#per-key-usage-reports).
 
 | Evidence | Display and review |
 | --- | --- |

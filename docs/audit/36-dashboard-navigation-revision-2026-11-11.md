@@ -1,5 +1,7 @@
 # Dashboard navigation revision — 2026-11-11
 
+> **Later source, December 28, 2026:** [Current navigation and display controls](2026-12-28-upstream-reconciliation.md#operators-and-local-clients).
+
 > The [current navigation guide](../UI-DESIGN.md) and [request tracing workflow](../OPERATIONS.md#trace-a-failed-request) describe how to move between Console and Usage without losing the selected ID.
 
 Base: `c658e436` (the full dashboard experience redesign), source version 1.0.8.

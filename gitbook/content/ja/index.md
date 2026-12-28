@@ -10,6 +10,7 @@
 
 - 初めて使う場合は[クイックスタート](/ja/getting-started/quick-start/)で接続先を登録し、クライアント用のゲートウェイキーを用意します。
 - 既存環境を更新する場合は、[インストールと移行](/ja/getting-started/installation/)を先に確認してください。1.1.2 では初回起動時に古い SQLite のスキーマを更新します。
+- 1.1.2 公開後の `master` を使う場合は、[ローカルの Pi や Hermes の設定](/ja/integration/other-tools/)や[キーと期間を指定した使用量の確認](/ja/features/quota-tracking/)も利用できます。[12月28日時点の変更と制限](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-28-upstream-reconciliation.md)を確認してください。
 
 | 対象 | 識別子 |
 | --- | --- |

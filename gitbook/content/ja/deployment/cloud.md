@@ -41,8 +41,14 @@ services:
 ## 信頼境界
 
 - ホストの 20128 番ポートはループバックに限定し、ファイアウォールと認証付き HTTPS のリバースプロキシを使います。`https://router.example.com/v1` は自分の公開 URL に置き換える例です。Headroom や MITM の管理機能は外部に公開しません。
-- 信頼するプロキシは、実際の接続元アドレスを `X-Forwarded-For` の末尾に追加します。クライアントが送った値をそのまま信用しないでください。リクエストサイズと待機時間に上限を設け、SSE の応答はバッファリングしません。
+- 信頼するプロキシは、実際の接続元アドレスを `X-Forwarded-For` の末尾に追加します。組み込みサーバーがこの末尾のアドレスを採用するのは、直接の接続元がループバックの場合だけです。`X-Real-IP` 単独やクライアントが送った値を信用しないでください。リクエストサイズと待機時間に上限を設け、SSE の応答はバッファリングしません。
 - 公開後の `master` では、`KITSUNE_ROUTER_HTTP_KEEP_ALIVE_MS` はリクエスト間の待機時間、`KITSUNE_ROUTER_STREAM_HEADERS_TIMEOUT_MS` は上流の応答ヘッダーを待つ時間です。進行中のストリームの総時間を制限する設定ではありません。[環境変数](https://github.com/ByKitsune/kitsune-router/blob/master/.env.example) · [運用](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md)
+
+### 同時アップロードを制限する
+
+1.1.2 公開後の `master` のスタンドアロン版では、`KITSUNE_ROUTER_HTTP_MAX_IN_FLIGHT_BODY_BYTES` に正のバイト数を設定すると、プロセスごとに受け付ける本文の合計を制限できます。未設定または `0` ではこの追加制限はありません。圧縮した本文には展開用の枠も確保し、ストリーミング中も応答が終了するまで枠を使います。
+
+枠が足りないと `503` と `Retry-After: 1` が返ります。上流の利用枠不足とは異なります。同時アップロード数と長時間続く応答を確認してください。この設定はプロセス全体のメモリ上限ではありません。
 
 ## プロバイダー用リレー
 

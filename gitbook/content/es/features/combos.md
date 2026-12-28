@@ -19,9 +19,14 @@ Un combo es una ruta con nombre que contiene los modelos elegidos. No crea cuent
 
 El ejemplo no es un archivo de importación. `my-route` no viene predefinido. Verlo en el catálogo confirma que está registrado, no que tenga ahora mismo una cuenta disponible.
 
+En `master`, después de 1.1.2, hay dos formas de ordenar:
+
+- **Dentro del editor**, marca uno o varios miembros. Para seleccionar un intervalo, mantén pulsada la tecla Mayús al marcar el último. Indica la posición inicial del grupo (1 es la primera), pulsa **Move selected** y guarda. Se conserva el orden relativo, incluso si un ID aparece varias veces. Esto fija la prioridad de las alternativas secuenciales, no el orden de ejecución de Fusion.
+- **En la lista de combos guardados**, mover filas solo cambia lo que ves en ese navegador. Para crear una ruta a partir de varias, márcalas y pulsa **Group selected**. El borrador enlaza los combos en el orden visible, sin copiar sus modelos ni cambiar sus estrategias. Revisa los enlaces y su orden antes de guardar.
+
 ## Rutas anidadas y límites
 
-Si el primer miembro es otro combo, el enrutamiento secuencial prueba sus alternativas compatibles antes de pasar al siguiente miembro cuando el error lo permite. Evita ciclos. Una cancelación o una respuesta ya iniciada no autoriza otra generación. Los intentos pueden tener coste; un panel Fusion puede consultar varios modelos, a diferencia de las alternativas secuenciales.
+Si el primer miembro es otro combo, el enrutamiento secuencial prueba sus alternativas compatibles antes de pasar al siguiente miembro cuando el error lo permite. Evita ciclos. No se lanza una segunda generación para ver qué cuenta responde antes. Si cancelas, ya hay salida o el proveedor pudo aceptar el trabajo, no se repite la operación. A diferencia de las alternativas secuenciales, un panel Fusion puede consultar varios modelos en paralelo y cada consulta puede tener coste.
 
 En el código fuente actual, consulta `GET /v1/models/my-route` para revisar por separado el contexto, la entrada y la salida. El límite del miembro más restrictivo puede condicionar todo el combo. Si falta un dato, no presupongas que es ilimitado. Si el panel devuelve 409 al editar, recarga y compara los cambios antes de volver a guardar. Para eliminar un combo, revisa primero si otro lo usa como miembro o evaluador.
 

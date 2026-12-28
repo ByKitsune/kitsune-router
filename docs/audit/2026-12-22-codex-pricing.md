@@ -1,6 +1,6 @@
 # Codex model and price review, 22 December 2026
 
-> The [usage contract](2026-12-25-upstream-reliability.md#usage-and-prices) now makes incomplete token splits explicit. A purchased credit or subscription equivalent is not an API invoice.
+> The [usage contract](2026-12-28-upstream-reconciliation.md#usage-and-prices) now makes incomplete token splits explicit. A purchased credit or subscription equivalent is not an API invoice.
 
 ## Coverage and routing
 

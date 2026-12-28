@@ -29,11 +29,15 @@ kitsune-router --check-install
 kitsune-router --host 127.0.0.1
 ```
 
-`--check-install` は起動に必要なファイルの確認であり、上流への接続テストではありません。グローバル版の一覧は `bun pm -g ls`、削除は `bun remove -g @bykitsune/router` です。削除しても保存データは残ります。権限エラーを理由にインストール処理を安易に `sudo` で実行しないでください。
+`--check-install` はサーバーを起動せずに必要なファイルを検査します。起動後は別のターミナルで `curl -fsS http://127.0.0.1:20128/api/health` を実行し、ゲートウェイとストレージの状態を確認します。どちらも上流への接続テストではありません。停止するには起動したターミナルで `Ctrl+C` を押すか、トレイで **Quit** を選びます。
+
+グローバル版の一覧は `bun pm -g ls`、削除は `bun remove -g @bykitsune/router` です。削除しても保存データは残ります。権限エラーを理由にインストール処理を安易に `sudo` で実行しないでください。
 
 ## ソースから実行
 
 既存のソース環境では[稼働中の環境の更新手順](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-22-js-router.md#updating-a-running-source-installation)に従い、同じ環境変数で再起動します。`master` は公開版 1.1.2 以降の修正を含む JavaScript 版で、Rust 版とは別です。ソースの更新だけではインストール済みのランチャーやコンテナーは変わりません。
+
+[12月28日時点の `master`](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-28-upstream-reconciliation.md) もスキーマ 8、移行台帳 5 のままです。バージョン番号だけでは公開版と区別できないため、更新前後のコミット SHA を控えてください。ソース版の起動環境で `KITSUNE_ROUTER_DISABLE_UPDATE_CHECK=1` を指定すると、任意のレジストリ照会と更新通知を停止できます。コンテナーではこの確認を自動で省略します。
 
 以下は **新規のソース環境専用** です（POSIX シェル、Bun）。`next dev` はランチャーの秘密情報生成処理を実行しません。ダッシュボードのログインに必要な 32 文字以上の強い `JWT_SECRET` などを一度だけ生成し、チェックアウトの外にある `kitsune-router.source.env` に保存します。ファイルを公開・コミットしないでください。
 

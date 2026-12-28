@@ -8,15 +8,15 @@ Kitsune Router es una pasarela de IA local que [ByKitsune](https://bykitsune.com
 
 ## Proveedor oficial ByKitsune
 
-ByKitsune aparece destacado en el panel, pero es opcional. Para usarlo, ve a **Providers → Connect ByKitsune**, añade una clave del [panel de ByKitsune](https://bykitsune.com/dashboard?tab=keys) y selecciona **Fetch Models**. Usa las rutas `bykitsune/<model-id>` del catálogo disponible para esa clave. La API del proveedor (`https://api.bykitsune.com/v1`, autenticación Bearer) es distinta de la API local que configurarás en tus clientes.
+En `master`, el panel destaca a ByKitsune sin darle prioridad en tus rutas. Su uso es opcional. Para conectarlo, ve a **Providers → Connect ByKitsune**, añade una clave del [panel de ByKitsune](https://bykitsune.com/dashboard?tab=keys) y selecciona **Fetch Models**. Usa las rutas `bykitsune/<model-id>` del catálogo disponible para esa clave. La API del proveedor (`https://api.bykitsune.com/v1`, autenticación Bearer) es distinta de la API local que configurarás en tus clientes.
 
 ## Estado e instalación
 
-**Kitsune Router 1.1.2** se publicó el 23 de diciembre de 2026 en [GitHub](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) y está disponible en el [registro npm](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2). Las correcciones posteriores de la rama JavaScript `master` no forman parte de ese paquete ni se han desplegado como una nueva versión.
+**Kitsune Router 1.1.2** se publicó el 23 de diciembre de 2026 en [GitHub](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) y está disponible en el [registro npm](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2). Los [cambios posteriores en `master`](../docs/audit/2026-12-28-upstream-reconciliation.md) no forman parte de ese paquete ni se han desplegado como una nueva versión. Para probarlos, ejecuta el código fuente JavaScript y anota el commit: el número de versión sigue siendo 1.1.2.
 
 ### Instalación
 
-**¿Ya tienes una instalación?** Antes de instalar o arrancar, detén la pasarela y todos los procesos que escriban en la base de datos. Haz una copia privada de **todo** el directorio de datos. Conserva la ruta absoluta de `DATA_DIR` y los valores efectivos de `JWT_SECRET`, `API_KEY_SECRET` y `MACHINE_ID_SALT`. Sigue la [guía de migración](../docs/MIGRATION.md) o la de [actualización desde el código fuente](../docs/audit/2026-12-22-js-router.md#updating-a-running-source-installation). No vuelvas a generar los secretos.
+**¿Ya tienes una instalación?** Antes de instalar o arrancar, detén la pasarela, sus auxiliares y todos los procesos que escriban en la base de datos. Haz una copia privada de **todo** el directorio de datos y de los archivos de secretos externos. Conserva la ruta absoluta de `DATA_DIR` y los valores efectivos de `JWT_SECRET`, `API_KEY_SECRET` y `MACHINE_ID_SALT`. Sigue la [guía de migración](../docs/MIGRATION.md) o la de [actualización desde el código fuente](../docs/audit/2026-12-22-js-router.md#updating-a-running-source-installation). No vuelvas a generar los secretos.
 
 Para instalar y ejecutar la pasarela necesitas **Bun >=1.4.4** (`bun --version`), con `bun:sqlite` integrado. npm es el registro, no el instalador. Node.js ya no es compatible. El lanzador puede escuchar en todas las interfaces por defecto; para limitar el acceso a tu equipo, elige una de estas opciones:
 
@@ -66,11 +66,11 @@ bun --env-file="$kitsune_env" run dev --hostname 127.0.0.1
 
 ## Integración
 
-Abre `http://127.0.0.1:20128/dashboard`, conecta un proveedor autorizado y crea una **clave de la pasarela** para el cliente. No uses la clave del proveedor. Antes de permitir acceso remoto, configura un `INITIAL_PASSWORD` fuerte, exige claves de acceso a la API y usa HTTPS con autenticación.
+Antes de permitir acceso remoto, configura un `INITIAL_PASSWORD` fuerte, exige claves de acceso a la API y usa HTTPS con autenticación. Abre `http://127.0.0.1:20128/dashboard` y conecta en **Providers** una cuenta que tengas permiso para usar con la pasarela. En **Endpoint → API Keys**, crea una **clave de la pasarela** para el cliente. No le entregues la clave del proveedor ni un token OAuth.
 
-**Google puede suspender o bloquear de forma permanente una cuenta** por usar OAuth de Gemini CLI o Antigravity a través de una pasarela de terceros. Ambos perfiles están desactivados por defecto y requieren [aceptación explícita del riesgo](../docs/audit/2026-12-22-js-router.md#google-oauth-risk).
+**Google puede suspender o bloquear de forma permanente una cuenta** por usar OAuth de Gemini CLI o Antigravity a través de una pasarela de terceros. Ambos perfiles están desactivados por defecto. La [aceptación explícita del riesgo](../docs/audit/2026-12-22-js-router.md#google-oauth-risk) al arrancar se aplica a todas las cuentas guardadas y nuevas del perfil elegido. No equivale a un permiso de Google. Las claves de Gemini API y la autorización de Vertex AI son independientes.
 
-La URL base del cliente es `http://127.0.0.1:20128/v1`. Consulta `GET /v1/models` con la clave de la pasarela y elige el identificador exacto de un modelo habilitado o crea el combo `my-route` del ejemplo. `/api/health` no comprueba el acceso al proveedor. Las pruebas de modelos pueden generar cargos.
+Para clientes compatibles con OpenAI, usa `http://127.0.0.1:20128/v1`. Consulta `GET /v1/models` con la clave de la pasarela como token Bearer y elige un ID de chat exacto o crea el combo `my-route` del ejemplo. Ni `/api/health` ni el catálogo confirman que la cuenta pueda ejecutar ese modelo. Las pruebas de modelos pueden generar cargos.
 
 El comando es **`kitsune-router`** y el identificador de proveedor del cliente es **`kitsunerouter`**. Integra este bloque en `~/.codex/config.toml` sin sustituir el resto de la configuración:
 
@@ -89,9 +89,13 @@ En el entorno de Codex, asigna la clave emitida a `KITSUNE_ROUTER_API_KEY`. Para
 
 ### Operación en `master` después de 1.1.2
 
+- **Elegir la API por modelo:** al editar un modelo de chat personalizado de un nodo compatible con OpenAI, abre **Upstream API**. Puedes fijar **Chat Completions** o **Responses API**. **Match Chat and Responses clients** conserva el protocolo de esos dos clientes y usa el predeterminado del nodo para los demás. **Provider default** elimina la selección. Guarda antes de probar. No cambia la URL base ni la clave del nodo.
+- **Configurar Pi:** en **CLI Tools → Pi**, elige modelos individuales o **Add all active models**. Revisa el destino, la clave y los límites antes de aplicar los cambios. Guarda una copia de `~/.pi/agent/models.json` (o `models.json` en el directorio absoluto `PI_CODING_AGENT_DIR`) en el equipo de la pasarela: allí se modifica el archivo, no en el navegador.
+- **Conectar un cliente Ollama:** envía `POST /v1/api/chat` con la clave de la pasarela, no `POST /api/chat`. La respuesta se transmite en NDJSON por defecto. Con `stream: false` recibes un solo objeto JSON.
 - **Reservar una cuenta:** en **Providers → Edit Connection → Pause routing until**, indica una hora futura en la zona horaria de tu navegador. Borra el valor para reanudar antes. La pausa afecta a nuevas solicitudes, no cancela las ya enviadas ni elimina otros límites.
 - **Investigar un fallo:** guarda el `x-request-id`. Si el registro de detalles ya estaba activo, busca el ID exacto en **Console log** o **Usage → Details** para revisar los intentos y la ruta del combo. [Cómo seguir una solicitud](../docs/OPERATIONS.md#trace-a-failed-request).
-- **Decidir si reintentar:** un flujo puede interrumpirse después de un HTTP 200. Si no sabes si el proveedor aceptó la generación, comprueba su historial y los cargos antes de repetirla. Si deniega el acceso por su política, no cambies de cuenta para eludir la restricción.
+- **Evitar cargos duplicados:** un flujo puede interrumpirse después de un HTTP 200. Si ya hubo salida, se incurrió en un coste o no está claro si el proveedor aceptó el trabajo, la pasarela no repite la generación con otra cuenta ni con otro miembro del combo. Respeta `x-should-retry: false` y comprueba el historial y los cargos antes de enviar una solicitud nueva. No cambies de cuenta para eludir una restricción.
+- **Revisar el consumo:** en **Usage → Select API key**, filtra las [solicitudes conservadas por clave](../docs/OPERATIONS.md#per-key-usage-reports) con `keyId`, nunca con la clave secreta. En **Custom** puedes elegir de 1 a 60 días naturales, ambos extremos incluidos, hasta hoy según la zona horaria de la pasarela. Si el proveedor solo informa del total de tokens, el desglose no se conoce: no es cero. Distingue los cargos declarados por el proveedor, los créditos y las estimaciones por tarifa.
 
 ## Migración y límites
 

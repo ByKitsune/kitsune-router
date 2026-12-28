@@ -1,5 +1,7 @@
 # 🌿 ZenRouter v0.9.6 Release Notes
 
+> **Later source, December 28, 2026:** [Current isolation of cooldowns and provider denials](../docs/audit/2026-12-28-upstream-reconciliation.md#routing-and-retries).
+
 > **Kitsune Router archive:** original ZenRouter release record; old names/artifacts and dated verification are preserved, not republished as Kitsune 0.x. Use [current docs](../docs/INSTALLATION.md) and [migration](../docs/MIGRATION.md).
 > This hotfix followed [0.9.5](RELEASE_NOTES_v0.9.5.md) and concerns account health. Cancelling a stream does not prove that generation was free. [0.9.7 explains how terminal usage survives cancellation](../docs/CHANGELOG_v0.9.7.md#reasoning-budgets-terminals-and-actual-usage).
 

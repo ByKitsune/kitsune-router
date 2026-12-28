@@ -1,5 +1,7 @@
 # Kitsune Router 1.0.8 technical notes
 
+> **Later source, December 28, 2026:** [Container and launcher behavior](audit/2026-12-28-upstream-reconciliation.md#verification).
+
 Version **1.0.8** fixes managed runtime dependency retention and extends bounded
 registry readbacks. The dependency graph remains the reviewed 1.0.7 graph,
 including Undici **8.12.4** and Node **>=22.19.0**. Publication requires exact-source

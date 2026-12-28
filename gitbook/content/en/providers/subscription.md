@@ -8,6 +8,8 @@ Kitsune Router can connect supported OAuth/subscription-backed providers alongsi
 
 Only an operator who accepts that risk should set `KITSUNE_GOOGLE_OAUTH_RISK_ACCEPTED` to `gemini-cli`, `antigravity` or `antigravity,gemini-cli` in the server launch environment and restart. This applies to **all saved and new accounts** on the selected profiles. An imported `DATA_DIR/.env` cannot grant consent. Read the [risk and provider policy notes](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-22-js-router.md#google-oauth-risk) first.
 
+This is your risk decision, not Google's permission. On post-1.1.2 source, Code Assist still requires the appropriate OAuth scope, an authorized tier and a matching provider-issued project. Reading a catalog does not enroll an account. If Google requires verification or restricts the account, stop and resolve it with Google. Reconnecting does not clear a confirmed restriction. A refusal for one model alone is not proof of a ban. [Google authorization checks](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-28-upstream-reconciliation.md#google-authorization)
+
 ## Connect an account
 
 1. Open Providers in `http://localhost:20128/dashboard`.
@@ -20,6 +22,10 @@ Product plans and transports differ. A public API subscription, coding-plan allo
 ## Quotas and cost
 
 For Codex and Claude Code, **Edit Connection → Account usage limits** can reserve part of the five-hour or weekly allowance. A capped account is skipped if its usage cannot be verified. On post-1.1.2 source, **Pause routing until** stops new selections until a local time without disabling the account or cancelling requests already sent. [Quota and reset guidance](/en/features/quota-tracking/)
+
+For a Claude OAuth connection on current source, select **Require Claude usage credits to be off** to skip that account unless a fresh check explicitly reports extra usage disabled. Change billing in Claude itself. This option does not turn off credits, authorize third-party traffic or guarantee zero charges.
+
+Check which limit Claude reported. A confirmed shared five-hour or weekly limit can block several models. An overage-only refusal for one model does not establish that the entire subscription is exhausted.
 
 Fast/Ultrafast selection is separate from reasoning and may consume more allowance. Optional USD API equivalents compare token costs; they do not measure a subscription bill or remaining credits.
 

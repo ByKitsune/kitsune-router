@@ -1,5 +1,7 @@
 # Client compatibility and provider catalog sync — 2026-10-31
 
+> **Later source, December 28, 2026:** [Current client configuration](2026-12-28-upstream-reconciliation.md#models-and-availability).
+
 > Consult [current model discovery](../OPERATIONS.md#health-and-model-discovery) before diagnosing a stale client list. A live provider catalog and the public route cache have different scopes.
 
 Review date uses Asia/Jakarta. Source base:

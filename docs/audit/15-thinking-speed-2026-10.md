@@ -1,5 +1,7 @@
 # Thinking probe and processing-speed follow-up
 
+> **Later source, December 28, 2026:** [Effort, caps and visible reasoning](2026-12-28-upstream-reconciliation.md#translation-and-tools).
+
 > **Kitsune Router archive:** dated ZenRouter audit evidence; original names, paths, hashes and results remain historical, not current verification. See [current docs](../INSTALLATION.md) and [migration](../MIGRATION.md).
 
 > Reasoning effort is not the service tier. Check [budget semantics](../REASONING-BUDGETS.md) and [delivery-based pricing](../PROCESSING-SPEED.md#eligibility-and-cost) independently.

@@ -1,5 +1,7 @@
 # Technical changes in Kitsune Router 1.1.0
 
+> **Later source, December 28, 2026:** [Current SQLite and queue measurements](audit/2026-12-28-upstream-reconciliation.md#verification).
+
 > **After schema 5:** [1.1.2 removed the Node.js compatibility drivers](audit/2026-12-13-pure-bun.md#sqlite). The [upgrade sequence](MIGRATION.md#sqlite-schema-upgrades) adds pricing observations and a key index, then converts usage records and pending receipts to masked key identities. Keep the pre-upgrade backup and matching secrets for rollback.
 
 ## Storage and runtime

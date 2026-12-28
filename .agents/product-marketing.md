@@ -1,6 +1,6 @@
 # Kitsune Router product context
 
-**Document version:** v3
+**Document version:** v4
 
 ## Product overview
 Kitsune Router is a self-hosted, provider-neutral AI gateway and dashboard maintained and sponsored by [ByKitsune](https://bykitsune.com/). Connect a coding tool to one local gateway, choose eligible accounts and models, and review usage by route. The operator controls fallback order.
@@ -28,6 +28,9 @@ The software is [MIT licensed](../LICENSE). Infrastructure costs, upstream terms
 - **Account safety:** Google may suspend or permanently ban an account for third-party use of Antigravity or Gemini CLI OAuth. Both profiles are off by default and require [explicit operator opt-in](../docs/audit/2026-12-22-js-router.md#google-oauth-risk). Consent is not provider authorization. Never promote fallback as a way around any provider's restrictions.
 - **Usage:** distinguish provider-reported counts, local estimates and partial reports. A reported total does not prove an input/output split. Show unpriced requests alongside any known subtotal. Codex and Claude Code API-equivalent estimates are optional comparisons, not subscription invoices or guaranteed savings.
 
+- **Issue counts:** use the [disposition rules](../docs/audit/2026-12-28-upstream-reconciliation.md#scope-and-counts). Say which Kitsune behavior changed. Do not turn matching reports, existing support or partial coverage into counts of bugs eliminated or tickets closed upstream.
+- **Speed:** compare like-for-like local workloads. A warm catalog read is not cold discovery, and a simulated streaming fixture does not measure the provider's response time. Parallel discovery does not mean racing paid requests.
+
 ## Identity targets
 - [GitHub repository](https://github.com/ByKitsune/kitsune-router) · [published release v1.1.2](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2).
 - [npm registry package `@bykitsune/router@1.1.2`](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2); executable: `kitsune-router`. Use [Bun ≥1.4.4 for installation and runtime](../docs/INSTALLATION.md).
@@ -45,6 +48,7 @@ The software is [MIT licensed](../LICENSE). Infrastructure costs, upstream terms
 - Name lookups establish only a point-in-time absence of public listings, not legal clearance or reservation.
 
 ## Changelog
+- v4 — Added evidence rules for tracker counts and performance comparisons.
 - v3 — Distinguished the published Bun launcher from later source and clarified provider access, privacy and usage claims.
 - v2 (2026-10-31) — Aligned current positioning with the user-approved official ByKitsune provider highlight while preserving operator-controlled routing.
 - v1 (2026-10-27) — Recorded the user-approved product/organization names and neutral positioning; technical names remain subject to registration checks.

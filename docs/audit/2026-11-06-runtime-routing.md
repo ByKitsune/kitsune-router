@@ -1,5 +1,7 @@
 # Runtime routing audit — 2026-11-06
 
+> **Later source, December 28, 2026:** [Account selection and delivery ownership](2026-12-28-upstream-reconciliation.md#routing-and-retries).
+
 > The current picker also tracks in-flight ownership through stream completion. See [balancing concurrent requests](../LOAD-BALANCING.md) for the scope of worker-local state.
 
 The running gateway remains the existing 1.0.8 release, with the same DATA_DIR and credentials.

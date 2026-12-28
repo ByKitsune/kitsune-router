@@ -1,5 +1,7 @@
 # 🌿 ZenRouter v0.8.7 Release Notes
 
+> **Later source, December 28, 2026:** [Claude feature and cache preservation](../docs/audit/2026-12-28-upstream-reconciliation.md#translation-and-tools).
+
 > **Kitsune Router archive:** original ZenRouter release record; old names/artifacts and dated verification are preserved, not republished as Kitsune 0.x. Use [current docs](../docs/INSTALLATION.md) and [migration](../docs/MIGRATION.md).
 > Earlier: [0.8.6 — Claude thinking translation](RELEASE_NOTES_v0.8.6.md). Next: [0.8.8 — dashboard login on fresh installs](RELEASE_NOTES_v0.8.8.md). The latter addresses local sign-in, not Claude provider authentication.
 

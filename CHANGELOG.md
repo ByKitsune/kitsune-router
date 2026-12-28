@@ -7,6 +7,13 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 
 ## [Unreleased]
 
+- Keep a conversation on a stable eligible account when Session Sticky is enabled. Recheck account restrictions, pauses and fresh quota evidence before another send. A verified long pool hold returns a terminal 429 instead of scheduling a rapid retry. [Routing and retries](docs/audit/2026-12-28-upstream-reconciliation.md#routing-and-retries)
+- Stop rather than repeat a generation after an uncertain upload, consumed usage, a retry veto or caller cancellation. Distinguish prompt refusals from account restrictions, interrupted streams from successful handoffs, and a consumed terminal from early disconnect. Preserve real parallel tool IDs, argument snapshots and measured trailers.
+- Offer a local Messages text estimate, direct OpenAI input counting, explicit compact requests and an Ollama Chat bridge under [the versioned API](docs/INTEGRATIONS.md). Reject unsupported routes and opaque state instead of silently generating text. Compatible models can select Chat, Responses or client-matched upstream dispatch.
+- Validate compressed JSON and bound optional upload, preflight, background refresh and diagnostic work. See the [source settings](.env.example) before opting in. Installation secrets, SQLite schema 8 and existing prices in usage history do not need replacement.
+- Filter connections, select only visible rows and preserve changes made in another editor. Choose a key and up to 60 local calendar days in [Usage](docs/OPERATIONS.md#per-key-usage-reports). A missing rate or malformed counter no longer erases the independently measurable part of a report.
+- Retire direct Stability AI image generation and the three closed Gemini Veo 3.1 preview routes without substituting a paid service. Gemini Omni video is an [explicit, separate model](docs/audit/2026-12-28-upstream-reconciliation.md#models-and-availability). The [December 28 ledger](docs/audit/data/2026-12-28-upstream.json) distinguishes changed behavior, existing support and open gaps.
+
 - Read the `detail` text or validation list that some upstream services return instead of `error.message`. Clients and logs now show that reason after the usual redaction and length limit. If an upstream error still has no readable message, the operator log records only its size, content type and top-level JSON key names.
 - Treat a confirmed prompt rejection such as `invalid_prompt`, `cyber_policy` or `content_policy_violation` as a request error. Chat and image requests return HTTP 400 with a redacted reason. A chat stream already in progress sends a terminal error instead. The router does not refresh credentials, cool down the account or retry the prompt on another route. [How to distinguish refusals from account restrictions](docs/OPERATIONS.md#provider-access-decisions)
 - Use HTTP/1.1 for remote image downloads during translation. On Bun, closing an unread HTTP/2 error or redirect response could trigger an uncaught assertion. Other provider traffic keeps its existing transport.
@@ -25,7 +32,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 - Refuse stale MiMo Free routes locally without sending a request or moving them to a paid Xiaomi service. A model that cannot honor a required tool selection now returns an explicit request error rather than switching to automatic choice.
 - Keep [grounded-search tokens](docs/WEB-SEARCH.md#results-citations-and-usage) distinct from query charges. Record measured file-audio usage without applying text-only token pricing. Preserve aggregate-only image totals with unknown input and output.
 - Scope the Azure environment key to the configured HTTPS resource. Require an explicit [host workspace for the optional local agent](docs/INTEGRATIONS.md#local-agent-permissions), and never grant tool permissions based on prompt text or an earlier call with the same name.
-- See the [two-tracker review](docs/audit/2026-12-25-upstream-reliability.md) for tested local behavior, incomplete ports, source links and measurement limits. This source update does not change schema 8 or reprice old records.
+- For the preceding changes, see the [December 25 comparison](docs/audit/2026-12-25-upstream-reliability.md). Its test results and measurements belong to that revision.
 
 ## [1.1.2]
 

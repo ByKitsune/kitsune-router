@@ -1,5 +1,7 @@
 # Token Saver upstream releases on December 12, 2026
 
+> **Later source, December 28, 2026:** [Typed tool history and final request handling](2026-12-28-upstream-reconciliation.md#translation-and-tools).
+
 > For operation with these components, see [Token Saver scope](../OPERATIONS.md#token-saver-scope). A configured helper may receive prompt data; a skipped saver is not an installation failure.
 
 | Component | Publisher release | Kitsune integration |

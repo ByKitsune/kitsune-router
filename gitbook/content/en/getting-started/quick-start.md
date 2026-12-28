@@ -18,7 +18,7 @@ Open **Providers** and add an [API key](/en/providers/cheap/), an authorized [su
 
 ## 3. Create a gateway key and choose a route
 
-In **Endpoint & key**, copy an active **gateway** API key or create one. Set `KITSUNE_ROUTER_API_KEY` privately in your client environment and run these checks in another terminal. The variable holds an issued key; it does not create one. Never give the client an upstream refresh token.
+In **Endpoint & key**, copy an active **gateway** API key or create one. Use a separate key for each tool if you want to compare their [usage](/en/features/quota-tracking/). Set `KITSUNE_ROUTER_API_KEY` privately in your client environment and run these checks in another terminal. The variable holds an issued key; it does not create one. Never give the client an upstream refresh token.
 
 ```bash
 curl http://localhost:20128/api/health
@@ -32,4 +32,6 @@ Health checks the gateway and storage, not upstream inference. Copy an exact mod
 
 OpenAI-compatible base URL: `http://localhost:20128/v1`. Supply the gateway key and exact model/combo. New custom provider identifiers use **`kitsunerouter`**, while the executable is **`kitsune-router`**. [Codex](/en/integration/codex/) and [Claude Code](/en/integration/claude-code/) have different wire/base-URL requirements.
 
-Send one short, non-sensitive request from your tool and check **Usage** for that route. A real model call may incur charges. If it fails, follow [troubleshooting](/en/troubleshooting/) before retrying.
+Send one short, non-sensitive request from your tool and check **Usage** for that route. A real model call may incur charges. If it fails, keep the `x-request-id` when available and follow [troubleshooting](/en/troubleshooting/) before retrying.
+
+Using a [source checkout after 1.1.2](/en/changelog/)? **Edit Connection → Test Model** sends a separate, potentially billable request on the selected eligible account. You don't need to run it just to list models or set up a client.

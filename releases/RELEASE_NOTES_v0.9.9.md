@@ -1,5 +1,7 @@
 # ZenRouter 0.9.9 release notes
 
+> **Later source, December 28, 2026:** [Current account and usage evidence](../docs/audit/2026-12-28-upstream-reconciliation.md#usage-and-prices).
+
 > **Kitsune Router archive:** original ZenRouter release record; old names/artifacts and dated verification are preserved, not republished as Kitsune 0.x. Use [current docs](../docs/INSTALLATION.md) and [migration](../docs/MIGRATION.md).
 > The `/v1/responses` decision below concerned adoption by a downstream client. The gateway supports both Responses and Chat; check [which input fields and tool choices translate](../docs/ARCHITECTURE.md#request-field-contracts). Next patch: [0.9.10 and its published corrections notice](RELEASE_NOTES_v0.9.10.md).
 

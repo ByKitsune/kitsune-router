@@ -1,5 +1,7 @@
 # ZenRouter 0.9.13 release notes
 
+> **Later source, December 28, 2026:** [Stream completion and error propagation](../docs/audit/2026-12-28-upstream-reconciliation.md#translation-and-tools).
+
 > **Kitsune Router archive:** original ZenRouter release record; old names/artifacts and dated verification are preserved, not republished as Kitsune 0.x. Use [current docs](../docs/INSTALLATION.md) and [migration](../docs/MIGRATION.md).
 > The [Kitsune 1.0.0 attempt](RELEASE_NOTES_v1.0.0.md) records the name change, not an installable package. When moving clients, [use `kitsunerouter` as the provider key](../docs/MIGRATION.md#client-identities); the executable is `kitsune-router`.
 

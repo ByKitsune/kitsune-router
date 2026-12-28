@@ -18,4 +18,6 @@ El ajuste de Cline CLI guarda `openAiBaseUrl` **sin** el `/v1` final en `~/.clin
 
 Prueba una consulta breve en Plan y una operación de solo lectura en Act. Si solo uno aparece en **Usage**, compara el proveedor y el modelo de ambos modos. Si el texto funciona pero la herramienta falla, comprueba esa capacidad en la ruta elegida antes de repetir la operación. No compartas `secrets.json` al pedir ayuda.
 
+Si además usas **Cline o ClinePass como proveedor**, en `master` el gateway extrae la respuesta de Chat de `data` cuando el proveedor indica `success: true`. No elimines campos `data` de los argumentos de una herramienta: son datos de la aplicación. El uso medido puede llegar al final del flujo. Si el proveedor indica `success: false`, no ejecutes acciones a partir del contenido anidado ni repitas el turno automáticamente.
+
 [Referencia](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md) · [Diagnóstico](/es/troubleshooting/)

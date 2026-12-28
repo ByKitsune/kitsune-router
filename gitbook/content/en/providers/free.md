@@ -15,6 +15,8 @@ Kiro, Qwen, iFlow and hosted OpenCode services are upstream products, **not** al
 
 For Ollama Local, register the server address as reachable **from the gateway**. Inside a container, `localhost` means that container, not the host. Verify that the model and tag are installed on the server. For embeddings, select the exact ID from `/v1/models/embedding` and use `/v1/embeddings`. Discovery alone does not check the server's installed models.
 
+On post-1.1.2 source, you can leave the **upstream** key blank if your Ollama Local server needs none. Keep using the **gateway** key in your client. For native Ollama Chat, send the full route and messages to `POST /v1/api/chat`, not `/api/chat`. The default is newline-delimited JSON; use `"stream": false` for a single reply. Selecting that protocol does not by itself keep requests local.
+
 If prompts must stay local, review every fallback destination and optional external token saver. A local first choice does not keep a cloud fallback local.
 
 ## OpenCode
@@ -43,6 +45,6 @@ On a 429, honor `Retry-After` when the provider supplies a usable reset. A missi
 
 After a `free_usage_limit` response, Kitsune pauses Free requests across models and relays until the reported reset, or for 30 seconds if no reset is available. During that pause, the 429 message says “No new request was sent upstream.” The 30-second pause is local and does not predict when free access will resume.
 
-An explicit `inference_overloaded` response can trigger a bounded retry in the same session. A generic 429 does not trigger this retry. [OpenCode rate-limit diagnostics](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md#opencode-rate-limits)
+An explicit `inference_overloaded` response can trigger a bounded retry in the same session and on the same network route, but not after output, metered work, a retry veto or a provider reset instruction. A generic 429 does not trigger this retry. [OpenCode rate-limit diagnostics](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md#opencode-rate-limits)
 
 No ByKitsune account is required. You control provider order and deployment. See [routing](/en/features/smart-routing/) and [usage](/en/features/quota-tracking/) for known/unknown quota and price behavior; unknown cost is not free.

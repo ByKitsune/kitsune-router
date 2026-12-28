@@ -33,6 +33,12 @@ These images document earlier interfaces. None is evidence of the published
    result in alt text. Check [responsive and keyboard behavior](../docs/UI-DESIGN.md#development-and-validation)
    separately; a still image cannot establish it.
 
+For a connection-list example, show the active filters, page range and selected
+count together so **Select page** cannot be mistaken for a global operation.
+For a per-key report, show the chosen date range and a synthetic key label.
+Keep any **Partial usage** warning in the same frame as the totals. For the
+Translator, use an offline preview and distinguish it from a paid **Send**.
+
 ## Artwork sources
 
 The [official ByKitsune PNG](../public/brand/bykitsune-favicon.png) is the

@@ -1,5 +1,7 @@
 # Kitsune Router 1.0.7 technical notes
 
+> **Later source, December 28, 2026:** [Launcher version reporting](audit/2026-12-28-upstream-reconciliation.md#verification).
+
 Version **1.0.7** repairs the production publication environment while retaining
 the provider/request, credential, catalog, translator/SSE and dependency behavior
 from [1.0.6](CHANGELOG_v1.0.6.md). Undici remains **8.12.4**; the supported runtime

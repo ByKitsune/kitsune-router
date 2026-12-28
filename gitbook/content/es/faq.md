@@ -10,6 +10,8 @@ La [versión 1.1.2](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.
 
 ¿Ves `1.1.2` pero falta una opción? La rama `master` mantiene ese número después de la publicación. Compara el commit del servidor en ejecución con el [registro de cambios](/es/changelog/). Actualizar el repositorio no sustituye un lanzador instalado ni un contenedor.
 
+En **CLI Tools**, la versión que se indica con los datos del distribuidor es informativa. No identifica la versión instalada en tu equipo ni te autoriza a presentarte ante el proveedor como otro cliente.
+
 ## ¿Cuenta u orden obligatorio?
 
 No necesitas una cuenta de ByKitsune. Elige las cuentas y el orden de los [combos](/es/features/combos/). Siguen vigentes los permisos, las regiones y las condiciones de cada proveedor. El uso de OAuth de Gemini CLI o Antigravity en software de terceros puede provocar la suspensión o pérdida permanente de la cuenta. Consulta las [alternativas y condiciones](/es/providers/subscription/).
@@ -18,9 +20,13 @@ No necesitas una cuenta de ByKitsune. Elige las cuentas y el orden de los [combo
 
 La licencia MIT cubre el software, no el hardware ni las tarifas o cuotas de los proveedores. La compresión no garantiza un ahorro fijo. En [Uso](/es/features/quota-tracking/), un subtotal conocido no incluye las solicitudes sin precio; una tarifa desconocida no equivale a cero.
 
+Para saber qué consumió una aplicación, asígnale una clave propia del gateway. En `master`, abre **Usage → Select API key** y elige su ID, no el valor secreto. Si varias aplicaciones ya compartían la misma clave, el informe por clave no puede separar su historial.
+
 ## ¿Por qué veo un modelo que no puedo usar?
 
-El catálogo puede incluir rutas sin credenciales y combos guardados aunque en ese momento no haya una cuenta apta. Comprueba el servicio, el ID exacto, las restricciones y el estado de la conexión en **Providers**. Una prueba del modelo puede consumir cuota. [Solución de problemas](/es/troubleshooting/)
+El catálogo puede incluir rutas sin credenciales y combos guardados aunque en ese momento no haya una cuenta apta. Comprueba el servicio, el ID exacto, las restricciones y el estado de la conexión en **Providers**. Una prueba del modelo puede consumir cuota.
+
+Si una ruta guardada devuelve `410`, comprueba si el proveedor retiró ese ID. Por ejemplo, en `master` los modelos Veo 3.1 de vista previa retirados de la API de Gemini no se sustituyen automáticamente por una generación de pago con Gemini Omni. Revisa el formato, los permisos y el coste antes de elegir otra ruta. [Solución de problemas](/es/troubleshooting/)
 
 ## ¿Qué cambia?
 

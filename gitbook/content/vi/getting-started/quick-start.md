@@ -1,6 +1,6 @@
 # Bắt đầu nhanh
 
-Hướng dẫn này chạy [bản phát hành 1.1.2](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) trên máy cá nhân, không bao gồm các thay đổi sau đó trên `master`. Nếu đã có dữ liệu, hãy [dừng và sao lưu trước khi nâng cấp](/vi/getting-started/installation/).
+Các lệnh dưới đây chạy [bản phát hành 1.1.2](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) trên máy cá nhân. Gói này không bao gồm các thay đổi sau đó trên `master`. Nếu đã có dữ liệu, hãy [dừng và sao lưu trước khi nâng cấp](/vi/getting-started/installation/).
 
 Cài **Bun 1.4.4 trở lên**. Lần đầu, đặt `INITIAL_PASSWORD` mạnh trong môi trường riêng trước khi chạy:
 
@@ -27,3 +27,5 @@ curl http://127.0.0.1:20128/v1/models \
 Dùng đúng ID được trả về hoặc [tạo combo](/vi/features/combos/) trước khi dùng tên như `my-route`. Với [Codex](/vi/integration/codex/) và công cụ tương thích OpenAI, đặt URL cơ sở là `http://127.0.0.1:20128/v1`; [Claude Code](/vi/integration/claude-code/) tự thêm `/v1/messages`. Khi cần định danh nhà cung cấp tùy chỉnh, dùng `kitsunerouter`, không phải tên lệnh `kitsune-router`.
 
 **Lần thử mô hình thật có thể mất phí.** Chỉ gửi nội dung không nhạy cảm sau khi đã kiểm tra điều khoản và đồng ý với chi phí. Nếu kết nối bị ngắt, đối chiếu [lịch sử sử dụng](/vi/features/quota-tracking/) và tài khoản nhà cung cấp trước khi gửi lại.
+
+**Nếu bạn tự dựng `master` sau 1.1.2:** trong **Edit Connection**, **Test Connection** kiểm tra kết nối, không xác nhận quyền suy luận. Muốn thử đúng một tài khoản đủ điều kiện, nhập ID mô hình chat **không kèm tiền tố của gateway** vào **Chat Model ID (optional)** rồi bấm **Test Model**. Đây là yêu cầu thật trên kết nối đã lưu, có thể mất phí và không chuyển sang tài khoản khác. Khi quay lại ứng dụng khách, dùng lại ID đầy đủ từ `/v1/models`.

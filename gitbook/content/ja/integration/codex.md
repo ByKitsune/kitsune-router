@@ -25,6 +25,12 @@ Codex の選択画面には同梱のモデル一覧が表示されることが�
 
 GPT-6.3 Astra なら、Codex 契約は `cx/gpt-6.3-astra`、OpenAI API キーは `openai/gpt-6.3-astra` を選びます。表示名が同じでも契約・上限・料金は別です。1.1.2 公開後の `master` で Codex 接続のモデルを絞っている場合は、指定した ID 自体が対象か確認してください。別の派生モデルまで自動で許可されるわけではありません。
 
+## 出力上限や履歴の圧縮で失敗する場合
+
+- **`400 invalid_output_budget`**：`master` で Codex を上流に使う通常の HTTP 生成では、`max_output_tokens` を指定するなら 16 以上の整数にします。1 トークンの試験要求も自動で引き上げません。省略時にゲートウェイが既定の上限を追加することもありません。
+- **履歴の圧縮**：対応ルートの `POST /v1/responses/compact` は JSON 応答専用です。V2 では通常の `POST /v1/responses` の `input` 末尾に `compaction_trigger` を 1 件置きます。空でない `encrypted_content` を含む完了済みの `compaction` 項目を受け取るまで元の履歴を残し、次のターンにはその項目を改変せず渡します。
+- **入力トークンの計数**：`POST /v1/responses/input_tokens` は対応する OpenAI API キーへの直接ルート専用です。Codex の OAuth、コンボ、互換ノードでは使えません。失敗しても生成リクエストで代用しません。
+
 `/api/health` の成功は上流の権限や PDF 対応を保証しません。応答が途中で切れたら、同じツール操作や有料生成を再送する前に[実行状況を確認](/ja/troubleshooting/)します。リモートには自分で管理する認証付き HTTPS の `/v1` を使います。
 
 [連携詳細](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md) · [処理速度](https://github.com/ByKitsune/kitsune-router/blob/master/docs/PROCESSING-SPEED.md) · [移行](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)

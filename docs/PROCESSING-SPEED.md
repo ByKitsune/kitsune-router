@@ -27,6 +27,8 @@ With a plain model ID, **omission** allows the saved provider default to apply. 
 
 Use the JSON key `service_tier`, not `serviceTier` or `reasoning.effort`. On these routes, an invalid selection can return `400 invalid_service_tier`; a known incompatibility returns `unsupported_service_tier`. Do not strip a refused tier and repeat the same request. Speed cannot grant a model, raise limits or override a workspace policy. [Tier resolution](../open-sse/providers/serviceTiers.js)
 
+**Custom OpenAI-compatible nodes:** Choose the [upstream API for the model](INTEGRATIONS.md#select-an-upstream-api-for-a-custom-model) separately. A Responses request with `service_tier: "ultrafast"` and `reasoning.effort: "high"` sent to a Chat model keeps `service_tier` and uses `reasoning_effort: "high"`. On a Responses model, effort stays nested. The tier does not switch the endpoint or import OpenAI defaults, eligibility or prices. The provider may reject or downgrade it. [Serialized requests and a Standard downgrade](../tests/unit/upstream-responses-request-wire.test.js)
+
 ### Speed-variant model IDs
 
 The [Codex catalog](../open-sse/services/codexModels.js) can offer `codex/gpt-6.2-sol-fast` and `cx/gpt-6.2-sol-ultrafast` as selectable IDs. The registered variants use the same upstream model. Tier precedence is **explicit `service_tier` → selected speed suffix → provider default**. For example, `cx/gpt-6.2-sol-fast` with `"service_tier":"default"` requests Standard. The client can still see `-fast` in the echoed model ID.
@@ -58,6 +60,8 @@ Ultrafast uses `/v1/responses`. Read `service_tier` from the upstream response
 to confirm the delivered speed. Use `codex/gpt-6.2-sol` for Codex OAuth and its
 account-specific settings. [Fast mode](https://developers.openai.com/api/docs/guides/fast-mode),
 [Ultrafast mode](https://developers.openai.com/api/docs/guides/ultrafast-mode).
+
+On non-compact Codex HTTP generation, an explicit `max_output_tokens` must be an integer of at least **16**. The gateway forwards the selected cap, adds none if omitted and never raises it for a faster tier or higher effort. Forwarding a cap does not confirm how the provider meters the request. [Budget and terminal-state guidance](REASONING-BUDGETS.md#kitsune-routers-request-policy)
 
 ### Model limits and published quotes
 
@@ -92,7 +96,7 @@ uses the Fast quote. The delivered tier determines input, output, cache-read,
 and native 30-minute and 12-hour cache-write rates. Each used component needs
 its own published rate or operator override for a complete estimate.
 
-Do not treat `response.created`, `response.in_progress` or an `auto` echo as delivery evidence. For example, a requested Fast turn ending with `service_tier: "default"` uses the Standard reference. Missing confirmation of a premium request leaves the estimate **unknown (`null`)**, not free. A known subtotal with an unpriced count is not the complete total. Missing token splits or cache lifetimes can also prevent a complete quote. Native OpenAI 30-minute/12-hour writes and Anthropic 5-minute/1-hour writes are distinct.
+Do not treat `response.created`, `response.queued`, `response.in_progress` or an `auto` echo as delivery evidence. For example, a requested Fast turn ending with `service_tier: "default"` uses the Standard reference. A metered failure can retain the requested tier without confirming delivery. Missing confirmation of a premium request leaves the estimate **unknown (`null`)**, not free. A known subtotal with an unpriced count is not the complete total. Missing token splits or cache lifetimes can also prevent a complete quote. Native OpenAI 30-minute/12-hour writes and Anthropic 5-minute/1-hour writes are distinct. [Usage and prices on master](audit/2026-12-28-upstream-reconciliation.md#usage-and-prices)
 
 **Other providers:** Anthropic API Messages uses `speed`, with delivered speed in `usage.speed`. Gemini Developer API GenerateContent reports delivery in `x-gemini-service-tier`. Perplexity Agent, Vercel AI Gateway and Morph can report `service_tier` for accounting; that does not enable OpenAI/Codex defaults on those routes. Do not infer a Claude Code subscription charge from an Anthropic API speed.
 
@@ -101,6 +105,8 @@ Do not treat `response.created`, `response.in_progress` or an `auto` echo as del
 ### GPT-6.3 Astra
 
 GPT-6.3 Astra exposes Standard and Fast on the public API and for eligible Codex accounts. OpenAI also publishes a separate Batch API rate. The gateway excludes Ultrafast and Flex from the public API route. The short-context Standard quote is $8 input, $0.40 cached input and $40 output per million text tokens. Requests above 272,000 input tokens use the long-context quote. Codex credits use a separate rate card. [Astra limits and tier pricing](audit/2026-12-12-gpt-6.3-astra.md)
+
+The Codex CLI labels `persistent` and `ultra` are neither tier names nor valid raw efforts. The native Codex Responses pairing `reasoning: {"effort":"disabled","context":"all_turns"}` is specific to GPT-6.3 Astra. It does not request faster service, establish a session duration or apply to GPT-6.2 Astra. [Reasoning controls](REASONING-BUDGETS.md#model-specific-choices-and-conflicts)
 
 ### GPT-6.2 Sol and Astra
 

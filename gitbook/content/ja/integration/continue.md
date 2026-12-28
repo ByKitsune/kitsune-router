@@ -16,4 +16,6 @@ Model: 有効な正確 ID または作成済みコンボ
 
 索引作成だけが失敗したら、まず埋め込み用の接続・権限・モデル ID を調べます。確認用には機密情報を含まない小さなファイルを使い、プロジェクト全体を外部サービスに送信してよいか判断してから索引を作成してください。
 
+1.1.2 公開後の `master` で NVIDIA の `nvidia/nvidia/nemotron-3.5-embed-8b` を使う場合は、先頭の `nvidia/` を省略しません。索引に入れる文書には `input_type: "passage"`、検索語には `input_type: "query"` が必要です。`400` で `input_type` を指摘されたら、使用中の Continue のアダプターが用途別に指定できるか確認してください。ゲートウェイは用途を推測せず、提供が終了した E5 v5 の索引も自動変換しません。
+
 カスタムプロバイダー識別子は **`kitsunerouter`**、実行コマンドは **`kitsune-router`** です。ほかのプロバイダー、コンテキスト、エディターの設定は残し、キーはコミットしません。リモートでは自己管理の認証付き HTTPS `/v1` を使います。ByKitsune アカウントは不要です。[連携の詳細](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md) · [診断](/ja/troubleshooting/)

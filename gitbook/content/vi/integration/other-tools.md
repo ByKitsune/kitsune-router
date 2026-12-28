@@ -30,11 +30,26 @@ Tên lệnh là `kitsune-router`; định danh nhà cung cấp tùy chỉnh tron
 
 Chạy `opencode models` để xem tên đã đăng ký. Nếu gateway trả về `provider/team/model`, tên đầy đủ trong OpenCode là `kitsunerouter/provider/team/model`. Chỉ dùng `kitsunerouter/my-route` sau khi đã tạo combo đó. Không nhầm ứng dụng khách này với [các dịch vụ OpenCode Free và Go](/vi/providers/free/). [Mẫu cấu hình V1 và V2](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md#opencode).
 
+## Pi, Hermes và jcode
+
+Trên `master` sau 1.1.2, **CLI Tools** chỉnh tệp trên máy chạy gateway, không cài đặt hay đăng nhập thay cho bạn. Sao lưu hồ sơ trước khi bấm **Apply**. Nếu công cụ chạy trên máy khác, dùng **Manual Config** tại máy đó. Tên biến trong ví dụ không phải khóa thật; cấp khóa gateway cho đúng địa chỉ và giữ kín tệp chứa khóa.
+
+- **Pi:** chọn từng mô hình hoặc **Add all active models**. Kiểm tra đầu vào văn bản/ảnh, khả năng suy luận, các mức suy nghĩ và giới hạn ngữ cảnh, đầu ra của từng mô hình. Mặc định Pi dùng `~/.pi/agent/models.json`; nếu đặt `PI_CODING_AGENT_DIR`, dùng đường dẫn tuyệt đối đến thư mục chứa `models.json`. Việc thêm mô hình không gọi suy luận.
+- **Hermes:** chọn đúng hồ sơ mặc định hoặc hồ sơ có tên trong **Hermes profile** trước khi xem, áp dụng hoặc đặt lại cấu hình. Thư mục gốc là `~/.hermes` hoặc đường dẫn tuyệt đối trong `HERMES_HOME`. Không dùng chung khóa giữa các đích khác nhau.
+- **jcode:** chọn một hoặc nhiều mô hình. Đặt mô hình muốn dùng mặc định ở vị trí đầu tiên, rồi kiểm tra lại danh sách trước khi lưu.
+
+Phiên bản do nhà phát hành công bố trong **CLI Tools** chỉ để tham khảo. Thông tin này không cấp quyền truy cập và không phải hướng dẫn thay đổi định danh ứng dụng khi gửi yêu cầu.
+
 ## Gemini và ứng dụng dùng API gốc
 
 Trên `master` sau 1.1.2, kết nối **Gemini dùng khóa API** có thể xử lý `POST /v1beta/models/<id>:countTokens`, `:embedContent` và `:batchEmbedContents` với mô hình đã đăng ký và đang bật cho tài khoản. Máy khách gửi khóa **gateway** trong `x-goog-api-key`; khóa Google nằm ở kết nối trong **Providers**. Đếm token vẫn chuyển nội dung đến dịch vụ, không phải phép tính ngoại tuyến.
 
 Dùng mô hình embedding cho hai thao tác tạo vector. Mỗi lô chứa từ 1 đến 100 mục cùng mô hình với đường dẫn. Nếu nhận 400, kiểm tra ID trong nội dung và từng mục; nếu nhận 404, kiểm tra đúng loại mô hình và phương thức. Không suy rộng hỗ trợ sang tài khoản OAuth, Workspace hoặc Vertex AI. [Cảnh báo khi dùng OAuth của Google](/vi/providers/subscription/).
+
+**Video Gemini trên `master` sau 1.1.2:** các ID xem trước Veo 3.1 đã ngừng trên Gemini Developer API trả 410. Gateway không tự chuyển yêu cầu sang mô hình tính phí. Nếu được phép và chấp nhận chi phí, chọn riêng `gemini/gemini-omni-1.2-flash` với khóa API Gemini trực tiếp và gửi JSON đến `POST /v1/videos/generations`.
+
+- Chỉ dùng `prompt` văn bản tối đa 8 KiB. Có thể đặt `duration` là số giây nguyên từ 3 đến 10, `aspect_ratio` là `16:9` hoặc `9:16`, `resolution` là `360p` hoặc `720p`.
+- Khi thành công, `data[0].url` chứa trực tiếp video MP4 dạng URL dữ liệu, tối đa 4 MiB sau giải mã, trong phản hồi JSON tối đa 6 MiB. Không có mã tác vụ để thăm dò. Tuyến này không hỗ trợ tệp, chỉnh sửa hay khóa chống gửi trùng. Không tự gửi lại nếu chưa rõ kết quả. `store: false` không bảo đảm nhà cung cấp không lưu dữ liệu.
 
 ## Sửa ảnh
 

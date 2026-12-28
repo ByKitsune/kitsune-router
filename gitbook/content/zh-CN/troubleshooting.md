@@ -24,15 +24,20 @@ curl http://localhost:20128/v1/models \
 | --- | --- |
 | 400、`unsupported_parameter` | 按错误中的字段或内容块位置核对请求。先明确所选模型是否支持工具、文档、图片或输出限制，不要静默丢弃内容。 |
 | 401、403 或流中出现拒绝 | 区分网关密钥失效、上游需重新登录和服务政策限制。确认暂停、封禁或组织限制时停止发送，通过官方渠道处理，不换账户或代理重试。 |
-| 404、410 | 核对完整模型 ID、服务类型、启用状态和退役日期。目录可见不代表账户有权使用。 |
-| 429、503 | 区分限额、上游繁忙、网关容量和本地存储故障。只有确认允许重试时才按 `Retry-After` 或重置时间等待。 |
+| 404、410 | 核对完整模型 ID、服务类型、启用状态和退役日期。目录可见不代表账户有权使用。`model_retired` 需要重新选型并确认价格，不能靠重新登录恢复。 |
+| 压缩 JSON 返回 400、413 或 415 | 当前源码的共享 JSON 读取器只接受单层 `identity`、`gzip`、`x-gzip` 或运行环境支持的 `zstd`。检查压缩数据是否损坏（400）、大小或 zstd 窗口是否超限（413，窗口最大 8 MiB）、编码是否不支持或叠加（415）。 |
+| 429、503 | 区分限额、上游繁忙、网关容量和本地存储故障。只有确认允许重试时才按 `Retry-After` 或重置时间等待。若仅在同时上传时收到 `503` 和 `Retry-After: 1`，检查[并发上传限制](/zh-CN/deployment/cloud/)。 |
 | HTTP 200 后流中断、任务状态未知 | 查找完整终止事件、真实工具结果或上游任务 ID。已提交的图片、视频任务可能仍在计费。 |
 | `usage_acceptance_failed` 或 `x-should-retry: false` | 不自动重发。前者表示本地用量记录失败，不能据此认定推理未执行；先检查存储、用量队列和上游记录。 |
+
+**为什么 429 没有 `Retry-After`？** 在 1.1.2 发布后的 `master` 上，如果确认整个可用账户池都因用量上限受阻，最早也要等 **超过 5 分钟** 才能恢复，Chat、Responses 和 Messages 可返回 `429`、`x-should-retry: false`，不带 `Retry-After`。请停止自动重试，核对配额窗口。短期限流或同时存在容量故障时，结果可能不同。不能只凭缺少这个响应头就断定额度用尽。
 
 ## 在当前源码上追踪一次请求
 
 1. 1.1.2 发布后的 `master` 可从 **Console log** 的请求链接跳转到 **Usage → Details**。用完整、区分大小写的 `x-request-id` 检索。要找提前拒绝的请求，请取消“仅非零 token”筛选。
 2. 对照每次尝试的序号、组合路径、提供商、模型及状态。请求明细必须在事发前启用，只记录诊断元数据，不会还原历史提示词。没有明细不等于没有用量。
 3. 如需区分准备时间和等待上游响应头的时间，可设置 `KITSUNE_ROUTER_REQUEST_TIMING=1` 并重启。这两项都不等于首个文本 token 的延迟。流建立后超时，另查代理缓冲及[首块和停滞超时](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md#transport-budgets)。
+4. 排查断流时可临时启用 `KITSUNE_ROUTER_STREAM_DIAGNOSTICS=1` 并重启。每条 SSE 或 NDJSON 流结束时记录一条元数据摘要，不含事件正文。网关已将最后一条事件放入队列，不等于客户端已收到它。
+5. 如果 Chat 或 Google SSE 刚返回 200 就报错，可用 `KITSUNE_ROUTER_STREAM_PREFLIGHT_MS` 在发送响应头前短暂检查流开头是否为空或有结构化错误。默认关闭，最多等 1000 毫秒，可能增加首包延迟；这不会让已计费或受理情况不明的请求重新发送。
 
 `KITSUNE_ROUTER_LOG_OMIT_SENSITIVE_HEADERS=1` 可让新请求日志文件省略敏感和控制类请求头名称，不会清除旧文件。`KITSUNE_ROUTER_ROUTE_HEADERS=1` 可能向所有客户端暴露路由名称，默认关闭。提交 [issue](https://github.com/ByKitsune/kitsune-router/issues) 时只提供最小脱敏复现，不上传 `.env`、日志目录、令牌、签名 URL、原始提示词或证书。[诊断说明](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md#trace-a-failed-request)

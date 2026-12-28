@@ -26,10 +26,12 @@ curl http://localhost:20128/v1/models \
   -H "Authorization: Bearer $KITSUNE_ROUTER_API_KEY"
 ```
 
-`/api/health` はゲートウェイとストレージの状態を返します。`/v1/models` の `data` から、目的に合うモデルの `id` を接頭辞ごとコピーします。`my-route` は[自分で作るコンボ](/ja/features/combos/)の例で、組み込みのモデル名ではありません。候補が表示されても、利用枠や推論の成功までは保証されません。
+`/api/health` はゲートウェイとストレージの状態を返します。チャットには `/v1/models` の `data` からモデルの `id` を接頭辞ごとコピーします。埋め込みは `/v1/models/embedding`、画像生成は `/v1/models/image` で用途に合う ID を探します。`my-route` は[自分で作るコンボ](/ja/features/combos/)の例で、組み込みのモデル名ではありません。候補が表示されても、利用枠や推論の成功までは保証されません。
 
 ## クライアントから使う
 
 OpenAI 互換クライアントのベース URL は `http://localhost:20128/v1` です。[Codex CLI](/ja/integration/codex/) は Responses を使い、[Claude Code](/ja/integration/claude-code/) には末尾の `/v1` を付けません。設定上のプロバイダー識別子は **`kitsunerouter`**、実行コマンドは **`kitsune-router`** です。
 
 機密情報を含まない短いリクエストを 1 回送り、[Usage](/ja/features/quota-tracking/) で選択したルートと使用量を確認します。テストでも課金されることがあります。失敗したら再送の前に[診断手順](/ja/troubleshooting/)を確認してください。
+
+**特定の接続だけを試す場合**：1.1.2 公開後の `master` では、対象の **Providers → Edit Connection** に **Chat Model ID (optional)** があれば、ここだけはゲートウェイの接頭辞を除いた上流の ID を入力します。**Test Model** は、条件を満たす保存済みの接続に限って実際にチャットを送信します。別のアカウントには切り替わりません。追加料金が発生する場合があるので、一覧の確認だけが目的なら実行は不要です。

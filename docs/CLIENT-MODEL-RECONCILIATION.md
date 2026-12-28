@@ -4,7 +4,7 @@ A model can appear in a client picker, the router's registry or an account's liv
 
 ## Reading discovery on master
 
-These are the JavaScript source rules, including changes after [v1.1.2](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2). The inventories below are historical.
+These are the JavaScript source rules, including the [December 28 reconciliation](audit/2026-12-28-upstream-reconciliation.md#models-and-availability) after [v1.1.2](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2). They do not describe a new release. The [dated inventories](#dated-evidence) below are historical.
 
 | Question | Where to look | What the result means |
 | --- | --- | --- |
@@ -12,7 +12,7 @@ These are the JavaScript source rules, including changes after [v1.1.2](https://
 | Is this exact route advertised? | `GET /v1/models/{provider}/{model}` | Keep nested namespaces and tags intact. A `404 model_not_found` here is not a retirement notice and does not delete a saved alias. |
 | What does a model accept? | `GET /v1/models/info?id=gemini/gemini-2.5-flash-lite&kind=stt` | A passive reference lookup. Specify `kind` for duplicate IDs. Its `endpoint` describes the gateway service, not the upstream transport. Built-in facts can be available before any connection exists. |
 | Which Gemini methods can the client call? | `GET /v1beta/models` or `/v1beta/models/{id}` | Read `supportedGenerationMethods`. Translated generation does not imply a native tokenizer or embedding route. |
-| Which claim is being compared? | [Publisher releases](../open-sse/config/clientReleases.json), [wire versions](../open-sse/config/clientVersions.js) and authenticated dashboard `/api/models` | The publisher inventory records Codex 0.179.0 and Claude Code 2.1.355; the corresponding account transport pins are 0.177.4 and 2.1.346. Public metadata omits private audit paths and build evidence. Neither version pair describes the locally installed client. |
+| Which claim is being compared? | [Publisher releases](../open-sse/config/clientReleases.json), [wire versions](../open-sse/config/clientVersions.js) and authenticated dashboard `/api/models` | The publisher inventory records Codex 0.180.0 and Claude Code 2.1.358; the corresponding account transport pins are 0.177.4 and 2.1.346. Neither pair identifies the installed client. Release data is informational, not permission to present a different client identity. Public metadata omits private audit paths and build evidence. |
 
 **When lists differ.** [Discovery](../src/app/api/v1/models/route.js) combines explicit model selections across active connections. An unrestricted sibling can contribute additional models. At most one suitable unrestricted account supplies live metadata for a provider, not a union of every account's grants. A complete empty list is different from an unavailable catalog. A replacement key, workspace or transport must not inherit another credential's live result. A temporary cooldown need not remove a suggestion; disabled, restricted and reauthentication-required accounts do not contribute. Credential-free routes and virtual web services can appear before setup.
 
@@ -21,6 +21,41 @@ These are the JavaScript source rules, including changes after [v1.1.2](https://
 **When limits disagree.** Inspect `context_length`, `max_input_tokens` and `max_completion_tokens` independently. A missing ceiling is unknown. `thinking.levels` describes selectable effort, not a token limit or [processing speed](PROCESSING-SPEED.md). An embedding dimension is a vector length. A [chat combo](../src/app/api/v1/models/comboLimits.js) uses the smallest applicable limit for each field across its resolved members. An unknown participating limit can suppress that field; an explicit combo cap can supply a missing value or lower a known one, never raise a smaller route ceiling.
 
 For example, the December review publishes the OpenAI specification on `cx/gpt-6.1-sol` as a **reference** (1,050,000 / 922,000 / 128,000), not as a measured ChatGPT account limit. The 0.160.0 CLI snapshot below and the later 0.177.0 catalog report different default contexts. Use the installed client for compaction settings. Codex does not acquire OpenAI PDF support or API billing through the catalog mapping. For `ag/claude-sonnet-5-5`, the registry now maps the base ID to the high tier, but the plan, document support and price must not be inferred from the Anthropic API. [GPT-6.2 comparison](GPT-6.2.md) · [Public metadata cases](../tests/unit/public-model-contracts.test.js)
+
+### Choosing a replacement
+
+A [retirement](../open-sse/providers/modelLifecycle.js) applies to the provider, service and exact upstream ID, including aliases that resolve to it. A confirmed shutdown can return `410 model_retired` even for a saved selection. The router does not rewrite the selection or submit a paid replacement. A deprecated listing, a publisher redirect and a missing catalog entry are different from a shutdown. For a date without a time zone, the gateway waits for that civil date to end everywhere.
+
+- **Cloudflare Workers AI.** The [November 20, 2026 shutdown](https://developers.cloudflare.com/changelog/post/2026-11-05-planned-model-deprecations/) includes `@cf/moonshotai/kimi-k2.6`, `@cf/moonshotai/kimi-k2.7-code`, `@cf/google/embeddinggemma-300m` and specific image IDs. It does not make `-fp8` and `-fp8-fast` interchangeable. K2.5's earlier redirect to K2.6 is not a migration path. For chat with images, check the [registered alternatives](../open-sse/providers/registry/cloudflare-ai.js): `cloudflare-ai/@cf/google/gemma-4-26b-a4b-it`, `cloudflare-ai/@cf/deepseek-ai/deepseek-v4.1-flash-1017`, `cloudflare-ai/@cf/deepseek-ai/deepseek-v4.1-flash-1214` and `cloudflare-ai/@cf/thinkingmachines/inkling-2-small`. Use the connection's Account ID and API token. Some models require a paid plan or prepaid credits.
+- **[Kimi Code](https://www.kimi.com/code/docs/en/kimi-code/models.html).** Check the account's `limit.context`. For `kimi/k3.1-pro`, [plan limits](https://www.kimi.com/code/docs/en/third-party-tools/opencode.html) are 262,144 on Plus/Moderato and up to 1,048,576 on Pro/Allegretto and above. `kimi/k3-256k` takes images but not video. `kimi/k3.2-flash` requires thinking (`low`, `high` or `max`). At 20:00 UTC+8 on January 12, 2027, `kimi/kimi-for-coding-highspeed` is scheduled to retire; `kimi/kimi-for-coding` keeps its ID and billing identity but adopts K3.2 Flash capabilities. This is not a Moonshot API tariff. [NVIDIA's `nvidia/moonshotai/kimi-k3.1-pro`](https://build.nvidia.com/moonshotai/kimi-k3_1-pro/apireference) has its own text/image contract: 1,048,576 context, 65,536 maximum output, no verified separate input ceiling.
+- **Vertex AI.** On `vertex` and `vertex-partner`, [reviewed Claude IDs](../open-sse/config/vertexConfig.js) such as `claude-sonnet-5-5` or `anthropic/claude-sonnet-5-5` use [Messages via `rawPredict` or `streamRawPredict`](https://docs.cloud.google.com/gemini/platform/models/partner-models/claude/use-claude). Use Google OAuth, explicitly supplied `authorized_user` credentials or a service account, not a raw API key. `vertex/deepseek-ai/deepseek-v4.1-flash-maas` and `vertex/zai-org/glm-5.2-maas` instead use [OpenAPI Chat](https://docs.cloud.google.com/gemini/platform/models/maas/call-open-model-apis) with the publisher namespace intact. An arbitrary slash is not a protocol selector. Check project access and [location](https://docs.cloud.google.com/gemini/platform/resources/locations); an explicit location takes precedence over model defaults.
+- **GitHub Copilot.** A [disabled model or incompatible HTTP endpoint](../tests/unit/copilot-grok-wire.test.js) in the selected account's catalog blocks that route for that registration. A model name cannot override the denial. A clear Chat endpoint rejection can select Responses on eligible models, not on Claude or Gemini and not after evidence of accepted work.
+
+### Embeddings
+
+Use `POST /v1/embeddings`. Keep the provider prefix **and** the full native ID. Rebuild an index for a new embedding model rather than mixing old and new vectors. [Request and vector checks](../tests/unit/embedding-wire-contracts.test.js) · [Reviewed limits](../open-sse/providers/metadata/mediaModels.js)
+
+| Gateway model | Input and vector contract |
+| --- | --- |
+| `cloudflare-ai/@cf/baai/bge-base-en-v1.5`, `cloudflare-ai/@cf/baai/bge-large-en-v1.5`, `cloudflare-ai/@cf/baai/bge-small-en-v1.5` | [Workers AI embeddings](https://developers.cloudflare.com/workers-ai/configuration/open-ai-compatibility/) take text or text batches. Each text has a 512-token ceiling; fixed vector widths are 768, 1,024 and 384 respectively. |
+| `cloudflare-ai/@cf/baai/bge-m3` | Fixed width 1,024. The 60,000-token context figure is **not** a verified per-text allowance. |
+| `nvidia/nvidia/nemotron-3.5-embed-8b` | Select [Nemotron](https://build.nvidia.com/nvidia/nemotron-3_5-embed-8b/apireference) explicitly after the August 24, 2026 retirement of [hosted E5 v5](https://build.nvidia.com/nvidia/nv-embedqa-e5-v5) (`nvidia/nvidia/nv-embedqa-e5-v5`). Set `input_type: "query"` for text searches or `"passage"` for indexing, including image inputs. Maximum input 10,240 tokens; `dimensions` 1–4,096 (default 4,096); `truncate` is `NONE` or `END`. |
+| `jina-ai/jina-embeddings-v5-text-small`, `jina-ai/jina-embeddings-v5-text-nano` | Input ceilings 32,768 and 8,192 tokens; widths 1,024 and 768. The [Jina adapter](../open-sse/handlers/embeddingProviders/openai.js) sends `encoding_format` as `embedding_type` and preserves typed groups on models that support them. The [catalog](https://api.jina.ai/v1/models) does not establish the currency and unit of its raw prompt prices. These are not [Jina Reader](WEB-SEARCH.md) routes. |
+
+### Images, speech and video
+
+- [Stability AI](https://docs.stability.ai/release-notes) retired its direct image service on December 10, 2026 at 23:59 EST. Custom IDs on that service also stop before submission. Other hosts have separate schedules. On [Codex Images](../open-sse/providers/registry/codex.js), only the legacy `gpt-5.5-image`, `gpt-5.4-image` and `gpt-5.3-image` aliases select `gpt-image-2`. A Gemini API-key image ID such as `gemini/gemini-nano-banana-3` does not confer Antigravity access.
+- On the Gemini Developer API, [retired TTS previews](https://ai.google.dev/gemini-api/docs/deprecations.md) do not select `gemini/gemini-3.8-flash-tts` or `gemini/gemini-3.8-flash-lite-tts` automatically. Choose one explicitly for [speech generation](https://aistudio.google.com/docs/speech-generation.md?generate-content=true). For recorded audio, `gemini/gemini-3.5-transcribe` and `gemini/gemini-transcribe-1` use the [dedicated transcription schema](https://aistudio.google.com/docs/transcribe.md?generate-content=true), not a Live socket. On `hf/openai/whisper-large-v3`, omit `language` or use `auto`; the [Hugging Face endpoint](https://huggingface.co/docs/inference-providers/tasks/automatic-speech-recognition) does not offer a forced language here.
+- Google retired the [Developer API Veo previews](https://aistudio.google.com/docs/video#veo) `veo-3.1-generate-preview`, `veo-3.1-fast-generate-preview` and `veo-3.1-lite-generate-preview` on October 22, 2026. These return `410`, not a job. **`gemini/gemini-omni-1.2-flash` is a separate paid choice** for `POST /v1/videos/generations`, using a direct Gemini API key. Send JSON with a text `prompt` up to 8 KiB in UTF-8. Optional fields: integer `duration` (3–10 seconds), `aspect_ratio` (`16:9` or `9:16`) and `resolution` (`360p` or `720p`).
+- [Omni](https://aistudio.google.com/docs/omni#rest-response-schema) returns one completed inline MP4 data URL in `data[0].url` (4 MiB decoded, 6 MiB upstream JSON maximum). No files, edits, polling, idempotency key or automatic retry. `store: false` is not a provider retention guarantee. [xAI video](../tests/unit/gemini-video.test.js) remains asynchronous: retain the creating response's `x-kitsune-router-connection-id` for `x-connection-id` on polls. Do not resubmit an ambiguous generation.
+
+### Reading current prices
+
+A provider-reported charge, a tariff estimate and a subscription or credit comparison are separate. A charge alone does not reveal a token split. A known subtotal is not a complete price: preserve measured zeroes, and leave unknown totals `null`. The [current accounting rules](audit/2026-12-28-upstream-reconciliation.md#usage-and-prices) do not automatically reprice history.
+
+- [Standard modality estimates](../open-sse/config/modalityPricing.js) use measured components for direct OpenAI Images, Gemini images, Embedding 2 and separately priced audio or cached input. Counts must reconcile; images, seconds, characters, dimensions and token-hours are not text tokens. [Codex purchased credits](https://learn.chatgpt.com/docs/pricing.md#token-rates) for GPT Image 2 require the appropriate text/image breakdown, not the public API dollar rate.
+- [Omni Standard](https://aistudio.google.com/docs/pricing#gemini-omni-1.2-flash) was observed at **USD per million tokens**: 1.50 input, 9 text and thinking output, 12 video output. The [estimate](../tests/unit/provider-meter-pricing.test.js) starts at `2026-12-28T16:53:58Z`. Duration, undivided output, an unpriced cache component or an earlier timestamp cannot establish a total.
+- Count nested reasoning and cache components once, within their inclusive totals. Do not mix OpenAI 30-minute/12-hour writes with Anthropic 5-minute/1-hour creation. For Gemini Developer API Carbon, Argon, Neon and Hydrogen, the [January 12, 2027 schedule](https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes) applies to measured five-minute writes from `08:00 UTC` in the [gateway estimate](../open-sse/config/geminiApiPricing.js), after both UTC and Pacific midnight. These replace ordinary input at 1.25 times the delivered tier's input rate; Batch keeps its input rate. Storage remains separate.
 
 ## Dated evidence
 
@@ -52,6 +87,8 @@ The official Codex `rust-v0.160.0` model catalog instead declares **272,000 defa
 At this baseline, the selected Codex configuration value remained separate from API maxima in `metadata.limits`; unverified route input/output maxima were `null` and omitted from top-level numeric fields. The later [December comparison](audit/2026-12-16-modelsdev-refresh.md) supersedes that display rule for models with public specification references. A live CLI `context_window` is not a replacement for the referenced model window. Operator declarations remain scoped to the provider, model and service.
 
 ## Client updates
+
+The following channel and version observations belong to the October 6 baseline.
 
 - Claude Code: latest-channel non-prerelease `2.1.289` and inspected Stainless SDK `0.128.0`. The explicit stable tag is `2.1.285`; next-only `2.1.290` is not selected. Existing runtime assumptions and beta entitlement flags were not broadened.[13]
 - Kiro CLI: `2.27.0`, including the previously stale connection-test User-Agent. The IDE version remains a separate identity.[15]
@@ -107,11 +144,11 @@ The exact final gate totals and reviewed source hashes are recorded in the exter
 
 ## 2026-10-17 reconciliation update
 
-The complete [models.dev snapshot](https://models.dev/api.json) contains 232 providers and 8,987 model records. The captured JSON has SHA-256 `60f5bc3e74aa0d883eea10839f599cb92e0f0dfbd010e182234318999439be99`; no record has a future `last_updated` date relative to this audit.
+The October 17 [models.dev snapshot](https://models.dev/api.json) contained 232 providers and 8,987 model records. The captured JSON has SHA-256 `60f5bc3e74aa0d883eea10839f599cb92e0f0dfbd010e182234318999439be99`; no record had a future `last_updated` date relative to that audit.
 
-The active registry audit compares exact catalog products and literal or declared upstream IDs. It does not select the widest vendor leaf or treat decimal/binary token counts as interchangeable. Explicit primary-source overrides, route ceilings and unknown fields remain qualified results, not agreement or serving verification.
+The registry audit compared exact catalog products and literal or declared upstream IDs. It did not select the widest vendor leaf or treat decimal/binary token counts as interchangeable. Explicit primary-source overrides, route ceilings and unknown fields remain qualified results, not agreement or serving verification.
 
-Native frontier limits remain endpoint-specific:
+Native frontier limits recorded for those endpoints on October 17:
 
 | Native route | Total context | Separate input ceiling | Common output ceiling |
 | --- | ---: | ---: | ---: |
@@ -119,7 +156,7 @@ Native frontier limits remain endpoint-specific:
 | Anthropic Opus/Sonnet/Haiku 5.5 | 1,000,000 | Not independently specified here | 128,000 |
 | Gemini 4 Argon, legacy GenerateContent | 1,048,576 unified | Shared window | 32,768 non-streaming |
 
-Argon's legacy streaming route supports 65,536 output tokens. Its current model page describes the newer Interactions API's synchronous allowance; long decode requires continuation handling. Those modes do not turn the existing single-request GenerateContent path into a one-million-token output endpoint.
+Argon's legacy streaming route supported 65,536 output tokens. The model page described the newer Interactions API's synchronous allowance; long decode required continuation handling. Those modes did not turn a single GenerateContent request into a one-million-token output endpoint. The [Developer API registry](../open-sse/providers/registry/gemini.js) now records Google's December 15 redirect from Argon to Carbon at Carbon rates.
 
 Catalog schema v4 preserves independent `maxInput`, `contextWindow` and `maxOutput`, including differences below ten percent. Explicit text-only, non-reasoning and no-tool facts override fallback guesses. Operator declarations and exact primary/route facts remain authoritative. Custom/live ingestion accepts `context_window` and `max_output_tokens` without relabelling a prompt-only limit as total context.
 

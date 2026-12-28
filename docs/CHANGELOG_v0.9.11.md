@@ -1,5 +1,7 @@
 # ZenRouter 0.9.11 technical changelog
 
+> **Later source, December 28, 2026:** [Registered routes and retirement dates](audit/2026-12-28-upstream-reconciliation.md#models-and-availability).
+
 > **Kitsune Router archive:** this dated ZenRouter record keeps its original names, artifacts and evidence; it is not current installation or verification guidance. See [current docs](INSTALLATION.md) and [migration](MIGRATION.md).
 > [0.9.12](CHANGELOG_v0.9.12.md#media-reasoning-and-state-preservation) extended the tool-image work. For the current order of replies and attachments, see [multimodal translation](ARCHITECTURE.md#multimodal-translation-and-capability-routing): keep each result with its call rather than moving images ahead of unfinished parallel replies.
 

@@ -1,5 +1,7 @@
 # Client identities, model catalogs and pricing refresh
 
+> **Later source, December 28, 2026:** [Separate estimates, measured amounts and credits](2026-12-28-upstream-reconciliation.md#usage-and-prices).
+
 > **Kitsune Router archive:** dated ZenRouter audit evidence; original names, paths, hashes and results remain historical, not current verification. See [current docs](../INSTALLATION.md) and [migration](../MIGRATION.md).
 
 > The [client version review](2026-12-12-client-releases.md) and [pricing review](2026-12-22-model-pricing.md) use different sources. Updating a client label does not change a recorded price.

@@ -1,5 +1,7 @@
 # 9Router and CLIProxyAPI November 2026 release artifacts
 
+> **Later source, December 28, 2026:** [Release evidence versus current tests](2026-12-28-upstream-reconciliation.md#verification).
+
 > These are upstream artifacts, not Kitsune binaries. Obtain the [published launcher](../INSTALLATION.md#launcher-112) separately and verify the exact tag before installation.
 
 Review date **2026-12-02 UTC**. The window runs from November 1 through November 30 UTC and uses each distribution channel's publication timestamp. The source pins are 9Router `master` at `5ae63d22` and CLIProxyAPI `main` at `52532d8f`. The Kitsune comparison starts at `d727127e` and records the follow-up adaptations below. Each row selects changes relevant to Kitsune and links the full publisher notes. [9Router source](https://github.com/decolua/9router/tree/5ae63d22847e07042e235b40e1d926b65e509013) · [CLIProxyAPI source](https://github.com/router-for-me/CLIProxyAPI/tree/52532d8f3d082d21360a192c6d76c8783847de97)

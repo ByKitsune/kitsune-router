@@ -1,6 +1,6 @@
 # Model registry and usage pricing, 22 December 2026
 
-> This inventory is date-specific. [Later coverage](2026-12-25-upstream-reliability.md#usage-and-prices) includes audio billing units that must not be treated as text-token rates.
+> This inventory is date-specific. [Later coverage](2026-12-28-upstream-reconciliation.md#usage-and-prices) includes audio billing units that must not be treated as text-token rates.
 
 Use **Usage → Update usage estimates** to preview missing prices or refresh estimates for a selected period. Choose whether to include Codex and Claude Code API equivalents. Future recording has an independent switch. See the [operator guide](2026-12-22-price-history.md) for examples, safety checks, the authenticated API and recovery after interruption.
 

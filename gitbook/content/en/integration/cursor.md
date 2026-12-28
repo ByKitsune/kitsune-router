@@ -16,10 +16,12 @@ Model: an exact enabled model ID or configured combo
 
 Only a feature running directly on the gateway machine can use `http://localhost:20128/v1`. Do not expose an unauthenticated dashboard to work around access. If a custom provider identifier is required, use `kitsunerouter`, not the executable `kitsune-router`.
 
+If Cursor sends a model name without a provider prefix, check **Combos & adapters → Use client model names → Cursor presets** on post-1.1.2 source. Review the destination next to each name, then choose **Create selected** only for the mappings you want. Existing names and aliases are skipped. This creates gateway routes, not entries in Cursor's model picker.
+
 ## Network and capability limits
 
 Using Cursor **as an upstream** is a separate choice from configuring the editor. On post-1.1.2 source, a Cursor upstream can hand declared tools back to the requesting client. The gateway does not execute IDE actions. Return actual results with matching call IDs, including any supported typed images. A partial stream or missing final status is not proof of success.
 
-The native Cursor upstream transport rejects unsupported controls and proxy or relay requirements it cannot honor. Keep the required network policy and choose a compatible route instead of bypassing it. [Cursor transport contract](https://github.com/ByKitsune/kitsune-router/blob/master/docs/ARCHITECTURE.md#cursor-agentservice-input-and-tool-handoff)
+If a Cursor upstream returns `unsupported_parameter` for `reasoning_effort`, `thinking_budget` or a required tool choice, use a route that supports that control. The native transport also rejects proxy or relay requirements it cannot honor. Keep the required network policy and choose a compatible route instead of bypassing it. [Cursor transport contract](https://github.com/ByKitsune/kitsune-router/blob/master/docs/ARCHITECTURE.md#cursor-agentservice-input-and-tool-handoff)
 
 Tool, vision, structured-output and document support depend on the selected route and client wire. Check actual errors/capabilities rather than assuming the largest context or every model feature. See [other tools](/en/integration/other-tools/), [troubleshooting](/en/troubleshooting/) and [migration](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md).

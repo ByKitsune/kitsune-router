@@ -22,11 +22,11 @@ The current source highlights ByKitsune as the primary official provider. That h
 
 ## What the gateway does
 
-- Compatible Chat, Responses, Messages, Gemini and Ollama surfaces with route-specific translation limits.
+- Compatible Chat, Responses, Messages, Gemini and Ollama surfaces with route-specific translation limits. On current `master`, [Ollama Chat](/en/integration/other-tools/) uses `POST /v1/api/chat`, not the unversioned `/api/chat`.
 - [Model combos](/en/features/combos/) choose routes. [Account selection](/en/features/smart-routing/) chooses an eligible connection for each route.
 - Local SQLite configuration and usage, plus private secrets/auth/certificate state.
 - Optional token-saving controls. Savings depend on workload, not a promised percentage.
-- Usage and known/unknown cost visibility. Estimates are not invoices, and unknown is not free.
+- [Usage by gateway key](/en/features/quota-tracking/) lets you compare clients. On post-1.1.2 source, select a date range and a key ID without entering the key's secret. Estimates are not invoices, and unknown is not free.
 
 No unlimited quota, free-forever upstream service, zero downtime or universal model entitlement is guaranteed. Provider terms, regions and prices remain applicable. Legacy cloud sync is removed; remote access is an operator-managed deployment, not a bundled hosted endpoint.
 

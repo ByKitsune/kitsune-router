@@ -1,5 +1,7 @@
 # 🌿 ZenRouter v0.8.6 Release Notes
 
+> **Later source, December 28, 2026:** [Retry and account recovery behavior](../docs/audit/2026-12-28-upstream-reconciliation.md#routing-and-retries).
+
 > **Kitsune Router archive:** original ZenRouter release record; old names/artifacts and dated verification are preserved, not republished as Kitsune 0.x. Use [current docs](../docs/INSTALLATION.md) and [migration](../docs/MIGRATION.md).
 > [0.8.5 — prompt cache detection](RELEASE_NOTES_v0.8.5.md) · [0.8.7 — Claude headers and tool errors](RELEASE_NOTES_v0.8.7.md). For replay, [readable and encrypted thinking have different rules](../docs/ARCHITECTURE.md#reasoning-preservation-and-protocol-limits).
 

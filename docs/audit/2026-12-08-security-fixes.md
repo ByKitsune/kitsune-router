@@ -1,5 +1,7 @@
 # Security follow-up on December 8, 2026 WIB
 
+> **Later source, December 28, 2026:** [Deployment responsibilities and limits](2026-12-28-upstream-reconciliation.md#limits-and-remaining-work).
+
 > Use [the current disclosure procedure](../../SECURITY.md#reporting-a-vulnerability) for new reports. The current [logging boundary](../OPERATIONS.md#logging-bounds-and-sharing) also covers historical imported data.
 
 This note records the local fixes made after the audit snapshot in

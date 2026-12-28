@@ -2,6 +2,19 @@
 
 Run the gateway, translator, persistence, discovery, pricing and dashboard contract suites from the repository root. Keep provider inference opt-in and use isolated state for runtime smoke checks.
 
+## December 28 compatibility checks
+
+Use the [issue map](../docs/audit/2026-12-28-upstream-reconciliation.md#scope-and-counts) to find the narrow regression for an upstream report. Run the listed test and the consuming route together when a shared translator, receipt or retry rule changes. Examples from the repository root after installing the locked application and test dependencies:
+
+```sh
+bun run test tests/unit/codex-bootstrap-ownership.test.js tests/unit/request-content-refusal.test.js
+bun run test tests/unit/upstream-sse-terminal-framing.test.js tests/unit/stream-termination-receipts.test.js
+bun run test tests/unit/translator-stream-contracts.test.js tests/unit/reasoning-stream-accounting-once.test.js
+bun run test tests/unit/claude-account-quota-routing.test.js tests/unit/deep-chat-routing-failure.test.js
+```
+
+Use synthetic accounts on separate loopback relays. Distinct rotating grants need distinct test credentials; mocking only global fetch does not intercept every pooled transport. Assert actual HTTP submissions, public errors, account state and durable usage together. A refused prompt must not lock the account. An uncertain upload must not produce a second request.
+
 ## Deep stability and upgrade regressions
 
 The [deep stability audit](../docs/audit/2026-11-17-deep-stability-audit.md) and its

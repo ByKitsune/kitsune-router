@@ -6,8 +6,10 @@ _The original architecture review is dated October 19, 2026. The later 1.0.2 dis
 
 ## Executive Summary
 
-Kitsune Router is a local AI routing gateway and dashboard built on Next.js.
-It exposes client-specific APIs under `/v1/*` and `/v1beta/*`. The requested endpoint sets the public response protocol. The chosen provider, exact model and authorized transport determine the wire protocol. See the [post-1.1.2 reliability review](audit/2026-12-25-upstream-reliability.md) for local tests and limitations.
+Kitsune Router is a local AI routing gateway and dashboard built on Next.js and Bun.
+It exposes client-specific APIs under `/v1/*` and `/v1beta/*`. The endpoint sets the public response protocol. The selected provider, exact model and authorized transport determine what goes upstream.
+
+This guide describes `master` after the 1.1.2 tag. The [December 25 reliability review](audit/2026-12-25-upstream-reliability.md) and [December 28 reconciliation](audit/2026-12-28-upstream-reconciliation.md) distinguish local checks from live provider behavior and published artifacts.
 
 Core capabilities:
 
@@ -55,7 +57,7 @@ flowchart LR
     end
 
     subgraph Router[Kitsune Router Local Process]
-        API[V1 Compatibility API\n/v1/*]
+        API[Compatibility APIs\n/v1/* and /v1beta/*]
         DASH[Dashboard + Management API\n/api/*]
         CORE[SSE + Translation Core\nopen-sse + src/sse]
         DB[(SQLite data.sqlite)]
@@ -63,7 +65,7 @@ flowchart LR
     end
 
     subgraph Upstreams[Upstream Providers]
-        P1[OAuth Providers\nClaude/Codex/Gemini/Qwen/iFlow/GitHub/Kiro/Cursor/Antigravity]
+        P1[OAuth Providers\nClaude/Codex/Gemini CLI/GitHub/Kiro/Cursor/Antigravity]
         P2[API Key Providers\nOpenAI/Anthropic/OpenRouter/GLM/Kimi/MiniMax]
         P3[Compatible Nodes\nOpenAI-compatible / Anthropic-compatible]
     end
@@ -93,17 +95,24 @@ Main directories:
 
 - `src/app/api/v1/*` and `src/app/api/v1beta/*` for compatibility APIs
 - `src/app/api/*` for management/configuration APIs
-- Next rewrites in `next.config.mjs` map `/v1/*` to `/api/v1/*`
+- Next rewrites in `next.config.mjs` map `/v1/*` and `/v1beta/*` to their `/api/` counterparts. The short `/responses` and registered `/codex` aliases cover generation only, not arbitrary subpaths.
 
 Important compatibility routes:
 
-- `src/app/api/v1/chat/completions/route.js`
-- `src/app/api/v1/messages/route.js`
-- `src/app/api/v1/responses/route.js`
-- `src/app/api/v1/models/route.js`
-- `src/app/api/v1/messages/count_tokens/route.js`
-- `src/app/api/v1beta/models/route.js`
-- `src/app/api/v1beta/models/[...path]/route.js`
+| Public request | Dispatch and reply |
+| --- | --- |
+| `POST /v1/chat/completions`, `/v1/messages`, `/v1/responses` | Shared chat pipeline; JSON or the requested endpoint's SSE dialect. Chat defaults to non-streaming. The upstream may stream even when the client wants JSON. |
+| `POST /v1/api/chat` | Ollama Chat bridge through the same admission path. NDJSON by default, one JSON object with `stream: false`. No root `/api/chat` alias or model-loading operation. |
+| `POST /v1/messages/count_tokens` | Local text estimate, including supported tool content. `x-kitsune-router-token-count: local-text-estimate` distinguishes it from a provider measurement. It cannot establish media charges or cache hits. |
+| `POST /v1/responses/input_tokens` | One native count on a supported direct OpenAI API-key route. Accepts inline text/messages, instructions and supported function controls. No media, stored references, hosted tools, generation settings, Codex, combos or compatible nodes. Returns the count or an error, never a generation or estimated substitute. |
+| `POST /v1/responses/compact` | Single submission for a replacement transcript on supported Codex, OpenAI, xAI and compatible Responses routes. JSON only. A final `compaction_trigger` instead stays on ordinary `/v1/responses`, including SSE, and requires exactly one completed encrypted compaction item. |
+| `GET /v1/models`, `/v1/models/info?id=…` | Discovery and passive detail. A named chat combo advertises common capabilities, intersecting reasoning choices and separate conservative context, input and output limits where known. Detail lookup does not start an account probe. |
+| `GET /v1beta/models`, `/v1beta/models/{model}` | Native Google list and resource detail. Supported methods and known limits belong to that resource. |
+| `POST /v1beta/models/{model}:generateContent` or `:streamGenerateContent` | The final action selects JSON or SSE. Chat uses the shared pipeline; registered native speech uses the selected Gemini Developer API key. |
+| `POST /v1beta/models/{model}:countTokens`, `:embedContent`, `:batchEmbedContents` | Native Developer API JSON with a configured Gemini API key, not Code Assist OAuth, Vertex or Chat. Batch embedding is synchronous. Unsupported actions return 404. |
+| `/v1/embeddings`, `/v1/images/*`, `/v1/videos/*`, `/v1/audio/*`, `/v1/search`, `/v1/web/fetch` | Service-specific handlers own request validation, billing, cancellation and any permitted fallback. Chat retry settings do not make these operations replayable. |
+
+Both explicit compaction operations stop after submission, including on timeout, invalid output or an authorization error. An incompatible translation or Fusion panel cannot replace encrypted state with a text summary. Retain the original conversation on failure. These are HTTP contracts, not a WebSocket proxy.
 
 Management domains:
 
@@ -144,11 +153,19 @@ Field numbers/types are pinned to the generated descriptors in the [official Cur
 
 ### Provider access and attempt ownership
 
-Account selection is provisional. A request owns a bounded list of candidates, the attempt window, a snapshot of the chosen account and its network policy. Slow setup, media preparation and credential refresh can change eligibility. Before a new send, the router rechecks cancellation, budget, pause, activation, locks and the applicable grant, model, quota and proxy restrictions. A stale result cannot switch the current attempt to a new destination. Parallel Fusion seats share their budget. A slow client does not create a new selection merely by delaying consumption.
+Account selection is provisional. The [selector](../src/sse/services/auth.js) serializes selection per provider within a worker, reserving the chosen account before the next waiter chooses. Up to four quota probes run outside that lock with a 1.5-second selection budget. Independent requests can overlap; the router does not race billable requests across accounts to find the fastest answer. An open stream retains one reservation through completion, cancellation or error.
+
+Slow setup, media preparation and credential refresh can change eligibility. Before a new send, the router rechecks cancellation, budget, pause, activation, locks and the applicable grant, model, quota and proxy restrictions. A stale result cannot switch the attempt to a new destination. A configured proxy pool cannot silently become direct traffic. Virtual `noauth:` routes identify a request's proxy choices, not saved accounts with writable health.
+
+A request ID correlates logs. A conversation key ranks eligible accounts for **Session Sticky**. A usage event ID identifies an incurred attempt. None substitutes for a credential. Explicit conversation or session identifiers take precedence over rotating request IDs; a child agent is scoped to its conversation. Kiro requires explicit session evidence for reusable continuity. Synthesized Antigravity session IDs are scoped to the selected registration; a valid explicit native root remains the caller's value. Affinity does not guarantee a cache hit or authorize transferring opaque history between accounts.
 
 Typed provider evidence and replay eligibility are independent. A confirmed account hold can require an operator action even after a billable response. A filtered prompt or unsupported client can end the request without penalizing the account. Error classification uses actual envelopes, not quoted parameters, assistant text or tool output. A private marker passes trusted account decisions through the engine, never a field copied from a provider or a caller. A stale write must fail if an import, grant replacement or a different route has taken ownership.
 
-Code Assist OAuth also requires the server's [Google risk decision](audit/2026-12-22-js-router.md#google-oauth-risk), an authorized tier and a provider-issued project. Passive discovery does not enroll an account. A trusted restriction may arrive through a probe, quota read, RPC batch or late stream failure. Access-token renewal with the same grant can preserve this account decision, but not transfer it to a different registration. An ordinary model permission failure is narrower. [Operator actions](OPERATIONS.md#provider-access-decisions)
+**Third-party Antigravity or Gemini CLI OAuth can lead to suspension or a permanent ban.** Both profiles default to off. The server's [Google risk decision](audit/2026-12-22-js-router.md#google-oauth-risk) applies to every saved and new account of each selected profile. It does not confer Google permission. Gemini API keys and Vertex credentials are independent.
+
+Code Assist checks the selected registration, token expiry and declared Cloud Platform scope even on cache hits. Absent legacy scope information still requires provider verification. Dispatch needs a current authorized tier, matching provider-issued project and the exact wire model in a complete account catalog. Neither an onboarding offer nor a saved project proves access. Passive reads never enroll an account. Failed verification stops that request, not just that account's turn in a rotation.
+
+A trusted restriction may arrive through a probe, quota read, RPC batch or late stream failure. An account decision can survive bearer renewal on the same grant, but cannot transfer to another registration. An ordinary model-specific 403 can temporarily block that credential, project and model across proxy changes without suspending the account. [Google authorization](audit/2026-12-28-upstream-reconciliation.md#google-authorization) · [Operator actions](OPERATIONS.md#provider-access-decisions)
 
 ### Antigravity native Argon routing and quota
 
@@ -158,7 +175,9 @@ Reviewed metadata distinguishes the unified 1,048,576-token context from this ga
 
 `getAntigravityUsage` combines per-model quota with real `retrieveUserQuotaSummary` windows. Argon bucket hints take precedence over generic Gemini group labels. Session windows exist only when supplied by upstream; the 1000-point UI normalization represents a percentage, not a token allowance.
 
-The account prefilter and quota-error handler share an exact-model/tier plus family selector. Any applicable future exhaustion wins, using the latest exhausted reset. Partial refresh cannot erase a known future zero-reset deadline; expired or unusable zero readings cannot suppress fresh strike counting. Alias/wire-name success clears only equivalent synthesized blocks and partial strikes, retaining genuine exhaustion and unrelated tiers.
+The account prefilter and quota-error handler share an exact-model/tier plus family selector. They use the latest applicable exhausted reset, keeping third-party five-hour and weekly windows distinct. A partial or already-expired observation cannot erase a known future deadline; expired or unusable zero readings cannot suppress fresh strike counting. Alias/wire-name success clears only equivalent synthesized blocks and partial strikes, retaining genuine exhaustion and unrelated tiers.
+
+A generic `RESOURCE_EXHAUSTED` without quota evidence or a usable deadline ends the request with 429, not a quota probe or strike. A typed Antigravity paid-credit refusal returns `insufficient_credits` without enabling paid fallback. Neither is proof of account suspension.
 
 Public Argon documentation verifies published capabilities and eligible surfaces, not the authenticated Cloud Code model catalog. The base/tier wire IDs and raw quota-summary schema still require credential-redacted responses from an entitled account. `authenticatedRouteVerified: false` records that boundary; local fixtures do not change it.
 
@@ -190,10 +209,11 @@ GPT image routes retain applicable native parameters; `stream: true` and
 
 ## 3) Persistence Layer
 
-The later [deep stability audit](audit/2026-11-17-deep-stability-audit.md) records
+The [deep stability audit](audit/2026-11-17-deep-stability-audit.md) records
 automatic additive schema 4 upgrade fixtures, initialization recovery, exact
-pending/usage bookkeeping and transactional compatible-node mutations. These
-current source checks remain distinct from the historical snapshot above.
+pending/usage bookkeeping and transactional compatible-node mutations. Current
+source uses [schema 8, migration ledger 5](MIGRATION.md#schema-8-client-keys-in-usage-records).
+The earlier target numbers below identify when each change was introduced.
 
 ### Rebrand startup boundary
 
@@ -263,6 +283,11 @@ loading connection metadata or credentials. Since [schema 8](MIGRATION.md#schema
 per-key reads seek by configured key ID, never by display mask or raw key.
 Unregistered keys retain separate digest identities. Treat `byApiKey` map
 keys as opaque; use the row's `keyId` for configured-key filters.
+[Per-key usage reports](OPERATIONS.md#per-key-usage-reports) use attributable
+retained requests. A custom range supplies both `startDate` and `endDate`
+(`YYYY-MM-DD`), covering 1–60 inclusive gateway-local days through today,
+without `period` or `view`. Do not infer key ownership from historical daily
+totals or write a raw gateway key into a receipt.
 
 The Usage dashboard subscribes to `/api/usage/stream?mode=activity` for
 `pending`, `activeRequests`, `recentRequests` and `errorProvider`. This mode
@@ -315,6 +340,16 @@ transactional, with revision invalidation. Discovery hides older orphan
 declarations under reserved node IDs without deleting their raw KV/export data;
 unrelated aliases, combos, pricing and historical usage remain independent.
 
+Dashboard and CLI combo edits send the reviewed `updatedAt` in
+`x-kitsune-router-combo-updated-at` using `encodeURIComponent`. The
+[repository](../src/lib/db/repos/combosRepo.js) rechecks the row inside the
+SQLite write transaction. A rename updates nested references, judge and
+capacity selections, strategy and attempt-budget keys together. Affected
+parents get new revisions even for same-millisecond edits. Stale edits,
+conflicting routing settings and deletion of a referenced combo return 409.
+A suggested preset also checks aliases and saved policies before insertion.
+Browser-local display order never changes the saved fallback sequence.
+
 Usage and request logs use the same SQLite layer:
 
 - `src/lib/usageDb.js` re-exports the `usageHistory`, `usageDaily`, log and request-detail repositories
@@ -352,14 +387,19 @@ Usage and request logs use the same SQLite layer:
 - Provider secrets persisted in `providerConnections` entries
 - Optional proxy support for upstream calls via env proxy variables (`open-sse/utils/proxyFetch.js`)
 - Account-level strict proxy policy also applies to model catalogs, delegated token refresh, and credential/project caches. Cache and in-flight identities include the effective transport policy.
-- Video account selection freezes one proxy policy for submission, polling,
-  proactive refresh and the permitted authorization retry. Invalid pools and
-  relays fail closed without direct/account fallback or health mutation. The
-  caller signal spans selection/proactive refresh/core work; the core deadline
-  bounds its authorization-refresh retry, fetch and body reads, while application
-  proactive refresh precedes that timer. Success
-  metadata is bounded complete UTF-8 JSON, and ambiguous submission failures
-  never trigger another billable job automatically.
+- A video operation shares one upstream deadline across selection, proactive
+  refresh, any permitted fallback, dispatch and body reads. Each attempt keeps
+  its selected proxy policy. Invalid pools and relays fail closed without direct
+  fallback or a health write. Success requires complete bounded UTF-8 JSON.
+  Ambiguous submissions never trigger another billable job.
+- xAI video polling stays on the creating connection. If the local binding is
+  missing and multiple accounts exist, supply the original
+  `x-kitsune-router-connection-id` as `x-connection-id` or expect 409. Repeated
+  observations of a job share its receipt. The separate paid
+  `gemini/gemini-omni-1.2-flash` route uses one Developer API-key submission
+  to `POST /v1/videos/generations` and returns a completed inline MP4.
+  No job polling, editing, idempotency key or retry. `store: false` is not a
+  retention guarantee. Retired Veo previews are not upgraded to this route.
 - `open-sse/utils/accountTransport.js` snapshots a request-local account routing
   policy and carries the caller/deadline signal through media fetches and polling
   waits. STT/TTS/image paths pass this transport explicitly; they do not replace
@@ -386,7 +426,8 @@ Usage and request logs use the same SQLite layer:
 - Dependency cleanup (source change, 2026-10-18): root and CLI no longer depend on `node-forge`. MITM certificate generation uses WebCrypto and `@peculiar/x509`; existing unexpired roots remain unchanged and legacy PKCS#1/PKCS#8 private keys are imported through Node's crypto APIs. The asynchronous root/leaf API is awaited by startup and SNI. This does not change already-published npm/Docker artifacts or install a new root in a system trust store.
 - Provider-node validation and suggested model catalogs use the same DNS-pinned public/trusted-local boundary. Private access requires `isLocalRequest`, metadata remains forbidden, each redirect is revalidated, and cancellation spans DNS, connection and bounded JSON reads. Credentialed error bodies are not returned to the dashboard.
 - Remote-image requests use the engine's independent public-address policy, not the app helper. Literal IPs bypass DNS only after validation; every DNS record must be well formed and public. Mapped/NAT64 IPv4 is checked against the IPv4 ranges, and local-use, multicast, benchmark and documentation ranges are rejected.
-- The standalone HTTP wrapper bounds inbound body size and upload time, including requests that Next.js has to inspect for routing. Chat, Responses, Gemini, search, embeddings, Images, Speech and token counts authenticate and apply the shared inference budget before bounded JSON decoding. Multipart transports apply their own body limits. The JSON decoder bounds identity/zstd wire bytes, expanded bytes, decoder workspace and elapsed time.
+- The standalone HTTP wrapper bounds inbound body size and upload time, including requests that Next.js has to inspect for routing. Optional `KITSUNE_ROUTER_HTTP_MAX_IN_FLIGHT_BODY_BYTES` reserves wire bytes and decompression headroom through response completion. Exhaustion returns 503 with `Retry-After: 1` before dispatch. It is not a process memory limit.
+- Chat, Responses, Gemini, search, embeddings, Images, Speech and token counts apply authentication policy and the shared inference budget before bounded JSON decoding. The shared decoder accepts one coding: `identity`, `gzip`, `x-gzip` or supported `zstd` (8 MiB maximum window). Unsupported or stacked codings return 415. The outer bounds are 32 MiB on the wire, 64 MiB expanded and 30 seconds; individual routes may be stricter. Multipart and video uploads have separate contracts.
 - Dashboard sessions use a persisted SQLite epoch and per-session revocation. The gateway API key and local CLI secret have independent lifecycles. The Usage, Console Logs and MCP management streams close before HTTP drain, leaving time for inference completion, accounting and SQLite teardown.
 - MITM interception trust does not imply upstream trust. Outbound ALPN, HTTP/2, and HTTPS connections validate upstream certificates and hostnames; failures return 502 without insecure retry. For an operator-managed CA, use Node's explicit startup trust contract (`NODE_EXTRA_CA_CERTS`); never disable TLS verification or add the interception root implicitly to upstream trust.
 
@@ -402,7 +443,7 @@ upstream adaptations and their remaining boundaries are recorded in the
 
 ### Client release and protocol identities
 
-`open-sse/config/clientVersions.js` records publisher-verified app releases separately from SDK/runtime and signed protocol pins. A published app version does not verify its bundled SDK or wire profile. Retain unverified SDK/runtime pins rather than replacing them with public SDK latest. Antigravity IDE, CLI, and Hub are separate release lines.
+`open-sse/config/clientReleases.json` records publisher releases for reference. `open-sse/config/clientVersions.js` holds separately reviewed transport identities. An app release does not establish its bundled SDK or signed protocol, grant access or authorize presenting a different client identity. Antigravity IDE, CLI and Hub are separate release lines.
 
 Native Antigravity uses its established CLI transport profile for inference, usage, project discovery and probes. The IDE has its own profile for opt-in MITM compatibility. The December 2 Antigravity product matrix lists Argon and Gemini 3.8 Flash for Gemini Enterprise. Authenticated account availability remains independent. [December 2 provider review](audit/2026-12-02-provider-contracts.md)
 
@@ -440,19 +481,20 @@ sequenceDiagram
 
     Client->>Route: POST /v1/chat/completions
     Route->>Chat: handleChat(request)
-    Chat->>Model: parse/resolve model or combo
+    Chat->>Chat: assign request ID, authenticate, rate-limit, decode once
+    Chat->>Model: resolve requested model, alias or combo
 
-    alt Combo model
-        Chat->>Chat: iterate combo models (handleComboChat)
+    opt Combo model
+        Chat->>Chat: order eligible members or schedule a bounded Fusion panel
     end
 
-    Chat->>Auth: getProviderCredentials(provider)
-    Auth-->>Chat: active account + tokens/api key
-
+    Chat->>Auth: select within model and parent budgets
+    Auth-->>Chat: reserve eligible account and snapshot transport
+    Chat->>Auth: renew if due, verify applicable provider access
     Chat->>Core: handleChatCore(body, modelInfo, credentials)
-    Core->>Core: detect source format
-    Core->>Core: translate request to target format
+    Core->>Core: validate and translate to selected wire format
     Core->>Exec: execute(provider, transformedBody)
+    Exec->>Auth: recheck admission, cancellation and attempt window
     Exec->>Prov: upstream API call
     Prov-->>Exec: SSE/JSON response
     Exec-->>Core: response + metadata
@@ -466,13 +508,15 @@ sequenceDiagram
         end
     end
 
-    Core->>Stream: parse native SSE or JSON and classify outcome
+    Core->>Stream: inspect eligible stream prefix or parse JSON
     opt Live output
         Stream-->>Client: translated deltas
     end
-    Stream->>Usage: accept incurred usage with attempt ID
-    Usage-->>Stream: acceptance or local failure
-    Stream-->>Client: terminal outcome or JSON reply
+    opt Incurred work, including failed or cancelled work
+        Stream->>Usage: enqueue frozen receipt with attempt event ID
+        Usage-->>Stream: durable acceptance or local failure
+    end
+    Stream-->>Client: terminal outcome or JSON reply if still connected
 ```
 
 ### Response transport contracts
@@ -494,8 +538,8 @@ sequenceDiagram
 - Generated image bytes stay in typed response channels: Chat `message.images` / `delta.images` and Gemini `inlineData` / `fileData`. Each Gemini-derived Chat image has a response-local occurrence `index`; its opaque signature stays on that image's [documented `extra_content.google.thought_signature` extension](https://ai.google.dev/gemini-api/docs/generate-content/thought-signatures) and returns to the corresponding Gemini part's `thoughtSignature`, never a later tool. These channels are never manufactured markdown, JSON prose, or base64 text. Native Messages has no generic generated-image response block, and Responses needs a real image-generation tool result; those shapes cannot be invented to claim lossless conversion.
 - DeepSeek native Responses replay preserves representable input and continuity fields without adding fabricated reasoning placeholders. A declared repository transport is not proof of current hosted endpoint availability; provider catalog support must be verified separately.
 - The public response `model` echoes the exact requested route ID, including aliases, review/tier/context suffixes and combo names. It is not a claim about the upstream implementation. Normalization never rewrites the dispatched upstream model. Chat JSON and SSE use Chat-shaped IDs with one ID per stream; native Responses retains native IDs/events. Endpoint format, not a Droid/Codex user-agent, owns framing.
-- Public inference errors contain `message`, `type`, string `code` and `request_id`, with matching HTTP `x-request-id`. `open-sse/utils/clientErrors.js` redacts secrets/private diagnostics with pure ESM dependencies. Exact validation codes and quoted rejected input remain request-scoped through account fallback; they cannot supply quota/reset evidence or lock sibling accounts. Evidenced quota is 429, credit/capacity unavailability 503, actual missing model 404 and proven retirement 410. Known `Retry-After` survives combos; absent upstream resets are not invented.
-- Numeric thinking constraints are conditional: output must exceed the selected enabled Claude budget (minimum thinking budget 1024), not a universal 2048-token output minimum. Explicit budgets/caps are preserved or rejected locally with actionable guidance. Generated provider defaults carry private per-request provenance and may fit the unchanged cap. Supported native Gemini levels remain usable; unsupported or conflicting efforts fail explicitly. Structured output is preserved only for representable destination controls; bounded non-strict Gemini schemas do not imply a strict-generation guarantee.
+- Chat and Responses errors use `message`, `type`, string `code` and `request_id`, with matching HTTP `x-request-id`. Messages and GenerateContent use their own error dialects; native Google errors normally carry a numeric HTTP code and RPC status. `open-sse/utils/clientErrors.js` redacts secrets and private diagnostics. Quoted rejected input cannot supply quota evidence or lock siblings. Typical outcomes include 429 for quota, 503 for capacity or credits, 404 for a missing model and 410 for a confirmed retirement. Never infer a provider reset from a local wait.
+- Numeric thinking constraints are conditional. Ordinary enabled Claude thinking requires an output cap above its selected budget (minimum budget 1024), not a universal 2048-token output minimum. Only supported native interleaving allows the documented exception. Explicit budgets are preserved or rejected; generated defaults can fit the unchanged cap. Supported native Gemini levels remain usable; unsupported or conflicting efforts fail explicitly. Structured output is preserved only for representable destination controls; bounded non-strict Gemini schemas do not imply a strict-generation guarantee.
 - Ordinary model discovery omits explicitly rejected built-ins and private audit/build provenance. Saved registry resolution and deliberate same-kind custom declarations remain; full provenance stays on the authenticated `/api/models` surface. Discovery cannot promise account quota, entitlement or live acceptance. Unknown independent input ceilings and Antigravity subscription tariffs remain unknown.
 - Codex default instructions are injected when absent; upstream input/cache counters include the transmitted prefix and may reflect a shared cache on a client's first request. No constant token offset is subtracted. USD API reference tariffs, subscription credits, cache-write lifetimes and inclusive/exclusive tier thresholds are distinct facts; optional cache/tier fields are not manufactured when unreported.
 
@@ -509,25 +553,26 @@ flowchart TD
     C --> E[Try model N]
     E --> F[Resolve provider and model]
     D --> F
-    F --> G[Select account credentials]
-    G --> H{Credentials available?}
-    H -- No --> Q{Combo has another model?}
-    H -- Yes --> J[Execute request]
-    J --> K{Accepted response?}
-    K -- Yes --> L[Return response]
-    K -- No --> M{Retry another account?}
-    M -- Yes --> O[Apply cooldown if positive]
-    O --> P{Another account available?}
-    P -- Yes --> G
-    P -- No --> Q
-    M -- No --> S{Model-dependent incompatibility?}
-    S -- Yes --> Q
-    S -- No --> N[Return request error]
+    F --> G[Check budget and select eligible account]
+    G --> H{Admitted?}
+    H -- No --> S{Safe to advance a configured combo?}
+    H -- Yes --> J[Prepare, recheck and dispatch]
+    J --> K{Valid response or live handoff?}
+    K -- Yes --> L[Deliver and settle this attempt]
+    K -- No --> M{Uncharged and safe to retry?}
+    M -- No --> N[Settle observed work and return error]
+    M -- Yes --> O{Account retry allowed?}
+    O -- Yes --> G
+    O -- No --> S
+    S -- Yes --> Q{Combo has another model?}
+    S -- No --> N
     Q -- Yes --> E
     Q -- No --> R[Return final error]
 ```
 
-`checkFallbackError` uses `FALLBACK_SCOPE.ACCOUNT` by default. The combo boundary passes `FALLBACK_SCOPE.COMBO` and retains structured error codes. Only configured destination-dependent request failures advance a combo without rotating or cooling healthy accounts; generic client failures and cancellation remain terminal.
+The diagram covers sequential fallback. `checkFallbackError` uses `FALLBACK_SCOPE.ACCOUNT` by default. The combo boundary passes `FALLBACK_SCOPE.COMBO` and retains structured error codes. A destination-specific failure such as a confirmed invalid model ID can advance a combo without rotating or cooling healthy accounts. Generic client failures, policy refusals and cancellation remain terminal.
+
+`providerAttemptBudget` and `comboAttemptBudget` limit new selections and sends, not the lifetime of an admitted stream. Declared aliases, nested members and parallel seats share the matching resolved-model counters. Every applicable rule must allow the attempt. Fusion shares four panel slots across the entire tree. Each panel answer and the final turn can incur usage; an empty judge answer or an abandoned seat cannot authorize replay of an already submitted panel. [Controls and examples](LOAD-BALANCING.md) · [Routing and retries](audit/2026-12-28-upstream-reconciliation.md#routing-and-retries)
 
 A canonical Codex HTTP 400 ChatGPT-plan denial naming the attempted wire model keeps cooldown 0 without writing credential health. `auth.js` stores at most 500 process-local routing hints for `CODEX_ENTITLEMENT_DENIAL_MS` (30 minutes). Hashed keys bind the database, selection import generation, actual credentials/account/workspace and normalized model family; entries retain only expiry and persistent import revision. Preference applies after quota/lock/exclusion eligibility, and a denied-only eligible pool still probes upstream and returns its real error. Attempt context, cancellation checks and import/credential fences prevent stale callbacks from changing replacement hints or health. A matching current success clears its hint; callers without attempt context retain zero-cooldown fallback without learning or clearing hints. These observations do not establish catalog entitlement or live provider acceptance.
 
@@ -535,7 +580,7 @@ Canonical account-specific entitlement denials reset, rather than increment, the
 
 Each Codex request snapshots its initial active account IDs. Retries re-read current activation, locks and credentials, but newly added IDs wait for a new request, keeping entitlement fallback finite. Typed quota/billing evidence retains its availability cooldown rather than matching the zero-cooldown account-restriction rules.
 
-The nonstream handlers reject zero-output, nonfinal Chat completions as HTTP 502 `empty_response`, including SSE aggregation. Detection reuses parsed objects. Generated content, opaque reasoning, tools, refusals, images/audio, positive incurred usage and valid terminal no-ops prevent empty-response replay. Empty upstream failures retain the existing bounded retry/account policy.
+The nonstream handlers reject zero-output, nonfinal Chat completions as HTTP 502 `empty_response`, including SSE aggregation. A complete, uncharged empty shell can yield to a configured alternative. Generated content in any choice, opaque reasoning, tools, refusals, media, incurred usage and valid terminal no-ops prevent empty-response replay. Missing response bytes are not proof of an empty generation.
 
 ## OAuth Onboarding and Token Refresh Lifecycle
 
@@ -557,14 +602,15 @@ sequenceDiagram
     UI->>OAuth: POST exchange or poll
     OAuth->>ProvAuth: token exchange/poll
     ProvAuth-->>OAuth: access/refresh tokens
-    OAuth->>DB: createProviderConnection(oauth data)
-    OAuth-->>UI: success + connection id
+    OAuth->>DB: save grant against matching provider identity
+    DB-->>OAuth: committed connection
+    OAuth-->>UI: save result for originating flow
 
     UI->>Test: POST /api/providers/[id]/test
-    Test->>Exec: validate credentials / optional refresh
-    Exec-->>Test: valid or refreshed token info
-    Test->>DB: update status/tokens/errors
-    Test-->>UI: validation result
+    Test->>Exec: supported credential check or renewal
+    Exec-->>Test: evidence or inconclusive result
+    Test->>DB: conditionally persist matching result
+    Test-->>UI: validation result, not inference entitlement
 ```
 
 Proactive checks in `src/sse/services/tokenRefresh.js` queue by connection through the database reread, upstream refresh and persistence attempt. Each caller retains its own `force`, transport policy and contextual fields. Newer persisted access/expiry state is adopted even when the refresh token does not rotate.
@@ -573,7 +619,12 @@ GitHub Copilot service-token freshness uses its own expiry, independently from t
 
 The proactive per-connection queue is process-local. The default executor also uses the common provider refresh service for reactive renewal. Concurrent consumers of the same eligible rotating grant and policy share an acquisition. One cancelled waiter does not revoke the result for its peers. Credential commits compare the original account and import revision. This is not a distributed lock: supervising two workers against the same database does not serialize their remote token exchanges.
 
-Browser callback, polling, cancellation and credential writes are scoped to the originating flow. A popup closing or an old return arriving is not proof of successful exchange. Do not persist another user’s callback or silently accept an unowned result.
+Browser callback, polling, cancellation and credential writes belong to the originating flow. A closed popup is not proof of a save. For supported browser flows, authorized `POST /api/oauth/{provider}/poll-status` with the original state, verifier and redirect URI can confirm the committed connection ID and provider. State alone does not return the ID. Receipts expire with the login and are process-local. Google uses a one-use S256 challenge; an ambiguous exchange requires a new login, not resubmission of the code.
+
+- `lastRefreshAt` describes grant acquisition, not a label edit, last use or service-token refresh. An inconclusive early renewal need not invalidate a still-valid bearer. A known expiry or confirmed revocation stops use. Claude's provider-issued refresh deadline is separate from access expiry; Codex can shorten its scheduling window using the access token's expiry, not the ID token's.
+- A transient token-endpoint failure backs off separately from model health. An unconfirmed rotating-token POST or incomplete successful reply can leave the old refresh token consumed. A bounded process-local guard prevents automatic reuse across routes; it is not a durable refresh journal.
+- Scheduled renewal runs up to four workers per process. `KITSUNE_ROUTER_BACKGROUND_REFRESH_MAX_PER_MINUTE` and `KITSUNE_ROUTER_BACKGROUND_REFRESH_JITTER_SECONDS` optionally spread starts. `DISABLE_BACKGROUND_TOKEN_REFRESH` stops scheduling, not foreground renewal. None extends a token's lifetime.
+- A confirmed rejected grant sets `needs_reauth`; a valid new matching grant can resolve it. A confirmed account or organization restriction sets `restricted` and takes precedence over reauthentication. Neither a routine renewal nor a new login clears that restriction. A matching reconnect preserves operator controls, including manual disablement, pauses, proxy settings, model selections, caps and independent cooldowns. Codex workspaces sharing an email stay separate.
 
 ## Removed Cloud Sync Boundary
 
@@ -786,6 +837,21 @@ and compatible nodes without a valid destination cannot borrow a default
 OpenAI URL. Engine modules share app logging/persistence
 imports; this directory is a responsibility boundary, not a standalone package.
 
+A custom chat model on an OpenAI-compatible node can set `caps.upstreamApi`
+to `chat`, `responses` or `match`; `null` clears the override. `match` follows
+Chat and Responses callers natively and leaves other formats on the node's
+default. The setting chooses a protocol, never a different origin, key or
+account. Concurrent calls on the same node can use different model settings.
+
+Vertex selects a transport before translation. Native Gemini uses GenerateContent.
+Reviewed Claude IDs use [Anthropic publisher RPCs](https://docs.cloud.google.com/gemini/platform/models/partner-models/claude/use-claude)
+(`rawPredict` or `streamRawPredict`) with a Google Cloud bearer, not a raw API key.
+Reviewed publisher-qualified Chat IDs use the [OpenAPI endpoint](https://docs.cloud.google.com/gemini/platform/models/maas/call-open-model-apis)
+with their namespace intact. A slash alone does not select that endpoint on
+`vertex`. The configured [location](https://docs.cloud.google.com/gemini/platform/resources/locations)
+takes precedence over model defaults. Project discovery or token acquisition
+does not bypass the final account check or grant model access.
+
 ## Format Translation Coverage
 
 Detected source formats include:
@@ -803,7 +869,7 @@ Target formats include:
 - Kiro
 - Cursor
 
-Translations are selected dynamically based on source payload shape and provider target format.
+Recognized endpoints fix the client format; otherwise the gateway examines the payload. The resolved model and transport select the target. A registered direct translator takes precedence over conversion through the OpenAI Chat intermediate format.
 
 ### Request field contracts
 
@@ -821,7 +887,8 @@ Translations are selected dynamically based on source payload shape and provider
 - Every system/developer instruction survives Chat/Responses conversion, including structured text and later instruction turns. Opaque user attribution maps between Chat/Responses `user` and Claude `metadata.user_id`; arbitrary metadata is not an interchangeable Claude user identifier or Gemini label map.
 - Stateful Responses `previous_response_id`/`conversation` references require a native Responses destination. Stateless destinations reject them with a request-scoped unsupported-parameter error rather than deleting inherited context or fetching unknown private history; null references are unset. Native tool/opaque continuity items stay on their supported native path.
 - Generated assistant attachments remain typed media. Gemini model turns and supported Messages/Responses input retain the assistant role; strict Chat lifts assistant images into a user vision turn after the contiguous tool-result run. No bridge serializes image bytes as JSON prose or manufactured markdown.
-- Google image signatures remain opaque metadata on their corresponding typed image blocks (`extra_content.google.thought_signature`) and replay as the same native image Part's `thoughtSignature`. Signed text Parts retain their separate signatures on native Google pivots; ordinary Chat answer content is not changed into arrays for continuity transport. Vertex replaces only gateway-synthetic defaults, never an original opaque signature. Foreign protocols without native Google continuity do not acquire fabricated signature fields.
+- Google image signatures remain opaque metadata on their corresponding typed image blocks (`extra_content.google.thought_signature`) and replay as the same native image Part's `thoughtSignature`. Signed text, server tool invocations and client functions retain separate ownership across Google transports, even with reused IDs. Conflicting signatures fail validation rather than borrowing a neighboring proof. No session cache fabricates missing signatures. Ordinary Chat answer content is not changed into arrays for continuity transport.
+- Hosted tools are not client functions. A partial argument, a server tool record or a missing safety verdict cannot authorize execution. Native Claude safeguards retain provider-returned results and their tool-use IDs on supported routes; other upstreams cannot supply an Anthropic authorization. [Translation and tools](audit/2026-12-28-upstream-reconciliation.md#translation-and-tools)
 - On Core's owned request containers, recognized legacy media arrays in Gemini function results are normalized once into adjacent native Content media parts, including same-format/passthrough requests. Existing caller-native FunctionResponse.parts stay unchanged; newly created nested multimedia responses are not assumed supported on older models. Legitimate repeated images, parallel IDs, errors and sibling metadata survive; ordinary Structs and literal JSON/base64 prose are not scanned or parsed as images.
 - Unsupported vendor-only controls are not fabricated: Responses has no seed/stop controls, Claude has no seed or general JSON-object switch, and Gemini has no parallel-disable switch. Legacy Claude JSON-object mode remains prompt-only, not a native schema guarantee. Newer Claude models reject sampling controls accepted by older models; Gemini 3.6 Flash and newer ignore top-p/top-k. Preserve provider/model restrictions rather than claiming universal losslessness.
 - Gemini 4 documents `temperature`, `top_p` and `top_k` as ignored. Native Google routes return local HTTP 400 `unsupported_parameter` when the client explicitly supplies them, retaining the source parameter path instead of silently discarding intent. Other generation controls and unverified reseller routes retain their own contracts.
@@ -839,12 +906,13 @@ Primary contracts: [OpenAI Chat](https://developers.openai.com/api/reference/res
 - `thinkingOffEffort` declares the effort an always-reasoning OpenAI-format route receives for disabled reasoning. Without it, the effort field is omitted and the upstream default applies.
 - Visibility-only reasoning intent survives translation independently of execution mode. Gemini `includeThoughts`, OpenRouter `exclude`, and Responses summary controls do not invent effort, a thinking budget or Kiro adaptive thinking. Responses `summary: null`/`"none"` requests omitted reasoning, including across formats; `generate_summary` is a legacy alias. Claude's native thinking union requires an explicit mode/effort alongside display; a display-only translation returns `unsupported_parameter` instead of creating an invalid union or choosing a mode for the caller.
 - Mistral's verified Chat transport uses `reasoning_effort`, not model-family native thinking flags or replayed `reasoning_content`/`reasoning` fields. Its recognized ThinkChunk/TextChunk arrays are normalized into separate reasoning and answer channels; unrelated multimodal/opaque arrays are not flattened. Other providers retain their native dialects; unverified reseller endpoint changes are not inferred from model names.
-- OpenAI→Claude honors `max_completion_tokens` before `max_tokens`; explicit caps bypass tool-token floors and are clamped only by the model ceiling. Final enabled-thinking reconciliation can shrink a conflicting budget but never raise the selected cap. An impossible enabled budget with a cap at or below 1024 returns HTTP 400 before dispatch. Uncapped requests retain existing defaults; native passthrough retains its upstream validation behavior.
+- OpenAI→Claude honors `max_completion_tokens` before `max_tokens`. Existing model ceilings still apply. A generated thinking budget can shrink to fit; an impossible explicit budget returns HTTP 400 rather than raising the cap or changing the requested budget. An omitted-cap default is not a verified ceiling for an unlisted model.
+- Codex HTTP generation sends a valid explicit allowance as `max_output_tokens`. A cap below 16 returns `invalid_output_budget` before generation; omission stays omitted. This does not set a universal minimum for other providers or authorize increasing a client cap on retry.
 
 ### Usage accounting across formats
 
-- A token snapshot is not a delta. Cumulative terminal counts can replace estimates, including a lower measured value. Independently supplied cache, tool-input and reasoning fields must be combined in their native convention before conversion. Total-only reports keep the total and an unknown split. This prevents a usage table, key report or monitoring client from presenting an unmeasured leg as zero.
-- A provider charge is distinct from the gateway tariff. Metered failures, disconnects and incomplete answers keep the same attempt identity through terminal callbacks. An unconfirmed delivery cannot be retried to obtain a better accounting record. [Receipt examples](audit/2026-12-25-upstream-reliability.md#usage-and-prices)
+- A token snapshot is not a delta. Merge cumulative reports for the same response by observed field. A measured correction, including zero, can replace an earlier value; an omitted field cannot erase a known split. Estimates never supersede measurements. A total alone leaves both legs unknown, and a lone input count does not imply zero output.
+- Each incurred attempt has one event ID across terminal callbacks, even on failure, cancellation or incomplete output. A charge-only receipt preserves the amount without inventing tokens or a tariff estimate. Provider credits, reported charges and estimated costs at the delivered tier remain distinct. Never repeat an uncertain delivery to improve accounting. [Earlier receipt examples](audit/2026-12-25-upstream-reliability.md#usage-and-prices) · [Current accounting boundaries](audit/2026-12-28-upstream-reconciliation.md#usage-and-prices)
 
 - Claude prompt totals include uncached input plus cache reads and writes once. OpenAI usage details preserve supplied fields (including zero) and fill missing cache splits from native counters.
 - Gemini thought tokens belong to completion/reasoning, not prompt. Missing totals derive from prompt plus completion; supplied numeric totals remain authoritative, including zero.
@@ -856,16 +924,16 @@ Primary contracts: [OpenAI Chat](https://developers.openai.com/api/reference/res
 - **Remote image URLs and inline base64**: Remote image URLs dispatched to Claude are prefetched and converted to inline base64 before reaching the Messages API. The translation downloader uses HTTP/1.1 to avoid an HTTP/2 teardown assertion when an error body is abandoned on Bun. DNS pinning, public-address checks, redirect restrictions, deadlines, byte limits and signature checks still apply. Claude requests with remote images preserve `OPENAI_BLOCK.IMAGE_URL` when bridging through OpenAI.
 - **Multimodal tool outputs**: Screenshots and images remain typed media through the internal bridge. Destination serializers lower them after the corresponding contiguous tool replies, preserving order, occurrence ownership and raw call IDs. Native Gemini ingress retains explicitly supplied reused IDs; outbound Gemini serialization disambiguates wire IDs without changing ingress history. Image-only tool results must not become prose or an empty success.
 - **Documents and video**: Claude PDF blocks map to supported OpenAI `file`/Responses `input_file` representations; Gemini retains supported typed `inlineData`/`fileData`. Unsupported destination mappings, unresolved opaque IDs and overlong signed IDs fail explicitly. Do not silently replace media with descriptive placeholders or base64 text. An operator-selected modality strip is a distinct explicit policy, not translation support.
-- **Combo and fusion modality safety**: `detectRequiredCapabilities` scans the entire conversation history (including tool results and earlier user turns) so that follow-up turns never fall back to text-only models when media is present. In fusion mode, media blocks are stripped from the judge prompt so text-only judges evaluate clean text answers without crashing (Issue #3375).
+- **Combo and fusion modality safety**: `detectRequiredCapabilities` scans the entire conversation, including earlier turns and tool results. Nested fallback prioritizes members that preserve all required media. Fusion filters the panel when capable members exist; a capable judge retains the media, while a text-only judge receives a copy with the media removed (Issue #3375). Panel-only tool-history changes do not rewrite the judge's conversation.
 The 2026-09-27–2026-10-02 upstream audit adapted [#4143](https://github.com/decolua/9router/pull/4143), [#4533](https://github.com/decolua/9router/pull/4533), [#4481](https://github.com/decolua/9router/pull/4481), [#4523](https://github.com/decolua/9router/pull/4523), and [#4412](https://github.com/decolua/9router/pull/4412). Already-present streaming defaults, forced-Claude JSON conversion, Gemini system/schema fixes, and fork-specific security fixes were not duplicated. [Upstream insecure-TLS fallback](https://github.com/decolua/9router/commit/b58bd80406a24030acac6312fce519534c61947a) was rejected; certificate failures must not trigger unauthenticated TLS.
 
 ## Failure Modes and Resilience
 
 ## 1) Account/Provider Availability
 
-- provider account cooldown on transient/rate/auth errors
-- account fallback before failing request
-- combo model fallback when current model/provider path is exhausted
+- A failed dial before submission differs from a response-header timeout after an upload. Once delivery is uncertain, no alternate origin, account or combo member may repeat the POST. An idempotency key alone does not change that decision.
+- Account or model cooldowns require applicable evidence. `KITSUNE_ROUTER_COMPUTED_COOLDOWN_MAX_MS` can shorten calculated quota or transient backoff only. `KITSUNE_ROUTER_POOL_WAIT_MS` can allow one bounded wait for a known opening before the first direct chat send. Neither bypasses admission.
+- After eligible alternatives, a pool blocked entirely by confirmed usage limits with its earliest reset more than five minutes away returns a terminal 429 to Chat, Responses and Messages: `x-should-retry: false`, no `Retry-After`. Duration alone cannot turn an ordinary throttle, capacity problem or mixed pool into that decision. [Pool recovery](LOAD-BALANCING.md#limit-new-chat-attempts)
 - upstream error text comes from `error.message`, `message`, a string `error`, or `detail` (a string, or `msg` with a short `loc` path from a list), after redaction and the public length limit
 - a confirmed content rejection in a complete provider error becomes HTTP 400 before delivery, or one terminal error in the client's dialect after streaming begins. Use the provider's refusal code or narrowly matched wording when no specific code is present. Do not replay the request, change accounts, switch combo members, refresh credentials or apply cooldown. Record incurred usage once. A normal `content_filter` finish reason or an assistant refusal is not an error envelope.
 - an error body without readable text keeps `HTTP <status>` for the client; the operator log adds its size, content type and top-level JSON key names, never values
@@ -882,6 +950,7 @@ The 2026-09-27–2026-10-02 upstream audit adapted [#4143](https://github.com/de
 - Valid deltas are emitted as soon as demand permits. Finalization waits for durable usage acceptance. Native Gemini finish candidates retain a bounded 3,000 ms grace period for a following usage-only trailer. Caller cancellation releases readers and listeners and retains observed usage.
 - Chat Completions clients receive OpenAI order: the withheld `finish_reason` frame (with any usage the upstream put on it), then a requested usage-only chunk (`choices: []`), then `[DONE]`. A usage-only trailer that arrives while a finish is still withheld is held until that finish is released. Groq's `x_groq.usage` counts the request when no top-level `usage` is present.
 - Missing usage metadata may require an explicitly marked estimate. Unknown or truncated accounting on an upstream HTTP error is not zero-cost success. A failure to accept measured usage is a terminal 503 even during cancellation. An aborted error-body read without measured usage returns 499 without retry or account-health changes.
+- `KITSUNE_ROUTER_STREAM_PREFLIGHT_MS` optionally checks the beginning of **upstream Chat and Google SSE** before HTTP 200. Default off; bounded by 1,000 ms, the first-chunk timeout, 128 KiB of inspection and 1,024 reads. A clean empty `[DONE]` or eligible uncharged rejection can surface before handoff. A generation ID, work, invalid receipt, retry veto or ambiguous EOF prevents replay. At the limit, the live reader takes the buffered prefix and outstanding read once. After handoff a failure terminates the stream, not a second generation.
 - Codex and Qoder inspect complete SSE events before committing response headers, bounded by 1000 ms and 256 KiB. Command Code applies the same time and byte limits plus a 1,024-chunk limit to its NDJSON preamble. Reaching a limit transfers the partial frame and any outstanding read to the live stream; it does not trigger a retry. Cancellation closes the upstream reader without waiting for transport cleanup.
 - Qoder queue code `10605` returns HTTP 429 with available retry timing; quota codes `110`/`112` remain 403. Errors after output terminate in-band as structured SSE errors, never fabricated assistant text or a replayed request.
 
@@ -915,15 +984,15 @@ remain separate. Unverified used components retain an unknown (`null`) cost.
 
 The catalog scheduler attempts a fresh, bounded full models.dev response every
 six hours. A successful complete response is validated and hashed before
-publishing an immutable pricing observation under
-`DATA_DIR/model-pricing-observations/`. HTTP 304 does not extend an observation's
+publishing an immutable pricing observation to SQLite's
+`catalogPricingObservations`. The old `DATA_DIR/model-pricing-observations/`
+directory is a legacy import source. HTTP 304 does not extend an observation's
 age. A catalog estimate is usable from its actual observation time until strictly
 before 24 hours later; no rate is backdated. Newest-applicable observations are
 selected by the original recorded request timestamp, preserving prior
 observations for in-flight work. Missing rows in a newer observation do not revive
-older tariffs. Private content-addressed files allow independent workers to
-publish without shared-manifest overwrite races; unreadable or corrupt state
-fails closed. At startup and after each successful refresh, the database checks
+older tariffs. Unreadable observations or conflicting digests at the same
+instant cannot establish a price. At startup and after each successful refresh, the database checks
 retained requests with missing costs against the tariff valid at their recorded
 time. It fills eligible costs and their daily totals in the same transaction,
 using only persisted usage facts. Setting `MODEL_CATALOG_SYNC=off` keeps the
@@ -950,20 +1019,18 @@ and known subtotals retain explicit unpriced coverage. The
 [all-registry follow-up](audit/22-pricing-capability-localization-2026-10.md)
 records the source pin, exact coverage and validation boundaries.
 
-OpenCode's documented `usage.cost` and `usage.opencode` receipt fields are not
-currently retained by the normal usage-accounting path. In particular, Go plan
-allowance consumption is not a cash charge, and a missing receipt does not mean
-zero. Even a provider-reported amount is provisional rather than a settled
-invoice: OpenCode says the eventual charge can be lower. See the [inference
-cost contract](https://opencode.ai/v2/docs/console/api/inference/#cost). Capturing
-those fields safely requires verified transport provenance and separate accounting
-coverage; this source follow-up does not implement that capture.
+The Chat accounting path can retain numeric `usage.cost` separately from the
+gateway estimate. That does not establish support for every `usage.opencode`
+field or turn Go plan allowance consumption into a cash charge. A missing
+amount is not zero. Even a reported amount is provisional: OpenCode says the
+eventual charge can be lower. See its [inference cost contract](https://opencode.ai/v2/docs/console/api/inference/#cost).
 
 Runtime visibility sources:
 
 - console logs from `src/sse/utils/logger.js`
 - per-request usage aggregates and recent status logs through the SQLite repositories
-- optional metadata-only request/translation logs under `${DATA_DIR}/logs/` when `ENABLE_REQUEST_LOGS=true`; new appended stream/error files are capped at 64 KiB, and historical session retention remains operator-managed
+- optional metadata-only request/translation logs under `${DATA_DIR}/logs/` when `ENABLE_REQUEST_LOGS=true`; new appended stream/error files are capped at 64 KiB. `KITSUNE_ROUTER_REQUEST_LOG_MAX_BYTES` can limit writes per process, never deletes old files and does not replace a shared filesystem quota.
+- `KITSUNE_ROUTER_STREAM_DIAGNOSTICS=1` emits a bounded live SSE/NDJSON exit summary without event data, headers, bodies or upstream IDs. Enqueuing the last frame does not prove the remote client received it.
 - dashboard usage endpoints (`/api/usage/*`) for UI consumption
 - `/api/metrics`: rolling usage/TTFT gauges and bounded process-lifetime terminal-failure counters. The latter count logged routed attempts, not every inbound HTTP request, and reset on process restart.
 

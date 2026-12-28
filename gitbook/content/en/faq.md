@@ -22,9 +22,17 @@ No. The software is MIT licensed; provider charges, hardware costs, quotas and a
 
 Discovery lists candidates, including saved combos. It cannot guarantee a working account, a supported request format or remaining quota. Check [account selection](/en/features/smart-routing/), the requested model kind and the provider's reset window. Hiding a row in Quota tracker does not stop routing.
 
+A successful catalog check proves only that the account can read that catalog. On post-1.1.2 source, **Edit Connection → Test Model** can check one eligible saved account without falling back to another. It sends a real request and may cost money. A 403 alone does not establish a ban; reconnecting does not clear a confirmed provider restriction.
+
+## Why did a 429 arrive without a retry time?
+
+On current source, if every eligible account has a confirmed usage limit and the earliest reset is more than five minutes away, Chat, Responses and Messages return `x-should-retry: false` instead of `Retry-After`. Stop automatic retries and check the [quota windows](/en/features/quota-tracking/). Other 429s may lack a reliable reset altogether. A missing header never means “retry immediately.”
+
 ## What changes in clients?
 
 The package is `@bykitsune/router`, executable `kitsune-router`, and new provider key **`kitsunerouter`**. New project environment settings use `KITSUNE_ROUTER_*` and extension headers `x-kitsune-router-*`. `/v1/*`, `/v1beta/*` and port 20128 remain stable. No old command/provider alias is required. See [integrations](/en/integration/other-tools/).
+
+The publisher version shown in **CLI Tools** is for reference. It neither changes how the gateway identifies itself to a provider nor gives another client permission to use a restricted service.
 
 ## Will my data survive?
 

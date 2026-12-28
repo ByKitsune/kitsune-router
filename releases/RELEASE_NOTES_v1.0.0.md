@@ -1,5 +1,7 @@
 # Kitsune Router 1.0.0 — attempted release, not published to npm/GHCR
 
+> **Later source, December 28, 2026:** [How to verify the current source tree](../docs/audit/2026-12-28-upstream-reconciliation.md#verification).
+
 **Your models. Your routes.**
 
 **Status: attempted tag retained; npm/GHCR publication failed.** Immutable tag [`v1.0.0`](https://github.com/ByKitsune/kitsune-router/tree/v1.0.0) points to `390a65677c06a30084386d2a2adf8b0c48709281`. The release workflow failed on the non-root process-ownership scan; no `@bykitsune/router@1.0.0` package or canonical GHCR 1.0.0 image was published. This source tag is not an installable registry release and will not be moved.
