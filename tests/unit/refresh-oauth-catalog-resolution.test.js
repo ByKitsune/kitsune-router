@@ -12,13 +12,17 @@ vi.mock("@/lib/localDb", () => ({
 vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledModels: vi.fn(async () => ({})) }));
 
 import { buildModelsList } from "../../src/app/api/v1/models/route.js";
+import { GET as getInfo } from "../../src/app/api/v1/models/info/route.js";
+import { GET as getModel } from "../../src/app/api/v1/models/[...model]/route.js";
 import { getModelUpstreamId, getModelsByProviderId, getDefaultModel, isValidModel } from "../../open-sse/config/providerModels.js";
 import { getModelInfoCore } from "../../open-sse/services/model.js";
-import { getCustomModels, getProviderConnections } from "@/lib/localDb";
+import { getCombos, getCustomModels, getModelAliases, getProviderConnections } from "@/lib/localDb";
+
+const info = id => getInfo(new Request(`http://localhost/v1/models/info?id=${encodeURIComponent(id)}`));
+const lookup = id => getModel(new Request(`http://localhost/v1/models/${id}`), { params: Promise.resolve({ model: id.split("/") }) });
 
 beforeEach(() => {
-  vi.clearAllMocks();
-  getProviderConnections.mockResolvedValue([]);
+  vi.resetAllMocks();
   vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("Unexpected network request in static catalog test"); }));
 });
 afterEach(() => vi.unstubAllGlobals());
@@ -157,16 +161,54 @@ describe("refreshed OAuth and IDE fallback catalog resolution", () => {
     expect(getDefaultModel("commandcode")).toBe("deepseek/deepseek-v4-pro");
   });
 
-  it("omits the retired MiMo free channel from discovery and retains an explicit operator declaration", async () => {
-    const publicId = "mmf/mimo-auto";
-    const { GET: getInfo } = await import("../../src/app/api/v1/models/info/route.js");
-    const request = new Request(`http://localhost/v1/models/info?id=${publicId}`);
-    expect((await buildModelsList(["llm"])).some(row => row.id === publicId)).toBe(false);
-    expect((await getInfo(request)).status).toBe(404);
-    const custom = [{ providerAlias: "mmf", id: "mimo-auto", kind: "llm", caps: { maxInput: 12000 } }];
-    getCustomModels.mockResolvedValueOnce(custom);
-    expect((await buildModelsList(["llm"])).find(row => row.id === publicId)).toMatchObject({ max_input_tokens: 12000 });
-    getCustomModels.mockResolvedValueOnce(custom);
-    expect((await getInfo(request)).status).toBe(200);
+  it("does not publish MiMo Free or disconnected operator declarations before setup", async () => {
+    expect((await buildModelsList(["llm"])).some(row => row.id === "mmf/mimo-auto")).toBe(false);
+    expect((await info("mmf/mimo-auto")).status).toBe(404);
+
+    getCustomModels.mockResolvedValue([
+      { providerAlias: "mmf", id: "mimo-auto", kind: "llm", caps: { maxInput: 12000 } },
+      { providerAlias: "mimo", id: "mimo-auto", kind: "llm", caps: { maxInput: 12000 } },
+    ]);
+    const ids = (await buildModelsList(["llm"])).map(row => row.id);
+    for (const id of ["mmf/mimo-auto", "mimo/mimo-auto"]) {
+      expect(ids).not.toContain(id);
+      expect((await info(id)).status).toBe(404);
+    }
+  });
+
+  it("keeps retired MiMo Free selectors resolvable without advertising them or their combos", async () => {
+    const aliases = { saved: "mmf/mimo-auto", legacy: "mimo-free/private/legacy" };
+    getModelAliases.mockResolvedValue(aliases);
+    getProviderConnections.mockResolvedValue([
+      { id: "saved-free", provider: "mmf", isActive: true },
+      { id: "fixture-xiaomi", provider: "xiaomi-mimo", isActive: true },
+    ]);
+    getCustomModels.mockResolvedValue([
+      { providerAlias: "mmf", id: "mimo-auto", kind: "llm" },
+      { providerAlias: "mimo-free", id: "private/legacy", kind: "llm" },
+      { providerAlias: "mimo", id: "mimo-auto", kind: "llm", caps: { maxInput: 12000 } },
+    ]);
+    getCombos.mockResolvedValue([
+      { name: "free-only", models: ["saved", "legacy"] },
+      { name: "mixed", models: ["free-only", "mimo/mimo-auto"] },
+    ]);
+
+    const models = await buildModelsList(["llm"]);
+    expect(models.some(row => row.id.startsWith("mmf/") || row.id.startsWith("mimo-free/"))).toBe(false);
+    expect(models.some(row => row.id === "free-only")).toBe(false);
+    for (const id of [aliases.saved, aliases.legacy, "free-only"]) {
+      expect((await lookup(id)).status).toBe(404);
+      expect((await info(id)).status).toBe(404);
+    }
+    expect(await getModelInfoCore("saved", aliases)).toEqual({ provider: "mmf", model: "mimo-auto" });
+    expect(await getModelInfoCore("legacy", aliases)).toEqual({ provider: "mimo-free", model: "private/legacy" });
+
+    // Only the separately registered Xiaomi API route supplies the combo's limit.
+    for (const id of ["mimo/mimo-auto", "mixed"]) {
+      expect(models.find(row => row.id === id)).toMatchObject({ max_input_tokens: 12000 });
+      const response = await info(id);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ id, max_input_tokens: 12000 });
+    }
   });
 });

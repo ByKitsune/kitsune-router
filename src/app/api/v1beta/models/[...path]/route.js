@@ -10,7 +10,7 @@ import {
 import { getSettings, isApiKeyRequired } from "@/lib/localDb";
 import { getDisabledModels } from "@/lib/disabledModelsDb";
 import { FETCH_CONNECT_TIMEOUT_MS, GEMINI_NATIVE_TTS_FETCH_TIMEOUT_MS, STREAM_STALL_TIMEOUT_MS } from "open-sse/config/runtimeConfig.js";
-import { hasExplicitVeto, retryVetoed } from "open-sse/config/accountTransport.js";
+import { hasExplicitVeto, retryVetoed, UPSTREAM_DELIVERY_UNCONFIRMED } from "open-sse/config/accountTransport.js";
 import { awaitProvider } from "open-sse/handlers/embeddingVideoResponse.js";
 import { PROVIDERS } from "open-sse/config/providers.js";
 import { FORMATS } from "open-sse/translator/formats.js";
@@ -522,10 +522,9 @@ function accountingFailure() {
   });
 }
 
-const TRANSPORT_CODES = new Set([
-  "UND_ERR_HEADERS_TIMEOUT", "HeadersTimeoutError", "ECONNRESET", "ECONNREFUSED",
-  "ENOTFOUND", "ETIMEDOUT", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT",
-]);
+// Only an identified dial failure proves that a paid speech POST did not
+// reach the provider. Missing response headers alone do not prove this.
+const DIAL_FAILURES = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT"]);
 
 async function fetchNativeResponse(request, credentials, url, body, action, nativeJson) {
   const attemptController = new AbortController();
@@ -552,7 +551,7 @@ async function fetchNativeResponse(request, credentials, url, body, action, nati
     // as a Google RPC. JSON and SSE have separate response readers below.
     if (response.ok && /^text\/html(?:\s*;|$)/i.test(response.headers.get("content-type"))) {
       discardAccountResponse(response);
-      return { status: 502, message: "Invalid upstream response", local: true };
+      return { status: 502, message: "Invalid upstream response" };
     }
     let value;
     if (nativeJson && response.ok) {
@@ -563,16 +562,14 @@ async function fetchNativeResponse(request, credentials, url, body, action, nati
     return { response, value, attemptController };
   } catch (error) {
     const code = error?.cause?.code || error?.code || error?.cause?.name || error?.name;
-    const timedOut = attemptController.signal.aborted || code === "media_body_timeout"
-      || code === "UND_ERR_HEADERS_TIMEOUT" || code === "HeadersTimeoutError";
-    const status = timedOut ? 504 : 502;
-    const message = timedOut ? "Upstream request timed out" : response ? "Invalid upstream response" : publicMessage("upstream_failed");
-    return {
-      status, message: TRANSPORT_CODES.has(code) ? `${message} (${code})` : message,
-      // A local deadline while waiting for headers says nothing about
-      // whether the provider already started generating paid audio.
-      local: Boolean(response) || attemptController.signal.aborted || isAccountRoutingFailure(error),
-    };
+    const timedOut = attemptController.signal.aborted || code === "media_body_timeout" || code === "ETIMEDOUT"
+      || code === "UND_ERR_HEADERS_TIMEOUT" || code === "HeadersTimeoutError" || code === "UND_ERR_CONNECT_TIMEOUT";
+    const dialFailed = !response && !attemptController.signal.aborted && !isAccountRoutingFailure(error) && DIAL_FAILURES.has(code);
+    const message = timedOut ? "Upstream request timed out"
+      : response ? "Invalid upstream response"
+        : code === UPSTREAM_DELIVERY_UNCONFIRMED ? "The upstream may have accepted this request. Delivery could not be confirmed."
+          : publicMessage("upstream_failed");
+    return { status: timedOut ? 504 : 502, message: dialFailed ? `${message} (${code})` : message, dialFailed };
   } finally {
     clearTimeout(timeout);
   }
@@ -697,8 +694,8 @@ const forwardAdmittedGeminiNativeRequest = withAccountLoad(async (accountLoad, r
       return cancelled();
     }
     if (!response) {
-      const { status, message, local } = result;
-      const failure = !local && await markNativeFailure(credentials, modelId, status, message);
+      const { status, message, dialFailed } = result;
+      const failure = dialFailed && await markNativeFailure(credentials, modelId, status, message);
       if (request.signal?.aborted) return cancelled();
       if (!nativeJson && !requiredConnectionId && failure?.shouldFallback) {
         lastStatus = status;

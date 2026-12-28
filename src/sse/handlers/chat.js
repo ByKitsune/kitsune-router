@@ -43,7 +43,6 @@ import { detectFormatByEndpoint, FORMATS } from "open-sse/translator/formats.js"
 import { detectFormat } from "open-sse/services/provider.js";
 import { getModelUpstreamId, getModelType, PROVIDER_ID_TO_ALIAS } from "open-sse/config/providerModels.js";
 import { isModelRetired } from "open-sse/providers/modelLifecycle.js";
-import { isRetiredMiMoChannel } from "open-sse/config/mimoFree.js";
 import { extractThinking, stripThinkingSuffix } from "open-sse/translator/concerns/thinkingUnified.js";
 import { resolveAffinityKey } from "open-sse/utils/sessionManager.js";
 import * as log from "../utils/logger.js";
@@ -128,7 +127,6 @@ function logGoogleDenial(connectionId, access) {
 }
 
 function isRetiredChatModel(provider, model) {
-  if (isRetiredMiMoChannel(provider)) return true;
   const now = Date.now();
   // Chat can also dispatch registered image generators to GenerateContent.
   if (isModelRetired(provider, model, now, "image")) {

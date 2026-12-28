@@ -253,6 +253,7 @@ browserDescribe("usage dashboard in a synthetic browser fixture", { timeout: 15_
 
   const requests = (kind, period) => state.calls.filter((call) => call.kind === kind && call.period === period).length;
   const total = () => page.locator(".usage-metric").filter({ hasText: /Total requests/i }).locator(".tabular-nums").innerText();
+  const chartTokens = () => page.getByTestId("usage-chart").getAttribute("data-tokens");
   const emit = (event) => { for (const stream of state.streams) stream.write(event); };
   const emitSnapshot = (data) => emit(`data: ${JSON.stringify(data)}\n\n`);
   const waitForInitialRefresh = async () => {
@@ -363,7 +364,7 @@ browserDescribe("usage dashboard in a synthetic browser fixture", { timeout: 15_
     for (let i = 0; i < 6; i++) emit("event: usage-updated\ndata: {}\n\n");
     emit(`data: ${JSON.stringify(mockData(999, state.recent))}\n\n`);
     await expect.poll(total).toBe("1");
-    await expect.poll(() => page.getByTestId("usage-chart").getAttribute("data-tokens")).toBe("150");
+    await expect.poll(chartTokens).toBe("150");
     await expect.poll(() => page.getByTestId("usage-chart").locator("svg").count()).toBeGreaterThan(0);
     expect(requests("stats", "today")).toBe(before + 1);
     expect(requests("chart", "today")).toBe(before + 1);
@@ -381,7 +382,7 @@ browserDescribe("usage dashboard in a synthetic browser fixture", { timeout: 15_
     await expect.poll(total).toBe("10");
     expect(requests("stats", "7d")).toBe(sevenBefore + 1);
     expect(requests("stats", "today")).toBe(before + 1);
-    await expect.poll(() => page.getByTestId("usage-chart").getAttribute("data-tokens")).toBe("1500");
+    await expect.poll(chartTokens).toBe("1500");
   }, 15000);
 
   it("refreshes selected-period totals when an older stream sends changed aggregate snapshots", async () => {
@@ -399,7 +400,7 @@ browserDescribe("usage dashboard in a synthetic browser fixture", { timeout: 15_
     state.counts.today = 2;
     emit(`data: ${JSON.stringify(mockData(1000))}\n\n`);
     await expect.poll(total, { timeout: 2500 }).toBe("2");
-    await expect.poll(() => page.getByTestId("usage-chart").getAttribute("data-tokens")).toBe("300");
+    await expect.poll(chartTokens).toBe("300");
     expect(requests("stats", "today")).toBe(before + 1);
     expect(requests("chart", "today")).toBe(before + 1);
   }, 15000);
@@ -418,8 +419,8 @@ browserDescribe("usage dashboard in a synthetic browser fixture", { timeout: 15_
 
     emitSnapshot(committed);
     await expect.poll(total, { timeout: 2500 }).toBe("1");
+    await expect.poll(() => requests("chart", "today")).toBe(before + 1);
     expect(requests("stats", "today")).toBe(before + 1);
-    expect(requests("chart", "today")).toBe(before + 1);
   }, 15000);
 
   it("distinguishes missing and null legacy aggregates without adopting stream totals", async () => {
@@ -431,6 +432,7 @@ browserDescribe("usage dashboard in a synthetic browser fixture", { timeout: 15_
     state.counts.today = 2;
     emitSnapshot({ ...baseline, totalCost: null, costCoverage: null });
     await expect.poll(total, { timeout: 2500 }).toBe("2");
+    await expect.poll(chartTokens).toBe("300");
     expect(requests("stats", "today")).toBe(before + 1);
     expect(requests("chart", "today")).toBe(before + 1);
   }, 15000);
@@ -450,6 +452,7 @@ browserDescribe("usage dashboard in a synthetic browser fixture", { timeout: 15_
     delete unknown.totalRequests;
     emitSnapshot(unknown);
     await expect.poll(total, { timeout: 2500 }).toBe("3");
+    await expect.poll(chartTokens).toBe("450");
     expect(requests("stats", "today")).toBe(before + 2);
     expect(requests("chart", "today")).toBe(before + 2);
   }, 15000);
@@ -496,16 +499,20 @@ browserDescribe("usage dashboard in a synthetic browser fixture", { timeout: 15_
     let release;
     state.hold = { period: "7d", promise: new Promise((resolve) => { release = resolve; }), release: () => release() };
     await page.getByRole("button", { name: "7D" }).click();
+    // Both readers must have captured the old period before the update.
+    // They refresh independently and may paint in either order.
     await expect.poll(() => requests("stats", "7d")).toBe(1);
-
+    await expect.poll(() => requests("chart", "7d")).toBe(1);
     state.counts["7d"] = 9;
     emitSnapshot(mockData(1000));
     emitSnapshot(mockData(1000));
     await page.waitForTimeout(550);
     expect(requests("stats", "7d")).toBe(1);
+    expect(requests("chart", "7d")).toBe(1);
     state.hold = null;
     release();
     await expect.poll(total).toBe("9");
+    await expect.poll(chartTokens).toBe("1350");
     expect(requests("stats", "7d")).toBe(2);
     expect(requests("chart", "7d")).toBe(2);
   }, 15000);
@@ -546,6 +553,7 @@ browserDescribe("usage dashboard in a synthetic browser fixture", { timeout: 15_
     state.counts.today = 3;
     emitSnapshot(mockData(1000));
     await expect.poll(total, { timeout: 2500 }).toBe("3");
+    await expect.poll(chartTokens).toBe("450");
     expect(requests("stats", "today")).toBe(before + 1);
     expect(requests("chart", "today")).toBe(before + 1);
   }, 20000);
@@ -606,7 +614,7 @@ browserDescribe("usage dashboard in a synthetic browser fixture", { timeout: 15_
     expect(requests("stats", "today")).toBe(before);
     emitter.emit("update");
     await expect.poll(total).toBe("3");
-    await expect.poll(() => page.getByTestId("usage-chart").getAttribute("data-tokens")).toBe("450");
+    await expect.poll(chartTokens).toBe("450");
     await waitForSettled();
     expect(requests("stats", "today")).toBe(before + 1);
     expect(requests("chart", "today")).toBe(chartBefore + 1);
@@ -624,7 +632,7 @@ browserDescribe("usage dashboard in a synthetic browser fixture", { timeout: 15_
     await page.getByText(/Could not load Today usage statistics/).waitFor();
     expect(await total()).toBe("0");
     expect(await page.getByText(/Showing last successful Today data/).count()).toBeGreaterThan(0);
-    await expect.poll(() => page.getByTestId("usage-chart").getAttribute("data-tokens")).toBe("150");
+    await expect.poll(chartTokens).toBe("150");
     state.fail.stats = null;
     await page.getByRole("button", { name: "Retry statistics" }).click();
     await expect.poll(total).toBe("1");
@@ -636,12 +644,12 @@ browserDescribe("usage dashboard in a synthetic browser fixture", { timeout: 15_
     await page.getByText(/Could not load the 7D chart/).waitFor();
     expect(await total()).toBe("1");
     expect(await page.getByText(/Showing last successful Today data/).count()).toBeGreaterThan(0);
-    expect(await page.getByTestId("usage-chart").getAttribute("data-tokens")).toBe("150");
+    expect(await chartTokens()).toBe("150");
     state.fail.stats = null;
     state.fail.chart = null;
     await page.getByRole("button", { name: "Retry chart" }).click();
     await expect.poll(total).toBe("8");
-    await expect.poll(() => page.getByTestId("usage-chart").getAttribute("data-tokens")).toBe("1200");
+    await expect.poll(chartTokens).toBe("1200");
   }, 15000);
 
   it("shows live requests and actionable errors when both initial requests fail", async () => {
@@ -678,7 +686,7 @@ browserDescribe("usage dashboard in a synthetic browser fixture", { timeout: 15_
     release();
     // Statistics and chart refresh independently; wait for both follow-ups.
     await expect.poll(total).toBe("2");
-    await expect.poll(() => page.getByTestId("usage-chart").getAttribute("data-tokens")).toBe("300");
+    await expect.poll(chartTokens).toBe("300");
     expect(requests("stats", "today")).toBe(before + 2);
     expect(requests("chart", "today")).toBe(before + 2);
   }, 15000);
@@ -697,7 +705,7 @@ browserDescribe("usage dashboard in a synthetic browser fixture", { timeout: 15_
     release();
     await page.waitForTimeout(300);
     expect(await total()).toBe("3");
-    expect(await page.getByTestId("usage-chart").getAttribute("data-tokens")).toBe("450");
+    expect(await chartTokens()).toBe("450");
   }, 15000);
 
   it("ignores stale responses even if a transport does not honor abort", async () => {
@@ -728,7 +736,7 @@ browserDescribe("usage dashboard in a synthetic browser fixture", { timeout: 15_
     await expect.poll(() => state.delivered.filter((item) => item.period === "7d").length).toBe(2);
     await page.waitForTimeout(200);
     expect(await total()).toBe("3");
-    expect(await page.getByTestId("usage-chart").getAttribute("data-tokens")).toBe("450");
+    expect(await chartTokens()).toBe("450");
   }, 15000);
 
   it("aborts in-flight requests and closes the event stream on unmount", async () => {

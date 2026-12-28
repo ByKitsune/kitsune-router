@@ -123,6 +123,26 @@ describe("native Gemini audio transport reconciliation", () => {
     expect(state.directCalls).toBe(0);
   });
 
+  it.each([false, true])("does not repeat a Gemini speech upload when the relay closes after reading it (stream=%s)", async stream => {
+    const submissions = [];
+    const relay = await listen(async (req, res) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      submissions.push(JSON.parse(body));
+      res.destroy();
+    });
+    state.credentials.providerSpecificData = { strictProxy: true, vercelRelayUrl: relay };
+
+    const response = await dispatch({ stream });
+    expect(response.status).toBe(502);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect((await response.json()).error.code).toBe(502);
+    expect(submissions).toEqual([audioBody]);
+    expect(state.directCalls).toBe(0);
+    expect(state.failures).toEqual([]);
+    expect(state.usage).toEqual([]);
+  });
+
   it("does not dial direct transport when strict account egress is unavailable", async () => {
     state.credentials.providerSpecificData = { strictProxy: true };
     const response = await dispatch();

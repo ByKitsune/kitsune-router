@@ -1,5 +1,6 @@
 import { canonicalizeProviderId, getDeclaredUpstreamModelId } from "./identity.js";
 import { ANTIGRAVITY_RETIRED_FLASH_IDS } from "../config/antigravity.js";
+import { isRetiredMiMoChannel } from "../config/mimoFree.js";
 import { stripModelContextMarker } from "../utils/modelMarkers.js";
 import { modelKind, normalizeModelId } from "./models/schema.js";
 import REGISTRY from "./registry/index.js";
@@ -165,6 +166,9 @@ export function getModelLifecycle(provider, model, now = Date.now(), kind) {
 }
 
 export function isModelRetired(provider, model, now = Date.now(), kind) {
+  // Xiaomi withdrew the entire free chat channel, including passthrough IDs.
+  // No verified cutoff date is available for the dated inventory.
+  if (isRetiredMiMoChannel(provider) && (!kind || kind === "llm" || kind === "imageToText")) return true;
   const shutdown = findModelShutdown(provider, model, kind);
   return !!shutdown && now >= shutdown.effectiveAtMs;
 }

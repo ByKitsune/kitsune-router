@@ -227,9 +227,9 @@ describe("Gemini native v1beta endpoint", () => {
     expect(response.headers.get("content-length")).toBeNull();
   });
 
-  it("falls back to the next Gemini credential when native fetch times out before headers", async () => {
+  it("falls back to the next Gemini credential when the connection times out before sending", async () => {
     const timeoutError = new TypeError("fetch failed");
-    timeoutError.cause = { code: "UND_ERR_HEADERS_TIMEOUT", name: "HeadersTimeoutError" };
+    timeoutError.cause = { code: "UND_ERR_CONNECT_TIMEOUT", name: "ConnectTimeoutError" };
 
     mocks.getProviderCredentials
       .mockResolvedValueOnce({
@@ -265,7 +265,7 @@ describe("Gemini native v1beta endpoint", () => {
     expect(mocks.markAccountUnavailable).toHaveBeenCalledWith(
       "first-conn",
       504,
-      expect.stringContaining("UND_ERR_HEADERS_TIMEOUT"),
+      expect.stringContaining("UND_ERR_CONNECT_TIMEOUT"),
       "gemini",
       "gemini-3.1-flash-tts-preview"
     );
@@ -304,9 +304,38 @@ describe("Gemini native v1beta endpoint", () => {
     expect(mocks.markAccountUnavailable.mock.calls[0].at(-1)).toBeGreaterThan(Date.now() + 36000);
   });
 
-  it("returns 502 for native fetch failures when credential fallback is not allowed", async () => {
+  it.each([
+    ["ECONNRESET", 502],
+    ["UND_ERR_SOCKET", 502],
+    ["UND_ERR_HEADERS_TIMEOUT", 504],
+    ["ETIMEDOUT", 504],
+    [undefined, 502],
+  ])("never repeats an uncertain speech upload or marks the account on %s", async (code, status) => {
+    const path = "gemini-3.1-flash-tts-preview:generateContent";
+    const error = new TypeError("private relay detail");
+    error.cause = { code, message: "private transport detail" };
+    mocks.markAccountUnavailable.mockResolvedValue({ shouldFallback: true });
+    global.fetch.mockRejectedValueOnce(error);
+
+    const response = await POST(makeGeminiRequest(path, audioBody()), { params: { path: [path] } });
+    expect(response.status).toBe(status);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(response.headers.has("retry-after")).toBe(false);
+    const body = await response.json();
+    expect(body.error.request_id).toBe(response.headers.get("x-request-id"));
+    if (code === "ECONNRESET" || code === "UND_ERR_SOCKET") {
+      expect(body.error.message).toContain("Delivery could not be confirmed");
+    }
+    expect(JSON.stringify(body)).not.toMatch(/private|gemini-key|ProxyFetch/);
+    expect(global.fetch).toHaveBeenCalledOnce();
+    expect(mocks.getProviderCredentials).toHaveBeenCalledOnce();
+    expect(mocks.markAccountUnavailable).not.toHaveBeenCalled();
+    expect(mocks.clearAccountError).not.toHaveBeenCalled();
+  });
+
+  it("returns a safe 502 transport code on a refused connection when credential fallback is not allowed", async () => {
     const networkError = new TypeError("fetch failed");
-    networkError.cause = { code: "ECONNRESET" };
+    networkError.cause = { code: "ECONNREFUSED" };
     mocks.markAccountUnavailable.mockResolvedValueOnce({ shouldFallback: false });
     global.fetch.mockRejectedValueOnce(networkError);
 
@@ -316,11 +345,11 @@ describe("Gemini native v1beta endpoint", () => {
     const body = await response.json();
 
     expect(response.status).toBe(502);
-    expect(body.error.message).toContain("ECONNRESET");
+    expect(body.error.message).toContain("ECONNREFUSED");
     expect(mocks.markAccountUnavailable).toHaveBeenCalledWith(
       "gemini-conn",
       502,
-      expect.stringContaining("ECONNRESET"),
+      expect.stringContaining("ECONNREFUSED"),
       "gemini",
       "gemini-3.1-flash-tts-preview"
     );

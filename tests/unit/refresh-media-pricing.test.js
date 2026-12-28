@@ -24,8 +24,6 @@ describe("October media native billing reaches public consumers without token co
     ["elevenlabs/scribe_v3", "audio_hour", { rate: 0.20 }],
     ["fish-audio/s2.1-pro", "million_utf8_bytes", { rate: 15 }],
     ["fish-audio/s2.1-pro-free", "million_utf8_bytes", { rate: 0 }],
-    ["stability-ai/stable-image-ultra", "image", { rate: 0.08 }],
-    ["stability-ai/sd3.5-large", "image", { rate: 0.065 }],
     ["recraft/recraftv4_pro", "image", { rate: 0.25 }],
     ["runwayml/gen4_image", "image_by_resolution", { "720p": 0.05, "1080p": 0.08 }],
     ["runwayml/gen4_image_turbo", "image", { rate: 0.02 }],
@@ -41,6 +39,27 @@ describe("October media native billing reaches public consumers without token co
     expect(calculateCostFromTokens({ prompt_tokens: 1000000, completion_tokens: 1 }, pricing)).toBeNull();
     expect(row.capabilities).toMatchObject({ tools: false, reasoning: false, contextWindow: null, maxInput: null, maxOutput: null });
   });
+
+  it.each([["stable-image-ultra", 0.08], ["sd3.5-large", 0.065]])(
+    "keeps the per-image quote for %s without advertising a retired Stability route", async (model, rate) => {
+      const cutoff = Date.parse("2026-12-11T04:59:00Z");
+      const clock = vi.spyOn(Date, "now").mockReturnValue(cutoff - 1);
+      const lookup = async () => (await buildStaticModelsList(["image"])).find(row => row.id === `stability-ai/${model}`);
+      const billing = { currency: "USD", unit: "image", rates: { rate }, tokenPricingSupported: false };
+      try {
+        expect(await lookup()).toMatchObject({
+          metadata: { billing }, capabilities: { tools: false, reasoning: false, contextWindow: null, maxInput: null, maxOutput: null },
+        });
+        clock.mockReturnValue(cutoff);
+        expect(await lookup()).toBeUndefined();
+        expect(getReviewedModelMetadata("stability-ai", model)).toMatchObject({ billing });
+        expect(calculateCostFromTokens({ prompt_tokens: 1_000_000, completion_tokens: 1 },
+          getPricingForModel("stability-ai", model))).toBeNull();
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
 
   it("retains the previous pre-recorded AssemblyAI quote without inventing a retirement date", () => {
     expect(getReviewedModelMetadata("assemblyai", "universal-3-5-pro")).toMatchObject({

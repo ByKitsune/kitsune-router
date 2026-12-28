@@ -363,17 +363,25 @@ describe("native account admission and egress", () => {
     expect(JSON.parse(init.body)).toEqual({ ...body, model: `models/${speech}` });
   });
 
-  it("revalidates speech too, carrying the selected non-enumerable fence on transport failure", async () => {
-    state.revalidate.mockResolvedValueOnce(false);
-    state.fail.mockResolvedValueOnce({ shouldFallback: false });
-    state.upstream.mockRejectedValueOnce(new Error("private connection string"));
-    const response = await dispatch(`${speech}:generateContent`, countRequest);
-    expect(response.status).toBe(502);
-    expect(await response.text()).not.toContain("private");
-    expect(state.upstream.mock.calls[0][1].headers["x-goog-api-key"]).toBe("synthetic-another-key");
-    expect(state.fail).toHaveBeenCalledExactlyOnceWith("another-key", 502, expect.any(String), "gemini", speech, null, null,
-      state.accounts[1]._healthWriteFence);
-  });
+  it.each([["ECONNREFUSED", true], ["ECONNRESET", false]])(
+    "revalidates speech and applies the selected credential fence only to a failed dial (%s)", async (code, dialFailed) => {
+      state.revalidate.mockResolvedValueOnce(false);
+      state.fail.mockResolvedValueOnce({ shouldFallback: !dialFailed });
+      state.upstream.mockRejectedValueOnce(Object.assign(new Error("private connection string"), { code }));
+      const response = await dispatch(`${speech}:generateContent`, countRequest);
+      expect(response.status).toBe(502);
+      expect(response.headers.get("x-should-retry")).toBe("false");
+      expect(await response.text()).not.toContain("private");
+      expect(state.upstream).toHaveBeenCalledOnce();
+      expect(state.upstream.mock.calls[0][1].headers["x-goog-api-key"]).toBe("synthetic-another-key");
+      if (dialFailed) {
+        expect(state.fail).toHaveBeenCalledExactlyOnceWith("another-key", 502, expect.stringContaining(code), "gemini", speech, null, null,
+          state.accounts[1]._healthWriteFence);
+      } else {
+        expect(state.fail).not.toHaveBeenCalled();
+      }
+    },
+  );
 
   it.each([{ strictProxy: true }, { proxyPoolId: "unavailable" }])("fails closed on unavailable proxy policy %#", async policy => {
     state.accounts[0].providerSpecificData = policy;
